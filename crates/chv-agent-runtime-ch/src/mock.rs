@@ -5,13 +5,15 @@
 
 use async_trait::async_trait;
 use chv_errors::ChvError;
-use chv_hypervisor_api::resources::{vm_runtime_dir, HostResourceController, VolumeResizeRequest};
-use std::collections::HashMap;
+use chv_hypervisor_api::resources::{
+    vm_runtime_dir, HostResourceController, VmNicAttachResult, VolumeResizeRequest,
+};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use crate::adapter::{
     AddDiskParams, AddNetParams, BootObservation, CloudHypervisorAdapter, ComputeUpdateOutcome,
-    VmConfig, VmCounters, VmInfo,
+    StoppedVmNetworkMutation, StoppedVmNetworkMutationError, VmConfig, VmCounters, VmInfo,
 };
 use crate::restore_marker::{self, RestoreMarker, RestorePhase};
 
@@ -111,6 +113,9 @@ pub enum MockStandbyHintState {
     HandedOff,
 }
 
+/// One recorded `(nic_id, vm_id, network_id, mac, ip, replace_mac)` attach call.
+pub type NicAttachRequestRecord = (String, String, String, String, String, String);
+
 #[derive(Debug)]
 pub struct MockHostResourceController {
     /// Canonical log of controller invocations in call order.
@@ -187,6 +192,13 @@ pub struct MockHostResourceController {
     /// authority acquire. Re-verifying an already-active grant never increments
     /// this counter.
     pub standby_promote_acquires: Arc<Mutex<usize>>,
+    /// Full address arguments passed to each NIC attach/replace call:
+    /// `(nic_id, vm_id, network_id, mac, ip, replace_mac)`. Lets tests prove
+    /// rollback/replace never forwards empty addressing.
+    pub nic_attach_requests: Arc<Mutex<Vec<NicAttachRequestRecord>>>,
+    /// NIC ids whose tap already exists before attach (replace/replay reuse).
+    /// Attaches for these ids report `tap_created = false`.
+    pub existing_tap_nic_ids: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Default for MockHostResourceController {
@@ -215,6 +227,8 @@ impl Default for MockHostResourceController {
             next_standby_open_authority_error: Arc::new(Mutex::new(None)),
             next_standby_promote_error: Arc::new(Mutex::new(None)),
             standby_promote_acquires: Arc::new(Mutex::new(0)),
+            nic_attach_requests: Arc::new(Mutex::new(Vec::new())),
+            existing_tap_nic_ids: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 }
@@ -222,6 +236,14 @@ impl Default for MockHostResourceController {
 impl MockHostResourceController {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Mark a NIC id as reusing a pre-existing tap on attach/replace.
+    pub fn mark_existing_tap_nic(&self, nic_id: &str) {
+        self.existing_tap_nic_ids
+            .lock()
+            .unwrap()
+            .insert(nic_id.to_string());
     }
 
     /// Inject a failure at the named step (e.g. `"open:2"`).
@@ -302,6 +324,15 @@ impl MockHostResourceController {
                     "attached".to_string()
                 },
             });
+    }
+
+    fn attach_result(&self, nic_id: &str) -> VmNicAttachResult {
+        let tap_created = !self.existing_tap_nic_ids.lock().unwrap().contains(nic_id);
+        VmNicAttachResult {
+            namespace_handle: format!("ns-{nic_id}"),
+            tap_handle: format!("tap-{nic_id}"),
+            tap_created,
+        }
     }
 
     /// Count successes already recorded for `name` and check the fail hook.
@@ -838,15 +869,52 @@ impl HostResourceController for MockHostResourceController {
     async fn attach_vm_nic(
         &self,
         nic_id: &str,
-        _vm_id: &str,
-        _network_id: &str,
-        _mac_address: &str,
-        _ip_address: &str,
+        vm_id: &str,
+        network_id: &str,
+        mac_address: &str,
+        ip_address: &str,
         _operation_id: Option<&str>,
-    ) -> Result<(String, String), ChvError> {
+    ) -> Result<VmNicAttachResult, ChvError> {
         self.begin_step("attach_nic")?;
         self.record("attach_nic", nic_id);
-        Ok((format!("ns-{nic_id}"), format!("tap-{nic_id}")))
+        self.nic_attach_requests.lock().unwrap().push((
+            nic_id.to_string(),
+            vm_id.to_string(),
+            network_id.to_string(),
+            mac_address.to_string(),
+            ip_address.to_string(),
+            String::new(),
+        ));
+        Ok(self.attach_result(nic_id))
+    }
+
+    async fn attach_vm_nic_replacing(
+        &self,
+        nic_id: &str,
+        vm_id: &str,
+        network_id: &str,
+        mac_address: &str,
+        ip_address: &str,
+        replace_mac_address: &str,
+        _operation_id: Option<&str>,
+    ) -> Result<VmNicAttachResult, ChvError> {
+        self.begin_step("attach_nic")?;
+        self.record("attach_nic", nic_id);
+        if !replace_mac_address.trim().is_empty() {
+            self.record(
+                "replace_nic_dhcp",
+                &format!("{nic_id}:{replace_mac_address}->{mac_address}"),
+            );
+        }
+        self.nic_attach_requests.lock().unwrap().push((
+            nic_id.to_string(),
+            vm_id.to_string(),
+            network_id.to_string(),
+            mac_address.to_string(),
+            ip_address.to_string(),
+            replace_mac_address.to_string(),
+        ));
+        Ok(self.attach_result(nic_id))
     }
 
     async fn detach_vm_nic(
@@ -1039,6 +1107,10 @@ pub struct MockCloudHypervisorAdapter {
     /// `stop_vm`/`resume_vm` update it so state-transition tests can assert
     /// the adapter's observed state.
     pub vm_states: Arc<Mutex<HashMap<String, String>>>,
+    /// Per-VM lifecycle locks mirroring the process adapter's `vm_op_lock`.
+    /// Held across stopped-state proof, pre-callback teardown of a tracked
+    /// non-running VMM, and the network mutation callback.
+    pub vm_op_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// VM ids passed to `start_vm`, in call order. Records the attempt even
     /// when an injected `fail_start`/`start_not_found` failure follows, so a
     /// test can pin that a create with requested `Running` actually issued the
@@ -1123,9 +1195,26 @@ pub struct MockCloudHypervisorAdapter {
     /// on use. Models a misbehaving adapter that reports success without
     /// recording the durable `restored_paused` marker contract.
     pub skip_restore_snapshot_fresh_marker: Arc<Mutex<bool>>,
+    /// One-shot pre-callback VMM teardown failure for stopped-VM network
+    /// mutations. Consumed on use; the removed VMM/state are restored before
+    /// the typed failure is returned and the mutation callback never runs.
+    pub next_vmm_teardown_error: Arc<Mutex<Option<ChvError>>>,
 }
 
 impl MockCloudHypervisorAdapter {
+    /// Return the per-VM lifecycle mutex (same keying contract as the real
+    /// process adapter).
+    pub fn vm_op_lock(&self, vm_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .vm_op_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks
+            .entry(vm_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
     /// Arm a one-shot `add_disk` failure (generic `Internal`). Consumed by the
     /// next hot-plug so the attach error-unwind path can be pinned.
     pub fn fail_next_add_disk(&self) {
@@ -1198,6 +1287,13 @@ impl MockCloudHypervisorAdapter {
     /// `restore_snapshot_fresh`. Consumed on use.
     pub fn skip_next_restore_marker_write(&self) {
         *self.skip_restore_snapshot_fresh_marker.lock().unwrap() = true;
+    }
+
+    /// Arm a one-shot pre-callback VMM teardown failure in
+    /// `apply_stopped_vm_network_mutation`. The mock removes then restores the
+    /// VMM/state and returns typed `Failed` without invoking the callback.
+    pub fn fail_next_vmm_teardown_with(&self, error: ChvError) {
+        *self.next_vmm_teardown_error.lock().unwrap() = Some(error);
     }
 
     /// Park the next `send_migration` call after it records the call and fires
@@ -1445,6 +1541,65 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             config.memory_bytes = m;
         }
         Ok(())
+    }
+
+    async fn apply_stopped_vm_network_mutation(
+        &self,
+        vm_id: &str,
+        _operation_id: Option<&str>,
+        mutation: &dyn StoppedVmNetworkMutation,
+    ) -> Result<(), StoppedVmNetworkMutationError> {
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        let state = match self.get_vm_state(vm_id).await {
+            Ok(state) => state,
+            Err(ChvError::NotFound { .. }) => {
+                // Absent VMM is the authoritative stopped state.
+                mutation
+                    .apply()
+                    .await
+                    .map_err(StoppedVmNetworkMutationError::Failed)?;
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(StoppedVmNetworkMutationError::RequiresStoppedVm {
+                    reason: format!(
+                        "cannot prove vm {vm_id} is stopped before network attachment: {error}"
+                    ),
+                });
+            }
+        };
+        match state.to_ascii_lowercase().as_str() {
+            "stopped" | "created" | "shutdown" => {
+                // Mirror the process adapter: every tracked VMM reporting the
+                // stopped vocabulary holds its old loaded config and is
+                // retired BEFORE the callback runs. A teardown failure
+                // restores the VMM/state and fails without side effects; a
+                // callback failure leaves the VMM truthfully retired so a
+                // retry converges through the absent-VMM path.
+                let removed_vm = self.vms.lock().unwrap().remove(vm_id);
+                let removed_state = self.vm_states.lock().unwrap().remove(vm_id);
+                if let Some(error) = self.next_vmm_teardown_error.lock().unwrap().take() {
+                    if let Some(vm) = removed_vm {
+                        self.vms.lock().unwrap().insert(vm_id.to_string(), vm);
+                    }
+                    if let Some(previous_state) = removed_state {
+                        self.vm_states
+                            .lock()
+                            .unwrap()
+                            .insert(vm_id.to_string(), previous_state);
+                    }
+                    return Err(StoppedVmNetworkMutationError::Failed(error));
+                }
+                mutation
+                    .apply()
+                    .await
+                    .map_err(StoppedVmNetworkMutationError::Failed)?;
+                Ok(())
+            }
+            _ => Err(StoppedVmNetworkMutationError::RequiresStoppedVm {
+                reason: format!("vm {vm_id} is in state {state:?}, not a proven stopped state"),
+            }),
+        }
     }
 
     async fn update_vm_compute(

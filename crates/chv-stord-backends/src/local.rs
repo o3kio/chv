@@ -1579,7 +1579,7 @@ impl LocalFileBackend {
     /// anything that is not a single safe component before building such
     /// a path.
     fn require_safe_name(name: &str, field: &str) -> Result<(), ChvError> {
-        if !chv_common::is_safe_id(name) {
+        if !chv_common::is_safe_filesystem_id(name) {
             return Err(ChvError::InvalidArgument {
                 field: field.to_string(),
                 reason: format!("'{name}' is not a safe id (must be a single path component)"),
@@ -4184,7 +4184,7 @@ impl StorageBackend for LocalFileBackend {
         // caller-supplied volume_id. The migration gRPC boundary already
         // validates ids, but the backend never trusts caller input when
         // constructing a path under runtime_dir.
-        if !chv_common::is_safe_id(volume_id) {
+        if !chv_common::is_safe_filesystem_id(volume_id) {
             return Err(ChvError::InvalidArgument {
                 field: "volume_id".to_string(),
                 reason: format!("unsafe volume_id '{volume_id}': must be a single path component"),

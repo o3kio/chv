@@ -1862,6 +1862,270 @@ impl DesiredStateRepository {
         }
         Ok(())
     }
+
+    /// Read one durable desired network attachment row (`vm_nic_desired_state`).
+    pub async fn get_vm_nic(
+        &self,
+        vm_id: &ResourceId,
+        nic_id: &str,
+    ) -> Result<Option<VmNicDesiredStateRow>, StoreError> {
+        let row = sqlx::query_as::<_, VmNicDesiredStateRow>(
+            r#"
+            SELECT nic_id, vm_id, network_id, mac_address, ip_address, nic_model
+            FROM vm_nic_desired_state
+            WHERE vm_id = ? AND nic_id = ?
+            "#,
+        )
+        .bind(vm_id.as_str())
+        .bind(nic_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Read every desired network attachment row for a VM ordered by id.
+    pub async fn list_vm_nics(
+        &self,
+        vm_id: &ResourceId,
+    ) -> Result<Vec<VmNicDesiredStateRow>, StoreError> {
+        let rows = sqlx::query_as::<_, VmNicDesiredStateRow>(
+            r#"
+            SELECT nic_id, vm_id, network_id, mac_address, ip_address, nic_model
+            FROM vm_nic_desired_state
+            WHERE vm_id = ?
+            ORDER BY nic_id
+            "#,
+        )
+        .bind(vm_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Persist one desired network attachment row. The write always runs in a
+    /// `BEGIN IMMEDIATE` transaction so sibling MAC/same-network-IP uniqueness
+    /// validation is serialized with the row upsert (and the database's
+    /// unique indexes are the final guard); `audit` additionally couples the
+    /// outbox enqueue with the NIC write in that same transaction.
+    pub async fn upsert_vm_nic(
+        &self,
+        row: &VmNicDesiredStateRow,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        upsert_vm_nic_on(&mut tx, row).await?;
+        if let Some(audit) = audit {
+            enqueue_adopted_row(&mut tx, audit).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Delete one desired network attachment row (detach). `audit` follows
+    /// [`Self::upsert_vm_nic`].
+    pub async fn delete_vm_nic(
+        &self,
+        vm_id: &ResourceId,
+        nic_id: &str,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<bool, StoreError> {
+        match audit {
+            None => {
+                let mut conn = self.pool.acquire().await?;
+                delete_vm_nic_on(&mut conn, vm_id, nic_id).await
+            }
+            Some(audit) => {
+                let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+                let deleted = delete_vm_nic_on(&mut tx, vm_id, nic_id).await?;
+                enqueue_adopted_row(&mut tx, audit).await?;
+                tx.commit().await?;
+                Ok(deleted)
+            }
+        }
+    }
+}
+
+/// One durable desired network attachment (`vm_nic_desired_state`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
+pub struct VmNicDesiredStateRow {
+    pub nic_id: String,
+    pub vm_id: String,
+    pub network_id: String,
+    pub mac_address: Option<String>,
+    pub ip_address: Option<String>,
+    pub nic_model: String,
+}
+
+async fn upsert_vm_nic_on(
+    conn: &mut sqlx::SqliteConnection,
+    row: &VmNicDesiredStateRow,
+) -> Result<(), StoreError> {
+    let existing_owner: Option<String> =
+        sqlx::query_scalar("SELECT vm_id FROM vm_nic_desired_state WHERE nic_id = ?")
+            .bind(&row.nic_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if existing_owner
+        .as_deref()
+        .is_some_and(|owner| owner != row.vm_id)
+    {
+        return Err(StoreError::Conflict {
+            entity: "vm_nic",
+            id: row.nic_id.clone(),
+            reason: format!(
+                "network attachment id already belongs to vm {}",
+                existing_owner.as_deref().unwrap_or("")
+            ),
+        });
+    }
+    // Serialized sibling validation: the surrounding `BEGIN IMMEDIATE`
+    // transaction guarantees the check and write are atomic against
+    // concurrent attach/replace admissions. The attachment being written is
+    // excluded so same-attachment replay and same-MAC/IP replacement remain
+    // valid.
+    if let Some(mac) = row
+        .mac_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|mac| !mac.is_empty())
+    {
+        let conflict: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT nic_id FROM vm_nic_desired_state
+            WHERE vm_id = ?
+              AND nic_id != ?
+              AND mac_address IS NOT NULL
+              AND trim(mac_address) != ''
+              AND lower(trim(mac_address)) = lower(?)
+            LIMIT 1
+            "#,
+        )
+        .bind(&row.vm_id)
+        .bind(&row.nic_id)
+        .bind(mac)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(other_nic) = conflict {
+            return Err(StoreError::Conflict {
+                entity: "vm_nic",
+                id: row.nic_id.clone(),
+                reason: format!(
+                    "MAC address {mac} is already used by network attachment '{other_nic}' on vm {}",
+                    row.vm_id
+                ),
+            });
+        }
+    }
+    if let Some(ip) = row
+        .ip_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|ip| !ip.is_empty())
+    {
+        let conflict: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT nic_id FROM vm_nic_desired_state
+            WHERE vm_id = ?
+              AND nic_id != ?
+              AND network_id = ?
+              AND ip_address IS NOT NULL
+              AND trim(ip_address) != ''
+              AND trim(ip_address) = ?
+            LIMIT 1
+            "#,
+        )
+        .bind(&row.vm_id)
+        .bind(&row.nic_id)
+        .bind(&row.network_id)
+        .bind(ip)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(other_nic) = conflict {
+            return Err(StoreError::Conflict {
+                entity: "vm_nic",
+                id: row.nic_id.clone(),
+                reason: format!(
+                    "IP address {ip} on network {} is already used by network attachment '{other_nic}' on vm {}",
+                    row.network_id, row.vm_id
+                ),
+            });
+        }
+    }
+    sqlx::query(
+        r#"
+        INSERT INTO vm_nic_desired_state (
+            nic_id, vm_id, network_id, mac_address, ip_address, nic_model,
+            created_at, updated_at
+        )
+        VALUES (
+            ?, ?, ?, ?, ?, ?,
+            strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+            strftime('%Y-%m-%dT%H:%M:%SZ','now')
+        )
+        ON CONFLICT (nic_id) DO UPDATE SET
+            vm_id = EXCLUDED.vm_id,
+            network_id = EXCLUDED.network_id,
+            mac_address = EXCLUDED.mac_address,
+            ip_address = EXCLUDED.ip_address,
+            nic_model = EXCLUDED.nic_model,
+            updated_at = EXCLUDED.updated_at
+        "#,
+    )
+    .bind(&row.nic_id)
+    .bind(&row.vm_id)
+    .bind(&row.network_id)
+    .bind(&row.mac_address)
+    .bind(&row.ip_address)
+    .bind(&row.nic_model)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| match &e {
+        sqlx::Error::Database(db_err) if db_err.is_foreign_key_violation() => {
+            StoreError::NotFound {
+                entity: "vm_or_network",
+                id: format!("{}:{}", row.vm_id, row.network_id),
+            }
+        }
+        sqlx::Error::Database(db_err) if db_err.is_unique_violation() => {
+            let message = db_err.message().to_ascii_lowercase();
+            let reason = if message.contains("mac") {
+                format!(
+                    "MAC address {} is already used by another network attachment on vm {}",
+                    row.mac_address.as_deref().unwrap_or("").trim(),
+                    row.vm_id
+                )
+            } else if message.contains("ip") || message.contains("network") {
+                format!(
+                    "IP address {} on network {} is already used by another network attachment on vm {}",
+                    row.ip_address.as_deref().unwrap_or("").trim(),
+                    row.network_id,
+                    row.vm_id
+                )
+            } else {
+                "duplicate network attachment addressing on vm".to_string()
+            };
+            StoreError::Conflict {
+                entity: "vm_nic",
+                id: row.nic_id.clone(),
+                reason,
+            }
+        }
+        _ => StoreError::from(e),
+    })?;
+    Ok(())
+}
+
+async fn delete_vm_nic_on(
+    conn: &mut sqlx::SqliteConnection,
+    vm_id: &ResourceId,
+    nic_id: &str,
+) -> Result<bool, StoreError> {
+    let result = sqlx::query("DELETE FROM vm_nic_desired_state WHERE vm_id = ? AND nic_id = ?")
+        .bind(vm_id.as_str())
+        .bind(nic_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 #[derive(Clone)]

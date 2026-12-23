@@ -24,6 +24,10 @@ export type VmDetailModel = {
 		observed_power_state?: string | null;
 		/** #799: where `power_state` came from. */
 		power_state_source?: 'observed' | 'authority' | 'desired' | 'unknown';
+		/** Raw node runtime status used by stopped-VM admission fallback. */
+		runtime_status?: string | null;
+		/** Raw explicit observed power used by stopped-VM admission. */
+		explicit_observed_power_state?: string | null;
 		health: string;
 		cpu: string;
 		memory: string;
@@ -185,6 +189,8 @@ export function buildDetailModel(
 				desired_power_state: '',
 				observed_power_state: null,
 				power_state_source: 'unknown',
+				runtime_status: null,
+				explicit_observed_power_state: null,
 				health: '',
 				cpu: '',
 				memory: '',
@@ -209,6 +215,8 @@ export function buildDetailModel(
 			desired_generation: summary.desired_generation,
 			observed_power_state: summary.observed_power_state,
 			power_state_source: summary.power_state_source,
+			runtime_status: summary.runtime_status,
+			explicit_observed_power_state: summary.explicit_observed_power_state,
 			health: summary.health,
 			cpu: summary.cpu,
 			memory: summary.memory,

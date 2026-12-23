@@ -25,6 +25,7 @@ mod netbox_projection_worker;
 // module (ADR-024's compile-time half of the plain-HTTP double gate).
 #[cfg(feature = "netbox-demo")]
 pub mod netbox_demo;
+mod network_attachment;
 mod node_client;
 mod node_client_pool;
 pub mod node_endpoint;

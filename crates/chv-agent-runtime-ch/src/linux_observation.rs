@@ -429,13 +429,7 @@ fn read_at(parent: RawFd, name: &CStr, max: usize) -> Result<Vec<u8>, LinuxObser
 }
 
 fn safe_component(value: &str) -> Result<CString, LinuxObservationError> {
-    if value.is_empty()
-        || value == "."
-        || value == ".."
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
+    if !chv_common::is_safe_id(value) {
         return Err(LinuxObservationError::UnsafePath);
     }
     CString::new(value).map_err(|_| LinuxObservationError::UnsafePath)

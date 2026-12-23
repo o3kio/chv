@@ -206,7 +206,7 @@ fn vm_tap_lands_untagged_on_the_deterministic_bridge_and_never_moves() {
     );
 
     block_on(executor.ensure_topology(&topology)).expect("ensure tagged access topology");
-    let (_, tap) = block_on(executor.attach_vm_nic(
+    let tap = block_on(executor.attach_vm_nic(
         &network_id,
         &format!("{network_id}-nic"),
         &network_id,
@@ -214,8 +214,10 @@ fn vm_tap_lands_untagged_on_the_deterministic_bridge_and_never_moves() {
         Some(9000),
         "02:00:00:00:00:2a",
         "10.99.0.10",
+        "",
     ))
-    .expect("attach nic");
+    .expect("attach nic")
+    .tap_handle;
     fixture.links.push(tap.clone());
 
     let tap_detail = ip(&["-d", "link", "show", &tap]);
@@ -243,6 +245,7 @@ fn vm_tap_lands_untagged_on_the_deterministic_bridge_and_never_moves() {
         Some(9000),
         "02:00:00:00:00:2a",
         "10.99.0.10",
+        "",
     ))
     .expect_err("a tap must never move to a second bridge");
     assert!(

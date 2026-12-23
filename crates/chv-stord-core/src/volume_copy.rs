@@ -393,13 +393,13 @@ pub(crate) async fn start_copy<B: StorageBackend>(
     let volume_id = request.volume_id;
     let copy_id = request.copy_id;
 
-    if !chv_common::is_safe_id(&volume_id) {
+    if !chv_common::is_safe_filesystem_id(&volume_id) {
         return Err(ChvError::InvalidArgument {
             field: "volume_id".to_string(),
             reason: format!("'{volume_id}' is not a safe id (must be a single path component)"),
         });
     }
-    if !chv_common::is_safe_id(&copy_id) {
+    if !chv_common::is_safe_filesystem_id(&copy_id) {
         return Err(ChvError::InvalidArgument {
             field: "copy_id".to_string(),
             reason: format!("'{copy_id}' is not a safe id (must be a single path component)"),
@@ -1177,7 +1177,7 @@ async fn recover_missing_task_commit<B: StorageBackend>(
     temp_locator: &str,
     expected_digest: &str,
 ) -> Result<PathBuf, ChvError> {
-    if !chv_common::is_safe_id(volume_id) {
+    if !chv_common::is_safe_filesystem_id(volume_id) {
         return Err(ChvError::InvalidArgument {
             field: "volume_id".to_string(),
             reason: format!("'{volume_id}' is not a safe volume id"),

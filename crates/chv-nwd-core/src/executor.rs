@@ -5,11 +5,11 @@ use dashmap::DashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
+use crate::dhcp::{DhcpAttachUndo, DhcpStore};
 use crate::exposure_store::{ExposureStore, StoredExposure, StoredExposures};
 use crate::fabric::{AppliedFabric, FabricHandle, FabricIdentity};
 
@@ -58,6 +58,55 @@ pub struct TopologyApplyResult {
     /// A device that already existed (operator-created) is reused but never
     /// marked owned, so teardown preserves it (ADR-032 §5.6).
     pub vlan_device_owned: bool,
+}
+
+/// Prior link state of a pre-existing tap, captured before attach mutates it
+/// so a failed attach or handler-side rollback (eBPF/policy failure) can
+/// restore the old port instead of deleting it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TapLinkState {
+    pub master: Option<String>,
+    pub mtu: Option<u32>,
+    pub is_up: bool,
+}
+
+/// One restore step computed from a FRESH `ip -d -o link show` snapshot.
+/// Re-reading after every modifying command avoids applying MTU/link-state
+/// decisions against a pre-master-change snapshot (for example when enslaving
+/// a tap resets its MTU or administrative state).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TapRestoreAction {
+    Master(Option<String>),
+    Mtu(u32),
+    Up(bool),
+}
+
+/// Successful NIC attach plus everything needed to compensate it if a later
+/// step of the overall attach (eBPF load, policy refresh) fails. Fresh taps
+/// are deleted on rollback; reused taps are restored (never deleted), and the
+/// DHCP reservation transaction is reverted in both cases.
+#[derive(Debug, Clone)]
+pub struct AttachVmNicOutcome {
+    pub namespace_handle: String,
+    pub tap_handle: String,
+    pub tap_created: bool,
+    pub prior_tap: Option<TapLinkState>,
+    pub dhcp_undo: Option<DhcpAttachUndo>,
+}
+
+impl AttachVmNicOutcome {
+    /// Outcome for executors/test doubles that create a fresh tap and have no
+    /// tap/bridge/MTU or DHCP state to compensate. Handler rollback falls back
+    /// to `detach_vm_nic` for these outcomes.
+    pub fn simple(namespace_handle: impl Into<String>, tap_handle: impl Into<String>) -> Self {
+        Self {
+            namespace_handle: namespace_handle.into(),
+            tap_handle: tap_handle.into(),
+            tap_created: true,
+            prior_tap: None,
+            dhcp_undo: None,
+        }
+    }
 }
 
 /// Overlay status as observed by the stretched-L2 fabric path (ADR-021).
@@ -150,13 +199,30 @@ pub trait NetworkExecutor: Send + Sync + 'static {
         tenant_mtu: Option<u32>,
         mac_address: &str,
         ip_address: &str,
-    ) -> Result<(String, String), ChvError>;
+        replace_mac_address: &str,
+    ) -> Result<AttachVmNicOutcome, ChvError>;
 
     async fn detach_vm_nic(
         &self,
         nic_id: &str,
         ownership: chv_common::AttachmentOwnership,
     ) -> Result<(), ChvError>;
+
+    /// Undo a successful [`Self::attach_vm_nic`] after a later handler step
+    /// fails. The default preserves the old detach behavior for simple
+    /// executors; [`LinuxExecutor`] overrides it to restore a reused tap and
+    /// revert the DHCP transaction.
+    async fn rollback_attach_vm_nic(
+        &self,
+        nic_id: &str,
+        outcome: &AttachVmNicOutcome,
+        ownership: chv_common::AttachmentOwnership,
+    ) -> Result<(), ChvError> {
+        if outcome.tap_created {
+            self.detach_vm_nic(nic_id, ownership).await?;
+        }
+        Ok(())
+    }
 
     async fn set_firewall_policy(
         &self,
@@ -337,6 +403,8 @@ pub struct LinuxExecutor {
     /// Durable exposure journal. `None` in unit tests and any composition that
     /// has not opted in; the production daemon always wires it.
     exposure_store: Option<Arc<ExposureStore>>,
+    /// Per-network serialized DHCP hosts-file state (persistent reservations).
+    dhcp: DhcpStore,
 }
 
 /// Owned-argument helper for command sequences held as `Vec<String>`.
@@ -352,7 +420,19 @@ impl LinuxExecutor {
             nft_lock: Arc::new(Mutex::new(())),
             exposures: Arc::new(DashMap::new()),
             exposure_store: None,
+            dhcp: DhcpStore::default(),
         }
+    }
+
+    /// Point DHCP persistence at an explicit state/runtime directory (tests
+    /// share the same store with the nwd handler).
+    pub fn with_dhcp_store(mut self, store: DhcpStore) -> Self {
+        self.dhcp = store;
+        self
+    }
+
+    pub fn dhcp_store(&self) -> DhcpStore {
+        self.dhcp.clone()
     }
 
     /// Opt into the durable exposure journal. Production wiring calls this once
@@ -1138,24 +1218,94 @@ impl LinuxExecutor {
         Ok(())
     }
 
+    /// Combine the original attach failure with a compensation failure so the
+    /// caller sees BOTH causes instead of losing the rollback failure to a
+    /// log line. Common typed variants keep their error code by appending the
+    /// rollback context to their reason/id; anything else falls back to an
+    /// `Internal` message that still contains both errors.
+    pub(crate) fn attach_failure_with_rollback(
+        original: ChvError,
+        rollback: &ChvError,
+    ) -> ChvError {
+        let suffix = format!("; rollback also failed: {rollback}");
+        match original {
+            ChvError::BadRequest { reason } => ChvError::BadRequest {
+                reason: format!("{reason}{suffix}"),
+            },
+            ChvError::InvalidArgument { field, reason } => ChvError::InvalidArgument {
+                field,
+                reason: format!("{reason}{suffix}"),
+            },
+            ChvError::AlreadyExists { resource, id } => ChvError::AlreadyExists {
+                resource,
+                id: format!("{id}{suffix}"),
+            },
+            ChvError::Conflict { resource, id } => ChvError::Conflict {
+                resource,
+                id: format!("{id}{suffix}"),
+            },
+            ChvError::Precondition { code, reason } => ChvError::Precondition {
+                code,
+                reason: format!("{reason}{suffix}"),
+            },
+            ChvError::NetworkUnavailable { resource, reason } => ChvError::NetworkUnavailable {
+                resource,
+                reason: format!("{reason}{suffix}"),
+            },
+            ChvError::Internal { reason } => ChvError::Internal {
+                reason: format!("{reason}{suffix}"),
+            },
+            other => ChvError::Internal {
+                reason: format!("{other}{suffix}"),
+            },
+        }
+    }
+
+    /// Validate optional attach-time addressing at the nwd boundary using the
+    /// shared canonical MAC/IPv4 helpers. Empty strings keep their documented
+    /// legacy no-op meaning; any non-empty value must already be canonical
+    /// (MACs may uppercase and normalize, surrounding whitespace is rejected).
+    pub(crate) fn validate_attach_nic_fields(
+        mac_address: &str,
+        ip_address: &str,
+        replace_mac_address: &str,
+    ) -> Result<(), ChvError> {
+        if !mac_address.is_empty() {
+            chv_common::canonical_mac_address(mac_address).map_err(|reason| {
+                ChvError::InvalidArgument {
+                    field: "mac_address".to_string(),
+                    reason,
+                }
+            })?;
+        }
+        if !ip_address.is_empty() {
+            chv_common::parse_canonical_ipv4_address(ip_address).map_err(|reason| {
+                ChvError::InvalidArgument {
+                    field: "ip_address".to_string(),
+                    reason,
+                }
+            })?;
+        }
+        if !replace_mac_address.is_empty() {
+            chv_common::canonical_mac_address(replace_mac_address).map_err(|reason| {
+                ChvError::InvalidArgument {
+                    field: "replace_mac_address".to_string(),
+                    reason,
+                }
+            })?;
+        }
+        Ok(())
+    }
+
     fn sanitize_id(id: &str) -> Result<String, ChvError> {
-        if id.is_empty() {
-            return Err(ChvError::InvalidArgument {
-                field: "id".to_string(),
-                reason: "id must not be empty".to_string(),
-            });
-        }
-        if id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
-        {
-            Ok(id.to_string())
-        } else {
-            Err(ChvError::InvalidArgument {
-                field: "id".to_string(),
-                reason: format!("id contains invalid characters: {}", id),
-            })
-        }
+        // Delegate to the canonical safe-id contract shared across Core,
+        // agent, control plane, and nwd: non-empty, <=128 ASCII bytes,
+        // [A-Za-z0-9._-], never `.` or any `..` substring.
+        chv_common::validate_safe_id(id).map_err(|reason| ChvError::InvalidArgument {
+            field: "id".to_string(),
+            reason: format!("id {id:?} {reason}"),
+        })?;
+        Ok(id.to_string())
     }
 
     fn sanitized_nft_table(network_id: &str) -> Result<String, ChvError> {
@@ -1330,46 +1480,35 @@ impl LinuxExecutor {
         }
     }
 
-    async fn is_dnsmasq_running(pid_path: &std::path::Path) -> bool {
-        match Self::read_pid_file(pid_path).await {
-            Some(pid) => Self::process_alive(pid).await,
-            None => false,
-        }
+    #[cfg(test)]
+    fn dnsmasq_args(
+        conf_path: &std::path::Path,
+        pid_path: &std::path::Path,
+        lease_path: &std::path::Path,
+    ) -> [String; 3] {
+        [
+            format!("--conf-file={}", conf_path.display()),
+            format!("--pid-file={}", pid_path.display()),
+            // dnsmasq's default lease path (/var/lib/misc) is outside the
+            // nwd sandbox's writable roots; without this the daemon exits
+            // with "cannot open or create lease file: Permission denied"
+            // and DHCP is dead (rc.6 blocker B4).
+            format!("--dhcp-leasefile={}", lease_path.display()),
+        ]
     }
 
     async fn start_dnsmasq(
+        &self,
         network_id: &str,
         bridge_name: &str,
         cidr: &str,
         gateway_ip: &str,
         tenant_mtu: Option<u32>,
     ) -> Result<(), ChvError> {
-        let runtime_dir = PathBuf::from("/run/chv/nwd");
-        let _ = tokio::fs::create_dir_all(&runtime_dir).await;
-
-        let conf_path = runtime_dir.join(format!("dnsmasq-{}.conf", network_id));
         // Persistent (B9 follow-up): the reservations must survive the
         // RuntimeDirectory wipe on an nwd restart, or a restart silently
         // un-reserves the Core-assigned guest address.
-        let hosts_path = crate::dhcp::hosts_path(network_id);
-        let pid_path = runtime_dir.join(format!("dnsmasq-{}.pid", network_id));
-        let lease_path = runtime_dir.join(format!("dnsmasq-{}.leases", network_id));
-
-        if Self::is_dnsmasq_running(&pid_path).await {
-            return Ok(());
-        }
-
-        // Create the hostsfile only when absent: a restart must restore the
-        // reservations recorded by `add_dhcp_host`, not truncate them.
-        if tokio::fs::metadata(&hosts_path).await.is_err() {
-            crate::dhcp::ensure_state_dir().await?;
-            tokio::fs::write(&hosts_path, "")
-                .await
-                .map_err(|e| ChvError::Io {
-                    path: hosts_path.to_string_lossy().to_string(),
-                    source: e,
-                })?;
-        }
+        let hosts_path = self.dhcp.hosts_path(network_id);
 
         let (range_start, range_end, netmask) = Self::derive_dhcp_range(cidr)?;
 
@@ -1391,48 +1530,12 @@ impl LinuxExecutor {
             mtu_option,
             hosts_path.display()
         );
-        tokio::fs::write(&conf_path, config)
+        // Serialize with DHCP/DNS scope + hosts mutations under the shared
+        // per-network guard, write config atomically, and roll back conf/hosts
+        // if dnsmasq fails to start.
+        self.dhcp
+            .start_dnsmasq_with_config(network_id, &config)
             .await
-            .map_err(|e| ChvError::Io {
-                path: conf_path.to_string_lossy().to_string(),
-                source: e,
-            })?;
-
-        let dnsmasq_args = Self::dnsmasq_args(&conf_path, &pid_path, &lease_path);
-        let out = Command::new("dnsmasq")
-            .args(dnsmasq_args)
-            .output()
-            .await
-            .map_err(|e| ChvError::Io {
-                path: "dnsmasq".to_string(),
-                source: e,
-            })?;
-
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(ChvError::NetworkUnavailable {
-                resource: "dnsmasq".to_string(),
-                reason: format!("dnsmasq failed: {}", stderr),
-            });
-        }
-
-        Ok(())
-    }
-
-    fn dnsmasq_args(
-        conf_path: &std::path::Path,
-        pid_path: &std::path::Path,
-        lease_path: &std::path::Path,
-    ) -> [String; 3] {
-        [
-            format!("--conf-file={}", conf_path.display()),
-            format!("--pid-file={}", pid_path.display()),
-            // dnsmasq's default lease path (/var/lib/misc) is outside the
-            // nwd sandbox's writable roots; without this the daemon exits
-            // with "cannot open or create lease file: Permission denied"
-            // and DHCP is dead (rc.6 blocker B4).
-            format!("--dhcp-leasefile={}", lease_path.display()),
-        ]
     }
 
     async fn signal_by_pid_file(pid_path: &std::path::Path, signal: &str) {
@@ -1445,11 +1548,10 @@ impl LinuxExecutor {
             .await;
     }
 
-    async fn stop_dnsmasq(network_id: &str) {
-        let runtime_dir = PathBuf::from("/run/chv/nwd");
-        let pid_path = runtime_dir.join(format!("dnsmasq-{}.pid", network_id));
-        let conf_path = runtime_dir.join(format!("dnsmasq-{}.conf", network_id));
-        let lease_path = runtime_dir.join(format!("dnsmasq-{}.leases", network_id));
+    async fn stop_dnsmasq(&self, network_id: &str) {
+        let pid_path = self.dhcp.pid_path(network_id);
+        let conf_path = self.dhcp.conf_path(network_id);
+        let lease_path = self.dhcp.lease_path(network_id);
 
         // SIGTERM, then a bounded wait for the process to actually exit
         // before the pid file is removed (m8 race): dnsmasq uses
@@ -1496,41 +1598,38 @@ impl LinuxExecutor {
         let _ = tokio::fs::remove_file(&lease_path).await;
     }
 
-    async fn add_dhcp_host(network_id: &str, mac_address: &str, ip_address: &str) {
-        let hosts_path = crate::dhcp::hosts_path(network_id);
-        let pid_path = std::path::PathBuf::from(format!("/run/chv/nwd/dnsmasq-{}.pid", network_id));
-
-        let _ = crate::dhcp::ensure_state_dir().await;
-        let content = tokio::fs::read_to_string(&hosts_path)
-            .await
-            .unwrap_or_default();
-        let entry = format!("{},{}\n", mac_address, ip_address);
-
-        if !content.contains(mac_address) {
-            match tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&hosts_path)
-                .await
-            {
-                Ok(mut file) => {
-                    let _ = file.write_all(entry.as_bytes()).await;
-                }
-                Err(e) => {
-                    // The reservation is not applied for the running
-                    // dnsmasq either; say so instead of silently serving a
-                    // pool address.
-                    tracing::warn!(
-                        network_id = %network_id,
-                        path = %hosts_path.display(),
-                        error = %e,
-                        "failed to persist DHCP host reservation"
-                    );
-                }
-            }
+    async fn add_dhcp_host(
+        &self,
+        network_id: &str,
+        mac_address: &str,
+        ip_address: &str,
+        replace_mac_address: &str,
+    ) -> Result<DhcpAttachUndo, ChvError> {
+        let mac_address = mac_address.trim();
+        let ip_address = ip_address.trim();
+        if mac_address.is_empty() || ip_address.is_empty() {
+            // Defense in depth: never turn a missing MAC/IP into a malformed
+            // `,` / `mac,` dnsmasq hosts line (the BFF/runtime validate
+            // non-empty addressing before calling nwd).
+            tracing::warn!(
+                network_id = %network_id,
+                "skipping DHCP host reservation with empty MAC or IP address"
+            );
         }
-
-        Self::signal_by_pid_file(&pid_path, "-HUP").await;
+        // Same-port replace: release the previous MAC reservation (if it
+        // differs) and upsert the new MAC/IP. Same-MAC new-IP updates the
+        // existing reservation in place. Errors propagate so the attach
+        // aborts and rolls back instead of silently serving a pool address.
+        self.dhcp
+            .attach_host(network_id, mac_address, ip_address, replace_mac_address)
+            .await
+            .inspect_err(|e| {
+                tracing::warn!(
+                    network_id = %network_id,
+                    error = %e,
+                    "failed to persist DHCP host reservation"
+                );
+            })
     }
 
     /// Validate the protocol interpolated into nft argv. Shared by the
@@ -1689,6 +1788,121 @@ impl LinuxExecutor {
             .await?;
         }
         Ok(())
+    }
+    pub(crate) fn parse_ip_link_is_up(detail: &str) -> bool {
+        let Some(header) = detail.lines().next() else {
+            return false;
+        };
+        let Some((_, rest)) = header.split_once('<') else {
+            return false;
+        };
+        let Some((flags, _)) = rest.split_once('>') else {
+            return false;
+        };
+        flags.split(',').any(|flag| flag.trim() == "UP")
+    }
+
+    async fn snapshot_tap_state(name: &str) -> Result<TapLinkState, ChvError> {
+        let detail = Self::link_detail(name).await?;
+        Ok(TapLinkState {
+            master: Self::parse_ip_link_master(&detail).map(str::to_string),
+            mtu: Self::parse_ip_link_mtu(&detail),
+            is_up: Self::parse_ip_link_is_up(&detail),
+        })
+    }
+
+    fn next_tap_restore_action(detail: &str, prior: &TapLinkState) -> Option<TapRestoreAction> {
+        if Self::parse_ip_link_master(detail) != prior.master.as_deref() {
+            return Some(TapRestoreAction::Master(prior.master.clone()));
+        }
+        if let Some(mtu) = prior.mtu {
+            if Self::parse_ip_link_mtu(detail) != Some(mtu) {
+                return Some(TapRestoreAction::Mtu(mtu));
+            }
+        }
+        if Self::parse_ip_link_is_up(detail) != prior.is_up {
+            return Some(TapRestoreAction::Up(prior.is_up));
+        }
+        None
+    }
+
+    async fn restore_tap_state(&self, name: &str, prior: &TapLinkState) -> Result<(), ChvError> {
+        // Re-read link state before EACH conditional restore: a master change
+        // can alter MTU/up state, so decisions must not use the initial
+        // snapshot taken before any command ran.
+        loop {
+            let detail = Self::link_detail(name).await?;
+            let Some(action) = Self::next_tap_restore_action(&detail, prior) else {
+                break;
+            };
+            match action {
+                TapRestoreAction::Master(Some(master)) => {
+                    Self::run_ip(&["link", "set", "dev", name, "master", &master]).await?
+                }
+                TapRestoreAction::Master(None) => {
+                    Self::run_ip(&["link", "set", "dev", name, "nomaster"]).await?
+                }
+                TapRestoreAction::Mtu(mtu) => {
+                    let mtu = mtu.to_string();
+                    Self::run_ip(&["link", "set", "dev", name, "mtu", &mtu]).await?
+                }
+                TapRestoreAction::Up(is_up) => {
+                    let state = if is_up { "up" } else { "down" };
+                    Self::run_ip(&["link", "set", "dev", name, state]).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Best-effort compensation for a failed NIC attach (either inside
+    /// `attach_vm_nic` or later after an eBPF/policy failure): delete a tap
+    /// this attach created, restore a pre-existing tap's old master/MTU/link
+    /// state (never delete it), and revert the DHCP reservation transaction.
+    async fn compensate_attach(
+        &self,
+        tap_name: &str,
+        tap_created: bool,
+        prior_tap: Option<&TapLinkState>,
+        dhcp_undo: Option<&DhcpAttachUndo>,
+    ) -> Result<(), ChvError> {
+        let mut errors = Vec::new();
+        if tap_created {
+            match Command::new("ip")
+                .args(["tuntap", "del", "dev", tap_name, "mode", "tap"])
+                .output()
+                .await
+            {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if !(stderr.contains("cannot find device") || stderr.contains("No such device"))
+                    {
+                        errors.push(format!(
+                            "delete created tap {tap_name} failed: {}",
+                            stderr.trim()
+                        ));
+                    }
+                }
+                Err(e) => errors.push(format!("ip tuntap del dev {tap_name} failed: {e}")),
+            }
+        } else if let Some(prior) = prior_tap {
+            if let Err(e) = self.restore_tap_state(tap_name, prior).await {
+                errors.push(format!("restore prior tap {tap_name} state failed: {e}"));
+            }
+        }
+        if let Some(undo) = dhcp_undo {
+            if let Err(e) = self.dhcp.revert_attach_host(undo).await {
+                errors.push(format!("revert DHCP host reservation failed: {e}"));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(ChvError::Internal {
+                reason: errors.join("; "),
+            })
+        }
     }
 }
 
@@ -1906,7 +2120,7 @@ impl NetworkExecutor for LinuxExecutor {
         // cluster network must never get a CHV dnsmasq child (ADR-032 §5):
         // two hosts on one L2 would hand out conflicting leases.
         if owns_gateway && !spec.subnet_cidr.is_empty() && !spec.gateway_ip.is_empty() {
-            Self::start_dnsmasq(
+            self.start_dnsmasq(
                 &spec.network_id,
                 &spec.bridge_name,
                 &spec.subnet_cidr,
@@ -1919,7 +2133,7 @@ impl NetworkExecutor for LinuxExecutor {
             // stop a CHV dnsmasq left over from the previous intent: leaving
             // it running would keep handing out leases on a shared L2.
             // Idempotent when nothing is running.
-            Self::stop_dnsmasq(&spec.network_id).await;
+            self.stop_dnsmasq(&spec.network_id).await;
         }
 
         // Namespace
@@ -1992,12 +2206,12 @@ impl NetworkExecutor for LinuxExecutor {
             }
         }
 
-        Self::stop_dnsmasq(network_id).await;
+        self.stop_dnsmasq(network_id).await;
         // Topology teardown also drops the persisted DHCP reservations; a
         // re-created network must not inherit the old MAC→IP map. A failed
         // unlink leaves durable residue, so the delete fails closed and the
         // idempotent retry clears it (the journal entry is still present).
-        crate::dhcp::remove_hosts(network_id).await?;
+        self.dhcp.remove_hosts(network_id).await?;
 
         if Self::namespace_exists(&state.namespace_name).await {
             if let Err(e) = Self::run_ip(&["netns", "del", &state.namespace_name]).await {
@@ -2087,10 +2301,10 @@ impl NetworkExecutor for LinuxExecutor {
             "deleting topology by derived names (no in-memory state row)"
         );
 
-        Self::stop_dnsmasq(network_id).await;
+        self.stop_dnsmasq(network_id).await;
         // Derived-names teardown is warn-only by contract (no state row is
         // evidence about what exists), but residue stays visible.
-        if let Err(e) = crate::dhcp::remove_hosts(network_id).await {
+        if let Err(e) = self.dhcp.remove_hosts(network_id).await {
             warn!(
                 network_id,
                 error = %e,
@@ -2239,39 +2453,96 @@ impl NetworkExecutor for LinuxExecutor {
         tenant_mtu: Option<u32>,
         mac_address: &str,
         ip_address: &str,
-    ) -> Result<(String, String), ChvError> {
+        replace_mac_address: &str,
+    ) -> Result<AttachVmNicOutcome, ChvError> {
+        Self::validate_attach_nic_fields(mac_address, ip_address, replace_mac_address)?;
         let tap_name = Self::tap_name_for_nic(nic_id);
 
-        // Check if tap already exists; if so, just ensure it's on the right bridge and up.
-        let tap_exists = Command::new("ip")
-            .args(["link", "show", "dev", &tap_name])
-            .output()
-            .await
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        // Track whether this attach created the tap or reused an existing
+        // same-port tap (replace). A reused tap is never deleted on rollback;
+        // its previous bridge/MTU/link state is restored instead.
+        let tap_exists = Self::link_exists(&tap_name).await;
+        let prior_tap = if tap_exists {
+            Some(Self::snapshot_tap_state(&tap_name).await?)
+        } else {
+            None
+        };
+        let mut created_tap = false;
+        let mut dhcp_undo: Option<DhcpAttachUndo> = None;
 
-        if !tap_exists {
-            Self::run_ip(&["tuntap", "add", "dev", &tap_name, "mode", "tap"]).await?;
-        }
-        // Fail closed when an existing tap is enslaved to a different bridge:
-        // silently reparenting would attach the guest to another network's L2.
-        Self::enslave_exclusively(&tap_name, bridge_name).await?;
-        Self::run_ip(&["link", "set", "dev", &tap_name, "up"]).await?;
-
-        // Fabric-backed topologies carry the tenant MTU onto the TAP so
-        // guest frames fit the WireGuard+VXLAN overhead (ADR-021 §3).
-        if let Some(mtu) = tenant_mtu {
-            if mtu > 0 {
-                let mtu_str = mtu.to_string();
-                Self::run_ip(&["link", "set", "dev", &tap_name, "mtu", &mtu_str]).await?;
+        let attach_result: Result<(), ChvError> = async {
+            if !tap_exists {
+                Self::run_ip(&["tuntap", "add", "dev", &tap_name, "mode", "tap"]).await?;
+                created_tap = true;
             }
-        }
+            // Fail closed when an existing tap is enslaved to a different bridge:
+            // silently reparenting would attach the guest to another network's L2.
+            Self::enslave_exclusively(&tap_name, bridge_name).await?;
+            Self::run_ip(&["link", "set", "dev", &tap_name, "up"]).await?;
 
-        Self::add_dhcp_host(network_id, mac_address, ip_address).await;
+            // Fabric-backed topologies carry the tenant MTU onto the TAP so
+            // guest frames fit the WireGuard+VXLAN overhead (ADR-021 §3).
+            if let Some(mtu) = tenant_mtu {
+                if mtu > 0 {
+                    let mtu_str = mtu.to_string();
+                    Self::run_ip(&["link", "set", "dev", &tap_name, "mtu", &mtu_str]).await?;
+                }
+            }
+
+            dhcp_undo = Some(
+                self.add_dhcp_host(network_id, mac_address, ip_address, replace_mac_address)
+                    .await?,
+            );
+            Ok(())
+        }
+        .await;
+
+        if let Err(error) = attach_result {
+            if let Err(rollback_error) = self
+                .compensate_attach(
+                    &tap_name,
+                    created_tap,
+                    prior_tap.as_ref(),
+                    dhcp_undo.as_ref(),
+                )
+                .await
+            {
+                tracing::error!(
+                    network_id = %network_id,
+                    nic_id = %nic_id,
+                    tap = %tap_name,
+                    error = %rollback_error,
+                    "failed to compensate partially attached VM NIC"
+                );
+                return Err(Self::attach_failure_with_rollback(error, &rollback_error));
+            }
+            return Err(error);
+        }
 
         info!(network_id = %network_id, nic_id = %nic_id, tap = %tap_name, "attached VM NIC");
 
-        Ok((format!("ns-{}", network_id), tap_name))
+        Ok(AttachVmNicOutcome {
+            namespace_handle: format!("ns-{}", network_id),
+            tap_handle: tap_name,
+            tap_created: created_tap,
+            prior_tap,
+            dhcp_undo,
+        })
+    }
+
+    async fn rollback_attach_vm_nic(
+        &self,
+        _nic_id: &str,
+        outcome: &AttachVmNicOutcome,
+        _ownership: chv_common::AttachmentOwnership,
+    ) -> Result<(), ChvError> {
+        self.compensate_attach(
+            &outcome.tap_handle,
+            outcome.tap_created,
+            outcome.prior_tap.as_ref(),
+            outcome.dhcp_undo.as_ref(),
+        )
+        .await
     }
 
     async fn detach_vm_nic(
@@ -2373,7 +2644,8 @@ impl NetworkExecutor for LinuxExecutor {
         range_end: &str,
         dns_servers: &[String],
     ) -> Result<(), ChvError> {
-        crate::dhcp::ensure_dhcp_scope(network_id, cidr, range_start, range_end, dns_servers)
+        self.dhcp
+            .ensure_dhcp_scope(network_id, cidr, range_start, range_end, dns_servers)
             .await
             .inspect_err(|_e| {
                 metrics::counter!(NWD_DHCP_ERRORS_TOTAL, "operation" => "ensure_scope")
@@ -2387,7 +2659,7 @@ impl NetworkExecutor for LinuxExecutor {
         forwarders: &[&str],
         static_records: &std::collections::HashMap<String, String>,
     ) -> Result<(), ChvError> {
-        crate::dns::ensure_dns_scope(network_id, forwarders, static_records).await
+        crate::dns::ensure_dns_scope(&self.dhcp, network_id, forwarders, static_records).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2738,8 +3010,8 @@ impl NetworkExecutor for LinuxExecutor {
         // running; stop_dnsmasq bounded-waits for the old process to exit
         // so the restart cannot fail on "address already in use" (m8).
         if !subnet_cidr.is_empty() && !gateway_ip.is_empty() {
-            Self::stop_dnsmasq(network_id).await;
-            Self::start_dnsmasq(network_id, bridge_name, subnet_cidr, gateway_ip, tenant_mtu)
+            self.stop_dnsmasq(network_id).await;
+            self.start_dnsmasq(network_id, bridge_name, subnet_cidr, gateway_ip, tenant_mtu)
                 .await?;
         }
         Ok(())
@@ -2754,6 +3026,48 @@ mod tests {
     fn linux_executor_implements_network_executor() {
         let _executor = LinuxExecutor::new(std::env::temp_dir());
         // If this compiles, the trait is fully implemented.
+    }
+
+    #[test]
+    fn attach_failure_with_rollback_surfaces_both_original_and_rollback_causes() {
+        let original = ChvError::NetworkUnavailable {
+            resource: "ip tap".to_string(),
+            reason: "original attach failure".to_string(),
+        };
+        let rollback = ChvError::Internal {
+            reason: "rollback delete failed".to_string(),
+        };
+        let combined = LinuxExecutor::attach_failure_with_rollback(original, &rollback);
+        assert_eq!(
+            combined.error_code(),
+            chv_errors::ErrorCode::NETWORK_UNAVAILABLE
+        );
+        let text = combined.to_string();
+        assert!(text.contains("original attach failure"), "{text}");
+        assert!(text.contains("rollback also failed"), "{text}");
+        assert!(text.contains("rollback delete failed"), "{text}");
+
+        let original = ChvError::InvalidArgument {
+            field: "ip_address".to_string(),
+            reason: "original validation failure".to_string(),
+        };
+        let combined = LinuxExecutor::attach_failure_with_rollback(original, &rollback);
+        assert_eq!(
+            combined.error_code(),
+            chv_errors::ErrorCode::INVALID_ARGUMENT
+        );
+        let text = combined.to_string();
+        assert!(text.contains("original validation failure"), "{text}");
+        assert!(text.contains("rollback delete failed"), "{text}");
+
+        let original = ChvError::Io {
+            path: "ip".to_string(),
+            source: std::io::Error::other("spawn failed"),
+        };
+        let combined = LinuxExecutor::attach_failure_with_rollback(original, &rollback);
+        let text = combined.to_string();
+        assert!(text.contains("spawn failed"), "{text}");
+        assert!(text.contains("rollback delete failed"), "{text}");
     }
 
     fn test_exposure(id: &str) -> ExposureSpec {
@@ -3553,6 +3867,69 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_id_matches_canonical_safe_id_parity_vectors() {
+        let valid_128 = "a".repeat(128);
+        let invalid_129 = "a".repeat(129);
+        for (id, valid) in [
+            (".", false),
+            ("..", false),
+            ("a..b", false),
+            ("net:1", false),
+            (valid_128.as_str(), true),
+            (invalid_129.as_str(), false),
+        ] {
+            assert_eq!(
+                LinuxExecutor::sanitize_id(id).is_ok(),
+                valid,
+                "sanitize_id({id:?}) must match chv_common::validate_safe_id"
+            );
+            assert_eq!(
+                LinuxExecutor::sanitize_id(id).is_ok(),
+                chv_common::validate_safe_id(id).is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn restore_tap_state_rereads_link_detail_and_restores_master_mtu_and_up() {
+        let prior = TapLinkState {
+            master: Some("br-net".to_string()),
+            mtu: Some(1400),
+            is_up: false,
+        };
+        // Initial snapshot: master differs, but MTU/up happen to match the
+        // prior values. The old single-snapshot implementation would therefore
+        // skip MTU/up restoration even though enslaving to br-net subsequently
+        // resets both.
+        let initial =
+            "5: tap-x: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1400 qdisc fq_codel state UP";
+        assert_eq!(
+            LinuxExecutor::next_tap_restore_action(initial, &prior),
+            Some(TapRestoreAction::Master(Some("br-net".to_string())))
+        );
+        // After the master change: fresh read shows master correct but MTU and
+        // up state were reset by the kernel; both must now be restored.
+        let after_master =
+            "5: tap-x: <BROADCAST,MULTICAST,UP,LOWER_UP> master br-net mtu 1500 qdisc fq_codel state UP";
+        assert_eq!(
+            LinuxExecutor::next_tap_restore_action(after_master, &prior),
+            Some(TapRestoreAction::Mtu(1400))
+        );
+        let after_mtu =
+            "5: tap-x: <BROADCAST,MULTICAST,UP,LOWER_UP> master br-net mtu 1400 qdisc fq_codel state UP";
+        assert_eq!(
+            LinuxExecutor::next_tap_restore_action(after_mtu, &prior),
+            Some(TapRestoreAction::Up(false))
+        );
+        let restored =
+            "5: tap-x: <BROADCAST,MULTICAST> master br-net mtu 1400 qdisc fq_codel state DOWN";
+        assert_eq!(
+            LinuxExecutor::next_tap_restore_action(restored, &prior),
+            None
+        );
+    }
+
+    #[test]
     fn delete_rules_by_comment_line_extraction() {
         // Simulate the parsing logic inline to avoid async test infrastructure
         let sample = r#"
@@ -3969,6 +4346,59 @@ mod tests {
         let mut expected = vec![br.clone(), veth_name.clone()];
         expected.sort();
         assert_eq!(owned, expected, "owned set must be exactly {{br, veth}}");
+    }
+
+    #[tokio::test]
+    async fn add_dhcp_host_propagates_write_failure_and_rollback_restores_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DhcpStore::new(dir.path().join("state"), dir.path().join("run"));
+        let executor =
+            LinuxExecutor::new(dir.path().join("runtime")).with_dhcp_store(store.clone());
+        let network_id = "net-exec-dhcp";
+        store
+            .attach_host(network_id, "02:00:00:00:01:01", "10.1.0.10", "")
+            .await
+            .unwrap();
+        let path = store.hosts_path(network_id);
+        let before = tokio::fs::read_to_string(&path).await.unwrap();
+
+        // A hosts write failure propagates out of the executor's attach helper
+        // instead of being logged and ignored.
+        store.fail_next_hosts_write();
+        let err = executor
+            .add_dhcp_host(network_id, "02:00:00:00:01:02", "10.1.0.11", "")
+            .await
+            .expect_err("DHCP write failure must abort attach");
+        assert!(matches!(err, ChvError::Io { .. }), "got {err:?}");
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), before);
+
+        // A successful reservation plus rollback of a reused-tap outcome
+        // (tap_created=false, no prior tap state means no ip commands run)
+        // restores the previous hosts file without deleting the tap.
+        let undo = executor
+            .add_dhcp_host(network_id, "02:00:00:00:01:02", "10.1.0.11", "")
+            .await
+            .unwrap();
+        let outcome = AttachVmNicOutcome {
+            namespace_handle: "ns-net-exec-dhcp".to_string(),
+            tap_handle: "tap-existing-reused".to_string(),
+            tap_created: false,
+            prior_tap: None,
+            dhcp_undo: Some(undo),
+        };
+        executor
+            .rollback_attach_vm_nic(
+                "nic-exec",
+                &outcome,
+                chv_common::AttachmentOwnership {
+                    vm_id: "vm-exec".to_string(),
+                    operation_id: None,
+                    requester: None,
+                },
+            )
+            .await
+            .expect("rollback must revert the DHCP transaction");
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), before);
     }
 
     #[tokio::test]

@@ -5,6 +5,21 @@ use chv_webui_bff_api::chv_webui_bff_v1::{
 
 use crate::error::BffError;
 
+/// B1 (#1201): validated request for a stopped-VM network attachment
+/// mutation. `attachment_id` is the durable NIC id; `network_id` is required
+/// for attach/replace and ignored by detach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmNicAttachmentRequest {
+    pub vm_id: String,
+    pub attachment_id: String,
+    pub network_id: Option<String>,
+    pub mac_address: Option<String>,
+    /// B1 (#1201): deterministic IPAM addressing synthesized by the BFF
+    /// route from the target network's durable CIDR/gateway. Attach/replace
+    /// require non-empty IPAM addressing before dispatch; detach ignores it.
+    pub addressing: Option<cellhv_core_types::NicAddressing>,
+}
+
 /// #990: result of an audited operator clone-target reclaim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReclaimCloneTargetResponse {
@@ -156,6 +171,45 @@ pub trait MutationService: Send + Sync {
         _audit: Option<&crate::audit::AuditOutboxTicket>,
     ) -> Result<MutateNodeResponse, BffError> {
         self.mutate_node(node_id, action, requested_by).await
+    }
+
+    /// B1 (#1201): attach a NIC to a stopped core-managed VM.
+    ///
+    /// Defaults to a typed refusal so test doubles and alternate adapters
+    /// keep compiling without pretending the mutation was dispatched.
+    async fn attach_vm_nic(
+        &self,
+        _request: VmNicAttachmentRequest,
+        _requested_by: String,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        Err(BffError::NotImplemented(
+            "network attachments are not supported by this mutation adapter".into(),
+        ))
+    }
+
+    /// B1 (#1201): detach a NIC from a stopped core-managed VM.
+    async fn detach_vm_nic(
+        &self,
+        _request: VmNicAttachmentRequest,
+        _requested_by: String,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        Err(BffError::NotImplemented(
+            "network attachments are not supported by this mutation adapter".into(),
+        ))
+    }
+
+    /// B1 (#1201): replace a NIC's network attachment in one Core operation.
+    async fn replace_vm_nic(
+        &self,
+        _request: VmNicAttachmentRequest,
+        _requested_by: String,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        Err(BffError::NotImplemented(
+            "network attachments are not supported by this mutation adapter".into(),
+        ))
     }
 
     /// Remove a node (destructive lifecycle change). Defaults to the legacy

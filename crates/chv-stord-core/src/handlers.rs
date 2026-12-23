@@ -627,7 +627,7 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
         old_size_bytes: u64,
         new_size_bytes: u64,
     ) -> Result<(), ChvError> {
-        if !chv_common::is_safe_id(volume_id) {
+        if !chv_common::is_safe_filesystem_id(volume_id) {
             return Err(ChvError::InvalidArgument {
                 field: "volume_id".to_string(),
                 reason: format!(
@@ -978,7 +978,7 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
     /// the carrier `{clone_id}.img`), so reject any name that is not a
     /// single safe component before it reaches the backend.
     fn validate_snapshot_or_clone_name(name: &str, field: &str) -> Result<(), ChvError> {
-        if !chv_common::is_safe_id(name) {
+        if !chv_common::is_safe_filesystem_id(name) {
             return Err(ChvError::InvalidArgument {
                 field: field.to_string(),
                 reason: format!("'{name}' is not a safe id (must be a single path component)"),
@@ -1099,7 +1099,7 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
         &self,
         req: &proto::ResizeVolumeRequest,
     ) -> Result<Response<proto::Result>, Status> {
-        if !chv_common::is_safe_id(&req.volume_id) {
+        if !chv_common::is_safe_filesystem_id(&req.volume_id) {
             return Ok(Response::new(
                 ChvError::InvalidArgument {
                     field: "volume_id".to_string(),
@@ -1313,7 +1313,7 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
                     .to_string(),
             });
         }
-        if !chv_common::is_safe_id(&req.owner_id) {
+        if !chv_common::is_safe_filesystem_id(&req.owner_id) {
             return Err(ChvError::InvalidArgument {
                 field: "owner_id".to_string(),
                 reason: format!("'{}' is not a safe owner id", req.owner_id),
@@ -1711,7 +1711,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
 
-        if !chv_common::is_safe_id(&req.volume_id) {
+        if !chv_common::is_safe_filesystem_id(&req.volume_id) {
             let e = ChvError::InvalidArgument {
                 field: "volume_id".to_string(),
                 reason: format!(

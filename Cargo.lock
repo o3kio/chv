@@ -957,6 +957,7 @@ dependencies = [
  "async-channel",
  "cellhv-core-store",
  "cellhv-core-types",
+ "chv-common",
  "serde",
  "serde_json",
  "tempfile",
@@ -1041,6 +1042,7 @@ dependencies = [
 name = "cellhv-core-types"
 version = "0.1.0"
 dependencies = [
+ "chv-common",
  "chv-errors",
  "hex",
  "serde",
@@ -1308,6 +1310,7 @@ dependencies = [
  "aws-sdk-s3",
  "axum 0.7.9",
  "bcrypt",
+ "cellhv-core-types",
  "chv-agent-core",
  "chv-agent-runtime-ch",
  "chv-architecture-validate",
@@ -1681,6 +1684,7 @@ dependencies = [
  "async-trait",
  "axum 0.7.9",
  "bcrypt",
+ "cellhv-core-types",
  "chv-architecture-reconcile",
  "chv-architecture-validate",
  "chv-common",

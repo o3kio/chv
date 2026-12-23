@@ -614,7 +614,13 @@ pub async fn clone_vm_template(
     // Insert NIC
     let nic_id = format!("{}-{}", vm_id, network_id);
     let mac_address = crate::handlers::vms::generate_mac(&vm_id, &network_id);
-    let ip_address = crate::handlers::vms::generate_ip(&vm_id, &network_id, &network_cidr);
+    let ip_address = crate::handlers::vms::generate_ip(&vm_id, &network_id, &network_cidr)
+        .map_err(|reason| {
+            BffError::BadRequest(format!(
+                "network '{}' has invalid IPv4 CIDR: {reason}",
+                network_id
+            ))
+        })?;
 
     sqlx::query(
         r#"

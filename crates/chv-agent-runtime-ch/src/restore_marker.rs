@@ -611,10 +611,10 @@ const SNAPSHOT_ARTIFACTS: [(&str, u64, &str); 3] = [
     ),
 ];
 
-/// Strict single-component VM id validation: ASCII alphanumerics plus `.`,
-/// `_`, `-`, no `..`, no `.`, and non-empty.
+/// Strict single-component VM id validation delegating to the canonical
+/// shared safe-id contract in `chv-common`.
 pub fn is_safe_vm_id(value: &str) -> bool {
-    chv_common::is_safe_id(value) && value != "."
+    chv_common::is_safe_id(value)
 }
 
 struct StrictJson(serde_json::Value);

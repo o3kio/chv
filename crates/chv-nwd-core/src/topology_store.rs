@@ -42,21 +42,17 @@ const EXTENSION: &str = "pb";
 /// file because `rename(2)` is atomic.
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// Validate an id before it is used as a file name. The same allowlist the
-/// executor and DHCP paths apply, kept here so a journal write can never
-/// traverse outside the state directory.
+/// Validate an id before it is used as a file name. Delegates to the
+/// canonical safe-id contract shared by Core, agent, control plane, and the
+/// rest of nwd (`chv_common::validate_safe_id`): non-empty, <=128 ASCII
+/// bytes, `[A-Za-z0-9._-]`, never `.` or any `..` substring. A journal write
+/// can therefore never traverse outside the state directory or drift from the
+/// boundary accepted by the API layer.
 pub(crate) fn validate_network_id(network_id: &str) -> Result<(), ChvError> {
-    if network_id.is_empty()
-        || !network_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
-    {
-        return Err(ChvError::InvalidArgument {
-            field: "network_id".to_string(),
-            reason: format!("network_id contains invalid characters: {network_id}"),
-        });
-    }
-    Ok(())
+    chv_common::validate_safe_id(network_id).map_err(|reason| ChvError::InvalidArgument {
+        field: "network_id".to_string(),
+        reason: format!("network_id {network_id:?} {reason}"),
+    })
 }
 
 /// Filesystem-backed journal of applied bridge-only topology specs.
@@ -356,6 +352,30 @@ mod tests {
         // Deleting an entry that was never journaled (pre-journal upgrade)
         // must not turn a topology delete into an error.
         store.remove("net-1").await.unwrap();
+    }
+
+    #[test]
+    fn validate_network_id_matches_canonical_safe_id_parity_vectors() {
+        let valid_128 = "a".repeat(128);
+        let invalid_129 = "a".repeat(129);
+        for (id, valid) in [
+            (".", false),
+            ("..", false),
+            ("a..b", false),
+            ("net:1", false),
+            (valid_128.as_str(), true),
+            (invalid_129.as_str(), false),
+        ] {
+            assert_eq!(
+                validate_network_id(id).is_ok(),
+                valid,
+                "validate_network_id({id:?}) must match chv_common::validate_safe_id"
+            );
+            assert_eq!(
+                validate_network_id(id).is_ok(),
+                chv_common::validate_safe_id(id).is_ok()
+            );
+        }
     }
 
     #[tokio::test]

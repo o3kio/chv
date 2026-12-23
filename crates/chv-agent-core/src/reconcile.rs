@@ -1985,11 +1985,12 @@ async fn prepare_vm_resources(
                 &nic.network_id,
                 &nic.mac_address,
                 &nic.ip_address,
+                "",
                 Some(&nic_op_id),
             )
             .await;
-        let (_namespace_handle, tap_handle) = match nic_result {
-            Ok(handles) => handles,
+        let tap_handle = match nic_result {
+            Ok(attached) => attached.tap_handle,
             Err(e) => {
                 // The shared unwind detaches this path's NICs (none yet), the
                 // volumes it attached, closes their sessions and releases their
@@ -4485,6 +4486,7 @@ mod tests {
                         }),
                         namespace_handle: String::new(),
                         tap_handle: String::new(),
+                        tap_created: false,
                     },
                 ));
             }
@@ -4497,6 +4499,7 @@ mod tests {
                     }),
                     namespace_handle: format!("ns-{}", nic.network_id),
                     tap_handle: format!("tap-{}", nic.network_id),
+                    tap_created: true,
                 },
             ))
         }

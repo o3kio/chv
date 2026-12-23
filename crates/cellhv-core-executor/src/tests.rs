@@ -899,6 +899,51 @@ async fn unsupported_runtime_outcome_is_persisted_as_unsupported() {
     stop(f).await;
 }
 
+#[tokio::test]
+async fn network_attachment_stopped_outcome_is_unsupported_with_exact_reason() {
+    struct RunningVm;
+    #[async_trait]
+    impl CoreVmRuntime for RunningVm {
+        async fn execute(
+            &self,
+            _: OperationJournalEntry,
+        ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
+            Err(RuntimeFailure::NetworkAttachmentRequiresStoppedVm)
+        }
+    }
+    let f = fixture();
+    f.authority.submit(submit("a", "one")).await.unwrap();
+    let executor = JournalExecutor::start(f.execution.clone(), Arc::new(RunningVm), 1, 1).unwrap();
+    executor.scan_ready().await.unwrap();
+    executor.shutdown().await.unwrap();
+    let operation = f
+        .authority
+        .operation(OperationId::new("one").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        operation.operation.status,
+        cellhv_core_types::OperationStatus::Unsupported
+    );
+    assert_eq!(
+        operation
+            .error
+            .as_ref()
+            .and_then(|error| error.get("code"))
+            .and_then(serde_json::Value::as_str),
+        Some("UNSUPPORTED")
+    );
+    assert_eq!(
+        operation
+            .error
+            .as_ref()
+            .and_then(|error| error.get("reason"))
+            .and_then(serde_json::Value::as_str),
+        Some("stop the VM or wait for live NIC hot-plug")
+    );
+    stop(f).await;
+}
+
 /// #939: a copy-time capacity failure surfaces as the distinct
 /// `RESOURCE_EXHAUSTED` terminal code — never the generic
 /// `RUNTIME_UNAVAILABLE` that `BackendUnavailable`/transport failures use.
@@ -3539,4 +3584,28 @@ async fn migration_role_lock_serializes_same_vm_start() {
         "the StartVm runs only after the migration role releases the VM lock"
     );
     stop(f).await;
+}
+
+#[test]
+fn network_rollback_failed_failure_retains_original_code_and_both_causes() {
+    let failure = RuntimeFailure::NetworkAttachmentRollbackFailed {
+        original: Box::new(RuntimeFailure::Internal),
+        original_detail: "vm-config write failed".to_string(),
+        rollback: "detach new port nic-a::net-a: backend unavailable".to_string(),
+    };
+    assert_eq!(failure.code(), "INTERNAL");
+    let json = failure.into_json();
+    assert_eq!(json["code"], "INTERNAL");
+    assert_eq!(json["rollback_failed"], true);
+    let reason = json["reason"].as_str().expect("reason");
+    assert!(reason.contains("vm-config write failed"), "{reason}");
+    assert!(
+        reason.contains("rollback also failed: detach new port nic-a::net-a: backend unavailable"),
+        "{reason}"
+    );
+    assert_eq!(json["original_error"]["code"], "INTERNAL");
+    assert_eq!(
+        json["rollback_failures"],
+        "detach new port nic-a::net-a: backend unavailable"
+    );
 }

@@ -101,12 +101,19 @@ message DeleteNetworkTopologyRequest {
 message AttachVmNicRequest {
   Meta meta = 1;
   NicSpec nic = 2;
+  // Optional previous guest MAC whose DHCP reservation must be released when
+  // a same-port NIC replace changes the MAC. Empty for ordinary attaches.
+  string replace_mac_address = 3;
 }
 
 message AttachVmNicResponse {
   Result result = 1;
   string namespace_handle = 2;
   string tap_handle = 3;
+  // True when this attach created the tap; false when an existing same-port
+  // tap was reused (replace/idempotent replay) and must not be deleted on
+  // caller-side rollback.
+  bool tap_created = 4;
 }
 
 message DetachVmNicRequest {

@@ -10,11 +10,12 @@
 use crate::VmSpec;
 use cellhv_core_operations::{MutationCommand, SubmitMutation};
 use cellhv_core_types::{
-    migration_cancel_operation_id, migration_operation_id, validate_migration_receiver_url,
-    BootSpec, ComputeSpec, HostId, HypervisorTuning, IdempotencyKey, MigrationId, MigrationMode,
-    MigrationRole, NetworkAttachmentL2, NetworkAttachmentRef, NicAddressing, ObservedPowerState,
-    OperationId, OperationRequestMetadata, RequestedPowerState, ResourceVersion,
-    StorageAttachmentRef, VmDefinition, VmId, VsockDeviceSpec, LEGACY_OPERATION_ID_PREFIX,
+    canonical_mac_address, migration_cancel_operation_id, migration_operation_id,
+    validate_migration_receiver_url, BootSpec, ComputeSpec, HostId, HypervisorTuning,
+    IdempotencyKey, MigrationId, MigrationMode, MigrationRole, NetworkAttachmentL2,
+    NetworkAttachmentRef, NicAddressing, ObservedPowerState, OperationId, OperationRequestMetadata,
+    RequestedPowerState, ResourceVersion, StorageAttachmentRef, VmDefinition, VmId,
+    VsockDeviceSpec, LEGACY_OPERATION_ID_PREFIX,
 };
 use cellhv_nodecache_migration::{legacy_network_attachment_id, legacy_storage_attachment_id};
 use chv_errors::ChvError;
@@ -143,6 +144,22 @@ pub enum LegacyVmMutation {
     Snapshot {
         vm_id: String,
         snapshot_name: String,
+    },
+    /// B1 (#1201): stopped-VM network attachment changes. The explicit
+    /// attachment is validated and journaled as a Core network command so
+    /// the durable desired topology changes only through Core authority.
+    AttachNetwork {
+        vm_id: String,
+        attachment: NetworkAttachmentRef,
+    },
+    DetachNetwork {
+        vm_id: String,
+        attachment_id: String,
+    },
+    ReplaceNetworkAttachment {
+        vm_id: String,
+        attachment_id: String,
+        attachment: NetworkAttachmentRef,
     },
     /// Row 4: Core-managed VM snapshot restore. The command is VM-subject and
     /// journal-only (no desired-state or VM version bump); the caller's
@@ -327,6 +344,54 @@ pub fn adapt_legacy_vm_mutation(
                         &volume_id,
                     ),
                     storage_ref: volume_id,
+                },
+            )
+        }
+        LegacyVmMutation::AttachNetwork { vm_id, attachment } => {
+            attachment.validate()?;
+            let vm_id = VmId::new(vm_id)?;
+            (
+                vm_id.clone(),
+                MutationCommand::AttachNetwork { vm_id, attachment },
+            )
+        }
+        LegacyVmMutation::DetachNetwork {
+            vm_id,
+            attachment_id,
+        } => {
+            cellhv_core_types::require_safe_network_attachment_id(
+                &attachment_id,
+                "network.attachment_id",
+            )?;
+            let vm_id = VmId::new(vm_id)?;
+            (
+                vm_id.clone(),
+                MutationCommand::DetachNetwork {
+                    vm_id,
+                    attachment_id,
+                },
+            )
+        }
+        LegacyVmMutation::ReplaceNetworkAttachment {
+            vm_id,
+            attachment_id,
+            attachment,
+        } => {
+            require_non_empty("attachment_id", &attachment_id)?;
+            attachment.validate()?;
+            if attachment.attachment_id != attachment_id {
+                return invalid(
+                    "attachment_id",
+                    "must equal attachment.attachment_id for replacement",
+                );
+            }
+            let vm_id = VmId::new(vm_id)?;
+            (
+                vm_id.clone(),
+                MutationCommand::ReplaceNetworkAttachment {
+                    vm_id,
+                    attachment_id,
+                    attachment,
                 },
             )
         }
@@ -848,18 +913,12 @@ fn positive_migration_fence(field: &str, value: u64) -> Result<ResourceVersion, 
 }
 
 fn require_strict_safe_id(field: &str, value: &str) -> Result<(), ChvError> {
-    let safe = !value.is_empty()
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        && !value.contains("..");
-    if !safe {
-        return invalid(
-            field,
-            "must be a safe ASCII identifier (letters, digits, '.', '_', '-'; no '..')",
-        );
-    }
-    Ok(())
+    chv_common::validate_safe_id(value).map_err(|reason| ChvError::InvalidArgument {
+        field: field.to_owned(),
+        reason: format!(
+            "must be a safe ASCII identifier (letters, digits, '.', '_', '-'; max 128 characters; no '.', '..', or ':'): {reason}"
+        ),
+    })
 }
 
 fn migration_idempotency_generation(
@@ -2192,7 +2251,9 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
                         })
                     };
                 NetworkAttachmentRef {
-                    attachment_id: legacy_network_attachment_id(vm_id, &nic.network_id),
+                    attachment_id: nic
+                        .attachment_id
+                        .unwrap_or_else(|| legacy_network_attachment_id(vm_id, &nic.network_id)),
                     network_ref: nic.network_id,
                     mac_address: Some(nic.mac_address),
                     addressing,
@@ -2229,6 +2290,58 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
     };
     definition.validate()?;
     Ok(definition)
+}
+
+/// Convert the explicit proto attachment carrier into the validated Core
+/// network attachment model. Optional L2 strings normalize blank/whitespace to
+/// `None`. `mac_address` matches the control-plane converter exactly: `None`
+/// and the empty string mean absent, while any other value (including
+/// whitespace-only) is validated verbatim via `canonical_mac_address` with no
+/// trimming, so uppercase hex normalizes to lowercase and surrounding
+/// whitespace/malformed values fail closed. `attachment.validate()` enforces
+/// the Core invariants once converted.
+pub fn network_attachment_from_proto(
+    attachment: proto::NetworkAttachmentSpec,
+) -> Result<NetworkAttachmentRef, ChvError> {
+    let normalize_string = |value: Option<String>| {
+        value.and_then(|value| (!value.trim().is_empty()).then(|| value.trim().to_string()))
+    };
+    let addressing = attachment.addressing.map(|addressing| NicAddressing {
+        ip_address: addressing.ip_address.trim().to_string(),
+        cidr: addressing.cidr.trim().to_string(),
+        gateway: addressing.gateway.trim().to_string(),
+    });
+    let l2 = attachment.l2.and_then(|l2| {
+        NetworkAttachmentL2 {
+            vlan_id: l2.vlan_id,
+            uplink_iface: normalize_string(l2.uplink_iface),
+            l2_segment_id: normalize_string(l2.l2_segment_id),
+            mtu: l2.mtu,
+            dhcp_mode: normalize_string(l2.dhcp_mode),
+            migratable: l2.migratable,
+            role: normalize_string(l2.role),
+        }
+        .normalize()
+    });
+    let converted = NetworkAttachmentRef {
+        attachment_id: attachment.attachment_id.trim().to_string(),
+        network_ref: attachment.network_ref.trim().to_string(),
+        mac_address: match attachment.mac_address {
+            // An empty string preserves the historical "absent" carrier; any
+            // non-empty value is validated verbatim (no trimming), matching
+            // the control-plane converter exactly.
+            Some(mac) if mac.is_empty() => None,
+            Some(mac) => Some(canonical_mac_address(&mac, "network.mac_address")?),
+            None => None,
+        },
+        addressing,
+        firewall_policy_json: attachment
+            .firewall_policy_json
+            .and_then(|policy| (!policy.trim().is_empty()).then_some(policy)),
+        l2,
+    };
+    converted.validate()?;
+    Ok(converted)
 }
 
 /// Parses a legacy desired-state generation string. Shared by the direct
@@ -2660,6 +2773,7 @@ mod tests {
         let mut spec = minimal_spec();
         spec.nics.push(NicSpec {
             network_id: "network-a".into(),
+            attachment_id: None,
             mac_address: "02:00:00:00:00:01".into(),
             ip_address: String::new(),
             tap_name: "tap-leftover".into(),
@@ -2722,6 +2836,7 @@ mod tests {
         });
         spec.nics.push(NicSpec {
             network_id: "network-a".into(),
+            attachment_id: None,
             mac_address: "02:00:00:00:00:01".into(),
             ip_address: "10.200.0.47".into(),
             tap_name: String::new(),
@@ -3632,6 +3747,178 @@ mod tests {
     }
 
     #[test]
+    fn network_attachment_from_proto_mac_normalization_matches_control_plane_contract() {
+        let base = |mac: Option<&str>| proto::NetworkAttachmentSpec {
+            attachment_id: "nic-1".into(),
+            network_ref: "net-a".into(),
+            mac_address: mac.map(str::to_string),
+            addressing: None,
+            firewall_policy_json: None,
+            l2: None,
+        };
+        for (input, expected) in [
+            (Some("02:00:00:00:00:AA"), Ok(Some("02:00:00:00:00:aa"))),
+            (Some(""), Ok(None)),
+            (None, Ok(None)),
+            (Some(" 02:00:00:00:00:01"), Err(())),
+            (Some("02:00:00:00:00:01 "), Err(())),
+            (Some("   "), Err(())),
+            (Some("not-a-mac"), Err(())),
+            (Some("02:00:00:00:00:0g"), Err(())),
+            (Some("02:00:00:00:00"), Err(())),
+            (Some("02:00:00:00:00:00:01"), Err(())),
+            (Some("02-00-00-00-00-01"), Err(())),
+            (Some("02:00:00:00:00:01\n"), Err(())),
+        ] {
+            let result = network_attachment_from_proto(base(input));
+            match expected {
+                Ok(expected_mac) => {
+                    let converted =
+                        result.unwrap_or_else(|e| panic!("{input:?} must convert, got {e:?}"));
+                    assert_eq!(
+                        converted.mac_address.as_deref(),
+                        expected_mac,
+                        "{input:?}: MAC normalization must match CP/agent contract"
+                    );
+                    // The converted attachment must flow unchanged through
+                    // both attach and replace mutation carriers.
+                    let attach = adapt_legacy_vm_mutation(
+                        &meta(),
+                        "node-a",
+                        LegacyVmMutation::AttachNetwork {
+                            vm_id: "vm-a".into(),
+                            attachment: converted.clone(),
+                        },
+                        version(3),
+                    )
+                    .expect("canonicalized attachment must adapt for attach");
+                    let MutationCommand::AttachNetwork { attachment, .. } =
+                        attach.submission.command
+                    else {
+                        panic!("expected attach command")
+                    };
+                    assert_eq!(attachment.mac_address.as_deref(), expected_mac);
+
+                    let replace = adapt_legacy_vm_mutation(
+                        &meta(),
+                        "node-a",
+                        LegacyVmMutation::ReplaceNetworkAttachment {
+                            vm_id: "vm-a".into(),
+                            attachment_id: "nic-1".into(),
+                            attachment: converted,
+                        },
+                        version(3),
+                    )
+                    .expect("canonicalized attachment must adapt for replace");
+                    let MutationCommand::ReplaceNetworkAttachment { attachment, .. } =
+                        replace.submission.command
+                    else {
+                        panic!("expected replace command")
+                    };
+                    assert_eq!(attachment.mac_address.as_deref(), expected_mac);
+                }
+                Err(()) => {
+                    let error = result.expect_err(&format!("{input:?} must fail closed"));
+                    assert!(
+                        matches!(error, ChvError::InvalidArgument { .. }),
+                        "{input:?}: expected InvalidArgument, got {error:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn detach_network_refuses_unsafe_attachment_ids_pre_journal() {
+        let too_long = "a".repeat(chv_common::SAFE_ID_MAX_LEN + 1);
+        for (index, attachment_id) in [
+            "",
+            "../escape",
+            "a/b",
+            "a\\b",
+            ".",
+            "..",
+            "a..b",
+            "nic:colon",
+            "nic,1",
+            "nic 1",
+            "nic\t1",
+            "nic\n1",
+            "nic\u{e9}",
+            too_long.as_str(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut request_meta = meta();
+            request_meta.operation_id = format!("op-invalid-detach-{index}");
+            let error = adapt_legacy_vm_mutation(
+                &request_meta,
+                "node-a",
+                LegacyVmMutation::DetachNetwork {
+                    vm_id: "vm-a".into(),
+                    attachment_id: attachment_id.into(),
+                },
+                version(3),
+            )
+            .expect_err(&format!(
+                "detach attachment_id {attachment_id:?} must be refused before journaling"
+            ));
+            assert!(
+                matches!(error, ChvError::InvalidArgument { .. }),
+                "detach attachment_id {attachment_id:?} must be InvalidArgument, got {error:?}"
+            );
+        }
+        let max_id = "a".repeat(chv_common::SAFE_ID_MAX_LEN);
+        let valid = adapt_legacy_vm_mutation(
+            &meta(),
+            "node-a",
+            LegacyVmMutation::DetachNetwork {
+                vm_id: "vm-a".into(),
+                attachment_id: max_id.clone(),
+            },
+            version(3),
+        )
+        .expect("canonical max-length attachment id must be accepted");
+        assert!(matches!(
+            valid.submission.command,
+            MutationCommand::DetachNetwork { ref attachment_id, .. } if attachment_id == &max_id
+        ));
+        // RestoreSnapshot vm_id uses the same canonical safe-id contract.
+        for bad_vm_id in [
+            ".",
+            "..",
+            "a..b",
+            "vm:1",
+            "vm,1",
+            "vm 1",
+            "vm\n1",
+            "vm\u{e9}",
+            too_long.as_str(),
+        ] {
+            let mut request_meta = meta();
+            request_meta.operation_id = format!("op-invalid-restore-vm-{}", bad_vm_id.len());
+            let error = adapt_legacy_vm_mutation(
+                &request_meta,
+                "node-a",
+                LegacyVmMutation::RestoreSnapshot {
+                    vm_id: bad_vm_id.into(),
+                    snapshot_path: "snap-1".into(),
+                    expected_generation: 1,
+                },
+                version(3),
+            )
+            .expect_err(&format!(
+                "unsafe restore vm_id {bad_vm_id:?} must be refused"
+            ));
+            assert!(
+                matches!(error, ChvError::InvalidArgument { .. }),
+                "unsafe restore vm_id {bad_vm_id:?}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
     fn vm_snapshot_refuses_invalid_destination_pre_journal() {
         for (index, destination) in [
             "",
@@ -3710,6 +3997,7 @@ mod tests {
         });
         spec.nics.push(NicSpec {
             network_id: "network-a".into(),
+            attachment_id: None,
             mac_address: "02:00:00:00:00:01".into(),
             ip_address: String::new(),
             tap_name: String::new(),

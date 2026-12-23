@@ -84,6 +84,12 @@ struct FabricExecutor {
     pause_apply: Arc<std::sync::atomic::AtomicBool>,
     apply_entered: Arc<tokio::sync::Notify>,
     apply_release: Arc<tokio::sync::Notify>,
+    /// When set, the next firewall policy apply pauses after recording its
+    /// call so a concurrent policy update can prove serialization behind the
+    /// overlay's network_op_lock.
+    pause_policy: Arc<std::sync::atomic::AtomicBool>,
+    policy_entered: Arc<tokio::sync::Notify>,
+    policy_release: Arc<tokio::sync::Notify>,
 }
 
 impl FabricExecutor {
@@ -101,6 +107,9 @@ impl FabricExecutor {
             pause_apply: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             apply_entered: Arc::new(tokio::sync::Notify::new()),
             apply_release: Arc::new(tokio::sync::Notify::new()),
+            pause_policy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            policy_entered: Arc::new(tokio::sync::Notify::new()),
+            policy_release: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -253,12 +262,16 @@ impl NetworkExecutor for FabricExecutor {
         tenant_mtu: Option<u32>,
         _mac_address: &str,
         _ip_address: &str,
-    ) -> Result<(String, String), ChvError> {
+        _replace_mac_address: &str,
+    ) -> Result<chv_nwd_core::executor::AttachVmNicOutcome, ChvError> {
         let mtu = tenant_mtu
             .map(|m| m.to_string())
             .unwrap_or_else(|| "none".to_string());
         self.record(format!("attach:{nic_id}:{mtu}"));
-        Ok((format!("ns-{network_id}"), format!("tap-{nic_id}")))
+        Ok(chv_nwd_core::executor::AttachVmNicOutcome::simple(
+            format!("ns-{network_id}"),
+            format!("tap-{nic_id}"),
+        ))
     }
 
     async fn detach_vm_nic(
@@ -277,6 +290,13 @@ impl NetworkExecutor for FabricExecutor {
         _bridge_name: &str,
     ) -> Result<(), ChvError> {
         self.record(format!("set_firewall:{network_id}:{policy_version}"));
+        if self
+            .pause_policy
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.policy_entered.notify_one();
+            self.policy_release.notified().await;
+        }
         if self.policy_apply_fails {
             return Err(ChvError::Internal {
                 reason: "policy apply deliberately failing".to_string(),
@@ -580,6 +600,7 @@ async fn ensure_with_fabric_applies_and_persists_state() {
                 tap_name: "tap-fab".to_string(),
                 ip_address: "10.0.50.10".to_string(),
             }),
+            replace_mac_address: String::new(),
         })
         .await
         .unwrap()
@@ -1372,6 +1393,133 @@ async fn queued_fabric_ensure_rechecks_the_generation_under_the_lock() {
             .any(|c| c == "apply_fabric:net-ensure-race:100:5:br-fab"),
         "the older plan must not be applied over the newer one: {:?}",
         executor.calls()
+    );
+}
+
+/// A policy RPC racing an overlay update's guard refresh must block behind
+/// `network_op_lock` and apply after the refresh, never overwrite/revert the
+/// newer guard or resurrect a deleted network's policy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policy_update_waits_for_overlay_refresh_and_never_reverts_guard() {
+    let executor = FabricExecutor::enabled();
+    let (socket, _dir) = spawn_server(executor.clone()).await;
+    let mut client = make_client(socket).await;
+
+    let ensure = client
+        .ensure_network_topology(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(fabric_topology_spec("net-policy-overlay", 2)),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ensure.status, "OK");
+
+    let fw = client
+        .set_firewall_policy(SetFirewallPolicyRequest {
+            meta: None,
+            network_id: "net-policy-overlay".to_string(),
+            policy: Some(FirewallPolicy {
+                policy_version: "v1".to_string(),
+                policy_json: b"[]".to_vec(),
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(fw.status, "OK");
+    let nat = client
+        .set_nat_policy(SetNatPolicyRequest {
+            meta: None,
+            network_id: "net-policy-overlay".to_string(),
+            policy: Some(NatPolicy {
+                policy_version: "v1".to_string(),
+                policy_json: b"[]".to_vec(),
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(nat.status, "OK");
+    executor.calls.lock().unwrap().clear();
+
+    // Pause the overlay update's firewall guard refresh inside the executor
+    // while the handler holds network_op_lock and fabric_ops.
+    executor
+        .pause_policy
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut update_client = client.clone();
+    let update_task = tokio::spawn(async move {
+        update_client
+            .update_overlay(UpdateOverlayRequest {
+                network_id: "net-policy-overlay".to_string(),
+                vni: 100,
+                vtep_endpoints: vec![],
+                fdb_entries: vec![],
+                fabric: fabric_plan(3, 0),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+    });
+    executor.policy_entered.notified().await;
+
+    // Queue the newer policy save while the refresh is paused. It must wait
+    // on network_op_lock and must not reach the executor yet.
+    let mut policy_client = client.clone();
+    let policy_task = tokio::spawn(async move {
+        policy_client
+            .set_firewall_policy(SetFirewallPolicyRequest {
+                meta: None,
+                network_id: "net-policy-overlay".to_string(),
+                policy: Some(FirewallPolicy {
+                    policy_version: "v2".to_string(),
+                    policy_json: b"[]".to_vec(),
+                }),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    {
+        let calls = executor.calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c == "set_firewall:net-policy-overlay:v2"),
+            "the newer policy save must wait behind the overlay's network_op_lock: {calls:?}"
+        );
+    }
+
+    executor.policy_release.notify_one();
+    let update = update_task.await.unwrap();
+    assert_eq!(update.result.as_ref().unwrap().status, "OK");
+    let policy = policy_task.await.unwrap();
+    assert_eq!(policy.status, "OK");
+
+    let calls = executor.calls();
+    let fw_calls: Vec<&String> = calls
+        .iter()
+        .filter(|c| c.starts_with("set_firewall:net-policy-overlay:"))
+        .collect();
+    assert_eq!(
+        fw_calls,
+        vec![
+            &"set_firewall:net-policy-overlay:v1".to_string(),
+            &"set_firewall:net-policy-overlay:v2".to_string(),
+        ],
+        "overlay refresh (v1) must complete before the newer policy (v2), so the stale guard cannot be re-applied last: {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| c == "set_nat:net-policy-overlay:v1"),
+        "the overlay refresh must re-assert the NAT half too: {calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c == "remove_fabric:net-policy-overlay"),
+        "the serialized update must not roll back the overlay: {calls:?}"
     );
 }
 

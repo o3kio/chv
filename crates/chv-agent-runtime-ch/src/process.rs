@@ -18,6 +18,7 @@ use crate::restore_marker::{self, MarkerReadError, RestoreMarker, RestorePhase};
 use chv_hypervisor_api::boot_image::validate_firmware_boot_target;
 use chv_hypervisor_api::resources::{
     rotate_console_log, vm_api_socket, vm_config_file, vm_console_log, vm_pid_file, vm_runtime_dir,
+    DEFAULT_NIC_CIDR,
 };
 
 // Poisoned std locks in this module (`boot_watchdog`, `lifecycle_locks`,
@@ -75,11 +76,24 @@ impl Drop for VmOpGuard {
 
 use crate::adapter::{
     AddDiskParams, AddNetParams, BootObservation, CloudHypervisorAdapter, ComputeUpdateOutcome,
-    VmConfig, VmCounters, VmDiskConfig, VmInfo,
+    StoppedVmNetworkMutation, StoppedVmNetworkMutationError, VmConfig, VmCounters, VmDiskConfig,
+    VmInfo,
 };
 use crate::ch_api::{parse_http_status, CloudHypervisorApiClient};
 
 const CONSOLE_SCROLLBACK_BYTES: usize = 256 * 1024;
+static NETWORK_SEED_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+// Thread-local fault injection for the cloud-init seed persistence tests.
+// Test harnesses run each test on its own OS thread and these tests call the
+// persistence path directly, so thread-local state cannot disturb unrelated
+// parallel seed rebuilds.
+#[cfg(test)]
+thread_local! {
+    static SEED_TEST_WRITE_CALL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SEED_TEST_FAIL_WRITE_ON: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static SEED_TEST_FAIL_RESTORE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
 const CONSOLE_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
 /// #1032: the guest-execution liveness gate watches the serial console for a
@@ -5563,6 +5577,1140 @@ where
     verify_persisted_disk(&persisted, &path, params)
 }
 
+/// Durable sidecar metadata for Core-managed network attachments, kept beside
+/// `vm-config.json` because CH's `net` entries must stay exactly
+/// `{id, mac, tap}`. Stores the addressing needed to rebuild the cloud-init
+/// seed after attach/detach/replace and to restore nwd DHCP reservations on
+/// rollback.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PersistedNetworkAttachmentMetadata {
+    pub port_id: String,
+    pub attachment_id: String,
+    pub network_id: String,
+    pub mac_address: String,
+    pub ip_address: String,
+    #[serde(default)]
+    pub cidr: String,
+    #[serde(default)]
+    pub gateway: String,
+}
+
+const VM_NETWORK_METADATA_FILE_NAME: &str = "network-attachments.json";
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct PersistedNetworkAttachmentsFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    attachments: Vec<PersistedNetworkAttachmentMetadata>,
+}
+
+/// One metadata edit accompanying a persisted `vm-config.json` network change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PersistedNetworkMetadataChange {
+    Upsert(PersistedNetworkAttachmentMetadata),
+    Remove { attachment_id: String },
+}
+
+/// Read the durable network attachment metadata sidecar. A missing file is an
+/// empty list; a corrupt file fails closed so recovery never guesses.
+pub(crate) fn read_network_attachment_metadata(
+    vm_dir: &Path,
+) -> Result<Vec<PersistedNetworkAttachmentMetadata>, ChvError> {
+    let path = vm_dir.join(VM_NETWORK_METADATA_FILE_NAME);
+    let body = match std::fs::read_to_string(&path) {
+        Ok(body) => body,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot read durable network attachment metadata {}: {error}",
+                    path.display()
+                ),
+            });
+        }
+    };
+    let file: PersistedNetworkAttachmentsFile =
+        serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot parse durable network attachment metadata {}: {error}",
+                path.display()
+            ),
+        })?;
+    Ok(file.attachments)
+}
+
+fn write_network_attachment_metadata_confined(
+    vm_dir: &Path,
+    metadata: &[PersistedNetworkAttachmentMetadata],
+) -> Result<(), ChvError> {
+    let file = PersistedNetworkAttachmentsFile {
+        version: 1,
+        attachments: metadata.to_vec(),
+    };
+    let body = serde_json::to_string(&file).map_err(|error| ChvError::Internal {
+        reason: format!("cannot serialize durable network attachment metadata: {error}"),
+    })?;
+    let confined =
+        restore_marker::ConfinedVmDir::open(vm_dir).map_err(|reason| ChvError::Internal {
+            reason: format!(
+                "cannot open vm runtime dir {} for durable network metadata: {reason}",
+                vm_dir.display()
+            ),
+        })?;
+    confined
+        .write_file_atomic(VM_NETWORK_METADATA_FILE_NAME, body.as_bytes())
+        .map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot write durable network attachment metadata in {}: {error}",
+                vm_dir.display()
+            ),
+        })
+}
+
+fn apply_network_metadata_change(
+    current: &[PersistedNetworkAttachmentMetadata],
+    change: &PersistedNetworkMetadataChange,
+) -> Vec<PersistedNetworkAttachmentMetadata> {
+    let matches_attachment = |entry: &PersistedNetworkAttachmentMetadata, attachment_id: &str| {
+        entry.attachment_id == attachment_id
+            || network_port_matches_attachment(&entry.port_id, attachment_id)
+    };
+    let mut next = current.to_vec();
+    match change {
+        PersistedNetworkMetadataChange::Upsert(entry) => {
+            let mut replaced = false;
+            let mut filtered = Vec::with_capacity(next.len() + 1);
+            for existing in next.drain(..) {
+                let same = matches_attachment(&existing, &entry.attachment_id)
+                    || existing.port_id == entry.port_id;
+                if same {
+                    if !replaced {
+                        filtered.push(entry.clone());
+                        replaced = true;
+                    }
+                } else {
+                    filtered.push(existing);
+                }
+            }
+            if !replaced {
+                filtered.push(entry.clone());
+            }
+            next = filtered;
+        }
+        PersistedNetworkMetadataChange::Remove { attachment_id } => {
+            next.retain(|existing| !matches_attachment(existing, attachment_id));
+        }
+    }
+    next
+}
+
+/// Recover MAC-keyed addressing from an existing generated cloud-init
+/// `network-config` for legacy id-less attachments created before the sidecar
+/// existed. Best-effort parse that only recognizes the exact shape emitted by
+/// [`render_cloud_init_network_config`].
+pub(crate) fn recover_seed_network_addressing(
+    vm_dir: &Path,
+) -> std::collections::HashMap<String, (String, String, String)> {
+    let path = vm_dir.join("seed").join("network-config");
+    let Ok(body) = std::fs::read_to_string(path) else {
+        return std::collections::HashMap::new();
+    };
+    let mut recovered = std::collections::HashMap::new();
+    let mut current_mac: Option<String> = None;
+    let mut current_ip = String::new();
+    let mut current_cidr = String::new();
+    let mut current_gateway = String::new();
+    let flush =
+        |mac: &Option<String>,
+         ip: &mut String,
+         cidr: &mut String,
+         gateway: &mut String,
+         map: &mut std::collections::HashMap<String, (String, String, String)>| {
+            if let Some(mac) = mac {
+                if !ip.is_empty() {
+                    map.insert(
+                        mac.to_ascii_lowercase(),
+                        (
+                            std::mem::take(ip),
+                            std::mem::take(cidr),
+                            std::mem::take(gateway),
+                        ),
+                    );
+                }
+            }
+            ip.clear();
+            cidr.clear();
+            gateway.clear();
+        };
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("macaddress:") {
+            flush(
+                &current_mac,
+                &mut current_ip,
+                &mut current_cidr,
+                &mut current_gateway,
+                &mut recovered,
+            );
+            current_mac = Some(rest.trim().trim_matches('"').to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("- ") {
+            if current_ip.is_empty() {
+                if let Some((ip, prefix)) = rest.trim().split_once('/') {
+                    current_ip = ip.to_string();
+                    current_cidr = format!("0.0.0.0/{}", prefix.trim());
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("via:") {
+            current_gateway = rest.trim().to_string();
+        }
+    }
+    flush(
+        &current_mac,
+        &mut current_ip,
+        &mut current_cidr,
+        &mut current_gateway,
+        &mut recovered,
+    );
+    recovered
+}
+
+/// Persist a network attachment change end-to-end: `vm-config.json` net array,
+/// the durable metadata sidecar, and a freshly generated cloud-init seed built
+/// from the resulting full NIC list/addressing. Any post-config failure rolls
+/// the config and sidecar back to their exact pre-mutation bytes.
+pub(crate) async fn persist_network_attachment_update(
+    vm_dir: &Path,
+    vm_id: &str,
+    change: &PersistedNetworkConfigChange,
+    metadata_change: &PersistedNetworkMetadataChange,
+) -> Result<(), ChvError> {
+    let config_path = vm_config_file(vm_dir);
+    let old_config_body =
+        std::fs::read_to_string(&config_path).map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot persist network attachment for the next boot: {} is unreadable: {error}",
+                config_path.display()
+            ),
+        })?;
+    let metadata_path = vm_dir.join(VM_NETWORK_METADATA_FILE_NAME);
+    let old_metadata_raw = match std::fs::read(&metadata_path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot read durable network attachment metadata {}: {error}",
+                    metadata_path.display()
+                ),
+            });
+        }
+    };
+    let old_metadata = read_network_attachment_metadata(vm_dir)?;
+    let new_metadata = apply_network_metadata_change(&old_metadata, metadata_change);
+
+    persist_network_config_change(vm_dir, change)?;
+
+    let restore_all = |reason: String| -> ChvError {
+        let mut restore_failures = Vec::new();
+        match &old_metadata_raw {
+            Some(bytes) => {
+                if let Ok(confined) = restore_marker::ConfinedVmDir::open(vm_dir) {
+                    if let Err(error) =
+                        confined.write_file_atomic(VM_NETWORK_METADATA_FILE_NAME, bytes)
+                    {
+                        restore_failures.push(format!("metadata: {error}"));
+                    }
+                } else {
+                    restore_failures.push("metadata: cannot open vm dir".to_string());
+                }
+            }
+            None => {
+                if let Err(error) = std::fs::remove_file(&metadata_path) {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        restore_failures.push(format!("metadata remove: {error}"));
+                    }
+                }
+            }
+        }
+        if let Err(error) = write_vm_config_file_confined(vm_dir, &old_config_body) {
+            restore_failures.push(format!("vm-config: {error}"));
+        }
+        if restore_failures.is_empty() {
+            ChvError::Internal { reason }
+        } else {
+            ChvError::Internal {
+                reason: format!(
+                    "{reason}; rolling back the persisted network state also failed ({})",
+                    restore_failures.join("; ")
+                ),
+            }
+        }
+    };
+
+    if new_metadata != old_metadata {
+        if let Err(error) = write_network_attachment_metadata_confined(vm_dir, &new_metadata) {
+            return Err(restore_all(format!(
+                "network attachment metadata persistence failed after config write: {error}"
+            )));
+        }
+    }
+
+    if let Err(error) = rebuild_cloud_init_seed_from_config(vm_dir, vm_id, &new_metadata).await {
+        return Err(restore_all(format!(
+            "cloud-init seed rebuild failed after network config write: {error}"
+        )));
+    }
+    Ok(())
+}
+
+fn render_cloud_init_network_config(nics: &[crate::adapter::VmNicConfig]) -> String {
+    let mut network_config = String::from("version: 2\nethernets:\n");
+    for (idx, nic) in nics.iter().enumerate() {
+        if nic.mac_address.is_empty() || nic.ip_address.is_empty() {
+            continue;
+        }
+        let prefix = nic.cidr.split_once('/').map(|(_, p)| p).unwrap_or("24");
+        let gateway = if nic.gateway.is_empty() {
+            let parts: Vec<&str> = nic.ip_address.split('.').collect();
+            if parts.len() == 4 {
+                format!("{}.{}.{}.1", parts[0], parts[1], parts[2])
+            } else {
+                String::new()
+            }
+        } else {
+            nic.gateway.clone()
+        };
+
+        let iface_name = format!("id{}", idx);
+        network_config.push_str(&format!(
+            "  {}:\n    match:\n      macaddress: \"{}\"\n    dhcp4: false\n    addresses:\n      - {}/{}\n",
+            iface_name, nic.mac_address, nic.ip_address, prefix
+        ));
+        if !gateway.is_empty() {
+            network_config.push_str(&format!(
+                "    routes:\n      - to: default\n        via: {}\n",
+                gateway
+            ));
+        }
+    }
+
+    if network_config.lines().count() <= 2 {
+        // No valid NICs with IPAM data — fallback to DHCP with virtio matching.
+        network_config.push_str("  id0:\n    match:\n      driver: virtio*\n    dhcp4: true\n");
+    }
+    network_config
+}
+
+fn seed_nics_from_persisted(
+    vm_dir: &Path,
+    metadata: &[PersistedNetworkAttachmentMetadata],
+) -> Result<Vec<crate::adapter::VmNicConfig>, ChvError> {
+    let ports = read_persisted_network_ports(vm_dir)?;
+    let legacy = recover_seed_network_addressing(vm_dir);
+    let mut nics = Vec::with_capacity(ports.len());
+    for port in ports {
+        let sidecar = metadata.iter().find(|entry| {
+            if let Some(id) = port.id.as_deref() {
+                entry.port_id == id
+                    || (entry.attachment_id == id)
+                    || network_port_matches_attachment(id, &entry.attachment_id)
+            } else {
+                !entry.mac_address.is_empty() && entry.mac_address.eq_ignore_ascii_case(&port.mac)
+            }
+        });
+        let legacy_addr = legacy.get(&port.mac.to_ascii_lowercase());
+        let network_id = sidecar
+            .map(|entry| entry.network_id.clone())
+            .or_else(|| {
+                port.id.as_deref().and_then(|id| {
+                    decode_network_port_id(id).map(|(_, network)| network.to_string())
+                })
+            })
+            .unwrap_or_default();
+        let (ip_address, cidr, gateway) = match sidecar {
+            Some(entry) if !entry.ip_address.is_empty() => (
+                entry.ip_address.clone(),
+                entry.cidr.clone(),
+                entry.gateway.clone(),
+            ),
+            _ => legacy_addr
+                .cloned()
+                .unwrap_or_else(|| (String::new(), DEFAULT_NIC_CIDR.to_string(), String::new())),
+        };
+        nics.push(crate::adapter::VmNicConfig {
+            network_id,
+            mac_address: port.mac,
+            ip_address,
+            tap_name: port.tap,
+            cidr,
+            gateway,
+        });
+    }
+    Ok(nics)
+}
+
+async fn rebuild_cloud_init_seed_from_config(
+    vm_dir: &Path,
+    vm_id: &str,
+    metadata: &[PersistedNetworkAttachmentMetadata],
+) -> Result<(), ChvError> {
+    let nics = seed_nics_from_persisted(vm_dir, metadata)?;
+    let seed_dir = vm_dir.join("seed");
+    let read_existing = |path: PathBuf| async move { tokio::fs::read(&path).await.ok() };
+    let old_user_data = read_existing(seed_dir.join("user-data")).await;
+    let old_meta_data = read_existing(seed_dir.join("meta-data")).await;
+    let old_network_config = read_existing(seed_dir.join("network-config")).await;
+    let old_seed_iso = read_existing(vm_dir.join("seed.iso")).await;
+
+    let user_data = old_user_data
+        .clone()
+        .unwrap_or_else(|| resolve_cloud_init_userdata(None).as_bytes().to_vec());
+    let meta_data = cloud_init_meta_data(vm_id).into_bytes();
+    let network_config = render_cloud_init_network_config(&nics).into_bytes();
+
+    tokio::fs::create_dir_all(&seed_dir)
+        .await
+        .map_err(|e| ChvError::Io {
+            path: seed_dir.to_string_lossy().to_string(),
+            source: e,
+        })?;
+    let counter = NETWORK_SEED_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let stage_name = format!(".seed-next-{}-{}", std::process::id(), counter);
+    let stage_dir = vm_dir.join(&stage_name);
+    tokio::fs::create_dir_all(&stage_dir)
+        .await
+        .map_err(|e| ChvError::Io {
+            path: stage_dir.to_string_lossy().to_string(),
+            source: e,
+        })?;
+    let temp_iso = vm_dir.join(format!("{stage_name}.iso"));
+    let stage_result: Result<(), ChvError> = async {
+        tokio::fs::write(stage_dir.join("user-data"), &user_data)
+            .await
+            .map_err(|e| ChvError::Io {
+                path: "user-data".to_string(),
+                source: e,
+            })?;
+        tokio::fs::write(stage_dir.join("meta-data"), &meta_data)
+            .await
+            .map_err(|e| ChvError::Io {
+                path: "meta-data".to_string(),
+                source: e,
+            })?;
+        tokio::fs::write(stage_dir.join("network-config"), &network_config)
+            .await
+            .map_err(|e| ChvError::Io {
+                path: "network-config".to_string(),
+                source: e,
+            })?;
+        let output = run_genisoimage(&temp_iso, &stage_dir).await?;
+        if !output.status.success() {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "genisoimage failed while rebuilding cloud-init seed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+            });
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = stage_result {
+        let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+        let _ = tokio::fs::remove_file(&temp_iso).await;
+        return Err(error);
+    }
+
+    let write_seed_file = |name: &'static str, bytes: Vec<u8>| {
+        let seed_dir = seed_dir.clone();
+        async move {
+            #[cfg(test)]
+            {
+                let call = SEED_TEST_WRITE_CALL.with(|counter| {
+                    let next = counter.get() + 1;
+                    counter.set(next);
+                    next
+                });
+                let inject_failure =
+                    SEED_TEST_FAIL_WRITE_ON.with(|fail_on| fail_on.get() == Some(call));
+                if inject_failure {
+                    return Err(ChvError::Internal {
+                        reason: format!("injected cloud-init seed write failure for {name}"),
+                    });
+                }
+            }
+            let confined = restore_marker::ConfinedVmDir::open(&seed_dir).map_err(|reason| {
+                ChvError::Internal {
+                    reason: format!(
+                        "cannot open cloud-init seed dir {}: {reason}",
+                        seed_dir.display()
+                    ),
+                }
+            })?;
+            confined
+                .write_file_atomic(name, &bytes)
+                .map_err(|error| ChvError::Internal {
+                    reason: format!("cannot write cloud-init seed {name}: {error}"),
+                })
+        }
+    };
+    let apply_result: Result<(), ChvError> = async {
+        write_seed_file("user-data", user_data.clone()).await?;
+        write_seed_file("meta-data", meta_data.clone()).await?;
+        write_seed_file("network-config", network_config.clone()).await?;
+        std::fs::rename(&temp_iso, vm_dir.join("seed.iso")).map_err(|error| {
+            ChvError::Internal {
+                reason: format!("cannot atomically replace cloud-init seed.iso: {error}"),
+            }
+        })?;
+        Ok(())
+    }
+    .await;
+    let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+    let _ = tokio::fs::remove_file(&temp_iso).await;
+    if let Err(error) = apply_result {
+        // Best-effort transactional compensation: attempt EVERY restore so one
+        // failed file does not strand the rest, collect all failures, and fold
+        // them into the typed persistence error so callers never see a silent
+        // half-restored seed. The resulting filesystem state is reported
+        // truthfully rather than claiming the original bytes were restored.
+        let mut rollback_failures = Vec::new();
+        for (dir, name, previous) in [
+            (&seed_dir, "user-data", old_user_data.as_deref()),
+            (&seed_dir, "meta-data", old_meta_data.as_deref()),
+            (&seed_dir, "network-config", old_network_config.as_deref()),
+        ] {
+            if let Err(failure) = restore_seed_file(dir, name, previous).await {
+                rollback_failures.push(failure);
+            }
+        }
+        if let Some(old_iso) = old_seed_iso.as_deref() {
+            if let Err(failure) = restore_seed_file(vm_dir, "seed.iso", Some(old_iso)).await {
+                rollback_failures.push(failure);
+            }
+        }
+        if rollback_failures.is_empty() {
+            return Err(error);
+        }
+        return Err(seed_rebuild_error_with_rollback(
+            error,
+            &rollback_failures.join("; "),
+        ));
+    }
+    Ok(())
+}
+
+/// Preserve the original typed failure code while surfacing every cloud-init
+/// seed compensation failure in the returned error detail.
+fn seed_rebuild_error_with_rollback(original: ChvError, rollback: &str) -> ChvError {
+    let suffix = format!("; cloud-init seed rollback also failed: {rollback}");
+    match original {
+        ChvError::BadRequest { reason } => ChvError::BadRequest {
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::InvalidArgument { field, reason } => ChvError::InvalidArgument {
+            field,
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::Conflict { resource, id } => ChvError::Conflict {
+            resource,
+            id: format!("{id}{suffix}"),
+        },
+        ChvError::Precondition { code, reason } => ChvError::Precondition {
+            code,
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::NotFound { resource, id } => ChvError::NotFound {
+            resource,
+            id: format!("{id}{suffix}"),
+        },
+        ChvError::NetworkUnavailable { resource, reason } => ChvError::NetworkUnavailable {
+            resource,
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::Internal { reason } => ChvError::Internal {
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::Io { path, source } => ChvError::Io {
+            path,
+            source: std::io::Error::other(format!("{source}{suffix}")),
+        },
+        other => ChvError::Internal {
+            reason: format!("{other}{suffix}"),
+        },
+    }
+}
+
+async fn restore_seed_file(dir: &Path, name: &str, previous: Option<&[u8]>) -> Result<(), String> {
+    #[cfg(test)]
+    if SEED_TEST_FAIL_RESTORE.with(|fail_name| fail_name.borrow().as_deref() == Some(name)) {
+        return Err(format!(
+            "injected cloud-init seed rollback failure for {name}"
+        ));
+    }
+    match previous {
+        Some(bytes) => {
+            let confined = restore_marker::ConfinedVmDir::open(dir)
+                .map_err(|reason| format!("cannot open {}: {reason}", dir.display()))?;
+            confined
+                .write_file_atomic(name, bytes)
+                .map_err(|error| format!("cannot restore {name}: {error}"))
+        }
+        None => {
+            let path = dir.join(name);
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(format!("cannot remove {name}: {error}")),
+            }
+        }
+    }
+}
+
+/// One persisted `vm-config.json` `net` entry as read for network attachment
+/// reconciliation. `id` is absent on entries written by older agents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PersistedNetworkPort {
+    pub id: Option<String>,
+    pub mac: String,
+    pub tap: String,
+}
+
+/// The canonical persisted identifier for a Core-managed network attachment.
+/// It embeds both ids so detach/replace can recover the network from the
+/// stopped VM's config without a second authority (the Core desired state has
+/// already moved on by execution time). nwd derives its compact tap name from
+/// this value by hashing, so length is not constrained.
+pub(crate) fn network_port_id(attachment_id: &str, network_ref: &str) -> String {
+    format!("{attachment_id}::{network_ref}")
+}
+
+/// Decode a persisted `<attachment_id>::<network_ref>` port identity.
+///
+/// Returns `None` for legacy bare ids, malformed/empty components, or any id
+/// containing a colon in either component (including ambiguous values such as
+/// attachment `a` + network `net::x`). Callers must fail closed rather than
+/// prefix-matching such values.
+pub(crate) fn decode_network_port_id(id: &str) -> Option<(&str, &str)> {
+    let (attachment_id, network_ref) = id.split_once("::")?;
+    if attachment_id.is_empty()
+        || network_ref.is_empty()
+        || attachment_id.contains(':')
+        || network_ref.contains(':')
+    {
+        return None;
+    }
+    Some((attachment_id, network_ref))
+}
+
+/// Exact attachment match for a persisted port id: either the legacy bare
+/// attachment id, or an unambiguous `<attachment_id>::<network_ref>` id whose
+/// decoded attachment component equals `attachment_id`.
+pub(crate) fn network_port_matches_attachment(id: &str, attachment_id: &str) -> bool {
+    if attachment_id.is_empty() || attachment_id.contains(':') {
+        return false;
+    }
+    id == attachment_id
+        || decode_network_port_id(id).is_some_and(|(stored, _)| stored == attachment_id)
+}
+
+#[cfg(test)]
+mod network_port_id_tests {
+    use super::{decode_network_port_id, network_port_id, network_port_matches_attachment};
+
+    #[test]
+    fn colon_ambiguous_port_ids_do_not_collide_or_prefix_match() {
+        // Generated ids for valid colon-free components round-trip exactly.
+        let id = network_port_id("a", "net-b");
+        assert_eq!(id, "a::net-b");
+        assert_eq!(decode_network_port_id(&id), Some(("a", "net-b")));
+        assert!(network_port_matches_attachment(&id, "a"));
+        assert!(!network_port_matches_attachment(&id, "a::net-b"));
+
+        // The historical ambiguous pair: attachment "a" + network "net::x"
+        // vs attachment "a::net" + network "x" both rendered "a::net::x".
+        // Neither may prefix-match attachment "a".
+        let ambiguous = network_port_id("a", "net::x");
+        assert_eq!(ambiguous, "a::net::x");
+        assert_eq!(decode_network_port_id(&ambiguous), None);
+        assert!(!network_port_matches_attachment(&ambiguous, "a"));
+        assert!(!network_port_matches_attachment(&ambiguous, "a::net"));
+        assert!(!network_port_matches_attachment(
+            &network_port_id("a::b", "net"),
+            "a"
+        ));
+        assert_eq!(
+            decode_network_port_id(&network_port_id("a::b", "net")),
+            None
+        );
+        // Legacy bare attachment ids remain readable.
+        assert!(network_port_matches_attachment("a", "a"));
+    }
+}
+
+/// A target `net` entry for attach/replace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NetworkPortEntry {
+    pub id: String,
+    pub mac: String,
+    pub tap: String,
+}
+
+/// One atomic edit to the persisted `vm-config.json` `net` array.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PersistedNetworkConfigChange {
+    Upsert {
+        attachment_id: String,
+        entry: NetworkPortEntry,
+    },
+    Remove {
+        attachment_id: String,
+        mac_hint: Option<String>,
+    },
+    Replace {
+        attachment_id: String,
+        mac_hint: Option<String>,
+        new: NetworkPortEntry,
+    },
+}
+
+fn network_entry_matches_attachment(entry_id: Option<&str>, attachment_id: &str) -> bool {
+    entry_id.is_some_and(|id| network_port_matches_attachment(id, attachment_id))
+}
+
+fn find_persisted_network_entry(
+    net: &[serde_json::Value],
+    attachment_id: &str,
+    mac_hint: Option<&str>,
+) -> Option<usize> {
+    if let Some(index) = net.iter().position(|entry| {
+        let id = entry.get("id").and_then(serde_json::Value::as_str);
+        network_entry_matches_attachment(id, attachment_id)
+    }) {
+        return Some(index);
+    }
+    let mac_hint = mac_hint.map(str::trim).filter(|mac| !mac.is_empty())?;
+    net.iter().position(|entry| {
+        entry
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .is_none()
+            && entry
+                .get("mac")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|mac| mac.eq_ignore_ascii_case(mac_hint))
+    })
+}
+
+/// Read the persisted `net` entries from a VM's `vm-config.json`.
+pub(crate) fn read_persisted_network_ports(
+    vm_dir: &Path,
+) -> Result<Vec<PersistedNetworkPort>, ChvError> {
+    let path = vm_config_file(vm_dir);
+    let body = std::fs::read_to_string(&path).map_err(|error| ChvError::Internal {
+        reason: format!(
+            "cannot read persisted network attachments: {} is unreadable: {error}",
+            path.display()
+        ),
+    })?;
+    let payload: serde_json::Value =
+        serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot read persisted network attachments: {} is unparseable: {error}",
+                path.display()
+            ),
+        })?;
+    let Some(net) = payload.get("net") else {
+        return Ok(Vec::new());
+    };
+    let Some(net) = net.as_array() else {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "cannot read persisted network attachments: {} net is not an array",
+                path.display()
+            ),
+        });
+    };
+    let mut ports = Vec::with_capacity(net.len());
+    for (index, entry) in net.iter().enumerate() {
+        let Some(object) = entry.as_object() else {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot read persisted network attachments: {} net[{index}] is not an object",
+                    path.display()
+                ),
+            });
+        };
+        let id = match object.get("id") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(id)) => Some(id.clone()),
+            Some(_) => {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot read persisted network attachments: {} net[{index}].id is not a string",
+                        path.display()
+                    ),
+                });
+            }
+        };
+        let mac = object
+            .get("mac")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let tap = object
+            .get("tap")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        ports.push(PersistedNetworkPort { id, mac, tap });
+    }
+    Ok(ports)
+}
+
+/// Atomically converge the persisted `net` array for the next VMM start.
+/// Mirrors [`persist_disk_for_next_boot`]: verify the intended payload before
+/// writing, verify the readback after, and restore the exact pre-write body on
+/// a post-rename durability failure.
+pub(crate) fn persist_network_config_change(
+    vm_dir: &Path,
+    change: &PersistedNetworkConfigChange,
+) -> Result<(), ChvError> {
+    persist_network_config_change_with_writer(vm_dir, change, write_vm_config_atomically)
+}
+
+#[cfg(test)]
+fn persist_network_config_change_with_sync<F, G>(
+    vm_dir: &Path,
+    change: &PersistedNetworkConfigChange,
+    mut sync_temp: F,
+    mut sync_directory: G,
+) -> Result<(), ChvError>
+where
+    F: FnMut(&std::fs::File) -> std::io::Result<()>,
+    G: FnMut(&Path) -> std::io::Result<()>,
+{
+    persist_network_config_change_with_writer(vm_dir, change, |path, payload| {
+        write_vm_config_atomically_with_sync(path, payload, &mut sync_temp, &mut sync_directory)
+    })
+}
+
+fn persist_network_config_change_with_writer<W>(
+    vm_dir: &Path,
+    change: &PersistedNetworkConfigChange,
+    mut write_config: W,
+) -> Result<(), ChvError>
+where
+    W: FnMut(&Path, &str) -> Result<(), AtomicWriteError>,
+{
+    let path = vm_config_file(vm_dir);
+    let body = std::fs::read_to_string(&path).map_err(|error| ChvError::Internal {
+        reason: format!(
+            "cannot persist network attachment for the next boot: {} is unreadable: {error}",
+            path.display()
+        ),
+    })?;
+    let mut payload: serde_json::Value =
+        serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot persist network attachment for the next boot: {} is unparseable: {error}",
+                path.display()
+            ),
+        })?;
+    let Some(object) = payload.as_object_mut() else {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "cannot persist network attachment for the next boot: {} is not an object",
+                path.display()
+            ),
+        });
+    };
+    let net = object
+        .entry("net")
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    let Some(net) = net.as_array_mut() else {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "cannot persist network attachment for the next boot: {} net is not an array",
+                path.display()
+            ),
+        });
+    };
+    let mut changed = true;
+    match change {
+        PersistedNetworkConfigChange::Upsert {
+            attachment_id,
+            entry,
+        } => {
+            let object = serde_json::Map::from_iter([
+                ("id".to_string(), serde_json::Value::from(entry.id.clone())),
+                (
+                    "mac".to_string(),
+                    serde_json::Value::from(entry.mac.clone()),
+                ),
+                (
+                    "tap".to_string(),
+                    serde_json::Value::from(entry.tap.clone()),
+                ),
+            ]);
+            if let Some(index) = find_persisted_network_entry(net, attachment_id, Some(&entry.mac))
+            {
+                if let Some(existing) = net[index].as_object_mut() {
+                    existing.insert("id".into(), serde_json::Value::from(entry.id.clone()));
+                    existing.insert("mac".into(), serde_json::Value::from(entry.mac.clone()));
+                    existing.insert("tap".into(), serde_json::Value::from(entry.tap.clone()));
+                    changed = true;
+                } else {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "cannot persist network attachment for the next boot: {} entry is not an object",
+                            path.display()
+                        ),
+                    });
+                }
+            } else {
+                net.push(serde_json::Value::Object(object));
+            }
+        }
+        PersistedNetworkConfigChange::Remove {
+            attachment_id,
+            mac_hint,
+        } => {
+            if let Some(index) =
+                find_persisted_network_entry(net, attachment_id, mac_hint.as_deref())
+            {
+                net.remove(index);
+            } else {
+                changed = false;
+            }
+        }
+        PersistedNetworkConfigChange::Replace {
+            attachment_id,
+            mac_hint,
+            new,
+        } => {
+            let Some(index) = find_persisted_network_entry(net, attachment_id, mac_hint.as_deref())
+            else {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot persist network attachment for the next boot: {} has no entry for attachment {attachment_id}",
+                        path.display()
+                    ),
+                });
+            };
+            let desired = serde_json::json!({
+                "id": new.id,
+                "mac": new.mac,
+                "tap": new.tap,
+            });
+            if net[index] == desired {
+                changed = false;
+            } else {
+                let Some(target) = net[index].as_object_mut() else {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "cannot persist network attachment for the next boot: {} entry is not an object",
+                            path.display()
+                        ),
+                    });
+                };
+                target.insert("id".into(), serde_json::Value::from(new.id.clone()));
+                target.insert("mac".into(), serde_json::Value::from(new.mac.clone()));
+                target.insert("tap".into(), serde_json::Value::from(new.tap.clone()));
+            }
+        }
+    }
+    verify_persisted_network_change(&payload, &path, change)?;
+    if !changed {
+        return Ok(());
+    }
+    let serialized = payload.to_string();
+    let intended: serde_json::Value =
+        serde_json::from_str(&serialized).map_err(|error| ChvError::Internal {
+            reason: format!(
+                "updated vm-config payload for {} does not reparse: {error}",
+                path.display()
+            ),
+        })?;
+    verify_persisted_network_change(&intended, &path, change)?;
+    match write_config(&path, &serialized) {
+        Ok(()) => {}
+        Err(AtomicWriteError::BeforeRename(error)) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist network attachment for the next boot: writing {} failed: {error}",
+                    path.display()
+                ),
+            });
+        }
+        Err(AtomicWriteError::AfterRename(error)) => {
+            warn!(
+                vm_dir = %vm_dir.display(),
+                path = %path.display(),
+                error = %error,
+                "vm-config write failed after rename; restoring the pre-write payload"
+            );
+            match write_config(&path, &body) {
+                Ok(()) => {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "cannot persist network attachment for the next boot: writing {} failed ({error}); the pre-write payload was restored",
+                            path.display()
+                        ),
+                    });
+                }
+                Err(restore_error) => {
+                    error!(
+                        vm_dir = %vm_dir.display(),
+                        path = %path.display(),
+                        error = %error,
+                        restore_error = %restore_error,
+                        "vm-config write failed after rename and the pre-write payload could not be restored; persisted state is ambiguous"
+                    );
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "cannot persist network attachment for the next boot: writing {} failed ({error}); restoring the pre-write payload also failed ({restore_error}), so the persisted state is ambiguous",
+                            path.display()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    let persisted = std::fs::read_to_string(&path).map_err(|error| ChvError::Internal {
+        reason: format!(
+            "cannot persist network attachment for the next boot: {} is unreadable after write: {error}",
+            path.display()
+        ),
+    })?;
+    let persisted: serde_json::Value =
+        serde_json::from_str(&persisted).map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot persist network attachment for the next boot: {} is unparseable after write: {error}",
+                path.display()
+            ),
+        })?;
+    verify_persisted_network_change(&persisted, &path, change)
+}
+
+fn verify_persisted_network_change(
+    payload: &serde_json::Value,
+    path: &Path,
+    change: &PersistedNetworkConfigChange,
+) -> Result<(), ChvError> {
+    let net = payload
+        .get("net")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| ChvError::Internal {
+            reason: format!(
+                "cannot persist network attachment for the next boot: {} has no net array",
+                path.display()
+            ),
+        })?;
+    let verify_entry = |entry: &serde_json::Value,
+                        expected: &NetworkPortEntry,
+                        path: &Path|
+     -> Result<(), ChvError> {
+        let matches = entry.get("id").and_then(serde_json::Value::as_str)
+            == Some(expected.id.as_str())
+            && entry.get("mac").and_then(serde_json::Value::as_str) == Some(expected.mac.as_str())
+            && entry.get("tap").and_then(serde_json::Value::as_str) == Some(expected.tap.as_str());
+        if !matches {
+            return Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot persist network attachment for the next boot: {} readback does not carry the expected net entry {:?}",
+                        path.display(),
+                        expected
+                    ),
+                });
+        }
+        Ok(())
+    };
+    match change {
+        PersistedNetworkConfigChange::Upsert {
+            attachment_id,
+            entry,
+        } => {
+            let matches: Vec<&serde_json::Value> = net
+                .iter()
+                .filter(|item| {
+                    network_entry_matches_attachment(
+                        item.get("id").and_then(serde_json::Value::as_str),
+                        attachment_id,
+                    )
+                })
+                .collect();
+            if matches.len() != 1 {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot persist network attachment for the next boot: {} must carry exactly one net entry for attachment {attachment_id}",
+                        path.display()
+                    ),
+                });
+            }
+            verify_entry(matches[0], entry, path)?;
+        }
+        PersistedNetworkConfigChange::Remove {
+            attachment_id,
+            mac_hint,
+        } => {
+            if net.iter().any(|item| {
+                network_entry_matches_attachment(
+                    item.get("id").and_then(serde_json::Value::as_str),
+                    attachment_id,
+                )
+            }) {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot persist network attachment for the next boot: {} still lists attachment {attachment_id}",
+                        path.display()
+                    ),
+                });
+            }
+            if let Some(mac_hint) = mac_hint.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                if net.iter().any(|item| {
+                    item.get("id").and_then(serde_json::Value::as_str).is_none()
+                        && item
+                            .get("mac")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|mac| mac.eq_ignore_ascii_case(mac_hint))
+                }) {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "cannot persist network attachment for the next boot: {} still lists a legacy net entry for attachment {attachment_id}",
+                            path.display()
+                        ),
+                    });
+                }
+            }
+        }
+        PersistedNetworkConfigChange::Replace {
+            attachment_id, new, ..
+        } => {
+            let matches: Vec<&serde_json::Value> = net
+                .iter()
+                .filter(|item| {
+                    network_entry_matches_attachment(
+                        item.get("id").and_then(serde_json::Value::as_str),
+                        attachment_id,
+                    )
+                })
+                .collect();
+            if matches.len() != 1 {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot persist network attachment for the next boot: {} must carry exactly one net entry for attachment {attachment_id}",
+                        path.display()
+                    ),
+                });
+            }
+            verify_entry(matches[0], new, path)?;
+        }
+    }
+    Ok(())
+}
+
 /// Remove a hot-removed device from the persisted `vm.create` payload.
 /// Best effort, same rationale as [`persist_hot_added_disk`].
 pub(crate) fn persist_hot_removed_device(vm_dir: &Path, device_id: &str) {
@@ -5669,40 +6817,7 @@ async fn build_cloud_init_seed(
     write_cloud_init_userdata(&seed_dir, userdata).await?;
 
     // Generate network-config v2 with MAC-matched static IPs from the control plane IPAM.
-    let mut network_config = String::from("version: 2\nethernets:\n");
-    for (idx, nic) in nics.iter().enumerate() {
-        if nic.mac_address.is_empty() || nic.ip_address.is_empty() {
-            continue;
-        }
-        let prefix = nic.cidr.split_once('/').map(|(_, p)| p).unwrap_or("24");
-        let gateway = if nic.gateway.is_empty() {
-            let parts: Vec<&str> = nic.ip_address.split('.').collect();
-            if parts.len() == 4 {
-                format!("{}.{}.{}.1", parts[0], parts[1], parts[2])
-            } else {
-                String::new()
-            }
-        } else {
-            nic.gateway.clone()
-        };
-
-        let iface_name = format!("id{}", idx);
-        network_config.push_str(&format!(
-            "  {}:\n    match:\n      macaddress: \"{}\"\n    dhcp4: false\n    addresses:\n      - {}/{}\n",
-            iface_name, nic.mac_address, nic.ip_address, prefix
-        ));
-        if !gateway.is_empty() {
-            network_config.push_str(&format!(
-                "    routes:\n      - to: default\n        via: {}\n",
-                gateway
-            ));
-        }
-    }
-
-    if network_config.lines().count() <= 2 {
-        // No valid NICs with IPAM data — fallback to DHCP with virtio matching.
-        network_config.push_str("  id0:\n    match:\n      driver: virtio*\n    dhcp4: true\n");
-    }
+    let network_config = render_cloud_init_network_config(nics);
 
     tokio::fs::write(seed_dir.join("network-config"), network_config.as_bytes())
         .await
@@ -10259,6 +11374,16 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         Ok(())
     }
 
+    async fn apply_stopped_vm_network_mutation(
+        &self,
+        vm_id: &str,
+        operation_id: Option<&str>,
+        mutation: &dyn StoppedVmNetworkMutation,
+    ) -> Result<(), StoppedVmNetworkMutationError> {
+        self.apply_stopped_vm_network_mutation_locked(vm_id, operation_id, mutation)
+            .await
+    }
+
     async fn update_vm_compute(
         &self,
         vm_id: &str,
@@ -11277,6 +12402,287 @@ impl AdoptedVmHandle {
 }
 
 impl ProcessCloudHypervisorAdapter {
+    /// B1 (#1201): prove the VM stopped and run a network attachment mutation
+    /// under the per-VM lifecycle lock. Every tracked VMM that reports the
+    /// stopped vocabulary (`Stopped`/`Created`/`Shutdown`) is retired BEFORE
+    /// the mutation callback runs, so its loaded config can never go stale
+    /// and the next start respawns from the updated persisted payload. A
+    /// teardown failure restores the live runtime entry and returns without
+    /// running the callback; a callback failure after successful teardown
+    /// leaves the VMM truthfully retired so a retry converges.
+    async fn apply_stopped_vm_network_mutation_locked(
+        &self,
+        vm_id: &str,
+        operation_id: Option<&str>,
+        mutation: &dyn StoppedVmNetworkMutation,
+    ) -> Result<(), StoppedVmNetworkMutationError> {
+        let mut __guard = VmOpGuard::new("network_attach");
+        // The lock is held across stopped-state proof, pre-callback teardown
+        // of a tracked non-running VMM, the callback (nwd side effects +
+        // persisted network config), and any rollback/cleanup.
+        let lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        if !is_safe_resource_id(vm_id) {
+            return Err(StoppedVmNetworkMutationError::Failed(ChvError::NotFound {
+                resource: "vm".to_string(),
+                id: vm_id.to_string(),
+            }));
+        }
+        let tracked_socket = {
+            let vms = self.vms.read().await;
+            vms.get(vm_id).map(|proc| proc.api_socket.clone())
+        };
+        if let Some(api_socket) = tracked_socket {
+            let vm_dir = api_socket
+                .parent()
+                .ok_or_else(|| {
+                    StoppedVmNetworkMutationError::Failed(ChvError::Internal {
+                        reason: format!(
+                            "api socket path has no parent directory for vm {vm_id}: {}",
+                            api_socket.display()
+                        ),
+                    })
+                })?
+                .to_path_buf();
+            let info =
+                Self::ch_api_request_with_body(&api_socket, "GET", "/api/v1/vm.info", None).await;
+            match info {
+                Ok((200, body)) => {
+                    let response_json: serde_json::Value =
+                        serde_json::from_str(&body).map_err(|error| {
+                            StoppedVmNetworkMutationError::RequiresStoppedVm {
+                                reason: format!("failed to parse vm.info for vm {vm_id}: {error}"),
+                            }
+                        })?;
+                    let state = response_json
+                        .get("state")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let state_key = state.to_ascii_lowercase();
+                    match state_key.as_str() {
+                        "stopped" | "created" | "shutdown" => {
+                            // Retire the tracked non-running VMM BEFORE
+                            // applying the durable network mutation. Even a
+                            // raw `Stopped` VMM still holds its old loaded
+                            // NIC config, so leaving it tracked would make
+                            // the next start `/vm.boot` stale config instead
+                            // of respawning from the updated payload. A
+                            // teardown failure restores the live runtime
+                            // entry and returns without running the callback,
+                            // so config/metadata/seed/nwd never diverge from
+                            // the VMM. Once teardown succeeds the VMM is
+                            // truthfully dead; a callback failure then leaves
+                            // a coherent stopped VM that a retry converges.
+                            let removed = self.vms.write().await.remove(vm_id);
+                            let mut teardown = match removed {
+                                Some(proc) => {
+                                    proc.console_fanout.clear_scrollback();
+                                    let mut teardown = RemovedVmmTeardown::new(
+                                        self,
+                                        vm_id,
+                                        proc,
+                                        Some(CancelledStopCleanup {
+                                            vm_dir: Some(vm_dir.clone()),
+                                            vsock_relay: self.vsock_relay.clone(),
+                                            boot_liveness_pending: Some(Arc::clone(
+                                                &self.boot_liveness_pending,
+                                            )),
+                                        }),
+                                        lifecycle,
+                                    );
+                                    if let Err(error) =
+                                        self.shutdown_removed_vmm_or_kill(&mut teardown).await
+                                    {
+                                        return Err(StoppedVmNetworkMutationError::Failed(
+                                            ChvError::Internal {
+                                                reason: format!(
+                                                    "failed to tear down non-running VMM for vm {vm_id} before network mutation: {error}"
+                                                ),
+                                            },
+                                        ));
+                                    }
+                                    Some(teardown)
+                                }
+                                None => None,
+                            };
+                            let apply_result = mutation.apply().await;
+                            match rotate_console_log(&vm_dir).await {
+                                Ok(()) => info!(
+                                    vm_id = %vm_id,
+                                    state = %state,
+                                    "rotated console.log → console.log.last on network mutation teardown"
+                                ),
+                                Err(e) => warn!(
+                                    vm_id = %vm_id,
+                                    error = %e,
+                                    "failed to rotate console.log on network mutation teardown"
+                                ),
+                            }
+                            self.stop_vsock_relay(vm_id).await;
+                            self.clear_boot_liveness_pending(vm_id);
+                            if let Some(teardown) = &mut teardown {
+                                teardown.complete();
+                            }
+                            apply_result.map_err(StoppedVmNetworkMutationError::Failed)?;
+                            __guard.succeeded = true;
+                            info!(
+                                vm_id = %vm_id,
+                                state = %state,
+                                op = operation_id.unwrap_or("-"),
+                                "retired non-running VMM before stopped-VM network mutation"
+                            );
+                            drop(teardown);
+                            Ok(())
+                        }
+                        _ => Err(StoppedVmNetworkMutationError::RequiresStoppedVm {
+                            reason: format!(
+                                "vm {vm_id} is in state {state:?}, not a proven stopped state"
+                            ),
+                        }),
+                    }
+                }
+                Ok((status, body)) => Err(StoppedVmNetworkMutationError::RequiresStoppedVm {
+                    reason: format!(
+                        "vm.info returned unexpected status {status} for vm {vm_id}: {body}"
+                    ),
+                }),
+                Err(error) => {
+                    let liveness = {
+                        let mut vms = self.vms.write().await;
+                        match vms.get_mut(vm_id) {
+                            Some(proc) => proc.child.prove_exited(&api_socket),
+                            None => {
+                                return Err(StoppedVmNetworkMutationError::Failed(
+                                    ChvError::Internal {
+                                        reason: format!(
+                                            "runtime entry for vm {vm_id} disappeared during network stopped-state proof"
+                                        ),
+                                    },
+                                ))
+                            }
+                        }
+                    };
+                    match liveness {
+                        Liveness::Exited => {
+                            // Retire the stale dead runtime entry and finish
+                            // its console/relay/liveness cleanup BEFORE the
+                            // callback. Callback failures must not leave a
+                            // removed VMM's runtime state behind: retire it
+                            // truthfully first, then surface the callback error.
+                            let removed = self.vms.write().await.remove(vm_id);
+                            if let Some(proc) = &removed {
+                                proc.console_fanout.clear_scrollback();
+                            }
+                            let mut teardown = RemovedVmmTeardown::new_removed(
+                                self,
+                                vm_id,
+                                removed,
+                                Some(CancelledStopCleanup {
+                                    vm_dir: Some(vm_dir.clone()),
+                                    vsock_relay: self.vsock_relay.clone(),
+                                    boot_liveness_pending: Some(Arc::clone(
+                                        &self.boot_liveness_pending,
+                                    )),
+                                }),
+                                lifecycle,
+                            );
+                            teardown.finish_dead();
+                            match rotate_console_log(&vm_dir).await {
+                                Ok(()) => info!(
+                                    vm_id = %vm_id,
+                                    "rotated console.log → console.log.last on exited network mutation"
+                                ),
+                                Err(e) => warn!(
+                                    vm_id = %vm_id,
+                                    error = %e,
+                                    "failed to rotate console.log on exited network mutation"
+                                ),
+                            }
+                            self.stop_vsock_relay(vm_id).await;
+                            self.clear_boot_liveness_pending(vm_id);
+                            teardown.complete();
+                            let apply_result = mutation.apply().await;
+                            apply_result
+                                .map_err(StoppedVmNetworkMutationError::Failed)?;
+                            __guard.succeeded = true;
+                            info!(
+                                vm_id = %vm_id,
+                                op = operation_id.unwrap_or("-"),
+                                "applied stopped-VM network mutation for exited vmm"
+                            );
+                            drop(teardown);
+                            Ok(())
+                        }
+                        Liveness::Alive => {
+                            Err(StoppedVmNetworkMutationError::RequiresStoppedVm {
+                                reason: format!(
+                                    "cannot inspect vm {vm_id} state during network attachment: {error}"
+                                ),
+                            })
+                        }
+                        Liveness::Unknown(probe_error) => {
+                            Err(StoppedVmNetworkMutationError::RequiresStoppedVm {
+                                reason: format!(
+                                    "cannot determine vmm liveness for vm {vm_id} during network attachment ({probe_error}): {error}"
+                                ),
+                            })
+                        }
+                    }
+                }
+            }
+        } else {
+            // Untracked path: prove no live VMM owns the socket before
+            // treating the on-disk VM as stopped.
+            let Some(vms_root) = self
+                .vms_root
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+            else {
+                return Err(StoppedVmNetworkMutationError::Failed(ChvError::NotFound {
+                    resource: "vm".to_string(),
+                    id: vm_id.to_string(),
+                }));
+            };
+            let vm_dir = vms_root.join("vms").join(vm_id);
+            if !vm_config_file(&vm_dir).is_file() {
+                return Err(StoppedVmNetworkMutationError::Failed(ChvError::NotFound {
+                    resource: "vm".to_string(),
+                    id: vm_id.to_string(),
+                }));
+            }
+            let api_socket = vm_dir.join("vm.sock");
+            match scan_live_vmm_on_socket(&api_socket) {
+                UntrackedVmmScan::None => {}
+                UntrackedVmmScan::Found(pid) => {
+                    return Err(StoppedVmNetworkMutationError::RequiresStoppedVm {
+                        reason: format!(
+                            "an untracked live cloud-hypervisor process (pid {pid}) still owns vm {vm_id}'s runtime dir"
+                        ),
+                    });
+                }
+                UntrackedVmmScan::Unreadable(error) => {
+                    return Err(StoppedVmNetworkMutationError::RequiresStoppedVm {
+                        reason: format!(
+                            "cannot prove vm {vm_id} is stopped before network attachment: scanning for a live VMM failed ({error})"
+                        ),
+                    });
+                }
+            }
+            mutation
+                .apply()
+                .await
+                .map_err(StoppedVmNetworkMutationError::Failed)?;
+            __guard.succeeded = true;
+            info!(
+                vm_id = %vm_id,
+                op = operation_id.unwrap_or("-"),
+                "applied stopped-VM network mutation to absent/untracked vm"
+            );
+            Ok(())
+        }
+    }
+
     async fn update_vm_compute_with_persist<F>(
         &self,
         vm_id: &str,
@@ -12317,7 +13723,8 @@ mod tests {
     use super::BROADCASTER_START_TIMEOUT;
     use crate::adapter::{
         CloudHypervisorAdapter, ComputeUpdateOutcome, SnapshotResumeGate, SnapshotVmFailure,
-        VmConfig, VmDiskConfig, VmVsockConfig,
+        StoppedVmNetworkMutation, StoppedVmNetworkMutationError, VmConfig, VmDiskConfig,
+        VmNicConfig, VmVsockConfig,
     };
     use crate::core_runtime::CloudHypervisorCoreRuntime;
     use crate::mock::MockHostResourceController;
@@ -13053,6 +14460,173 @@ mod tests {
             "no .tmp debris may remain: {:?}",
             vm_config_tmp_debris(&vm_dir)
         );
+    }
+
+    fn network_port(
+        attachment_id: &str,
+        network_ref: &str,
+        mac: &str,
+        tap: &str,
+    ) -> super::NetworkPortEntry {
+        super::NetworkPortEntry {
+            id: super::network_port_id(attachment_id, network_ref),
+            mac: mac.to_string(),
+            tap: tap.to_string(),
+        }
+    }
+
+    #[test]
+    fn network_config_upsert_remove_replace_round_trip() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vm-net-config");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config = vm_config_file(&vm_dir);
+        std::fs::write(&config, r#"{"cpus":1,"net":[]}"#).unwrap();
+
+        let first = network_port("nic-a", "net-a", "02:00:00:00:00:01", "tap-a");
+        super::persist_network_config_change(
+            &vm_dir,
+            &super::PersistedNetworkConfigChange::Upsert {
+                attachment_id: "nic-a".to_string(),
+                entry: first.clone(),
+            },
+        )
+        .expect("upsert");
+        let ports = super::read_persisted_network_ports(&vm_dir).unwrap();
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].id.as_deref(), Some(first.id.as_str()));
+        assert_eq!(ports[0].mac, first.mac);
+        assert_eq!(ports[0].tap, first.tap);
+
+        // Upsert of the same attachment converges in place.
+        super::persist_network_config_change(
+            &vm_dir,
+            &super::PersistedNetworkConfigChange::Upsert {
+                attachment_id: "nic-a".to_string(),
+                entry: first.clone(),
+            },
+        )
+        .expect("idempotent upsert");
+        assert_eq!(
+            super::read_persisted_network_ports(&vm_dir).unwrap().len(),
+            1
+        );
+
+        let second = network_port("nic-a", "net-b", "02:00:00:00:00:02", "tap-b");
+        super::persist_network_config_change(
+            &vm_dir,
+            &super::PersistedNetworkConfigChange::Replace {
+                attachment_id: "nic-a".to_string(),
+                mac_hint: Some(first.mac.clone()),
+                new: second.clone(),
+            },
+        )
+        .expect("replace");
+        let ports = super::read_persisted_network_ports(&vm_dir).unwrap();
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].id.as_deref(), Some(second.id.as_str()));
+        assert_eq!(ports[0].tap, second.tap);
+
+        super::persist_network_config_change(
+            &vm_dir,
+            &super::PersistedNetworkConfigChange::Remove {
+                attachment_id: "nic-a".to_string(),
+                mac_hint: Some(second.mac.clone()),
+            },
+        )
+        .expect("remove");
+        assert!(super::read_persisted_network_ports(&vm_dir)
+            .unwrap()
+            .is_empty());
+        // Removing an already-absent attachment is an idempotent no-op.
+        super::persist_network_config_change(
+            &vm_dir,
+            &super::PersistedNetworkConfigChange::Remove {
+                attachment_id: "nic-a".to_string(),
+                mac_hint: None,
+            },
+        )
+        .expect("idempotent remove");
+    }
+
+    #[test]
+    fn network_config_pre_rename_failure_preserves_payload() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vm-net-pre-rename");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config = vm_config_file(&vm_dir);
+        let body = r#"{"cpus":1,"net":[]}"#.to_string();
+        std::fs::write(&config, &body).unwrap();
+        let entry = network_port("nic-a", "net-a", "02:00:00:00:00:01", "tap-a");
+        let error = super::persist_network_config_change_with_writer(
+            &vm_dir,
+            &super::PersistedNetworkConfigChange::Upsert {
+                attachment_id: "nic-a".to_string(),
+                entry,
+            },
+            |_, _| {
+                Err(super::AtomicWriteError::BeforeRename(
+                    std::io::Error::other("injected pre-rename failure"),
+                ))
+            },
+        )
+        .expect_err("pre-rename failure must be reported");
+        assert!(matches!(error, ChvError::Internal { .. }));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), body);
+    }
+
+    #[test]
+    fn network_config_post_rename_failure_restores_payload_and_retry_converges() {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vm-net-post-rename");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config = vm_config_file(&vm_dir);
+        let body = r#"{"cpus":1,"net":[]}"#.to_string();
+        std::fs::write(&config, &body).unwrap();
+        let entry = network_port("nic-a", "net-a", "02:00:00:00:00:01", "tap-a");
+        let change = super::PersistedNetworkConfigChange::Upsert {
+            attachment_id: "nic-a".to_string(),
+            entry: entry.clone(),
+        };
+        let directory_syncs = Cell::new(0usize);
+        let error = super::persist_network_config_change_with_sync(
+            &vm_dir,
+            &change,
+            |_| Ok(()),
+            |_| {
+                let call = directory_syncs.get();
+                directory_syncs.set(call + 1);
+                if call == 0 {
+                    Err(std::io::Error::other("injected directory sync failure"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect_err("post-rename failure must be reported");
+        match error {
+            ChvError::Internal { reason } => assert!(
+                reason.contains("was restored"),
+                "compensated failure must mention restore: {reason}"
+            ),
+            other => panic!("expected Internal, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            body,
+            "post-rename failure must restore the exact pre-write body"
+        );
+        assert!(
+            vm_config_tmp_debris(&vm_dir).is_empty(),
+            "no temp debris may remain"
+        );
+
+        super::persist_network_config_change(&vm_dir, &change).expect("retry converges");
+        let ports = super::read_persisted_network_ports(&vm_dir).unwrap();
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].id.as_deref(), Some(entry.id.as_str()));
     }
 
     /// #937: after the post-rename failure was compensated, an ordinary retry
@@ -23479,6 +25053,1405 @@ mod tests {
         );
         assert_eq!(mock.vm_info_requests(), 1);
         teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    struct RecordingNetworkMutation {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        fail: bool,
+        check_lock: Option<(Arc<ProcessCloudHypervisorAdapter>, String)>,
+        lock_was_held: Arc<std::sync::atomic::AtomicBool>,
+        vmm_tracked_in_callback: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl RecordingNetworkMutation {
+        fn new() -> Self {
+            Self {
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                fail: false,
+                check_lock: None,
+                lock_was_held: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                vmm_tracked_in_callback: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                fail: true,
+                ..Self::new()
+            }
+        }
+
+        fn checking_lock(adapter: Arc<ProcessCloudHypervisorAdapter>, vm_id: &str) -> Self {
+            Self {
+                check_lock: Some((adapter, vm_id.to_string())),
+                ..Self::new()
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl StoppedVmNetworkMutation for RecordingNetworkMutation {
+        async fn apply(&self) -> Result<(), ChvError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some((adapter, vm_id)) = &self.check_lock {
+                let mutex = adapter.vm_op_lock(vm_id);
+                self.lock_was_held
+                    .store(mutex.try_lock().is_err(), Ordering::SeqCst);
+                let tracked = adapter.vms.read().await.contains_key(vm_id);
+                self.vmm_tracked_in_callback
+                    .store(tracked, Ordering::SeqCst);
+            }
+            if self.fail {
+                Err(ChvError::Internal {
+                    reason: "injected stopped-VM network mutation failure".to_string(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stopped_vm_network_mutation_accepts_stopped_vocabulary_and_tears_down_quiescent_vmm() {
+        for state in ["Stopped", "Created", "Shutdown"] {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let vm_id = format!("vm-net-state-{}", state.to_ascii_lowercase());
+            let (adapter, mock, _console_peer, vm_dir) =
+                hotplug_test_adapter(dir.path(), &vm_id, vec![], 8).await;
+            let config_path = vm_config_file(&vm_dir);
+            let original = compute_update_payload(1, 1024).to_string();
+            std::fs::write(&config_path, &original).unwrap();
+            std::fs::write(vm_console_log(&vm_dir), b"network console evidence").unwrap();
+            mock.set_vm_info_state(state);
+            adapter.note_boot_liveness_pending(&vm_id, Some(123), 5);
+
+            let mutation = RecordingNetworkMutation::checking_lock(Arc::new(adapter), &vm_id);
+            // The helper above owns an adapter clone only for the lock probe; the
+            // trait is invoked through a separate borrow below.
+            let lock_was_held = Arc::clone(&mutation.lock_was_held);
+            let vmm_tracked_in_callback = Arc::clone(&mutation.vmm_tracked_in_callback);
+            let calls = Arc::clone(&mutation.calls);
+            let adapter_ref: &ProcessCloudHypervisorAdapter = mutation
+                .check_lock
+                .as_ref()
+                .expect("lock probe adapter")
+                .0
+                .as_ref();
+            let result = adapter_ref
+                .apply_stopped_vm_network_mutation(&vm_id, Some("op-net-state"), &mutation)
+                .await;
+            assert!(
+                result.is_ok(),
+                "{state}: stopped vocabulary must be accepted: {result:?}"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "{state}: callback must run once"
+            );
+            assert!(
+                lock_was_held.load(Ordering::SeqCst),
+                "{state}: the per-VM lifecycle lock must be held across the callback"
+            );
+            assert!(
+                !vmm_tracked_in_callback.load(Ordering::SeqCst),
+                "{state}: the tracked VMM, including raw Stopped, must already be retired when the callback runs so the next start cannot /vm.boot stale NIC config"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&config_path).unwrap(),
+                original,
+                "{state}: adapter must not touch persisted config"
+            );
+
+            let requests = mock.requests();
+            assert!(requests
+                .first()
+                .is_some_and(|request| request.starts_with("GET /api/v1/vm.info")));
+            assert!(
+                !adapter_ref.vms.read().await.contains_key(&vm_id),
+                "{state}: tracked non-running VMM must be torn down before callback"
+            );
+            assert_eq!(
+                std::fs::read(chv_hypervisor_api::resources::vm_console_log_last(&vm_dir)).unwrap(),
+                b"network console evidence",
+                "{state}: console evidence must be retained"
+            );
+            assert!(
+                !vm_console_log(&vm_dir).exists(),
+                "{state}: console.log must be rotated"
+            );
+            assert!(
+                !adapter_ref
+                    .boot_liveness_pending
+                    .lock()
+                    .unwrap()
+                    .contains_key(&vm_id),
+                "{state}: pending boot liveness must clear after teardown"
+            );
+            assert!(
+                requests
+                    .iter()
+                    .any(|request| request.starts_with("PUT /api/v1/vmm.shutdown")),
+                "{state}: teardown must shut down the quiescent VMM: {requests:?}"
+            );
+            assert!(
+                !requests.iter().any(|request| {
+                    request.starts_with("PUT /api/v1/vm.resize")
+                        || request.starts_with("PUT /api/v1/vm.boot")
+                }),
+                "{state}: teardown must not resize or boot: {requests:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stopped_vm_network_mutation_rejects_running_paused_unknown_and_state_read_errors() {
+        for state in ["Running", "Paused", "Unknown", "", "BreakPoint"] {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let vm_id = "vm-net-reject-state";
+            let (adapter, mock, _console_peer, vm_dir) =
+                hotplug_test_adapter(dir.path(), vm_id, vec![], 4).await;
+            let config_path = vm_config_file(&vm_dir);
+            let original = compute_update_payload(1, 1024).to_string();
+            std::fs::write(&config_path, &original).unwrap();
+            mock.set_vm_info_state(state);
+
+            let mutation = RecordingNetworkMutation::new();
+            let calls = Arc::clone(&mutation.calls);
+            let result = adapter
+                .apply_stopped_vm_network_mutation(vm_id, Some("op-net-reject"), &mutation)
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(StoppedVmNetworkMutationError::RequiresStoppedVm { .. })
+                ),
+                "{state:?}: must fail typed RequiresStoppedVm, got {result:?}"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "{state:?}: callback must not run"
+            );
+            assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+            assert!(adapter.vms.read().await.contains_key(vm_id));
+            let requests = mock.requests();
+            assert_eq!(
+                requests.len(),
+                1,
+                "{state:?}: only vm.info may be issued: {requests:?}"
+            );
+            assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+            teardown_watchdog_vm(&adapter, vm_id).await;
+        }
+
+        // A vm.info read/parse error must fail closed as RequiresStoppedVm
+        // without touching the callback or persisting config.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-net-state-read-error";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 4).await;
+        let config_path = vm_config_file(&vm_dir);
+        let original = compute_update_payload(1, 1024).to_string();
+        std::fs::write(&config_path, &original).unwrap();
+        mock.fail_vm_info_on_call(1);
+        let mutation = RecordingNetworkMutation::new();
+        let calls = Arc::clone(&mutation.calls);
+        let result = adapter
+            .apply_stopped_vm_network_mutation(vm_id, Some("op-net-read-error"), &mutation)
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(StoppedVmNetworkMutationError::RequiresStoppedVm { .. })
+            ),
+            "vm.info failure must map to RequiresStoppedVm, got {result:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn stopped_vm_network_mutation_callback_failure_after_teardown_is_truthful() {
+        for state in ["Stopped", "Created", "Shutdown"] {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let vm_id = format!("vm-net-fail-{}", state.to_ascii_lowercase());
+            let (adapter, mock, _console_peer, vm_dir) =
+                hotplug_test_adapter(dir.path(), &vm_id, vec![], 8).await;
+            let config_path = vm_config_file(&vm_dir);
+            let original = compute_update_payload(1, 1024).to_string();
+            std::fs::write(&config_path, &original).unwrap();
+            std::fs::write(vm_console_log(&vm_dir), b"live console evidence").unwrap();
+            mock.set_vm_info_state(state);
+            adapter.note_boot_liveness_pending(&vm_id, Some(123), 5);
+
+            let mutation = RecordingNetworkMutation::failing();
+            let calls = Arc::clone(&mutation.calls);
+            let result = adapter
+                .apply_stopped_vm_network_mutation(&vm_id, Some("op-net-fail"), &mutation)
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(StoppedVmNetworkMutationError::Failed(
+                        ChvError::Internal { .. }
+                    ))
+                ),
+                "{state}: callback failure must surface Failed(Internal), got {result:?}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(
+                !adapter.vms.read().await.contains_key(&vm_id),
+                "{state}: teardown before the callback leaves the VMM truthfully retired"
+            );
+            assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+            let requests = mock.requests();
+            assert!(
+                requests
+                    .iter()
+                    .any(|r| r.starts_with("PUT /api/v1/vmm.shutdown")),
+                "{state}: teardown must complete before callback failure: {requests:?}"
+            );
+            assert!(
+                !requests.iter().any(|r| {
+                    r.starts_with("PUT /api/v1/vm.resize") || r.starts_with("PUT /api/v1/vm.boot")
+                }),
+                "{state}: teardown must not resize or boot: {requests:?}"
+            );
+            assert!(!vm_console_log(&vm_dir).exists());
+            assert_eq!(
+                std::fs::read(chv_hypervisor_api::resources::vm_console_log_last(&vm_dir)).unwrap(),
+                b"live console evidence"
+            );
+            assert!(
+                !adapter
+                    .boot_liveness_pending
+                    .lock()
+                    .unwrap()
+                    .contains_key(&vm_id),
+                "{state}: the retired VMM's pending boot liveness must clear"
+            );
+            teardown_watchdog_vm(&adapter, &vm_id).await;
+        }
+    }
+
+    struct PersistingNetworkMutation {
+        vm_dir: std::path::PathBuf,
+        vm_id: String,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        nwd_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl StoppedVmNetworkMutation for PersistingNetworkMutation {
+        async fn apply(&self) -> Result<(), ChvError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.nwd_calls.fetch_add(1, Ordering::SeqCst);
+            super::persist_network_attachment_update(
+                &self.vm_dir,
+                &self.vm_id,
+                &super::PersistedNetworkConfigChange::Upsert {
+                    attachment_id: "nic-1".to_string(),
+                    entry: super::NetworkPortEntry {
+                        id: "nic-1::net-a".to_string(),
+                        mac: "02:00:00:00:00:02".to_string(),
+                        tap: "tap-a".to_string(),
+                    },
+                },
+                &super::PersistedNetworkMetadataChange::Upsert(
+                    super::PersistedNetworkAttachmentMetadata {
+                        port_id: "nic-1::net-a".to_string(),
+                        attachment_id: "nic-1".to_string(),
+                        network_id: "net-a".to_string(),
+                        mac_address: "02:00:00:00:00:02".to_string(),
+                        ip_address: "10.44.0.20".to_string(),
+                        cidr: "10.44.0.0/24".to_string(),
+                        gateway: "10.44.0.1".to_string(),
+                    },
+                ),
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn stopped_vm_network_mutation_teardown_failure_preserves_state_and_retry_converges() {
+        for state in ["Stopped", "Created", "Shutdown"] {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let vm_id = format!("vm-net-teardown-fail-{}", state.to_ascii_lowercase());
+            let vm_dir = dir.path().join("vms").join(&vm_id);
+            std::fs::create_dir_all(&vm_dir).unwrap();
+            let api_socket = vm_dir.join("vm.sock");
+            let mock = MockChApiHandle::spawn(&api_socket, 16);
+            mock.set_vm_info_state(state);
+
+            let config_path = vm_config_file(&vm_dir);
+            let original_config =
+                serde_json::json!({"cpus": {"boot_vcpus": 1}, "net": []}).to_string();
+            std::fs::write(&config_path, &original_config).unwrap();
+            let seed_dir = vm_dir.join("seed");
+            std::fs::create_dir_all(&seed_dir).unwrap();
+            let original_network_config =
+                "version: 2\nethernets:\n  id0:\n    match:\n      driver: virtio*\n    dhcp4: true\n";
+            std::fs::write(seed_dir.join("network-config"), original_network_config).unwrap();
+            std::fs::write(vm_console_log(&vm_dir), b"live console evidence").unwrap();
+
+            let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+            let (fanout, _) = ConsoleFanout::new(Vec::new());
+            let console_io = std::fs::File::open("/dev/null").unwrap().into();
+            let mut stand_in = spawn_shell_standin("sleep 30; true", &api_socket);
+            let stand_in_pid = stand_in.id().expect("stand-in pid");
+            wait_for_cmdline_containing(stand_in_pid, &api_socket.to_string_lossy()).await;
+            adapter.vms.write().await.insert(
+                vm_id.clone(),
+                VmProcess {
+                    api_socket: api_socket.clone(),
+                    child: VmmChild::Adopted(stand_in_pid),
+                    console_io,
+                    serial_transport: SerialTransport::Pty,
+                    console_fanout: fanout,
+                    broadcaster: BroadcasterLifecycle::exited(),
+                    cpu_ticks: chv_monitoring_core::CounterState::new(),
+                    last_cpu_at: None,
+                    boot_watermark: AtomicU64::new(0),
+                },
+            );
+            adapter.note_boot_liveness_pending(&vm_id, Some(123), 5);
+
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let nwd_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mutation = PersistingNetworkMutation {
+                vm_dir: vm_dir.clone(),
+                vm_id: vm_id.clone(),
+                calls: Arc::clone(&calls),
+                nwd_calls: Arc::clone(&nwd_calls),
+            };
+
+            let result = adapter
+                .apply_stopped_vm_network_mutation(&vm_id, Some("op-net-teardown-fail"), &mutation)
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(StoppedVmNetworkMutationError::Failed(
+                        ChvError::Internal { .. }
+                    ))
+                ),
+                "{state}: refused teardown must fail typed Failed(Internal), got {result:?}"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "{state}: failed teardown must prevent the durable mutation callback"
+            );
+            assert_eq!(
+                nwd_calls.load(Ordering::SeqCst),
+                0,
+                "{state}: failed teardown must prevent nwd side effects"
+            );
+            assert!(
+                super::pid_exists(stand_in_pid),
+                "{state}: the refused kill must not signal the live stand-in"
+            );
+            {
+                let vms = adapter.vms.read().await;
+                let proc = vms
+                    .get(&vm_id)
+                    .expect("teardown failure must restore the live runtime entry");
+                assert!(
+                    matches!(proc.child, VmmChild::Adopted(pid) if pid == stand_in_pid),
+                    "{state}: restored runtime entry must keep the truthful Adopted handle"
+                );
+            }
+            assert_eq!(
+                std::fs::read_to_string(&config_path).unwrap(),
+                original_config,
+                "{state}: failed teardown must leave vm-config unchanged"
+            );
+            assert!(
+                !vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME).exists(),
+                "{state}: failed teardown must not write attachment metadata"
+            );
+            assert_eq!(
+                std::fs::read_to_string(seed_dir.join("network-config")).unwrap(),
+                original_network_config,
+                "{state}: failed teardown must leave seed network-config unchanged"
+            );
+            assert!(
+                vm_console_log(&vm_dir).exists(),
+                "{state}: failed teardown must not rotate console.log"
+            );
+            assert!(
+                !chv_hypervisor_api::resources::vm_console_log_last(&vm_dir).exists(),
+                "{state}: failed teardown must not create console.log.last"
+            );
+            assert!(
+                adapter
+                    .boot_liveness_pending
+                    .lock()
+                    .unwrap()
+                    .contains_key(&vm_id),
+                "{state}: a live restored VMM keeps its pending boot liveness"
+            );
+            let requests = mock.requests();
+            assert!(
+                requests
+                    .iter()
+                    .any(|r| r.starts_with("PUT /api/v1/vmm.shutdown")),
+                "{state}: teardown failure must come from the shutdown/kill attempt: {requests:?}"
+            );
+
+            // Retry: replace the unkillable adopted stand-in with an owned
+            // child that the verified teardown can retire; the same callback
+            // must converge config/metadata/seed/nwd and runtime tracking.
+            let owned = tokio::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap();
+            adapter.vms.write().await.get_mut(&vm_id).unwrap().child = VmmChild::Owned(owned);
+            adapter
+                .apply_stopped_vm_network_mutation(&vm_id, Some("op-net-teardown-retry"), &mutation)
+                .await
+                .expect("retry after successful teardown must converge");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(nwd_calls.load(Ordering::SeqCst), 1);
+            assert!(
+                !adapter.vms.read().await.contains_key(&vm_id),
+                "{state}: successful retry must remove the runtime entry"
+            );
+            let config: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+            assert_eq!(
+                config["net"],
+                serde_json::json!([{
+                    "id": "nic-1::net-a",
+                    "mac": "02:00:00:00:00:02",
+                    "tap": "tap-a",
+                }]),
+                "{state}: successful retry must persist the network config"
+            );
+            let metadata = super::read_network_attachment_metadata(&vm_dir).unwrap();
+            assert_eq!(metadata.len(), 1);
+            assert_eq!(metadata[0].attachment_id, "nic-1");
+            let network_config = std::fs::read_to_string(seed_dir.join("network-config")).unwrap();
+            assert!(network_config.contains("02:00:00:00:00:02"));
+            assert!(network_config.contains("10.44.0.20/24"));
+            assert!(
+                !adapter
+                    .boot_liveness_pending
+                    .lock()
+                    .unwrap()
+                    .contains_key(&vm_id),
+                "{state}: successful retry clears pending boot liveness"
+            );
+            assert!(!vm_console_log(&vm_dir).exists());
+            assert_eq!(
+                std::fs::read(chv_hypervisor_api::resources::vm_console_log_last(&vm_dir)).unwrap(),
+                b"live console evidence"
+            );
+
+            reap_shell_standin(&mut stand_in, stand_in_pid).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn stopped_vm_network_mutation_waits_for_and_holds_lifecycle_lock() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-net-lock";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        std::fs::write(
+            vm_config_file(&vm_dir),
+            compute_update_payload(1, 1024).to_string(),
+        )
+        .unwrap();
+        mock.set_vm_info_state("Stopped");
+        let adapter = Arc::new(adapter);
+
+        let held = adapter.vm_op_lock(vm_id).lock_owned().await;
+        let mutation_holder = {
+            let adapter = adapter.clone();
+            let vm_id = vm_id.to_string();
+            tokio::spawn(async move {
+                let mutation = RecordingNetworkMutation::checking_lock(adapter.clone(), &vm_id);
+                let calls = Arc::clone(&mutation.calls);
+                let lock_was_held = Arc::clone(&mutation.lock_was_held);
+                let result = adapter
+                    .apply_stopped_vm_network_mutation(&vm_id, Some("op-net-lock"), &mutation)
+                    .await;
+                (result, calls, lock_was_held)
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            mock.requests().is_empty(),
+            "stopped-state proof must wait for the per-VM lifecycle lock"
+        );
+        drop(held);
+        let (result, calls, lock_was_held) = mutation_holder.await.expect("task must not panic");
+        assert!(
+            result.is_ok(),
+            "mutation must succeed after lock release: {result:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            lock_was_held.load(Ordering::SeqCst),
+            "the callback must observe the adapter holding the lock"
+        );
+        assert_eq!(mock.vm_info_requests(), 1);
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn stopped_vm_network_mutation_handles_absent_and_untracked_vms() {
+        // No configured runtime root: absent VM is NotFound and the callback
+        // must not run against unknown config.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        let mutation = RecordingNetworkMutation::new();
+        let calls = Arc::clone(&mutation.calls);
+        let result = adapter
+            .apply_stopped_vm_network_mutation("vm-absent", Some("op-net-absent"), &mutation)
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(StoppedVmNetworkMutationError::Failed(
+                    ChvError::NotFound { .. }
+                ))
+            ),
+            "missing vms_root must be Failed(NotFound), got {result:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Configured runtime root but no persisted vm-config.json: NotFound,
+        // callback must not invent a config mutation.
+        let runtime_root = dir.path().join("runtime");
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+        let mutation = RecordingNetworkMutation::new();
+        let calls = Arc::clone(&mutation.calls);
+        let result = adapter
+            .apply_stopped_vm_network_mutation("vm-no-config", Some("op-net-missing"), &mutation)
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(StoppedVmNetworkMutationError::Failed(
+                    ChvError::NotFound { .. }
+                ))
+            ),
+            "missing vm-config must be Failed(NotFound), got {result:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Persisted stopped VM with no socket owner: allow callback.
+        let vm_dir = runtime_root.join("vms").join("vm-untracked-stopped");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        std::fs::write(
+            vm_config_file(&vm_dir),
+            compute_update_payload(1, 1024).to_string(),
+        )
+        .unwrap();
+        let mutation = RecordingNetworkMutation::new();
+        let calls = Arc::clone(&mutation.calls);
+        adapter
+            .apply_stopped_vm_network_mutation(
+                "vm-untracked-stopped",
+                Some("op-net-untracked"),
+                &mutation,
+            )
+            .await
+            .expect("stopped untracked VM must accept the mutation");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A live untracked process still owning the runtime dir fails closed.
+        let vm_dir = runtime_root.join("vms").join("vm-untracked-live");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        std::fs::write(
+            vm_config_file(&vm_dir),
+            compute_update_payload(1, 1024).to_string(),
+        )
+        .unwrap();
+        let api_socket = vm_dir.join("vm.sock");
+        let mut standin = spawn_shell_standin("sleep 15; true", &api_socket);
+        let pid = standin.id().expect("stand-in pid");
+        wait_for_cmdline_containing(pid, &api_socket.to_string_lossy()).await;
+        let mutation = RecordingNetworkMutation::new();
+        let calls = Arc::clone(&mutation.calls);
+        let result = adapter
+            .apply_stopped_vm_network_mutation("vm-untracked-live", Some("op-net-live"), &mutation)
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(StoppedVmNetworkMutationError::RequiresStoppedVm { .. })
+            ),
+            "live untracked VMM must fail closed, got {result:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        reap_shell_standin(&mut standin, pid).await;
+    }
+
+    #[tokio::test]
+    async fn stopped_vm_network_mutation_exited_vmm_cleans_stale_runtime_state() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-net-exited";
+        let vm_dir = dir.path().join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let device_socket = vm_dir.join("vsock.sock");
+        let mut payload = compute_update_payload(1, 1024);
+        payload["vsock"] = serde_json::json!({
+            "cid": 1000,
+            "socket": device_socket.to_string_lossy(),
+        });
+        std::fs::write(vm_config_file(&vm_dir), payload.to_string()).unwrap();
+        std::fs::write(vm_console_log(&vm_dir), b"exited network evidence").unwrap();
+
+        let manager =
+            Arc::new(crate::vsock_relay::VsockRelayManager::new("http://127.0.0.1:1").unwrap());
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"))
+            .with_vsock_relay(Some(Arc::clone(&manager)));
+        let relay_socket =
+            crate::vsock_relay::relay_socket_path(device_socket.to_string_lossy().as_ref());
+        manager.ensure_started(vm_id, &vm_dir).await;
+        assert!(relay_socket.exists(), "relay fixture must start");
+
+        let mut child = tokio::process::Command::new("true").spawn().unwrap();
+        let _ = child.wait().await;
+        let (fanout, _) = ConsoleFanout::new(Vec::new());
+        let console_io: OwnedFd = nix::unistd::pipe()
+            .map(|(r, d)| {
+                drop(d);
+                r
+            })
+            .expect("pipe");
+        adapter.vms.write().await.insert(
+            vm_id.to_string(),
+            VmProcess {
+                api_socket: vm_dir.join("vm.sock"),
+                child: VmmChild::Owned(child),
+                console_io,
+                serial_transport: SerialTransport::Pty,
+                console_fanout: fanout,
+                broadcaster: BroadcasterLifecycle::exited(),
+                cpu_ticks: chv_monitoring_core::CounterState::new(),
+                last_cpu_at: None,
+                boot_watermark: AtomicU64::new(0),
+            },
+        );
+        adapter.note_boot_liveness_pending(vm_id, Some(42), 7);
+
+        let mutation = RecordingNetworkMutation::new();
+        let calls = Arc::clone(&mutation.calls);
+        adapter
+            .apply_stopped_vm_network_mutation(vm_id, Some("op-net-exited"), &mutation)
+            .await
+            .expect("proven-exited VMM must be treated as stopped");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !adapter.vms.read().await.contains_key(vm_id),
+            "stale dead runtime entry must be removed"
+        );
+        assert!(!relay_socket.exists(), "vsock relay must stop");
+        assert!(!adapter
+            .boot_liveness_pending
+            .lock()
+            .unwrap()
+            .contains_key(vm_id));
+        assert_eq!(
+            std::fs::read(chv_hypervisor_api::resources::vm_console_log_last(&vm_dir)).unwrap(),
+            b"exited network evidence"
+        );
+        assert!(!vm_console_log(&vm_dir).exists());
+    }
+
+    #[tokio::test]
+    async fn stopped_vm_network_mutation_exited_vmm_callback_failure_cleans_runtime_state() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-net-exited-fail";
+        let vm_dir = dir.path().join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let device_socket = vm_dir.join("vsock.sock");
+        let mut payload = compute_update_payload(1, 1024);
+        payload["vsock"] = serde_json::json!({
+            "cid": 1001,
+            "socket": device_socket.to_string_lossy(),
+        });
+        std::fs::write(vm_config_file(&vm_dir), payload.to_string()).unwrap();
+        std::fs::write(vm_console_log(&vm_dir), b"exited failure evidence").unwrap();
+
+        let manager =
+            Arc::new(crate::vsock_relay::VsockRelayManager::new("http://127.0.0.1:1").unwrap());
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"))
+            .with_vsock_relay(Some(Arc::clone(&manager)));
+        let relay_socket =
+            crate::vsock_relay::relay_socket_path(device_socket.to_string_lossy().as_ref());
+        manager.ensure_started(vm_id, &vm_dir).await;
+        assert!(relay_socket.exists(), "relay fixture must start");
+
+        let mut child = tokio::process::Command::new("true").spawn().unwrap();
+        let _ = child.wait().await;
+        let (fanout, _) = ConsoleFanout::new(Vec::new());
+        let console_io: OwnedFd = nix::unistd::pipe()
+            .map(|(r, d)| {
+                drop(d);
+                r
+            })
+            .expect("pipe");
+        adapter.vms.write().await.insert(
+            vm_id.to_string(),
+            VmProcess {
+                api_socket: vm_dir.join("vm.sock"),
+                child: VmmChild::Owned(child),
+                console_io,
+                serial_transport: SerialTransport::Pty,
+                console_fanout: fanout,
+                broadcaster: BroadcasterLifecycle::exited(),
+                cpu_ticks: chv_monitoring_core::CounterState::new(),
+                last_cpu_at: None,
+                boot_watermark: AtomicU64::new(0),
+            },
+        );
+        adapter.note_boot_liveness_pending(vm_id, Some(42), 7);
+
+        let mutation = RecordingNetworkMutation::failing();
+        let calls = Arc::clone(&mutation.calls);
+        let result = adapter
+            .apply_stopped_vm_network_mutation(vm_id, Some("op-net-exited-fail"), &mutation)
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(StoppedVmNetworkMutationError::Failed(
+                    ChvError::Internal { .. }
+                ))
+            ),
+            "exited callback failure must surface Failed(Internal), got {result:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !adapter.vms.read().await.contains_key(vm_id),
+            "exited VMM must be retired even when the callback fails"
+        );
+        assert!(!relay_socket.exists(), "vsock relay must stop");
+        assert!(
+            !adapter
+                .boot_liveness_pending
+                .lock()
+                .unwrap()
+                .contains_key(vm_id),
+            "exited VMM pending boot liveness must clear"
+        );
+        assert_eq!(
+            std::fs::read(chv_hypervisor_api::resources::vm_console_log_last(&vm_dir)).unwrap(),
+            b"exited failure evidence"
+        );
+        assert!(!vm_console_log(&vm_dir).exists());
+        // Teardown completed and released the per-VM lifecycle lock.
+        let lifecycle = adapter.vm_op_lock(vm_id);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), lifecycle.lock())
+                .await
+                .is_ok(),
+            "exited VMM teardown must complete and release the lifecycle lock"
+        );
+    }
+
+    #[test]
+    fn cloud_init_network_config_renders_full_attachment_addressing() {
+        let nics = vec![
+            VmNicConfig {
+                network_id: "net-a".to_string(),
+                mac_address: "02:00:00:00:00:01".to_string(),
+                ip_address: "10.44.0.10".to_string(),
+                tap_name: "tap-a".to_string(),
+                cidr: "10.44.0.0/24".to_string(),
+                gateway: "10.44.0.1".to_string(),
+            },
+            VmNicConfig {
+                network_id: "net-b".to_string(),
+                mac_address: "02:00:00:00:00:02".to_string(),
+                ip_address: "10.45.0.10".to_string(),
+                tap_name: "tap-b".to_string(),
+                cidr: "10.45.0.0/23".to_string(),
+                gateway: String::new(),
+            },
+        ];
+        let rendered = super::render_cloud_init_network_config(&nics);
+        assert!(rendered.contains("id0:"));
+        assert!(rendered.contains("macaddress: \"02:00:00:00:00:01\""));
+        assert!(rendered.contains("- 10.44.0.10/24"));
+        assert!(rendered.contains("via: 10.44.0.1"));
+        assert!(rendered.contains("id1:"));
+        assert!(rendered.contains("macaddress: \"02:00:00:00:00:02\""));
+        assert!(rendered.contains("- 10.45.0.10/23"));
+        assert!(
+            rendered.contains("via: 10.45.0.1"),
+            "an empty gateway derives the first usable host for the guest network"
+        );
+
+        let fallback = super::render_cloud_init_network_config(&[]);
+        assert!(fallback.contains("driver: virtio*"));
+        assert!(fallback.contains("dhcp4: true"));
+    }
+
+    #[tokio::test]
+    async fn network_attachment_persistence_updates_config_metadata_and_seed() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_dir = dir.path().join("vms").join("vm-net-persist");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+        std::fs::write(
+            &config_path,
+            serde_json::json!({
+                "cpus": {"boot_vcpus": 1},
+                "net": [{"id": "nic-old::net-old", "mac": "02:00:00:00:00:01", "tap": "tap-old"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(vm_dir.join("seed")).unwrap();
+        std::fs::write(
+            vm_dir.join("seed").join("network-config"),
+            "version: 2\nethernets:\n  id0:\n    match:\n      macaddress: \"02:00:00:00:00:01\"\n    dhcp4: false\n    addresses:\n      - 10.43.0.10/24\n    routes:\n      - to: default\n        via: 10.43.0.1\n",
+        )
+        .unwrap();
+
+        super::persist_network_attachment_update(
+            &vm_dir,
+            "vm-net-persist",
+            &super::PersistedNetworkConfigChange::Upsert {
+                attachment_id: "nic-new".to_string(),
+                entry: super::NetworkPortEntry {
+                    id: "nic-new::net-a".to_string(),
+                    mac: "02:00:00:00:00:02".to_string(),
+                    tap: "tap-a".to_string(),
+                },
+            },
+            &super::PersistedNetworkMetadataChange::Upsert(
+                super::PersistedNetworkAttachmentMetadata {
+                    port_id: "nic-new::net-a".to_string(),
+                    attachment_id: "nic-new".to_string(),
+                    network_id: "net-a".to_string(),
+                    mac_address: "02:00:00:00:00:02".to_string(),
+                    ip_address: "10.44.0.20".to_string(),
+                    cidr: "10.44.0.0/24".to_string(),
+                    gateway: "10.44.0.1".to_string(),
+                },
+            ),
+        )
+        .await
+        .expect("attach persistence must succeed");
+
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(config["net"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            config["net"][1],
+            serde_json::json!({
+                "id": "nic-new::net-a",
+                "mac": "02:00:00:00:00:02",
+                "tap": "tap-a",
+            }),
+            "vm-config net entries must stay exactly CH-compatible {{id,mac,tap}}"
+        );
+        let metadata = super::read_network_attachment_metadata(&vm_dir).unwrap();
+        assert_eq!(metadata.len(), 1);
+        assert_eq!(metadata[0].attachment_id, "nic-new");
+        assert_eq!(metadata[0].ip_address, "10.44.0.20");
+        let network_config =
+            std::fs::read_to_string(vm_dir.join("seed").join("network-config")).unwrap();
+        assert!(network_config.contains("02:00:00:00:00:01"));
+        assert!(network_config.contains("02:00:00:00:00:02"));
+        assert!(network_config.contains("- 10.44.0.20/24"));
+        assert!(network_config.contains("via: 10.44.0.1"));
+        assert!(vm_dir.join("seed.iso").is_file());
+        assert!(vm_dir.join("seed").join("user-data").is_file());
+
+        // Replace the new attachment onto another network/MAC: config,
+        // metadata, and seed all reflect only the final NIC addressing.
+        super::persist_network_attachment_update(
+            &vm_dir,
+            "vm-net-persist",
+            &super::PersistedNetworkConfigChange::Replace {
+                attachment_id: "nic-new".to_string(),
+                mac_hint: Some("02:00:00:00:00:02".to_string()),
+                new: super::NetworkPortEntry {
+                    id: "nic-new::net-b".to_string(),
+                    mac: "02:00:00:00:00:03".to_string(),
+                    tap: "tap-b".to_string(),
+                },
+            },
+            &super::PersistedNetworkMetadataChange::Upsert(
+                super::PersistedNetworkAttachmentMetadata {
+                    port_id: "nic-new::net-b".to_string(),
+                    attachment_id: "nic-new".to_string(),
+                    network_id: "net-b".to_string(),
+                    mac_address: "02:00:00:00:00:03".to_string(),
+                    ip_address: "10.45.0.30".to_string(),
+                    cidr: "10.45.0.0/24".to_string(),
+                    gateway: "10.45.0.1".to_string(),
+                },
+            ),
+        )
+        .await
+        .expect("replace persistence must succeed");
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            config["net"][1],
+            serde_json::json!({
+                "id": "nic-new::net-b",
+                "mac": "02:00:00:00:00:03",
+                "tap": "tap-b",
+            })
+        );
+        let metadata = super::read_network_attachment_metadata(&vm_dir).unwrap();
+        assert_eq!(metadata.len(), 1);
+        assert_eq!(metadata[0].port_id, "nic-new::net-b");
+        let network_config =
+            std::fs::read_to_string(vm_dir.join("seed").join("network-config")).unwrap();
+        assert!(network_config.contains("02:00:00:00:00:03"));
+        assert!(network_config.contains("- 10.45.0.30/24"));
+        assert!(!network_config.contains("02:00:00:00:00:02"));
+
+        // Detach the last Core attachment: metadata empties, net shrinks, and
+        // the seed falls back to DHCP matching.
+        super::persist_network_attachment_update(
+            &vm_dir,
+            "vm-net-persist",
+            &super::PersistedNetworkConfigChange::Remove {
+                attachment_id: "nic-new".to_string(),
+                mac_hint: Some("02:00:00:00:00:03".to_string()),
+            },
+            &super::PersistedNetworkMetadataChange::Remove {
+                attachment_id: "nic-new".to_string(),
+            },
+        )
+        .await
+        .expect("detach persistence must succeed");
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(config["net"].as_array().unwrap().len(), 1);
+        assert!(super::read_network_attachment_metadata(&vm_dir)
+            .unwrap()
+            .is_empty());
+        let network_config =
+            std::fs::read_to_string(vm_dir.join("seed").join("network-config")).unwrap();
+        assert!(!network_config.contains("02:00:00:00:00:03"));
+        assert!(
+            network_config.contains("02:00:00:00:00:01"),
+            "remaining attachment addressing must be preserved in the seed"
+        );
+        assert!(network_config.contains("- 10.43.0.10/24"));
+    }
+
+    #[tokio::test]
+    async fn network_attachment_updates_are_replayed_by_next_start_payload_and_seed_iso() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-net-next-start";
+        let vm_dir = dir.path().join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+        let seed_iso = vm_dir.join("seed.iso");
+        std::fs::write(
+            &config_path,
+            serde_json::json!({
+                "cpus": {"boot_vcpus": 1},
+                "fs": [{"path": seed_iso.to_string_lossy()}],
+                "net": [],
+                "serial": {"mode": "Off"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(vm_dir.join("seed")).unwrap();
+        std::fs::write(vm_dir.join("seed").join("user-data"), "#cloud-config\n").unwrap();
+        std::fs::write(vm_dir.join("seed").join("meta-data"), "instance-id: test\n").unwrap();
+        std::fs::write(
+            vm_dir.join("seed").join("network-config"),
+            "version: 2\nethernets:\n  id0:\n    dhcp4: true\n",
+        )
+        .unwrap();
+
+        let read_seed_iso_network_config = |vm_dir: &Path| -> String {
+            let iso = vm_dir.join("seed.iso");
+            let run = |binary: &str| {
+                std::process::Command::new(binary)
+                    .args(["-R", "-i", iso.to_str().unwrap(), "-x", "/network-config"])
+                    .output()
+            };
+            let output = match run("isoinfo") {
+                Ok(output) => output,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    run("/usr/bin/isoinfo").expect("isoinfo runs")
+                }
+                Err(error) => panic!("failed to run isoinfo: {error}"),
+            };
+            assert!(
+                output.status.success(),
+                "isoinfo failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).expect("network-config is UTF-8")
+        };
+        let persisted_payload = || -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap()
+        };
+
+        // Attach -> persisted next-start payload keeps the seed fs device and
+        // the rebuilt ISO carries the attached NIC's static network-config.
+        super::persist_network_attachment_update(
+            &vm_dir,
+            vm_id,
+            &super::PersistedNetworkConfigChange::Upsert {
+                attachment_id: "nic-a".to_string(),
+                entry: super::NetworkPortEntry {
+                    id: "nic-a::net-a".to_string(),
+                    mac: "02:00:00:00:00:a1".to_string(),
+                    tap: "tap-nic-a".to_string(),
+                },
+            },
+            &super::PersistedNetworkMetadataChange::Upsert(
+                super::PersistedNetworkAttachmentMetadata {
+                    port_id: "nic-a::net-a".to_string(),
+                    attachment_id: "nic-a".to_string(),
+                    network_id: "net-a".to_string(),
+                    mac_address: "02:00:00:00:00:a1".to_string(),
+                    ip_address: "10.70.0.11".to_string(),
+                    cidr: "10.70.0.0/24".to_string(),
+                    gateway: "10.70.0.1".to_string(),
+                },
+            ),
+        )
+        .await
+        .expect("attach persistence");
+        let payload = persisted_payload();
+        assert_eq!(
+            payload["fs"][0]["path"].as_str(),
+            Some(seed_iso.to_str().unwrap()),
+            "next respawn payload must still reference the cloud-init seed ISO"
+        );
+        assert_eq!(
+            payload["net"][0],
+            serde_json::json!({
+                "id": "nic-a::net-a",
+                "mac": "02:00:00:00:00:a1",
+                "tap": "tap-nic-a",
+            })
+        );
+        let network_config = read_seed_iso_network_config(&vm_dir);
+        assert!(
+            network_config.contains("02:00:00:00:00:a1"),
+            "{network_config}"
+        );
+        assert!(
+            network_config.contains("- 10.70.0.11/24"),
+            "{network_config}"
+        );
+        assert!(
+            network_config.contains("via: 10.70.0.1"),
+            "{network_config}"
+        );
+
+        // Replace -> next start payload net entry and seed ISO reflect only
+        // the replacement addressing.
+        super::persist_network_attachment_update(
+            &vm_dir,
+            vm_id,
+            &super::PersistedNetworkConfigChange::Replace {
+                attachment_id: "nic-a".to_string(),
+                mac_hint: Some("02:00:00:00:00:a1".to_string()),
+                new: super::NetworkPortEntry {
+                    id: "nic-a::net-b".to_string(),
+                    mac: "02:00:00:00:00:a2".to_string(),
+                    tap: "tap-nic-a".to_string(),
+                },
+            },
+            &super::PersistedNetworkMetadataChange::Upsert(
+                super::PersistedNetworkAttachmentMetadata {
+                    port_id: "nic-a::net-b".to_string(),
+                    attachment_id: "nic-a".to_string(),
+                    network_id: "net-b".to_string(),
+                    mac_address: "02:00:00:00:00:a2".to_string(),
+                    ip_address: "10.71.0.12".to_string(),
+                    cidr: "10.71.0.0/24".to_string(),
+                    gateway: "10.71.0.1".to_string(),
+                },
+            ),
+        )
+        .await
+        .expect("replace persistence");
+        let payload = persisted_payload();
+        assert_eq!(payload["net"][0]["id"], "nic-a::net-b");
+        assert_eq!(payload["net"][0]["mac"], "02:00:00:00:00:a2");
+        let network_config = read_seed_iso_network_config(&vm_dir);
+        assert!(
+            network_config.contains("02:00:00:00:00:a2"),
+            "{network_config}"
+        );
+        assert!(
+            network_config.contains("- 10.71.0.12/24"),
+            "{network_config}"
+        );
+        assert!(
+            !network_config.contains("02:00:00:00:00:a1"),
+            "{network_config}"
+        );
+
+        // Detach -> next start payload net array is empty and seed ISO no
+        // longer configures the detached static NIC.
+        super::persist_network_attachment_update(
+            &vm_dir,
+            vm_id,
+            &super::PersistedNetworkConfigChange::Remove {
+                attachment_id: "nic-a".to_string(),
+                mac_hint: Some("02:00:00:00:00:a2".to_string()),
+            },
+            &super::PersistedNetworkMetadataChange::Remove {
+                attachment_id: "nic-a".to_string(),
+            },
+        )
+        .await
+        .expect("detach persistence");
+        let payload = persisted_payload();
+        assert_eq!(payload["net"].as_array().map(Vec::len), Some(0));
+        let network_config = read_seed_iso_network_config(&vm_dir);
+        assert!(
+            !network_config.contains("02:00:00:00:00:a2"),
+            "{network_config}"
+        );
+        assert!(!network_config.contains("10.71.0.12"), "{network_config}");
+        assert!(network_config.contains("dhcp4: true"), "{network_config}");
+    }
+
+    #[tokio::test]
+    async fn network_attachment_persistence_rolls_back_config_metadata_and_seed_on_seed_failure() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_dir = dir.path().join("vms").join("vm-net-rollback");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+        let old_config = serde_json::json!({
+            "cpus": {"boot_vcpus": 1},
+            "net": [{"id": "nic-old::net-old", "mac": "02:00:00:00:00:01", "tap": "tap-old"}],
+        })
+        .to_string();
+        std::fs::write(&config_path, &old_config).unwrap();
+
+        let old_metadata = super::PersistedNetworkAttachmentsFile {
+            version: 1,
+            attachments: vec![super::PersistedNetworkAttachmentMetadata {
+                port_id: "nic-old::net-old".to_string(),
+                attachment_id: "nic-old".to_string(),
+                network_id: "net-old".to_string(),
+                mac_address: "02:00:00:00:00:01".to_string(),
+                ip_address: "10.43.0.10".to_string(),
+                cidr: "10.43.0.0/24".to_string(),
+                gateway: "10.43.0.1".to_string(),
+            }],
+        };
+        let old_metadata_bytes = serde_json::to_vec(&old_metadata).unwrap();
+        std::fs::write(
+            vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME),
+            &old_metadata_bytes,
+        )
+        .unwrap();
+
+        // Force seed rebuild failure: `seed` is a regular file so the rebuild
+        // cannot create/stage the seed directory.
+        std::fs::write(vm_dir.join("seed"), b"blocking-file").unwrap();
+        let old_seed_iso = b"old-seed-iso".to_vec();
+        std::fs::write(vm_dir.join("seed.iso"), &old_seed_iso).unwrap();
+
+        let error = super::persist_network_attachment_update(
+            &vm_dir,
+            "vm-net-rollback",
+            &super::PersistedNetworkConfigChange::Upsert {
+                attachment_id: "nic-new".to_string(),
+                entry: super::NetworkPortEntry {
+                    id: "nic-new::net-new".to_string(),
+                    mac: "02:00:00:00:00:02".to_string(),
+                    tap: "tap-new".to_string(),
+                },
+            },
+            &super::PersistedNetworkMetadataChange::Upsert(
+                super::PersistedNetworkAttachmentMetadata {
+                    port_id: "nic-new::net-new".to_string(),
+                    attachment_id: "nic-new".to_string(),
+                    network_id: "net-new".to_string(),
+                    mac_address: "02:00:00:00:00:02".to_string(),
+                    ip_address: "10.46.0.20".to_string(),
+                    cidr: "10.46.0.0/24".to_string(),
+                    gateway: "10.46.0.1".to_string(),
+                },
+            ),
+        )
+        .await
+        .expect_err("seed rebuild failure must fail the persistence");
+        assert!(
+            matches!(error, ChvError::Internal { .. }),
+            "expected Internal, got {error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            old_config,
+            "vm-config must roll back byte-for-byte after seed failure"
+        );
+        assert_eq!(
+            std::fs::read(vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME)).unwrap(),
+            old_metadata_bytes,
+            "metadata sidecar must roll back byte-for-byte after seed failure"
+        );
+        assert_eq!(
+            std::fs::read(vm_dir.join("seed.iso")).unwrap(),
+            old_seed_iso,
+            "old seed.iso must be preserved"
+        );
+        let mut names: Vec<String> = std::fs::read_dir(&vm_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert!(
+            names.iter().all(|name| !name.starts_with(".seed-next-")),
+            "failed seed staging must leave no temp debris: {names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn network_attachment_seed_rollback_failure_surfaces_both_causes_and_truthful_state() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_dir = dir.path().join("vms").join("vm-net-seed-partial");
+        std::fs::create_dir_all(vm_dir.join("seed")).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+        let old_config = serde_json::json!({
+            "cpus": {"boot_vcpus": 1},
+            "net": [{"id": "nic-old::net-old", "mac": "02:00:00:00:00:01", "tap": "tap-old"}],
+        })
+        .to_string();
+        std::fs::write(&config_path, &old_config).unwrap();
+
+        let old_metadata = super::PersistedNetworkAttachmentsFile {
+            version: 1,
+            attachments: vec![super::PersistedNetworkAttachmentMetadata {
+                port_id: "nic-old::net-old".to_string(),
+                attachment_id: "nic-old".to_string(),
+                network_id: "net-old".to_string(),
+                mac_address: "02:00:00:00:00:01".to_string(),
+                ip_address: "10.43.0.10".to_string(),
+                cidr: "10.43.0.0/24".to_string(),
+                gateway: "10.43.0.1".to_string(),
+            }],
+        };
+        let old_metadata_bytes = serde_json::to_vec(&old_metadata).unwrap();
+        std::fs::write(
+            vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME),
+            &old_metadata_bytes,
+        )
+        .unwrap();
+        let old_user_data = b"old-user-data".to_vec();
+        let old_meta_data = b"old-meta-data".to_vec();
+        let old_network_config = b"old-network-config".to_vec();
+        let old_seed_iso = b"old-seed-iso".to_vec();
+        std::fs::write(vm_dir.join("seed/user-data"), &old_user_data).unwrap();
+        std::fs::write(vm_dir.join("seed/meta-data"), &old_meta_data).unwrap();
+        std::fs::write(vm_dir.join("seed/network-config"), &old_network_config).unwrap();
+        std::fs::write(vm_dir.join("seed.iso"), &old_seed_iso).unwrap();
+
+        // Fail the third seed write (network-config), then fail compensation
+        // for meta-data, which was already overwritten by the second write.
+        super::SEED_TEST_WRITE_CALL.with(|counter| counter.set(0));
+        super::SEED_TEST_FAIL_WRITE_ON.with(|fail_on| fail_on.set(Some(3)));
+        super::SEED_TEST_FAIL_RESTORE.with(|fail_name| {
+            *fail_name.borrow_mut() = Some("meta-data".to_string());
+        });
+
+        let error = super::persist_network_attachment_update(
+            &vm_dir,
+            "vm-net-seed-partial",
+            &super::PersistedNetworkConfigChange::Upsert {
+                attachment_id: "nic-new".to_string(),
+                entry: super::NetworkPortEntry {
+                    id: "nic-new::net-new".to_string(),
+                    mac: "02:00:00:00:00:02".to_string(),
+                    tap: "tap-new".to_string(),
+                },
+            },
+            &super::PersistedNetworkMetadataChange::Upsert(
+                super::PersistedNetworkAttachmentMetadata {
+                    port_id: "nic-new::net-new".to_string(),
+                    attachment_id: "nic-new".to_string(),
+                    network_id: "net-new".to_string(),
+                    mac_address: "02:00:00:00:00:02".to_string(),
+                    ip_address: "10.46.0.20".to_string(),
+                    cidr: "10.46.0.0/24".to_string(),
+                    gateway: "10.46.0.1".to_string(),
+                },
+            ),
+        )
+        .await
+        .expect_err("partial seed write must fail persistence");
+        super::SEED_TEST_FAIL_WRITE_ON.with(|fail_on| fail_on.set(None));
+        super::SEED_TEST_FAIL_RESTORE.with(|fail_name| {
+            *fail_name.borrow_mut() = None;
+        });
+
+        let detail = error.to_string();
+        assert!(
+            detail.contains("injected cloud-init seed write failure for network-config"),
+            "original seed write failure must be surfaced: {detail}"
+        );
+        assert!(
+            detail.contains("cloud-init seed rollback also failed"),
+            "compensation summary must be surfaced: {detail}"
+        );
+        assert!(
+            detail.contains("injected cloud-init seed rollback failure for meta-data"),
+            "the exact failed compensation must be surfaced: {detail}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            old_config,
+            "vm-config must still roll back"
+        );
+        assert_eq!(
+            std::fs::read(vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME)).unwrap(),
+            old_metadata_bytes,
+            "metadata sidecar must still roll back"
+        );
+        // Truthful state after partial compensation: user-data and
+        // network-config are restored, meta-data remains the NEW bytes because
+        // its compensation failed, and seed.iso was never replaced.
+        assert_eq!(
+            std::fs::read(vm_dir.join("seed/user-data")).unwrap(),
+            old_user_data
+        );
+        assert_eq!(
+            std::fs::read(vm_dir.join("seed/network-config")).unwrap(),
+            old_network_config
+        );
+        let meta_data_after = std::fs::read(vm_dir.join("seed/meta-data")).unwrap();
+        assert_ne!(
+            meta_data_after, old_meta_data,
+            "failed meta-data compensation leaves truthful new bytes, not the old bytes"
+        );
+        assert_eq!(
+            meta_data_after,
+            super::cloud_init_meta_data("vm-net-seed-partial").into_bytes()
+        );
+        assert_eq!(
+            std::fs::read(vm_dir.join("seed.iso")).unwrap(),
+            old_seed_iso
+        );
+        let names: Vec<String> = std::fs::read_dir(&vm_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|name| !name.starts_with(".seed-next-")),
+            "failed seed staging must leave no temp debris: {names:?}"
+        );
     }
 
     struct AllowSnapshotResumeGate;

@@ -1786,6 +1786,27 @@ mod fabric_dispatch {
             Err(tonic::Status::unimplemented(""))
         }
 
+        async fn attach_network(
+            &self,
+            _request: tonic::Request<proto::AttachNetworkRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
+        async fn detach_network(
+            &self,
+            _request: tonic::Request<proto::DetachNetworkRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
+        async fn replace_network_attachment(
+            &self,
+            _request: tonic::Request<proto::ReplaceNetworkAttachmentRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
         async fn resize_disk(
             &self,
             _request: tonic::Request<proto::ResizeDiskRequest>,

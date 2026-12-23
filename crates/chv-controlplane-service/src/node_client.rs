@@ -1637,6 +1637,139 @@ impl NodeClient {
         result
     }
 
+    /// B1 (#1201): dispatch an explicit Core-managed stopped-VM network
+    /// attachment. The agent requires `meta.operation_id` to be the CP
+    /// operation row id, `meta.target_node_id` to be this node, and a
+    /// canonical positive `meta.desired_state_version`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn attach_network(
+        &mut self,
+        node_id: &str,
+        vm_id: &str,
+        attachment: proto::NetworkAttachmentSpec,
+        generation: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+    ) -> Result<proto::AckResponse, ChvError> {
+        let req = proto::AttachNetworkRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: requested_by.unwrap_or("control-plane").to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: generation.to_string(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            vm_id: vm_id.to_string(),
+            attachment: Some(attachment),
+        };
+        let method = "attach_network";
+        let span = tracing::info_span!("attach_network", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.lifecycle
+                .attach_network(with_operation_id_metadata(req, operation_id, &self.auth))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn detach_network(
+        &mut self,
+        node_id: &str,
+        vm_id: &str,
+        attachment_id: &str,
+        generation: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+    ) -> Result<proto::AckResponse, ChvError> {
+        let req = proto::DetachNetworkRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: requested_by.unwrap_or("control-plane").to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: generation.to_string(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            vm_id: vm_id.to_string(),
+            attachment_id: attachment_id.to_string(),
+        };
+        let method = "detach_network";
+        let span = tracing::info_span!("detach_network", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.lifecycle
+                .detach_network(with_operation_id_metadata(req, operation_id, &self.auth))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn replace_network_attachment(
+        &mut self,
+        node_id: &str,
+        vm_id: &str,
+        attachment_id: &str,
+        attachment: proto::NetworkAttachmentSpec,
+        generation: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+    ) -> Result<proto::AckResponse, ChvError> {
+        let req = proto::ReplaceNetworkAttachmentRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: requested_by.unwrap_or("control-plane").to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: generation.to_string(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            vm_id: vm_id.to_string(),
+            attachment_id: attachment_id.to_string(),
+            attachment: Some(attachment),
+        };
+        let method = "replace_network_attachment";
+        let span = tracing::info_span!("replace_network_attachment", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.lifecycle
+                .replace_network_attachment(with_operation_id_metadata(
+                    req,
+                    operation_id,
+                    &self.auth,
+                ))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
     /// Row 16: `ResizeVolume` dispatch. Legacy callers pass zero/empty/`None`
     /// additive fields, keeping the pre-Row-16 wire request unchanged. The
     /// Core-managed path forwards the durable provenance the agent/runtime
@@ -3674,6 +3807,9 @@ mod tests {
             add_disk(proto::AddDiskRequest),
             remove_device(proto::RemoveDeviceRequest),
             add_net(proto::AddNetRequest),
+            attach_network(proto::AttachNetworkRequest),
+            detach_network(proto::DetachNetworkRequest),
+            replace_network_attachment(proto::ReplaceNetworkAttachmentRequest),
             resize_disk(proto::ResizeDiskRequest),
             snapshot_vm(proto::SnapshotVmRequest),
             restore_snapshot(proto::RestoreSnapshotRequest),

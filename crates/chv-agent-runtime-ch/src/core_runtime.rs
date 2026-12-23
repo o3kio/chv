@@ -35,8 +35,8 @@
 //! persistence; the fallback narrows that debt to the cache-empty case.
 
 use crate::adapter::{
-    CloudHypervisorAdapter, SnapshotResumeGate, SnapshotVmFailure, VmConfig, VmDiskConfig,
-    VmNicConfig,
+    CloudHypervisorAdapter, SnapshotResumeGate, SnapshotVmFailure, StoppedVmNetworkMutation,
+    StoppedVmNetworkMutationError, VmConfig, VmDiskConfig, VmNicConfig,
 };
 use crate::restore_marker::{
     self, MarkerReadError, RestoreMarker, RestorePhase, SnapshotDestinationError,
@@ -253,14 +253,10 @@ fn tuning_to_legacy(
 }
 
 /// Shared with the process adapter (adoption scan) — see there for the
-/// second call site.
+/// second call site. Delegates to the canonical shared `chv-common` safe-id
+/// contract so agent runtime path guards cannot drift from Core/CP/BFF/UI.
 pub(crate) fn is_safe_resource_id(value: &str) -> bool {
-    !value.is_empty()
-        && !value.contains('/')
-        && !value.contains('\\')
-        && !value.contains('\0')
-        && value != "."
-        && value != ".."
+    chv_common::is_safe_id(value)
 }
 
 /// The validated `nfs` export identity carried by a Core storage
@@ -378,6 +374,115 @@ struct VmSideEffects {
     /// like `nics`: after a daemon restart both are gone, so a delete simply
     /// drains nothing and no teardown fires (residue, never an outage).
     networks: Vec<String>,
+}
+
+/// Durable/in-memory metadata recovered for one network attachment.
+struct ResolvedNetworkAttachmentMetadata {
+    port_id: String,
+    network_id: String,
+    mac_address: String,
+    ip_address: String,
+    cidr: String,
+    gateway: String,
+}
+
+/// The persisted/observed incarnation of one network attachment resolved at
+/// stopped-VM detach/replace time.
+struct ResolvedNetworkPort {
+    port_id: String,
+    network_id: String,
+    mac_address: String,
+    ip_address: String,
+    cidr: String,
+    gateway: String,
+    has_config_entry: bool,
+}
+
+struct AttachedNetworkNic {
+    config: VmNicConfig,
+    nic: VmNicAttachmentRef,
+    tap_created: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttachNicPhase {
+    /// Failure before the nwd attach RPC: no NIC/tap/DHCP mutation occurred.
+    PreMutation,
+    /// The nwd attach RPC ran and returned an error. nwd compensates its own
+    /// partial mutation, but the caller still treats the port as potentially
+    /// mutated and may attempt defensive compensation when a previous port is
+    /// being replaced on the same id.
+    NwdAttach,
+}
+
+struct AttachNicFailure {
+    phase: AttachNicPhase,
+    error: ChvError,
+}
+
+enum StoppedNetworkMutationAction {
+    Attach {
+        attachment: cellhv_core_types::NetworkAttachmentRef,
+    },
+    Detach {
+        attachment_id: String,
+    },
+    Replace {
+        attachment_id: String,
+        attachment: cellhv_core_types::NetworkAttachmentRef,
+    },
+}
+
+struct RuntimeStoppedNetworkMutation<'a> {
+    runtime: &'a CloudHypervisorCoreRuntime,
+    vm_id: String,
+    op_id: String,
+    action: StoppedNetworkMutationAction,
+    failure: Arc<Mutex<Option<RuntimeFailure>>>,
+}
+
+#[async_trait::async_trait]
+impl StoppedVmNetworkMutation for RuntimeStoppedNetworkMutation<'_> {
+    async fn apply(&self) -> Result<(), ChvError> {
+        let result = match &self.action {
+            StoppedNetworkMutationAction::Attach { attachment } => {
+                self.runtime
+                    .apply_attach_network_locked(&self.vm_id, &self.op_id, attachment)
+                    .await
+            }
+            StoppedNetworkMutationAction::Detach { attachment_id } => {
+                self.runtime
+                    .apply_detach_network_locked(&self.vm_id, &self.op_id, attachment_id)
+                    .await
+            }
+            StoppedNetworkMutationAction::Replace {
+                attachment_id,
+                attachment,
+            } => {
+                self.runtime
+                    .apply_replace_network_attachment_locked(
+                        &self.vm_id,
+                        &self.op_id,
+                        attachment_id,
+                        attachment,
+                    )
+                    .await
+            }
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(failure) => {
+                let mut slot = self
+                    .failure
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *slot = Some(failure);
+                Err(ChvError::Internal {
+                    reason: "stopped-VM network attachment mutation failed".to_string(),
+                })
+            }
+        }
+    }
 }
 
 /// Test-only one-shot pause point after durable destination receiver
@@ -1942,8 +2047,31 @@ impl CloudHypervisorCoreRuntime {
         nics: &mut Vec<VmNicConfig>,
         attached: &mut Vec<VmNicAttachmentRef>,
     ) -> Result<(), ChvError> {
+        let nid = nic_id(vm_id, network.network_ref.as_str());
+        let attached_nic = self
+            .attach_nic_with_id(network, vm_id, &nid, op_id, "", false)
+            .await
+            .map_err(|failure| failure.error)?;
+        nics.push(attached_nic.config);
+        attached.push(attached_nic.nic);
+        Ok(())
+    }
+
+    /// Ensure topology/firewall and attach one NIC under an explicit nwd NIC
+    /// id. Create timestamps keep their historical `{vm_id}-{network_id}` id;
+    /// Core attach/replace use an attachment-scoped id so multiple NICs may
+    /// share a network and replace can create the new port before removing the
+    /// old one.
+    async fn attach_nic_with_id(
+        &self,
+        network: &cellhv_core_types::NetworkAttachmentRef,
+        vm_id: &str,
+        nid: &str,
+        op_id: &str,
+        replace_mac_address: &str,
+        require_addressing: bool,
+    ) -> Result<AttachedNetworkNic, AttachNicFailure> {
         let network_id = network.network_ref.as_str();
-        let nid = nic_id(vm_id, network_id);
         let bridge = bridge_name_for_network(network_id);
         // Addressing assigned by the control plane (internal IPAM) is carried
         // on the attachment; absent fields fall back to the topology default.
@@ -1963,6 +2091,31 @@ impl CloudHypervisorCoreRuntime {
             ),
             None => (String::new(), DEFAULT_NIC_CIDR.to_string(), String::new()),
         };
+        let mac_address = network.mac_address.clone().unwrap_or_default();
+        if require_addressing && mac_address.trim().is_empty() {
+            return Err(AttachNicFailure {
+                phase: AttachNicPhase::PreMutation,
+                error: ChvError::InvalidArgument {
+                    field: "network.mac_address".to_string(),
+                    reason: format!(
+                        "refusing network attachment {} without a non-empty MAC address",
+                        network.attachment_id
+                    ),
+                },
+            });
+        }
+        if require_addressing && ip_address.trim().is_empty() {
+            return Err(AttachNicFailure {
+                phase: AttachNicPhase::PreMutation,
+                error: ChvError::InvalidArgument {
+                    field: "network.addressing.ip_address".to_string(),
+                    reason: format!(
+                        "refusing network attachment {} without a non-empty IPAM address",
+                        network.attachment_id
+                    ),
+                },
+            });
+        }
         let l2 = network
             .l2
             .as_ref()
@@ -1984,7 +2137,11 @@ impl CloudHypervisorCoreRuntime {
                 l2.as_ref(),
                 Some(op_id),
             )
-            .await?;
+            .await
+            .map_err(|error| AttachNicFailure {
+                phase: AttachNicPhase::PreMutation,
+                error,
+            })?;
         // Attach-time policy application (#355): every network gets a
         // filtered boundary BEFORE the NIC attaches so no guest traffic
         // can flow outside the CHV boundary. DP4 (ruled 2026-10-08):
@@ -2020,33 +2177,1135 @@ impl CloudHypervisorCoreRuntime {
         );
         self.resources
             .set_firewall_policy(network_id, &policy_version, policy_json, Some(op_id))
-            .await?;
-        let mac_address = network.mac_address.clone().unwrap_or_default();
-        let (_namespace_handle, tap_handle) = self
+            .await
+            .map_err(|error| AttachNicFailure {
+                phase: AttachNicPhase::PreMutation,
+                error,
+            })?;
+        let attach_result = self
             .resources
-            .attach_vm_nic(
-                &nid,
+            .attach_vm_nic_replacing(
+                nid,
                 vm_id,
                 network_id,
                 &mac_address,
                 &ip_address,
+                replace_mac_address,
                 Some(op_id),
             )
-            .await?;
-        nics.push(VmNicConfig {
-            network_id: network_id.to_string(),
-            mac_address: mac_address.clone(),
-            ip_address,
-            tap_name: tap_handle,
-            cidr,
-            gateway,
-        });
-        attached.push(VmNicAttachmentRef {
-            nic_id: nid,
-            network_id: network_id.to_string(),
-            mac_address,
-        });
+            .await
+            .map_err(|error| AttachNicFailure {
+                phase: AttachNicPhase::NwdAttach,
+                error,
+            })?;
+        Ok(AttachedNetworkNic {
+            config: VmNicConfig {
+                network_id: network_id.to_string(),
+                mac_address: mac_address.clone(),
+                ip_address,
+                tap_name: attach_result.tap_handle,
+                cidr,
+                gateway,
+            },
+            nic: VmNicAttachmentRef {
+                nic_id: nid.to_string(),
+                network_id: network_id.to_string(),
+                mac_address,
+            },
+            tap_created: attach_result.tap_created,
+        })
+    }
+
+    async fn ensure_side_effects_unpoisoned(&self) -> Result<(), RuntimeFailure> {
+        match self.side_effects.lock() {
+            Ok(_) => Ok(()),
+            Err(_) => {
+                warn!(
+                    "side-effects mutex is poisoned; refusing network attachment mutation fail-closed"
+                );
+                Err(RuntimeFailure::Internal)
+            }
+        }
+    }
+
+    async fn network_attachment_metadata(
+        &self,
+        vm_id: &str,
+        attachment_id: &str,
+        vm_dir: &Path,
+    ) -> Result<Option<ResolvedNetworkAttachmentMetadata>, RuntimeFailure> {
+        let matches = |port_id: &str, stored_attachment_id: &str| {
+            stored_attachment_id == attachment_id
+                || crate::process::network_port_matches_attachment(port_id, attachment_id)
+        };
+        // Durable sidecar metadata is the authoritative recovery source after
+        // a restart or for id-less legacy persisted entries.
+        let sidecar =
+            crate::process::read_network_attachment_metadata(vm_dir).map_err(Self::map_err)?;
+        if let Some(entry) = sidecar
+            .iter()
+            .find(|entry| matches(&entry.port_id, &entry.attachment_id))
+        {
+            return Ok(Some(ResolvedNetworkAttachmentMetadata {
+                port_id: entry.port_id.clone(),
+                network_id: entry.network_id.clone(),
+                mac_address: entry.mac_address.clone(),
+                ip_address: entry.ip_address.clone(),
+                cidr: entry.cidr.clone(),
+                gateway: entry.gateway.clone(),
+            }));
+        }
+        let legacy_seed = crate::process::recover_seed_network_addressing(vm_dir);
+        let from_mac = |mac: &str| legacy_seed.get(&mac.to_ascii_lowercase()).cloned();
+        let sidecar_for_mac = |mac: &str| {
+            sidecar
+                .iter()
+                .find(|entry| entry.mac_address.eq_ignore_ascii_case(mac))
+        };
+        if let Ok(map) = self.side_effects.lock() {
+            if let Some(entry) = map.get(vm_id) {
+                if let Some(nic) = entry.nics.iter().find(|nic| {
+                    crate::process::network_port_matches_attachment(&nic.nic_id, attachment_id)
+                        || nic.nic_id.eq_ignore_ascii_case(attachment_id)
+                }) {
+                    let sidecar_entry = sidecar_for_mac(&nic.mac_address);
+                    let legacy = from_mac(&nic.mac_address);
+                    return Ok(Some(ResolvedNetworkAttachmentMetadata {
+                        port_id: nic.nic_id.clone(),
+                        network_id: nic.network_id.clone(),
+                        mac_address: nic.mac_address.clone(),
+                        ip_address: sidecar_entry
+                            .map(|entry| entry.ip_address.clone())
+                            .or_else(|| legacy.as_ref().map(|value| value.0.clone()))
+                            .unwrap_or_default(),
+                        cidr: sidecar_entry
+                            .map(|entry| entry.cidr.clone())
+                            .or_else(|| legacy.as_ref().map(|value| value.1.clone()))
+                            .unwrap_or_default(),
+                        gateway: sidecar_entry
+                            .map(|entry| entry.gateway.clone())
+                            .or_else(|| legacy.as_ref().map(|value| value.2.clone()))
+                            .unwrap_or_default(),
+                    }));
+                }
+            }
+        } else {
+            return Err(RuntimeFailure::Internal);
+        }
+        let observed = self.observed_attachments.observed_attachments(vm_id).await;
+        if let Some(nic) = observed
+            .nics
+            .iter()
+            .find(|nic| crate::process::network_port_matches_attachment(&nic.nic_id, attachment_id))
+        {
+            let sidecar_entry = sidecar_for_mac(&nic.mac_address);
+            let legacy = from_mac(&nic.mac_address);
+            return Ok(Some(ResolvedNetworkAttachmentMetadata {
+                port_id: nic.nic_id.clone(),
+                network_id: nic.network_id.clone(),
+                mac_address: nic.mac_address.clone(),
+                ip_address: sidecar_entry
+                    .map(|entry| entry.ip_address.clone())
+                    .or_else(|| legacy.as_ref().map(|value| value.0.clone()))
+                    .unwrap_or_default(),
+                cidr: sidecar_entry
+                    .map(|entry| entry.cidr.clone())
+                    .or_else(|| legacy.as_ref().map(|value| value.1.clone()))
+                    .unwrap_or_default(),
+                gateway: sidecar_entry
+                    .map(|entry| entry.gateway.clone())
+                    .or_else(|| legacy.as_ref().map(|value| value.2.clone()))
+                    .unwrap_or_default(),
+            }));
+        }
+        let Some(authority) = self.bound_migration_authority() else {
+            return Ok(None);
+        };
+        let Some(parsed) = VmId::new(vm_id).ok() else {
+            return Ok(None);
+        };
+        let Ok(definition) = authority.vm(parsed).await else {
+            return Ok(None);
+        };
+        let Some(attachment) = definition
+            .networks
+            .iter()
+            .find(|network| network.attachment_id == attachment_id)
+        else {
+            return Ok(None);
+        };
+        let addressing = attachment.addressing.as_ref();
+        Ok(Some(ResolvedNetworkAttachmentMetadata {
+            port_id: nic_id(vm_id, attachment.network_ref.as_str()),
+            network_id: attachment.network_ref.clone(),
+            mac_address: attachment.mac_address.clone().unwrap_or_default(),
+            ip_address: addressing
+                .map(|addressing| addressing.ip_address.clone())
+                .unwrap_or_default(),
+            cidr: addressing
+                .map(|addressing| addressing.cidr.clone())
+                .unwrap_or_default(),
+            gateway: addressing
+                .map(|addressing| addressing.gateway.clone())
+                .unwrap_or_default(),
+        }))
+    }
+
+    fn reject_ambiguous_persisted_network_port_ids(
+        vm_id: &str,
+        vm_dir: &Path,
+        op_id: &str,
+    ) -> Result<(), RuntimeFailure> {
+        // No config yet is not an ambiguity: let the normal attach path create
+        // side effects and then fail/roll back on the persistence error.
+        if !vm_dir.join(crate::process::VM_CONFIG_FILE_NAME).exists() {
+            return Ok(());
+        }
+        let ports = crate::process::read_persisted_network_ports(vm_dir).map_err(Self::map_err)?;
+        let ambiguous: Vec<&str> = ports
+            .iter()
+            .filter_map(|port| port.id.as_deref())
+            .filter(|id| id.contains(':') && crate::process::decode_network_port_id(id).is_none())
+            .collect();
+        if !ambiguous.is_empty() {
+            warn!(
+                vm_id,
+                operation_id = op_id,
+                ambiguous_ports = ?ambiguous,
+                "refusing network mutation: persisted port ids contain ambiguous colon-containing legacy identities"
+            );
+            return Err(RuntimeFailure::Conflict);
+        }
         Ok(())
+    }
+
+    async fn resolve_existing_network_port(
+        &self,
+        vm_id: &str,
+        attachment_id: &str,
+        vm_dir: &Path,
+        op_id: &str,
+    ) -> Result<Option<ResolvedNetworkPort>, RuntimeFailure> {
+        Self::reject_ambiguous_persisted_network_port_ids(vm_id, vm_dir, op_id)?;
+        let ports = crate::process::read_persisted_network_ports(vm_dir).map_err(Self::map_err)?;
+        let metadata = self
+            .network_attachment_metadata(vm_id, attachment_id, vm_dir)
+            .await?;
+        let id_match = ports
+            .iter()
+            .position(|port| {
+                port.id.as_deref().is_some_and(|id| {
+                    crate::process::network_port_matches_attachment(id, attachment_id)
+                })
+            })
+            .map(|index| (index, true));
+        if let Some((index, _)) = id_match {
+            let entry = &ports[index];
+            let Some(id) = entry.id.clone() else {
+                return Err(RuntimeFailure::InvalidRequest);
+            };
+            let network_id = crate::process::decode_network_port_id(&id)
+                .filter(|(stored, _)| *stored == attachment_id)
+                .map(|(_, network)| network.to_string())
+                .or_else(|| metadata.as_ref().map(|m| m.network_id.clone()))
+                .unwrap_or_default();
+            let mac_address = if entry.mac.trim().is_empty() {
+                metadata
+                    .as_ref()
+                    .map(|m| m.mac_address.clone())
+                    .unwrap_or_default()
+            } else {
+                entry.mac.clone()
+            };
+            let metadata = metadata.filter(|m| {
+                m.network_id == network_id
+                    || (m.mac_address.eq_ignore_ascii_case(&mac_address))
+                    || m.port_id == id
+            });
+            info!(
+                vm_id,
+                attachment_id,
+                port_id = %id,
+                operation_id = op_id,
+                "resolved persisted network attachment entry"
+            );
+            return Ok(Some(ResolvedNetworkPort {
+                port_id: id,
+                network_id,
+                mac_address,
+                ip_address: metadata
+                    .as_ref()
+                    .map(|m| m.ip_address.clone())
+                    .unwrap_or_default(),
+                cidr: metadata
+                    .as_ref()
+                    .map(|m| m.cidr.clone())
+                    .unwrap_or_default(),
+                gateway: metadata
+                    .as_ref()
+                    .map(|m| m.gateway.clone())
+                    .unwrap_or_default(),
+                has_config_entry: true,
+            }));
+        }
+        let id_less: Vec<_> = ports.iter().filter(|port| port.id.is_none()).collect();
+        let Some(metadata) = metadata else {
+            if !id_less.is_empty() {
+                warn!(
+                    vm_id,
+                    attachment_id,
+                    operation_id = op_id,
+                    legacy_entries = id_less.len(),
+                    "refusing network attachment resolution: legacy id-less persisted entries exist but no durable metadata unambiguously matches this attachment"
+                );
+                return Err(RuntimeFailure::Conflict);
+            }
+            return Ok(None);
+        };
+        if !metadata.mac_address.trim().is_empty() {
+            let matches: Vec<_> = id_less
+                .iter()
+                .filter(|entry| entry.mac.eq_ignore_ascii_case(&metadata.mac_address))
+                .collect();
+            if matches.len() > 1 {
+                warn!(
+                    vm_id,
+                    attachment_id,
+                    operation_id = op_id,
+                    mac = %metadata.mac_address,
+                    "refusing network attachment resolution: multiple legacy id-less persisted entries match the attachment MAC"
+                );
+                return Err(RuntimeFailure::Conflict);
+            }
+            if let Some(entry) = matches.first() {
+                return Ok(Some(ResolvedNetworkPort {
+                    port_id: metadata.port_id,
+                    network_id: metadata.network_id,
+                    mac_address: if entry.mac.trim().is_empty() {
+                        metadata.mac_address
+                    } else {
+                        entry.mac.clone()
+                    },
+                    ip_address: metadata.ip_address,
+                    cidr: metadata.cidr,
+                    gateway: metadata.gateway,
+                    has_config_entry: true,
+                }));
+            }
+        }
+        if !id_less.is_empty() {
+            warn!(
+                vm_id,
+                attachment_id,
+                operation_id = op_id,
+                legacy_entries = id_less.len(),
+                "refusing network attachment resolution: legacy id-less persisted entries exist but none matches the attachment metadata"
+            );
+            return Err(RuntimeFailure::Conflict);
+        }
+        Ok(Some(ResolvedNetworkPort {
+            port_id: metadata.port_id,
+            network_id: metadata.network_id,
+            mac_address: metadata.mac_address,
+            ip_address: metadata.ip_address,
+            cidr: metadata.cidr,
+            gateway: metadata.gateway,
+            has_config_entry: false,
+        }))
+    }
+
+    fn validate_network_port_rollback_addressing(port: &ResolvedNetworkPort) -> Result<(), String> {
+        // Preflight MUST accept exactly what nwd's rollback attach path will
+        // accept. Dropping a port only to have the compensating re-attach
+        // rejected typed InvalidArgument for malformed persisted metadata
+        // would leave the VM detached with no rollback. Validate the canonical
+        // safe-id contract, MAC, and IPv4 addressing before ANY side effect.
+        chv_common::validate_safe_id(&port.network_id).map_err(|reason| {
+            format!(
+                "cannot roll back network attachment {} with invalid network id {:?}: {reason}",
+                port.port_id, port.network_id
+            )
+        })?;
+        if port.mac_address.trim().is_empty() || port.ip_address.trim().is_empty() {
+            return Err(format!(
+                "cannot roll back network attachment {} without durable MAC and IP addressing (mac={:?}, ip={:?})",
+                port.port_id, port.mac_address, port.ip_address
+            ));
+        }
+        chv_common::canonical_mac_address(&port.mac_address).map_err(|reason| {
+            format!(
+                "cannot roll back network attachment {} with malformed MAC {:?}: {reason}",
+                port.port_id, port.mac_address
+            )
+        })?;
+        chv_common::parse_canonical_ipv4_address(&port.ip_address).map_err(|reason| {
+            format!(
+                "cannot roll back network attachment {} with malformed IP {:?}: {reason}",
+                port.port_id, port.ip_address
+            )
+        })?;
+        // Forwarded CIDR/gateway are optional for legacy metadata, but if
+        // either was persisted both must form a valid addressing tuple with
+        // the guest IP (the same tuple the seed/config path forwards).
+        if !port.cidr.is_empty() || !port.gateway.is_empty() {
+            if port.cidr.is_empty() || port.gateway.is_empty() {
+                return Err(format!(
+                    "cannot roll back network attachment {} with incomplete forwarded addressing (cidr={:?}, gateway={:?})",
+                    port.port_id, port.cidr, port.gateway
+                ));
+            }
+            chv_common::validate_ipv4_addressing(&port.ip_address, &port.cidr, &port.gateway)
+                .map_err(|reason| {
+                    format!(
+                        "cannot roll back network attachment {} with malformed forwarded addressing (ip={:?}, cidr={:?}, gateway={:?}): {reason}",
+                        port.port_id, port.ip_address, port.cidr, port.gateway
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
+    async fn reattach_existing_network_port(
+        &self,
+        vm_id: &str,
+        port: &ResolvedNetworkPort,
+        op_id: &str,
+        replace_mac_address: &str,
+    ) -> Result<(), ChvError> {
+        if let Err(reason) = Self::validate_network_port_rollback_addressing(port) {
+            return Err(ChvError::Internal { reason });
+        }
+        debug!(
+            vm_id,
+            port_id = %port.port_id,
+            network_id = %port.network_id,
+            cidr = %port.cidr,
+            gateway = %port.gateway,
+            operation_id = op_id,
+            "re-attaching previous network port during rollback"
+        );
+        self.resources
+            .attach_vm_nic_replacing(
+                &port.port_id,
+                vm_id,
+                &port.network_id,
+                &port.mac_address,
+                &port.ip_address,
+                replace_mac_address,
+                Some(op_id),
+            )
+            .await
+            .map(|_| ())
+    }
+
+    fn record_network_side_effect(
+        &self,
+        vm_id: &str,
+        attachment: VmNicAttachmentRef,
+        replaced_nic_id: Option<&str>,
+    ) -> Result<(), RuntimeFailure> {
+        let mut map = self.side_effects.lock().map_err(|_| {
+            warn!(
+                vm_id,
+                "side-effects mutex is poisoned; network side-effect bookkeeping failed"
+            );
+            RuntimeFailure::Internal
+        })?;
+        let Some(entry) = map.get_mut(vm_id) else {
+            return Ok(());
+        };
+        if let Some(replaced) = replaced_nic_id {
+            entry.nics.retain(|nic| nic.nic_id != replaced);
+        }
+        entry.nics.retain(|nic| nic.nic_id != attachment.nic_id);
+        let network_id = attachment.network_id.clone();
+        entry.nics.push(attachment);
+        if !network_id.is_empty() && !entry.networks.contains(&network_id) {
+            entry.networks.push(network_id);
+        }
+        Ok(())
+    }
+
+    fn remove_network_side_effect(
+        &self,
+        vm_id: &str,
+        nic_id_value: &str,
+        network_id: &str,
+    ) -> Result<(), RuntimeFailure> {
+        let mut map = self.side_effects.lock().map_err(|_| {
+            warn!(
+                vm_id,
+                "side-effects mutex is poisoned; network side-effect bookkeeping failed"
+            );
+            RuntimeFailure::Internal
+        })?;
+        let Some(entry) = map.get_mut(vm_id) else {
+            return Ok(());
+        };
+        entry.nics.retain(|nic| nic.nic_id != nic_id_value);
+        if !network_id.is_empty() && !entry.nics.iter().any(|nic| nic.network_id == network_id) {
+            entry.networks.retain(|network| network != network_id);
+        }
+        Ok(())
+    }
+
+    fn network_mutation_failure(
+        vm_id: &str,
+        op_id: &str,
+        action: &str,
+        original: ChvError,
+        rollback_failures: Vec<String>,
+    ) -> RuntimeFailure {
+        let original_detail = original.to_string();
+        let mapped = Self::map_err(original);
+        if rollback_failures.is_empty() {
+            warn!(
+                vm_id,
+                operation_id = op_id,
+                action,
+                original_error = %original_detail,
+                "network attachment mutation failed; original failure preserved"
+            );
+            mapped
+        } else {
+            let rollback = rollback_failures.join("; ");
+            error!(
+                vm_id,
+                operation_id = op_id,
+                action,
+                original_error = %original_detail,
+                rollback_failures = %rollback,
+                "network attachment mutation failed and rollback also failed; reporting a combined typed failure retaining the original failure"
+            );
+            RuntimeFailure::NetworkAttachmentRollbackFailed {
+                original: Box::new(mapped),
+                original_detail,
+                rollback,
+            }
+        }
+    }
+
+    async fn apply_attach_network_locked(
+        &self,
+        vm_id: &str,
+        op_id: &str,
+        attachment: &cellhv_core_types::NetworkAttachmentRef,
+    ) -> Result<(), RuntimeFailure> {
+        self.ensure_side_effects_unpoisoned().await?;
+        let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
+        Self::reject_ambiguous_persisted_network_port_ids(vm_id, &vm_dir, op_id)?;
+        let port_id =
+            crate::process::network_port_id(&attachment.attachment_id, &attachment.network_ref);
+        let attached = self
+            .attach_nic_with_id(attachment, vm_id, &port_id, op_id, "", true)
+            .await
+            .map_err(|failure| Self::map_err(failure.error))?;
+        let AttachedNetworkNic {
+            config,
+            nic,
+            tap_created,
+        } = attached;
+        let change = crate::process::PersistedNetworkConfigChange::Upsert {
+            attachment_id: attachment.attachment_id.clone(),
+            entry: crate::process::NetworkPortEntry {
+                id: port_id.clone(),
+                mac: config.mac_address.clone(),
+                tap: config.tap_name.clone(),
+            },
+        };
+        let metadata_change = crate::process::PersistedNetworkMetadataChange::Upsert(
+            crate::process::PersistedNetworkAttachmentMetadata {
+                port_id: port_id.clone(),
+                attachment_id: attachment.attachment_id.clone(),
+                network_id: attachment.network_ref.clone(),
+                mac_address: config.mac_address.clone(),
+                ip_address: config.ip_address.clone(),
+                cidr: config.cidr.clone(),
+                gateway: config.gateway.clone(),
+            },
+        );
+        if let Err(error) = crate::process::persist_network_attachment_update(
+            &vm_dir,
+            vm_id,
+            &change,
+            &metadata_change,
+        )
+        .await
+        {
+            let mut rollback_failures = Vec::new();
+            if tap_created {
+                error!(
+                    vm_id,
+                    attachment_id = %attachment.attachment_id,
+                    port_id = %port_id,
+                    operation_id = op_id,
+                    error = %error,
+                    "network config persistence failed after nwd attach; rolling back the newly created port"
+                );
+                if let Err(rollback_error) = self
+                    .resources
+                    .detach_vm_nic(
+                        &port_id,
+                        vm_id,
+                        &attachment.network_ref,
+                        &config.mac_address,
+                        Some(op_id),
+                    )
+                    .await
+                {
+                    rollback_failures.push(format!("detach new port {port_id}: {rollback_error}"));
+                }
+            } else {
+                warn!(
+                    vm_id,
+                    attachment_id = %attachment.attachment_id,
+                    port_id = %port_id,
+                    operation_id = op_id,
+                    error = %error,
+                    "network config persistence failed after nwd attach; reused pre-existing tap left intact (not deleted)"
+                );
+            }
+            return Err(Self::network_mutation_failure(
+                vm_id,
+                op_id,
+                "attach",
+                error,
+                rollback_failures,
+            ));
+        }
+        self.record_network_side_effect(vm_id, nic, None)?;
+        info!(
+            vm_id,
+            attachment_id = %attachment.attachment_id,
+            network_id = %attachment.network_ref,
+            operation_id = op_id,
+            "attached network NIC to stopped VM"
+        );
+        Ok(())
+    }
+
+    async fn apply_detach_network_locked(
+        &self,
+        vm_id: &str,
+        op_id: &str,
+        attachment_id: &str,
+    ) -> Result<(), RuntimeFailure> {
+        self.ensure_side_effects_unpoisoned().await?;
+        let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
+        let Some(existing) = self
+            .resolve_existing_network_port(vm_id, attachment_id, &vm_dir, op_id)
+            .await?
+        else {
+            info!(
+                vm_id,
+                attachment_id,
+                operation_id = op_id,
+                "network attachment is already detached; converging idempotently"
+            );
+            return Ok(());
+        };
+        if let Err(reason) = Self::validate_network_port_rollback_addressing(&existing) {
+            warn!(
+                vm_id,
+                attachment_id,
+                port_id = %existing.port_id,
+                operation_id = op_id,
+                reason = %reason,
+                "refusing side-effectful network detach: durable rollback addressing is unavailable"
+            );
+            return Err(RuntimeFailure::Conflict);
+        }
+        self.resources
+            .detach_vm_nic(
+                &existing.port_id,
+                vm_id,
+                &existing.network_id,
+                &existing.mac_address,
+                Some(op_id),
+            )
+            .await
+            .map_err(Self::map_err)?;
+        let change = crate::process::PersistedNetworkConfigChange::Remove {
+            attachment_id: attachment_id.to_string(),
+            mac_hint: Some(existing.mac_address.clone()),
+        };
+        let metadata_change = crate::process::PersistedNetworkMetadataChange::Remove {
+            attachment_id: attachment_id.to_string(),
+        };
+        if let Err(error) = crate::process::persist_network_attachment_update(
+            &vm_dir,
+            vm_id,
+            &change,
+            &metadata_change,
+        )
+        .await
+        {
+            error!(
+                vm_id,
+                attachment_id,
+                port_id = %existing.port_id,
+                operation_id = op_id,
+                error = %error,
+                "network config persistence failed after nwd detach; restoring the previous port"
+            );
+            let mut rollback_failures = Vec::new();
+            if let Err(rollback_error) = self
+                .reattach_existing_network_port(vm_id, &existing, op_id, "")
+                .await
+            {
+                rollback_failures.push(format!(
+                    "reattach previous port {}: {rollback_error}",
+                    existing.port_id
+                ));
+            }
+            return Err(Self::network_mutation_failure(
+                vm_id,
+                op_id,
+                "detach",
+                error,
+                rollback_failures,
+            ));
+        }
+        self.remove_network_side_effect(vm_id, &existing.port_id, &existing.network_id)?;
+        info!(
+            vm_id,
+            attachment_id,
+            network_id = %existing.network_id,
+            operation_id = op_id,
+            "detached network NIC from stopped VM"
+        );
+        Ok(())
+    }
+
+    async fn apply_replace_network_attachment_locked(
+        &self,
+        vm_id: &str,
+        op_id: &str,
+        attachment_id: &str,
+        attachment: &cellhv_core_types::NetworkAttachmentRef,
+    ) -> Result<(), RuntimeFailure> {
+        self.ensure_side_effects_unpoisoned().await?;
+        let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
+        let Some(existing) = self
+            .resolve_existing_network_port(vm_id, attachment_id, &vm_dir, op_id)
+            .await?
+        else {
+            warn!(
+                vm_id,
+                attachment_id,
+                network_id = %attachment.network_ref,
+                operation_id = op_id,
+                config_net_entries = crate::process::read_persisted_network_ports(&vm_dir)
+                    .map(|ports| ports.len())
+                    .unwrap_or(0),
+                "replace network attachment refused: no persisted or observed config entry for the target attachment"
+            );
+            return Err(RuntimeFailure::InvalidRequest);
+        };
+        if !existing.has_config_entry {
+            warn!(
+                vm_id,
+                attachment_id,
+                network_id = %attachment.network_ref,
+                operation_id = op_id,
+                config_net_entries = crate::process::read_persisted_network_ports(&vm_dir)
+                    .map(|ports| ports.len())
+                    .unwrap_or(0),
+                "replace network attachment refused: target attachment has no persisted vm-config.json net entry"
+            );
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        // Every later rollback path re-attaches this previous port through nwd.
+        // Refuse before ANY replace side effect when durable rollback
+        // addressing (network, MAC, IP) is unavailable, matching detach's
+        // fail-closed typed Conflict instead of detaching the old port and
+        // then failing rollback with an internal error.
+        if let Err(reason) = Self::validate_network_port_rollback_addressing(&existing) {
+            warn!(
+                vm_id,
+                attachment_id,
+                port_id = %existing.port_id,
+                operation_id = op_id,
+                reason = %reason,
+                "refusing side-effectful network replace: durable rollback addressing is unavailable"
+            );
+            return Err(RuntimeFailure::Conflict);
+        }
+        let new_port_id =
+            crate::process::network_port_id(&attachment.attachment_id, &attachment.network_ref);
+        let old_port_removed = existing.port_id != new_port_id;
+        // Same-port replace passes the previous MAC so nwd releases its DHCP
+        // reservation when the MAC changes (same-MAC new-IP updates in place).
+        let replace_mac_address = if old_port_removed {
+            ""
+        } else {
+            existing.mac_address.as_str()
+        };
+        let attached = match self
+            .attach_nic_with_id(
+                attachment,
+                vm_id,
+                &new_port_id,
+                op_id,
+                replace_mac_address,
+                true,
+            )
+            .await
+        {
+            Ok(value) => value,
+            Err(failure) => {
+                let mut rollback_failures = Vec::new();
+                // Only an attempted nwd attach can have mutated a reused
+                // same-port tap. Pre-mutation topology/firewall/validation
+                // failures never touched the previous port, so do not issue
+                // a needless reattach that could mask the original error.
+                if !old_port_removed && failure.phase == AttachNicPhase::NwdAttach {
+                    let attempted_mac = attachment.mac_address.clone().unwrap_or_default();
+                    let rollback_replace_mac = if !attempted_mac.trim().is_empty()
+                        && !attempted_mac.eq_ignore_ascii_case(&existing.mac_address)
+                    {
+                        attempted_mac.as_str()
+                    } else {
+                        ""
+                    };
+                    if let Err(rollback_error) = self
+                        .reattach_existing_network_port(
+                            vm_id,
+                            &existing,
+                            op_id,
+                            rollback_replace_mac,
+                        )
+                        .await
+                    {
+                        rollback_failures.push(format!(
+                            "reattach previous port {}: {rollback_error}",
+                            existing.port_id
+                        ));
+                    }
+                }
+                return Err(Self::network_mutation_failure(
+                    vm_id,
+                    op_id,
+                    "replace-attach",
+                    failure.error,
+                    rollback_failures,
+                ));
+            }
+        };
+        let AttachedNetworkNic {
+            config: new_config,
+            nic: new_nic,
+            tap_created: new_tap_created,
+        } = attached;
+        let new_entry = crate::process::NetworkPortEntry {
+            id: new_port_id.clone(),
+            mac: new_config.mac_address.clone(),
+            tap: new_config.tap_name.clone(),
+        };
+        if old_port_removed {
+            if let Err(error) = self
+                .resources
+                .detach_vm_nic(
+                    &existing.port_id,
+                    vm_id,
+                    &existing.network_id,
+                    &existing.mac_address,
+                    Some(op_id),
+                )
+                .await
+            {
+                let mut rollback_failures = Vec::new();
+                error!(
+                    vm_id,
+                    attachment_id,
+                    old_port_id = %existing.port_id,
+                    new_port_id = %new_port_id,
+                    operation_id = op_id,
+                    error = %error,
+                    "old network port detach failed during replace; rolling back the new port"
+                );
+                if new_tap_created {
+                    if let Err(rollback_error) = self
+                        .resources
+                        .detach_vm_nic(
+                            &new_port_id,
+                            vm_id,
+                            &attachment.network_ref,
+                            &new_config.mac_address,
+                            Some(op_id),
+                        )
+                        .await
+                    {
+                        rollback_failures
+                            .push(format!("detach new port {new_port_id}: {rollback_error}"));
+                    }
+                } else {
+                    warn!(
+                        vm_id,
+                        new_port_id = %new_port_id,
+                        operation_id = op_id,
+                        "old network port detach failed; replacement reused a pre-existing tap and was left intact during rollback"
+                    );
+                }
+                return Err(Self::network_mutation_failure(
+                    vm_id,
+                    op_id,
+                    "replace-old-detach",
+                    error,
+                    rollback_failures,
+                ));
+            }
+        }
+        let change = crate::process::PersistedNetworkConfigChange::Replace {
+            attachment_id: attachment_id.to_string(),
+            mac_hint: Some(existing.mac_address.clone()),
+            new: new_entry,
+        };
+        let metadata_change = crate::process::PersistedNetworkMetadataChange::Upsert(
+            crate::process::PersistedNetworkAttachmentMetadata {
+                port_id: new_port_id.clone(),
+                attachment_id: attachment.attachment_id.clone(),
+                network_id: attachment.network_ref.clone(),
+                mac_address: new_config.mac_address.clone(),
+                ip_address: new_config.ip_address.clone(),
+                cidr: new_config.cidr.clone(),
+                gateway: new_config.gateway.clone(),
+            },
+        );
+        if let Err(error) = crate::process::persist_network_attachment_update(
+            &vm_dir,
+            vm_id,
+            &change,
+            &metadata_change,
+        )
+        .await
+        {
+            error!(
+                vm_id,
+                attachment_id,
+                old_port_id = %existing.port_id,
+                new_port_id = %new_port_id,
+                operation_id = op_id,
+                error = %error,
+                "network config persistence failed during replace; rolling back the port swap"
+            );
+            let mut rollback_failures = Vec::new();
+            // Re-ensure the previous port metadata and DHCP reservation even
+            // when the replacement reused the same port id (same attachment
+            // and network): nwd attach is idempotent on the existing tap. When
+            // the port was reused and the MAC changed, release the new MAC's
+            // just-written reservation as part of the rollback.
+            let rollback_replace_mac = if !old_port_removed
+                && !new_config
+                    .mac_address
+                    .eq_ignore_ascii_case(&existing.mac_address)
+            {
+                new_config.mac_address.as_str()
+            } else {
+                ""
+            };
+            if let Err(rollback_error) = self
+                .reattach_existing_network_port(vm_id, &existing, op_id, rollback_replace_mac)
+                .await
+            {
+                rollback_failures.push(format!(
+                    "reattach previous port {}: {rollback_error}",
+                    existing.port_id
+                ));
+            }
+            // Always attempt to remove the replacement port even when
+            // restoring the previous port failed; never orphan a newly
+            // created port. A reused pre-existing tap is left intact.
+            if old_port_removed {
+                if new_tap_created {
+                    if let Err(rollback_error) = self
+                        .resources
+                        .detach_vm_nic(
+                            &new_port_id,
+                            vm_id,
+                            &attachment.network_ref,
+                            &new_config.mac_address,
+                            Some(op_id),
+                        )
+                        .await
+                    {
+                        rollback_failures
+                            .push(format!("detach new port {new_port_id}: {rollback_error}"));
+                    }
+                } else {
+                    warn!(
+                        vm_id,
+                        new_port_id = %new_port_id,
+                        operation_id = op_id,
+                        "replace rollback left a reused pre-existing replacement tap intact (not deleted)"
+                    );
+                }
+            }
+            return Err(Self::network_mutation_failure(
+                vm_id,
+                op_id,
+                "replace-config-persist",
+                error,
+                rollback_failures,
+            ));
+        }
+        self.record_network_side_effect(
+            vm_id,
+            new_nic,
+            old_port_removed.then_some(existing.port_id.as_str()),
+        )?;
+        info!(
+            vm_id,
+            attachment_id,
+            old_network_id = %existing.network_id,
+            new_network_id = %attachment.network_ref,
+            new_port_id = %new_port_id,
+            operation_id = op_id,
+            "replaced network NIC on stopped VM"
+        );
+        Ok(())
+    }
+
+    async fn apply_stopped_network_mutation(
+        &self,
+        vm_id: &str,
+        op_id: &str,
+        action: StoppedNetworkMutationAction,
+    ) -> Result<(), RuntimeFailure> {
+        let failure = Arc::new(Mutex::new(None));
+        let mutation = RuntimeStoppedNetworkMutation {
+            runtime: self,
+            vm_id: vm_id.to_string(),
+            op_id: op_id.to_string(),
+            action,
+            failure: Arc::clone(&failure),
+        };
+        match self
+            .adapter
+            .apply_stopped_vm_network_mutation(vm_id, Some(op_id), &mutation)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(StoppedVmNetworkMutationError::RequiresStoppedVm { reason }) => {
+                warn!(
+                    vm_id,
+                    operation_id = op_id,
+                    reason = %reason,
+                    "network attachment mutation refused: VM is not proven stopped"
+                );
+                Err(RuntimeFailure::NetworkAttachmentRequiresStoppedVm)
+            }
+            Err(StoppedVmNetworkMutationError::Failed(error)) => {
+                let captured = failure
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                match captured {
+                    Some(failure) => Err(failure),
+                    None => Err(Self::map_err(error)),
+                }
+            }
+        }
+    }
+
+    async fn attach_network(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        let MutationCommand::AttachNetwork { vm_id, attachment } =
+            Self::request_command(&operation.request)?
+        else {
+            return Err(RuntimeFailure::InvalidRequest);
+        };
+        let vm_id = vm_id.as_str();
+        if !is_safe_resource_id(vm_id)
+            || !is_safe_resource_id(&attachment.attachment_id)
+            || !is_safe_resource_id(&attachment.network_ref)
+        {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        attachment.validate().map_err(Self::map_err)?;
+        self.apply_stopped_network_mutation(
+            vm_id,
+            op_id,
+            StoppedNetworkMutationAction::Attach { attachment },
+        )
+        .await?;
+        Ok(None)
+    }
+
+    async fn detach_network(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        let MutationCommand::DetachNetwork {
+            vm_id,
+            attachment_id,
+        } = Self::request_command(&operation.request)?
+        else {
+            return Err(RuntimeFailure::InvalidRequest);
+        };
+        let vm_id = vm_id.as_str();
+        if !is_safe_resource_id(vm_id)
+            || cellhv_core_types::require_safe_network_attachment_id(
+                &attachment_id,
+                "network.attachment_id",
+            )
+            .is_err()
+        {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        self.apply_stopped_network_mutation(
+            vm_id,
+            op_id,
+            StoppedNetworkMutationAction::Detach { attachment_id },
+        )
+        .await?;
+        Ok(None)
+    }
+
+    async fn replace_network_attachment(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        let MutationCommand::ReplaceNetworkAttachment {
+            vm_id,
+            attachment_id,
+            attachment,
+        } = Self::request_command(&operation.request)?
+        else {
+            return Err(RuntimeFailure::InvalidRequest);
+        };
+        let vm_id = vm_id.as_str();
+        if !is_safe_resource_id(vm_id)
+            || cellhv_core_types::require_safe_network_attachment_id(
+                &attachment_id,
+                "network.attachment_id",
+            )
+            .is_err()
+            || cellhv_core_types::require_safe_network_attachment_id(
+                &attachment.network_ref,
+                "network.network_ref",
+            )
+            .is_err()
+            || attachment.attachment_id != attachment_id
+        {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        attachment.validate().map_err(Self::map_err)?;
+        self.apply_stopped_network_mutation(
+            vm_id,
+            op_id,
+            StoppedNetworkMutationAction::Replace {
+                attachment_id,
+                attachment,
+            },
+        )
+        .await?;
+        Ok(None)
     }
 
     /// Best-effort unwind of a partially-created VM: detach attached NICs in
@@ -8283,8 +9542,10 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
             OperationKind::AttachVolume => self.attach_volume(&operation, op_id).await,
             OperationKind::DetachVolume => self.detach_volume(&operation, op_id).await,
             OperationKind::UpdateVm => self.update_vm(&operation, op_id).await,
-            OperationKind::AttachNetwork | OperationKind::DetachNetwork => {
-                Err(RuntimeFailure::Unsupported)
+            OperationKind::AttachNetwork => self.attach_network(&operation, op_id).await,
+            OperationKind::DetachNetwork => self.detach_network(&operation, op_id).await,
+            OperationKind::ReplaceNetworkAttachment => {
+                self.replace_network_attachment(&operation, op_id).await
             }
             OperationKind::MigrateVm => match Self::request_command(&operation.request) {
                 Ok(MutationCommand::MigrateVm {
@@ -8715,7 +9976,7 @@ mod tests {
         for (code, expected) in cases {
             assert_eq!(
                 CloudHypervisorCoreRuntime::migration_failure_for_code(code),
-                Some(expected),
+                Some(expected.clone()),
                 "{code}"
             );
             assert_eq!(expected.code(), code);
@@ -8980,7 +10241,14 @@ mod tests {
 
     #[test]
     fn is_safe_resource_id_rejects_path_components_and_dots() {
-        for safe in ["vm-1", "a.b", "default", "net-0"] {
+        for safe in [
+            "vm-1",
+            "a.b",
+            "default",
+            "net-0",
+            "VM_2.test",
+            &"a".repeat(chv_common::SAFE_ID_MAX_LEN),
+        ] {
             assert!(is_safe_resource_id(safe), "{safe} must be safe");
         }
         for unsafe_value in [
@@ -8990,8 +10258,16 @@ mod tests {
             "a/../b",
             ".",
             "..",
+            "a..b",
             "a\0b",
             "",
+            "a:b",
+            "a,b",
+            "a b",
+            "a\tb",
+            "a\nb",
+            "a\u{e9}b",
+            &"a".repeat(chv_common::SAFE_ID_MAX_LEN + 1),
         ] {
             assert!(
                 !is_safe_resource_id(unsafe_value),

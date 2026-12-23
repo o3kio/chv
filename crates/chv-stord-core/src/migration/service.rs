@@ -131,7 +131,7 @@ impl<B: StorageBackend> StorageMigrationServiceImpl<B> {
                 self.journal.dir().display()
             ),
         };
-        if !chv_common::is_safe_id(&record.volume_id) {
+        if !chv_common::is_safe_filesystem_id(&record.volume_id) {
             return Err(invalid(format!(
                 "volume_id '{}' is not a safe id",
                 record.volume_id
@@ -523,12 +523,12 @@ impl<B: StorageBackend> StorageMigrationServiceImpl<B> {
     /// The local backend builds the receiving volume path as
     /// `runtime_dir/{volume_id}.img`, so a hostile peer could escape the
     /// runtime directory via `../` components in `volume_id`. The agent-side
-    /// `is_safe_id` check already blocks such ids before they reach stord,
+    /// `is_safe_filesystem_id` check already blocks such ids before they reach stord,
     /// but a peer stord is its own trust boundary: reject unsafe ids here
     /// too, and additionally verify that the resolved receiving path stays
     /// inside `runtime_dir` (fail closed on any resolution error).
     fn validate_receiving_volume_id(&self, volume_id: &str) -> Result<(), ReceivingVolumeError> {
-        if !chv_common::is_safe_id(volume_id) {
+        if !chv_common::is_safe_filesystem_id(volume_id) {
             return Err(ReceivingVolumeError::UnsafeId(volume_id.to_string()));
         }
         // Validate the destination journal filename length BEFORE any

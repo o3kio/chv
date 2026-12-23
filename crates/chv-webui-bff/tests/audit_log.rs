@@ -1928,7 +1928,11 @@ async fn handler_error_after_begin_rolls_back_without_an_outbox_row() {
         post_json(
             "/v1/networks/update",
             Some(&admin),
-            serde_json::json!({ "network_id": "net-legacy-residue", "cidr": "10.9.0.0/24" }),
+            serde_json::json!({
+                "network_id": "net-legacy-residue",
+                "cidr": "10.9.0.0/24",
+                "gateway": "10.9.0.1"
+            }),
         ),
     )
     .await;

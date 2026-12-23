@@ -9,8 +9,11 @@ use chv_nwd_api::chv_nwd_api::{
     ListNamespaceStateRequest, NatPolicy, NetworkHealthRequest, NicSpec, SetFirewallPolicyRequest,
     SetNatPolicyRequest, TopologySpec, WithdrawServiceExposureRequest,
 };
+use chv_nwd_core::dhcp::DhcpStore;
+use chv_nwd_core::ebpf::{EbpfManager, EbpfRateLimit, EbpfRule};
 use chv_nwd_core::executor::{
-    DeleteOutcome, FabricOwnership, NetworkExecutor, OverlayStatusInfo, TopologyApplyResult,
+    AttachVmNicOutcome, DeleteOutcome, FabricOwnership, NetworkExecutor, OverlayStatusInfo,
+    TopologyApplyResult,
 };
 use chv_nwd_core::fabric::{AppliedFabric, ApplyReport, FabricIdentity};
 use chv_nwd_core::handlers::NetworkServiceImpl;
@@ -74,8 +77,12 @@ impl NetworkExecutor for MockExecutor {
         _tenant_mtu: Option<u32>,
         _mac_address: &str,
         _ip_address: &str,
-    ) -> Result<(String, String), ChvError> {
-        Ok((format!("ns-{}", network_id), format!("tap-{}", nic_id)))
+        _replace_mac_address: &str,
+    ) -> Result<AttachVmNicOutcome, ChvError> {
+        Ok(AttachVmNicOutcome::simple(
+            format!("ns-{}", network_id),
+            format!("tap-{}", nic_id),
+        ))
     }
 
     async fn detach_vm_nic(
@@ -212,6 +219,22 @@ impl NetworkExecutor for MockExecutor {
 /// Wraps `MockExecutor` and records `set_firewall_policy` / `set_nat_policy`
 /// invocations so tests can assert that VM-NIC attach refreshes the CHV-owned
 /// guard scope with the previously applied policy.
+#[derive(Default)]
+struct ExecutorGates {
+    /// Pause the next firewall apply after it records its policy version so a
+    /// concurrent policy/attach/delete test can prove serialization.
+    pause_fw: std::sync::atomic::AtomicBool,
+    fw_entered: tokio::sync::Notify,
+    fw_release: tokio::sync::Notify,
+    /// Pause the next topology delete inside the executor while the handler
+    /// holds network_op_lock.
+    pause_delete: std::sync::atomic::AtomicBool,
+    delete_entered: tokio::sync::Notify,
+    delete_release: tokio::sync::Notify,
+    /// Applied firewall/NAT policy versions in call order.
+    policy_applies: std::sync::Mutex<Vec<String>>,
+}
+
 #[derive(Clone)]
 struct RecordingExecutor {
     calls: Arc<std::sync::Mutex<Vec<String>>>,
@@ -221,6 +244,41 @@ struct RecordingExecutor {
     /// Simulate an executor that cannot apply a valid-looking firewall
     /// payload (used to exercise the actionable recovery error).
     reject_firewall: bool,
+    /// Simulate an executor that cannot apply a valid-looking NAT payload.
+    reject_nat: bool,
+    /// Whether the synthetic attach reports that it created a fresh tap
+    /// (`true`) or reused an existing same-port tap (`false`).
+    attach_tap_created: bool,
+    /// Make handler rollback fail so the refusal message truthfulness is
+    /// testable.
+    rollback_fails: bool,
+    /// Optional DHCP store used to model the executor's attach-time DHCP
+    /// reservation transaction in handler/IPC tests.
+    dhcp: Option<DhcpStore>,
+    /// Concurrency instrumentation for the per-network handler lock.
+    active_mutations: Arc<std::sync::atomic::AtomicUsize>,
+    max_active_mutations: Arc<std::sync::atomic::AtomicUsize>,
+    mutation_delay_ms: u64,
+    gates: Arc<ExecutorGates>,
+}
+
+impl RecordingExecutor {
+    async fn begin_slow_mutation(&self) {
+        let active = self
+            .active_mutations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        self.max_active_mutations
+            .fetch_max(active, std::sync::atomic::Ordering::SeqCst);
+        if self.mutation_delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(self.mutation_delay_ms)).await;
+        }
+    }
+
+    fn end_slow_mutation(&self) {
+        self.active_mutations
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 #[async_trait]
@@ -229,7 +287,10 @@ impl NetworkExecutor for RecordingExecutor {
         &self,
         spec: &chv_nwd_api::chv_nwd_api::TopologySpec,
     ) -> Result<TopologyApplyResult, ChvError> {
-        MockExecutor.ensure_topology(spec).await
+        self.begin_slow_mutation().await;
+        let result = MockExecutor.ensure_topology(spec).await;
+        self.end_slow_mutation();
+        result
     }
 
     async fn delete_topology(
@@ -241,6 +302,14 @@ impl NetworkExecutor for RecordingExecutor {
             .lock()
             .unwrap()
             .push(format!("state_teardown:{network_id}"));
+        if self
+            .gates
+            .pause_delete
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.gates.delete_entered.notify_one();
+            self.gates.delete_release.notified().await;
+        }
         Ok(DeleteOutcome {
             fabric_removed: None,
         })
@@ -274,17 +343,58 @@ impl NetworkExecutor for RecordingExecutor {
         _vm_id: &str,
         _bridge_name: &str,
         _tenant_mtu: Option<u32>,
-        _mac_address: &str,
-        _ip_address: &str,
-    ) -> Result<(String, String), ChvError> {
-        Ok((format!("ns-{}", network_id), format!("tap-{}", nic_id)))
+        mac_address: &str,
+        ip_address: &str,
+        replace_mac_address: &str,
+    ) -> Result<AttachVmNicOutcome, ChvError> {
+        self.begin_slow_mutation().await;
+        let mut outcome =
+            AttachVmNicOutcome::simple(format!("ns-{}", network_id), format!("tap-{}", nic_id));
+        outcome.tap_created = self.attach_tap_created;
+        if let Some(dhcp) = &self.dhcp {
+            outcome.dhcp_undo = Some(
+                dhcp.attach_host(network_id, mac_address, ip_address, replace_mac_address)
+                    .await?,
+            );
+        }
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("attach_nic:{nic_id}:{network_id}"));
+        self.end_slow_mutation();
+        Ok(outcome)
+    }
+
+    async fn rollback_attach_vm_nic(
+        &self,
+        nic_id: &str,
+        outcome: &AttachVmNicOutcome,
+        _ownership: chv_common::AttachmentOwnership,
+    ) -> Result<(), ChvError> {
+        self.calls.lock().unwrap().push(format!(
+            "rollback:{nic_id}:tap_created={}:dhcp_undo={}",
+            outcome.tap_created,
+            outcome.dhcp_undo.is_some()
+        ));
+        if self.rollback_fails {
+            return Err(ChvError::Internal {
+                reason: "simulated rollback failure".to_string(),
+            });
+        }
+        Ok(())
     }
 
     async fn detach_vm_nic(
         &self,
-        _nic_id: &str,
+        nic_id: &str,
         _ownership: chv_common::AttachmentOwnership,
     ) -> Result<(), ChvError> {
+        self.begin_slow_mutation().await;
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("detach_nic:{nic_id}"));
+        self.end_slow_mutation();
         Ok(())
     }
 
@@ -343,14 +453,27 @@ impl NetworkExecutor for RecordingExecutor {
     async fn set_firewall_policy(
         &self,
         network_id: &str,
-        _policy_version: &str,
+        policy_version: &str,
         _policy_json: &[u8],
         bridge_name: &str,
     ) -> Result<(), ChvError> {
+        self.gates
+            .policy_applies
+            .lock()
+            .unwrap()
+            .push(format!("fw:{network_id}:{policy_version}"));
         self.calls
             .lock()
             .unwrap()
             .push(format!("fw:{network_id}:{bridge_name}"));
+        if self
+            .gates
+            .pause_fw
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.gates.fw_entered.notify_one();
+            self.gates.fw_release.notified().await;
+        }
         if self.reject_firewall {
             return Err(ChvError::InvalidArgument {
                 field: "policy_json".to_string(),
@@ -363,14 +486,25 @@ impl NetworkExecutor for RecordingExecutor {
     async fn set_nat_policy(
         &self,
         network_id: &str,
-        _policy_version: &str,
+        policy_version: &str,
         _policy_json: &[u8],
         bridge_name: &str,
     ) -> Result<(), ChvError> {
+        self.gates
+            .policy_applies
+            .lock()
+            .unwrap()
+            .push(format!("nat:{network_id}:{policy_version}"));
         self.calls
             .lock()
             .unwrap()
             .push(format!("nat:{network_id}:{bridge_name}"));
+        if self.reject_nat {
+            return Err(ChvError::InvalidArgument {
+                field: "policy_json".to_string(),
+                reason: "simulated executor NAT rejection".to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -488,7 +622,15 @@ async fn handler_recover_exposures_excludes_fabric_backed_topology() {
         Arc::new(RecordingExecutor {
             calls: Arc::new(std::sync::Mutex::new(Vec::new())),
             reject_firewall: false,
+            reject_nat: false,
+            attach_tap_created: true,
+            rollback_fails: false,
+            dhcp: None,
+            active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            mutation_delay_ms: 0,
             recover_calls: recover_calls.clone(),
+            gates: Arc::new(ExecutorGates::default()),
         }),
         table,
         Arc::new(Metrics::new()),
@@ -523,7 +665,15 @@ async fn dhcp_and_dns_scope_refuse_when_topology_dhcp_mode_is_not_chv() {
         Arc::new(RecordingExecutor {
             calls: Arc::new(std::sync::Mutex::new(Vec::new())),
             reject_firewall: false,
+            reject_nat: false,
+            attach_tap_created: true,
+            rollback_fails: false,
+            dhcp: None,
+            active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            mutation_delay_ms: 0,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            gates: Arc::new(ExecutorGates::default()),
         }),
         table,
         Arc::new(Metrics::new()),
@@ -873,6 +1023,7 @@ async fn all_network_handlers_smoke() {
                 tap_name: "tap-nic-1".to_string(),
                 ip_address: "10.0.1.10".to_string(),
             }),
+            replace_mac_address: String::new(),
         })
         .await
         .unwrap()
@@ -1026,6 +1177,7 @@ async fn attach_vm_nic_missing_topology_returns_not_found() {
                 tap_name: "tap-nic-1".to_string(),
                 ip_address: "10.0.1.10".to_string(),
             }),
+            replace_mac_address: String::new(),
         })
         .await
         .unwrap()
@@ -1138,7 +1290,15 @@ async fn attach_refreshes_policy_guard_scope() {
     let rec = RecordingExecutor {
         calls: calls.clone(),
         reject_firewall: false,
+        reject_nat: false,
+        attach_tap_created: true,
+        rollback_fails: false,
+        dhcp: None,
+        active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        mutation_delay_ms: 0,
         recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+        gates: Arc::new(ExecutorGates::default()),
     };
     let server = NetworkServer::new(rec, Metrics::new());
     let socket_clone = socket.clone();
@@ -1218,6 +1378,7 @@ async fn attach_refreshes_policy_guard_scope() {
                 tap_name: "tap-rec".to_string(),
                 ip_address: "10.0.7.10".to_string(),
             }),
+            replace_mac_address: String::new(),
         })
         .await
         .unwrap()
@@ -1227,11 +1388,12 @@ async fn attach_refreshes_policy_guard_scope() {
     let recorded = calls.lock().unwrap();
     assert_eq!(
         recorded.len(),
-        4,
-        "attach must refresh both firewall and nat guard scopes"
+        5,
+        "attach must record attach plus refresh both firewall and nat guard scopes"
     );
-    assert_eq!(recorded[2], "fw:net-rec:br-rec");
-    assert_eq!(recorded[3], "nat:net-rec:br-rec");
+    assert_eq!(recorded[2], "attach_nic:nic-rec:net-rec");
+    assert_eq!(recorded[3], "fw:net-rec:br-rec");
+    assert_eq!(recorded[4], "nat:net-rec:br-rec");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1242,7 +1404,15 @@ async fn concurrent_fw_nat_applies_persist_both_halves() {
     let rec = RecordingExecutor {
         calls: calls.clone(),
         reject_firewall: false,
+        reject_nat: false,
+        attach_tap_created: true,
+        rollback_fails: false,
+        dhcp: None,
+        active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        mutation_delay_ms: 0,
         recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+        gates: Arc::new(ExecutorGates::default()),
     };
     let server = NetworkServer::new(rec, Metrics::new());
     let socket_clone = socket.clone();
@@ -1336,6 +1506,7 @@ async fn concurrent_fw_nat_applies_persist_both_halves() {
                 tap_name: "tap-race".to_string(),
                 ip_address: "10.0.8.10".to_string(),
             }),
+            replace_mac_address: String::new(),
         })
         .await
         .unwrap()
@@ -1376,7 +1547,15 @@ async fn delete_without_state_row_runs_derived_names_local_teardown() {
     let rec = RecordingExecutor {
         calls: calls.clone(),
         reject_firewall: false,
+        reject_nat: false,
+        attach_tap_created: true,
+        rollback_fails: false,
+        dhcp: None,
+        active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        mutation_delay_ms: 0,
         recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+        gates: Arc::new(ExecutorGates::default()),
     };
     let server = NetworkServer::new(rec, Metrics::new());
     let socket_clone = socket.clone();
@@ -1477,7 +1656,15 @@ async fn journaled_access_topology_delete_passes_owned_l2_to_the_fallback() {
         Arc::new(RecordingExecutor {
             calls: calls.clone(),
             reject_firewall: false,
+            reject_nat: false,
+            attach_tap_created: true,
+            rollback_fails: false,
+            dhcp: None,
+            active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            mutation_delay_ms: 0,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            gates: Arc::new(ExecutorGates::default()),
         }),
         Arc::new(TopologyTable::new()),
         Arc::new(Metrics::new()),
@@ -1540,7 +1727,15 @@ async fn gate_off_replay_does_not_abort_on_policy_recovery_failure() {
         Arc::new(RecordingExecutor {
             calls: Arc::new(std::sync::Mutex::new(Vec::new())),
             reject_firewall: true,
+            reject_nat: false,
+            attach_tap_created: true,
+            rollback_fails: false,
+            dhcp: None,
+            active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            mutation_delay_ms: 0,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            gates: Arc::new(ExecutorGates::default()),
         }),
         table.clone(),
         Arc::new(Metrics::new()),
@@ -1707,7 +1902,15 @@ async fn policy_recovers_and_rescopes_the_guard_after_a_restart() {
         Arc::new(RecordingExecutor {
             calls: calls.clone(),
             reject_firewall: false,
+            reject_nat: false,
+            attach_tap_created: true,
+            rollback_fails: false,
+            dhcp: None,
+            active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            mutation_delay_ms: 0,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            gates: Arc::new(ExecutorGates::default()),
         }),
         Arc::new(TopologyTable::new()),
         Arc::new(Metrics::new()),
@@ -1746,7 +1949,15 @@ async fn policy_recovers_and_rescopes_the_guard_after_a_restart() {
         Arc::new(RecordingExecutor {
             calls: calls.clone(),
             reject_firewall: false,
+            reject_nat: false,
+            attach_tap_created: true,
+            rollback_fails: false,
+            dhcp: None,
+            active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            mutation_delay_ms: 0,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            gates: Arc::new(ExecutorGates::default()),
         }),
         table.clone(),
         Arc::new(Metrics::new()),
@@ -1782,6 +1993,7 @@ async fn policy_recovers_and_rescopes_the_guard_after_a_restart() {
                 tap_name: "tap-nic-1".to_string(),
                 ip_address: "10.0.7.10".to_string(),
             }),
+            replace_mac_address: String::new(),
         }))
         .await
         .unwrap()
@@ -1903,7 +2115,15 @@ async fn rejected_policy_blocks_attach_until_a_valid_save_clears_it() {
         Arc::new(RecordingExecutor {
             calls: calls.clone(),
             reject_firewall: false,
+            reject_nat: false,
+            attach_tap_created: true,
+            rollback_fails: false,
+            dhcp: None,
+            active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            mutation_delay_ms: 0,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            gates: Arc::new(ExecutorGates::default()),
         }),
         Arc::new(TopologyTable::new()),
         Arc::new(Metrics::new()),
@@ -1947,6 +2167,7 @@ async fn rejected_policy_blocks_attach_until_a_valid_save_clears_it() {
                 tap_name: "tap-reject".to_string(),
                 ip_address: "10.0.9.10".to_string(),
             }),
+            replace_mac_address: String::new(),
         })
     };
     let attach = service
@@ -2007,7 +2228,15 @@ async fn rejected_nat_policy_blocks_attach_until_a_valid_save_clears_it() {
         Arc::new(RecordingExecutor {
             calls: Arc::new(std::sync::Mutex::new(Vec::new())),
             reject_firewall: false,
+            reject_nat: false,
+            attach_tap_created: true,
+            rollback_fails: false,
+            dhcp: None,
+            active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            mutation_delay_ms: 0,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            gates: Arc::new(ExecutorGates::default()),
         }),
         Arc::new(TopologyTable::new()),
         Arc::new(Metrics::new()),
@@ -2047,6 +2276,7 @@ async fn rejected_nat_policy_blocks_attach_until_a_valid_save_clears_it() {
                 tap_name: "tap-nat-reject".to_string(),
                 ip_address: "10.0.9.11".to_string(),
             }),
+            replace_mac_address: String::new(),
         }))
         .await
         .unwrap()
@@ -2082,6 +2312,7 @@ async fn rejected_nat_policy_blocks_attach_until_a_valid_save_clears_it() {
                 tap_name: "tap-nat-reject-2".to_string(),
                 ip_address: "10.0.9.12".to_string(),
             }),
+            replace_mac_address: String::new(),
         }))
         .await
         .unwrap()
@@ -2189,7 +2420,15 @@ async fn rejected_half_does_not_leak_into_the_journal_via_the_other_half() {
         Arc::new(RecordingExecutor {
             calls: calls.clone(),
             reject_firewall: false,
+            reject_nat: false,
+            attach_tap_created: true,
+            rollback_fails: false,
+            dhcp: None,
+            active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            mutation_delay_ms: 0,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            gates: Arc::new(ExecutorGates::default()),
         }),
         Arc::new(TopologyTable::new()),
         Arc::new(Metrics::new()),
@@ -2238,7 +2477,15 @@ async fn recovery_names_the_journal_file_when_a_policy_cannot_be_reapplied() {
         Arc::new(RecordingExecutor {
             calls: Arc::new(std::sync::Mutex::new(Vec::new())),
             reject_firewall: true,
+            reject_nat: false,
+            attach_tap_created: true,
+            rollback_fails: false,
+            dhcp: None,
+            active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            mutation_delay_ms: 0,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            gates: Arc::new(ExecutorGates::default()),
         }),
         Arc::new(TopologyTable::new()),
         Arc::new(Metrics::new()),
@@ -2365,6 +2612,7 @@ async fn topology_delete_removes_the_journal_entry() {
                 tap_name: "tap-delete".to_string(),
                 ip_address: "10.0.9.13".to_string(),
             }),
+            replace_mac_address: String::new(),
         }))
         .await
         .unwrap()
@@ -2460,4 +2708,1179 @@ async fn fabric_topology_is_not_journaled_as_bridge_only() {
         !store.path_for("net-fabric").exists(),
         "fabric specs are not journaled by the bridge-only journal"
     );
+}
+
+struct FailingEbpf {
+    fail_policy: bool,
+    fail_ingress: bool,
+    calls: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl EbpfManager for FailingEbpf {
+    async fn load_policy_program(&self, tap_name: &str) -> Result<(), ChvError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("policy:{tap_name}"));
+        if self.fail_policy {
+            return Err(ChvError::Internal {
+                reason: "simulated eBPF policy load failure".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn load_ingress_program(&self, bridge_name: &str) -> Result<(), ChvError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("ingress:{bridge_name}"));
+        if self.fail_ingress {
+            return Err(ChvError::Internal {
+                reason: "simulated eBPF ingress load failure".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn update_rules(&self, _vm_id: &str, _rules: &[EbpfRule]) -> Result<(), ChvError> {
+        Ok(())
+    }
+
+    async fn set_default_action(&self, _vm_id: &str, _action: u8) -> Result<(), ChvError> {
+        Ok(())
+    }
+
+    async fn update_rate_limit(
+        &self,
+        _vm_id: &str,
+        _rate_limit: &EbpfRateLimit,
+    ) -> Result<(), ChvError> {
+        Ok(())
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn loaded_program_count(&self) -> u32 {
+        0
+    }
+}
+
+fn attach_request(
+    network_id: &str,
+    nic_id: &str,
+    vm_id: &str,
+    mac: &str,
+    ip: &str,
+    replace_mac: &str,
+) -> AttachVmNicRequest {
+    AttachVmNicRequest {
+        meta: None,
+        nic: Some(NicSpec {
+            nic_id: nic_id.to_string(),
+            vm_id: vm_id.to_string(),
+            network_id: network_id.to_string(),
+            mac_address: mac.to_string(),
+            tap_name: format!("tap-{nic_id}"),
+            ip_address: ip.to_string(),
+        }),
+        replace_mac_address: replace_mac.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn attach_ebpf_policy_and_ingress_failures_roll_back_via_executor() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService;
+
+    for (fail_policy, fail_ingress, expected) in [
+        (true, false, "eBPF policy program failed to load"),
+        (false, true, "eBPF ingress program failed to load"),
+    ] {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ebpf_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut service = NetworkServiceImpl::new(
+            Arc::new(RecordingExecutor {
+                calls: calls.clone(),
+                recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+                reject_firewall: false,
+                reject_nat: false,
+                attach_tap_created: false,
+                rollback_fails: false,
+                dhcp: None,
+                active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                mutation_delay_ms: 0,
+                gates: Arc::new(ExecutorGates::default()),
+            }),
+            Arc::new(TopologyTable::new()),
+            Arc::new(Metrics::new()),
+        );
+        service.set_ebpf_manager(Arc::new(FailingEbpf {
+            fail_policy,
+            fail_ingress,
+            calls: ebpf_calls.clone(),
+        }));
+        let ensured = service
+            .ensure_network_topology(TonicRequest::new(EnsureNetworkTopologyRequest {
+                meta: None,
+                topology: Some(bridge_only_spec("net-ebpf")),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(ensured.status, "OK");
+        calls.lock().unwrap().clear();
+
+        let response = service
+            .attach_vm_nic(TonicRequest::new(attach_request(
+                "net-ebpf",
+                "nic-ebpf",
+                "vm-ebpf",
+                "02:00:00:00:00:21",
+                "10.0.7.21",
+                "",
+            )))
+            .await
+            .unwrap()
+            .into_inner();
+        let result = response.result.as_ref().expect("result");
+        assert_ne!(result.status, "OK", "{response:?}");
+        assert!(
+            result.human_summary.contains(expected),
+            "expected {expected:?}, got {:?}",
+            result.human_summary
+        );
+        let recorded = calls.lock().unwrap().clone();
+        assert!(
+            recorded
+                .iter()
+                .any(|call| call == "rollback:nic-ebpf:tap_created=false:dhcp_undo=false"),
+            "failed eBPF step must invoke transactional rollback with the reused-tap outcome: {recorded:?}"
+        );
+        assert!(
+            !recorded
+                .iter()
+                .any(|call| call.starts_with("fw:") || call.starts_with("nat:")),
+            "policy refresh must not run after eBPF failure: {recorded:?}"
+        );
+        let ebpf = ebpf_calls.lock().unwrap().clone();
+        if fail_policy {
+            assert_eq!(ebpf, vec!["policy:tap-nic-ebpf".to_string()]);
+        } else {
+            assert_eq!(
+                ebpf,
+                vec![
+                    "policy:tap-nic-ebpf".to_string(),
+                    "ingress:br-net-ebpf".to_string()
+                ]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn attach_policy_refresh_failure_rolls_back_and_reports_rollback_failure() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService;
+
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let service = NetworkServiceImpl::new(
+        Arc::new(RecordingExecutor {
+            calls: calls.clone(),
+            recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            reject_firewall: false,
+            reject_nat: false,
+            attach_tap_created: true,
+            rollback_fails: true,
+            dhcp: None,
+            active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            mutation_delay_ms: 0,
+            gates: Arc::new(ExecutorGates::default()),
+        }),
+        Arc::new(TopologyTable::new()),
+        Arc::new(Metrics::new()),
+    );
+    let ensured = service
+        .ensure_network_topology(TonicRequest::new(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(bridge_only_spec("net-policy-rollback")),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ensured.status, "OK");
+    let rejected = service
+        .set_firewall_policy(TonicRequest::new(SetFirewallPolicyRequest {
+            meta: None,
+            network_id: "net-policy-rollback".to_string(),
+            policy: Some(FirewallPolicy {
+                policy_version: "v1".to_string(),
+                policy_json:
+                    br#"[{"direction":"inbound","protocol":"tcp","action":"accept","source_cidr":"fd00::/8"}]"#
+                        .to_vec(),
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(rejected.status, "OK");
+    calls.lock().unwrap().clear();
+
+    let response = service
+        .attach_vm_nic(TonicRequest::new(attach_request(
+            "net-policy-rollback",
+            "nic-policy-rollback",
+            "vm-policy-rollback",
+            "02:00:00:00:00:22",
+            "10.0.7.22",
+            "",
+        )))
+        .await
+        .unwrap()
+        .into_inner();
+    let result = response.result.expect("result");
+    assert_ne!(result.status, "OK");
+    assert!(
+        result
+            .human_summary
+            .contains("CHV policy guard refresh failed on attach"),
+        "{result:?}"
+    );
+    assert!(
+        result.human_summary.contains("rollback also failed"),
+        "rollback failure must be reported truthfully: {:?}",
+        result.human_summary
+    );
+    let recorded = calls.lock().unwrap().clone();
+    assert!(
+        recorded
+            .iter()
+            .any(|call| call == "rollback:nic-policy-rollback:tap_created=true:dhcp_undo=false"),
+        "policy refresh failure must roll back the created-tap outcome: {recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn attach_dhcp_write_failure_returns_error_and_preserves_prior_reservation() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dhcp = DhcpStore::new(dir.path().join("state"), dir.path().join("run"));
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut service = NetworkServiceImpl::new(
+        Arc::new(RecordingExecutor {
+            calls,
+            recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            reject_firewall: false,
+            reject_nat: false,
+            attach_tap_created: true,
+            rollback_fails: false,
+            dhcp: Some(dhcp.clone()),
+            active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            mutation_delay_ms: 0,
+            gates: Arc::new(ExecutorGates::default()),
+        }),
+        Arc::new(TopologyTable::new()),
+        Arc::new(Metrics::new()),
+    );
+    service.set_dhcp_store(dhcp.clone());
+    let ensured = service
+        .ensure_network_topology(TonicRequest::new(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(bridge_only_spec("net-dhcp-fail")),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ensured.status, "OK");
+
+    let first = service
+        .attach_vm_nic(TonicRequest::new(attach_request(
+            "net-dhcp-fail",
+            "nic-dhcp-a",
+            "vm-dhcp",
+            "02:00:00:00:00:31",
+            "10.0.7.31",
+            "",
+        )))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(first.result.unwrap().status, "OK");
+    let hosts_path = dhcp.hosts_path("net-dhcp-fail");
+    let before = tokio::fs::read_to_string(&hosts_path).await.unwrap();
+    assert!(before.contains("02:00:00:00:00:31,10.0.7.31"));
+
+    dhcp.fail_next_hosts_write();
+    let failed = service
+        .attach_vm_nic(TonicRequest::new(attach_request(
+            "net-dhcp-fail",
+            "nic-dhcp-b",
+            "vm-dhcp",
+            "02:00:00:00:00:32",
+            "10.0.7.32",
+            "",
+        )))
+        .await
+        .unwrap()
+        .into_inner();
+    let failed_result = failed.result.expect("result");
+    assert_ne!(
+        failed_result.status, "OK",
+        "DHCP write failure must fail the attach, not log and continue: {failed_result:?}"
+    );
+    assert_eq!(
+        tokio::fs::read_to_string(&hosts_path).await.unwrap(),
+        before,
+        "failed attach must not add a partial reservation"
+    );
+    assert!(
+        !before.contains("02:00:00:00:00:32"),
+        "prior reservation must be intact"
+    );
+
+    // Retry after the transient failure succeeds and preserves both entries.
+    let retried = service
+        .attach_vm_nic(TonicRequest::new(attach_request(
+            "net-dhcp-fail",
+            "nic-dhcp-b",
+            "vm-dhcp",
+            "02:00:00:00:00:32",
+            "10.0.7.32",
+            "",
+        )))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(retried.result.unwrap().status, "OK");
+    let after = tokio::fs::read_to_string(&hosts_path).await.unwrap();
+    assert_eq!(after.lines().count(), 2, "{after}");
+    assert!(after.contains("02:00:00:00:00:31,10.0.7.31"), "{after}");
+    assert!(after.contains("02:00:00:00:00:32,10.0.7.32"), "{after}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_ensure_and_attach_are_serialized_by_network_op_lock() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService;
+
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let service = Arc::new(NetworkServiceImpl::new(
+        Arc::new(RecordingExecutor {
+            calls: calls.clone(),
+            recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            reject_firewall: false,
+            reject_nat: false,
+            attach_tap_created: true,
+            rollback_fails: false,
+            dhcp: None,
+            active_mutations: active,
+            max_active_mutations: max_active.clone(),
+            mutation_delay_ms: 30,
+            gates: Arc::new(ExecutorGates::default()),
+        }),
+        Arc::new(TopologyTable::new()),
+        Arc::new(Metrics::new()),
+    ));
+    let ensured = service
+        .ensure_network_topology(TonicRequest::new(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(bridge_only_spec("net-ensure-race")),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ensured.status, "OK");
+    max_active.store(0, std::sync::atomic::Ordering::SeqCst);
+
+    let attach_task = {
+        let service = service.clone();
+        tokio::spawn(async move {
+            service
+                .attach_vm_nic(TonicRequest::new(attach_request(
+                    "net-ensure-race",
+                    "nic-ensure-race",
+                    "vm-ensure-race",
+                    "02:00:00:00:09:01",
+                    "10.0.7.91",
+                    "",
+                )))
+                .await
+                .unwrap()
+                .into_inner()
+                .result
+                .expect("result")
+        })
+    };
+    let ensure_task = {
+        let service = service.clone();
+        tokio::spawn(async move {
+            let mut spec = bridge_only_spec("net-ensure-race");
+            spec.subnet_cidr = "10.0.9.0/24".to_string();
+            spec.gateway_ip = "10.0.9.1".to_string();
+            service
+                .ensure_network_topology(TonicRequest::new(EnsureNetworkTopologyRequest {
+                    meta: None,
+                    topology: Some(spec),
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+        })
+    };
+    assert_eq!(attach_task.await.unwrap().status, "OK");
+    assert_eq!(ensure_task.await.unwrap().status, "OK");
+    assert_eq!(
+        max_active.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "ensure_network_topology must serialize with attach_vm_nic on the same network"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_policy_save_waits_behind_attach_refresh_without_stale_reversion() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService;
+
+    let dir = tempfile::tempdir().unwrap();
+    let policies = PolicyStore::new(dir.path().join("policies"));
+    let gates = Arc::new(ExecutorGates::default());
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut service = NetworkServiceImpl::new(
+        Arc::new(RecordingExecutor {
+            calls,
+            recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            reject_firewall: false,
+            reject_nat: false,
+            attach_tap_created: true,
+            rollback_fails: false,
+            dhcp: None,
+            active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            mutation_delay_ms: 0,
+            gates: gates.clone(),
+        }),
+        Arc::new(TopologyTable::new()),
+        Arc::new(Metrics::new()),
+    );
+    service.set_policy_store(Arc::new(policies));
+    let service = Arc::new(service);
+    let ensured = service
+        .ensure_network_topology(TonicRequest::new(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(bridge_only_spec("net-policy-attach")),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ensured.status, "OK");
+    let baseline = service
+        .set_firewall_policy(TonicRequest::new(SetFirewallPolicyRequest {
+            meta: None,
+            network_id: "net-policy-attach".to_string(),
+            policy: Some(FirewallPolicy {
+                policy_version: "v1".to_string(),
+                policy_json: b"[]".to_vec(),
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(baseline.status, "OK");
+    gates.policy_applies.lock().unwrap().clear();
+
+    // Pause attach's guard refresh (firewall v1) inside the executor while the
+    // handler holds network_op_lock.
+    gates
+        .pause_fw
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let attach_task = {
+        let service = service.clone();
+        tokio::spawn(async move {
+            service
+                .attach_vm_nic(TonicRequest::new(attach_request(
+                    "net-policy-attach",
+                    "nic-policy-attach",
+                    "vm-policy-attach",
+                    "02:00:00:00:09:11",
+                    "10.0.7.91",
+                    "",
+                )))
+                .await
+                .unwrap()
+                .into_inner()
+                .result
+                .expect("result")
+        })
+    };
+    gates.fw_entered.notified().await;
+
+    // Newer policy v2 arrives while attach's stale refresh is paused.
+    let policy_task = {
+        let service = service.clone();
+        tokio::spawn(async move {
+            service
+                .set_firewall_policy(TonicRequest::new(SetFirewallPolicyRequest {
+                    meta: None,
+                    network_id: "net-policy-attach".to_string(),
+                    policy: Some(FirewallPolicy {
+                        policy_version: "v2".to_string(),
+                        policy_json: b"[]".to_vec(),
+                    }),
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    {
+        let applied = gates.policy_applies.lock().unwrap();
+        assert_eq!(
+            *applied,
+            vec!["fw:net-policy-attach:v1".to_string()],
+            "policy v2 must block behind attach's network_op_lock, not apply concurrently: {applied:?}"
+        );
+    }
+
+    gates.fw_release.notify_one();
+    assert_eq!(attach_task.await.unwrap().status, "OK");
+    let policy = policy_task.await.unwrap();
+    assert_eq!(policy.status, "OK");
+
+    let applied = gates.policy_applies.lock().unwrap();
+    assert_eq!(
+        *applied,
+        vec![
+            "fw:net-policy-attach:v1".to_string(),
+            "fw:net-policy-attach:v2".to_string(),
+        ],
+        "attach refresh must finish before the newer policy applies (no stale guard reversion): {applied:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_policy_save_waits_behind_delete_and_cannot_resurrect_journal() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService;
+
+    let dir = tempfile::tempdir().unwrap();
+    let policies = PolicyStore::new(dir.path().join("policies"));
+    let gates = Arc::new(ExecutorGates::default());
+    let mut service = NetworkServiceImpl::new(
+        Arc::new(RecordingExecutor {
+            calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            reject_firewall: false,
+            reject_nat: false,
+            attach_tap_created: true,
+            rollback_fails: false,
+            dhcp: None,
+            active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            mutation_delay_ms: 0,
+            gates: gates.clone(),
+        }),
+        Arc::new(TopologyTable::new()),
+        Arc::new(Metrics::new()),
+    );
+    service.set_policy_store(Arc::new(policies.clone()));
+    let service = Arc::new(service);
+    let ensured = service
+        .ensure_network_topology(TonicRequest::new(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(bridge_only_spec("net-policy-delete")),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ensured.status, "OK");
+    let baseline = service
+        .set_firewall_policy(TonicRequest::new(SetFirewallPolicyRequest {
+            meta: None,
+            network_id: "net-policy-delete".to_string(),
+            policy: Some(FirewallPolicy {
+                policy_version: "v1".to_string(),
+                policy_json: b"[]".to_vec(),
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(baseline.status, "OK");
+    gates.policy_applies.lock().unwrap().clear();
+
+    // Pause delete inside the executor while the handler holds
+    // network_op_lock and before the topology row/journal are removed.
+    gates
+        .pause_delete
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let delete_task = {
+        let service = service.clone();
+        tokio::spawn(async move {
+            service
+                .delete_network_topology(TonicRequest::new(DeleteNetworkTopologyRequest {
+                    meta: None,
+                    network_id: "net-policy-delete".to_string(),
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+        })
+    };
+    gates.delete_entered.notified().await;
+
+    let policy_task = {
+        let service = service.clone();
+        tokio::spawn(async move {
+            service
+                .set_firewall_policy(TonicRequest::new(SetFirewallPolicyRequest {
+                    meta: None,
+                    network_id: "net-policy-delete".to_string(),
+                    policy: Some(FirewallPolicy {
+                        policy_version: "v2".to_string(),
+                        policy_json: b"[]".to_vec(),
+                    }),
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        gates.policy_applies.lock().unwrap().is_empty(),
+        "policy save must wait behind delete's network_op_lock: {:?}",
+        gates.policy_applies.lock().unwrap()
+    );
+    assert_eq!(
+        policies
+            .load("net-policy-delete")
+            .await
+            .unwrap()
+            .unwrap()
+            .firewall_version
+            .as_deref(),
+        Some("v1"),
+        "the queued policy v2 must not be journaled before delete completes"
+    );
+
+    gates.delete_release.notify_one();
+    let deleted = delete_task.await.unwrap();
+    assert_eq!(deleted.status, "OK");
+    let policy = policy_task.await.unwrap();
+    assert_eq!(
+        policy.error_code, "NOT_FOUND",
+        "after delete, the queued policy save must fail closed as NotFound: {policy:?}"
+    );
+    assert!(
+        gates.policy_applies.lock().unwrap().is_empty(),
+        "a policy save serialized behind delete must never apply to the deleted network"
+    );
+    assert!(
+        policies.load("net-policy-delete").await.unwrap().is_none(),
+        "a policy save serialized behind delete must not resurrect the durable journal"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_attach_detach_replace_ipc_is_serialized_and_preserves_dhcp_state() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dhcp = DhcpStore::new(dir.path().join("state"), dir.path().join("run"));
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut service = NetworkServiceImpl::new(
+        Arc::new(RecordingExecutor {
+            calls,
+            recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            reject_firewall: false,
+            reject_nat: false,
+            attach_tap_created: true,
+            rollback_fails: false,
+            dhcp: Some(dhcp.clone()),
+            active_mutations: active,
+            max_active_mutations: max_active.clone(),
+            mutation_delay_ms: 25,
+            gates: Arc::new(ExecutorGates::default()),
+        }),
+        Arc::new(TopologyTable::new()),
+        Arc::new(Metrics::new()),
+    );
+    service.set_dhcp_store(dhcp.clone());
+    let ensured = service
+        .ensure_network_topology(TonicRequest::new(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(bridge_only_spec("net-concurrent-ipc")),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ensured.status, "OK");
+    let service = Arc::new(service);
+
+    // Phase 1: six concurrent attaches (nic-0..nic-5).
+    let mut tasks = Vec::new();
+    for i in 0..6u8 {
+        let service = service.clone();
+        tasks.push(tokio::spawn(async move {
+            let mac = format!("02:00:00:00:02:{i:02x}");
+            let ip = format!("10.0.8.{}", i + 10);
+            service
+                .attach_vm_nic(TonicRequest::new(attach_request(
+                    "net-concurrent-ipc",
+                    &format!("nic-{i}"),
+                    "vm-concurrent",
+                    &mac,
+                    &ip,
+                    "",
+                )))
+                .await
+                .unwrap()
+                .into_inner()
+                .result
+                .expect("result")
+        }));
+    }
+    for task in tasks {
+        assert_eq!(task.await.unwrap().status, "OK");
+    }
+    assert_eq!(
+        max_active.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "per-network handler lock must serialize concurrent attach mutations"
+    );
+    let path = dhcp.hosts_path("net-concurrent-ipc");
+    let content = tokio::fs::read_to_string(&path).await.unwrap();
+    assert_eq!(content.lines().count(), 6, "{content}");
+
+    // Phase 2: concurrent detach (nic-0 + nic-1), same-port replace (nic-2
+    // changes MAC/IP), and fresh attach (nic-6..nic-8). All target the same
+    // network and share the DHCP hosts file.
+    max_active.store(0, std::sync::atomic::Ordering::SeqCst);
+    let mut tasks = Vec::new();
+    for i in 0..2u8 {
+        let service = service.clone();
+        tasks.push(tokio::spawn(async move {
+            let mac = format!("02:00:00:00:02:{i:02x}");
+            service
+                .detach_vm_nic(TonicRequest::new(DetachVmNicRequest {
+                    meta: None,
+                    vm_id: "vm-concurrent".to_string(),
+                    nic_id: format!("nic-{i}"),
+                    network_id: "net-concurrent-ipc".to_string(),
+                    vm_mac: mac,
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+        }));
+    }
+    {
+        let service = service.clone();
+        tasks.push(tokio::spawn(async move {
+            service
+                .attach_vm_nic(TonicRequest::new(attach_request(
+                    "net-concurrent-ipc",
+                    "nic-2",
+                    "vm-concurrent",
+                    "02:00:00:00:02:ff",
+                    "10.0.8.50",
+                    "02:00:00:00:02:02",
+                )))
+                .await
+                .unwrap()
+                .into_inner()
+                .result
+                .expect("result")
+        }));
+    }
+    for i in 6..9u8 {
+        let service = service.clone();
+        tasks.push(tokio::spawn(async move {
+            let mac = format!("02:00:00:00:02:{i:02x}");
+            let ip = format!("10.0.8.{}", i + 10);
+            service
+                .attach_vm_nic(TonicRequest::new(attach_request(
+                    "net-concurrent-ipc",
+                    &format!("nic-{i}"),
+                    "vm-concurrent",
+                    &mac,
+                    &ip,
+                    "",
+                )))
+                .await
+                .unwrap()
+                .into_inner()
+                .result
+                .expect("result")
+        }));
+    }
+    for task in tasks {
+        assert_eq!(task.await.unwrap().status, "OK");
+    }
+    assert_eq!(
+        max_active.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "attach/detach/replace on one network must not interleave"
+    );
+    let content = tokio::fs::read_to_string(&path).await.unwrap();
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(
+        lines.len(),
+        7,
+        "expected 6 - 2 detaches + 3 attaches: {content}"
+    );
+    for removed in [
+        "02:00:00:00:02:00",
+        "02:00:00:00:02:01",
+        "02:00:00:00:02:02",
+    ] {
+        assert!(
+            !lines.iter().any(|line| line.starts_with(removed)),
+            "stale reservation {removed} survived: {content}"
+        );
+    }
+    for expected in [
+        "02:00:00:00:02:03",
+        "02:00:00:00:02:04",
+        "02:00:00:00:02:05",
+        "02:00:00:00:02:06",
+        "02:00:00:00:02:07",
+        "02:00:00:00:02:08",
+        "02:00:00:00:02:ff",
+    ] {
+        assert!(
+            lines.iter().any(|line| line.starts_with(expected)),
+            "missing reservation {expected} in {content}"
+        );
+    }
+    assert!(content.contains("02:00:00:00:02:ff,10.0.8.50"), "{content}");
+}
+
+fn recording_service(
+    calls: Arc<std::sync::Mutex<Vec<String>>>,
+    reject_firewall: bool,
+    reject_nat: bool,
+) -> NetworkServiceImpl<RecordingExecutor> {
+    NetworkServiceImpl::new(
+        Arc::new(RecordingExecutor {
+            calls,
+            recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            reject_firewall,
+            reject_nat,
+            attach_tap_created: true,
+            rollback_fails: false,
+            dhcp: None,
+            active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            mutation_delay_ms: 0,
+            gates: Arc::new(ExecutorGates::default()),
+        }),
+        Arc::new(TopologyTable::new()),
+        Arc::new(Metrics::new()),
+    )
+}
+
+#[tokio::test]
+async fn direct_attach_validates_nonempty_mac_ip_and_replace_mac_before_side_effects() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService;
+
+    let cases = [
+        ("02:00:00:00:00:01 ", "10.0.8.10", "", "mac_address"),
+        ("not-a-mac", "10.0.8.10", "", "mac_address"),
+        ("02:00:00:00:00:01", "010.0.8.10", "", "ip_address"),
+        ("02:00:00:00:00:01", "10.0.8.10 ", "", "ip_address"),
+        ("02:00:00:00:00:01", "fd00::1", "", "ip_address"),
+        (
+            "02:00:00:00:00:01",
+            "10.0.8.10",
+            "not-a-mac",
+            "replace_mac_address",
+        ),
+    ];
+    for (mac, ip, replace_mac, expected_field) in cases {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = recording_service(calls.clone(), false, false);
+        let response = service
+            .attach_vm_nic(TonicRequest::new(attach_request(
+                "net-n1-validation",
+                "nic-n1",
+                "vm-n1",
+                mac,
+                ip,
+                replace_mac,
+            )))
+            .await
+            .unwrap()
+            .into_inner();
+        let result = response.result.expect("result");
+        assert_eq!(result.error_code, "INVALID_ARGUMENT", "{result:?}");
+        assert!(
+            result.human_summary.contains(expected_field),
+            "expected field {expected_field:?} in {result:?}"
+        );
+        assert!(response.tap_handle.is_empty());
+        assert!(!response.tap_created);
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "invalid fields must fail before executor/DHCP mutation: {:?}",
+            calls.lock().unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn direct_attach_empty_mac_and_ip_remain_legacy_noop() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService;
+
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let service = recording_service(calls.clone(), false, false);
+    let ensured = service
+        .ensure_network_topology(TonicRequest::new(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(bridge_only_spec("net-n1-empty")),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ensured.status, "OK");
+    calls.lock().unwrap().clear();
+
+    let response = service
+        .attach_vm_nic(TonicRequest::new(attach_request(
+            "net-n1-empty",
+            "nic-n1-empty",
+            "vm-n1-empty",
+            "",
+            "",
+            "",
+        )))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        response.result.as_ref().expect("result").status,
+        "OK",
+        "{response:?}"
+    );
+}
+
+#[tokio::test]
+async fn attach_nat_refresh_failure_rolls_back_nic_and_keeps_successful_firewall_policy() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService;
+
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let service = recording_service(calls.clone(), false, true);
+    let ensured = service
+        .ensure_network_topology(TonicRequest::new(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(bridge_only_spec("net-n2-policy")),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ensured.status, "OK");
+
+    let fw = service
+        .set_firewall_policy(TonicRequest::new(SetFirewallPolicyRequest {
+            meta: None,
+            network_id: "net-n2-policy".to_string(),
+            policy: Some(FirewallPolicy {
+                policy_version: "fw-v1".to_string(),
+                policy_json: b"[]".to_vec(),
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(fw.status, "OK", "{fw:?}");
+    let nat = service
+        .set_nat_policy(TonicRequest::new(SetNatPolicyRequest {
+            meta: None,
+            network_id: "net-n2-policy".to_string(),
+            policy: Some(NatPolicy {
+                policy_version: "nat-v1".to_string(),
+                policy_json: b"[]".to_vec(),
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(
+        nat.status, "OK",
+        "simulated NAT rejection must surface on the policy RPC"
+    );
+    calls.lock().unwrap().clear();
+
+    let response = service
+        .attach_vm_nic(TonicRequest::new(attach_request(
+            "net-n2-policy",
+            "nic-n2",
+            "vm-n2",
+            "02:00:00:00:00:41",
+            "10.0.8.41",
+            "",
+        )))
+        .await
+        .unwrap()
+        .into_inner();
+    let result = response.result.expect("result");
+    assert_ne!(result.status, "OK");
+    assert!(
+        result
+            .human_summary
+            .contains("CHV policy guard refresh failed on attach"),
+        "{result:?}"
+    );
+    let recorded = calls.lock().unwrap().clone();
+    let fw_calls: Vec<_> = recorded
+        .iter()
+        .filter(|call| call.starts_with("fw:"))
+        .collect();
+    assert_eq!(
+        fw_calls.len(),
+        1,
+        "sequential refresh applies firewall once before NAT: {recorded:?}"
+    );
+    let nat_pos = recorded
+        .iter()
+        .position(|call| call.starts_with("nat:"))
+        .expect("NAT refresh attempted");
+    let fw_pos = recorded
+        .iter()
+        .position(|call| call.starts_with("fw:"))
+        .expect("firewall refresh attempted");
+    assert!(fw_pos < nat_pos, "{recorded:?}");
+    assert!(
+        recorded
+            .iter()
+            .any(|call| call == "rollback:nic-n2:tap_created=true:dhcp_undo=false"),
+        "NAT refresh failure must roll back the attached NIC: {recorded:?}"
+    );
+    assert!(
+        recorded
+            .iter()
+            .all(|call| call != "rollback_fw:net-n2-policy"),
+        "successful network-scoped firewall refresh is intentionally retained: {recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn detach_validates_encoded_port_network_and_resolved_metadata() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService;
+
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let service = recording_service(calls.clone(), false, false);
+    let ensured = service
+        .ensure_network_topology(TonicRequest::new(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(bridge_only_spec("net-n3")),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ensured.status, "OK");
+    calls.lock().unwrap().clear();
+
+    // Encoded port network mismatches are rejected before executor effects.
+    for bad_nic in [
+        "nic-a::net-other",
+        "nic-a::",
+        "::net-n3",
+        "a:b::net-n3",
+        "a::net::n3",
+    ] {
+        let response = service
+            .detach_vm_nic(TonicRequest::new(DetachVmNicRequest {
+                meta: None,
+                vm_id: "vm-n3".to_string(),
+                nic_id: bad_nic.to_string(),
+                network_id: "net-n3".to_string(),
+                vm_mac: "02:00:00:00:00:51".to_string(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            response.error_code, "INVALID_ARGUMENT",
+            "{bad_nic}: {response:?}"
+        );
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "{bad_nic} must not reach executor: {:?}",
+            calls.lock().unwrap()
+        );
+    }
+
+    // Attach records resolved metadata for the encoded port.
+    let encoded = "nic-n3::net-n3";
+    let attached = service
+        .attach_vm_nic(TonicRequest::new(attach_request(
+            "net-n3",
+            encoded,
+            "vm-n3",
+            "02:00:00:00:00:51",
+            "10.0.8.51",
+            "",
+        )))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        attached.result.as_ref().expect("result").status,
+        "OK",
+        "{attached:?}"
+    );
+    calls.lock().unwrap().clear();
+
+    let mismatch = service
+        .detach_vm_nic(TonicRequest::new(DetachVmNicRequest {
+            meta: None,
+            vm_id: "vm-n3".to_string(),
+            nic_id: encoded.to_string(),
+            network_id: "net-n3".to_string(),
+            vm_mac: "02:00:00:00:00:ff".to_string(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(mismatch.error_code, "INVALID_ARGUMENT", "{mismatch:?}");
+    assert!(calls.lock().unwrap().is_empty());
+
+    let ok = service
+        .detach_vm_nic(TonicRequest::new(DetachVmNicRequest {
+            meta: None,
+            vm_id: "vm-n3".to_string(),
+            nic_id: encoded.to_string(),
+            network_id: "net-n3".to_string(),
+            vm_mac: "02:00:00:00:00:51".to_string(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ok.status, "OK", "{ok:?}");
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert_eq!(calls.lock().unwrap()[0], format!("detach_nic:{encoded}"));
+
+    // Successful detach clears metadata; genuine already-gone retry stays
+    // idempotent (even with a stale/empty MAC), matching legacy behavior.
+    let retry = service
+        .detach_vm_nic(TonicRequest::new(DetachVmNicRequest {
+            meta: None,
+            vm_id: "vm-n3".to_string(),
+            nic_id: encoded.to_string(),
+            network_id: "net-n3".to_string(),
+            vm_mac: "02:00:00:00:00:ff".to_string(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(retry.status, "OK", "{retry:?}");
+    assert_eq!(calls.lock().unwrap().len(), 2);
 }

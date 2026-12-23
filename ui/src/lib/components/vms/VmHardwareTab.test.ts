@@ -2,7 +2,10 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('#lib/bff/vms.ts', () => ({
-	resizeVm: vi.fn()
+	resizeVm: vi.fn(),
+	attachVmNic: vi.fn(),
+	detachVmNic: vi.fn(),
+	replaceVmNic: vi.fn()
 }));
 
 vi.mock('#lib/api/client.ts', () => ({
@@ -33,6 +36,8 @@ function detailFrom(overrides: Record<string, unknown> = {}): VmDetailModel {
 			desired_generation: 7,
 			observed_power_state: 'Stopped',
 			power_state_source: 'observed',
+			runtime_status: 'Stopped',
+			explicit_observed_power_state: 'Stopped',
 			health: 'healthy',
 			cpu: '2',
 			memory: '4.0 GiB',

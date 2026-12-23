@@ -47,20 +47,58 @@ fn require_non_empty(field: &str, value: &str) -> Result<(), ChvError> {
 ///
 /// Path-safe ids keep the runtime's `{runtime_dir}/vms/<id>` and
 /// `{vm_dir}/<id>.img` derives inside the intended tree.
-pub fn require_safe_id(value: &str, field: &str) -> Result<(), ChvError> {
-    require_non_empty(field, value)?;
-    if value.contains('/')
-        || value.contains('\\')
-        || value.contains('\0')
-        || value == "."
-        || value == ".."
-    {
+/// Validate and canonicalize a MAC address at the Core type boundary.
+///
+/// The strict canonical shape is exactly six colon-separated two-digit
+/// hexadecimal octets (`02:00:00:00:00:01`). Whitespace, control characters,
+/// extra or missing segments, and non-hex digits are rejected. Uppercase hex
+/// is accepted and normalized to lowercase; callers persisting the result
+/// store the canonical lowercase form. The input is NEVER trimmed: a value
+/// carrying surrounding whitespace is invalid.
+pub fn canonical_mac_address(value: &str, field: &str) -> Result<String, ChvError> {
+    chv_common::canonical_mac_address(value).map_err(|reason| ChvError::InvalidArgument {
+        field: field.to_string(),
+        reason,
+    })
+}
+
+/// Require `value` to already be the canonical lowercase MAC form.
+pub fn require_canonical_mac_address(value: &str, field: &str) -> Result<(), ChvError> {
+    let canonical = canonical_mac_address(value, field)?;
+    if canonical != value {
         return Err(ChvError::InvalidArgument {
             field: field.to_string(),
-            reason: "must not contain path separators or dot components".to_string(),
+            reason:
+                "must use lowercase canonical colon-separated hex octets such as 02:00:00:00:00:01"
+                    .to_string(),
         });
     }
     Ok(())
+}
+
+pub fn require_safe_id(value: &str, field: &str) -> Result<(), ChvError> {
+    chv_common::validate_safe_id(value).map_err(|reason| ChvError::InvalidArgument {
+        field: field.to_string(),
+        reason: format!(
+            "must be a safe ASCII identifier (letters, digits, '.', '_', '-'; max 128 characters; no '.', '..', ':', '/', or '\\'): {reason}"
+        ),
+    })
+}
+
+/// Require a network attachment or network id that is safe AND unambiguous
+/// inside the `<attachment_id>::<network_ref>` persisted port identity.
+///
+/// Colons are rejected (not only `::`) so no legitimate id can reproduce the
+/// separator; runtime matching additionally decodes only colon-free ids and
+/// fails closed on ambiguous legacy values.
+pub fn require_safe_network_attachment_id(value: &str, field: &str) -> Result<(), ChvError> {
+    if value.contains(':') {
+        return Err(ChvError::InvalidArgument {
+            field: field.to_string(),
+            reason: "must not contain ':' because network attachment ids are encoded as <attachment_id>::<network_ref>".to_string(),
+        });
+    }
+    require_safe_id(value, field)
 }
 
 macro_rules! identifier {
@@ -422,6 +460,7 @@ pub enum OperationKind {
     DetachVolume,
     AttachNetwork,
     DetachNetwork,
+    ReplaceNetworkAttachment,
     SnapshotVolume,
     CloneVolume,
     DeleteVolume,
@@ -861,15 +900,42 @@ pub struct NicAddressing {
     pub gateway: String,
 }
 
+impl NicAddressing {
+    /// Validate the addressing tuple against the shared canonical IPv4/CIDR
+    /// rules. Legacy VM definitions that carry only a guest IP (both `cidr`
+    /// and `gateway` empty) remain accepted for the runtime's historical
+    /// topology-default path, but the IP itself must still be canonical.
+    /// Any definition that carries a CIDR or gateway must supply both and
+    /// pass the full subnet/network/broadcast/reserved/distinctness checks.
+    pub fn validate(&self) -> Result<(), ChvError> {
+        require_non_empty("network.addressing.ip_address", &self.ip_address)?;
+        if self.cidr.is_empty() && self.gateway.is_empty() {
+            if chv_common::parse_canonical_ipv4_address(&self.ip_address).is_err() {
+                return Err(ChvError::InvalidArgument {
+                    field: "network.addressing.ip_address".to_string(),
+                    reason: format!("invalid canonical IPv4 address '{}'", self.ip_address),
+                });
+            }
+            return Ok(());
+        }
+        chv_common::validate_ipv4_addressing(&self.ip_address, &self.cidr, &self.gateway).map_err(
+            |reason| ChvError::InvalidArgument {
+                field: "network.addressing".to_string(),
+                reason,
+            },
+        )
+    }
+}
+
 impl NetworkAttachmentRef {
     pub fn validate(&self) -> Result<(), ChvError> {
-        require_safe_id(&self.attachment_id, "network.attachment_id")?;
-        require_safe_id(&self.network_ref, "network.network_ref")?;
+        require_safe_network_attachment_id(&self.attachment_id, "network.attachment_id")?;
+        require_safe_network_attachment_id(&self.network_ref, "network.network_ref")?;
         if let Some(mac_address) = &self.mac_address {
-            require_non_empty("network.mac_address", mac_address)?;
+            require_canonical_mac_address(mac_address, "network.mac_address")?;
         }
         if let Some(addressing) = &self.addressing {
-            require_non_empty("network.addressing.ip_address", &addressing.ip_address)?;
+            addressing.validate()?;
         }
         if let Some(l2) = &self.l2 {
             l2.validate()?;
@@ -989,7 +1055,10 @@ impl TryFrom<RawNetworkAttachmentRef> for NetworkAttachmentRef {
         let value = Self {
             attachment_id: raw.attachment_id,
             network_ref: raw.network_ref,
-            mac_address: raw.mac_address,
+            mac_address: raw
+                .mac_address
+                .map(|mac| canonical_mac_address(&mac, "network.mac_address"))
+                .transpose()?,
             addressing: raw.addressing,
             // An empty (or whitespace) policy is semantically absent —
             // normalize here so the durable definition never carries
@@ -1220,6 +1289,36 @@ impl VmDefinition {
                     field: "vm.attachments".to_string(),
                     reason: format!("duplicate attachment_id {attachment_id}"),
                 });
+            }
+        }
+        let mut mac_addresses = std::collections::HashSet::new();
+        let mut network_ip_addresses = std::collections::HashSet::new();
+        for attachment in &self.networks {
+            if let Some(mac_address) = attachment.mac_address.as_deref() {
+                if !mac_addresses.insert(mac_address.to_ascii_lowercase()) {
+                    return Err(ChvError::InvalidArgument {
+                        field: "vm.networks.mac_address".to_string(),
+                        reason: format!(
+                            "duplicate MAC address {mac_address} on network attachment {}",
+                            attachment.attachment_id
+                        ),
+                    });
+                }
+            }
+            if let Some(addressing) = attachment.addressing.as_ref() {
+                let ip_address = addressing.ip_address.trim();
+                if !ip_address.is_empty()
+                    && !network_ip_addresses
+                        .insert((attachment.network_ref.as_str(), ip_address.to_string()))
+                {
+                    return Err(ChvError::InvalidArgument {
+                        field: "vm.networks.addressing.ip_address".to_string(),
+                        reason: format!(
+                            "duplicate IP address {ip_address} on network {} for network attachment {}",
+                            attachment.network_ref, attachment.attachment_id
+                        ),
+                    });
+                }
             }
         }
         if let Some(tuning) = &self.hypervisor_tuning {
@@ -2407,6 +2506,92 @@ mod tests {
     }
 
     #[test]
+    fn vm_definition_rejects_duplicate_network_mac_and_same_network_ip() {
+        let attachment =
+            |id: &str, network: &str, mac: Option<&str>, ip: Option<&str>| NetworkAttachmentRef {
+                attachment_id: id.to_owned(),
+                network_ref: network.to_owned(),
+                mac_address: mac.map(str::to_string),
+                addressing: ip.map(|ip| NicAddressing {
+                    ip_address: ip.to_owned(),
+                    cidr: "10.0.0.0/24".to_owned(),
+                    gateway: "10.0.0.1".to_owned(),
+                }),
+                firewall_policy_json: None,
+                l2: None,
+            };
+        let definition_with = |networks: Vec<NetworkAttachmentRef>| VmDefinition {
+            id: VmId::new("vm-1").unwrap(),
+            name: "test".to_string(),
+            boot: BootSpec::new("kernel-ref").unwrap(),
+            compute: ComputeSpec::new(2, 1_073_741_824).unwrap(),
+            storage: vec![],
+            networks,
+            requested_power_state: RequestedPowerState::Stopped,
+            observed_power_state: ObservedPowerState::Unknown,
+            resource_version: ResourceVersion::ONE,
+            cloud_init_userdata: None,
+            hypervisor_tuning: None,
+            vsock: None,
+        };
+
+        // Same MAC across different networks is still a duplicate.
+        let duplicate_mac = definition_with(vec![
+            attachment("nic-1", "net-1", Some("02:00:00:00:00:01"), None),
+            attachment("nic-2", "net-2", Some("02:00:00:00:00:01"), None),
+        ]);
+        let err = duplicate_mac
+            .validate()
+            .expect_err("duplicate MAC must fail");
+        assert!(err.to_string().contains("duplicate MAC"), "{err}");
+        assert!(
+            serde_json::from_value::<VmDefinition>(serde_json::to_value(&duplicate_mac).unwrap())
+                .is_err(),
+            "deserialization must reject duplicate MAC addresses"
+        );
+
+        // Same IP on the same network is a duplicate; same IP on distinct
+        // networks remains valid (isolation/overlapping addressing).
+        let duplicate_ip = definition_with(vec![
+            attachment("nic-1", "net-1", None, Some("10.0.0.5")),
+            attachment("nic-2", "net-1", None, Some("10.0.0.5")),
+        ]);
+        let err = duplicate_ip
+            .validate()
+            .expect_err("duplicate same-network IP must fail");
+        assert!(err.to_string().contains("duplicate IP"), "{err}");
+        assert!(
+            serde_json::from_value::<VmDefinition>(serde_json::to_value(&duplicate_ip).unwrap())
+                .is_err(),
+            "deserialization must reject duplicate same-network IP addresses"
+        );
+
+        let distinct = definition_with(vec![
+            attachment(
+                "nic-1",
+                "net-1",
+                Some("02:00:00:00:00:01"),
+                Some("10.0.0.5"),
+            ),
+            attachment(
+                "nic-2",
+                "net-1",
+                Some("02:00:00:00:00:02"),
+                Some("10.0.0.6"),
+            ),
+            attachment(
+                "nic-3",
+                "net-2",
+                Some("02:00:00:00:00:03"),
+                Some("10.0.0.5"),
+            ),
+        ]);
+        distinct
+            .validate()
+            .expect("distinct MAC/IP attachments must validate");
+    }
+
+    #[test]
     fn vm_definition_rejects_path_unsafe_id() {
         for unsafe_id in ["a/b", "a\\b", "a\0b", ".", ".."] {
             let mut definition = serde_json::from_value::<VmDefinition>(serde_json::json!({
@@ -2459,14 +2644,61 @@ mod tests {
     }
 
     #[test]
+    fn canonical_safe_id_contract_matches_shared_cross_layer_vectors() {
+        let max_id = "a".repeat(chv_common::SAFE_ID_MAX_LEN);
+        let too_long = "a".repeat(chv_common::SAFE_ID_MAX_LEN + 1);
+        for safe in ["vm-1", "VM_2.test", "default", "net-0", max_id.as_str()] {
+            require_safe_id(safe, "vm.id").unwrap_or_else(|e| panic!("{safe:?}: {e}"));
+            require_safe_network_attachment_id(safe, "network.attachment_id")
+                .unwrap_or_else(|e| panic!("{safe:?}: {e}"));
+        }
+        let rejected = [
+            "".to_string(),
+            ".".to_string(),
+            "..".to_string(),
+            "a..b".to_string(),
+            "a:b".to_string(),
+            "a/b".to_string(),
+            "a\\b".to_string(),
+            "a b".to_string(),
+            "a\tb".to_string(),
+            "a\nb".to_string(),
+            "a\u{0}b".to_string(),
+            "a,b".to_string(),
+            "a\u{e9}b".to_string(),
+            too_long,
+        ];
+        for bad in &rejected {
+            assert!(
+                require_safe_id(bad, "vm.id").is_err(),
+                "require_safe_id accepted {bad:?}"
+            );
+            assert!(
+                require_safe_network_attachment_id(bad, "network.attachment_id").is_err(),
+                "require_safe_network_attachment_id accepted {bad:?}"
+            );
+        }
+        // Colon-specific error remains distinct for network attachment ids.
+        let colon = require_safe_network_attachment_id("a:b", "network.attachment_id")
+            .expect_err("colon attachment id must be rejected");
+        assert!(
+            colon.to_string().contains("must not contain ':'"),
+            "{colon}"
+        );
+    }
+
+    #[test]
     fn network_attachment_ref_rejects_path_unsafe() {
         for (pointer, invalid) in [
             ("/networks/0/attachment_id", serde_json::json!("nic/../x")),
+            ("/networks/0/attachment_id", serde_json::json!("nic::a")),
             ("/networks/0/network_ref", serde_json::json!("../evil")),
             ("/networks/0/network_ref", serde_json::json!("a\\b")),
             ("/networks/0/network_ref", serde_json::json!("\0bad")),
             ("/networks/0/network_ref", serde_json::json!(".")),
             ("/networks/0/network_ref", serde_json::json!("..")),
+            ("/networks/0/network_ref", serde_json::json!("net::b")),
+            ("/networks/0/network_ref", serde_json::json!("net:b")),
         ] {
             let base = serde_json::json!({
                 "id": "vm-1", "name": "test",
@@ -3004,6 +3236,187 @@ mod tests {
                         if code == "MIGRATION_NETWORK_UNISOLATED"
                 ),
                 "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_mac_validation_rejects_malformed_and_requires_lowercase_in_core_refs() {
+        assert_eq!(
+            canonical_mac_address("02:00:00:00:00:0a", "network.mac_address").unwrap(),
+            "02:00:00:00:00:0a"
+        );
+        assert_eq!(
+            canonical_mac_address("02:00:00:00:00:0A", "network.mac_address").unwrap(),
+            "02:00:00:00:00:0a",
+            "the normalizing helper canonicalizes uppercase hex input"
+        );
+        assert!(require_canonical_mac_address("02:00:00:00:00:0a", "network.mac_address").is_ok());
+        assert!(
+            require_canonical_mac_address("02:00:00:00:00:0A", "network.mac_address").is_err(),
+            "the Core definition requires lowercase canonical octets"
+        );
+
+        for malformed in [
+            "",
+            "not-a-mac",
+            "02:00:00:00:00",
+            "02:00:00:00:00:00:00",
+            "02-00-00-00-00-01",
+            "02:00:00:00:00:0g",
+            " 02:00:00:00:00:01",
+            "02:00:00:00:00:01 ",
+            "02:00:00:00:00:01\n",
+            "02:00:00:00:00:0\u{1}",
+            "02:00:00:00:00:0\t",
+            "02:00:00:00:00:01:",
+            "02:00:00:00:00:1",
+        ] {
+            assert!(
+                canonical_mac_address(malformed, "network.mac_address").is_err(),
+                "malformed MAC {malformed:?} must be rejected"
+            );
+            assert!(
+                require_canonical_mac_address(malformed, "network.mac_address").is_err(),
+                "malformed MAC {malformed:?} must be rejected in strict mode"
+            );
+            let attachment = NetworkAttachmentRef {
+                attachment_id: "nic-0".into(),
+                network_ref: "net-0".into(),
+                mac_address: Some(malformed.into()),
+                addressing: None,
+                firewall_policy_json: None,
+                l2: None,
+            };
+            assert!(
+                attachment.validate().is_err(),
+                "NetworkAttachmentRef::validate must reject {malformed:?}"
+            );
+        }
+
+        let uppercase = NetworkAttachmentRef {
+            attachment_id: "nic-0".into(),
+            network_ref: "net-0".into(),
+            mac_address: Some("02:00:00:00:00:0A".into()),
+            addressing: None,
+            firewall_policy_json: None,
+            l2: None,
+        };
+        assert!(
+            uppercase.validate().is_err(),
+            "NetworkAttachmentRef::validate rejects non-lowercase canonical MACs"
+        );
+        let valid = NetworkAttachmentRef {
+            attachment_id: "nic-0".into(),
+            network_ref: "net-0".into(),
+            mac_address: Some("02:00:00:00:00:0a".into()),
+            addressing: None,
+            firewall_policy_json: None,
+            l2: None,
+        };
+        valid.validate().expect("valid Core attachment MAC");
+    }
+
+    #[test]
+    fn nic_addressing_validation_rejects_direct_serde_invalid_values() {
+        let parse = |value: serde_json::Value| -> Result<NetworkAttachmentRef, serde_json::Error> {
+            serde_json::from_value(value)
+        };
+        let attachment = |ip: &str, cidr: &str, gateway: &str| {
+            serde_json::json!({
+                "attachment_id": "nic-0",
+                "network_ref": "net-0",
+                "addressing": {
+                    "ip_address": ip,
+                    "cidr": cidr,
+                    "gateway": gateway,
+                }
+            })
+        };
+        assert!(parse(attachment("10.200.0.10", "10.200.0.0/24", "10.200.0.1")).is_ok());
+        for (ip, cidr, gateway, label) in [
+            (
+                "10.200.0.10",
+                "10.200.0.5/24",
+                "10.200.0.1",
+                "noncanonical CIDR",
+            ),
+            ("10.200.0.10", "10.200.0.0/31", "10.200.0.1", "/31 CIDR"),
+            ("10.200.0.10", "10.200.0.0/32", "10.200.0.10", "/32 CIDR"),
+            ("10.200.0.10", "bogus", "10.200.0.1", "malformed CIDR"),
+            (
+                "10.200.1.10",
+                "10.200.0.0/24",
+                "10.200.0.1",
+                "out of subnet",
+            ),
+            (
+                "10.200.0.0",
+                "10.200.0.0/24",
+                "10.200.0.1",
+                "network address ip",
+            ),
+            (
+                "10.200.0.255",
+                "10.200.0.0/24",
+                "10.200.0.1",
+                "broadcast ip",
+            ),
+            (
+                "10.200.0.1",
+                "10.200.0.0/24",
+                "10.200.0.1",
+                "equal ip/gateway",
+            ),
+            (
+                "10.200.0.10",
+                "10.200.0.0/24",
+                "10.200.0.0",
+                "network gateway",
+            ),
+            (
+                "10.200.0.10",
+                "10.200.0.0/24",
+                "10.200.0.255",
+                "broadcast gateway",
+            ),
+            (
+                "10.200.0.10",
+                "10.200.0.0/24",
+                "10.200.1.1",
+                "out-of-subnet gateway",
+            ),
+            (
+                "10.200.0.10",
+                "10.200.0.0/24",
+                "0.0.0.0",
+                "reserved gateway",
+            ),
+            ("10.200.0.10", "10.200.0.0/24", "", "empty gateway"),
+            ("", "10.200.0.0/24", "10.200.0.1", "empty ip"),
+        ] {
+            let error = parse(attachment(ip, cidr, gateway))
+                .expect_err(&format!("{label}: direct Core attachment must be rejected"));
+            assert!(
+                error.to_string().contains("invalid argument")
+                    || error.to_string().contains("network.addressing"),
+                "{label}: expected Core validation rejection, got {error}"
+            );
+            let direct = NetworkAttachmentRef {
+                attachment_id: "nic-0".into(),
+                network_ref: "net-0".into(),
+                mac_address: None,
+                addressing: Some(NicAddressing {
+                    ip_address: ip.into(),
+                    cidr: cidr.into(),
+                    gateway: gateway.into(),
+                }),
+                firewall_policy_json: None,
+                l2: None,
+            };
+            assert!(
+                matches!(direct.validate(), Err(ChvError::InvalidArgument { .. })),
+                "{label}: expected InvalidArgument from NetworkAttachmentRef::validate"
             );
         }
     }

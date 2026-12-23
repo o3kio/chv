@@ -171,6 +171,9 @@ mock_lifecycle_impl! {
     add_disk(proto::AddDiskRequest),
     remove_device(proto::RemoveDeviceRequest),
     add_net(proto::AddNetRequest),
+    attach_network(proto::AttachNetworkRequest),
+    detach_network(proto::DetachNetworkRequest),
+    replace_network_attachment(proto::ReplaceNetworkAttachmentRequest),
     resize_disk(proto::ResizeDiskRequest),
     coredump_vm(proto::CoredumpVmRequest),
     start_network(proto::StartNetworkRequest),
@@ -3931,10 +3934,13 @@ async fn server_audit_core_managed_undispatchable_lifecycle_rpcs_refuse_before_j
         let operation_id = format!("op-cm-refused-{rpc:?}");
         let expected_message = match rpc {
             AdoptedLifecycleRpc::AddDisk => "add_disk is unsupported in core-managed mode",
-            AdoptedLifecycleRpc::RemoveDevice => {
-                "remove_device is unsupported in core-managed mode"
+            // B1 (#1201): AddNet/RemoveDevice are admitted on core-managed
+            // nodes only when the VM durably proves stopped. This fixture
+            // carries no observed power state, so the strict gate fails
+            // closed with the exact stopped-VM Unsupported message.
+            AdoptedLifecycleRpc::RemoveDevice | AdoptedLifecycleRpc::AddNet => {
+                "stop the VM or wait for live NIC hot-plug"
             }
-            AdoptedLifecycleRpc::AddNet => "add_net is unsupported in core-managed mode",
             AdoptedLifecycleRpc::ResizeDisk => "resize_disk is unsupported in core-managed mode",
             AdoptedLifecycleRpc::SendGratuitousArp => {
                 "send_gratuitous_arp is unsupported in core-managed mode"

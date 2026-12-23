@@ -741,6 +741,25 @@ WHERE operation_id != $1
 
 type FailedVolumeTopologyOpRow = (String, String, String, Option<i64>, Option<String>);
 
+/// The queued network attachment operations that removal will fail, captured
+/// before the mass terminal write so their optimistic `vm_nic_desired_state`
+/// row can be reverted in the same transaction. The predicate mirrors
+/// [`FAIL_NODE_OPERATIONS_ON_REMOVAL_SQL`] restricted to VM network attachment
+/// mutations.
+const FAILED_NETWORK_ATTACHMENT_OPS_ON_REMOVAL_SQL: &str = r#"
+SELECT operation_id, correlation_id
+FROM operations
+WHERE operation_id != $1
+  AND operation_type IN ('AttachNetwork', 'DetachNetwork', 'ReplaceNetworkAttachment')
+  AND status NOT IN ('Succeeded', 'Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict')
+  AND resource_kind = 'vm'
+  AND (
+      resource_id IN (SELECT vm_id FROM vm_desired_state WHERE target_node_id = $2)
+      OR resource_id IN (SELECT vm_id FROM vms WHERE node_id = $2)
+  )
+ORDER BY requested_at DESC, operation_id DESC
+"#;
+
 /// The queued volume snapshot-family operations that removal will fail,
 /// captured before the mass terminal write so each one's own
 /// `volume_desired_state.snapshot_op` marker can be cleared in the same
@@ -2287,6 +2306,35 @@ impl NodeRepository {
                 .bind(input.node_id.as_str())
                 .fetch_all(&mut *tx)
                 .await?;
+        // Capture the queued network attachment intents and resolve their
+        // failure-only `vm_nic_desired_state` reverts before the mass terminal
+        // write below. The revert is applied in this same transaction so a
+        // removed node's queued attach/detach/replace never strands the
+        // optimistic NIC row (review major 1).
+        let network_attachment_ops: Vec<(String, Option<String>)> =
+            sqlx::query_as(FAILED_NETWORK_ATTACHMENT_OPS_ON_REMOVAL_SQL)
+                .bind(&input.operation_id)
+                .bind(input.node_id.as_str())
+                .fetch_all(&mut *tx)
+                .await?;
+        // Fail closed: every captured network operation must carry a complete,
+        // parseable revert envelope in its correlation JSON. A malformed or
+        // missing envelope aborts node removal (typed InvalidConfiguration)
+        // instead of silently skipping the revert and stranding optimistic
+        // state under a removed node.
+        let mut network_attachment_reverts = Vec::with_capacity(network_attachment_ops.len());
+        for (operation_id, correlation_id) in &network_attachment_ops {
+            let revert = crate::operations::network_attachment_revert_from_correlation(
+                correlation_id.as_deref(),
+            )
+            .map_err(|error| StoreError::InvalidConfiguration {
+                reason: format!(
+                    "network attachment operation {operation_id} has invalid \
+                         correlation revert JSON: {error}"
+                ),
+            })?;
+            network_attachment_reverts.push(revert);
+        }
         let error_message = format!("node {} was removed", input.node_id);
         sqlx::query(FAIL_NODE_OPERATIONS_ON_REMOVAL_SQL)
             .bind(&input.operation_id)
@@ -2332,6 +2380,12 @@ impl NodeRepository {
             )
             .await?;
         }
+        // Reverts are captured newest-first and folded per NIC so overlapping
+        // queued mutations undo chronologically to the original state. Any
+        // collision/failure propagates and rolls back the removal transaction
+        // rather than terminalising the operation with a stranded NIC row.
+        crate::operations::revert_network_attachments_in(&mut tx, &network_attachment_reverts)
+            .await?;
 
         sqlx::query(TOMBSTONE_NODE_SQL)
             .bind(input.node_id.as_str())

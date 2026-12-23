@@ -1,5 +1,8 @@
+use crate::dhcp::DhcpStore;
 use crate::ebpf::{self, EbpfManager};
-use crate::executor::{FabricOwnership, NetworkExecutor, OverlayStatusInfo, TopologyApplyResult};
+use crate::executor::{
+    AttachVmNicOutcome, FabricOwnership, NetworkExecutor, OverlayStatusInfo, TopologyApplyResult,
+};
 use crate::policy_store::{PolicyStore, StoredPolicies};
 use crate::state::{TopologyL2, TopologyState, TopologyTable};
 use crate::topology_store::TopologyStore;
@@ -36,6 +39,18 @@ struct AppliedPolicies {
 struct RejectedPolicies {
     firewall: bool,
     nat: bool,
+}
+
+/// Best-effort in-memory metadata for a port attached through this nwd
+/// process. nwd has no persistent attachment registry (the runtime's
+/// `vm-config.json` is authoritative), so detach validates MAC ownership
+/// against this resolved metadata when the attach happened in this process
+/// and otherwise preserves legacy/idempotent detach behavior.
+#[derive(Clone, Debug)]
+struct AttachmentMetadata {
+    vm_id: String,
+    network_id: String,
+    mac_address: Option<String>,
 }
 
 /// Build the durable snapshot from the in-memory desired state, dropping a half
@@ -115,6 +130,20 @@ pub struct NetworkServiceImpl<E: NetworkExecutor> {
     /// the fail-closed empty configuration, so a composition that does not
     /// opt in refuses every access-mode VLAN request.
     network_features: chv_config::NetworkFeatures,
+    /// Serialized per-network DHCP hosts-file persistence. Production uses the
+    /// default state dir; tests can inject a tempdir store shared with the
+    /// executor.
+    dhcp: DhcpStore,
+    /// Per-network serialization for tap/DHCP/policy mutation RPCs
+    /// (attach/detach/delete/DHCP scope) so one operation's rollback cannot
+    /// interleave with another operation on the same network. Map entries are
+    /// weakly held and pruned.
+    nic_ops:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<AsyncMutex<()>>>>>,
+    /// Resolved metadata for ports attached by this daemon process, keyed by
+    /// `(nic_id, network_id)`. Used to reject mismatched detach identities and
+    /// removed after a successful detach.
+    attachment_metadata: Arc<DashMap<(String, String), AttachmentMetadata>>,
 }
 
 impl<E: NetworkExecutor> NetworkServiceImpl<E> {
@@ -134,7 +163,39 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
             policy_persist: AsyncMutex::new(()),
             fabric_ops: AsyncMutex::new(()),
             network_features: chv_config::NetworkFeatures::default(),
+            dhcp: DhcpStore::default(),
+            nic_ops: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            attachment_metadata: Arc::new(DashMap::new()),
         }
+    }
+
+    /// Inject an eBPF manager (tests use failing managers to exercise attach
+    /// rollback).
+    pub fn set_ebpf_manager(&mut self, ebpf: Arc<dyn EbpfManager>) {
+        self.ebpf = ebpf;
+    }
+
+    /// Inject a DHCP store (tests share a tempdir store with the executor).
+    pub fn set_dhcp_store(&mut self, dhcp: DhcpStore) {
+        self.dhcp = dhcp;
+    }
+
+    pub fn dhcp_store(&self) -> DhcpStore {
+        self.dhcp.clone()
+    }
+
+    fn network_op_lock(&self, network_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut map = self
+            .nic_ops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(network_id).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let created = Arc::new(AsyncMutex::new(()));
+        map.insert(network_id.to_string(), Arc::downgrade(&created));
+        created
     }
 
     /// E03: opt into access-mode VLAN realization with the operator's
@@ -847,6 +908,15 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
     /// CHV-owned interface guard set includes any newly enslaved NIC. Fails
     /// closed (returns an error) so an attached NIC is never left outside the
     /// default-deny boundary.
+    ///
+    /// Caller MUST hold the per-network `network_op_lock` (or be on the
+    /// pre-serving recovery path). Holding it across the snapshot AND both
+    /// executor applies keeps a concurrent policy RPC from changing one half
+    /// between the snapshot and the apply: otherwise a stale firewall/NAT
+    /// payload could overwrite a newer policy (guard reversion). The snapshot
+    /// takes both halves under one lock so firewall/NAT stay a coherent pair;
+    /// `policy_version` is caller bookkeeping (content hash / `policy-N` /
+    /// `v1`) and is not a comparable global sequence.
     async fn refresh_policy_scope(&self, state: &TopologyState) -> Result<(), ChvError> {
         // A policy that failed pre-journal validation has no desired-state
         // record (the last valid one, if any, stays intact). Refuse the attach
@@ -855,30 +925,108 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
         if let Some(e) = self.rejection_error(&state.network_id) {
             return Err(e);
         }
-        // Snapshot semantics: if no record exists for the network there is
-        // nothing to re-scope. Re-read the latest desired JSON/version
-        // immediately before each apply so a concurrent policy RPC that landed
-        // after an earlier snapshot is never reverted by stale desired-state.
-        if self.policy_state.get(&state.network_id).is_none() {
-            return Ok(());
-        }
-        let firewall = self
+        // Snapshot BOTH policy halves atomically under the caller's
+        // network_op_lock; do not re-read between applies (a concurrent policy
+        // RPC cannot mutate policy_state while this lock is held).
+        let snapshot = self
             .policy_state
             .get(&state.network_id)
-            .and_then(|p| p.firewall.clone().zip(p.firewall_version.clone()));
+            .map(|applied| AppliedPolicies {
+                firewall: applied.firewall.clone(),
+                firewall_version: applied.firewall_version.clone(),
+                nat: applied.nat.clone(),
+                nat_version: applied.nat_version.clone(),
+            })
+            .unwrap_or_default();
+        let firewall = snapshot.firewall.zip(snapshot.firewall_version);
         if let Some((json, ver)) = firewall {
             self.executor
                 .set_firewall_policy(&state.network_id, &ver, &json, &state.bridge_name)
                 .await?;
         }
-        let nat = self
-            .policy_state
-            .get(&state.network_id)
-            .and_then(|p| p.nat.clone().zip(p.nat_version.clone()));
+        let nat = snapshot.nat.zip(snapshot.nat_version);
         if let Some((json, ver)) = nat {
             self.executor
                 .set_nat_policy(&state.network_id, &ver, &json, &state.bridge_name)
                 .await?;
+        }
+        Ok(())
+    }
+
+    /// Validate a detach port identity before any executor/DHCP side effect.
+    /// Encoded runtime port ids are `<attachment_id>::<network_ref>`: the
+    /// network component must match `req.network_id`, and malformed encoded
+    /// values are rejected typed. Legacy bare/MAC ids without `::` remain
+    /// accepted for backward compatibility and genuine already-gone detach.
+    fn validate_encoded_detach_port(req: &proto::DetachVmNicRequest) -> Result<(), ChvError> {
+        let Some((attachment_id, encoded_network)) = req.nic_id.split_once("::") else {
+            return Ok(());
+        };
+        if attachment_id.is_empty()
+            || encoded_network.is_empty()
+            || attachment_id.contains(':')
+            || encoded_network.contains(':')
+        {
+            return Err(ChvError::InvalidArgument {
+                field: "nic_id".to_string(),
+                reason: format!("malformed encoded NIC port id: {}", req.nic_id),
+            });
+        }
+        if encoded_network != req.network_id {
+            return Err(ChvError::InvalidArgument {
+                field: "network_id".to_string(),
+                reason: format!(
+                    "detach network_id {:?} does not match encoded port network {:?}",
+                    req.network_id, encoded_network
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Validate detach MAC/network against the resolved attachment metadata
+    /// when this process attached the port. Empty `vm_mac` preserves the legacy
+    /// no-op contract; non-empty MACs must canonically match the attached MAC.
+    fn validate_detach_metadata(
+        req: &proto::DetachVmNicRequest,
+        metadata: &AttachmentMetadata,
+    ) -> Result<(), ChvError> {
+        if metadata.network_id != req.network_id {
+            return Err(ChvError::InvalidArgument {
+                field: "network_id".to_string(),
+                reason: format!(
+                    "detach network_id {:?} does not match attached port network {:?}",
+                    req.network_id, metadata.network_id
+                ),
+            });
+        }
+        if metadata.vm_id != req.vm_id {
+            return Err(ChvError::InvalidArgument {
+                field: "vm_id".to_string(),
+                reason: format!(
+                    "detach vm_id {:?} does not match attached port VM {:?}",
+                    req.vm_id, metadata.vm_id
+                ),
+            });
+        }
+        if !req.vm_mac.is_empty() {
+            if let Some(expected_mac) = metadata.mac_address.as_deref() {
+                let actual_mac =
+                    chv_common::canonical_mac_address(&req.vm_mac).map_err(|reason| {
+                        ChvError::InvalidArgument {
+                            field: "vm_mac".to_string(),
+                            reason,
+                        }
+                    })?;
+                if !actual_mac.eq_ignore_ascii_case(expected_mac) {
+                    return Err(ChvError::InvalidArgument {
+                        field: "vm_mac".to_string(),
+                        reason: format!(
+                            "detach vm_mac {actual_mac} does not match attached port MAC {expected_mac}"
+                        ),
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -939,6 +1087,37 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
             });
         }
         Ok(())
+    }
+    /// Undo a handler-step attach failure via the executor's transactional
+    /// rollback. Returns a suffix for the error message if compensation itself
+    /// failed so the refusal is truthful.
+    async fn rollback_attached_nic(
+        &self,
+        nic: &proto::NicSpec,
+        req: &proto::AttachVmNicRequest,
+        outcome: &AttachVmNicOutcome,
+    ) -> String {
+        let ownership = chv_common::AttachmentOwnership {
+            vm_id: nic.vm_id.clone(),
+            operation_id: req.meta.as_ref().map(|m| m.operation_id.clone()),
+            requester: None,
+        };
+        match self
+            .executor
+            .rollback_attach_vm_nic(&nic.nic_id, outcome, ownership)
+            .await
+        {
+            Ok(()) => String::new(),
+            Err(e) => {
+                tracing::error!(
+                    network_id = %nic.network_id,
+                    nic_id = %nic.nic_id,
+                    error = %e,
+                    "failed to roll back VM NIC attach after handler-step failure"
+                );
+                format!("; rollback also failed: {e}")
+            }
+        }
     }
 }
 
@@ -1029,6 +1208,15 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
         // untouched — without these fields the replay would short-circuit
         // and the datapath would keep the OLD VNI, silently cross-bleeding
         // two networks.
+        // Serialize with attach/detach/delete/DHCP-scope for this network
+        // BEFORE reading topology state or taking the fabric/nft locks. Lock
+        // ordering is always network_op_lock -> fabric_ops -> executor locks;
+        // holding the network lock across read/apply/upsert prevents a
+        // concurrent attach from observing a half-applied topology or racing
+        // its policy re-scope against an ensure. No path below re-enters this
+        // lock.
+        let op_lock = self.network_op_lock(&spec.network_id);
+        let _op_guard = op_lock.lock().await;
         let mut existing = self.topologies.get(&spec.network_id);
         // Serialize fabric datapath mutations across ensure/update so a
         // rollback in one handler cannot remove the overlay a concurrent
@@ -1327,6 +1515,13 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             .as_ref()
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
+        let op_lock = self.network_op_lock(&req.network_id);
+        let _op_guard = op_lock.lock().await;
+        // Keep the global lock order network_op_lock -> fabric_ops -> executor
+        // locks. A delete for the same network already excludes ensure/update
+        // via network_op_lock; holding fabric_ops too serializes its provider
+        // teardown against a concurrent fabric apply on another network.
+        let _fabric_guard = self.fabric_ops.lock().await;
 
         if let Some(state) = self.topologies.get(&req.network_id) {
             let fabric_was_applied = state.fabric_plan_generation.is_some();
@@ -1569,7 +1764,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
 
-        let nic = req.nic.ok_or_else(|| ChvError::InvalidArgument {
+        let nic = req.nic.clone().ok_or_else(|| ChvError::InvalidArgument {
             field: "nic".to_string(),
             reason: "missing".to_string(),
         });
@@ -1580,9 +1775,29 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                     result: Some(Self::err_result(&e)),
                     namespace_handle: String::new(),
                     tap_handle: String::new(),
+                    tap_created: false,
                 }));
             }
         };
+
+        // Validate optional MAC/IP/replace-MAC before taking the per-network
+        // lock or touching topology/tap/DHCP state. Empty values preserve the
+        // legacy no-op contract for direct nwd callers.
+        if let Err(e) = crate::executor::LinuxExecutor::validate_attach_nic_fields(
+            &nic.mac_address,
+            &nic.ip_address,
+            &req.replace_mac_address,
+        ) {
+            return Ok(Response::new(proto::AttachVmNicResponse {
+                result: Some(Self::err_result(&e)),
+                namespace_handle: String::new(),
+                tap_handle: String::new(),
+                tap_created: false,
+            }));
+        }
+
+        let op_lock = self.network_op_lock(&nic.network_id);
+        let _op_guard = op_lock.lock().await;
 
         let state = match self.topologies.get(&nic.network_id) {
             Some(s) => s,
@@ -1595,6 +1810,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                     result: Some(Self::err_result(&e)),
                     namespace_handle: String::new(),
                     tap_handle: String::new(),
+                    tap_created: false,
                 }));
             }
         };
@@ -1621,6 +1837,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                 result: Some(Self::err_result(&e)),
                 namespace_handle: String::new(),
                 tap_handle: String::new(),
+                tap_created: false,
             }));
         }
         let tap_mtu = state.tenant_mtu.or_else(|| {
@@ -1641,62 +1858,47 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                 tap_mtu,
                 &nic.mac_address,
                 &nic.ip_address,
+                &req.replace_mac_address,
             )
             .await
         {
-            Ok((namespace_handle, tap_handle)) => {
+            Ok(outcome) => {
                 // Auto-load eBPF programs on the new tap interface — MANDATORY for tenant isolation
                 let bridge_name = state.bridge_name.clone();
+                let namespace_handle = outcome.namespace_handle.clone();
+                let tap_handle = outcome.tap_handle.clone();
                 if let Err(e) = self.ebpf.load_policy_program(&tap_handle).await {
                     tracing::error!(tap = %tap_handle, error = %e, "eBPF policy load failed — refusing NIC attach (default-deny)");
                     self.ebpf_load_failures.fetch_add(1, Ordering::Relaxed);
-                    // Detach the NIC we just attached to avoid dangling resources
-                    let _ = self
-                        .executor
-                        .detach_vm_nic(
-                            &nic.nic_id,
-                            chv_common::AttachmentOwnership {
-                                vm_id: nic.vm_id.clone(),
-                                operation_id: req.meta.as_ref().map(|m| m.operation_id.clone()),
-                                requester: None,
-                            },
-                        )
-                        .await;
+                    let rollback_note = self.rollback_attached_nic(&nic, &req, &outcome).await;
                     let err = ChvError::Internal {
                         reason: format!(
-                            "eBPF policy program failed to load on tap {tap_handle}: {e}"
+                            "eBPF policy program failed to load on tap {tap_handle}: {e}{}",
+                            rollback_note
                         ),
                     };
                     return Ok(Response::new(proto::AttachVmNicResponse {
                         result: Some(Self::err_result(&err)),
                         namespace_handle: String::new(),
                         tap_handle: String::new(),
+                        tap_created: false,
                     }));
                 }
                 if let Err(e) = self.ebpf.load_ingress_program(&bridge_name).await {
                     tracing::error!(bridge = %bridge_name, error = %e, "eBPF ingress load failed — refusing NIC attach (default-deny)");
                     self.ebpf_load_failures.fetch_add(1, Ordering::Relaxed);
-                    // Detach the NIC we just attached to avoid dangling resources
-                    let _ = self
-                        .executor
-                        .detach_vm_nic(
-                            &nic.nic_id,
-                            chv_common::AttachmentOwnership {
-                                vm_id: nic.vm_id.clone(),
-                                operation_id: req.meta.as_ref().map(|m| m.operation_id.clone()),
-                                requester: None,
-                            },
-                        )
-                        .await;
+                    let rollback_note = self.rollback_attached_nic(&nic, &req, &outcome).await;
                     let err = ChvError::Internal {
                         reason: format!(
-                            "eBPF ingress program failed to load on bridge {bridge_name}: {e}"
+                            "eBPF ingress program failed to load on bridge {bridge_name}: {e}{}",
+                            rollback_note
                         ),
                     };
                     return Ok(Response::new(proto::AttachVmNicResponse {
                         result: Some(Self::err_result(&err)),
                         namespace_handle: String::new(),
                         tap_handle: String::new(),
+                        tap_created: false,
                     }));
                 }
 
@@ -1710,39 +1912,46 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                         error = %e,
                         "policy guard refresh failed — refusing NIC attach (default-deny)"
                     );
-                    let _ = self
-                        .executor
-                        .detach_vm_nic(
-                            &nic.nic_id,
-                            chv_common::AttachmentOwnership {
-                                vm_id: nic.vm_id.clone(),
-                                operation_id: req.meta.as_ref().map(|m| m.operation_id.clone()),
-                                requester: None,
-                            },
-                        )
-                        .await;
+                    let rollback_note = self.rollback_attached_nic(&nic, &req, &outcome).await;
                     let err = ChvError::Internal {
                         reason: format!(
-                            "CHV policy guard refresh failed on attach (tap {tap_handle}): {e}"
+                            "CHV policy guard refresh failed on attach (tap {tap_handle}): {e}{}",
+                            rollback_note
                         ),
                     };
                     return Ok(Response::new(proto::AttachVmNicResponse {
                         result: Some(Self::err_result(&err)),
                         namespace_handle: String::new(),
                         tap_handle: String::new(),
+                        tap_created: false,
                     }));
                 }
 
+                let metadata_mac = if nic.mac_address.is_empty() {
+                    None
+                } else {
+                    chv_common::canonical_mac_address(&nic.mac_address).ok()
+                };
+                self.attachment_metadata.insert(
+                    (nic.nic_id.clone(), nic.network_id.clone()),
+                    AttachmentMetadata {
+                        vm_id: nic.vm_id.clone(),
+                        network_id: nic.network_id.clone(),
+                        mac_address: metadata_mac,
+                    },
+                );
                 Ok(Response::new(proto::AttachVmNicResponse {
                     result: Some(Self::ok_result()),
                     namespace_handle,
                     tap_handle,
+                    tap_created: outcome.tap_created,
                 }))
             }
             Err(e) => Ok(Response::new(proto::AttachVmNicResponse {
                 result: Some(Self::err_result(&e)),
                 namespace_handle: String::new(),
                 tap_handle: String::new(),
+                tap_created: false,
             })),
         }
     }
@@ -1758,6 +1967,22 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             .as_ref()
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
+        if let Err(e) = Self::validate_encoded_detach_port(&req) {
+            return Ok(Response::new(Self::err_result(&e)));
+        }
+        let op_lock = self.network_op_lock(&req.network_id);
+        let _op_guard = op_lock.lock().await;
+
+        let metadata_key = (req.nic_id.clone(), req.network_id.clone());
+        let metadata = self
+            .attachment_metadata
+            .get(&metadata_key)
+            .map(|entry| entry.value().clone());
+        if let Some(metadata) = metadata.as_ref() {
+            if let Err(e) = Self::validate_detach_metadata(&req, metadata) {
+                return Ok(Response::new(Self::err_result(&e)));
+            }
+        }
 
         match self
             .executor
@@ -1777,9 +2002,14 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                 // byte-compatible (no-op). A real I/O error fails the detach
                 // so the owning delete can retry instead of leaking the
                 // reservation.
-                if let Err(e) = crate::dhcp::remove_dhcp_host(&req.network_id, &req.vm_mac).await {
+                if let Err(e) = self
+                    .dhcp
+                    .remove_dhcp_host(&req.network_id, &req.vm_mac)
+                    .await
+                {
                     return Ok(Response::new(Self::err_result(&e)));
                 }
+                self.attachment_metadata.remove(&metadata_key);
                 Ok(Response::new(Self::ok_result()))
             }
             Err(e) => Ok(Response::new(Self::err_result(&e))),
@@ -1807,6 +2037,15 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             Ok(p) => p,
             Err(e) => return Ok(Response::new(Self::err_result(&e))),
         };
+
+        // Serialize policy record/journal/apply with attach/detach/delete/
+        // overlay/scope for this network. Lock order is always
+        // network_op_lock -> fabric_ops -> executor/nft locks; hold it across
+        // topology read + journal + executor apply so a delete cannot
+        // resurrect a journal entry and a concurrent attach cannot snapshot a
+        // stale policy half.
+        let op_lock = self.network_op_lock(&req.network_id);
+        let _op_guard = op_lock.lock().await;
 
         // CHV firewall policy must be scoped to a CHV-owned interface. Without a
         // known topology owner, fail closed rather than guess a host interface.
@@ -1889,6 +2128,10 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             Ok(p) => p,
             Err(e) => return Ok(Response::new(Self::err_result(&e))),
         };
+
+        // Same per-network serialization and lock order as set_firewall_policy.
+        let op_lock = self.network_op_lock(&req.network_id);
+        let _op_guard = op_lock.lock().await;
 
         // Same fail-closed ownership requirement as set_firewall_policy.
         let state = match self.topologies.get(&req.network_id) {
@@ -1978,6 +2221,8 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             Err(e) => return Ok(Response::new(Self::err_result(&e))),
         };
 
+        let op_lock = self.network_op_lock(&scope.network_id);
+        let _op_guard = op_lock.lock().await;
         if let Err(e) = self.refuse_scope_for_non_chv_dhcp(&scope.network_id) {
             return Ok(Response::new(Self::err_result(&e)));
         }
@@ -2019,6 +2264,8 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             Err(e) => return Ok(Response::new(Self::err_result(&e))),
         };
 
+        let op_lock = self.network_op_lock(&scope.network_id);
+        let _op_guard = op_lock.lock().await;
         if let Err(e) = self.refuse_scope_for_non_chv_dhcp(&scope.network_id) {
             return Ok(Response::new(Self::err_result(&e)));
         }
@@ -2103,11 +2350,16 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
         request: Request<proto::UpdateOverlayRequest>,
     ) -> Result<Response<proto::UpdateOverlayResponse>, Status> {
         self.metrics.increment_counter("nwd_update_overlay_total");
-        // Serialize with the ensure path's fabric apply/rollback so this
-        // update's rollback cannot remove an overlay a concurrent operation
-        // just applied (and vice versa).
-        let _fabric_guard = self.fabric_ops.lock().await;
         let req = request.into_inner();
+        // Serialize with ensure/attach/detach/delete/policy/scope for this
+        // network BEFORE reading state or taking fabric_ops. Lock order is
+        // always network_op_lock -> fabric_ops -> executor locks. Hold both
+        // across state read, fabric apply, upsert, policy refresh/rollback so
+        // a queued update cannot fence against a stale snapshot and a policy
+        // RPC cannot re-scope between overlay graft and guard refresh.
+        let op_lock = self.network_op_lock(&req.network_id);
+        let _op_guard = op_lock.lock().await;
+        let _fabric_guard = self.fabric_ops.lock().await;
 
         let state = match self.topologies.get(&req.network_id) {
             Some(s) => s,

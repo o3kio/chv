@@ -251,6 +251,19 @@ pub fn node_offers_storage_class(advertised: &[String], requested: Option<&str>)
     )
 }
 
+/// Result of a successful host-side NIC attach/replace.
+///
+/// `tap_created` distinguishes a freshly created tap from an existing
+/// same-port tap that was reused (replace or idempotent replay). Callers must
+/// only delete newly created taps on rollback; a reused tap is left/restored
+/// so rollback cannot destroy a pre-existing port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmNicAttachResult {
+    pub namespace_handle: String,
+    pub tap_handle: String,
+    pub tap_created: bool,
+}
+
 /// Returns the per-VM runtime directory for the given VM.
 /// This directory holds the VM's socket, logs, PID file, and other runtime artifacts.
 ///
@@ -718,7 +731,9 @@ pub trait HostResourceController: Send + Sync + 'static {
         operation_id: Option<&str>,
     ) -> Result<(), ChvError>;
 
-    /// Attach a NIC to a VM, returning the namespace and tap handles.
+    /// Attach a NIC to a VM, returning the namespace/tap handles and whether
+    /// this call created the tap (false when an existing same-port tap was
+    /// reused).
     async fn attach_vm_nic(
         &self,
         nic_id: &str,
@@ -727,7 +742,41 @@ pub trait HostResourceController: Send + Sync + 'static {
         mac_address: &str,
         ip_address: &str,
         operation_id: Option<&str>,
-    ) -> Result<(String, String), ChvError>; // (namespace_handle, tap_handle)
+    ) -> Result<VmNicAttachResult, ChvError>;
+
+    /// Attach/replace a NIC on an existing port id, releasing the previous
+    /// MAC's DHCP reservation when `replace_mac_address` is non-empty and
+    /// differs from the new MAC. The default fails closed for a non-empty
+    /// replacement MAC so an adapter that has not wired reservation cleanup
+    /// cannot silently leak stale DHCP hosts entries.
+    #[allow(clippy::too_many_arguments)]
+    async fn attach_vm_nic_replacing(
+        &self,
+        nic_id: &str,
+        vm_id: &str,
+        network_id: &str,
+        mac_address: &str,
+        ip_address: &str,
+        replace_mac_address: &str,
+        operation_id: Option<&str>,
+    ) -> Result<VmNicAttachResult, ChvError> {
+        if replace_mac_address.trim().is_empty() {
+            return self
+                .attach_vm_nic(
+                    nic_id,
+                    vm_id,
+                    network_id,
+                    mac_address,
+                    ip_address,
+                    operation_id,
+                )
+                .await;
+        }
+        Err(ChvError::Unimplemented {
+            reason: "NIC replacement DHCP reservation cleanup is unsupported by this host resource controller"
+                .to_string(),
+        })
+    }
 
     /// Detach a NIC from a VM.
     ///

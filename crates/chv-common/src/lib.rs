@@ -213,6 +213,362 @@ pub fn fnv1a_hash(input: &str) -> u64 {
     hash
 }
 
+/// Deterministically generate a locally-administered MAC address from
+/// `vm_id` + `network_id` (or an attachment-scoped discriminator).
+/// Shared by BFF VM-create and network-attachment IPAM so the two paths
+/// cannot diverge on the same identity.
+pub fn generate_mac_address(vm_id: &str, network_id: &str) -> String {
+    let input = format!("{}:{}", vm_id, network_id);
+    let hash = fnv1a_hash(&input);
+    let octets = [
+        0x02, // locally administered
+        ((hash >> 8) & 0xFF) as u8,
+        ((hash >> 16) & 0xFF) as u8,
+        ((hash >> 24) & 0xFF) as u8,
+        ((hash >> 32) & 0xFF) as u8,
+        ((hash >> 40) & 0xFF) as u8,
+    ];
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5]
+    )
+}
+
+/// Historical default attachment id (`{vm_id}-{network_id}`). Shared by
+/// VM-create, legacy `add_net`, BFF, and CP addressing so a first NIC on a
+/// network keeps the legacy deterministic MAC/IP results.
+pub fn default_attachment_id(vm_id: &str, network_id: &str) -> String {
+    format!("{}-{}", vm_id, network_id)
+}
+
+/// Default deterministic MAC for a BFF/CP network attach: the historical
+/// `{vm_id}-{network_id}` attachment id keeps `(vm_id, network_id)` as its
+/// seed, while an explicit attachment id seeds from `(vm_id, attachment_id)`
+/// so multiple NICs on one network get distinct addresses.
+pub fn default_attach_mac_address(vm_id: &str, network_id: &str, attachment_id: &str) -> String {
+    let legacy_default_id = default_attachment_id(vm_id, network_id);
+    if attachment_id == legacy_default_id {
+        generate_mac_address(vm_id, network_id)
+    } else {
+        generate_mac_address(vm_id, attachment_id)
+    }
+}
+
+/// Canonical IPv4 CIDR block with host bits already cleared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv4Cidr {
+    pub network: u32,
+    pub prefix_len: u8,
+}
+
+/// Parse a canonical dotted-quad IPv4 address. Rejects surrounding whitespace,
+/// short/leading-zero octet forms, IPv6, and any non-canonical spelling so a
+/// stored value cannot be reinterpreted differently by the kernel or nft.
+pub fn parse_canonical_ipv4_address(value: &str) -> Result<std::net::Ipv4Addr, String> {
+    if value.is_empty() {
+        return Err("IPv4 address must not be empty".to_string());
+    }
+    if value != value.trim() {
+        return Err(format!(
+            "IPv4 address '{value}' must not contain leading or trailing whitespace"
+        ));
+    }
+    let addr: std::net::Ipv4Addr = value
+        .parse()
+        .map_err(|_| format!("invalid IPv4 address '{value}'"))?;
+    if addr.to_string() != value {
+        return Err(format!(
+            "IPv4 address '{value}' must use canonical dotted-quad notation"
+        ));
+    }
+    Ok(addr)
+}
+
+impl Ipv4Cidr {
+    /// Parse a canonical IPv4 network CIDR: `a.b.c.d/prefix` with canonical
+    /// decimal notation, prefix in `0..=32`, and no host bits set in the
+    /// address (so `10.0.0.5/24` is rejected rather than silently masked).
+    pub fn parse(cidr: &str) -> Result<Self, String> {
+        if cidr.is_empty() {
+            return Err("IPv4 CIDR must not be empty".to_string());
+        }
+        if cidr != cidr.trim() {
+            return Err(format!(
+                "IPv4 CIDR '{cidr}' must not contain leading or trailing whitespace"
+            ));
+        }
+        let Some((addr_text, prefix_text)) = cidr.split_once('/') else {
+            return Err(format!(
+                "invalid IPv4 CIDR '{cidr}': expected a.b.c.d/prefix"
+            ));
+        };
+        if prefix_text.contains('/') {
+            return Err(format!(
+                "invalid IPv4 CIDR '{cidr}': expected exactly one '/'"
+            ));
+        }
+        if prefix_text.is_empty() || !prefix_text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "invalid IPv4 CIDR '{cidr}': prefix must be decimal digits"
+            ));
+        }
+        if prefix_text.len() > 1 && prefix_text.starts_with('0') {
+            return Err(format!(
+                "invalid IPv4 CIDR '{cidr}': prefix must not have leading zeros"
+            ));
+        }
+        let prefix_len: u32 = prefix_text
+            .parse()
+            .map_err(|_| format!("invalid IPv4 CIDR '{cidr}': prefix out of range"))?;
+        if prefix_len > 32 {
+            return Err(format!(
+                "invalid IPv4 CIDR '{cidr}': prefix /{prefix_len} exceeds /32"
+            ));
+        }
+        let addr = parse_canonical_ipv4_address(addr_text)
+            .map_err(|reason| format!("invalid IPv4 CIDR '{cidr}': {reason}"))?;
+        let addr_u32 = u32::from(addr);
+        let mask = if prefix_len == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix_len)
+        };
+        let network = addr_u32 & mask;
+        if network != addr_u32 {
+            let expected = std::net::Ipv4Addr::from(network);
+            return Err(format!(
+                "non-canonical IPv4 CIDR '{cidr}': host bits set; expected {expected}/{prefix_len}"
+            ));
+        }
+        Ok(Self {
+            network,
+            prefix_len: prefix_len as u8,
+        })
+    }
+
+    pub fn network_address(self) -> std::net::Ipv4Addr {
+        std::net::Ipv4Addr::from(self.network)
+    }
+
+    pub fn broadcast_address(self) -> std::net::Ipv4Addr {
+        let mask = if self.prefix_len == 0 {
+            0
+        } else {
+            u32::MAX << (32 - self.prefix_len as u32)
+        };
+        std::net::Ipv4Addr::from(self.network | !mask)
+    }
+
+    pub fn contains(self, addr: std::net::Ipv4Addr) -> bool {
+        let mask = if self.prefix_len == 0 {
+            0
+        } else {
+            u32::MAX << (32 - self.prefix_len as u32)
+        };
+        (u32::from(addr) & mask) == self.network
+    }
+
+    /// First usable host (the network's default gateway). `/31` and `/32`
+    /// have no separate network/broadcast/host split and are rejected.
+    pub fn first_usable_host(self) -> Result<std::net::Ipv4Addr, String> {
+        if self.prefix_len > 30 {
+            return Err(format!(
+                "IPv4 CIDR /{} has no usable host or gateway (prefix must be /30 or shorter)",
+                self.prefix_len
+            ));
+        }
+        let host = self
+            .network
+            .checked_add(1)
+            .ok_or_else(|| format!("IPv4 CIDR /{} has no usable host address", self.prefix_len))?;
+        let addr = std::net::Ipv4Addr::from(host);
+        if addr == self.broadcast_address() {
+            return Err(format!(
+                "IPv4 CIDR /{} has no usable host or gateway",
+                self.prefix_len
+            ));
+        }
+        Ok(addr)
+    }
+
+    pub fn validate_usable_prefix(self, field: &str) -> Result<(), String> {
+        self.first_usable_host()
+            .map(|_| ())
+            .map_err(|reason| format!("{field}: {reason}"))
+    }
+
+    pub fn validate_host(self, ip: std::net::Ipv4Addr, field: &str) -> Result<(), String> {
+        self.validate_usable_prefix(field)?;
+        if !self.contains(ip) {
+            return Err(format!(
+                "{field}: {ip} is outside IPv4 CIDR {}/{}",
+                self.network_address(),
+                self.prefix_len
+            ));
+        }
+        if ip == self.network_address() {
+            return Err(format!(
+                "{field}: {ip} is the network address of {}/{}",
+                self.network_address(),
+                self.prefix_len
+            ));
+        }
+        if ip == self.broadcast_address() {
+            return Err(format!(
+                "{field}: {ip} is the broadcast address of {}/{}",
+                self.network_address(),
+                self.prefix_len
+            ));
+        }
+        if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+            return Err(format!("{field}: {ip} is a reserved IPv4 address"));
+        }
+        Ok(())
+    }
+
+    pub fn validate_gateway(
+        self,
+        gateway: std::net::Ipv4Addr,
+        ip_address: Option<std::net::Ipv4Addr>,
+        field: &str,
+    ) -> Result<(), String> {
+        self.validate_usable_prefix(field)?;
+        if !self.contains(gateway) {
+            return Err(format!(
+                "{field}: {gateway} is outside IPv4 CIDR {}/{}",
+                self.network_address(),
+                self.prefix_len
+            ));
+        }
+        if gateway == self.network_address() {
+            return Err(format!(
+                "{field}: {gateway} is the network address of {}/{}",
+                self.network_address(),
+                self.prefix_len
+            ));
+        }
+        if gateway == self.broadcast_address() {
+            return Err(format!(
+                "{field}: {gateway} is the broadcast address of {}/{}",
+                self.network_address(),
+                self.prefix_len
+            ));
+        }
+        if gateway.is_unspecified() || gateway.is_multicast() || gateway.is_broadcast() {
+            return Err(format!("{field}: {gateway} is a reserved IPv4 address"));
+        }
+        if ip_address == Some(gateway) {
+            return Err(format!(
+                "{field}: {gateway} must not equal the guest IP address {gateway}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Strictly validate a network CIDR plus a configured/derived gateway.
+pub fn validate_ipv4_network_cidr_gateway(cidr: &str, gateway: &str) -> Result<(), String> {
+    let parsed = Ipv4Cidr::parse(cidr).map_err(|reason| format!("cidr: {reason}"))?;
+    parsed.validate_usable_prefix("cidr")?;
+    if gateway.is_empty() {
+        return Err("gateway must not be empty".to_string());
+    }
+    let gateway_addr =
+        parse_canonical_ipv4_address(gateway).map_err(|reason| format!("gateway: {reason}"))?;
+    parsed.validate_gateway(gateway_addr, None, "gateway")
+}
+
+/// Strictly validate one NIC's addressing tuple: canonical IPv4 CIDR (usable
+/// /30 or shorter), canonical guest IP inside the subnet and not the network,
+/// broadcast, gateway, or a reserved address, plus a canonical non-empty
+/// gateway inside the subnet and distinct from the guest IP.
+pub fn validate_ipv4_addressing(ip_address: &str, cidr: &str, gateway: &str) -> Result<(), String> {
+    let parsed = Ipv4Cidr::parse(cidr).map_err(|reason| format!("cidr: {reason}"))?;
+    parsed.validate_usable_prefix("cidr")?;
+    let ip = parse_canonical_ipv4_address(ip_address)
+        .map_err(|reason| format!("ip_address: {reason}"))?;
+    parsed.validate_host(ip, "ip_address")?;
+    if gateway.is_empty() {
+        return Err("gateway must not be empty".to_string());
+    }
+    let gateway_addr =
+        parse_canonical_ipv4_address(gateway).map_err(|reason| format!("gateway: {reason}"))?;
+    parsed.validate_gateway(gateway_addr, Some(ip), "gateway")?;
+    Ok(())
+}
+
+/// Deterministically generate an IP within the given CIDR from an explicit
+/// seed. An empty CIDR keeps the historical deterministic `10.x.x.x`
+/// fallback; a non-empty malformed or unusable CIDR is rejected.
+fn generate_ipv4_from_seed(seed: &str, cidr: &str) -> Result<String, String> {
+    if cidr.is_empty() {
+        // Fallback to deterministic 10.x.x.x when no CIDR is configured
+        let hash = fnv1a_hash(seed);
+        let o2 = ((hash >> 8) & 0xFF) as u8;
+        let o3 = ((hash >> 16) & 0xFF) as u8;
+        let o4 = ((hash >> 24) & 0xFF) as u8;
+        return Ok(format!("10.{}.{}.{}", o2, o3, o4));
+    }
+
+    let parsed = Ipv4Cidr::parse(cidr).map_err(|reason| format!("cidr: {reason}"))?;
+    let _ = parsed.first_usable_host()?;
+    let total_hosts: u64 = 1u64 << (32 - parsed.prefix_len as u32);
+    // Exclude network address, first usable host (gateway), and broadcast.
+    let usable_hosts = total_hosts.saturating_sub(3).max(1);
+
+    // Deterministic offset from the seed; +2 skips network and gateway.
+    let hash = fnv1a_hash(seed);
+    let offset = hash % usable_hosts;
+    let host_u64 = parsed.network as u64 + 2 + offset;
+    let host_u32 = u32::try_from(host_u64)
+        .map_err(|_| format!("IPv4 CIDR '{cidr}' yielded an out-of-range IP"))?;
+    let host = std::net::Ipv4Addr::from(host_u32);
+    if !parsed.contains(host) || host == parsed.broadcast_address() {
+        return Err(format!(
+            "IPv4 CIDR '{cidr}' has no address available for deterministic IPAM"
+        ));
+    }
+    Ok(host.to_string())
+}
+
+/// Deterministically generate an IP within the given CIDR from `vm_id` +
+/// `network_id`. Skips .0 (network), .1 (gateway), and the broadcast address.
+/// An empty CIDR keeps the historical deterministic `10.x.x.x` fallback used
+/// by legacy VM create; a non-empty malformed or unusable CIDR is rejected.
+pub fn generate_ipv4_address(vm_id: &str, network_id: &str, cidr: &str) -> Result<String, String> {
+    if cidr.is_empty() {
+        generate_ipv4_from_seed(vm_id, cidr)
+    } else {
+        generate_ipv4_from_seed(&format!("{}-{}", vm_id, network_id), cidr)
+    }
+}
+
+/// Deterministic IPAM IP scoped by network attachment id. The historical
+/// default `{vm_id}-{network_id}` attachment id preserves the legacy
+/// `generate_ipv4_address` result; any explicit attachment id seeds from
+/// `(vm_id, attachment_id)` so multiple NICs on one network stay distinct.
+pub fn default_attach_ipv4_address(
+    vm_id: &str,
+    network_id: &str,
+    attachment_id: &str,
+    cidr: &str,
+) -> Result<String, String> {
+    if attachment_id == default_attachment_id(vm_id, network_id) {
+        generate_ipv4_address(vm_id, network_id, cidr)
+    } else {
+        generate_ipv4_from_seed(&format!("{}-{}", vm_id, attachment_id), cidr)
+    }
+}
+
+/// Default gateway for a network CIDR: its first usable host (for example
+/// `10.200.0.1` for `10.200.0.0/24`). Rejects malformed or non-canonical
+/// CIDRs and `/31`/`/32` networks that have no usable host/gateway — never
+/// returns an empty string as an accepted gateway.
+pub fn default_gateway_for_cidr(cidr: &str) -> Result<String, String> {
+    let parsed = Ipv4Cidr::parse(cidr).map_err(|reason| format!("cidr: {reason}"))?;
+    Ok(parsed.first_usable_host()?.to_string())
+}
+
 /// Is a firewall policy snapshot semantically EMPTY (#355)? True for a
 /// blank string or a JSON array with only whitespace between the
 /// brackets (hand-rolled to keep this crate serde-free). Empty policies
@@ -238,15 +594,124 @@ pub fn validate_id(id: &str) -> bool {
     !id.is_empty() && id.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
 }
 
+/// Canonical maximum length (in ASCII bytes/characters) of a safe identifier.
+pub const SAFE_ID_MAX_LEN: usize = 128;
+
+/// Canonical safe-identifier contract shared by Core, control plane, agent,
+/// BFF, and nwd-facing ID gates.
+///
+/// A safe id is non-empty, at most [`SAFE_ID_MAX_LEN`] ASCII bytes/chars, and
+/// contains only `[A-Za-z0-9._-]`. `.` alone and any `..` substring are
+/// rejected, which likewise rejects `:`, `/`, `\\`, whitespace, control
+/// characters, commas, and all non-ASCII input.
+pub fn validate_safe_id(id: &str) -> Result<(), &'static str> {
+    if id.is_empty() {
+        return Err("must not be empty");
+    }
+    if id.len() > SAFE_ID_MAX_LEN {
+        return Err("must be at most 128 ASCII characters");
+    }
+    if id == "." {
+        return Err("must not be '.'");
+    }
+    if id.contains("..") {
+        return Err("must not contain '..'");
+    }
+    if !id
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(
+            "must contain only ASCII letters, digits, '.', '_', and '-' (no ':', '/', '\\', whitespace, control, or non-ASCII characters)",
+        );
+    }
+    Ok(())
+}
+
 /// Validate that `id` is safe to use as a single filesystem path component:
-/// non-empty, containing only ASCII alphanumerics plus `.`, `_`, `-`, and
-/// never `..` (so `/`, `\`, and path traversal are rejected).
+/// canonical safe-id contract, including non-empty, max 128 ASCII
+/// characters, `[A-Za-z0-9._-]`, never `.`, and never any `..` substring.
 pub fn is_safe_id(id: &str) -> bool {
+    validate_safe_id(id).is_ok()
+}
+
+/// Validate a storage-layer identifier that is safe as a single filename
+/// component without imposing the API-facing 128-character cap.
+///
+/// Storage backends enforce their own exact filename-length limits (for
+/// example `chv-stord` migration journals derive the maximum id length from
+/// the full record filename). This helper preserves the historical
+/// `[A-Za-z0-9._-]` / no-`..` path-safety contract for those callers while
+/// [`validate_safe_id`] / [`is_safe_id`] remain the canonical API contract for
+/// Core, control plane, agent, BFF, and nwd-facing identifiers.
+pub fn is_safe_filesystem_id(id: &str) -> bool {
     !id.is_empty()
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
         && !id.contains("..")
+}
+
+/// Validate and canonicalize a MAC address at the shared boundary.
+///
+/// The strict canonical shape is exactly six colon-separated two-digit
+/// hexadecimal octets (`02:00:00:00:00:01`). Whitespace, control characters,
+/// extra or missing segments, and non-hex digits are rejected. Uppercase hex
+/// is accepted and normalized to lowercase; the input is never trimmed.
+pub fn canonical_mac_address(value: &str) -> Result<String, String> {
+    let valid = value.len() == 17
+        && value.split(':').count() == 6
+        && value
+            .split(':')
+            .all(|octet| octet.len() == 2 && octet.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    if !valid {
+        return Err(
+            "must be a colon-separated MAC address with six two-digit hex octets such as 02:00:00:00:00:01"
+                .to_string(),
+        );
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+/// Upper bound for the numeric suffix probed by deterministic attachment-id
+/// derivation (base, `-2`, ..., `-10000`). When every candidate is taken the
+/// caller must supply an explicit `attachment_id`; the UI and BFF share this
+/// bound so neither probes unboundedly.
+pub const MAX_DERIVED_ATTACHMENT_SUFFIX: u32 = 10_000;
+
+/// Deterministically derive the attachment-id candidate for `suffix`.
+/// `None` is the legacy base `{vm_id}-{network_id}`; `Some(n)` is `-n`.
+///
+/// When the full candidate fits the canonical safe-id contract it is returned
+/// verbatim (preserving every historical id). When it would exceed 128
+/// characters, a bounded `<prefix>-<16-hex-fnv64>[-suffix]` form is returned
+/// instead: deterministic, safe, <=128 characters, and distinct per suffix.
+pub fn derived_attachment_id_candidate(
+    vm_id: &str,
+    network_id: &str,
+    suffix: Option<u32>,
+) -> String {
+    let base = default_attachment_id(vm_id, network_id);
+    let suffix_text = suffix.map(|value| format!("-{value}")).unwrap_or_default();
+    let full = format!("{base}{suffix_text}");
+    if full.len() <= SAFE_ID_MAX_LEN && is_safe_id(&full) {
+        return full;
+    }
+    let suffix_marker = match suffix {
+        Some(value) => value.to_string(),
+        None => "base".to_string(),
+    };
+    let hash = fnv1a_hash(&format!("{base}\x1f{suffix_marker}"));
+    let tail = format!("-{hash:016x}{suffix_text}");
+    let prefix_budget = SAFE_ID_MAX_LEN.saturating_sub(tail.len());
+    let prefix: String = base
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(prefix_budget)
+        .collect();
+    let candidate = format!("{prefix}{tail}");
+    debug_assert!(is_safe_id(&candidate), "derived candidate {candidate:?}");
+    candidate
 }
 
 /// Validate that `component` is safe to join under a fixed directory root:
@@ -413,10 +878,100 @@ mod tests {
         assert!(!is_safe_id(""));
         assert!(!is_safe_id("a/b"));
         assert!(!is_safe_id("a\\b"));
+        assert!(!is_safe_id("."));
         assert!(!is_safe_id(".."));
-        assert!(!is_safe_id("a..b")); // path traversal
+        assert!(!is_safe_id("a..b")); // path traversal / embedded dot-dot
         assert!(!is_safe_id("a b"));
+        assert!(!is_safe_id("a\tb"));
+        assert!(!is_safe_id("a\nb"));
+        assert!(!is_safe_id("a\0b"));
+        assert!(!is_safe_id("a:b"));
+        assert!(!is_safe_id("a,b"));
         assert!(!is_safe_id("aéb")); // non-ASCII
+    }
+
+    #[test]
+    fn is_safe_id_enforces_canonical_128_character_limit() {
+        assert!(is_safe_id(&"a".repeat(SAFE_ID_MAX_LEN)));
+        assert!(!is_safe_id(&"a".repeat(SAFE_ID_MAX_LEN + 1)));
+        assert_eq!(
+            validate_safe_id(&"a".repeat(SAFE_ID_MAX_LEN + 1)),
+            Err("must be at most 128 ASCII characters")
+        );
+    }
+
+    #[test]
+    fn derived_attachment_id_is_bounded_deterministic_and_unique_when_base_is_long() {
+        let vm = "v".repeat(100);
+        let network = "n".repeat(100);
+        let base = default_attachment_id(&vm, &network);
+        assert!(base.len() > SAFE_ID_MAX_LEN);
+        let first = derived_attachment_id_candidate(&vm, &network, None);
+        let second = derived_attachment_id_candidate(&vm, &network, Some(2));
+        let third = derived_attachment_id_candidate(&vm, &network, Some(10_000));
+        for candidate in [&first, &second, &third] {
+            assert!(
+                candidate.len() <= SAFE_ID_MAX_LEN,
+                "{candidate} {}",
+                candidate.len()
+            );
+            assert!(is_safe_id(candidate), "{candidate}");
+        }
+        assert_eq!(first, derived_attachment_id_candidate(&vm, &network, None));
+        assert_ne!(first, second);
+        assert_ne!(second, third);
+        assert_eq!(
+            first,
+            format!("{}-{}-723a7d6f8987f8e0", "v".repeat(100), "n".repeat(10))
+        );
+        assert_eq!(
+            second,
+            format!("{}-{}-6be08c185785902d-2", "v".repeat(100), "n".repeat(8))
+        );
+    }
+
+    #[test]
+    fn derived_attachment_id_keeps_full_legacy_candidates_when_they_fit() {
+        assert_eq!(
+            derived_attachment_id_candidate("vm-1", "net-2", None),
+            "vm-1-net-2"
+        );
+        assert_eq!(
+            derived_attachment_id_candidate("vm-1", "net-2", Some(2)),
+            "vm-1-net-2-2"
+        );
+        let vm = "a".repeat(120);
+        let network = "b".repeat(7);
+        let base = derived_attachment_id_candidate(&vm, &network, None);
+        assert_eq!(base.len(), SAFE_ID_MAX_LEN);
+        let second = derived_attachment_id_candidate(&vm, &network, Some(2));
+        assert!(second.len() <= SAFE_ID_MAX_LEN);
+        assert!(is_safe_id(&second));
+        assert_ne!(base, second);
+    }
+
+    #[test]
+    fn canonical_mac_address_accepts_and_normalizes_strict_colon_form() {
+        assert_eq!(
+            canonical_mac_address("02:00:00:00:00:0A").unwrap(),
+            "02:00:00:00:00:0a"
+        );
+        for malformed in [
+            "",
+            " ",
+            "02:00:00:00:00:0",
+            "02:00:00:00:00:0aa",
+            "02-00-00-00-00-0a",
+            "2:0:0:0:0:a",
+            "02:00:00:00:00:0g",
+            " 02:00:00:00:00:0a",
+            "02:00:00:00:00:0a ",
+        ] {
+            assert!(
+                canonical_mac_address(malformed).is_err(),
+                "accepted malformed MAC {malformed:?}"
+            );
+        }
     }
 
     #[test]
@@ -439,6 +994,211 @@ mod tests {
         assert!(!is_safe_path_component("sub/dir/name"));
         assert!(!is_safe_path_component("a\nb")); // control characters
         assert!(!is_safe_path_component("a\0b"));
+    }
+
+    #[test]
+    fn attachment_scoped_addressing_preserves_legacy_default_and_separates_multi_nics() {
+        let default_id = default_attachment_id("vm-1", "net-1");
+        assert_eq!(default_id, "vm-1-net-1");
+        for cidr in ["", "10.44.0.0/24"] {
+            assert_eq!(
+                default_attach_ipv4_address("vm-1", "net-1", &default_id, cidr),
+                generate_ipv4_address("vm-1", "net-1", cidr),
+                "legacy default attachment id must preserve legacy IP ({cidr:?})"
+            );
+            assert_eq!(
+                default_attach_mac_address("vm-1", "net-1", &default_id),
+                generate_mac_address("vm-1", "net-1"),
+                "legacy default attachment id must preserve legacy MAC"
+            );
+        }
+        let first_id = "nic-1";
+        let second_id = "nic-2";
+        let first_mac = default_attach_mac_address("vm-1", "net-1", first_id);
+        let second_mac = default_attach_mac_address("vm-1", "net-1", second_id);
+        assert_ne!(first_mac, second_mac);
+        for cidr in ["", "10.44.0.0/24"] {
+            let first_ip = default_attach_ipv4_address("vm-1", "net-1", first_id, cidr)
+                .expect("valid deterministic IPAM");
+            let second_ip = default_attach_ipv4_address("vm-1", "net-1", second_id, cidr)
+                .expect("valid deterministic IPAM");
+            assert_ne!(
+                first_ip, second_ip,
+                "distinct attachment ids on one network must get distinct IPs ({cidr:?})"
+            );
+            assert_eq!(
+                first_ip,
+                default_attach_ipv4_address("vm-1", "net-1", first_id, cidr)
+                    .expect("valid deterministic IPAM"),
+                "attachment IPAM must be deterministic"
+            );
+            assert_eq!(
+                second_mac,
+                default_attach_mac_address("vm-1", "net-1", second_id),
+                "attachment MAC must be deterministic"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_ipv4_cidr_parsing_rejects_malformed_and_noncanonical_forms() {
+        let parsed = Ipv4Cidr::parse("10.200.0.0/24").expect("canonical CIDR");
+        assert_eq!(parsed.network_address().to_string(), "10.200.0.0");
+        assert_eq!(parsed.broadcast_address().to_string(), "10.200.0.255");
+        assert_eq!(
+            parsed.first_usable_host().unwrap().to_string(),
+            "10.200.0.1"
+        );
+
+        for bad in [
+            "",
+            "10.0.0.0",
+            "10.0.0.5/24",
+            "10.0.0.0/33",
+            "10.0.0.0/-1",
+            "10.0.0.0/+24",
+            "10.0.0.0/024",
+            "10.0.0.0/",
+            "10.0.0.0/24/8",
+            "010.0.0.0/24",
+            "10.0.0.256/24",
+            "not-an-ip/24",
+            "fd00::/8",
+            " 10.0.0.0/24",
+            "10.0.0.0/24 ",
+        ] {
+            assert!(
+                Ipv4Cidr::parse(bad).is_err(),
+                "{bad:?} must be rejected as a canonical IPv4 CIDR"
+            );
+        }
+    }
+
+    #[test]
+    fn gateway_derivation_and_ipam_reject_unusable_or_malformed_cidrs() {
+        assert_eq!(
+            default_gateway_for_cidr("10.200.0.0/24").unwrap(),
+            "10.200.0.1"
+        );
+        assert_eq!(
+            default_gateway_for_cidr("10.201.0.0/23").unwrap(),
+            "10.201.0.1"
+        );
+        for bad in [
+            "",
+            "10.0.0.0",
+            "10.0.0.5/24",
+            "10.0.0.0/31",
+            "10.0.0.0/32",
+            "10.0.0.0/33",
+            "fd00::/64",
+        ] {
+            let err = default_gateway_for_cidr(bad)
+                .expect_err("invalid/unusable CIDR must not yield an accepted gateway");
+            assert!(!err.is_empty(), "{bad:?}: error must be actionable");
+            if !bad.is_empty() {
+                assert!(
+                    generate_ipv4_address("vm-1", "net-1", bad).is_err(),
+                    "{bad:?}: IPAM generation must reject"
+                );
+                assert!(
+                    default_attach_ipv4_address("vm-1", "net-1", "nic-1", bad).is_err(),
+                    "{bad:?}: attachment IPAM generation must reject"
+                );
+            }
+        }
+        // Empty CIDR preserves the historical VM-create deterministic fallback.
+        let legacy = generate_ipv4_address("vm-1", "net-1", "").unwrap();
+        assert!(legacy.starts_with("10."), "{legacy}");
+    }
+
+    #[test]
+    fn nic_addressing_validation_rejects_out_of_subnet_reserved_gateway_and_empty_fields() {
+        assert!(validate_ipv4_addressing("10.200.0.10", "10.200.0.0/24", "10.200.0.1").is_ok());
+        for (ip, cidr, gateway, label) in [
+            (
+                "10.200.0.10",
+                "10.200.0.5/24",
+                "10.200.0.1",
+                "noncanonical cidr",
+            ),
+            ("10.200.0.10", "10.200.0.0/31", "10.200.0.1", "/31 cidr"),
+            ("10.200.0.10", "10.200.0.0/32", "10.200.0.10", "/32 cidr"),
+            ("10.200.0.10", "bogus", "10.200.0.1", "malformed cidr"),
+            (
+                "10.200.1.10",
+                "10.200.0.0/24",
+                "10.200.0.1",
+                "ip outside subnet",
+            ),
+            ("10.200.0.0", "10.200.0.0/24", "10.200.0.1", "ip is network"),
+            (
+                "10.200.0.255",
+                "10.200.0.0/24",
+                "10.200.0.1",
+                "ip is broadcast",
+            ),
+            (
+                "10.200.0.1",
+                "10.200.0.0/24",
+                "10.200.0.1",
+                "ip equals gateway",
+            ),
+            (
+                "10.200.0.10",
+                "10.200.0.0/24",
+                "10.200.0.0",
+                "gateway is network",
+            ),
+            (
+                "10.200.0.10",
+                "10.200.0.0/24",
+                "10.200.0.255",
+                "gateway is broadcast",
+            ),
+            (
+                "10.200.0.10",
+                "10.200.0.0/24",
+                "10.200.1.1",
+                "gateway outside subnet",
+            ),
+            (
+                "10.200.0.10",
+                "10.200.0.0/24",
+                "0.0.0.0",
+                "gateway reserved",
+            ),
+            (
+                "10.200.0.10",
+                "10.200.0.0/24",
+                "10.200.0.10",
+                "gateway equals ip",
+            ),
+            ("10.200.0.10", "10.200.0.0/24", "", "empty gateway"),
+            ("", "10.200.0.0/24", "10.200.0.1", "empty ip"),
+            ("10.200.0.10", "", "", "empty cidr and gateway"),
+            (
+                "10.200.0.10",
+                "10.200.0.0/24",
+                "10.200.0.01",
+                "noncanonical gateway",
+            ),
+            (
+                "10.200.0.10",
+                "10.200.0.0/24",
+                "255.255.255.255",
+                "broadcast gateway",
+            ),
+        ] {
+            assert!(
+                validate_ipv4_addressing(ip, cidr, gateway).is_err(),
+                "{label}: ({ip}, {cidr}, {gateway}) must be rejected"
+            );
+        }
+        assert!(validate_ipv4_network_cidr_gateway("10.200.0.0/24", "10.200.0.1").is_ok());
+        assert!(validate_ipv4_network_cidr_gateway("10.200.0.0/24", "").is_err());
+        assert!(validate_ipv4_network_cidr_gateway("10.200.0.5/24", "10.200.0.1").is_err());
+        assert!(validate_ipv4_network_cidr_gateway("10.200.0.0/31", "10.200.0.1").is_err());
     }
 }
 

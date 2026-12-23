@@ -309,6 +309,28 @@ impl ProjectingCoreRuntime {
                 let mut cache = self.cache.lock().await;
                 cache.project_detach_disk(vm_id.as_str(), storage_ref)
             }
+            // B1 (#1201): stopped-VM network attachment changes alter the
+            // durable topology, so the compatibility projection must apply
+            // them to the VM fragment and attachment axis.
+            MutationCommand::AttachNetwork { vm_id, attachment } => {
+                let mut cache = self.cache.lock().await;
+                cache.project_attach_network(vm_id.as_str(), attachment)
+            }
+            MutationCommand::DetachNetwork {
+                vm_id,
+                attachment_id,
+            } => {
+                let mut cache = self.cache.lock().await;
+                cache.project_detach_network(vm_id.as_str(), attachment_id)
+            }
+            MutationCommand::ReplaceNetworkAttachment {
+                vm_id,
+                attachment_id,
+                attachment,
+            } => {
+                let mut cache = self.cache.lock().await;
+                cache.project_replace_network_attachment(vm_id.as_str(), attachment_id, attachment)
+            }
             MutationCommand::UpdateVm { definition } => {
                 let mut cache = self.cache.lock().await;
                 let generation = legacy_generation
@@ -321,9 +343,7 @@ impl ProjectingCoreRuntime {
             // Out-of-RC-lifecycle in M2.2a: these fail closed as Unsupported and
             // never reach a Succeeded outcome; if one somehow does, the
             // projection is a no-op (nothing to converge) rather than a failure.
-            MutationCommand::AttachNetwork { .. }
-            | MutationCommand::DetachNetwork { .. }
-            | MutationCommand::SnapshotVm { .. }
+            MutationCommand::SnapshotVm { .. }
             | MutationCommand::RestoreSnapshot { .. }
             | MutationCommand::SnapshotVolume { .. }
             | MutationCommand::CloneVolume { .. }
@@ -966,24 +986,18 @@ mod tests {
         let f = fixture();
         let commands = [
             (
-                OperationKind::AttachNetwork,
-                MutationCommand::AttachNetwork {
+                OperationKind::SnapshotVm,
+                MutationCommand::SnapshotVm {
                     vm_id: VmId::new("vm-b").unwrap(),
-                    attachment: cellhv_core_types::NetworkAttachmentRef {
-                        attachment_id: "nic-0".to_string(),
-                        network_ref: "net-0".to_string(),
-                        mac_address: None,
-                        addressing: None,
-                        firewall_policy_json: None,
-                        l2: None,
-                    },
+                    snapshot_name: "snap-0".to_string(),
                 },
             ),
             (
-                OperationKind::DetachNetwork,
-                MutationCommand::DetachNetwork {
+                OperationKind::RestoreSnapshot,
+                MutationCommand::RestoreSnapshot {
                     vm_id: VmId::new("vm-b").unwrap(),
-                    attachment_id: "nic-0".to_string(),
+                    snapshot_path: "snap-0".to_string(),
+                    expected_generation: ResourceVersion::ONE,
                 },
             ),
         ];
@@ -1285,6 +1299,192 @@ mod tests {
         assert!(cache
             .vm_attachment_state("vm-a")
             .map(|state| state.volume_ids.is_empty())
+            .unwrap_or(true));
+    }
+
+    #[tokio::test]
+    async fn network_attach_replace_and_detach_project_into_fragment_and_axis() {
+        use cellhv_core_types::{NetworkAttachmentL2, NetworkAttachmentRef, NicAddressing};
+
+        let f = fixture();
+        {
+            let mut cache = f.cache.lock().await;
+            cache.project_vm(&definition("vm-a"), "1".to_string(), "core".to_string());
+        }
+        let first = NetworkAttachmentRef {
+            attachment_id: "vm-a-net-0".to_owned(),
+            network_ref: "net-0".to_owned(),
+            mac_address: Some("02:00:00:00:00:01".to_owned()),
+            addressing: Some(NicAddressing {
+                ip_address: "10.200.0.11".to_owned(),
+                cidr: "10.200.0.0/24".to_owned(),
+                gateway: "10.200.0.1".to_owned(),
+            }),
+            firewall_policy_json: Some("{\"rules\":[]}".to_owned()),
+            l2: Some(NetworkAttachmentL2 {
+                vlan_id: Some(42),
+                uplink_iface: Some("eth0".to_owned()),
+                l2_segment_id: Some("seg-1".to_owned()),
+                mtu: Some(1500),
+                dhcp_mode: Some("external".to_owned()),
+                migratable: true,
+                role: Some("tenant".to_owned()),
+            }),
+        };
+        // A second NIC on the SAME network must project independently: network
+        // attachment uniqueness is by attachment_id, not network_ref.
+        let second = NetworkAttachmentRef {
+            attachment_id: "vm-a-net-0-b".to_owned(),
+            network_ref: "net-0".to_owned(),
+            mac_address: Some("02:00:00:00:00:02".to_owned()),
+            addressing: None,
+            firewall_policy_json: None,
+            l2: None,
+        };
+        let replacement = NetworkAttachmentRef {
+            attachment_id: "vm-a-net-0".to_owned(),
+            network_ref: "net-1".to_owned(),
+            mac_address: Some("02:00:00:00:00:03".to_owned()),
+            addressing: None,
+            firewall_policy_json: Some("{\"rules\":[1]}".to_owned()),
+            l2: Some(NetworkAttachmentL2 {
+                vlan_id: Some(7),
+                uplink_iface: Some("eth1".to_owned()),
+                ..Default::default()
+            }),
+        };
+        let stub = Arc::new(StubRuntime::new(vec![
+            Ok(None),
+            Ok(None),
+            Ok(None),
+            Ok(None),
+            Ok(None),
+        ]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        wrapper
+            .execute(entry(
+                OperationKind::AttachNetwork,
+                "vm-a",
+                envelope(MutationCommand::AttachNetwork {
+                    vm_id: VmId::new("vm-a").unwrap(),
+                    attachment: first.clone(),
+                }),
+            ))
+            .await
+            .expect("attach projects over a Succeeded outcome");
+        {
+            let cache = f.cache.lock().await;
+            let frag = cache.get_fragment("vm", "vm-a").expect("fragment");
+            let spec =
+                crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).expect("utf8"))
+                    .expect("projected spec parses");
+            assert_eq!(spec.nics.len(), 1);
+            let nic = &spec.nics[0];
+            assert_eq!(nic.network_id, "net-0");
+            assert_eq!(nic.attachment_id.as_deref(), Some("vm-a-net-0"));
+            assert_eq!(nic.ip_address, "10.200.0.11");
+            assert_eq!(nic.cidr, "10.200.0.0/24");
+            assert_eq!(nic.gateway, "10.200.0.1");
+            assert_eq!(nic.firewall_policy_json.as_deref(), Some("{\"rules\":[]}"));
+            assert_eq!(nic.vlan_id, Some(42));
+            assert_eq!(nic.uplink_iface.as_deref(), Some("eth0"));
+            assert_eq!(nic.l2_segment_id.as_deref(), Some("seg-1"));
+            assert_eq!(nic.mtu, Some(1500));
+            assert_eq!(nic.dhcp_mode.as_deref(), Some("external"));
+            assert_eq!(nic.migratable, Some(true));
+            assert_eq!(nic.role.as_deref(), Some("tenant"));
+            let state = cache.vm_attachment_state("vm-a").expect("attachment state");
+            assert_eq!(state.nics.len(), 1);
+            assert_eq!(state.nics[0].nic_id, "vm-a-net-0");
+            assert_eq!(state.nics[0].network_id, "net-0");
+        }
+
+        wrapper
+            .execute(entry(
+                OperationKind::AttachNetwork,
+                "vm-a",
+                envelope(MutationCommand::AttachNetwork {
+                    vm_id: VmId::new("vm-a").unwrap(),
+                    attachment: second.clone(),
+                }),
+            ))
+            .await
+            .expect("second attach projects");
+        {
+            let cache = f.cache.lock().await;
+            let frag = cache.get_fragment("vm", "vm-a").expect("fragment");
+            let spec =
+                crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).expect("utf8"))
+                    .expect("projected spec parses");
+            assert_eq!(spec.nics.len(), 2);
+            assert_eq!(spec.nics[1].network_id, "net-0");
+            assert_eq!(spec.nics[1].attachment_id.as_deref(), Some("vm-a-net-0-b"));
+            assert_eq!(
+                cache
+                    .vm_attachment_state("vm-a")
+                    .expect("attachment state")
+                    .nics
+                    .len(),
+                2
+            );
+        }
+
+        wrapper
+            .execute(entry(
+                OperationKind::ReplaceNetworkAttachment,
+                "vm-a",
+                envelope(MutationCommand::ReplaceNetworkAttachment {
+                    vm_id: VmId::new("vm-a").unwrap(),
+                    attachment_id: "vm-a-net-0".to_owned(),
+                    attachment: replacement.clone(),
+                }),
+            ))
+            .await
+            .expect("replace projects atomically");
+        {
+            let cache = f.cache.lock().await;
+            let frag = cache.get_fragment("vm", "vm-a").expect("fragment");
+            let spec =
+                crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).expect("utf8"))
+                    .expect("projected spec parses");
+            assert_eq!(spec.nics.len(), 2);
+            assert_eq!(spec.nics[0].network_id, "net-1");
+            assert_eq!(spec.nics[0].attachment_id.as_deref(), Some("vm-a-net-0"));
+            assert_eq!(spec.nics[0].vlan_id, Some(7));
+            assert_eq!(spec.nics[1].network_id, "net-0");
+            assert_eq!(spec.nics[1].attachment_id.as_deref(), Some("vm-a-net-0-b"));
+            let state = cache.vm_attachment_state("vm-a").expect("attachment state");
+            assert_eq!(state.nics.len(), 2);
+            assert_eq!(state.nics[0].nic_id, "vm-a-net-0");
+            assert_eq!(state.nics[0].network_id, "net-1");
+        }
+
+        for attachment_id in ["vm-a-net-0-b", "vm-a-net-0"] {
+            wrapper
+                .execute(entry(
+                    OperationKind::DetachNetwork,
+                    "vm-a",
+                    envelope(MutationCommand::DetachNetwork {
+                        vm_id: VmId::new("vm-a").unwrap(),
+                        attachment_id: attachment_id.to_owned(),
+                    }),
+                ))
+                .await
+                .expect("detach projects");
+        }
+        let cache = f.cache.lock().await;
+        let frag = cache.get_fragment("vm", "vm-a").expect("fragment");
+        let spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).expect("utf8"))
+                .expect("projected spec parses");
+        assert!(spec.nics.is_empty());
+        assert!(cache
+            .vm_attachment_state("vm-a")
+            .map(|state| state.nics.is_empty() && state.volume_ids.is_empty())
             .unwrap_or(true));
     }
 

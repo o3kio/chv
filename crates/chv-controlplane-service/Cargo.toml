@@ -10,6 +10,7 @@ chv-controlplane-types = { path = "../chv-controlplane-types" }
 chv-controlplane-store = { path = "../chv-controlplane-store" }
 chv-controlplane-seed = { path = "../chv-controlplane-seed" }
 chv-hypervisor-api = { path = "../chv-hypervisor-api" }
+cellhv-core-types = { path = "../cellhv-core-types" }
 chv-errors = { path = "../chv-errors" }
 chv-monitoring-core = { path = "../chv-monitoring-core" }
 chv-monitoring-store = { path = "../chv-monitoring-store" }

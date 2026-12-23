@@ -1104,6 +1104,88 @@ async fn resize_refuses_observed_running_and_unknown_states() {
     assert_eq!(operation_count, 0);
 }
 
+/// Shared precedence parity: authority Failed/Pending beats stale explicit
+/// observed power, while explicit `unknown` is absent and falls back to the
+/// legacy runtime status.
+#[tokio::test]
+async fn resize_uses_shared_authority_and_explicit_unknown_power_precedence() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let net_id = create_network(&state, &token, "net-resize-precedence", "10.94.8.0/24").await;
+    let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+    mark_vm_stopped(&state, &vm_id).await;
+
+    // Explicit unknown is treated as absent, so runtime_status Stopped admits.
+    sqlx::query(
+        "UPDATE vm_observed_state SET runtime_status = 'Stopped', \
+         observed_power_state = ' UnKnOwN ' WHERE vm_id = ?",
+    )
+    .bind(&vm_id)
+    .execute(&state.pool)
+    .await
+    .expect("seed explicit unknown observed power");
+    let (status, body) = resize_vm(&state, &token, &vm_id, 4, 2048).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "explicit unknown must fall back to stopped runtime_status: {body}"
+    );
+    let operation_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE resource_id = ? AND operation_type = 'ResizeVm'",
+    )
+    .bind(&vm_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("count resize operations");
+    assert_eq!(operation_count, 1);
+
+    let before = desired_resources(&state, &vm_id).await;
+    let generation_before = desired_generation(&state, &vm_id).await;
+    for (runtime_status, explicit_observed) in [
+        ("Failed", "Stopped"),
+        ("Pending", "Shutdown"),
+        (" Failed ", "Stopped"),
+    ] {
+        sqlx::query(
+            "UPDATE vm_observed_state SET runtime_status = ?, observed_power_state = ? \
+             WHERE vm_id = ?",
+        )
+        .bind(runtime_status)
+        .bind(explicit_observed)
+        .bind(&vm_id)
+        .execute(&state.pool)
+        .await
+        .expect("seed authority status with stale explicit observed power");
+        let (status, body) = resize_vm(&state, &token, &vm_id, 6, 4096).await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "authority {runtime_status:?} must override explicit {explicit_observed:?}: {body}"
+        );
+        assert_eq!(body["code"], "CONFLICT");
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("must be stopped before resize")),
+            "refusal must name the power-state precondition: {body}"
+        );
+        assert_eq!(desired_resources(&state, &vm_id).await, before);
+        assert_eq!(desired_generation(&state, &vm_id).await, generation_before);
+    }
+    let operation_count_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE resource_id = ? AND operation_type = 'ResizeVm'",
+    )
+    .bind(&vm_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("count resize operations");
+    assert_eq!(
+        operation_count_after, operation_count,
+        "refused authority power states must journal no operation"
+    );
+}
+
 /// Row 7: missing desired power state is not treated as stopped.
 #[tokio::test]
 async fn resize_refuses_missing_desired_power_state() {

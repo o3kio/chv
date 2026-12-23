@@ -504,6 +504,57 @@ message AddNetRequest {
   string net_id = 6;
 }
 
+// B1 (#1201): explicit attachment-bearing network carriers. Unlike the
+// legacy `AddNet`/`RemoveDevice` device strings, these carry the complete
+// validated Core network attachment so the Core-managed stopped-VM executor
+// can converge the desired definition, persisted config, and nwd port.
+message NicAddressingSpec {
+  string ip_address = 1;
+  string cidr = 2;
+  string gateway = 3;
+}
+
+message NetworkAttachmentL2Spec {
+  optional uint32 vlan_id = 1;
+  optional string uplink_iface = 2;
+  optional string l2_segment_id = 3;
+  optional uint32 mtu = 4;
+  optional string dhcp_mode = 5;
+  bool migratable = 6;
+  optional string role = 7;
+}
+
+message NetworkAttachmentSpec {
+  string attachment_id = 1;
+  string network_ref = 2;
+  optional string mac_address = 3;
+  optional NicAddressingSpec addressing = 4;
+  optional string firewall_policy_json = 5;
+  optional NetworkAttachmentL2Spec l2 = 6;
+}
+
+message AttachNetworkRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string vm_id = 3;
+  NetworkAttachmentSpec attachment = 4;
+}
+
+message DetachNetworkRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string vm_id = 3;
+  string attachment_id = 4;
+}
+
+message ReplaceNetworkAttachmentRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string vm_id = 3;
+  string attachment_id = 4;
+  NetworkAttachmentSpec attachment = 5;
+}
+
 message ResizeDiskRequest {
   RequestMeta meta = 1;
   string node_id = 2;
@@ -888,6 +939,11 @@ service LifecycleService {
   rpc AddDisk(AddDiskRequest) returns (AckResponse);
   rpc RemoveDevice(RemoveDeviceRequest) returns (AckResponse);
   rpc AddNet(AddNetRequest) returns (AckResponse);
+  // B1 (#1201): stopped-VM network attachment operations on core-managed
+  // nodes. The legacy AddNet/RemoveDevice carriers stay unchanged.
+  rpc AttachNetwork(AttachNetworkRequest) returns (AckResponse);
+  rpc DetachNetwork(DetachNetworkRequest) returns (AckResponse);
+  rpc ReplaceNetworkAttachment(ReplaceNetworkAttachmentRequest) returns (AckResponse);
   rpc ResizeDisk(ResizeDiskRequest) returns (AckResponse);
   rpc SnapshotVm(SnapshotVmRequest) returns (AckResponse);
   rpc RestoreSnapshot(RestoreSnapshotRequest) returns (AckResponse);

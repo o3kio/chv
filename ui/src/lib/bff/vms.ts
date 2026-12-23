@@ -90,3 +90,66 @@ export async function resizeVm(
 		token
 	});
 }
+
+export type VmNicAttachRequest = {
+	vm_id: string;
+	network_id: string;
+	mac_address?: string;
+	attachment_id?: string;
+};
+
+export type VmNicDetachRequest = {
+	vm_id: string;
+	attachment_id: string;
+};
+
+export type VmNicReplaceRequest = {
+	vm_id: string;
+	attachment_id: string;
+	network_id: string;
+	mac_address?: string;
+};
+
+export type VmNicMutationResponse = {
+	accepted: boolean;
+	task_id: string;
+	vm_id: string;
+	attachment_id: string;
+	nic_id: string;
+	network_id: string | null;
+	summary: string;
+	next_refresh_path?: string | null;
+};
+
+export async function attachVmNic(
+	req: VmNicAttachRequest,
+	token?: string
+): Promise<VmNicMutationResponse> {
+	return bffFetch<VmNicMutationResponse>(BFFEndpoints.attachVmNic, {
+		method: 'POST',
+		body: JSON.stringify(req),
+		token
+	});
+}
+
+export async function detachVmNic(
+	req: VmNicDetachRequest,
+	token?: string
+): Promise<VmNicMutationResponse> {
+	return bffFetch<VmNicMutationResponse>(BFFEndpoints.detachVmNic, {
+		method: 'POST',
+		body: JSON.stringify(req),
+		token
+	});
+}
+
+export async function replaceVmNic(
+	req: VmNicReplaceRequest,
+	token?: string
+): Promise<VmNicMutationResponse> {
+	return bffFetch<VmNicMutationResponse>(BFFEndpoints.replaceVmNic, {
+		method: 'POST',
+		body: JSON.stringify(req),
+		token
+	});
+}

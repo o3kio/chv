@@ -60,6 +60,11 @@ const MIGRATION_OPERATIONS_MIGRATION_SQL: &str =
 // migration.
 const MIGRATION_CLEANUP_PENDING_SQL: &str =
     include_str!("../migrations/0016_migration_cleanup_pending.sql");
+// Additive schema expansion for the Core-managed stopped-VM network
+// attachment operation family (`replace_network_attachment`); preserves the
+// already-published 0015/0016 checksums.
+const NETWORK_ATTACHMENT_OPERATIONS_MIGRATION_SQL: &str =
+    include_str!("../migrations/0017_network_attachment_operations.sql");
 const MAX_RECOVERY_EVIDENCE_BYTES: usize = 16 * 1024;
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -574,6 +579,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 16,
         name: "migration_cleanup_pending",
         sql: MIGRATION_CLEANUP_PENDING_SQL,
+    },
+    Migration {
+        version: 17,
+        name: "network_attachment_operations",
+        sql: NETWORK_ATTACHMENT_OPERATIONS_MIGRATION_SQL,
     },
 ];
 
@@ -5794,6 +5804,34 @@ fn persist_accepted_desired_state(
             sync_storage_attachments(conn, desired, accepted)?;
             Ok(accepted)
         }
+        // B1: network attach/detach/replace are dedicated attachment
+        // operations too. The accepted desired VM state carries the complete
+        // next topology, so the VM row advances and the network attachment
+        // rows are reconciled to match it.
+        OperationKind::AttachNetwork
+        | OperationKind::DetachNetwork
+        | OperationKind::ReplaceNetworkAttachment => {
+            let expected = required_expected_vm_version(request)?;
+            let requested_vm_id = required_vm_id(operation)?;
+            let desired = required_desired_vm(request)?;
+            let accepted = expected
+                .next()
+                .map_err(|error| StoreError::InvalidDomain(error.to_string()))?;
+            if desired.resource_version != accepted {
+                return Err(StoreError::InvalidDomain(
+                    "desired VM state must carry expected resource version + 1".to_owned(),
+                ));
+            }
+            let changed = conn.execute(
+                "UPDATE vms SET definition_json=?1,requested_power_state=?2,observed_power_state=?3,resource_version=?4,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE vm_id=?5 AND resource_version=?6 AND deleted_at IS NULL",
+                params![serde_json::to_string(desired)?, requested_text(desired.requested_power_state), observed_text(desired.observed_power_state), version_i64(accepted)?, desired.id.as_str(), version_i64(expected)?],
+            )?;
+            if changed != 1 {
+                return Err(vm_version_error(conn, requested_vm_id, expected)?);
+            }
+            sync_network_attachments(conn, desired, accepted)?;
+            Ok(accepted)
+        }
         _ => {
             let expected = required_expected_vm_version(request)?;
             let requested_vm_id = required_vm_id(operation)?;
@@ -5932,6 +5970,55 @@ fn sync_storage_attachments(
     // Network rows carry their own operations and are left untouched.
     conn.execute(
         "UPDATE attachments SET resource_version=?1 WHERE vm_id=?2 AND kind='storage'",
+        params![version_i64(accepted)?, definition.id.as_str()],
+    )?;
+    Ok(())
+}
+
+/// Reconcile the VM's `network` attachment rows to the accepted topology.
+///
+/// B1 attach/detach/replace are the only operations that legitimately change
+/// the network attachment set. They run this inside the acceptance
+/// transaction so the durable attachment projection commits atomically with
+/// the VM row, while storage rows are left untouched.
+fn sync_network_attachments(
+    conn: &Connection,
+    definition: &VmDefinition,
+    accepted: ResourceVersion,
+) -> Result<()> {
+    let desired: Vec<(&str, &str)> = definition
+        .networks
+        .iter()
+        .map(|item| (item.attachment_id.as_str(), item.network_ref.as_str()))
+        .collect();
+    let existing: Vec<String> = {
+        let mut statement = conn
+            .prepare("SELECT attachment_id FROM attachments WHERE vm_id=?1 AND kind='network'")?;
+        let rows = statement
+            .query_map([definition.id.as_str()], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows
+    };
+    for attachment_id in existing {
+        if !desired
+            .iter()
+            .any(|(desired_id, _)| *desired_id == attachment_id)
+        {
+            conn.execute(
+                "DELETE FROM attachments WHERE vm_id=?1 AND attachment_id=?2 AND kind='network'",
+                params![definition.id.as_str(), attachment_id],
+            )?;
+        }
+    }
+    for (attachment_id, provider_ref) in desired {
+        conn.execute(
+            "INSERT INTO attachments (attachment_id,vm_id,kind,provider_ref,requested_state,observed_state,resource_version) VALUES (?1,?2,'network',?3,'attached','unknown',?4) \
+             ON CONFLICT(vm_id,attachment_id) DO UPDATE SET provider_ref=excluded.provider_ref,requested_state='attached',resource_version=excluded.resource_version",
+            params![attachment_id, definition.id.as_str(), provider_ref, version_i64(accepted)?],
+        )?;
+    }
+    conn.execute(
+        "UPDATE attachments SET resource_version=?1 WHERE vm_id=?2 AND kind='network'",
         params![version_i64(accepted)?, definition.id.as_str()],
     )?;
     Ok(())
@@ -6698,6 +6785,7 @@ fn operation_kind_text(value: OperationKind) -> &'static str {
         OperationKind::DetachVolume => "detach_volume",
         OperationKind::AttachNetwork => "attach_network",
         OperationKind::DetachNetwork => "detach_network",
+        OperationKind::ReplaceNetworkAttachment => "replace_network_attachment",
         OperationKind::SnapshotVolume => "snapshot_volume",
         OperationKind::CloneVolume => "clone_volume",
         OperationKind::DeleteVolume => "delete_volume",
@@ -6725,6 +6813,7 @@ fn parse_operation_kind(value: &str) -> Result<OperationKind> {
         "detach_volume" => Ok(OperationKind::DetachVolume),
         "attach_network" => Ok(OperationKind::AttachNetwork),
         "detach_network" => Ok(OperationKind::DetachNetwork),
+        "replace_network_attachment" => Ok(OperationKind::ReplaceNetworkAttachment),
         "snapshot_volume" => Ok(OperationKind::SnapshotVolume),
         "clone_volume" => Ok(OperationKind::CloneVolume),
         "delete_volume" => Ok(OperationKind::DeleteVolume),
@@ -7352,6 +7441,140 @@ mod tests {
         let fingerprint = schema_fingerprint(&tx).unwrap();
         tx.execute(
             "UPDATE schema_migrations SET schema_fingerprint=?1 WHERE version=15",
+            params![fingerprint],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+
+    /// Rewinds a freshly-created latest-schema store to the exact version-16
+    /// shape so migration 0017 can be exercised from a genuine 0016
+    /// predecessor without touching the immutable 0015/0016/0017 SQL.
+    fn rewind_to_version_sixteen(path: &Path) {
+        let mut conn = Connection::open(path).unwrap();
+        configure(&conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute_batch(
+            r#"
+            CREATE TABLE attachments_0016 (
+                attachment_id TEXT NOT NULL,
+                vm_id TEXT NOT NULL REFERENCES vms(vm_id) ON DELETE CASCADE,
+                kind TEXT NOT NULL CHECK (kind IN ('network', 'storage')),
+                provider_ref TEXT NOT NULL,
+                requested_state TEXT NOT NULL,
+                observed_state TEXT NOT NULL,
+                resource_version INTEGER NOT NULL CHECK (resource_version >= 1),
+                PRIMARY KEY (vm_id, attachment_id),
+                UNIQUE (vm_id, kind, provider_ref)
+            ) STRICT;
+            INSERT INTO attachments_0016 (
+                attachment_id, vm_id, kind, provider_ref, requested_state,
+                observed_state, resource_version
+            )
+            SELECT
+                attachment_id, vm_id, kind, provider_ref, requested_state,
+                observed_state, resource_version
+            FROM attachments
+            ORDER BY vm_id, attachment_id;
+            DROP TABLE attachments;
+            ALTER TABLE attachments_0016 RENAME TO attachments;
+
+            CREATE TABLE operations_0016 (
+                operation_id TEXT PRIMARY KEY NOT NULL CHECK (length(trim(operation_id)) > 0),
+                kind TEXT NOT NULL CHECK (kind IN (
+                    'create_vm', 'update_vm', 'delete_vm', 'start_vm', 'stop_vm',
+                    'reboot_vm', 'attach_volume', 'detach_volume', 'attach_network',
+                    'detach_network', 'snapshot_volume', 'clone_volume', 'delete_volume',
+                    'create_volume', 'delete_volume_snapshot', 'resize_volume', 'restore_volume',
+                    'snapshot_vm', 'restore_snapshot', 'pause_vm', 'resume_vm',
+                    'migrate_vm', 'cancel_migration'
+                )),
+                vm_id TEXT REFERENCES vms(vm_id) ON DELETE RESTRICT,
+                volume_id TEXT CHECK (volume_id IS NULL OR length(trim(volume_id)) > 0),
+                request_fingerprint TEXT NOT NULL CHECK (length(trim(request_fingerprint)) > 0),
+                request_json TEXT NOT NULL CHECK (json_valid(request_json)),
+                result_json TEXT CHECK (result_json IS NULL OR json_valid(result_json)),
+                error_json TEXT CHECK (error_json IS NULL OR json_valid(error_json)),
+                status TEXT NOT NULL CHECK (status IN ('accepted', 'running', 'succeeded', 'failed', 'unsupported')),
+                retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+                max_retries INTEGER NOT NULL DEFAULT 0 CHECK (max_retries >= 0),
+                accepted_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                completed_at TEXT,
+                active_attempt_token TEXT CHECK (
+                    active_attempt_token IS NULL OR (
+                        length(active_attempt_token) BETWEEN 1 AND 128
+                        AND active_attempt_token NOT GLOB '*[^!-~]*'
+                    )
+                ),
+                completed_attempt_token TEXT CHECK (
+                    completed_attempt_token IS NULL OR (
+                        length(completed_attempt_token) BETWEEN 1 AND 128
+                        AND completed_attempt_token NOT GLOB '*[^!-~]*'
+                    )
+                ),
+                requested_by TEXT,
+                external_operation_id TEXT,
+                request_unix_ms INTEGER,
+                legacy_generation INTEGER,
+                CHECK ((vm_id IS NOT NULL) <> (volume_id IS NOT NULL)),
+                CHECK (
+                    (
+                        kind IN (
+                            'create_vm', 'update_vm', 'delete_vm', 'start_vm', 'stop_vm',
+                            'reboot_vm', 'attach_volume', 'detach_volume', 'attach_network',
+                            'detach_network', 'snapshot_vm', 'restore_snapshot',
+                            'pause_vm', 'resume_vm', 'migrate_vm', 'cancel_migration'
+                        )
+                        AND vm_id IS NOT NULL
+                        AND volume_id IS NULL
+                    )
+                    OR (
+                        kind IN (
+                            'snapshot_volume', 'clone_volume', 'delete_volume',
+                            'delete_volume_snapshot', 'create_volume', 'resize_volume', 'restore_volume'
+                        )
+                        AND volume_id IS NOT NULL
+                        AND vm_id IS NULL
+                    )
+                ),
+                CHECK (retry_count <= max_retries)
+            ) STRICT;
+            INSERT INTO operations_0016 (
+                operation_id, kind, vm_id, volume_id, request_fingerprint, request_json,
+                result_json, error_json, status, retry_count, max_retries, accepted_at,
+                completed_at, active_attempt_token, completed_attempt_token, requested_by,
+                external_operation_id, request_unix_ms, legacy_generation
+            )
+            SELECT
+                operation_id, kind, vm_id, volume_id, request_fingerprint, request_json,
+                result_json, error_json, status, retry_count, max_retries, accepted_at,
+                completed_at, active_attempt_token, completed_attempt_token, requested_by,
+                external_operation_id, request_unix_ms, legacy_generation
+            FROM operations
+            ORDER BY rowid;
+            DROP TABLE operations;
+            ALTER TABLE operations_0016 RENAME TO operations;
+            CREATE INDEX operations_vm_id_idx ON operations(vm_id);
+            CREATE INDEX operations_volume_id_idx ON operations(volume_id);
+            CREATE INDEX operations_recovery_idx ON operations(status, accepted_at, operation_id);
+            CREATE INDEX operations_listing_idx ON operations(accepted_at, operation_id);
+            CREATE INDEX operations_volume_recovery_idx
+            ON operations(volume_id, status, accepted_at, operation_id);
+
+            DELETE FROM schema_migrations WHERE version >= 17;
+            PRAGMA user_version = 16;
+            "#,
+        )
+        .unwrap();
+        let fingerprint = schema_fingerprint(&tx).unwrap();
+        tx.execute(
+            "UPDATE schema_migrations SET schema_fingerprint=?1 WHERE version=16",
             params![fingerprint],
         )
         .unwrap();
@@ -16297,6 +16520,258 @@ mod tests {
         assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
         assert!(record.active);
         assert!(record.terminal_at.is_none());
+    }
+
+    #[test]
+    fn migration_0017_upgrades_populated_0016_schema_preserving_rows_and_network_uniqueness() {
+        let (_dir, path, mut store, recovery_id) = running_recovery_store("op-recovery-0017");
+        store
+            .record_recovery_assessment(
+                &recovery_id,
+                "attempt-recovery",
+                0,
+                RecoveryClassification::AmbiguousPreserve,
+                RecoveryDisposition::Quarantined,
+                &serde_json::json!({"proof": "0017-upgrade"}),
+            )
+            .unwrap();
+        let metadata = migration_metadata(None);
+        let migration_request = serde_json::json!({"migration": "m-0017"});
+        accept_source_migration(
+            &mut store,
+            "m-0017",
+            "vm-1",
+            "migration:m-0017:source",
+            "key-0017",
+            &migration_request,
+            2,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        accept_cancel_migration(
+            &mut store,
+            "m-0017",
+            "vm-1",
+            MigrationRole::Source,
+            "key-0017-cancel",
+            &serde_json::json!({"cancel": "m-0017"}),
+            2,
+            3,
+            4,
+        )
+        .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO operation_steps (operation_id,step_index,name,status,attempt_count) \
+                 VALUES ('migration:m-0017:source',0,'prepare','pending',0)",
+                [],
+            )
+            .unwrap();
+
+        let snapshot = |conn: &Connection| -> Vec<(String, Vec<Vec<String>>)> {
+            let mut tables = Vec::new();
+            for (label, sql) in [
+                (
+                    "attachments",
+                    "SELECT attachment_id || '|' || vm_id || '|' || kind || '|' || provider_ref || '|' || requested_state || '|' || observed_state || '|' || resource_version FROM attachments ORDER BY vm_id, attachment_id",
+                ),
+                (
+                    "operations",
+                    "SELECT operation_id || '|' || kind || '|' || coalesce(vm_id,'') || '|' || coalesce(volume_id,'') || '|' || request_fingerprint || '|' || request_json || '|' || status || '|' || retry_count || '|' || max_retries FROM operations ORDER BY rowid",
+                ),
+                (
+                    "operation_steps",
+                    "SELECT operation_id || '|' || step_index || '|' || name || '|' || status FROM operation_steps ORDER BY operation_id, step_index",
+                ),
+                (
+                    "idempotency_keys",
+                    "SELECT scope || '|' || idempotency_key || '|' || operation_id FROM idempotency_keys ORDER BY scope, idempotency_key",
+                ),
+                (
+                    "operation_recovery_assessments",
+                    "SELECT operation_id || '|' || revision || '|' || active_attempt_token || '|' || classification || '|' || disposition || '|' || evidence_fingerprint FROM operation_recovery_assessments ORDER BY operation_id, revision",
+                ),
+                (
+                    "migration_records",
+                    "SELECT migration_id || '|' || role || '|' || operation_id || '|' || local_phase FROM migration_records ORDER BY migration_id, role",
+                ),
+                (
+                    "migration_cancellations",
+                    "SELECT operation_id || '|' || migration_id || '|' || target_role || '|' || target_operation_id FROM migration_cancellations ORDER BY operation_id",
+                ),
+                (
+                    "events",
+                    "SELECT sequence || '|' || coalesce(operation_id,'') || '|' || coalesce(vm_id,'') || '|' || kind FROM events ORDER BY sequence",
+                ),
+            ] {
+                let mut statement = conn.prepare(sql).unwrap();
+                let rows = statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .unwrap();
+                tables.push((label.to_string(), rows.into_iter().map(|value| vec![value]).collect()));
+            }
+            tables
+        };
+        let before = snapshot(&store.conn);
+        assert_eq!(
+            before[0].1.len(),
+            2,
+            "network + storage attachment rows exist"
+        );
+        assert_eq!(
+            before[1].1.len(),
+            3,
+            "recovery + migrate + cancel operations exist"
+        );
+        assert_eq!(before[2].1.len(), 1, "operation step exists");
+        assert!(before[3].1.len() >= 3, "idempotency mappings exist");
+        assert_eq!(before[4].1.len(), 1, "recovery assessment exists");
+        assert_eq!(before[5].1.len(), 1, "migration record exists");
+        assert_eq!(before[6].1.len(), 1, "migration cancellation exists");
+        assert!(
+            before[7]
+                .1
+                .iter()
+                .any(|row| row[0].contains("migration:m-0017:source")),
+            "events reference preserved operations"
+        );
+        drop(store);
+        rewind_to_version_sixteen(&path);
+
+        // The rewind really restores the 0016 uniqueness rule.
+        {
+            let conn = Connection::open(&path).unwrap();
+            configure(&conn).unwrap();
+            let rejected = conn.execute(
+                "INSERT INTO attachments (attachment_id,vm_id,kind,provider_ref,requested_state,observed_state,resource_version) VALUES ('nic-dup-0016','vm-1','network','network-1','attached','unknown',2)",
+                [],
+            );
+            assert!(
+                rejected.is_err(),
+                "0016 predecessor must reject duplicate network provider_ref"
+            );
+        }
+
+        let upgraded = CoreStore::open_existing(&path)
+            .expect("populated 0016 store must upgrade to migration 0017");
+        let user_version: i64 = upgraded
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, MIGRATIONS.last().unwrap().version);
+        let ledger_17: i64 = upgraded
+            .conn
+            .query_row(
+                "SELECT count(*) FROM schema_migrations WHERE version=17",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(ledger_17, 1);
+        assert_eq!(
+            snapshot(&upgraded.conn),
+            before,
+            "migration 0017 must preserve attachments, operations, children, events, and row order"
+        );
+
+        for index in [
+            "attachments_vm_kind_idx",
+            "attachments_storage_provider_ref_idx",
+            "operations_vm_id_idx",
+            "operations_volume_id_idx",
+            "operations_recovery_idx",
+            "operations_listing_idx",
+            "operations_volume_recovery_idx",
+        ] {
+            let found: i64 = upgraded
+                .conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                    [index],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, 1, "index {index} must exist after 0017");
+        }
+
+        // Multiple network attachments on one network are now allowed.
+        upgraded
+            .conn
+            .execute(
+                "INSERT INTO attachments (attachment_id,vm_id,kind,provider_ref,requested_state,observed_state,resource_version) VALUES ('nic-dup-0017','vm-1','network','network-1','attached','unknown',2)",
+                [],
+            )
+            .expect("0017 must remove the network provider_ref uniqueness constraint");
+        // Storage provider_ref uniqueness remains enforced by the partial index.
+        let duplicate_storage = upgraded.conn.execute(
+            "INSERT INTO attachments (attachment_id,vm_id,kind,provider_ref,requested_state,observed_state,resource_version) VALUES ('disk-dup-0017','vm-1','storage','volume-1','attached','unknown',2)",
+            [],
+        );
+        assert!(
+            duplicate_storage.is_err(),
+            "storage provider_ref partial unique index must reject duplicates"
+        );
+        upgraded
+            .conn
+            .execute(
+                "DELETE FROM attachments WHERE vm_id='vm-1' AND attachment_id='nic-dup-0017'",
+                [],
+            )
+            .unwrap();
+
+        // Operation kind CHECK accepts every network kind and rejects unknown
+        // or volume-subject misuse.
+        for (op_id, kind) in [
+            ("op-0017-attach-network", "attach_network"),
+            ("op-0017-detach-network", "detach_network"),
+            ("op-0017-replace-network", "replace_network_attachment"),
+        ] {
+            upgraded
+                .conn
+                .execute(
+                    "INSERT INTO operations (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,status,retry_count,max_retries) VALUES (?1,?2,'vm-1',NULL,'fp','{}','accepted',0,0)",
+                    params![op_id, kind],
+                )
+                .unwrap_or_else(|error| panic!("0017 must accept kind {kind}: {error}"));
+            upgraded
+                .conn
+                .execute("DELETE FROM operations WHERE operation_id=?1", [op_id])
+                .unwrap();
+        }
+        assert!(
+            upgraded
+                .conn
+                .execute(
+                    "INSERT INTO operations (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,status,retry_count,max_retries) VALUES ('op-0017-unknown','not_a_kind','vm-1',NULL,'fp','{}','accepted',0,0)",
+                    [],
+                )
+                .is_err(),
+            "unknown operation kind must remain rejected"
+        );
+        assert!(
+            upgraded
+                .conn
+                .execute(
+                    "INSERT INTO operations (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,status,retry_count,max_retries) VALUES ('op-0017-replace-volume','replace_network_attachment',NULL,'vol-1','fp','{}','accepted',0,0)",
+                    [],
+                )
+                .is_err(),
+            "replace_network_attachment remains a VM-subject operation"
+        );
+        let fk_violations: i64 = upgraded
+            .conn
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(fk_violations, 0, "0017 upgrade must preserve foreign keys");
+        drop(upgraded);
+        CoreStore::open_existing(&path).expect("upgraded authority must validate and reopen");
     }
 
     #[test]

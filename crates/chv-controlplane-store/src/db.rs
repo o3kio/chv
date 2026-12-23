@@ -204,11 +204,19 @@ async fn has_pending_migrations(
     pool: &StorePool,
     migrator: &sqlx::migrate::Migrator,
 ) -> Result<bool, sqlx::Error> {
-    let applied: Vec<i64> =
+    let migrations_table_exists: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master \
+         WHERE type = 'table' AND name = '_sqlx_migrations'",
+    )
+    .fetch_one(pool)
+    .await?;
+    let applied: Vec<i64> = if migrations_table_exists == 0 {
+        Vec::new()
+    } else {
         sqlx::query_scalar::<sqlx::Sqlite, i64>("SELECT version FROM _sqlx_migrations")
             .fetch_all(pool)
-            .await
-            .unwrap_or_default();
+            .await?
+    };
 
     let applied_set: HashSet<i64> = applied.into_iter().collect();
 
@@ -402,7 +410,129 @@ pub async fn run_migrations(
         }
     }
 
-    migrator.run(pool).await?;
+    preflight_0105_vm_nic_addressing_unique(pool).await?;
+    #[cfg(test)]
+    if POST_PREFLIGHT_DUPLICATE_INJECTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        sqlx::query(
+            "INSERT INTO vm_nic_desired_state \
+             (nic_id, vm_id, network_id, mac_address, ip_address) \
+             VALUES ('nic-race', 'vm-dup', 'net-a', '02:00:00:00:00:21', '10.0.0.21')",
+        )
+        .execute(pool)
+        .await?;
+    }
+    match migrator.run(pool).await {
+        Ok(()) => Ok(()),
+        Err(migration_error) => {
+            // A concurrent writer may insert a conflicting NIC row after the
+            // preflight scan and before the unique-index migration commits.
+            // Re-run the diagnostic scan so the operator still receives the
+            // actionable conflict report instead of a generic SQLite
+            // constraint error; the failed migration transaction leaves the
+            // database at its pre-0105 schema and version.
+            match preflight_0105_vm_nic_addressing_unique(pool).await {
+                Err(StoreError::InvalidConfiguration { reason }) => {
+                    Err(StoreError::InvalidConfiguration {
+                        reason: format!(
+                            "{reason} (the migration attempt failed with: {migration_error})"
+                        ),
+                    })
+                }
+                Err(other) => Err(other),
+                Ok(()) => Err(StoreError::Migration(migration_error)),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) static POST_PREFLIGHT_DUPLICATE_INJECTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+async fn sqlite_table_exists(pool: &StorePool, table: &str) -> Result<bool, StoreError> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master \
+         WHERE type = 'table' AND name = ?",
+    )
+    .bind(table)
+    .fetch_one(pool)
+    .await?;
+    Ok(count > 0)
+}
+
+/// Fail-closed preflight for `0105_vm_nic_addressing_unique`.
+///
+/// `CREATE UNIQUE INDEX` aborts with a generic SQLite constraint error when a
+/// pre-0105 database already contains duplicate per-VM NIC MACs or duplicate
+/// same-network IPs. Scan before applying the migration so operators receive
+/// an actionable diagnostic naming the conflicting VM/network/columns/NIC rows,
+/// and so the database stays untouched at its pre-0105 schema instead of being
+/// left with a partial migration attempt. Rows are never deleted or rewritten
+/// automatically.
+async fn preflight_0105_vm_nic_addressing_unique(pool: &StorePool) -> Result<(), StoreError> {
+    if sqlite_table_exists(pool, "_sqlx_migrations").await? {
+        let applied: Option<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE version = 105")
+                .fetch_optional(pool)
+                .await?;
+        if applied.is_some() {
+            return Ok(());
+        }
+    }
+    if !sqlite_table_exists(pool, "vm_nic_desired_state").await? {
+        return Ok(());
+    }
+
+    let mut conflicts = Vec::new();
+    let duplicate_macs = sqlx::query(
+        "SELECT vm_id, lower(trim(mac_address)) AS normalized_mac, \
+                group_concat(nic_id, ', ') AS nic_ids \
+         FROM vm_nic_desired_state \
+         WHERE mac_address IS NOT NULL AND trim(mac_address) <> '' \
+         GROUP BY vm_id, lower(trim(mac_address)) \
+         HAVING COUNT(*) > 1 \
+         ORDER BY vm_id, normalized_mac",
+    )
+    .fetch_all(pool)
+    .await?;
+    for row in duplicate_macs {
+        let vm_id: String = row.try_get("vm_id")?;
+        let normalized_mac: String = row.try_get("normalized_mac")?;
+        let nic_ids: String = row.try_get("nic_ids")?;
+        conflicts.push(format!(
+            "duplicate MAC column mac_address on vm_id '{vm_id}' normalized_mac '{normalized_mac}' (nic_ids: {nic_ids})"
+        ));
+    }
+
+    let duplicate_ips = sqlx::query(
+        "SELECT vm_id, network_id, trim(ip_address) AS normalized_ip, \
+                group_concat(nic_id, ', ') AS nic_ids \
+         FROM vm_nic_desired_state \
+         WHERE ip_address IS NOT NULL AND trim(ip_address) <> '' \
+         GROUP BY vm_id, network_id, trim(ip_address) \
+         HAVING COUNT(*) > 1 \
+         ORDER BY vm_id, network_id, normalized_ip",
+    )
+    .fetch_all(pool)
+    .await?;
+    for row in duplicate_ips {
+        let vm_id: String = row.try_get("vm_id")?;
+        let network_id: String = row.try_get("network_id")?;
+        let normalized_ip: String = row.try_get("normalized_ip")?;
+        let nic_ids: String = row.try_get("nic_ids")?;
+        conflicts.push(format!(
+            "duplicate IP column ip_address on vm_id '{vm_id}' network_id '{network_id}' normalized_ip '{normalized_ip}' (nic_ids: {nic_ids})"
+        ));
+    }
+
+    if !conflicts.is_empty() {
+        return Err(StoreError::InvalidConfiguration {
+            reason: format!(
+                "cannot apply migration 0105_vm_nic_addressing_unique: vm_nic_desired_state contains addressing rows that violate the new per-VM MAC and same-network IP uniqueness indexes; no rows were modified and the database remains at its pre-0105 state. Conflicting rows: {}. Resolve or remove the conflicting NIC rows and restart so the migration can run.",
+                conflicts.join("; ")
+            ),
+        });
+    }
     Ok(())
 }
 

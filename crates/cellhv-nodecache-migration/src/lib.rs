@@ -6,9 +6,9 @@
 
 use cellhv_core_operations::{MigrationDisposition, OperationService, OperationServiceError};
 use cellhv_core_types::{
-    BootSpec, ComputeSpec, HostId, HostIdentity, NetworkAttachmentRef, ObservedPowerState,
-    RequestedPowerState, ResourceVersion, StorageAttachmentRef, VmDefinition, VmId,
-    VsockDeviceSpec,
+    BootSpec, ComputeSpec, HostId, HostIdentity, NetworkAttachmentL2, NetworkAttachmentRef,
+    ObservedPowerState, RequestedPowerState, ResourceVersion, StorageAttachmentRef, VmDefinition,
+    VmId, VsockDeviceSpec,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -299,16 +299,32 @@ fn convert_vm(
                     gateway: nic.gateway,
                 })
             };
+        let attachment_id = nic
+            .attachment_id
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| legacy_network_attachment_id(id, &nic.network_id));
+        let l2 = NetworkAttachmentL2 {
+            vlan_id: nic.vlan_id,
+            uplink_iface: nic.uplink_iface,
+            l2_segment_id: nic.l2_segment_id,
+            mtu: nic.mtu,
+            dhcp_mode: nic.dhcp_mode,
+            migratable: nic.migratable.unwrap_or(false),
+            role: nic.role,
+        }
+        .normalize();
         networks.push(NetworkAttachmentRef {
-            attachment_id: legacy_network_attachment_id(id, &nic.network_id),
+            attachment_id,
             network_ref: nic.network_id,
             mac_address: Some(nic.mac_address),
             addressing,
-            // Legacy nodecache entries carry no policy snapshot —
-            // attach-time policy application (#355) applies only to specs
-            // dispatched after the field existed.
-            firewall_policy_json: None,
-            l2: None,
+            // Pre-B1 nodecache entries carry no policy snapshot; specs
+            // projected by a Core-managed agent preserve the snapshot so a
+            // rebuild/re-import round trip is lossless.
+            firewall_policy_json: nic
+                .firewall_policy_json
+                .filter(|value| !value.trim().is_empty()),
+            l2,
         });
     }
     validate_attachment_projection(id, &storage, &networks, observed)?;
@@ -391,25 +407,17 @@ fn validate_attachment_projection(
     }
     let expected_nics = networks
         .iter()
-        .map(|item| item.network_ref.as_str())
+        .map(|item| (item.attachment_id.as_str(), item.network_ref.as_str()))
         .collect::<BTreeSet<_>>();
     let actual_nics = observed
         .nics
         .iter()
-        .map(|item| item.network_id.as_str())
+        .map(|item| (item.nic_id.as_str(), item.network_id.as_str()))
         .collect::<BTreeSet<_>>();
     if expected_nics != actual_nics {
         return Err(malformed(&format!(
             "VM {id} observed network attachments disagree with its spec"
         )));
-    }
-    for nic in &observed.nics {
-        if nic.nic_id != legacy_network_attachment_id(id, &nic.network_id) {
-            return Err(malformed(&format!(
-                "VM {id} observed NIC {} has a non-deterministic identity",
-                nic.nic_id
-            )));
-        }
     }
     Ok(())
 }
@@ -734,6 +742,11 @@ struct LegacyNfs {
 #[serde(deny_unknown_fields)]
 struct LegacyNic {
     network_id: String,
+    /// B1 (#1201): explicit Core attachment id preserved by a Core-managed
+    /// agent's projected `VmSpec.nics`. Absent keeps the legacy derived
+    /// `{vm_id}-{network_id}` identity.
+    #[serde(default)]
+    attachment_id: Option<String>,
     mac_address: String,
     ip_address: String,
     #[serde(default)]
@@ -742,6 +755,22 @@ struct LegacyNic {
     cidr: String,
     #[serde(default)]
     gateway: String,
+    #[serde(default)]
+    firewall_policy_json: Option<String>,
+    #[serde(default)]
+    vlan_id: Option<u32>,
+    #[serde(default)]
+    uplink_iface: Option<String>,
+    #[serde(default)]
+    l2_segment_id: Option<String>,
+    #[serde(default)]
+    mtu: Option<u32>,
+    #[serde(default)]
+    dhcp_mode: Option<String>,
+    #[serde(default)]
+    migratable: Option<bool>,
+    #[serde(default)]
+    role: Option<String>,
 }
 
 #[cfg(test)]

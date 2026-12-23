@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 cellhv-core-store = { path = "../cellhv-core-store" }
 cellhv-core-types = { path = "../cellhv-core-types" }
+chv-common = { path = "../chv-common" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
