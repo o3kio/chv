@@ -5694,9 +5694,10 @@ fn enforce_request_metadata_invariants(
 
 /// Derive the authoritative `UpdateVm` execution effect inside the
 /// acceptance transaction, before the desired definition overwrites the VM
-/// row. Compute-only, metadata-only, and combined updates all keep the
-/// existing `UpdateVm` journal kind; only an unchanged compute with changed
-/// operator metadata is classified `metadata_only`.
+/// row. Compute-only, metadata-only, combined, and complete no-op updates all
+/// keep the existing `UpdateVm` journal kind. Every compute-unchanged update
+/// (metadata changed or not) is classified `metadata_only`; only an actual
+/// compute change takes the compute-execution path.
 fn derive_update_vm_effect(
     conn: &Connection,
     request: &AcceptOperation<'_>,
@@ -5719,13 +5720,10 @@ fn derive_update_vm_effect(
         })?;
     let current: VmDefinition = serde_json::from_str(&current_json)?;
     let compute_changed = desired.compute != current.compute;
-    let metadata_changed = desired.display_name != current.display_name
-        || desired.description != current.description
-        || desired.labels != current.labels;
-    Ok(Some(if !compute_changed && metadata_changed {
-        UpdateVmEffect::MetadataOnly
-    } else {
+    Ok(Some(if compute_changed {
         UpdateVmEffect::ComputeChanged
+    } else {
+        UpdateVmEffect::MetadataOnly
     }))
 }
 
@@ -9308,6 +9306,47 @@ mod tests {
         );
         drop(reopened);
         drop(directory);
+    }
+
+    #[test]
+    fn update_vm_unchanged_metadata_and_compute_is_metadata_only() {
+        let (_directory, _path, mut store) = new_store();
+        let original = vm("vm-1", 1);
+        store.create_vm(&original).unwrap();
+
+        // Complete no-op: neither compute nor operator metadata differs from
+        // the stored definition. It must still classify as metadata_only so
+        // runtime convergence never touches the VMM/adapter.
+        let mut unchanged = original.clone();
+        unchanged.resource_version = version(2);
+        let request = serde_json::json!({
+            "command": {"update_vm": {"definition": unchanged}},
+            "expected_vm_version": 1,
+        });
+        let accepted = accept_update_vm(
+            &mut store,
+            &unchanged,
+            &request,
+            "op-noop-update",
+            "noop-update-key",
+            1,
+        )
+        .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        let entry = store
+            .operation_entry(&OperationId::new("op-noop-update").unwrap())
+            .unwrap();
+        assert_eq!(entry.update_vm_effect, Some(UpdateVmEffect::MetadataOnly));
+        let event_payload: String = store
+            .conn
+            .query_row(
+                "SELECT payload_json FROM events WHERE operation_id='op-noop-update' AND kind='operation.update_vm_effect'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(event_payload, r#"{"effect":"metadata_only"}"#);
+        assert_eq!(store.get_vm(&original.id).unwrap(), unchanged);
     }
 
     #[test]

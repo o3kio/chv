@@ -65,9 +65,12 @@ optional operator metadata (`display_name`, `description`, `labels`). Core
 acceptance derives the authoritative effect from the stored definition and
 journals `MetadataOnly`/`ComputeChanged` in an operation-scoped `events` row
 outside `operation.request` (legacy rows without classification fall back to
-the compute path; malformed/inconsistent rows fail closed). Metadata-only
-updates converge without calling `update_vm_compute`, reading `vm.info`,
-writing/removing `vm-config.json`, or tearing down a VMM. Stopped/non-running
+the compute path; malformed/inconsistent rows fail closed). Every
+compute-unchanged update — metadata changed or a complete no-op — is
+`MetadataOnly` (only an actual compute change is `ComputeChanged`);
+compute-unchanged updates converge without calling `update_vm_compute`,
+reading `vm.info`, writing/removing `vm-config.json`, or tearing down a VMM.
+Stopped/non-running
 compute updates atomically persist verified next-boot compute config; running
 VMs already at target converge without a VMM side effect; running VMs needing
 a live compute change fail typed `Unsupported` before any config write or VMM

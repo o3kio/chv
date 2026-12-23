@@ -22737,13 +22737,13 @@ async fn migration_0105_clean_populated_upgrade_preserves_rows_and_enforces_uniq
 
     crate::run_migrations(&pool, None)
         .await
-        .expect("clean populated pre-0105 database must upgrade to 0105");
+        .expect("clean populated pre-0105 database must upgrade through 0106");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        105
+        106
     );
     let indexes: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master \

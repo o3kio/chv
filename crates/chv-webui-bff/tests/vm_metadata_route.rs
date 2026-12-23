@@ -490,3 +490,111 @@ async fn metadata_update_validates_payload_and_cas_without_journaling_on_refusal
     assert_eq!(removed["code"], "NODE_NOT_FOUND");
     assert_eq!(operation_count(&state).await, 0);
 }
+
+#[tokio::test]
+async fn metadata_update_terminal_failure_retires_key_and_mints_fresh_operation() {
+    // #970 mirrored for metadata: every terminal failure status must retire
+    // the deterministic payload key and record a fresh UpdateVmMetadata on
+    // retry instead of replaying accepted:true forever.
+    for status_value in ["Failed", "Rejected", "Cancelled", "Stale", "Conflict"] {
+        let state = build_state().await;
+        let vm_id = format!("a1-{}", status_value.to_ascii_lowercase());
+        seed_vm(&state, &vm_id, "u-operator").await;
+        let token = token_for(&state, "u-operator", "operator");
+        let body = json!({
+            "vm_id": vm_id,
+            "name": format!("Renamed {status_value}"),
+            "description": format!("retry after {status_value}"),
+        });
+
+        let (first_status, first) =
+            post(&state, "/v1/vms/metadata", Some(&token), body.clone()).await;
+        assert_eq!(
+            first_status,
+            StatusCode::OK,
+            "{status_value} first: {first}"
+        );
+        assert_eq!(first["accepted"], true);
+        let first_task = first["task_id"].as_str().expect("task_id").to_string();
+        let first_generation: i64 =
+            sqlx::query_scalar("SELECT desired_generation FROM operations WHERE operation_id = ?")
+                .bind(&first_task)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+
+        sqlx::query(
+            "UPDATE operations SET status = ?, \
+             completed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE operation_id = ?",
+        )
+        .bind(status_value)
+        .bind(&first_task)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+        let (retry_status, retry) =
+            post(&state, "/v1/vms/metadata", Some(&token), body.clone()).await;
+        assert_eq!(
+            retry_status,
+            StatusCode::OK,
+            "{status_value} retry: {retry}"
+        );
+        assert_eq!(retry["accepted"], true);
+        let second_task = retry["task_id"].as_str().expect("task_id").to_string();
+        assert_ne!(
+            second_task, first_task,
+            "{status_value}: terminal failure must be retried as a fresh operation"
+        );
+        assert_eq!(
+            retry["retried_after"].as_str(),
+            Some(first_task.as_str()),
+            "{status_value}: response must disclose the superseded operation: {retry}"
+        );
+        assert!(
+            retry.get("recorded_status").is_none(),
+            "{status_value}: fresh operation is not a replay: {retry}"
+        );
+
+        let (old_status, old_key): (String, String) =
+            sqlx::query_as("SELECT status, idempotency_key FROM operations WHERE operation_id = ?")
+                .bind(&first_task)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(old_status, status_value, "failed row stays as history");
+        assert!(
+            old_key.ends_with(&format!(":superseded:{first_task}")),
+            "{status_value}: failed row must leave the live key, got {old_key}"
+        );
+
+        let (new_status, new_key, second_generation): (String, String, i64) = sqlx::query_as(
+            "SELECT status, idempotency_key, desired_generation \
+                 FROM operations WHERE operation_id = ?",
+        )
+        .bind(&second_task)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(new_status, "Accepted");
+        assert!(new_key.starts_with("update-vm-metadata-"));
+        assert_ne!(new_key, old_key);
+        assert!(
+            second_generation > first_generation,
+            "{status_value}: retry generation {second_generation} must exceed {first_generation}"
+        );
+        assert_eq!(operation_count(&state).await, 2);
+
+        // The fresh operation is live: another identical retry replays it
+        // rather than minting a third row.
+        let (replay_status, replay) = post(&state, "/v1/vms/metadata", Some(&token), body).await;
+        assert_eq!(
+            replay_status,
+            StatusCode::OK,
+            "{status_value} replay: {replay}"
+        );
+        assert_eq!(replay["task_id"], second_task.as_str());
+        assert_eq!(replay["recorded_status"], "Accepted");
+        assert_eq!(operation_count(&state).await, 2);
+    }
+}

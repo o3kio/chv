@@ -24,6 +24,10 @@ describe('vm metadata validation and payloads', () => {
 		expect(validateVmDescription('')).toBeNull();
 		expect(validateVmDescription('a'.repeat(1025))).toBeTruthy();
 		expect(validateVmDescription('line one\nline two')).toBeTruthy();
+		// Core rejects every char::is_control character, including the C1 range.
+		expect(validateVmDescription('C1\u0080control')).toBeTruthy();
+		expect(validateVmDescription('C1\u0085control')).toBeTruthy();
+		expect(validateVmDescription('C1\u009fcontrol')).toBeTruthy();
 	});
 
 	it('parses label rows, skips fully blank rows, and rejects malformed keys or duplicates', () => {

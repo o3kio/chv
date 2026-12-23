@@ -854,7 +854,7 @@ or not at all:
 | `POST /v1/vms/create` | `vm.create` | the existing transaction now also enqueues. It already carries the VM, boot volume, `vm_desired_state`, `operations`, and `vm_nic_desired_state` rows (the NIC row is written unconditionally; `network_id` defaults to `default`), plus the `networks`/`network_desired_state` writes that path performs |
 | `POST /v1/vms/delete` | `vm.delete` | the existing delete/tombstone transaction now also enqueues (nic-row removal, tombstone, and operation stay in it; volume detach/retain happens later, in the orchestrator's succeeded-delete completion transaction) |
 | `POST /v1/vms/resize` | `vm.resize` | the existing desired-state + operation transaction now also enqueues |
-| `POST /v1/vms/metadata` | `vm.update_metadata` | the #1202 metadata projection + desired-generation + `UpdateVmMetadata` operation transaction enqueues the audit evidence in the same commit (idempotent replay returns the recorded operation without a second row) |
+| `POST /v1/vms/metadata` | `vm.update_metadata` | the #1202 metadata projection + desired-generation + `UpdateVmMetadata` operation transaction enqueues the audit evidence in the same commit (idempotent replay returns the recorded live/succeeded operation without a second row; a terminal-failure retry retires the old key and commits a fresh operation and audit row) |
 | `POST /v1/volumes/create` | `volume.create` | the existing volume + desired-state + operation transaction now also enqueues |
 | `POST /v1/volumes/delete` | `volume.delete` | the existing delete/tombstone transaction now also enqueues (the DP6 in-transaction gate included) |
 

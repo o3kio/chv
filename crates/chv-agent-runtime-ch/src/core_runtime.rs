@@ -4561,10 +4561,11 @@ impl CloudHypervisorCoreRuntime {
     /// Apply a desired-definition update.
     ///
     /// When Core acceptance classified the update as `MetadataOnly` (compute
-    /// unchanged, operator metadata changed), convergence is journal-only:
-    /// no adapter/VMM call, no `vm.info` read, no `vm-config.json` write and
-    /// no VMM teardown. Legacy journals that omit the classification fall
-    /// back to the existing compute-update path below.
+    /// unchanged; metadata may have changed or the update may be a complete
+    /// no-op), convergence is journal-only: no adapter/VMM call, no `vm.info`
+    /// read, no `vm-config.json` write and no VMM teardown. Legacy journals
+    /// that omit the classification fall back to the existing compute-update
+    /// path below.
     ///
     /// For compute changes the adapter owns the per-VM lifecycle lock across
     /// inspection, persisted next-boot config convergence, and any VMM side
@@ -4598,7 +4599,7 @@ impl CloudHypervisorCoreRuntime {
             info!(
                 vm_id,
                 operation_id = op_id,
-                "vm metadata update converged without VMM or adapter effect"
+                "compute-unchanged vm update converged without VMM or adapter effect"
             );
             return Ok(None);
         }

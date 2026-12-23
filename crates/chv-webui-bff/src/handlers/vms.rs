@@ -2364,21 +2364,64 @@ pub async fn update_vm_metadata(
 
     require_vm_owner(&mut tx, &vm_id, &claims.sub, claims.role == "admin").await?;
 
-    if let Some(recorded) =
+    let retried_after = if let Some(recorded) =
         crate::handlers::operations::find_recorded_operation(&mut tx, &idempotency_key).await?
     {
-        tx.rollback()
-            .await
-            .map_err(|e| BffError::Internal(format!("failed to roll back replay: {e}")))?;
-        return Ok(Json(json!({
-            "accepted": true,
-            "task_id": recorded.operation_id,
-            "vm_id": vm_id,
-            "recorded_status": recorded.status,
-            "summary": summary,
-            "next_refresh_path": format!("/api/v1/tasks/{}", recorded.operation_id),
-        })));
-    }
+        if !crate::handlers::operations::is_terminal_failure(&recorded.status) {
+            tracing::info!(
+                %vm_id,
+                operation_id = %recorded.operation_id,
+                status = %recorded.status,
+                "update_vm_metadata: idempotent retry of a recorded update; replaying original outcome"
+            );
+            tx.rollback()
+                .await
+                .map_err(|e| BffError::Internal(format!("failed to roll back replay: {e}")))?;
+            return Ok(Json(json!({
+                "accepted": true,
+                "task_id": recorded.operation_id,
+                "vm_id": vm_id,
+                "recorded_status": recorded.status,
+                "summary": summary,
+                "next_refresh_path": format!("/api/v1/tasks/{}", recorded.operation_id),
+            })));
+        }
+
+        // #970: a terminal failure is not a replayable success. Retire the
+        // deterministic key (the failed row stays as history under a derived
+        // key) so this retry records a fresh UpdateVmMetadata and the
+        // operator is not trapped in `accepted: true` forever.
+        sqlx::query(
+            r#"
+            UPDATE operations
+            SET idempotency_key = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+            WHERE operation_id = ? AND idempotency_key = ?
+            "#,
+        )
+        .bind(format!(
+            "{idempotency_key}:superseded:{}",
+            recorded.operation_id
+        ))
+        .bind(&recorded.operation_id)
+        .bind(&idempotency_key)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            BffError::Internal(format!(
+                "failed to retire terminal metadata operation {}: {e}",
+                recorded.operation_id
+            ))
+        })?;
+        tracing::warn!(
+            %vm_id,
+            operation_id = %recorded.operation_id,
+            status = %recorded.status,
+            "update_vm_metadata: recorded update failed terminally; retiring it and retrying with a fresh operation"
+        );
+        Some(recorded.operation_id)
+    } else {
+        None
+    };
 
     let current: (Option<i64>, Option<String>) = sqlx::query_as(
         r#"
@@ -2457,7 +2500,15 @@ pub async fn update_vm_metadata(
     .await
     .map_err(|e| BffError::Internal(format!("failed to update vm desired generation: {e}")))?;
 
-    let operation_id = correlation_id.unwrap_or_else(chv_common::gen_resource_id);
+    // A terminal-failure retry always mints a fresh operation id. The
+    // retired row keeps its primary key, so reusing a caller-supplied
+    // correlation id across repeated failures would collide (and a caller
+    // may repeat the same header). A first attempt still honors the header.
+    let operation_id = if retried_after.is_some() {
+        chv_common::gen_resource_id()
+    } else {
+        correlation_id.unwrap_or_else(chv_common::gen_resource_id)
+    };
     let insert_operation = sqlx::query(
         r#"
         INSERT INTO operations (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, requested_by, desired_generation, requested_at, created_at, updated_at)
@@ -2484,13 +2535,17 @@ pub async fn update_vm_metadata(
 
     state.cache.invalidate("vms:").await;
     state.cache.invalidate("overview").await;
-    Ok(Json(json!({
+    let mut response = json!({
         "accepted": true,
         "task_id": operation_id,
         "vm_id": vm_id,
         "summary": summary,
         "next_refresh_path": format!("/api/v1/tasks/{}", operation_id),
-    })))
+    });
+    if let Some(previous) = retried_after {
+        response["retried_after"] = json!(previous);
+    }
+    Ok(Json(response))
 }
 
 /// #1001: the resize response's `summary`, naming only the dimensions the

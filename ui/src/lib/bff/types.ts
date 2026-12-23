@@ -923,6 +923,7 @@ export type UpdateVmMetadataResponse = {
 	summary: string;
 	next_refresh_path?: string;
 	recorded_status?: string | null;
+	retried_after?: string;
 };
 
 export type DeleteImageRequest = {

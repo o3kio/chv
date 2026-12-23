@@ -4189,10 +4189,31 @@ mod tests {
             Some(cellhv_core_types::UpdateVmEffect::ComputeChanged)
         );
 
+        // A complete no-op (compute and metadata both unchanged) is also
+        // metadata-only: runtime convergence must not touch the VMM/adapter.
+        let current = service.vm(&VmId::new("a").unwrap()).unwrap();
+        let mut noop = current.clone();
+        noop.resource_version = version(5);
+        service
+            .submit(submission(
+                MutationCommand::UpdateVm { definition: noop },
+                "update-noop",
+                "update-noop",
+                4,
+            ))
+            .unwrap();
+        assert_eq!(
+            service
+                .operation(&OperationId::new("update-noop").unwrap())
+                .unwrap()
+                .update_vm_effect,
+            Some(cellhv_core_types::UpdateVmEffect::MetadataOnly)
+        );
+
         // A compute-only update remains on the existing compute path.
         let current = service.vm(&VmId::new("a").unwrap()).unwrap();
         let mut compute_only = current.clone();
-        compute_only.resource_version = version(5);
+        compute_only.resource_version = version(6);
         compute_only.compute = ComputeSpec::new(2, 2048).unwrap();
         service
             .submit(submission(
@@ -4201,7 +4222,7 @@ mod tests {
                 },
                 "update-compute",
                 "update-compute",
-                4,
+                5,
             ))
             .unwrap();
         assert_eq!(

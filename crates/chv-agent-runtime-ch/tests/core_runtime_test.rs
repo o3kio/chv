@@ -5008,6 +5008,64 @@ async fn update_vm_metadata_only_skips_adapter_vmm_probe_config_write_and_teardo
 }
 
 #[tokio::test]
+async fn update_vm_noop_metadata_and_compute_skips_adapter_vmm_probe_config_write_and_teardown() {
+    let h = harness(None);
+    let vm_id = "vm-update-noop";
+    // Model a running VM with a persisted next-boot config matching the
+    // desired definition: both compute and metadata are unchanged. Core
+    // classifies this complete no-op as MetadataOnly, so convergence must not
+    // probe vm.info, call update_vm_compute, rewrite/remove vm-config.json, or
+    // tear the VMM down.
+    h.adapter.seed_vm(vm_id, "Running");
+    let vm_dir = h.runtime_dir.join("vms").join(vm_id);
+    std::fs::create_dir_all(&vm_dir).unwrap();
+    let config_path = vm_config_file(&vm_dir);
+    let original_config = r#"{"cpus":1,"memory_bytes":1024}"#;
+    std::fs::write(&config_path, original_config).unwrap();
+    h.adapter.fail_next_vm_info_with(ChvError::Internal {
+        reason: "metadata-only no-op must not call vm_info".to_string(),
+    });
+    h.adapter.fail_next_update_compute_with(ChvError::Internal {
+        reason: "metadata-only no-op must not call update_vm_compute".to_string(),
+    });
+    *h.adapter.fail_delete.lock().unwrap() = true;
+
+    // seed_vm records 1 vCPU / 1024 bytes; update_definition leaves metadata
+    // at its defaults, matching the stored definition exactly.
+    let definition = update_definition(vm_id, 1, 1024);
+    let mut journal = entry(
+        OperationKind::UpdateVm,
+        vm_id,
+        "op-update-noop",
+        envelope(MutationCommand::UpdateVm { definition }),
+    );
+    journal.update_vm_effect = Some(cellhv_core_types::UpdateVmEffect::MetadataOnly);
+    let result = h.runtime.execute(journal).await;
+    assert!(result.is_ok(), "no-op update must converge: {result:?}");
+
+    assert!(h.adapter.update_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.vm_info_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.controller.destroy_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(&config_path).unwrap(),
+        original_config
+    );
+    let vms = h.adapter.vms.lock().unwrap();
+    let config = vms.get(vm_id).expect("vm config");
+    assert_eq!((config.cpus, config.memory_bytes), (1, 1024));
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(vm_id)
+            .map(String::as_str),
+        Some("Running")
+    );
+}
+
+#[tokio::test]
 async fn update_vm_legacy_journal_without_classification_uses_compute_path() {
     let h = harness(None);
     let vm_id = "vm-update-legacy-journal";

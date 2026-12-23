@@ -121,8 +121,9 @@ operation, idempotency mapping, and `operation.accepted` event.
   optional operator metadata (`display_name`, `description`, `labels`; identity,
   boot, attachment topology, cloud-init, hypervisor tuning, and vsock changes
   are refused; attachment topology changes use the dedicated attach/detach
-  commands). Acceptance derives and journals the metadata-only vs
-  compute-changed effect outside `operation.request`.
+  commands). Acceptance journals `metadata_only` for every compute-unchanged
+  update (metadata changed or complete no-op) and `compute_changed` only when
+  compute differs, outside `operation.request`.
 - Start, stop, pause, and resume change only requested power state (start and
   resume set `running`, stop sets `stopped`, pause sets `paused`) and advance
   the resource version. Reboot sets requested state to running while reserving

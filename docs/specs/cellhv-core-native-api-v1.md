@@ -54,12 +54,14 @@ HTTP 202 and the durable operation identity, disposition (`accepted` or
 serde defaults). Every other definition field (immutable identity/name,
 boot, storage/network topology, cloud-init userdata, hypervisor tuning, vsock,
 and requested/observed power state) is immutable for `UpdateVm` and is rejected
-before journaling or persistence. Core acceptance derives whether the change
-is metadata-only or compute-changed and records that classification in an
-operation-scoped journal event outside `operation.request`; legacy rows without
-it fall back to the compute path. Execution is honest about hypervisor
-capability: metadata-only updates converge without touching the VMM, reading
-`vm.info`, or writing/removing `vm-config.json`; a stopped/non-running VM
+before journaling or persistence. Core acceptance derives whether compute
+changed and records that classification in an operation-scoped journal event
+outside `operation.request`: every compute-unchanged update — metadata changed
+or a complete no-op — is `metadata_only`, while an actual compute change is
+`compute_changed`; legacy rows without it fall back to the compute path.
+Execution is honest about hypervisor capability: compute-unchanged
+(`metadata_only`) updates converge without touching the VMM, reading `vm.info`,
+or writing/removing `vm-config.json`; a stopped/non-running VM
 atomically persists the verified target config for its next boot/respawn; a
 running VM already at the target compute converges without a VMM side effect;
 a running VM needing a live compute change fails typed `unsupported` before any

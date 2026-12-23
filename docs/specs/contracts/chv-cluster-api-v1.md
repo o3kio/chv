@@ -179,7 +179,10 @@ or `""` clears it; `labels` is a bounded string map and `null` clears it to
 Malformed payloads are rejected before journaling. Accepted requests answer
 `{accepted, task_id, vm_id, summary, next_refresh_path}` and journal
 `UpdateVmMetadata` with an idempotency key derived from the canonical payload;
-an identical replay returns the recorded operation with `recorded_status`.
+an identical replay of a live/succeeded operation returns the recorded
+operation with `recorded_status`, while a retry after a terminal failure
+retires the key with `:superseded:<operation_id>` and mints a fresh operation
+(disclosed as `retried_after`) instead of replaying `accepted: true`.
 On core-managed nodes CP dispatches the update through generation ≥ 2 desired
 state so Core derives and executes a metadata-only `UpdateVm` without touching
 the VMM, config file, or power state. `POST /v1/vms` accepts `filters.label`
