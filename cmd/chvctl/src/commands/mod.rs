@@ -42,3 +42,18 @@ pub(crate) fn timeout_deadline(timeout_secs: u64) -> Result<Instant, CliError> {
             ))
         })
 }
+
+/// Convert a GiB-valued `--size` flag into bytes, mirroring the BFF's
+/// 1..=64-TiB capacity bound. Shared by `vm disk add` and `volume resize`.
+pub(crate) fn parse_size_gib(size_gib: i64, flag: &str) -> Result<i64, CliError> {
+    const MAX_VOLUME_SIZE_GB: i64 =
+        chv_hypervisor_api::resources::MAX_VOLUME_BYTES / 1024 / 1024 / 1024;
+    if size_gib <= 0 || size_gib > MAX_VOLUME_SIZE_GB {
+        return Err(CliError::Parse(format!(
+            "invalid {flag} {size_gib}: must be between 1 and {MAX_VOLUME_SIZE_GB} GiB (64 TiB)"
+        )));
+    }
+    size_gib
+        .checked_mul(1024 * 1024 * 1024)
+        .ok_or_else(|| CliError::Parse(format!("invalid {flag} {size_gib}: capacity overflows")))
+}

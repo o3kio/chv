@@ -203,7 +203,7 @@ use chvctl::confirmation::Confirmation;
 use chvctl::output::OutputFormat;
 use clap::Parser as _;
 use serde_json::Value;
-use sqlx::sqlite::SqlitePoolOptions;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 // ---------------------------------------------------------------------------
 // Recording mutation-service stub (the BFF test-suite pattern)
@@ -342,10 +342,13 @@ impl MutationService for RecordingMutations {
         &self,
         vm_id: String,
         source: String,
-        _expected_generation: Option<u64>,
+        expected_generation: Option<u64>,
         _requested_by: String,
     ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
         self.record(format!("restore_snapshot:{vm_id}:{source}"));
+        self.record(format!(
+            "restore_snapshot_options:expected_generation={expected_generation:?}"
+        ));
         Ok(vm_response(&vm_id))
     }
     async fn mutate_node(
@@ -399,12 +402,15 @@ impl MutationService for RecordingMutations {
         volume_id: String,
         action: String,
         force: bool,
-        _resize_bytes: Option<u64>,
-        _expected_generation: Option<u64>,
-        _vm_id: Option<String>,
+        resize_bytes: Option<u64>,
+        expected_generation: Option<u64>,
+        vm_id: Option<String>,
         _requested_by: String,
     ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse, BffError> {
         self.record(format!("mutate_volume:{volume_id}:{action}:{force}"));
+        self.record(format!(
+            "mutate_volume_options:resize_bytes={resize_bytes:?}:expected_generation={expected_generation:?}:vm_id={vm_id:?}"
+        ));
         Ok(volume_response(&volume_id))
     }
     async fn snapshot_volume(
@@ -556,6 +562,11 @@ struct Harness {
     /// only the supplied dimension) plus the BFF's answer for exactly that
     /// payload (resolved row, truthful summary).
     resize_exchanges: Arc<Mutex<Vec<(Value, Value)>>>,
+    /// Every request the harness has served as `(method, path, JSON body)`.
+    /// JSON request bodies are parsed; non-JSON requests (GET, multipart)
+    /// carry `Value::Null`. Used by the #1205 C1a rows to pin route, method,
+    /// and exact request body shape for the new chvctl verbs.
+    recorded_requests: Arc<Mutex<Vec<(String, String, Value)>>>,
     /// The per-harness agent runtime dir the `AppState` was built with
     /// (a tempdir — the import handler writes uploaded images there;
     /// the JSON routes never touch it, so only the `vm import` rows
@@ -566,23 +577,30 @@ struct Harness {
 
 impl Harness {
     async fn start() -> Self {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("connect in-memory sqlite");
-        chv_controlplane_store::run_migrations(&pool, None)
-            .await
-            .expect("run migrations");
-
         // A per-harness temp runtime dir (#532, the
         // `csrf_multipart_import.rs` pattern): the vm-import handler
         // writes the uploaded image under `agent_runtime_dir`. The
         // pre-#532 harness hardcoded `/var/lib/chv/agent` — fine for
         // the JSON routes (which never touch the filesystem) but not
-        // creatable/writable on an arbitrary CI runner.
+        // creatable/writable on an arbitrary CI runner. The SQLite file
+        // lives here too: a file-backed DB lets the pool hold more than
+        // one connection, which some BFF handlers require (they hold an
+        // ownership-check connection while querying the pool again).
         let runtime_dir = tempfile::tempdir().expect("agent runtime tempdir");
         let agent_runtime_dir = runtime_dir.path().to_path_buf();
+        let db_path = agent_runtime_dir.join("contract.sqlite");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&db_path)
+                    .create_if_missing(true),
+            )
+            .await
+            .expect("connect sqlite");
+        chv_controlplane_store::run_migrations(&pool, None)
+            .await
+            .expect("run migrations");
 
         let mutations = Arc::new(RecordingMutations::default());
         let state = build_state(pool.clone(), mutations.clone(), agent_runtime_dir.clone());
@@ -608,18 +626,23 @@ impl Harness {
         let recorder = import_requests.clone();
         let resize_exchanges = Arc::new(Mutex::new(Vec::new()));
         let exchanges = resize_exchanges.clone();
+        let recorded_requests = Arc::new(Mutex::new(Vec::new()));
+        let request_log = recorded_requests.clone();
         let app = app.layer(middleware::from_fn(move |req: Request, next: Next| {
             let requests = requests.clone();
             let counter = counter.clone();
             let list_recorder = list_recorder.clone();
             let recorder = recorder.clone();
             let exchanges = exchanges.clone();
+            let request_log = request_log.clone();
             async move {
                 requests.fetch_add(1, Ordering::SeqCst);
-                if req.uri().path() == "/v1/tasks/get" {
+                let method = req.method().as_str().to_string();
+                let path = req.uri().path().to_string();
+                if path == "/v1/tasks/get" {
                     counter.fetch_add(1, Ordering::SeqCst);
                 }
-                if req.uri().path() == "/v1/vms/import" {
+                if path == "/v1/vms/import" {
                     let csrf = req
                         .headers()
                         .get("x-csrf-token")
@@ -632,29 +655,45 @@ impl Harness {
                         .unwrap_or("")
                         .to_string();
                     recorder.lock().unwrap().push((content_type, csrf));
-                }
-                if req.uri().path() == "/v1/vms" && req.method() == axum::http::Method::POST {
-                    let (parts, body) = req.into_parts();
-                    let request_bytes = axum::body::to_bytes(body, 1024 * 1024)
-                        .await
-                        .unwrap_or_default();
-                    let payload = serde_json::from_slice(&request_bytes).unwrap_or(Value::Null);
-                    list_recorder.lock().unwrap().push(payload);
-                    let req = Request::from_parts(parts, axum::body::Body::from(request_bytes));
+                    request_log
+                        .lock()
+                        .unwrap()
+                        .push((method, path, Value::Null));
                     return next.run(req).await;
                 }
-                if req.uri().path() != "/v1/vms/resize" {
+                let is_json = req
+                    .headers()
+                    .get(axum::http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.starts_with("application/json"));
+                if !is_json {
+                    request_log
+                        .lock()
+                        .unwrap()
+                        .push((method, path, Value::Null));
+                    return next.run(req).await;
+                }
+                // Buffer/parse every JSON request body so rows can assert
+                // exact route/method/body shapes, then hand it on unchanged.
+                let (parts, body) = req.into_parts();
+                let request_bytes = axum::body::to_bytes(body, 16 * 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+                let payload = serde_json::from_slice(&request_bytes).unwrap_or(Value::Null);
+                request_log
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), path.clone(), payload.clone()));
+                if path == "/v1/vms" && method == "POST" {
+                    list_recorder.lock().unwrap().push(payload.clone());
+                }
+                let req = Request::from_parts(parts, axum::body::Body::from(request_bytes));
+                if path != "/v1/vms/resize" {
                     return next.run(req).await;
                 }
                 // #1001: buffer the resize payload (to pin the CLI's own wire
                 // shape) and the response it produced (to pin the truthful
                 // summary for that payload), then hand both on unchanged.
-                let (parts, body) = req.into_parts();
-                let request_bytes = axum::body::to_bytes(body, 1024 * 1024)
-                    .await
-                    .unwrap_or_default();
-                let payload = serde_json::from_slice(&request_bytes).unwrap_or(Value::Null);
-                let req = Request::from_parts(parts, axum::body::Body::from(request_bytes));
                 let response = next.run(req).await;
                 let (parts, body) = response.into_parts();
                 let response_bytes = axum::body::to_bytes(body, 1024 * 1024)
@@ -686,9 +725,32 @@ impl Harness {
             vm_list_requests,
             import_requests,
             resize_exchanges,
+            recorded_requests,
             agent_runtime_dir,
             _runtime_dir: runtime_dir,
         }
+    }
+
+    fn recorded_requests(&self) -> Vec<(String, String, Value)> {
+        self.recorded_requests.lock().unwrap().clone()
+    }
+
+    /// Every JSON request body the harness served for `method` + `path`, in
+    /// arrival order.
+    fn request_bodies(&self, method: &str, path: &str) -> Vec<Value> {
+        self.recorded_requests()
+            .into_iter()
+            .filter(|(m, p, _)| m == method && p == path)
+            .map(|(_, _, body)| body)
+            .collect()
+    }
+
+    /// Every `(method, path)` pair the harness served, in arrival order.
+    fn request_routes(&self) -> Vec<(String, String)> {
+        self.recorded_requests()
+            .into_iter()
+            .map(|(m, p, _)| (m, p))
+            .collect()
     }
 
     fn request_count(&self) -> usize {
@@ -919,6 +981,71 @@ impl Harness {
             .execute(&self.pool)
             .await
             .expect("mark vm desired state stopped");
+    }
+
+    /// A VM observation row for power-state gates (snapshot restore refuses
+    /// a running VM; snapshot create warns for one).
+    async fn seed_vm_observed_state(
+        &self,
+        vm_id: &str,
+        runtime_status: &str,
+        health_status: Option<&str>,
+        observed_power_state: Option<&str>,
+    ) {
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status, health_status, observed_power_state) \
+             VALUES (?, 1, ?, ?, ?)",
+        )
+        .bind(vm_id)
+        .bind(runtime_status)
+        .bind(health_status)
+        .bind(observed_power_state)
+        .execute(&self.pool)
+        .await
+        .expect("seed vm observed state");
+    }
+
+    /// Point a node at a routable agent WebSocket address for console tests.
+    async fn set_node_agent_ws_address(&self, node_id: &str, address: &str) {
+        sqlx::query("UPDATE nodes SET agent_ws_address = ? WHERE node_id = ?")
+            .bind(address)
+            .bind(node_id)
+            .execute(&self.pool)
+            .await
+            .expect("set node agent_ws_address");
+    }
+
+    /// Seed one `vm_snapshots` row whose stored artifact path is under the
+    /// harness's temp agent runtime dir (so the BFF's path confinement passes
+    /// for delete/restore). Returns that path for artifact assertions.
+    async fn seed_snapshot(
+        &self,
+        snapshot_id: &str,
+        vm_id: &str,
+        name: &str,
+        includes_memory: bool,
+    ) -> std::path::PathBuf {
+        let snapshot_path = self
+            .agent_runtime_dir
+            .join("vms")
+            .join(vm_id)
+            .join("snapshots")
+            .join(snapshot_id);
+        sqlx::query(
+            "INSERT INTO vm_snapshots \
+             (snapshot_id, vm_id, name, description, size_bytes, includes_memory, snapshot_path, status, created_at) \
+             VALUES (?, ?, ?, 'seeded snapshot', 4096, ?, ?, 'ready', '2026-01-01T00:00:00Z')",
+        )
+        .bind(snapshot_id)
+        .bind(vm_id)
+        .bind(name)
+        .bind(includes_memory as i64)
+        .bind(snapshot_path.to_string_lossy().to_string())
+        .execute(&self.pool)
+        .await
+        .expect("seed snapshot");
+        snapshot_path
     }
 
     /// A volume owned by the seeded operator, on node `n-1` (the
@@ -1515,8 +1642,24 @@ fn destructive_confirmation_targets_row() {
             Some(("delete VM", "vm-1")),
         ),
         (
+            vec!["chvctl", "vm", "disk", "detach", "vm-1", "vol-1"],
+            Some(("detach disk", "vol-1")),
+        ),
+        (
+            vec!["chvctl", "vm", "snapshot", "delete", "snap-1"],
+            Some(("delete snapshot", "snap-1")),
+        ),
+        (
+            vec!["chvctl", "vm", "snapshot", "restore", "snap-1"],
+            Some(("restore snapshot", "snap-1")),
+        ),
+        (
             vec!["chvctl", "volume", "delete", "vol-1"],
             Some(("delete volume", "vol-1")),
+        ),
+        (
+            vec!["chvctl", "volume", "detach", "vol-1"],
+            Some(("detach volume", "vol-1")),
         ),
         (
             vec![
@@ -1575,6 +1718,21 @@ fn destructive_confirmation_targets_row() {
             Some(("delete user", "u-victim")),
         ),
         (vec!["chvctl", "vm", "list"], None),
+        (
+            vec!["chvctl", "vm", "disk", "attach", "vm-1", "vol-1"],
+            None,
+        ),
+        (
+            vec![
+                "chvctl", "vm", "snapshot", "create", "vm-1", "--name", "snap-1",
+            ],
+            None,
+        ),
+        (vec!["chvctl", "vm", "console", "vm-1"], None),
+        (
+            vec!["chvctl", "volume", "resize", "vol-1", "--size", "2"],
+            None,
+        ),
         (vec!["chvctl", "volume", "migration-status", "vol-1"], None),
         (vec!["chvctl", "version"], None),
         (vec!["chvctl", "completion", "bash"], None),
@@ -1884,6 +2042,104 @@ async fn destructive_confirmation_node_revoke_certificate_matrix_row() {
         )
         .await;
         mode.assert_result("node revoke-certificate", result, &h);
+    }
+}
+
+#[tokio::test]
+async fn destructive_confirmation_vm_disk_detach_matrix_row() {
+    for mode in ConfirmMode::ALL {
+        let h = Harness::start().await;
+        h.seed_node().await;
+        h.seed_data_volume("vol-1", None).await;
+        let token = h.seed_jwt_as("operator").await;
+        let result = vm::execute_with_confirmation(
+            &h.client(Some(token)),
+            vm::VmCommands::Disk {
+                command: vm::VmDiskCommands::Detach {
+                    vm_id: "vm-1".to_string(),
+                    volume_id: "vol-1".to_string(),
+                    wait: false,
+                    timeout: 900,
+                },
+            },
+            &OutputFormat::Json,
+            &mode.confirmation("vol-1"),
+        )
+        .await;
+        mode.assert_result("vm disk detach", result, &h);
+    }
+}
+
+#[tokio::test]
+async fn destructive_confirmation_volume_detach_matrix_row() {
+    for mode in ConfirmMode::ALL {
+        let h = Harness::start().await;
+        h.seed_node().await;
+        h.seed_data_volume("vol-1", None).await;
+        let token = h.seed_jwt_as("operator").await;
+        let result = volume::execute_with_confirmation(
+            &h.client(Some(token)),
+            volume::VolumeCommands::Detach {
+                volume_id: "vol-1".to_string(),
+                wait: false,
+                timeout: 900,
+            },
+            &OutputFormat::Json,
+            &mode.confirmation("vol-1"),
+        )
+        .await;
+        mode.assert_result("volume detach", result, &h);
+    }
+}
+
+#[tokio::test]
+async fn destructive_confirmation_vm_snapshot_delete_matrix_row() {
+    for mode in ConfirmMode::ALL {
+        let h = Harness::start().await;
+        h.seed_node().await;
+        h.seed_vm("vm-1").await;
+        h.seed_snapshot("snap-1", "vm-1", "snap-1", false).await;
+        let token = h.seed_jwt_as("operator").await;
+        let result = vm::execute_with_confirmation(
+            &h.client(Some(token)),
+            vm::VmCommands::Snapshot {
+                command: vm::VmSnapshotCommands::Delete {
+                    snapshot_id: "snap-1".to_string(),
+                    wait: false,
+                    timeout: 900,
+                },
+            },
+            &OutputFormat::Json,
+            &mode.confirmation("snap-1"),
+        )
+        .await;
+        mode.assert_result("vm snapshot delete", result, &h);
+    }
+}
+
+#[tokio::test]
+async fn destructive_confirmation_vm_snapshot_restore_matrix_row() {
+    for mode in ConfirmMode::ALL {
+        let h = Harness::start().await;
+        h.seed_node().await;
+        h.seed_vm("vm-1").await;
+        h.seed_snapshot("snap-1", "vm-1", "snap-1", false).await;
+        let token = h.seed_jwt_as("operator").await;
+        let result = vm::execute_with_confirmation(
+            &h.client(Some(token)),
+            vm::VmCommands::Snapshot {
+                command: vm::VmSnapshotCommands::Restore {
+                    snapshot_id: "snap-1".to_string(),
+                    expected_generation: Some(7),
+                    wait: false,
+                    timeout: 900,
+                },
+            },
+            &OutputFormat::Json,
+            &mode.confirmation("snap-1"),
+        )
+        .await;
+        mode.assert_result("vm snapshot restore", result, &h);
     }
 }
 
@@ -2587,7 +2843,11 @@ async fn cli_destructive_non_tty_refuses_before_startup_row() {
 
     let commands: Vec<Vec<&str>> = vec![
         vec!["vm", "delete", "vm-1"],
+        vec!["vm", "disk", "detach", "vm-1", "vol-1"],
+        vec!["vm", "snapshot", "delete", "snap-1"],
+        vec!["vm", "snapshot", "restore", "snap-1"],
         vec!["volume", "delete", "vol-1"],
+        vec!["volume", "detach", "vol-1"],
         vec!["volume", "force-reclaim-clone-target", "vol-2", "--confirm"],
         vec![
             "volume",
@@ -5900,4 +6160,2068 @@ async fn volume_migrate_wait_polls_by_operation_id() {
         .assert_recorded("migrate_volume:vol-migrate:nfs:7:exp-shared");
     h.mutations
         .assert_recorded("volume_migration_status:vol-migrate:op-vol-migrate");
+}
+
+// ---------------------------------------------------------------------------
+// Rows — #1205 C1a: VM disks, volume attach/detach/resize, VM snapshots,
+// console, boot-log, and restart alias (all GREEN)
+// ---------------------------------------------------------------------------
+
+/// `chvctl vm restart` is accepted as an alias of `vm reboot` (same wire
+/// action `restart` against `/v1/vms/mutate`).
+#[test]
+fn vm_restart_alias_parses_row() {
+    for verb in ["reboot", "restart"] {
+        let cli = chvctl::cli::Cli::try_parse_from(["chvctl", "vm", verb, "vm-1"])
+            .unwrap_or_else(|e| panic!("{verb} must parse: {e}"));
+        match cli.command {
+            chvctl::cli::Commands::Vm {
+                command: vm::VmCommands::Reboot { vm_id },
+            } => assert_eq!(vm_id, "vm-1"),
+            _ => panic!("{verb} must map to VmCommands::Reboot"),
+        }
+    }
+}
+
+/// `chvctl vm disk list <vm_id>` — reads `/v1/vms/get` and prints the
+/// attached-volume columns from `summary.attached_volumes`.
+#[tokio::test]
+async fn vm_disk_list_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    h.seed_data_volume("vol-attached", Some("vm-1")).await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute(
+        &client,
+        vm::VmCommands::Disk {
+            command: vm::VmDiskCommands::List {
+                vm_id: "vm-1".to_string(),
+            },
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm disk list against POST /v1/vms/get");
+
+    assert_eq!(
+        h.request_bodies("POST", "/v1/vms/get"),
+        vec![serde_json::json!({ "vm_id": "vm-1" })]
+    );
+    let detail = client
+        .post("/v1/vms/get", &serde_json::json!({ "vm_id": "vm-1" }))
+        .await
+        .expect("vm detail through harness");
+    let items = detail
+        .pointer("/summary/attached_volumes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert_columns_present(
+        &items,
+        &[
+            "volume_id",
+            "name",
+            "size",
+            "device_name",
+            "read_only",
+            "health",
+        ],
+    );
+    assert_eq!(items[0]["volume_id"], "vol-attached");
+}
+
+/// `chvctl vm disk add` — A5 two-step contract: GET VM for placement node,
+/// POST `/v1/volumes/create`, then POST `/v1/volumes/mutate` action `attach`.
+#[tokio::test]
+async fn vm_disk_add_row() {
+    let h = Harness::start().await;
+    h.seed_node_with_storage_classes("n-1", &["local"]).await;
+    h.seed_vm("vm-1").await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute(
+        &client,
+        vm::VmCommands::Disk {
+            command: vm::VmDiskCommands::Add {
+                vm_id: "vm-1".to_string(),
+                size: 2,
+                class: Some("local ".to_string()),
+                name: Some("data-disk".to_string()),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm disk add against the two-step volume contract");
+
+    assert_eq!(
+        h.request_routes(),
+        vec![
+            ("POST".to_string(), "/v1/vms/get".to_string()),
+            ("POST".to_string(), "/v1/volumes/create".to_string()),
+            ("POST".to_string(), "/v1/volumes/mutate".to_string()),
+        ]
+    );
+    assert_eq!(
+        h.request_bodies("POST", "/v1/vms/get"),
+        vec![serde_json::json!({ "vm_id": "vm-1" })]
+    );
+    assert_eq!(
+        h.request_bodies("POST", "/v1/volumes/create"),
+        vec![serde_json::json!({
+            "name": "data-disk",
+            "node_id": "n-1",
+            "capacity_bytes": 2i64 * 1024 * 1024 * 1024,
+            "storage_class": "local",
+        })]
+    );
+
+    let volume_id: String =
+        sqlx::query_scalar("SELECT volume_id FROM volumes WHERE display_name = 'data-disk'")
+            .fetch_one(&h.pool)
+            .await
+            .expect("created volume row");
+    let volume: (String, i64, Option<String>, Option<String>, String) = sqlx::query_as(
+        "SELECT node_id, capacity_bytes, storage_class, volume_kind, owner_id \
+         FROM volumes WHERE volume_id = ?",
+    )
+    .bind(&volume_id)
+    .fetch_one(&h.pool)
+    .await
+    .expect("volume row");
+    assert_eq!(volume.0, "n-1");
+    assert_eq!(volume.1, 2i64 * 1024 * 1024 * 1024);
+    assert_eq!(volume.2.as_deref(), Some("local"));
+    assert_eq!(volume.3.as_deref(), Some("data"));
+    assert_eq!(volume.4, "u-operator");
+    let attached_vm: Option<String> =
+        sqlx::query_scalar("SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = ?")
+            .bind(&volume_id)
+            .fetch_one(&h.pool)
+            .await
+            .expect("volume desired state");
+    assert_eq!(
+        attached_vm, None,
+        "create writes a standalone desired state"
+    );
+
+    assert_eq!(
+        h.request_bodies("POST", "/v1/volumes/mutate"),
+        vec![serde_json::json!({
+            "volume_id": volume_id,
+            "action": "attach",
+            "force": false,
+            "vm_id": "vm-1",
+        })]
+    );
+    h.mutations
+        .assert_recorded(&format!("mutate_volume:{volume_id}:attach:false"));
+    h.mutations.assert_recorded(
+        "mutate_volume_options:resize_bytes=None:expected_generation=None:vm_id=Some(\"vm-1\")",
+    );
+}
+
+/// `chvctl vm disk add` defaults: omitted `--name` becomes `<vm_id>-disk`
+/// and omitted `--class` is not sent as a fabricated key.
+#[tokio::test]
+async fn vm_disk_add_defaults_row() {
+    let h = Harness::start().await;
+    h.seed_node_with_storage_classes("n-1", &["local"]).await;
+    h.seed_vm("vm-1").await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute(
+        &client,
+        vm::VmCommands::Disk {
+            command: vm::VmDiskCommands::Add {
+                vm_id: "vm-1".to_string(),
+                size: 1,
+                class: None,
+                name: None,
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm disk add with defaults");
+    assert_eq!(
+        h.request_bodies("POST", "/v1/volumes/create"),
+        vec![serde_json::json!({
+            "name": "vm-1-disk",
+            "node_id": "n-1",
+            "capacity_bytes": 1024i64 * 1024 * 1024,
+        })]
+    );
+}
+
+/// `chvctl vm disk add --wait --timeout 0`: the shared deadline is enforced
+/// against the create task; the attach POST is not sent after the timeout.
+#[tokio::test]
+async fn vm_disk_add_wait_timeout_stops_before_attach_row() {
+    let h = Harness::start().await;
+    h.seed_node_with_storage_classes("n-1", &["local"]).await;
+    h.seed_vm("vm-1").await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    let err = vm::execute(
+        &client,
+        vm::VmCommands::Disk {
+            command: vm::VmDiskCommands::Add {
+                vm_id: "vm-1".to_string(),
+                size: 1,
+                class: None,
+                name: Some("slow-disk".to_string()),
+                wait: true,
+                timeout: 0,
+            },
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect_err("--wait --timeout 0 must time out while the create task is non-terminal");
+    assert!(matches!(err, CliError::Task(_)), "{err:?}");
+    assert!(err.to_string().contains("timed out"), "{err}");
+    assert_eq!(h.request_bodies("POST", "/v1/volumes/mutate").len(), 0);
+    assert_eq!(h.task_polls.load(Ordering::SeqCst), 1);
+}
+
+/// Real-time bounded wait: a non-terminal task with `--timeout 1` stops near
+/// one second (not a 2s poll overshoot), and no second poll is issued after
+/// the deadline.
+#[tokio::test]
+async fn wait_timeout_one_second_does_not_overshoot_or_poll_again_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_data_volume("vol-1", None).await;
+    h.seed_operation_ext("op-vol-1", "Running", None, None)
+        .await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    let started = std::time::Instant::now();
+    let err = volume::execute_with_confirmation(
+        &client,
+        volume::VolumeCommands::Attach {
+            volume_id: "vol-1".to_string(),
+            vm: "vm-1".to_string(),
+            wait: true,
+            timeout: 1,
+        },
+        &OutputFormat::Json,
+        &Confirmation::assume_yes(),
+    )
+    .await
+    .expect_err("non-terminal task must time out after one second");
+    let elapsed = started.elapsed();
+    assert!(matches!(err, CliError::Task(_)), "{err:?}");
+    assert!(err.to_string().contains("timed out after 1s"), "{err}");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(800),
+        "timeout fired too early: {elapsed:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(1900),
+        "--wait overshot its deadline: {elapsed:?}"
+    );
+    assert_eq!(
+        h.task_polls.load(Ordering::SeqCst),
+        1,
+        "wait must check the deadline before issuing another poll"
+    );
+}
+
+/// `chvctl vm disk attach <vm_id> <volume_id>` — volume mutate action attach.
+#[tokio::test]
+async fn vm_disk_attach_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_data_volume("vol-1", None).await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute(
+        &client,
+        vm::VmCommands::Disk {
+            command: vm::VmDiskCommands::Attach {
+                vm_id: "vm-1".to_string(),
+                volume_id: "vol-1".to_string(),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm disk attach");
+    assert_eq!(
+        h.request_bodies("POST", "/v1/volumes/mutate"),
+        vec![serde_json::json!({
+            "volume_id": "vol-1",
+            "action": "attach",
+            "force": false,
+            "vm_id": "vm-1",
+        })]
+    );
+    h.mutations
+        .assert_recorded("mutate_volume:vol-1:attach:false");
+}
+
+/// `chvctl vm disk detach <vm_id> <volume_id>` — confirmation-gated detach.
+#[tokio::test]
+async fn vm_disk_detach_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    h.seed_data_volume("vol-1", Some("vm-1")).await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Disk {
+            command: vm::VmDiskCommands::Detach {
+                vm_id: "vm-1".to_string(),
+                volume_id: "vol-1".to_string(),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &Confirmation::assume_yes(),
+    )
+    .await
+    .expect("chvctl vm disk detach");
+    assert_eq!(
+        h.request_bodies("POST", "/v1/volumes/mutate"),
+        vec![serde_json::json!({
+            "volume_id": "vol-1",
+            "action": "detach",
+            "force": false,
+            "vm_id": "vm-1",
+        })]
+    );
+    h.mutations
+        .assert_recorded("mutate_volume:vol-1:detach:false");
+}
+
+/// `chvctl volume attach <volume_id> --vm <vm_id>` — body carries `vm_id`,
+/// `force: false`, and action `attach`.
+#[tokio::test]
+async fn volume_attach_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_data_volume("vol-1", None).await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    volume::execute(
+        &client,
+        volume::VolumeCommands::Attach {
+            volume_id: "vol-1".to_string(),
+            vm: "vm-1".to_string(),
+            wait: false,
+            timeout: 900,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl volume attach");
+    assert_eq!(
+        h.request_bodies("POST", "/v1/volumes/mutate"),
+        vec![serde_json::json!({
+            "volume_id": "vol-1",
+            "action": "attach",
+            "force": false,
+            "vm_id": "vm-1",
+        })]
+    );
+    h.mutations
+        .assert_recorded("mutate_volume:vol-1:attach:false");
+    h.mutations.assert_recorded(
+        "mutate_volume_options:resize_bytes=None:expected_generation=None:vm_id=Some(\"vm-1\")",
+    );
+}
+
+/// `chvctl volume attach --wait` polls the accepted task id and exits 0 on a
+/// terminal Succeeded task.
+#[tokio::test]
+async fn volume_attach_wait_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_data_volume("vol-1", None).await;
+    h.seed_operation("op-vol-1").await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    volume::execute(
+        &client,
+        volume::VolumeCommands::Attach {
+            volume_id: "vol-1".to_string(),
+            vm: "vm-1".to_string(),
+            wait: true,
+            timeout: 30,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl volume attach --wait");
+    assert!(h.task_polls.load(Ordering::SeqCst) >= 1);
+    assert_eq!(
+        h.request_bodies("POST", "/v1/tasks/get"),
+        vec![serde_json::json!({ "task_id": "op-vol-1" })]
+    );
+}
+
+/// `chvctl volume detach <volume_id>` — confirmation-gated, body omits
+/// `vm_id` (the store resolves the attached VM).
+#[tokio::test]
+async fn volume_detach_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    h.seed_data_volume("vol-1", Some("vm-1")).await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    volume::execute_with_confirmation(
+        &client,
+        volume::VolumeCommands::Detach {
+            volume_id: "vol-1".to_string(),
+            wait: false,
+            timeout: 900,
+        },
+        &OutputFormat::Json,
+        &Confirmation::assume_yes(),
+    )
+    .await
+    .expect("chvctl volume detach");
+    assert_eq!(
+        h.request_bodies("POST", "/v1/volumes/mutate"),
+        vec![serde_json::json!({
+            "volume_id": "vol-1",
+            "action": "detach",
+            "force": false,
+        })]
+    );
+    h.mutations
+        .assert_recorded("mutate_volume:vol-1:detach:false");
+}
+
+/// `chvctl volume resize <volume_id> --size <GiB> [--expected-generation]` —
+/// `resize_bytes` is GiB→bytes; absent expected_generation is omitted, a
+/// supplied one is forwarded.
+#[tokio::test]
+async fn volume_resize_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_data_volume("vol-1", None).await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    volume::execute(
+        &client,
+        volume::VolumeCommands::Resize {
+            volume_id: "vol-1".to_string(),
+            size: 10,
+            expected_generation: Some(4),
+            wait: false,
+            timeout: 900,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl volume resize with expected_generation");
+    assert_eq!(
+        h.request_bodies("POST", "/v1/volumes/mutate"),
+        vec![serde_json::json!({
+            "volume_id": "vol-1",
+            "action": "resize",
+            "force": false,
+            "resize_bytes": 10i64 * 1024 * 1024 * 1024,
+            "expected_generation": 4,
+        })]
+    );
+    h.mutations.assert_recorded(
+        "mutate_volume_options:resize_bytes=Some(10737418240):expected_generation=Some(4):vm_id=None",
+    );
+
+    volume::execute(
+        &client,
+        volume::VolumeCommands::Resize {
+            volume_id: "vol-1".to_string(),
+            size: 20,
+            expected_generation: None,
+            wait: false,
+            timeout: 900,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl volume resize without expected_generation");
+    let bodies = h.request_bodies("POST", "/v1/volumes/mutate");
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(
+        bodies[1],
+        serde_json::json!({
+            "volume_id": "vol-1",
+            "action": "resize",
+            "force": false,
+            "resize_bytes": 20i64 * 1024 * 1024 * 1024,
+        })
+    );
+    assert!(bodies[1].get("expected_generation").is_none());
+    h.mutations.assert_recorded(
+        "mutate_volume_options:resize_bytes=Some(21474836480):expected_generation=None:vm_id=None",
+    );
+}
+
+/// `chvctl vm snapshot list <vm_id>` — POST /v1/vms/snapshots with the
+/// display columns the BFF serves.
+#[tokio::test]
+async fn vm_snapshot_list_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("a1").await;
+    h.seed_snapshot("b1", "a1", "snap-1", true).await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute(
+        &client,
+        vm::VmCommands::Snapshot {
+            command: vm::VmSnapshotCommands::List {
+                vm_id: "a1".to_string(),
+            },
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm snapshot list");
+    assert_eq!(
+        h.request_bodies("POST", "/v1/vms/snapshots"),
+        vec![serde_json::json!({ "vm_id": "a1" })]
+    );
+    let resp = client
+        .post("/v1/vms/snapshots", &serde_json::json!({ "vm_id": "a1" }))
+        .await
+        .expect("snapshot list through harness");
+    let items = resp
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert_columns_present(
+        &items,
+        &[
+            "snapshot_id",
+            "name",
+            "status",
+            "size_bytes",
+            "includes_memory",
+            "created_at",
+        ],
+    );
+    assert_eq!(items[0]["snapshot_id"], "b1");
+}
+
+/// `chvctl vm snapshot create` — forwards name/description/includes_memory,
+/// records the creating snapshot row, and omits optional description when
+/// absent.
+#[tokio::test]
+async fn vm_snapshot_create_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("a1").await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute(
+        &client,
+        vm::VmCommands::Snapshot {
+            command: vm::VmSnapshotCommands::Create {
+                vm_id: "a1".to_string(),
+                name: "snap-1".to_string(),
+                description: Some("before upgrade".to_string()),
+                includes_memory: true,
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm snapshot create");
+    assert_eq!(
+        h.request_bodies("POST", "/v1/vms/snapshots/create"),
+        vec![serde_json::json!({
+            "vm_id": "a1",
+            "name": "snap-1",
+            "description": "before upgrade",
+            "includes_memory": true,
+        })]
+    );
+    let row: (String, String, Option<i64>, String) = sqlx::query_as(
+        "SELECT vm_id, name, includes_memory, snapshot_path FROM vm_snapshots WHERE name = 'snap-1'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .expect("created snapshot row");
+    assert_eq!(row.0, "a1");
+    assert!(row.2 == Some(1));
+    assert!(row
+        .3
+        .starts_with(&h.agent_runtime_dir.to_string_lossy().to_string()));
+    assert!(h
+        .mutations
+        .calls()
+        .iter()
+        .any(|c| c.starts_with("snapshot_vm:a1:")));
+
+    vm::execute(
+        &client,
+        vm::VmCommands::Snapshot {
+            command: vm::VmSnapshotCommands::Create {
+                vm_id: "a1".to_string(),
+                name: "snap-2".to_string(),
+                description: None,
+                includes_memory: false,
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm snapshot create with defaults");
+    let bodies = h.request_bodies("POST", "/v1/vms/snapshots/create");
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(
+        bodies[1],
+        serde_json::json!({
+            "vm_id": "a1",
+            "name": "snap-2",
+            "includes_memory": false,
+        })
+    );
+    assert!(bodies[1].get("description").is_none());
+}
+
+/// `chvctl vm snapshot restore <snapshot_id>` — confirmation-gated; forwards
+/// supplied expected_generation and omits it when absent.
+#[tokio::test]
+async fn vm_snapshot_restore_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    h.seed_vm_observed_state("vm-1", "Stopped", Some("Healthy"), None)
+        .await;
+    let snapshot_path = h.seed_snapshot("snap-1", "vm-1", "snap-1", false).await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Snapshot {
+            command: vm::VmSnapshotCommands::Restore {
+                snapshot_id: "snap-1".to_string(),
+                expected_generation: Some(7),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &Confirmation::assume_yes(),
+    )
+    .await
+    .expect("chvctl vm snapshot restore");
+    assert_eq!(
+        h.request_bodies("POST", "/v1/vms/snapshots/restore"),
+        vec![serde_json::json!({
+            "snapshot_id": "snap-1",
+            "expected_generation": 7,
+        })]
+    );
+    h.mutations.assert_recorded(&format!(
+        "restore_snapshot:vm-1:{}",
+        snapshot_path.to_string_lossy()
+    ));
+    h.mutations
+        .assert_recorded("restore_snapshot_options:expected_generation=Some(7)");
+
+    vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Snapshot {
+            command: vm::VmSnapshotCommands::Restore {
+                snapshot_id: "snap-1".to_string(),
+                expected_generation: None,
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &Confirmation::assume_yes(),
+    )
+    .await
+    .expect("chvctl vm snapshot restore without expected_generation");
+    let bodies = h.request_bodies("POST", "/v1/vms/snapshots/restore");
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[1], serde_json::json!({ "snapshot_id": "snap-1" }));
+    assert!(bodies[1].get("expected_generation").is_none());
+    h.mutations
+        .assert_recorded("restore_snapshot_options:expected_generation=None");
+}
+
+/// Running-VM restore is refused by the BFF power-state gate and surfaced as
+/// a 400 through the command's error path.
+#[tokio::test]
+async fn vm_snapshot_restore_running_rejected_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    h.seed_vm_observed_state("vm-1", "Running", Some("Healthy"), Some("Running"))
+        .await;
+    h.seed_snapshot("snap-1", "vm-1", "snap-1", false).await;
+    let token = h.seed_jwt_as("operator").await;
+
+    let result = vm::execute_with_confirmation(
+        &h.client(Some(token)),
+        vm::VmCommands::Snapshot {
+            command: vm::VmSnapshotCommands::Restore {
+                snapshot_id: "snap-1".to_string(),
+                expected_generation: Some(7),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &Confirmation::assume_yes(),
+    )
+    .await;
+    assert_api_error(result, 400);
+    assert!(h.mutations.calls().is_empty());
+}
+
+/// `chvctl vm snapshot delete <snapshot_id>` — synchronous delete with no
+/// task id; removes the row and backing artifact, requests only snapshot_id.
+#[tokio::test]
+async fn vm_snapshot_delete_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    let snapshot_path = h.seed_snapshot("snap-1", "vm-1", "snap-1", false).await;
+    std::fs::create_dir_all(&snapshot_path).expect("snapshot artifact dir");
+    std::fs::write(snapshot_path.join("state.json"), b"{}").expect("snapshot artifact file");
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Snapshot {
+            command: vm::VmSnapshotCommands::Delete {
+                snapshot_id: "snap-1".to_string(),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &Confirmation::assume_yes(),
+    )
+    .await
+    .expect("chvctl vm snapshot delete");
+    assert_eq!(
+        h.request_bodies("POST", "/v1/vms/snapshots/delete"),
+        vec![serde_json::json!({ "snapshot_id": "snap-1" })]
+    );
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM vm_snapshots WHERE snapshot_id = 'snap-1'")
+            .fetch_one(&h.pool)
+            .await
+            .expect("count snapshot rows");
+    assert_eq!(rows, 0);
+    assert!(!snapshot_path.exists(), "delete must remove the artifact");
+    assert!(
+        h.mutations.calls().is_empty(),
+        "snapshot delete is synchronous and must not call the mutation service"
+    );
+}
+
+/// Missing snapshot delete surfaces the BFF 404.
+#[tokio::test]
+async fn vm_snapshot_delete_missing_rejected_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    let token = h.seed_jwt_as("operator").await;
+    let result = vm::execute_with_confirmation(
+        &h.client(Some(token)),
+        vm::VmCommands::Snapshot {
+            command: vm::VmSnapshotCommands::Delete {
+                snapshot_id: "snap-missing".to_string(),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &Confirmation::assume_yes(),
+    )
+    .await;
+    assert_api_error(result, 404);
+}
+
+/// `chvctl vm boot-log <vm_id>` — POST /v1/vms/console body `{vm_id}` and
+/// the BFF response carries vm_id/content/lines.
+#[tokio::test]
+async fn vm_boot_log_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("a1").await;
+    let log_dir = h.agent_runtime_dir.join("vms").join("a1");
+    std::fs::create_dir_all(&log_dir).expect("console log dir");
+    std::fs::write(log_dir.join("console.log"), "line one\nline two\n").expect("console log");
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute(
+        &client,
+        vm::VmCommands::BootLog {
+            vm_id: "a1".to_string(),
+            follow: false,
+            interval: 2,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm boot-log");
+    assert_eq!(
+        h.request_bodies("POST", "/v1/vms/console"),
+        vec![serde_json::json!({ "vm_id": "a1" })]
+    );
+    let resp = client
+        .post("/v1/vms/console", &serde_json::json!({ "vm_id": "a1" }))
+        .await
+        .expect("boot-log response through harness");
+    assert_eq!(resp["vm_id"], "a1");
+    assert_eq!(resp["content"], "line one\nline two\n");
+    assert_eq!(resp["lines"], 2);
+}
+
+/// `chvctl vm console <vm_id>` — GET console-url then connect to the agent
+/// WebSocket using the ticket only as the `Sec-WebSocket-Protocol` header.
+#[tokio::test]
+async fn vm_console_route_and_unreachable_error_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("a1").await;
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed port");
+    let closed_addr = closed.local_addr().expect("closed addr");
+    drop(closed);
+    h.set_node_agent_ws_address("n-1", &closed_addr.to_string())
+        .await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    let err = vm::execute(
+        &client,
+        vm::VmCommands::Console {
+            vm_id: "a1".to_string(),
+        },
+        &OutputFormat::Table,
+    )
+    .await
+    .expect_err("unreachable console endpoint must fail");
+    assert!(matches!(err, CliError::Http(_)), "{err:?}");
+    let message = err.to_string();
+    assert!(
+        message.contains("failed to connect console WebSocket"),
+        "{message}"
+    );
+    assert!(
+        message.contains("is the VM running and the node agent reachable?"),
+        "{message}"
+    );
+    assert!(h
+        .request_routes()
+        .contains(&("GET".to_string(), "/v1/vms/a1/console-url".to_string())));
+}
+
+/// `chvctl vm console <vm_id>` — end-to-end relay: token stays in the
+/// WebSocket subprotocol (never the URL), stdin bytes are sent as binary
+/// frames, server output is written to stdout, and Ctrl-] (`0x1D`) detaches
+/// cleanly with a close frame.
+#[tokio::test]
+async fn vm_console_relay_ctrl_bracket_detach_row() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::handshake::server::{
+        Request as WsRequest, Response as WsResponse,
+    };
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("a1").await;
+    let token = h.seed_jwt_as("operator").await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake agent console listener");
+    let ws_addr = listener.local_addr().expect("fake ws addr");
+    h.set_node_agent_ws_address("n-1", &ws_addr.to_string())
+        .await;
+
+    let captured_path = Arc::new(Mutex::new(String::new()));
+    let captured_protocol = Arc::new(Mutex::new(String::new()));
+    let server_path = captured_path.clone();
+    let server_protocol = captured_protocol.clone();
+    let (input_tx, input_rx) = tokio::sync::oneshot::channel();
+    let (output_tx, output_rx) = tokio::sync::oneshot::channel();
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept console ws");
+        let path_slot = server_path;
+        let protocol_slot = server_protocol;
+        let mut ws = tokio_tungstenite::accept_hdr_async(
+            stream,
+            move |request: &WsRequest, mut response: WsResponse| {
+                *path_slot.lock().unwrap() = request.uri().to_string();
+                let protocol = request
+                    .headers()
+                    .get("sec-websocket-protocol")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                *protocol_slot.lock().unwrap() = protocol.clone();
+                if !protocol.is_empty() {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        HeaderValue::from_str(&protocol).expect("protocol header"),
+                    );
+                }
+                Ok(response)
+            },
+        )
+        .await
+        .expect("accept console handshake");
+
+        let first = ws
+            .next()
+            .await
+            .expect("client input frame")
+            .expect("valid ws frame");
+        let input = match first {
+            Message::Binary(bytes) => bytes,
+            other => panic!("expected binary input frame, got {other:?}"),
+        };
+        input_tx.send(input).expect("signal captured input");
+        ws.send(Message::Binary(b"serial-output\n".to_vec()))
+            .await
+            .expect("send serial output");
+        output_tx.send(()).expect("signal output sent");
+
+        let mut saw_close = false;
+        while let Some(frame) = ws.next().await {
+            match frame {
+                Ok(Message::Close(_)) => {
+                    saw_close = true;
+                    break;
+                }
+                Ok(Message::Binary(bytes)) => {
+                    panic!("unexpected binary frame after detach: {bytes:?}")
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        close_tx.send(saw_close).expect("signal close");
+    });
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+        .env("XDG_CONFIG_HOME", "/nonexistent/chvctl-console-relay-test")
+        .args([
+            "--server",
+            &h.url,
+            "--token",
+            &token,
+            "--allow-version-mismatch",
+            "--output",
+            "table",
+            "vm",
+            "console",
+            "a1",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn chvctl vm console");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut stdout = child.stdout.take().expect("child stdout");
+    let mut stderr = child.stderr.take().expect("child stderr");
+
+    stdin.write_all(b"ls\n").await.expect("write console input");
+    stdin.flush().await.expect("flush console input");
+    let observed_input = tokio::time::timeout(std::time::Duration::from_secs(10), input_rx)
+        .await
+        .expect("input capture timed out")
+        .expect("input captured");
+    assert_eq!(observed_input, b"ls\n");
+    tokio::time::timeout(std::time::Duration::from_secs(10), output_rx)
+        .await
+        .expect("output send timed out")
+        .expect("output sent");
+
+    let mut collected = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(10), stdout.read(&mut buf))
+            .await
+            .expect("console stdout timed out")
+            .expect("read console stdout");
+        if n == 0 {
+            break;
+        }
+        collected.extend_from_slice(&buf[..n]);
+        if String::from_utf8_lossy(&collected).contains("serial-output\n") {
+            break;
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&collected).contains("serial-output\n"),
+        "console stdout: {:?}",
+        String::from_utf8_lossy(&collected)
+    );
+
+    // Ctrl-] detaches cleanly without closing stdin first.
+    stdin
+        .write_all(&[0x1D])
+        .await
+        .expect("write detach key to console stdin");
+    stdin.flush().await.expect("flush detach key");
+    drop(stdin);
+
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+        .await
+        .expect("chvctl console exit timed out")
+        .expect("wait chvctl console");
+    let mut stderr_text = String::new();
+    stderr
+        .read_to_string(&mut stderr_text)
+        .await
+        .expect("read console stderr");
+    assert!(
+        status.success(),
+        "console should detach cleanly: stderr {stderr_text:?}"
+    );
+    let saw_close = tokio::time::timeout(std::time::Duration::from_secs(10), close_rx)
+        .await
+        .expect("close signal timed out")
+        .expect("close observed");
+    assert!(saw_close, "Ctrl-] must send a WebSocket close frame");
+    server.await.expect("console server task");
+
+    let path = captured_path.lock().unwrap().clone();
+    let protocol = captured_protocol.lock().unwrap().clone();
+    assert_eq!(path, "/vms/a1/console");
+    assert!(
+        !path.contains('?'),
+        "token must not be in URL query: {path}"
+    );
+    assert!(!protocol.is_empty(), "ticket must be the subprotocol");
+    assert!(
+        !path.contains(&protocol),
+        "token must not appear in the URL: path={path:?} token={protocol:?}"
+    );
+    assert_eq!(
+        protocol.split('.').count(),
+        3,
+        "subprotocol is a console JWT"
+    );
+    assert!(h
+        .request_routes()
+        .contains(&("GET".to_string(), "/v1/vms/a1/console-url".to_string())));
+}
+
+/// Regression: when the fake console server closes the WebSocket while the
+/// child's stdin pipe remains open, `chvctl vm console` must exit promptly.
+/// Tokio's blocking stdin read cannot be cancelled and used to keep runtime
+/// shutdown pending forever after the server side closed.
+#[tokio::test]
+async fn vm_console_exits_promptly_when_server_closes_with_open_stdin_row() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::handshake::server::{
+        Request as WsRequest, Response as WsResponse,
+    };
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("a1").await;
+    let token = h.seed_jwt_as("operator").await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake agent console listener");
+    let ws_addr = listener.local_addr().expect("fake ws addr");
+    h.set_node_agent_ws_address("n-1", &ws_addr.to_string())
+        .await;
+
+    let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept console ws");
+        let mut ws = tokio_tungstenite::accept_hdr_async(
+            stream,
+            move |request: &WsRequest, mut response: WsResponse| {
+                let protocol = request
+                    .headers()
+                    .get("sec-websocket-protocol")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                if !protocol.is_empty() {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        HeaderValue::from_str(&protocol).expect("protocol header"),
+                    );
+                }
+                Ok(response)
+            },
+        )
+        .await
+        .expect("accept console handshake");
+        connected_tx.send(()).expect("signal connected");
+        ws.send(Message::Close(None))
+            .await
+            .expect("server close frame");
+    });
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+        .env("XDG_CONFIG_HOME", "/nonexistent/chvctl-console-close-test")
+        .args([
+            "--server",
+            &h.url,
+            "--token",
+            &token,
+            "--allow-version-mismatch",
+            "--output",
+            "table",
+            "vm",
+            "console",
+            "a1",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn chvctl vm console");
+    // Keep the child's stdin pipe open for the whole test (no EOF, no input).
+    let _stdin = child.stdin.take().expect("child stdin");
+    let mut stderr = child.stderr.take().expect("child stderr");
+    tokio::time::timeout(std::time::Duration::from_secs(10), connected_rx)
+        .await
+        .expect("console handshake timed out")
+        .expect("console handshake signaled");
+
+    let status = match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
+        Ok(status) => status.expect("wait chvctl console"),
+        Err(_) => {
+            let _ = child.kill().await;
+            panic!("chvctl vm console hung after server closed WebSocket with stdin still open");
+        }
+    };
+    let mut stderr_text = String::new();
+    use tokio::io::AsyncReadExt;
+    stderr
+        .read_to_string(&mut stderr_text)
+        .await
+        .expect("read console stderr");
+    assert!(
+        status.success(),
+        "server-initiated close should detach cleanly: stderr {stderr_text:?}"
+    );
+    server.await.expect("console server task");
+}
+
+/// Every new mutating `--wait` command validates an overflowing `--timeout`
+/// with the shared deadline helper before any request.
+#[tokio::test]
+async fn new_wait_commands_timeout_overflow_sends_no_request() {
+    let h = Harness::start().await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+    let yes = Confirmation::assume_yes();
+
+    let cases: Vec<(&str, Result<(), CliError>)> = vec![
+        (
+            "vm disk add",
+            vm::execute_with_confirmation(
+                &client,
+                vm::VmCommands::Disk {
+                    command: vm::VmDiskCommands::Add {
+                        vm_id: "vm-1".to_string(),
+                        size: 1,
+                        class: None,
+                        name: None,
+                        wait: true,
+                        timeout: u64::MAX,
+                    },
+                },
+                &OutputFormat::Json,
+                &yes,
+            )
+            .await,
+        ),
+        (
+            "vm disk attach",
+            vm::execute_with_confirmation(
+                &client,
+                vm::VmCommands::Disk {
+                    command: vm::VmDiskCommands::Attach {
+                        vm_id: "vm-1".to_string(),
+                        volume_id: "vol-1".to_string(),
+                        wait: true,
+                        timeout: u64::MAX,
+                    },
+                },
+                &OutputFormat::Json,
+                &yes,
+            )
+            .await,
+        ),
+        (
+            "vm disk detach",
+            vm::execute_with_confirmation(
+                &client,
+                vm::VmCommands::Disk {
+                    command: vm::VmDiskCommands::Detach {
+                        vm_id: "vm-1".to_string(),
+                        volume_id: "vol-1".to_string(),
+                        wait: true,
+                        timeout: u64::MAX,
+                    },
+                },
+                &OutputFormat::Json,
+                &yes,
+            )
+            .await,
+        ),
+        (
+            "vm snapshot create",
+            vm::execute_with_confirmation(
+                &client,
+                vm::VmCommands::Snapshot {
+                    command: vm::VmSnapshotCommands::Create {
+                        vm_id: "vm-1".to_string(),
+                        name: "snap-1".to_string(),
+                        description: None,
+                        includes_memory: false,
+                        wait: true,
+                        timeout: u64::MAX,
+                    },
+                },
+                &OutputFormat::Json,
+                &yes,
+            )
+            .await,
+        ),
+        (
+            "vm snapshot restore",
+            vm::execute_with_confirmation(
+                &client,
+                vm::VmCommands::Snapshot {
+                    command: vm::VmSnapshotCommands::Restore {
+                        snapshot_id: "snap-1".to_string(),
+                        expected_generation: Some(1),
+                        wait: true,
+                        timeout: u64::MAX,
+                    },
+                },
+                &OutputFormat::Json,
+                &yes,
+            )
+            .await,
+        ),
+        (
+            "vm snapshot delete",
+            vm::execute_with_confirmation(
+                &client,
+                vm::VmCommands::Snapshot {
+                    command: vm::VmSnapshotCommands::Delete {
+                        snapshot_id: "snap-1".to_string(),
+                        wait: true,
+                        timeout: u64::MAX,
+                    },
+                },
+                &OutputFormat::Json,
+                &yes,
+            )
+            .await,
+        ),
+        (
+            "volume attach",
+            volume::execute_with_confirmation(
+                &client,
+                volume::VolumeCommands::Attach {
+                    volume_id: "vol-1".to_string(),
+                    vm: "vm-1".to_string(),
+                    wait: true,
+                    timeout: u64::MAX,
+                },
+                &OutputFormat::Json,
+                &yes,
+            )
+            .await,
+        ),
+        (
+            "volume detach",
+            volume::execute_with_confirmation(
+                &client,
+                volume::VolumeCommands::Detach {
+                    volume_id: "vol-1".to_string(),
+                    wait: true,
+                    timeout: u64::MAX,
+                },
+                &OutputFormat::Json,
+                &yes,
+            )
+            .await,
+        ),
+        (
+            "volume resize",
+            volume::execute_with_confirmation(
+                &client,
+                volume::VolumeCommands::Resize {
+                    volume_id: "vol-1".to_string(),
+                    size: 2,
+                    expected_generation: None,
+                    wait: true,
+                    timeout: u64::MAX,
+                },
+                &OutputFormat::Json,
+                &yes,
+            )
+            .await,
+        ),
+    ];
+    for (action, result) in cases {
+        let err = result.expect_err("overflowing timeout must be rejected locally");
+        assert!(
+            matches!(err, CliError::Usage(_)),
+            "{action}: expected Usage error, got {err:?}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("--timeout") && message.contains("out of range"),
+            "{action}: {message}"
+        );
+        assert_eq!(
+            h.request_count(),
+            0,
+            "{action}: timeout overflow must fail before any request"
+        );
+    }
+}
+
+/// Local argument/output validation for the new verbs all fails before any
+/// request (no network probe, no mutation).
+#[tokio::test]
+async fn new_commands_local_validation_sends_no_request() {
+    let h = Harness::start().await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+    let yes = Confirmation::assume_yes();
+
+    let assert_no_request = |h: &Harness, action: &str, err: CliError, needle: &str| {
+        assert!(
+            matches!(err, CliError::Parse(_) | CliError::Usage(_)),
+            "{action}: expected local Parse/Usage error, got {err:?}"
+        );
+        let message = err.to_string();
+        assert!(message.contains(needle), "{action}: {message}");
+        assert_eq!(h.request_count(), 0, "{action}: must not send a request");
+    };
+
+    for size in [0_i64, -1, 65537] {
+        let err = vm::execute_with_confirmation(
+            &client,
+            vm::VmCommands::Disk {
+                command: vm::VmDiskCommands::Add {
+                    vm_id: "vm-1".to_string(),
+                    size,
+                    class: None,
+                    name: None,
+                    wait: false,
+                    timeout: 900,
+                },
+            },
+            &OutputFormat::Json,
+            &yes,
+        )
+        .await
+        .expect_err("invalid GiB size must be rejected locally");
+        assert_no_request(&h, "vm disk add size", err, "--size");
+    }
+    let err = vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Disk {
+            command: vm::VmDiskCommands::Add {
+                vm_id: "vm-1".to_string(),
+                size: 1,
+                class: Some("bogus".to_string()),
+                name: None,
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &yes,
+    )
+    .await
+    .expect_err("unknown storage class must be rejected locally");
+    assert_no_request(&h, "vm disk add class", err, "unknown storage_class");
+
+    let err = vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Disk {
+            command: vm::VmDiskCommands::Add {
+                vm_id: "vm-1".to_string(),
+                size: 1,
+                class: None,
+                name: Some("bad/name".to_string()),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &yes,
+    )
+    .await
+    .expect_err("invalid volume display name must be rejected locally");
+    assert_no_request(&h, "vm disk add name", err, "--name");
+
+    for size in [0_i64, 65537] {
+        let err = volume::execute_with_confirmation(
+            &client,
+            volume::VolumeCommands::Resize {
+                volume_id: "vol-1".to_string(),
+                size,
+                expected_generation: None,
+                wait: false,
+                timeout: 900,
+            },
+            &OutputFormat::Json,
+            &yes,
+        )
+        .await
+        .expect_err("invalid resize GiB size must be rejected locally");
+        assert_no_request(&h, "volume resize size", err, "--size");
+    }
+    let err = volume::execute_with_confirmation(
+        &client,
+        volume::VolumeCommands::Resize {
+            volume_id: "vol-1".to_string(),
+            size: 2,
+            expected_generation: Some(0),
+            wait: false,
+            timeout: 900,
+        },
+        &OutputFormat::Json,
+        &yes,
+    )
+    .await
+    .expect_err("zero expected_generation must be rejected locally");
+    assert_no_request(&h, "volume resize generation", err, "--expected-generation");
+
+    let err = vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Snapshot {
+            command: vm::VmSnapshotCommands::Restore {
+                snapshot_id: "snap-1".to_string(),
+                expected_generation: Some(0),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &yes,
+    )
+    .await
+    .expect_err("zero expected_generation must be rejected locally");
+    assert_no_request(
+        &h,
+        "snapshot restore generation",
+        err,
+        "--expected-generation",
+    );
+
+    let err = vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::BootLog {
+            vm_id: "vm-1".to_string(),
+            follow: false,
+            interval: 0,
+        },
+        &OutputFormat::Json,
+        &yes,
+    )
+    .await
+    .expect_err("zero poll interval must be rejected locally");
+    assert_no_request(&h, "boot-log interval", err, "--interval");
+
+    for format in [OutputFormat::Json, OutputFormat::Yaml] {
+        let err = vm::execute_with_confirmation(
+            &client,
+            vm::VmCommands::BootLog {
+                vm_id: "vm-1".to_string(),
+                follow: true,
+                interval: 2,
+            },
+            &format,
+            &yes,
+        )
+        .await
+        .expect_err("boot-log --follow with machine output must be refused");
+        assert_no_request(&h, "boot-log follow machine", err, "--output json|yaml");
+
+        let err = vm::execute_with_confirmation(
+            &client,
+            vm::VmCommands::Console {
+                vm_id: "vm-1".to_string(),
+            },
+            &format,
+            &yes,
+        )
+        .await
+        .expect_err("console with machine output must be refused");
+        assert_no_request(&h, "console machine", err, "--output json|yaml");
+    }
+}
+
+/// Pure local validation runs before destructive confirmation: bad local
+/// arguments/values surface their own error even when confirmation would
+/// refuse (non-TTY/no `--yes`). Main's startup non-TTY preflight still runs
+/// before command dispatch in the binary.
+#[tokio::test]
+async fn destructive_local_validation_precedes_confirmation_row() {
+    let h = Harness::start().await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+    let non_tty = Confirmation::non_interactive();
+
+    let cases: Vec<(&str, &str, Result<(), CliError>)> = vec![
+        (
+            "vm disk detach timeout",
+            "--timeout",
+            vm::execute_with_confirmation(
+                &client,
+                vm::VmCommands::Disk {
+                    command: vm::VmDiskCommands::Detach {
+                        vm_id: "vm-1".to_string(),
+                        volume_id: "vol-1".to_string(),
+                        wait: true,
+                        timeout: u64::MAX,
+                    },
+                },
+                &OutputFormat::Json,
+                &non_tty,
+            )
+            .await,
+        ),
+        (
+            "vm snapshot restore generation",
+            "--expected-generation",
+            vm::execute_with_confirmation(
+                &client,
+                vm::VmCommands::Snapshot {
+                    command: vm::VmSnapshotCommands::Restore {
+                        snapshot_id: "snap-1".to_string(),
+                        expected_generation: Some(0),
+                        wait: false,
+                        timeout: 900,
+                    },
+                },
+                &OutputFormat::Json,
+                &non_tty,
+            )
+            .await,
+        ),
+        (
+            "vm snapshot delete timeout",
+            "--timeout",
+            vm::execute_with_confirmation(
+                &client,
+                vm::VmCommands::Snapshot {
+                    command: vm::VmSnapshotCommands::Delete {
+                        snapshot_id: "snap-1".to_string(),
+                        wait: true,
+                        timeout: u64::MAX,
+                    },
+                },
+                &OutputFormat::Json,
+                &non_tty,
+            )
+            .await,
+        ),
+        (
+            "volume detach timeout",
+            "--timeout",
+            volume::execute_with_confirmation(
+                &client,
+                volume::VolumeCommands::Detach {
+                    volume_id: "vol-1".to_string(),
+                    wait: true,
+                    timeout: u64::MAX,
+                },
+                &OutputFormat::Json,
+                &non_tty,
+            )
+            .await,
+        ),
+    ];
+    for (label, needle, result) in cases {
+        let err = result.expect_err("local validation must fail before confirmation");
+        assert!(
+            matches!(err, CliError::Usage(_) | CliError::Parse(_)),
+            "{label}: expected local error, got {err:?}"
+        );
+        let message = err.to_string();
+        assert!(message.contains(needle), "{label}: {message}");
+        assert!(
+            !message.contains("TTY") && !message.contains("--yes"),
+            "{label}: local validation must run before confirmation refusal: {message}"
+        );
+        assert_eq!(h.request_count(), 0, "{label}: must not send any request");
+    }
+}
+
+/// Binary-level: `vm boot-log` machine output is exactly one document in
+/// json/yaml; `vm boot-log --follow` and `vm console` refuse machine output
+/// before any command request.
+#[tokio::test]
+async fn cli_boot_log_machine_stdout_and_console_refusals_row() {
+    for output in ["json", "yaml"] {
+        let h = Harness::start().await;
+        h.seed_node().await;
+        h.seed_vm("a1").await;
+        let log_dir = h.agent_runtime_dir.join("vms").join("a1");
+        std::fs::create_dir_all(&log_dir).expect("console log dir");
+        std::fs::write(log_dir.join("console.log"), "boot line 1\nboot line 2\n")
+            .expect("console log");
+        let token = h.seed_jwt_as("operator").await;
+
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+            .env(
+                "XDG_CONFIG_HOME",
+                "/nonexistent/chvctl-boot-log-machine-test",
+            )
+            .args([
+                "--server",
+                &h.url,
+                "--token",
+                &token,
+                "--output",
+                output,
+                "--allow-version-mismatch",
+                "vm",
+                "boot-log",
+                "a1",
+            ])
+            .output()
+            .await
+            .expect("run chvctl vm boot-log");
+        assert!(
+            out.status.success(),
+            "{output}: stderr {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains("\n---"),
+            "{output}: machine stdout must be one document: {stdout}"
+        );
+        let doc: Value = match output {
+            "json" => serde_json::from_str(&stdout).expect("one JSON document"),
+            "yaml" => serde_saphyr::from_str(&stdout).expect("one YAML document"),
+            other => panic!("unexpected output format {other}"),
+        };
+        assert_eq!(doc["vm_id"], "a1", "{doc}");
+        assert_eq!(doc["lines"], 2, "{doc}");
+        assert_eq!(doc["content"], "boot line 1\nboot line 2\n", "{doc}");
+
+        let console_route_count = |h: &Harness| {
+            h.request_routes()
+                .into_iter()
+                .filter(|(_, path)| path == "/v1/vms/console" || path == "/v1/vms/a1/console-url")
+                .count()
+        };
+        for command in [
+            vec!["vm", "boot-log", "a1", "--follow"],
+            vec!["vm", "console", "a1"],
+        ] {
+            let console_requests_before = console_route_count(&h);
+            let refused = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+                .env(
+                    "XDG_CONFIG_HOME",
+                    "/nonexistent/chvctl-console-machine-test",
+                )
+                .args([
+                    "--server",
+                    &h.url,
+                    "--token",
+                    &token,
+                    "--output",
+                    output,
+                    "--allow-version-mismatch",
+                ])
+                .args(&command)
+                .output()
+                .await
+                .unwrap_or_else(|e| panic!("run chvctl {command:?}: {e}"));
+            assert!(
+                !refused.status.success(),
+                "{output}: {command:?} must refuse machine output"
+            );
+            assert!(
+                refused.stdout.is_empty(),
+                "{output}: {command:?} refusal must keep stdout empty: {}",
+                String::from_utf8_lossy(&refused.stdout)
+            );
+            let stderr = String::from_utf8_lossy(&refused.stderr);
+            assert!(
+                stderr.contains("--output json|yaml"),
+                "{command:?}: {stderr}"
+            );
+            assert_eq!(
+                console_route_count(&h),
+                console_requests_before,
+                "{command:?}: refusal must precede any console request"
+            );
+        }
+    }
+}
+
+/// Binary-level: a new waiting mutation emits one machine document
+/// (`accepted` + `status`) on stdout and status/progress on stderr.
+#[tokio::test]
+async fn cli_snapshot_restore_wait_machine_stdout_row() {
+    for output in ["json", "yaml"] {
+        let h = Harness::start().await;
+        h.seed_node().await;
+        h.seed_vm("vm-1").await;
+        h.seed_vm_observed_state("vm-1", "Stopped", Some("Healthy"), None)
+            .await;
+        h.seed_snapshot("snap-1", "vm-1", "snap-1", false).await;
+        h.seed_operation("op-vm-1").await;
+        let token = h.seed_jwt_as("operator").await;
+
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+            .env("XDG_CONFIG_HOME", "/nonexistent/chvctl-snapshot-wait-test")
+            .args([
+                "--server",
+                &h.url,
+                "--token",
+                &token,
+                "--output",
+                output,
+                "--yes",
+                "--allow-version-mismatch",
+                "vm",
+                "snapshot",
+                "restore",
+                "snap-1",
+                "--expected-generation",
+                "7",
+                "--wait",
+            ])
+            .output()
+            .await
+            .expect("run chvctl vm snapshot restore --wait");
+        assert!(
+            out.status.success(),
+            "{output}: stderr {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains("\n---"),
+            "{output}: machine stdout must be one document: {stdout}"
+        );
+        let doc: Value = match output {
+            "json" => serde_json::from_str(&stdout).expect("one JSON document"),
+            "yaml" => serde_saphyr::from_str(&stdout).expect("one YAML document"),
+            other => panic!("unexpected output format {other}"),
+        };
+        assert_eq!(doc["accepted"]["task_id"], "op-vm-1", "{doc}");
+        assert_eq!(doc["accepted"]["snapshot_id"], "snap-1", "{doc}");
+        assert_eq!(doc["status"]["status"], "Succeeded", "{doc}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Snapshot snap-1 restore accepted"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("Watching task op-vm-1..."), "{stderr}");
+    }
+}
+
+/// Binary-level machine stdout on wait timeout: `volume attach --wait
+/// --timeout 0` emits one combined `accepted` + last-observed `status`
+/// document on stdout and exits non-zero for both json and yaml.
+#[tokio::test]
+async fn cli_wait_timeout_machine_stdout_row() {
+    for output in ["json", "yaml"] {
+        let h = Harness::start().await;
+        h.seed_node().await;
+        h.seed_data_volume("vol-1", None).await;
+        h.seed_operation_ext("op-vol-1", "Running", None, None)
+            .await;
+        let token = h.seed_jwt_as("operator").await;
+
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+            .env("XDG_CONFIG_HOME", "/nonexistent/chvctl-wait-timeout-test")
+            .args([
+                "--server",
+                &h.url,
+                "--token",
+                &token,
+                "--output",
+                output,
+                "--allow-version-mismatch",
+                "volume",
+                "attach",
+                "vol-1",
+                "--vm",
+                "vm-1",
+                "--wait",
+                "--timeout",
+                "0",
+            ])
+            .output()
+            .await
+            .expect("run chvctl volume attach --wait --timeout 0");
+        assert!(
+            !out.status.success(),
+            "{output}: timed-out wait must exit non-zero"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains("\n---"),
+            "{output}: machine stdout must be one document: {stdout}"
+        );
+        let doc: Value = match output {
+            "json" => serde_json::from_str(&stdout).expect("one JSON document"),
+            "yaml" => serde_saphyr::from_str(&stdout).expect("one YAML document"),
+            other => panic!("unexpected output format {other}"),
+        };
+        assert_eq!(doc["accepted"]["task_id"], "op-vol-1", "{doc}");
+        assert_eq!(doc["accepted"]["volume_id"], "vol-1", "{doc}");
+        assert_eq!(doc["status"]["status"], "Running", "{doc}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("timed out after 0s"), "{stderr}");
+    }
+}
+
+/// Binary-level machine stdout on `vm disk add --wait --timeout 0`: the
+/// create-timeout result is one combined `{ volume_create: { accepted,
+/// status } }` document, exits non-zero, and does not submit attach.
+#[tokio::test]
+async fn cli_disk_add_wait_timeout_machine_stdout_row() {
+    for output in ["json", "yaml"] {
+        let h = Harness::start().await;
+        h.seed_node_with_storage_classes("n-1", &["local"]).await;
+        h.seed_vm("vm-1").await;
+        let token = h.seed_jwt_as("operator").await;
+
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+            .env(
+                "XDG_CONFIG_HOME",
+                "/nonexistent/chvctl-disk-add-timeout-test",
+            )
+            .args([
+                "--server",
+                &h.url,
+                "--token",
+                &token,
+                "--output",
+                output,
+                "--allow-version-mismatch",
+                "vm",
+                "disk",
+                "add",
+                "vm-1",
+                "--size",
+                "1",
+                "--wait",
+                "--timeout",
+                "0",
+            ])
+            .output()
+            .await
+            .expect("run chvctl vm disk add --wait --timeout 0");
+        assert!(
+            !out.status.success(),
+            "{output}: timed-out disk add must exit non-zero"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains("\n---"),
+            "{output}: machine stdout must be one document: {stdout}"
+        );
+        let doc: Value = match output {
+            "json" => serde_json::from_str(&stdout).expect("one JSON document"),
+            "yaml" => serde_saphyr::from_str(&stdout).expect("one YAML document"),
+            other => panic!("unexpected output format {other}"),
+        };
+        assert_eq!(doc["volume_create"]["accepted"]["accepted"], true, "{doc}");
+        assert!(
+            doc["volume_create"]["accepted"]["task_id"]
+                .as_str()
+                .is_some_and(|task_id| !task_id.is_empty()),
+            "{doc}"
+        );
+        assert!(doc["volume_create"]["status"].is_object(), "{doc}");
+        assert!(doc.get("attach").is_none(), "{doc}");
+        assert!(
+            h.request_bodies("POST", "/v1/volumes/mutate").is_empty(),
+            "create timeout must stop before attach"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("timed out after 0s"), "{stderr}");
+    }
+}
+
+/// Binary-level: without `--wait`, the new async mutating commands print an
+/// acceptance line naming the task id and never claim completion.
+#[tokio::test]
+async fn cli_new_async_mutations_acceptance_output_row() {
+    let h = Harness::start().await;
+    h.seed_node_with_storage_classes("n-1", &["local"]).await;
+    h.seed_vm("vm-1").await;
+    h.seed_vm("a1").await;
+    h.seed_data_volume("vol-1", Some("vm-1")).await;
+    h.seed_snapshot("snap-1", "vm-1", "snap-1", false).await;
+    let token = h.seed_jwt_as("operator").await;
+
+    async fn run_chvctl(url: &str, token: &str, args: &[&str]) -> String {
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+            .env(
+                "XDG_CONFIG_HOME",
+                "/nonexistent/chvctl-acceptance-output-test",
+            )
+            .args([
+                "--server",
+                url,
+                "--token",
+                token,
+                "--yes",
+                "--allow-version-mismatch",
+            ])
+            .args(args)
+            .output()
+            .await
+            .unwrap_or_else(|e| panic!("run chvctl {args:?}: {e}"));
+        assert!(
+            out.status.success(),
+            "{args:?}: stderr {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    let attach = run_chvctl(
+        &h.url,
+        &token,
+        &["volume", "attach", "vol-1", "--vm", "vm-1"],
+    )
+    .await;
+    assert!(attach.contains("Volume vol-1 attach accepted"), "{attach}");
+    assert!(attach.contains("task op-vol-1"), "{attach}");
+    assert!(!attach.contains("attached"), "{attach}");
+
+    let detach = run_chvctl(&h.url, &token, &["volume", "detach", "vol-1"]).await;
+    assert!(detach.contains("Volume vol-1 detach accepted"), "{detach}");
+    assert!(detach.contains("task op-vol-1"), "{detach}");
+
+    let resize = run_chvctl(
+        &h.url,
+        &token,
+        &["volume", "resize", "vol-1", "--size", "2"],
+    )
+    .await;
+    assert!(resize.contains("Volume vol-1 resize accepted"), "{resize}");
+    assert!(resize.contains("task op-vol-1"), "{resize}");
+
+    let disk_attach = run_chvctl(&h.url, &token, &["vm", "disk", "attach", "vm-1", "vol-1"]).await;
+    assert!(
+        disk_attach.contains("Volume vol-1 attach accepted for VM vm-1"),
+        "{disk_attach}"
+    );
+    assert!(disk_attach.contains("task op-vol-1"), "{disk_attach}");
+
+    let disk_detach = run_chvctl(&h.url, &token, &["vm", "disk", "detach", "vm-1", "vol-1"]).await;
+    assert!(
+        disk_detach.contains("Volume vol-1 detach accepted from VM vm-1"),
+        "{disk_detach}"
+    );
+    assert!(disk_detach.contains("task op-vol-1"), "{disk_detach}");
+
+    let snapshot_create = run_chvctl(
+        &h.url,
+        &token,
+        &["vm", "snapshot", "create", "a1", "--name", "snap-1"],
+    )
+    .await;
+    assert!(
+        snapshot_create.contains("Snapshot 'snap-1' creation accepted for VM a1"),
+        "{snapshot_create}"
+    );
+    assert!(snapshot_create.contains("task op-a1"), "{snapshot_create}");
+
+    let restore = run_chvctl(
+        &h.url,
+        &token,
+        &[
+            "vm",
+            "snapshot",
+            "restore",
+            "snap-1",
+            "--expected-generation",
+            "7",
+        ],
+    )
+    .await;
+    assert!(
+        restore.contains("Snapshot snap-1 restore accepted"),
+        "{restore}"
+    );
+    assert!(restore.contains("task op-vm-1"), "{restore}");
+
+    let disk_add = run_chvctl(
+        &h.url,
+        &token,
+        &["vm", "disk", "add", "vm-1", "--size", "1"],
+    )
+    .await;
+    assert!(
+        disk_add.contains("creation accepted for VM vm-1"),
+        "{disk_add}"
+    );
+    assert!(
+        disk_add.contains("attach accepted for VM vm-1"),
+        "{disk_add}"
+    );
+    assert!(disk_add.contains("task op-"), "{disk_add}");
 }

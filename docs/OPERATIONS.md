@@ -176,11 +176,14 @@ With `--output json` or `--output yaml`, stdout contains only the machine
 document (YAML is emitted by a real serializer); progress, acceptance, and
 warning lines go to stderr. Human/`table` mode keeps status lines on stdout.
 
-Destructive commands (`vm delete`, `volume delete`, `volume
+Destructive commands (`vm delete`, `vm disk detach`, `vm snapshot delete`,
+`vm snapshot restore`, `volume delete`, `volume detach`, `volume
 force-reclaim-clone-target`, `volume force-release-lease`, `image delete`,
 `network delete`, `node remove`, `node revoke-certificate`, `user delete`)
 prompt `Type the name to confirm` on a TTY and require the target name to be
-typed exactly; the prompt goes to stderr. `--yes` skips the prompt. Without a
+typed exactly; the prompt goes to stderr. For `vm disk detach` and `volume
+detach` the name is the volume id; for `vm snapshot delete` and `vm snapshot
+restore` it is the snapshot id. `--yes` skips the prompt. Without a
 TTY and without `--yes`, they refuse locally before sending a request. That
 pre-startup refusal can supersede the volume force-reclaim/force-release
 `--confirm` marker checks; no request is sent either way. The markers remain
@@ -191,10 +194,10 @@ additional required gates on TTY/`--yes` invocations.
 | Command | Subcommands | Description |
 |---------|-------------|-------------|
 | `chvctl login` | — | Authenticate and store token |
-| `chvctl vm` | `list`, `get`, `create`, `start`, `stop`, `reboot`, `delete`, `migrate`, `resize`, `import` | VM lifecycle management |
+| `chvctl vm` | `list`, `get`, `create`, `start`, `stop`, `reboot` (alias `restart`), `delete`, `migrate`, `resize`, `disk`, `snapshot`, `console`, `boot-log`, `import` | VM lifecycle, disk, snapshot, and console management |
 | `chvctl node` | `list`, `get`, `drain`, `maintenance`, `pause`, `resume`, `remove`, `revoke-certificate` | Node operations |
 | `chvctl image` | `list`, `import`, `delete` | Disk image management |
-| `chvctl volume` | `list`, `create`, `snapshot`, `clone`, `delete`, `force-reclaim-clone-target`, `force-release-lease`, `migrate`, `migration-status` | Storage volumes |
+| `chvctl volume` | `list`, `create`, `attach`, `detach`, `resize`, `snapshot`, `clone`, `delete`, `force-reclaim-clone-target`, `force-release-lease`, `migrate`, `migration-status` | Storage volumes |
 | `chvctl network` | `list`, `create`, `update`, `delete` | Network management |
 | `chvctl task` | `list`, `watch` | Task/operation inspection |
 | `chvctl user` | `list`, `create`, `delete` | User management (admin) |
@@ -210,6 +213,115 @@ substring search over VM id/name/node). `--label` is currently rejected
 locally with a usage error: the BFF VM list filter contract accepts only
 `query`, `powerState`, `health`, and `nodeId`, and VM list rows do not expose
 labels yet, so the CLI does not invent an unsupported server filter.
+
+`chvctl vm reboot <vm_id>` and `chvctl vm restart <vm_id>` are equivalent;
+both send the VM mutate action `restart`.
+
+#### VM Disks, Snapshots, Console, and Boot Log
+
+- `chvctl vm disk list <vm_id> [--output table|json|yaml]` — list the
+  volumes attached to a VM from `/v1/vms/get` (`summary.attached_volumes`).
+  Table columns: `volume_id`, `name`, `size`, `device_name`, `read_only`,
+  `health`.
+- `chvctl vm disk add <vm_id> --size <GiB> [--class <storage-class>]
+  [--name <name>] [--wait [--timeout <seconds>]]` — create a standalone data
+  volume on the VM's current placement node and attach it to the VM. This is
+  the A5 two-step contract: `POST /v1/vms/get` resolves `summary.node_id`,
+  `POST /v1/volumes/create` creates the volume (display name defaults to
+  `<vm_id>-disk`; `--name` must match `^[A-Za-z0-9 ._-]{1,64}$`), then
+  `POST /v1/volumes/mutate` with action `attach` and `vm_id` attaches it.
+  `--size` is GiB (`1..=65536`), unlike `volume create --size` (bytes).
+  With `--wait`, the create task is awaited before the attach is submitted,
+  and both tasks share one `--timeout` deadline; without `--wait`, the accept
+  output names each task id and does not claim completion.
+- `chvctl vm disk attach <vm_id> <volume_id> [--wait [--timeout <seconds>]]`
+  — attach an existing volume through `POST /v1/volumes/mutate` (`action =
+  "attach"`, `force = false`, `vm_id`).
+- `chvctl vm disk detach <vm_id> <volume_id> [--wait [--timeout <seconds>]]`
+  — detach a volume through `POST /v1/volumes/mutate` (`action = "detach"`,
+  `force = false`, `vm_id`). Destructive confirmation is required (typed
+  volume id or `--yes`).
+- `chvctl volume attach <volume_id> --vm <vm_id> [--wait [--timeout
+  <seconds>]]` — attach a volume via `POST /v1/volumes/mutate` (`action =
+  "attach"`, `force = false`, `vm_id`).
+- `chvctl volume detach <volume_id> [--wait [--timeout <seconds>]]` — detach
+  a volume via `POST /v1/volumes/mutate` (`action = "detach"`, `force =
+  false`; the BFF resolves the attached VM from the volume row). Destructive
+  confirmation is required (typed volume id or `--yes`).
+- `chvctl volume resize <volume_id> --size <GiB> [--expected-generation <n>]
+  [--wait [--timeout <seconds>]]` — resize via `POST /v1/volumes/mutate`
+  (`action = "resize"`, `force = false`, `resize_bytes = GiB × 1024^3`).
+  `--size` is GiB (`1..=65536`). `--expected-generation 0` is rejected
+  locally; an omitted flag is omitted from the request body. Core-managed
+  resize is qualified only for detached local raw `data` volumes, growth-only,
+  and requires a positive matching generation; non-local classes and attached
+  volumes remain legacy-only.
+- `chvctl vm snapshot list <vm_id>` — list snapshots via `POST
+  /v1/vms/snapshots` (`{"vm_id": ...}`). Table columns: `snapshot_id`, `name`,
+  `status`, `size_bytes`, `includes_memory`, `created_at`.
+- `chvctl vm snapshot create <vm_id> --name <name> [--description <text>]
+  [--includes-memory] [--wait [--timeout <seconds>]]` — create a snapshot via
+  `POST /v1/vms/snapshots/create`. The response carries `task_id` and
+  `snapshot_id`; a running-VM advisory `warning` (when memory is not included)
+  is printed to status output (stderr for json/yaml). Without `--wait`, the
+  accept line names the task id and does not claim the snapshot exists yet.
+- `chvctl vm snapshot restore <snapshot_id> [--expected-generation <n>]
+  [--wait [--timeout <seconds>]]` — restore via `POST
+  /v1/vms/snapshots/restore` (`{"snapshot_id": ...}` plus
+  `expected_generation` only when supplied). Destructive confirmation is
+  required (typed snapshot id or `--yes`). The BFF derives the VM from the
+  stored snapshot row and refuses running/unknown-state VMs. On Core-managed
+  nodes supply the positive VM desired generation from `chvctl vm get
+  <vm_id>`; `--expected-generation 0` is rejected locally and omitting the
+  flag sends no generation (Core-managed then fails closed). The CLI cannot
+  auto-fetch the generation because only the snapshot id is given and no
+  snapshot-get endpoint exists.
+- `chvctl vm snapshot delete <snapshot_id> [--wait [--timeout <seconds>]]` —
+  delete via `POST /v1/vms/snapshots/delete` (`{"snapshot_id": ...}`).
+  Destructive confirmation is required (typed snapshot id or `--yes`). Delete
+  is synchronous and returns no `task_id`: no polling occurs, no task id is
+  fabricated, and `--timeout` is still validated when `--wait` is set.
+- `chvctl vm console <vm_id>` — interactive serial console over the node
+  agent WebSocket. The CLI fetches `GET /v1/vms/{vm_id}/console-url`
+  (`{vm_id, node_id, url, token, expires_at}`), resolves relative proxied URLs
+  against the configured BFF base (`http`→`ws`, `https`→`wss`), and connects
+  with the short-lived token as the WebSocket subprotocol (`Sec-WebSocket-
+  Protocol`), never in the URL/query string. Stdin bytes are relayed as binary
+  frames and PTY output is written raw to stdout; `Ctrl-]` (`0x1D`) detaches
+  cleanly (also closes on stdin EOF). Non-TTY/simple stdin is supported; raw
+  terminal mode is used only when stdin is a TTY. `--output json|yaml` is
+  refused locally with a usage error (stdout would be raw console data); use
+  `vm boot-log` for machine-readable output. Connection failures include a
+  hint to check that the VM is running and the node agent/address is
+  reachable. There is no BFF `/ws/vms/...` proxy route in this tree, so
+  relative proxied URLs require an external proxy to be configured.
+- `chvctl vm boot-log <vm_id> [--follow] [--interval <secs>]` — fetch the
+  tailed serial console log via `POST /v1/vms/console` (`{"vm_id": ...}`,
+  response `{vm_id, content, lines}`). Without `--follow`, `table` prints the
+  raw content and `json`/`yaml` emits the response as one machine document.
+  `--follow` polls every `--interval` seconds (default `2`; `0` is rejected
+  locally), prints appended content or the whole changed tail, prints a
+  polling (not streaming) notice to stderr, and stops cleanly on `Ctrl-C`.
+  `--follow` with `--output json|yaml` is refused locally. Boot-log is
+  polling only — it makes no streaming claim.
+
+New mutating verbs (`vm disk add`, `vm disk attach`, `vm disk detach`,
+`volume attach`, `volume detach`, `volume resize`, `vm snapshot create`,
+`vm snapshot restore`) share the existing bounded wait contract:
+`--wait` polls the accepted task through `task watch` semantics with
+`--timeout` defaulting to `900` seconds, exits non-zero on terminal failure,
+and emits one combined `accepted` + `status` document in `json`/`yaml` mode
+(progress/status on stderr). Without `--wait`, they print an acceptance line
+naming the task id and never claim completion. An out-of-range/overflowing
+`--timeout` is rejected locally before any request is sent. `vm snapshot
+delete` is asynchronous-task-free (synchronous) as described above: in
+`json`/`yaml` mode, `vm snapshot delete --wait` emits the synchronous response
+as its single document (there is no task-bearing `accepted`/`status`
+combined document).
+
+**Deferred CLI surfaces:** `chvctl vm disk resize` is not implemented yet
+(deferred until B3), and VM NIC verbs (`chvctl vm nic ...`) are not
+implemented yet (deferred until B1). Use the BFF/API routes in the meantime.
 
 > **Removed groups:** the `chvctl storage` and `chvctl backup` command
 > groups were removed (#372) — every subcommand 404'd against routes
@@ -257,7 +369,17 @@ chvctl task watch <TASK_ID>
 chvctl vm resize <VM_ID> --cpu 4
 chvctl vm resize <VM_ID> --memory 8G
 chvctl vm resize <VM_ID> --cpu 4 --memory 8G
+
+# Disk and snapshot operations
+chvctl vm disk add <VM_ID> --size 10 --class local --wait
+chvctl vm disk list <VM_ID>
+chvctl vm snapshot create <VM_ID> --name pre-upgrade --wait
+chvctl vm snapshot list <VM_ID>
+chvctl vm snapshot restore <SNAPSHOT_ID> --expected-generation <N> --wait
+chvctl vm boot-log <VM_ID>
+chvctl vm console <VM_ID>
 ```
+
 
 ---
 

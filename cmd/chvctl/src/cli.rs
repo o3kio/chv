@@ -113,10 +113,22 @@ impl Commands {
         match self {
             Commands::Vm { command } => match command {
                 vm::VmCommands::Delete { vm_id } => Some(("delete VM", vm_id)),
+                vm::VmCommands::Disk {
+                    command: vm::VmDiskCommands::Detach { volume_id, .. },
+                } => Some(("detach disk", volume_id)),
+                vm::VmCommands::Snapshot {
+                    command: vm::VmSnapshotCommands::Restore { snapshot_id, .. },
+                } => Some(("restore snapshot", snapshot_id)),
+                vm::VmCommands::Snapshot {
+                    command: vm::VmSnapshotCommands::Delete { snapshot_id, .. },
+                } => Some(("delete snapshot", snapshot_id)),
                 _ => None,
             },
             Commands::Volume { command } => match command {
                 volume::VolumeCommands::Delete { volume_id } => Some(("delete volume", volume_id)),
+                volume::VolumeCommands::Detach { volume_id, .. } => {
+                    Some(("detach volume", volume_id))
+                }
                 volume::VolumeCommands::ForceReclaimCloneTarget { volume_id, .. } => {
                     Some(("reclaim clone target", volume_id))
                 }

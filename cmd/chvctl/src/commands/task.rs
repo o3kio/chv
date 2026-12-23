@@ -1,5 +1,5 @@
 use clap::Subcommand;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 use crate::client::{BffClient, CliError};
@@ -9,7 +9,7 @@ use crate::output::{self, OutputFormat};
 /// — capitalized `Succeeded`, never the old lowercase `completed`).
 /// `watch` stops on these; `Succeeded` is the only success, every other
 /// terminal status exits non-zero (#372 DP6).
-const TERMINAL_STATUSES: [&str; 6] = [
+pub(crate) const TERMINAL_STATUSES: [&str; 6] = [
     "Succeeded",
     "Failed",
     "Cancelled",
@@ -39,6 +39,132 @@ pub fn failure_cause(detail: &serde_json::Value) -> Option<String> {
         (Some(code), None) => Some(code.to_string()),
         (None, Some(message)) => Some(message.to_string()),
         (None, None) => None,
+    }
+}
+
+/// Terminal outcome of a watched task. The caller decides how to render the
+/// full detail (a plain `task watch` prints it verbatim; a mutating command
+/// with `--wait` prints a combined `{accepted, status}` document).
+pub(crate) enum TaskWait {
+    Succeeded(serde_json::Value),
+    Failed {
+        error: CliError,
+        detail: serde_json::Value,
+    },
+    TimedOut {
+        error: CliError,
+        detail: serde_json::Value,
+    },
+}
+
+/// Poll `POST /v1/tasks/get` until `task_id` reaches a terminal status or the
+/// caller-computed `deadline` passes. Progress and failure-cause lines go
+/// through `print_status`, so they stay on stderr with `--output json|yaml`.
+pub(crate) async fn wait_for_task(
+    client: &BffClient,
+    task_id: &str,
+    timeout: u64,
+    deadline: Instant,
+    format: &OutputFormat,
+) -> Result<TaskWait, CliError> {
+    output::print_status(format, format!("Watching task {task_id}..."));
+    let mut last_detail = Value::Null;
+    let mut first_poll = true;
+    loop {
+        // Check the deadline before issuing any poll after the immediate
+        // first poll (which is retained for `--timeout 0`). This keeps a
+        // late poll from accepting a terminal status after the deadline.
+        if !first_poll && Instant::now() >= deadline {
+            let status = last_detail
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            return Ok(TaskWait::TimedOut {
+                error: CliError::Task(format!(
+                    "watch timed out after {timeout}s (task {task_id} still {status})"
+                )),
+                detail: last_detail,
+            });
+        }
+        let resp = client
+            .post("/v1/tasks/get", &json!({ "task_id": task_id }))
+            .await?;
+        let detail = resp
+            .get("detail")
+            .cloned()
+            .ok_or_else(|| CliError::Parse("unexpected /v1/tasks/get shape".into()))?;
+        let status = detail
+            .get("status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+
+        output::print_status(format, format!("  Status: {status}"));
+
+        if status == "Succeeded" {
+            return Ok(TaskWait::Succeeded(detail));
+        }
+        if TERMINAL_STATUSES.contains(&status.as_str()) {
+            if let Some(cause) = failure_cause(&detail) {
+                output::print_status(format, format!("  Cause: {cause}"));
+            }
+            return Ok(TaskWait::Failed {
+                error: CliError::Task(format!("task {task_id} reached terminal status {status}")),
+                detail,
+            });
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(TaskWait::TimedOut {
+                error: CliError::Task(format!(
+                    "watch timed out after {timeout}s (task {task_id} still {status})"
+                )),
+                detail,
+            });
+        }
+        last_detail = detail;
+        first_poll = false;
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::time::sleep(remaining.min(Duration::from_secs(2))).await;
+    }
+}
+
+/// Finish a task-carrying mutation with consistent `--wait` semantics.
+///
+/// Without `--wait`, print the raw acceptance response and never claim the
+/// work completed. With `--wait`, poll the accepted `task_id` and emit one
+/// combined `{ "accepted": <response>, "status": <task detail> }` document
+/// (including before the non-zero exit on terminal failure).
+pub(crate) async fn finish_task_command(
+    client: &BffClient,
+    resp: serde_json::Value,
+    wait: bool,
+    timeout: u64,
+    deadline: Option<Instant>,
+    format: &OutputFormat,
+) -> Result<(), CliError> {
+    if !wait {
+        output::print_value(&resp, format)?;
+        return Ok(());
+    }
+    let deadline = deadline.ok_or_else(|| {
+        CliError::Usage("internal error: --wait deadline was not computed".into())
+    })?;
+    let task_id = resp
+        .get("task_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CliError::Parse("accepted response did not include task_id".into()))?;
+    let combined = |detail: &serde_json::Value| json!({ "accepted": &resp, "status": detail });
+    match wait_for_task(client, task_id, timeout, deadline, format).await? {
+        TaskWait::Succeeded(detail) => output::print_value(&combined(&detail), format),
+        TaskWait::Failed { error, detail } => {
+            output::print_value(&combined(&detail), format)?;
+            Err(error)
+        }
+        TaskWait::TimedOut { error, detail } => {
+            output::print_value(&combined(&detail), format)?;
+            Err(error)
+        }
     }
 }
 
@@ -87,51 +213,25 @@ pub async fn execute(
         }
         TaskCommands::Watch { task_id, timeout } => {
             let deadline = super::timeout_deadline(timeout)?;
-            output::print_status(format, format!("Watching task {task_id}..."));
-            loop {
-                // Single-task get route (#372 DP6): the old code polled
-                // POST /v1/tasks with a `task_id` key the list handler
-                // silently ignored — the response had no top-level
-                // `status`, so the loop printed `Status: unknown`
-                // forever. A task id that does not exist now surfaces
-                // the route's 404 immediately instead of hanging.
-                let resp = client
-                    .post("/v1/tasks/get", &json!({ "task_id": task_id }))
-                    .await?;
-                let detail = resp
-                    .get("detail")
-                    .cloned()
-                    .ok_or_else(|| CliError::Parse("unexpected /v1/tasks/get shape".into()))?;
-                let status = detail
-                    .get("status")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("unknown");
-
-                output::print_status(format, format!("  Status: {status}"));
-
-                if status == "Succeeded" {
+            // Single-task get route (#372 DP6): the old code polled
+            // POST /v1/tasks with a `task_id` key the list handler
+            // silently ignored — the response had no top-level
+            // `status`, so the loop printed `Status: unknown`
+            // forever. A task id that does not exist now surfaces
+            // the route's 404 immediately instead of hanging.
+            match wait_for_task(client, &task_id, timeout, deadline, format).await? {
+                TaskWait::Succeeded(detail) => {
                     output::print_value(&detail, format)?;
-                    break;
                 }
-                if TERMINAL_STATUSES.contains(&status) {
+                TaskWait::Failed { error, detail } | TaskWait::TimedOut { error, detail } => {
                     // #502: surface WHY the task failed terminally —
                     // the journaled code plus the agents' verbatim
                     // refusal text, printed before the full detail and
-                    // the non-zero exit (which is unchanged).
-                    if let Some(cause) = failure_cause(&detail) {
-                        output::print_status(format, format!("  Cause: {cause}"));
-                    }
+                    // the non-zero exit (which is unchanged). Timeout
+                    // carries the last observed detail.
                     output::print_value(&detail, format)?;
-                    return Err(CliError::Task(format!(
-                        "task {task_id} reached terminal status {status}"
-                    )));
+                    return Err(error);
                 }
-                if Instant::now() >= deadline {
-                    return Err(CliError::Task(format!(
-                        "watch timed out after {timeout}s (task {task_id} still {status})"
-                    )));
-                }
-                tokio::time::sleep(Duration::from_secs(2)).await;
             }
         }
     }

@@ -1,6 +1,16 @@
 use reqwest::Client;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::CertificateDer;
 use serde_json::Value;
 use std::fmt;
+use std::sync::Arc;
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
+
+/// The WebSocket stream type used by the interactive serial console.
+pub type ConsoleWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// The non-empty `x-csrf-token` marker the BFF's CSRF gate requires on
 /// multipart requests (#496/#531; sent by [`BffClient::post_multipart`]
@@ -50,6 +60,9 @@ pub struct BffClient {
     base_url: String,
     token: Option<String>,
     http: Client,
+    /// Rustls configuration for `wss://` console connections when a custom
+    /// `--ca-cert` was supplied. `None` uses the compiled-in webpki roots.
+    ws_tls_config: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl BffClient {
@@ -67,6 +80,7 @@ impl BffClient {
             base_url,
             token,
             http,
+            ws_tls_config: None,
         }
     }
 
@@ -80,6 +94,7 @@ impl BffClient {
         ca_cert: Option<&std::path::Path>,
     ) -> Result<Self, CliError> {
         let mut builder = Client::builder();
+        let mut ws_tls_config = None;
         if let Some(path) = ca_cert {
             let pem = std::fs::read(path).map_err(|e| {
                 CliError::Io(format!(
@@ -99,6 +114,7 @@ impl BffClient {
             for cert in certs {
                 builder = builder.add_root_certificate(cert);
             }
+            ws_tls_config = Some(Arc::new(build_ws_tls_config(&pem, path)?));
         }
         let http = builder
             .build()
@@ -107,7 +123,69 @@ impl BffClient {
             base_url,
             token,
             http,
+            ws_tls_config,
         })
+    }
+
+    /// The configured BFF base URL, for resolving relative console URLs.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Resolve the console URL returned by `GET /v1/vms/:id/console-url`
+    /// against the configured BFF base URL. Absolute `ws://`/`wss://` URLs
+    /// pass through; a relative proxied path is combined with the BFF base
+    /// with the HTTP scheme converted to its WebSocket equivalent.
+    pub fn resolve_console_url(&self, url: &str) -> Result<String, CliError> {
+        resolve_console_url(&self.base_url, url)
+    }
+
+    /// Open the agent console WebSocket. The short-lived console ticket is
+    /// sent only as the `Sec-WebSocket-Protocol` value (never in the URL), as
+    /// required by the agent console server (#660).
+    pub async fn connect_console_websocket(
+        &self,
+        url: &str,
+        token: &str,
+    ) -> Result<ConsoleWebSocket, CliError> {
+        let mut request = url
+            .into_client_request()
+            .map_err(|e| CliError::Usage(format!("invalid console WebSocket URL {url:?}: {e}")))?;
+        let protocol = HeaderValue::from_str(token).map_err(|e| {
+            CliError::Usage(format!(
+                "console token cannot be a WebSocket subprotocol: {e}"
+            ))
+        })?;
+        request
+            .headers_mut()
+            .insert("Sec-WebSocket-Protocol", protocol);
+        let connector = self.ws_tls_config.clone().map(Connector::Rustls);
+        let (stream, response) =
+            tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
+                .await
+                .map_err(|e| {
+                    CliError::Http(format!(
+                        "failed to connect console WebSocket at {url} (is the VM running and the \
+                 node agent reachable?): {e}"
+                    ))
+                })?;
+        if let Some(negotiated) = response.headers().get("Sec-WebSocket-Protocol") {
+            let negotiated = negotiated.to_str().map_err(|e| {
+                CliError::Http(format!(
+                    "console WebSocket server returned an invalid subprotocol header: {e}"
+                ))
+            })?;
+            if negotiated
+                .split(',')
+                .map(str::trim)
+                .all(|candidate| candidate != token)
+            {
+                return Err(CliError::Http(format!(
+                    "console WebSocket server negotiated unexpected subprotocol {negotiated:?}"
+                )));
+            }
+        }
+        Ok(stream)
     }
 
     fn url(&self, path: &str) -> String {
@@ -249,6 +327,87 @@ impl BffClient {
             .map_err(|e| CliError::Http(e.to_string()))?;
         self.handle_response(resp).await
     }
+}
+
+/// Build the rustls client configuration for console WebSockets. The custom
+/// CA bundle supplements the compiled-in webpki roots (the same trust model
+/// as the HTTP client's `--ca-cert` handling).
+fn build_ws_tls_config(
+    pem: &[u8],
+    path: &std::path::Path,
+) -> Result<rustls::ClientConfig, CliError> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut custom_count = 0usize;
+    for cert in CertificateDer::pem_slice_iter(pem) {
+        let cert = cert.map_err(|e| {
+            CliError::Usage(format!("invalid CA certificate {}: {e}", path.display()))
+        })?;
+        roots.add(cert).map_err(|e| {
+            CliError::Usage(format!("invalid CA certificate {}: {e}", path.display()))
+        })?;
+        custom_count += 1;
+    }
+    if custom_count == 0 {
+        return Err(CliError::Usage(format!(
+            "CA certificate {} contains no PEM certificates",
+            path.display()
+        )));
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| {
+            CliError::Usage(format!(
+                "failed to configure TLS protocol versions for console WebSocket: {e}"
+            ))
+        })
+        .map(|builder| builder.with_root_certificates(roots).with_no_client_auth())
+}
+
+/// Resolve a console URL against the BFF base URL. The ticket never enters
+/// the URL; this only handles the route path.
+pub(crate) fn resolve_console_url(base_url: &str, url: &str) -> Result<String, CliError> {
+    if url.starts_with("ws://") || url.starts_with("wss://") {
+        return Ok(url.to_string());
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let (scheme, rest) = url
+            .split_once("://")
+            .ok_or_else(|| CliError::Usage(format!("invalid console URL {url:?}")))?;
+        let ws_scheme = match scheme.to_ascii_lowercase().as_str() {
+            "http" => "ws",
+            "https" => "wss",
+            _ => {
+                return Err(CliError::Usage(format!(
+                    "invalid console URL scheme in {url:?}"
+                )))
+            }
+        };
+        return Ok(format!("{ws_scheme}://{rest}"));
+    }
+    let path = url.strip_prefix('/').ok_or_else(|| {
+        CliError::Usage(format!(
+            "console URL {url:?} is not an absolute ws(s):// URL or a root-relative path"
+        ))
+    })?;
+    let base = base_url.trim_end_matches('/');
+    let (scheme, rest) = base.split_once("://").ok_or_else(|| {
+        CliError::Usage(format!(
+            "configured server URL {base_url:?} is not an absolute URL"
+        ))
+    })?;
+    let ws_scheme = match scheme.to_ascii_lowercase().as_str() {
+        "http" | "ws" => "ws",
+        "https" | "wss" => "wss",
+        other => {
+            return Err(CliError::Usage(format!(
+                "configured server URL {base_url:?} has unsupported scheme {other:?}"
+            )))
+        }
+    };
+    Ok(format!("{ws_scheme}://{rest}/{path}"))
 }
 
 #[cfg(test)]

@@ -1,7 +1,9 @@
 use clap::Subcommand;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-use crate::client::{BffClient, CliError};
+use crate::client::{BffClient, CliError, ConsoleWebSocket};
 use crate::confirmation::Confirmation;
 use crate::output::{self, OutputFormat};
 
@@ -80,7 +82,8 @@ pub enum VmCommands {
         /// VM identifier
         vm_id: String,
     },
-    /// Reboot a virtual machine
+    /// Reboot a virtual machine (alias: restart)
+    #[command(alias = "restart")]
     Reboot {
         /// VM identifier
         vm_id: String,
@@ -117,6 +120,35 @@ pub enum VmCommands {
         #[arg(long)]
         memory: Option<String>,
     },
+    /// Manage a VM's attached disks/volumes
+    Disk {
+        #[command(subcommand)]
+        command: VmDiskCommands,
+    },
+    /// Manage VM snapshots
+    Snapshot {
+        #[command(subcommand)]
+        command: VmSnapshotCommands,
+    },
+    /// Attach to a VM's serial console over the node agent WebSocket
+    ///
+    /// Interactive only: detach with Ctrl-] (0x1D). Refused with
+    /// --output json|yaml because the stream is raw PTY data.
+    Console {
+        /// VM identifier
+        vm_id: String,
+    },
+    /// Show a VM's serial console boot log (optionally poll for changes)
+    BootLog {
+        /// VM identifier
+        vm_id: String,
+        /// Poll for new/changed output until Ctrl-C (polling, not streaming)
+        #[arg(long)]
+        follow: bool,
+        /// Poll interval in seconds when --follow is set (default 2)
+        #[arg(long, default_value_t = 2)]
+        interval: u64,
+    },
     /// Import a VM from a qcow2 disk image
     Import {
         /// Name for the imported VM
@@ -124,6 +156,118 @@ pub enum VmCommands {
         /// Path to the qcow2 disk image file
         #[arg(long)]
         file: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum VmDiskCommands {
+    /// List volumes attached to a VM
+    List {
+        /// VM identifier
+        vm_id: String,
+    },
+    /// Create a standalone data volume on the VM's node and attach it
+    Add {
+        /// VM identifier
+        vm_id: String,
+        /// New volume capacity in GiB (1..=65536)
+        #[arg(long, value_name = "GIB")]
+        size: i64,
+        /// Storage class (local, iscsi, ceph, lvm, nfs)
+        #[arg(long, value_name = "CLASS")]
+        class: Option<String>,
+        /// Volume display name (default: <vm_id>-disk)
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Wait for the create and attach tasks to finish (one shared deadline)
+        #[arg(long)]
+        wait: bool,
+        /// Give up after this many seconds when --wait is set (default 900)
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+    },
+    /// Attach an existing volume to a VM
+    Attach {
+        /// VM identifier
+        vm_id: String,
+        /// Volume identifier
+        volume_id: String,
+        /// Wait for the attach task to reach a terminal status
+        #[arg(long)]
+        wait: bool,
+        /// Give up after this many seconds when --wait is set (default 900)
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+    },
+    /// Detach a volume from a VM (destructive confirmation required)
+    Detach {
+        /// VM identifier
+        vm_id: String,
+        /// Volume identifier
+        volume_id: String,
+        /// Wait for the detach task to reach a terminal status
+        #[arg(long)]
+        wait: bool,
+        /// Give up after this many seconds when --wait is set (default 900)
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum VmSnapshotCommands {
+    /// List snapshots for a VM
+    List {
+        /// VM identifier
+        vm_id: String,
+    },
+    /// Create a VM snapshot
+    Create {
+        /// VM identifier
+        vm_id: String,
+        /// Snapshot name
+        #[arg(long)]
+        name: String,
+        /// Optional snapshot description
+        #[arg(long)]
+        description: Option<String>,
+        /// Include memory in the snapshot (advisor: running VM snapshots)
+        #[arg(long)]
+        includes_memory: bool,
+        /// Wait for the snapshot creation task to reach a terminal status
+        #[arg(long)]
+        wait: bool,
+        /// Give up after this many seconds when --wait is set (default 900)
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+    },
+    /// Restore a VM snapshot (destructive: replaces current VM state)
+    Restore {
+        /// Snapshot identifier
+        snapshot_id: String,
+        /// Caller-observed VM desired generation (required by Core-managed
+        /// restore; read it from `chvctl vm get <vm_id>`)
+        #[arg(long, value_name = "GENERATION")]
+        expected_generation: Option<u64>,
+        /// Wait for the restore task to reach a terminal status
+        #[arg(long)]
+        wait: bool,
+        /// Give up after this many seconds when --wait is set (default 900)
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+    },
+    /// Delete a VM snapshot (synchronous: artifact removal + row delete)
+    Delete {
+        /// Snapshot identifier
+        snapshot_id: String,
+        /// Present for wait-flag consistency; delete is synchronous and has
+        /// no task id, so no polling is performed
+        #[arg(long)]
+        wait: bool,
+        /// Give up after this many seconds when --wait is set (default 900);
+        /// validated locally even though delete is synchronous
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
     },
 }
 
@@ -377,6 +521,22 @@ pub async fn execute_with_confirmation(
             client.post("/v1/vms/resize", &body).await?;
             output::print_status(format, format!("VM {vm_id} resized."));
         }
+        VmCommands::Disk { command } => {
+            execute_disk(client, command, format, confirmation).await?;
+        }
+        VmCommands::Snapshot { command } => {
+            execute_snapshot(client, command, format, confirmation).await?;
+        }
+        VmCommands::Console { vm_id } => {
+            execute_console(client, &vm_id, format).await?;
+        }
+        VmCommands::BootLog {
+            vm_id,
+            follow,
+            interval,
+        } => {
+            execute_boot_log(client, &vm_id, follow, interval, format).await?;
+        }
         VmCommands::Import { name, file } => {
             // The BFF import contract (`POST /v1/vms/import`, refs
             // #386/#481) is multipart — the route's whole request
@@ -400,6 +560,813 @@ pub async fn execute_with_confirmation(
         }
     }
     Ok(())
+}
+
+async fn execute_disk(
+    client: &BffClient,
+    command: VmDiskCommands,
+    format: &OutputFormat,
+    confirmation: &Confirmation,
+) -> Result<(), CliError> {
+    match command {
+        VmDiskCommands::List { vm_id } => {
+            let resp = client
+                .post("/v1/vms/get", &json!({ "vm_id": vm_id }))
+                .await?;
+            let items = resp
+                .pointer("/summary/attached_volumes")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            output::print_list(
+                &items,
+                &[
+                    "volume_id",
+                    "name",
+                    "size",
+                    "device_name",
+                    "read_only",
+                    "health",
+                ],
+                format,
+            )?;
+        }
+        VmDiskCommands::Add {
+            vm_id,
+            size,
+            class,
+            name,
+            wait,
+            timeout,
+        } => {
+            // Validate every client-side argument and the bounded deadline
+            // before any request (including the VM lookup).
+            let capacity_bytes = super::parse_size_gib(size, "--size")?;
+            let class = match class {
+                Some(class) => {
+                    let class = class.trim();
+                    validate_storage_class(class)?;
+                    Some(class.to_string())
+                }
+                None => None,
+            };
+            let volume_name = name.unwrap_or_else(|| format!("{vm_id}-disk"));
+            validate_display_name(&volume_name)?;
+            let deadline = if wait {
+                Some(super::timeout_deadline(timeout)?)
+            } else {
+                None
+            };
+
+            // A5 two-step contract: the VM lookup supplies the placement node
+            // (standalone volumes have no default node); create the volume,
+            // then attach it through the volume mutate route.
+            let vm_view = client
+                .post("/v1/vms/get", &json!({ "vm_id": vm_id }))
+                .await?;
+            let node_id = vm_view
+                .pointer("/summary/node_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|node_id| !node_id.is_empty())
+                .ok_or_else(|| {
+                    CliError::Parse(format!(
+                        "VM {vm_id} detail did not include summary.node_id; cannot place volume"
+                    ))
+                })?;
+            let mut create_body = json!({
+                "name": volume_name,
+                "node_id": node_id,
+                "capacity_bytes": capacity_bytes,
+            });
+            if let Some(class) = class {
+                create_body["storage_class"] = json!(class);
+            }
+            let create_resp = client.post("/v1/volumes/create", &create_body).await?;
+            if create_resp.get("accepted").and_then(Value::as_bool) != Some(true) {
+                return Err(CliError::Task(format!(
+                    "volume creation for VM {vm_id} was not accepted: {create_resp}"
+                )));
+            }
+            let volume_id = create_resp
+                .get("volume_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    CliError::Parse("volume create response did not include volume_id".into())
+                })?
+                .to_string();
+            output::print_status(
+                format,
+                format!(
+                    "Volume {volume_id} creation accepted for VM {vm_id} (name {volume_name}){}; \
+                     acceptance is not proof the volume exists.",
+                    task_suffix(&create_resp)
+                ),
+            );
+
+            let mut create_status = Value::Null;
+            if wait {
+                let deadline = deadline.ok_or_else(|| {
+                    CliError::Usage("internal error: --wait deadline was not computed".into())
+                })?;
+                let create_task = create_resp
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        CliError::Parse("volume create response did not include task_id".into())
+                    })?;
+                match super::task::wait_for_task(client, create_task, timeout, deadline, format)
+                    .await?
+                {
+                    super::task::TaskWait::Succeeded(detail) => create_status = detail,
+                    super::task::TaskWait::Failed { error, detail } => {
+                        output::print_value(
+                            &json!({
+                                "volume_create": {
+                                    "accepted": &create_resp,
+                                    "status": detail,
+                                }
+                            }),
+                            format,
+                        )?;
+                        return Err(error);
+                    }
+                    super::task::TaskWait::TimedOut { error, detail } => {
+                        output::print_value(
+                            &json!({
+                                "volume_create": {
+                                    "accepted": &create_resp,
+                                    "status": detail,
+                                }
+                            }),
+                            format,
+                        )?;
+                        return Err(error);
+                    }
+                }
+            }
+
+            let attach_body = json!({
+                "volume_id": volume_id,
+                "action": "attach",
+                "force": false,
+                "vm_id": vm_id,
+            });
+            let attach_resp = client.post("/v1/volumes/mutate", &attach_body).await?;
+            if attach_resp.get("accepted").and_then(Value::as_bool) != Some(true) {
+                output::print_value(
+                    &json!({
+                        "volume_create": {
+                            "accepted": &create_resp,
+                            "status": create_status,
+                        },
+                        "attach": &attach_resp,
+                    }),
+                    format,
+                )?;
+                return Err(CliError::Task(format!(
+                    "attach for volume {volume_id} to VM {vm_id} was not accepted: {attach_resp}"
+                )));
+            }
+            output::print_status(
+                format,
+                format!(
+                    "Volume {volume_id} attach accepted for VM {vm_id}{}.",
+                    task_suffix(&attach_resp)
+                ),
+            );
+
+            if !wait {
+                output::print_value(
+                    &json!({
+                        "volume_create": &create_resp,
+                        "attach": &attach_resp,
+                    }),
+                    format,
+                )?;
+            } else {
+                let deadline = deadline.ok_or_else(|| {
+                    CliError::Usage("internal error: --wait deadline was not computed".into())
+                })?;
+                let attach_task = attach_resp
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        CliError::Parse("attach response did not include task_id".into())
+                    })?;
+                match super::task::wait_for_task(client, attach_task, timeout, deadline, format)
+                    .await?
+                {
+                    super::task::TaskWait::Succeeded(detail) => {
+                        output::print_value(
+                            &json!({
+                                "volume_create": {
+                                    "accepted": &create_resp,
+                                    "status": create_status,
+                                },
+                                "attach": {
+                                    "accepted": &attach_resp,
+                                    "status": detail,
+                                },
+                            }),
+                            format,
+                        )?;
+                    }
+                    super::task::TaskWait::Failed { error, detail } => {
+                        output::print_value(
+                            &json!({
+                                "volume_create": {
+                                    "accepted": &create_resp,
+                                    "status": create_status,
+                                },
+                                "attach": {
+                                    "accepted": &attach_resp,
+                                    "status": detail,
+                                },
+                            }),
+                            format,
+                        )?;
+                        return Err(error);
+                    }
+                    super::task::TaskWait::TimedOut { error, detail } => {
+                        output::print_value(
+                            &json!({
+                                "volume_create": {
+                                    "accepted": &create_resp,
+                                    "status": create_status,
+                                },
+                                "attach": {
+                                    "accepted": &attach_resp,
+                                    "status": detail,
+                                },
+                            }),
+                            format,
+                        )?;
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        VmDiskCommands::Attach {
+            vm_id,
+            volume_id,
+            wait,
+            timeout,
+        } => {
+            let deadline = if wait {
+                Some(super::timeout_deadline(timeout)?)
+            } else {
+                None
+            };
+            let body = json!({
+                "volume_id": volume_id,
+                "action": "attach",
+                "force": false,
+                "vm_id": vm_id,
+            });
+            let resp = client.post("/v1/volumes/mutate", &body).await?;
+            output::print_status(
+                format,
+                format!(
+                    "Volume {volume_id} attach accepted for VM {vm_id}{}.",
+                    task_suffix(&resp)
+                ),
+            );
+            super::task::finish_task_command(client, resp, wait, timeout, deadline, format).await?;
+        }
+        VmDiskCommands::Detach {
+            vm_id,
+            volume_id,
+            wait,
+            timeout,
+        } => {
+            let deadline = if wait {
+                Some(super::timeout_deadline(timeout)?)
+            } else {
+                None
+            };
+            confirmation.confirm("detach disk", &volume_id)?;
+            let body = json!({
+                "volume_id": volume_id,
+                "action": "detach",
+                "force": false,
+                "vm_id": vm_id,
+            });
+            let resp = client.post("/v1/volumes/mutate", &body).await?;
+            output::print_status(
+                format,
+                format!(
+                    "Volume {volume_id} detach accepted from VM {vm_id}{}.",
+                    task_suffix(&resp)
+                ),
+            );
+            super::task::finish_task_command(client, resp, wait, timeout, deadline, format).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn execute_snapshot(
+    client: &BffClient,
+    command: VmSnapshotCommands,
+    format: &OutputFormat,
+    confirmation: &Confirmation,
+) -> Result<(), CliError> {
+    match command {
+        VmSnapshotCommands::List { vm_id } => {
+            let resp = client
+                .post("/v1/vms/snapshots", &json!({ "vm_id": vm_id }))
+                .await?;
+            let items = resp
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            output::print_list(
+                &items,
+                &[
+                    "snapshot_id",
+                    "name",
+                    "status",
+                    "size_bytes",
+                    "includes_memory",
+                    "created_at",
+                ],
+                format,
+            )?;
+        }
+        VmSnapshotCommands::Create {
+            vm_id,
+            name,
+            description,
+            includes_memory,
+            wait,
+            timeout,
+        } => {
+            let deadline = if wait {
+                Some(super::timeout_deadline(timeout)?)
+            } else {
+                None
+            };
+            let mut body = json!({
+                "vm_id": vm_id,
+                "name": name,
+                "includes_memory": includes_memory,
+            });
+            if let Some(description) = description {
+                body["description"] = json!(description);
+            }
+            let resp = client.post("/v1/vms/snapshots/create", &body).await?;
+            if resp.get("accepted").and_then(Value::as_bool) != Some(true) {
+                return Err(CliError::Task(format!(
+                    "snapshot creation for VM {vm_id} was not accepted: {resp}"
+                )));
+            }
+            if let Some(warning) = resp
+                .get("warning")
+                .and_then(Value::as_str)
+                .filter(|warning| !warning.is_empty())
+            {
+                output::print_status(format, format!("Warning: {warning}"));
+            }
+            let snapshot_id = resp
+                .get("snapshot_id")
+                .and_then(Value::as_str)
+                .unwrap_or("<pending>");
+            output::print_status(
+                format,
+                format!(
+                    "Snapshot '{name}' creation accepted for VM {vm_id} (snapshot_id {snapshot_id}){}; \
+                     acceptance is not proof the snapshot was created.",
+                    task_suffix(&resp)
+                ),
+            );
+            super::task::finish_task_command(client, resp, wait, timeout, deadline, format).await?;
+        }
+        VmSnapshotCommands::Restore {
+            snapshot_id,
+            expected_generation,
+            wait,
+            timeout,
+        } => {
+            if let Some(0) = expected_generation {
+                return Err(CliError::Usage(
+                    "--expected-generation must be greater than zero".into(),
+                ));
+            }
+            let deadline = if wait {
+                Some(super::timeout_deadline(timeout)?)
+            } else {
+                None
+            };
+            confirmation.confirm("restore snapshot", &snapshot_id)?;
+            let mut body = json!({ "snapshot_id": snapshot_id });
+            if let Some(generation) = expected_generation {
+                body["expected_generation"] = json!(generation);
+            }
+            let resp = client.post("/v1/vms/snapshots/restore", &body).await?;
+            if resp.get("accepted").and_then(Value::as_bool) != Some(true) {
+                return Err(CliError::Task(format!(
+                    "snapshot restore for {snapshot_id} was not accepted: {resp}"
+                )));
+            }
+            output::print_status(
+                format,
+                format!(
+                    "Snapshot {snapshot_id} restore accepted{}; \
+                     acceptance is not proof the restore completed.",
+                    task_suffix(&resp)
+                ),
+            );
+            super::task::finish_task_command(client, resp, wait, timeout, deadline, format).await?;
+        }
+        VmSnapshotCommands::Delete {
+            snapshot_id,
+            wait,
+            timeout,
+        } => {
+            // Delete is synchronous and has no task id, but the flag contract
+            // is uniform: validate an out-of-range deadline before any POST
+            // and before prompting for destructive confirmation.
+            if wait {
+                super::timeout_deadline(timeout)?;
+            }
+            confirmation.confirm("delete snapshot", &snapshot_id)?;
+            let resp = client
+                .post(
+                    "/v1/vms/snapshots/delete",
+                    &json!({ "snapshot_id": snapshot_id }),
+                )
+                .await?;
+            if resp.get("accepted").and_then(Value::as_bool) != Some(true) {
+                return Err(CliError::Task(format!(
+                    "snapshot delete for {snapshot_id} was not accepted: {resp}"
+                )));
+            }
+            if wait {
+                output::print_status(
+                    format,
+                    format!(
+                        "Snapshot {snapshot_id} deleted (synchronous operation; no task tracked)."
+                    ),
+                );
+            } else {
+                output::print_status(format, format!("Snapshot {snapshot_id} deleted."));
+            }
+            output::print_value(&resp, format)?;
+        }
+    }
+    Ok(())
+}
+
+fn task_suffix(resp: &Value) -> String {
+    match resp.get("task_id").and_then(Value::as_str) {
+        Some(task_id) => format!(", task {task_id}"),
+        None => String::new(),
+    }
+}
+
+fn validate_display_name(name: &str) -> Result<(), CliError> {
+    if !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'_' | b'-'))
+    {
+        Ok(())
+    } else {
+        Err(CliError::Parse(format!(
+            "invalid --name {name:?}: must match ^[A-Za-z0-9 ._-]{{1,64}}$"
+        )))
+    }
+}
+
+async fn execute_console(
+    client: &BffClient,
+    vm_id: &str,
+    format: &OutputFormat,
+) -> Result<(), CliError> {
+    if format.is_machine() {
+        return Err(CliError::Usage(
+            "`vm console` relays raw serial-console output and cannot be combined with \
+             --output json|yaml; use `vm boot-log` for machine-readable console output"
+                .to_string(),
+        ));
+    }
+    let resp = client.get(&format!("/v1/vms/{vm_id}/console-url")).await?;
+    let url = resp
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| CliError::Parse("console-url response missing url".into()))?;
+    let token = resp
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| CliError::Parse("console-url response missing token".into()))?;
+    let ws_url = client.resolve_console_url(url)?;
+    let ws = client.connect_console_websocket(&ws_url, token).await?;
+    let _raw_mode = RawModeGuard::enable_if_tty()?;
+    let stdin_rx = spawn_console_stdin()?;
+    relay_console(ws, stdin_rx, tokio::io::stdout()).await
+}
+
+/// Read stdin on a dedicated std thread and forward chunks over a Tokio
+/// channel. A Tokio blocking stdin read cannot be cancelled: dropping the
+/// relay future would leave a pending blocking task that runtime shutdown
+/// waits on, hanging after server close/error while the stdin pipe stays open.
+/// A plain detached std thread does not participate in Tokio shutdown.
+fn spawn_console_stdin() -> Result<tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>, CliError>
+{
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    std::thread::Builder::new()
+        .name("chvctl-console-stdin".to_string())
+        .spawn(move || {
+            use std::io::Read;
+            let stdin = std::io::stdin();
+            let mut stdin = stdin.lock();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        let _ = tx.blocking_send(Err(error));
+                        break;
+                    }
+                }
+            }
+        })
+        .map_err(|e| CliError::Io(format!("failed to start console stdin reader: {e}")))?;
+    Ok(rx)
+}
+
+/// Relay one serial-console WebSocket session.
+///
+/// Input bytes (from the stdin reader channel) are sent as binary frames to
+/// the PTY; `0x1D` (Ctrl-]) detaches cleanly by sending a WebSocket close
+/// frame (bytes before it in the same read are still forwarded). Incoming
+/// binary/text frames are written verbatim to `output`. EOF on stdin (channel
+/// closed) also detaches cleanly.
+pub(crate) async fn relay_console<W>(
+    ws: ConsoleWebSocket,
+    mut input: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    mut output: W,
+) -> Result<(), CliError>
+where
+    W: AsyncWrite + Unpin,
+{
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (mut ws_tx, mut ws_rx) = ws.split();
+    loop {
+        tokio::select! {
+            chunk = input.recv() => {
+                match chunk {
+                    None => {
+                        let _ = ws_tx.send(Message::Close(None)).await;
+                        return Ok(());
+                    }
+                    Some(Ok(data)) => {
+                        if let Some(pos) = data.iter().position(|&b| b == 0x1D) {
+                            if pos > 0 {
+                                ws_tx
+                                    .send(Message::Binary(data[..pos].to_vec()))
+                                    .await
+                                    .map_err(|e| CliError::Http(format!(
+                                        "failed to send console input: {e}"
+                                    )))?;
+                            }
+                            let _ = ws_tx.send(Message::Close(None)).await;
+                            return Ok(());
+                        }
+                        ws_tx
+                            .send(Message::Binary(data))
+                            .await
+                            .map_err(|e| CliError::Http(format!(
+                                "failed to send console input: {e}"
+                            )))?;
+                    }
+                    Some(Err(e)) => return Err(CliError::Io(format!(
+                        "failed to read console input: {e}"
+                    ))),
+                }
+            }
+            message = ws_rx.next() => {
+                match message {
+                    Some(Ok(Message::Binary(data))) => {
+                        output.write_all(&data).await.map_err(|e| {
+                            CliError::Io(format!("failed to write console output: {e}"))
+                        })?;
+                        output.flush().await.map_err(|e| {
+                            CliError::Io(format!("failed to flush console output: {e}"))
+                        })?;
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        output.write_all(text.as_bytes()).await.map_err(|e| {
+                            CliError::Io(format!("failed to write console output: {e}"))
+                        })?;
+                        output.flush().await.map_err(|e| {
+                            CliError::Io(format!("failed to flush console output: {e}"))
+                        })?;
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        ws_tx.send(Message::Pong(payload)).await.map_err(|e| {
+                            CliError::Http(format!("failed to answer console ping: {e}"))
+                        })?;
+                    }
+                    Some(Ok(Message::Close(_))) | None => return Ok(()),
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => {
+                        return Err(CliError::Http(format!(
+                            "console WebSocket error: {e}"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Put an interactive terminal into raw mode for the duration of the console
+/// session and restore the saved settings on every exit path.
+#[cfg(unix)]
+struct RawModeGuard {
+    original: Option<libc::termios>,
+}
+
+#[cfg(unix)]
+impl RawModeGuard {
+    fn enable_if_tty() -> Result<Self, CliError> {
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() {
+            return Ok(Self { original: None });
+        }
+        let mut current = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: `current` is a valid writable `termios` buffer and
+        // STDIN_FILENO is the process's standard input descriptor.
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, current.as_mut_ptr()) } != 0 {
+            return Ok(Self { original: None });
+        }
+        // SAFETY: `tcgetattr` succeeded and initialized `current`.
+        let original = unsafe { current.assume_init() };
+        let mut raw = original;
+        // SAFETY: `raw` is a valid initialized `termios` value.
+        unsafe { libc::cfmakeraw(&mut raw) };
+        // SAFETY: `raw` is a valid `termios` value and STDIN_FILENO is open.
+        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) } != 0 {
+            return Err(CliError::Io(format!(
+                "failed to set terminal raw mode: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(Self {
+            original: Some(original),
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        if let Some(original) = self.original {
+            // SAFETY: restoring the previously captured `termios` value on
+            // the process's standard input; failure here is not actionable
+            // during drop.
+            unsafe {
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &original);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct RawModeGuard;
+
+#[cfg(not(unix))]
+impl RawModeGuard {
+    fn enable_if_tty() -> Result<Self, CliError> {
+        Ok(Self)
+    }
+}
+
+async fn execute_boot_log(
+    client: &BffClient,
+    vm_id: &str,
+    follow: bool,
+    interval: u64,
+    format: &OutputFormat,
+) -> Result<(), CliError> {
+    if interval == 0 {
+        return Err(CliError::Usage(
+            "--interval must be at least 1 second".to_string(),
+        ));
+    }
+    if follow && format.is_machine() {
+        return Err(CliError::Usage(
+            "`vm boot-log --follow` polls continuously and cannot be combined with \
+             --output json|yaml; omit --follow to fetch one machine-readable document"
+                .to_string(),
+        ));
+    }
+
+    let initial = fetch_boot_log(client, vm_id).await?;
+    if !follow {
+        if format.is_machine() {
+            output::print_value(&initial, format)?;
+        } else {
+            print_boot_log_content(initial.get("content").and_then(Value::as_str).unwrap_or(""))?;
+        }
+        return Ok(());
+    }
+
+    // Polling follow mode (table output only): no streaming claim is made.
+    eprintln!(
+        "Polling console log for VM {vm_id} every {interval}s (Ctrl-C to stop); \
+         this is polling, not a live stream."
+    );
+    let mut last_content = initial
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    print_boot_log_content(&last_content)?;
+
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    loop {
+        let sleep = tokio::time::sleep(std::time::Duration::from_secs(interval));
+        tokio::pin!(sleep);
+        tokio::select! {
+            _ = &mut sleep => {}
+            result = &mut ctrl_c => {
+                result.map_err(|e| {
+                    CliError::Io(format!("failed to listen for Ctrl-C: {e}"))
+                })?;
+                eprintln!("Detached from polled boot log for VM {vm_id}.");
+                return Ok(());
+            }
+        }
+        // Keep listening for Ctrl-C while the poll HTTP request is in flight
+        // so a hung/slow request can still be interrupted cleanly.
+        let resp = tokio::select! {
+            result = &mut ctrl_c => {
+                result.map_err(|e| {
+                    CliError::Io(format!("failed to listen for Ctrl-C: {e}"))
+                })?;
+                eprintln!("Detached from polled boot log for VM {vm_id}.");
+                return Ok(());
+            }
+            fetched = fetch_boot_log(client, vm_id) => fetched?,
+        };
+        let current = resp.get("content").and_then(Value::as_str).unwrap_or("");
+        if let Some(delta) = boot_log_delta(&last_content, current) {
+            print_boot_log_content(delta)?;
+        }
+        last_content = current.to_string();
+    }
+}
+
+async fn fetch_boot_log(client: &BffClient, vm_id: &str) -> Result<Value, CliError> {
+    client
+        .post("/v1/vms/console", &json!({ "vm_id": vm_id }))
+        .await
+}
+
+/// Return only new/changed content relative to what was last printed:
+/// appended suffixes are printed alone; a rewritten or truncated tail is
+/// reprinted whole.
+fn boot_log_delta<'a>(previous: &str, current: &'a str) -> Option<&'a str> {
+    if current == previous {
+        None
+    } else if let Some(suffix) = current.strip_prefix(previous) {
+        if suffix.is_empty() {
+            None
+        } else {
+            Some(suffix)
+        }
+    } else {
+        Some(current)
+    }
+}
+
+fn print_boot_log_content(content: &str) -> Result<(), CliError> {
+    use std::io::Write;
+    if content.is_empty() {
+        return Ok(());
+    }
+    print!("{content}");
+    if !content.ends_with('\n') {
+        println!();
+    }
+    std::io::stdout()
+        .flush()
+        .map_err(|e| CliError::Io(format!("failed to flush console output: {e}")))
 }
 
 /// Validate `--storage-class` against the single shared DP3 vocabulary
