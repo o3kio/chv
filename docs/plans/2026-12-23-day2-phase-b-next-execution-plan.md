@@ -63,11 +63,19 @@ To prevent collisions between independently branched WPs:
 | Branch | Core migration | CP migration |
 |---|---|---|
 | B1 PR #1224 | `0017_network_attachment_operations.sql` | `0105_vm_nic_addressing_unique.sql` |
-| B2 #1202 | `0018_update_vm_effect.sql` (reserved after B1 0017; extends existing `UpdateVm` kind with replay-safe effect journaling) | `0106_vm_metadata.sql` |
+| B2 #1202 | none on the independent branch: journal the effect outside `operation.request` using existing Core journal storage (e.g. operation-scoped existing `events` row/payload exposed on the read path). If a new Core migration is truly required, B2 must wait/rebased on merged B1 `0017` before allocating the next sequential number; never skip 0017 | `0106_vm_metadata.sql` (rebased/merged only after B1's 0105; B2 cannot merge before PR #1224) |
 | B3 #1203 | none planned (widen existing `ResizeVolume`) | none planned |
 
-If implementation evidence requires a migration on B2/B3 beyond this table,
-stop and update this plan before adding it; never reuse a reserved version.
+Core's custom migrator applies only `version > PRAGMA user_version` and
+requires the schema ledger to exactly match the registered ordered `MIGRATIONS`
+list, so a Core migration numbered past the unmerged B1 `0017` must never be
+applied on a `0016` base (it would later skip `0017` or fail validation; B1's
+`0017` also rebuilds `operations`). B2's independent branch therefore uses no
+new Core migration. B2's CP `0106` is only merge-eligible after PR #1224
+(`0105`) is merged and B2 is rebased onto that `origin/main`; do not merge B2
+before PR #1224. If implementation evidence requires a migration on B2/B3
+beyond this table, stop and update this plan before adding it; never reuse or
+skip a reserved version.
 
 ## 2. Track 0: stabilize B1 step 1 (PR #1224, issue #1201)
 
