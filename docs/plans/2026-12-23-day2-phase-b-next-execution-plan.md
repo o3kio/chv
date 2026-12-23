@@ -328,4 +328,8 @@ For each implementation branch:
 
 | Date | Track/WP | Outcome | PR / issue | Notes |
 |---|---|---|---|---|
-| 2026-12-23 | plan | Next execution plan recorded against `origin/main` `ea8dc38c` | this commit | No product/runtime change; awaits implementation/review |
+| 2026-12-23 | plan | Next execution plan recorded against `origin/main` `ea8dc38c`, reviewed to `NO FINDINGS` | PR #1225 | No product/runtime change; plan PR opened after review loop |
+| 2026-12-23 | T0 B1 step 1 | Fixed 15 CI-failing runtime/nwd tests hermetically and legacy seed-only CIDR/prefix recovery bugs; review loop to `NO FINDINGS`; merged to `main` | PR #1224 (`7aa7cde5`), `Refs #1201` | Commits `7f987ea1`, `3386945b`, `f7a7ef11`; workspace `6479` tests passed; PR #1224 merged during batch, so B2/B3 rebased onto `7aa7cde5` |
+| 2026-12-23 | T1a B2 | Implemented metadata updates, label search, CP migration `0106`, BFF/UI/CLI; two review findings fixed; post-rebase review `NO FINDINGS`; PR opened | PR #1227, `Refs #1202` | Rebasing onto merged B1 resolved B1/B2 overlaps and CP `0105`→`0106` ordering; workspace `6501` tests, UI `180 files/1673 tests`, focused `vm-metadata` e2e `4 passed` |
+| 2026-12-23 | T1b B3 step 1 | Implemented offline attached local raw resize; review loop `NO FINDINGS`; rebase conflict with B1 test fields fixed; post-rebase review `NO FINDINGS`; PR opened | PR #1226, `Refs #1203` | Commit `9a27cd21`; workspace `6492` tests, UI `177 files/1674 tests`, Hardware→Disks e2e `7 passed` |
+| 2026-12-23 | T1c/T2/T3/T4 | Deferred/unchanged | — | C1b awaits merged B1/B3 routes; lab/P7-5/P7-6/rc.23 Stage C unchanged, #1050 stays OPEN/NO-GO, no release/tag/host mutations |
