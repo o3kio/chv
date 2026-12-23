@@ -246,7 +246,13 @@ Monitor boot:
 sudo journalctl -u chv-agent -f | grep <VM_ID>
 ```
 
-> **Note:** There is no `chvctl vm console` command. To access the serial console, use the Web UI (Default Cloud → Hosts → Instances → `<VM_NAME>` → Console tab), which retrieves a console URL from `GET /v1/vms/{vm_id}/console`.
+> **Serial console access:** use `chvctl vm console <VM_ID>` for an interactive
+> serial console (Ctrl-] detaches; interactive/table modes only) or
+> `chvctl vm boot-log <VM_ID>` to inspect the tailed console log (add
+> `--follow` to poll for changes). You can also use the Web UI (Default Cloud →
+> Hosts → Instances → `<VM_NAME>` → Console tab), which retrieves a console URL
+> from `GET /v1/vms/{vm_id}/console-url` and passes its token as the WebSocket
+> subprotocol.
 
 Verify guest integrity:
 

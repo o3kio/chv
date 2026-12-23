@@ -20,6 +20,12 @@ serde_json = "1"
 # chv-architecture-validate; the future 3.x migration is tracked by #1024.
 serde-saphyr = { version = "2.0", default-features = false, features = ["serialize", "deserialize"] }
 tokio = { version = "1", features = ["full"] }
+# Serial console (`chvctl vm console`): the agent console server requires the
+# short-lived ticket as the WebSocket subprotocol and rustls TLS for `wss://`.
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots", "connect", "handshake"] }
+futures-util = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+webpki-roots = "0.26"
 dirs = "7"
 # The single shared DP3 storage-class vocabulary (#379) — `vm create
 # --storage-class` validates client-side against the exact list the BFF's

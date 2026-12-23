@@ -33,6 +33,52 @@ pub enum VolumeCommands {
         #[arg(long)]
         storage_class: Option<String>,
     },
+    /// Attach a standalone volume to a VM
+    Attach {
+        /// Volume identifier
+        volume_id: String,
+        /// Target VM identifier
+        #[arg(long, value_name = "VM_ID")]
+        vm: String,
+        /// Wait for the attach task to reach a terminal status
+        #[arg(long)]
+        wait: bool,
+        /// Give up after this many seconds when --wait is set (default 900)
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+    },
+    /// Detach a volume from its VM
+    Detach {
+        /// Volume identifier
+        volume_id: String,
+        /// Wait for the detach task to reach a terminal status
+        #[arg(long)]
+        wait: bool,
+        /// Give up after this many seconds when --wait is set (default 900)
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+    },
+    /// Resize a standalone data volume (capacity in GiB)
+    ///
+    /// Core-managed resize is qualified only for detached local raw data
+    /// volumes, growth-only, and requires a positive expected_generation.
+    Resize {
+        /// Volume identifier
+        volume_id: String,
+        /// New capacity in GiB (growth-only; 1..=65536)
+        #[arg(long, value_name = "GIB")]
+        size: i64,
+        /// Caller-observed desired generation (required by Core-managed
+        /// resize; omitted lets the legacy path proceed without fencing)
+        #[arg(long, value_name = "GENERATION")]
+        expected_generation: Option<u64>,
+        /// Wait for the resize task to reach a terminal status
+        #[arg(long)]
+        wait: bool,
+        /// Give up after this many seconds when --wait is set (default 900)
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+    },
     /// Create a snapshot of a volume
     Snapshot {
         /// Volume identifier
@@ -129,6 +175,15 @@ pub enum VolumeCommands {
     },
 }
 
+/// Render a task-bearing mutation response as `, task <id>` so acceptance
+/// output names the operation without claiming it completed.
+pub(crate) fn task_suffix(resp: &serde_json::Value) -> String {
+    match resp.get("task_id").and_then(serde_json::Value::as_str) {
+        Some(task_id) => format!(", task {task_id}"),
+        None => String::new(),
+    }
+}
+
 pub async fn execute(
     client: &BffClient,
     command: VolumeCommands,
@@ -220,6 +275,93 @@ pub async fn execute_with_confirmation(
             let resp = client.post("/v1/volumes/create", &body).await?;
             output::print_status(format, "Volume created successfully.");
             output::print_value(&resp, format)?;
+        }
+        VolumeCommands::Attach {
+            volume_id,
+            vm,
+            wait,
+            timeout,
+        } => {
+            let deadline = if wait {
+                Some(super::timeout_deadline(timeout)?)
+            } else {
+                None
+            };
+            let body = json!({
+                "volume_id": volume_id,
+                "action": "attach",
+                "force": false,
+                "vm_id": vm,
+            });
+            let resp = client.post("/v1/volumes/mutate", &body).await?;
+            output::print_status(
+                format,
+                format!(
+                    "Volume {volume_id} attach accepted for VM {vm}{}.",
+                    task_suffix(&resp)
+                ),
+            );
+            super::task::finish_task_command(client, resp, wait, timeout, deadline, format).await?;
+        }
+        VolumeCommands::Detach {
+            volume_id,
+            wait,
+            timeout,
+        } => {
+            let deadline = if wait {
+                Some(super::timeout_deadline(timeout)?)
+            } else {
+                None
+            };
+            confirmation.confirm("detach volume", &volume_id)?;
+            let body = json!({
+                "volume_id": volume_id,
+                "action": "detach",
+                "force": false,
+            });
+            let resp = client.post("/v1/volumes/mutate", &body).await?;
+            output::print_status(
+                format,
+                format!("Volume {volume_id} detach accepted{}.", task_suffix(&resp)),
+            );
+            super::task::finish_task_command(client, resp, wait, timeout, deadline, format).await?;
+        }
+        VolumeCommands::Resize {
+            volume_id,
+            size,
+            expected_generation,
+            wait,
+            timeout,
+        } => {
+            let resize_bytes = super::parse_size_gib(size, "--size")?;
+            let expected_generation = match expected_generation {
+                Some(0) => {
+                    return Err(CliError::Usage(
+                        "--expected-generation must be greater than zero".into(),
+                    ))
+                }
+                other => other,
+            };
+            let deadline = if wait {
+                Some(super::timeout_deadline(timeout)?)
+            } else {
+                None
+            };
+            let mut body = json!({
+                "volume_id": volume_id,
+                "action": "resize",
+                "force": false,
+                "resize_bytes": resize_bytes,
+            });
+            if let Some(generation) = expected_generation {
+                body["expected_generation"] = json!(generation);
+            }
+            let resp = client.post("/v1/volumes/mutate", &body).await?;
+            output::print_status(
+                format,
+                format!("Volume {volume_id} resize accepted{}.", task_suffix(&resp)),
+            );
+            super::task::finish_task_command(client, resp, wait, timeout, deadline, format).await?;
         }
         VolumeCommands::Snapshot { volume_id, name } => {
             // Field names are the BFF/proto contract (#372): the request

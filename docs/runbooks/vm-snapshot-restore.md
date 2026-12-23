@@ -1,12 +1,14 @@
 # Runbook: VM Snapshot Restore
 
 **Severity:** SEV-2 (data unavailability) / SEV-3 (planned rollback)  
-**Automation Level:** API automated on legacy; on Core-managed nodes the Web
-UI supplies `expected_generation` from the VM's observed read-only
+**Automation Level:** API/CLI automated on legacy; on Core-managed nodes the
+Web UI supplies `expected_generation` from the VM's observed read-only
 `desired_generation` and fails closed if it is missing, zero, or invalid. A
 direct API caller can read `desired_generation` from `/v1/vms`,
-`/v1/vms/get`, or `chvctl vm get` before calling restore; there is no
-`chvctl` restore command. See
+`/v1/vms/get`, or `chvctl vm get` before calling restore; the CLI command is
+`chvctl vm snapshot restore <SNAPSHOT_ID> --expected-generation <N>`. The CLI
+does not auto-derive the generation from the snapshot id, so the operator must
+read it first. See
 [Authority Modes and Qualification](#authority-modes-and-qualification).
 **Estimated Time:** 2–5 minutes  
 **Prerequisites:**
@@ -82,7 +84,8 @@ observed runtime status to be absent/NULL or `Stopped`/`Created`/`Shutdown`.
 chvctl vm get <VM_ID>
 ```
 
-Look for `status: Stopped`. If the VM is running, stop it first:
+Look for `status: Stopped` and read `desired_generation` from the same
+output for a Core-managed restore. If the VM is running, stop it first:
 
 ```bash
 chvctl vm stop <VM_ID>
@@ -104,6 +107,17 @@ curl -s -X POST https://controlplane.example.com/v1/vms/get \
 ---
 
 ## 2. List Available Snapshots
+
+### Via chvctl
+
+```bash
+chvctl vm snapshot list <VM_ID>
+```
+
+JSON/YAML output carries each snapshot's `snapshot_id`, `name`, `status`,
+`size_bytes`, `includes_memory`, `created_at`, and `snapshot_path`. Before a
+Core-managed restore, read the VM's current `desired_generation` with
+`chvctl vm get <VM_ID>` (JSON/YAML) or `/v1/vms/get`.
 
 ### Via API
 
@@ -127,11 +141,30 @@ detail field and fails closed when it is missing, zero, or invalid.
 
 ## 3. Execute Restore
 
-### Via API
+### Via chvctl
 
-> **Note:** there is no chvctl path — the `chvctl backup` group was
-> removed (#372; its subcommands 404'd against routes that never
-> existed). Use the API directly:
+```bash
+# Legacy node (expected_generation optional/ignored)
+chvctl vm snapshot restore <SNAPSHOT_ID>
+
+# Core-managed node: supply the positive VM desired generation
+chvctl vm snapshot restore <SNAPSHOT_ID> --expected-generation <DESIRED_GENERATION>
+
+# Optionally wait for the accepted restore task (bounded by --timeout, default 900s)
+chvctl vm snapshot restore <SNAPSHOT_ID> --expected-generation <DESIRED_GENERATION> --wait
+```
+
+`vm snapshot restore` is destructive: on a TTY it prompts `Type the name to
+confirm` for the snapshot id; non-interactively pass `--yes`. Without `--wait`
+it prints an acceptance line naming the task id (never claiming completion);
+`--wait` polls the task and exits non-zero on terminal failure or timeout.
+An explicit `--expected-generation 0` is rejected locally. Omitting the flag
+sends no `expected_generation`; Core-managed accept then fails closed, so read
+the current value with `chvctl vm get <VM_ID>` first. The CLI cannot
+auto-fetch it because only the snapshot id is supplied and no snapshot-get
+route exists.
+
+### Via API
 
 ```bash
 curl -X POST https://controlplane.example.com/v1/vms/snapshots/restore \
@@ -148,7 +181,7 @@ curl -X POST https://controlplane.example.com/v1/vms/snapshots/restore \
   VM is derived from the stored `vm_snapshots` row.
 - On a **Core-managed** node, `expected_generation` is required to be a
   positive integer matching the VM's current desired generation. Absent/null
-  is forwarded as zero and the Core accept fails closed; malformed or
+  is forwarded as no generation and the Core accept fails closed; malformed or
   out-of-range values are `BadRequest`. Read the observed value from
   `/v1/vms/get`, `/v1/vms`, or `chvctl vm get`; do not fabricate it.
 - On a **legacy** node the field is optional and ignored by the legacy
@@ -175,7 +208,9 @@ curl -X POST https://controlplane.example.com/v1/vms/snapshots/restore \
 
 ## 4. Monitor Restore Progress
 
-Restore is dispatched as a `RestoreSnapshot` operation. Monitor via:
+Restore is dispatched as a `RestoreSnapshot` operation. With `chvctl vm
+snapshot restore ... --wait` the CLI polls it for you; otherwise monitor via
+`chvctl task watch <TASK_ID>` or:
 
 ```bash
 # List tasks and select this VM's RestoreSnapshot operation
@@ -274,6 +309,12 @@ you have multiple snapshots before performing a restore on a production VM.
 **Best practice:** Create a new snapshot immediately before any restore:
 
 ```bash
+chvctl vm snapshot create <VM_ID> --name pre-restore-safety --wait
+```
+
+Or via the API:
+
+```bash
 curl -X POST https://controlplane.example.com/v1/vms/snapshots/create \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
@@ -289,7 +330,7 @@ curl -X POST https://controlplane.example.com/v1/vms/snapshots/create \
 | `VM must be stopped before restore` or running-state refusal | VM is running/starting/resuming, or Core desired/observed state is not stopped (`Stopped`/`Created`, observed absent/`Stopped`/`Created`/`Shutdown`) | Stop the VM first (`chvctl vm stop`) and wait for `Stopped` |
 | `FailedPrecondition` during accept | VM has no owning node, unknown/missing authority, or missing desired-state row | Check placement/authority mode and VM desired state; do not bypass by editing files |
 | `BadRequest` for `expected_generation` | Malformed, non-unsigned-integer, or out-of-`i64` value | Supply a positive integer matching the VM's current desired generation |
-| Core-managed request rejected for missing generation | UI sent no `expected_generation`, or API omitted it (forwarded as zero) | Use the API with the positive matching `expected_generation` |
+| Core-managed request rejected for missing generation | UI sent no `expected_generation`, or API/CLI omitted it (no generation forwarded, so Core fails closed) | Read `desired_generation` via `chvctl vm get` and pass `--expected-generation` (or include it in the API body) |
 | `RESTORE_VMM_ALREADY_RUNNING` | A live Cloud Hypervisor still answers the VM socket | Verify the real VM/process state; do not delete sockets blindly |
 | `RESTORE_CONFIG_INVALID`, `RESTORE_MARKER_SNAPSHOT_INVALID`, `RESTORE_VM_DIR_INVALID`, `RESTORE_RUNTIME_ROOT_UNAVAILABLE` | Snapshot artifact/config failed confinement, strict v53 normalization/range checks, or persisted-config cross-check (including live marker revalidation) | Verify the snapshot directory is a regular, non-symlink artifact under `{runtime_dir}/vms/{vm_id}/snapshots`, with valid strict `config.json`/`state.json`/`memory-ranges` matching the persisted config |
 | `RESTORE_MARKER_INVALID` | Malformed/mismatched marker, symlink/non-regular marker, non-real VM runtime directory, or existing marker against a fresh restore path that does not match/is `resuming` | Inspect the VM runtime dir; do not follow or replace symlinks |
