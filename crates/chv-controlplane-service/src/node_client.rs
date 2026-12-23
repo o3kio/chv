@@ -1773,8 +1773,9 @@ impl NodeClient {
     /// Row 16: `ResizeVolume` dispatch. Legacy callers pass zero/empty/`None`
     /// additive fields, keeping the pre-Row-16 wire request unchanged. The
     /// Core-managed path forwards the durable provenance the agent/runtime
-    /// revalidates (local/raw/growth-only/detached) and the caller-observed
-    /// `expected_generation` precondition.
+    /// revalidates (local/raw/growth-only, detached or stopped-attached via
+    /// `attached_vm_id`) and the caller-observed `expected_generation`
+    /// precondition.
     #[allow(clippy::too_many_arguments)]
     pub async fn resize_volume(
         &mut self,
@@ -1791,6 +1792,7 @@ impl NodeClient {
         owner_id: &str,
         volume_kind: &str,
         current_size_bytes: u64,
+        attached_vm_id: Option<&str>,
     ) -> Result<proto::AckResponse, ChvError> {
         let req = proto::ResizeVolumeRequest {
             meta: Some(proto::RequestMeta {
@@ -1809,6 +1811,7 @@ impl NodeClient {
             owner_id: owner_id.to_string(),
             volume_kind: volume_kind.to_string(),
             current_size_bytes,
+            attached_vm_id: attached_vm_id.unwrap_or("").to_string(),
         };
         let method = "resize_volume";
         let span = tracing::info_span!("resize_volume", operation_id);

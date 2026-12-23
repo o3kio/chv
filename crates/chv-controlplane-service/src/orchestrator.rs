@@ -683,6 +683,16 @@ fn resize_payload_size_and_authority<'a>(
     Some((i64::try_from(bytes).ok()?, authority))
 }
 
+fn resize_payload_size_authority_and_attached<'a>(
+    correlation_id: Option<&'a str>,
+    idempotency_key: &'a str,
+) -> Option<(i64, Option<&'a str>, Option<&'a str>)> {
+    let value = dispatch_payload_value(correlation_id, idempotency_key);
+    let (bytes, authority, attached) =
+        crate::dispatch_payload::resize_payload_size_and_authority_and_attached(value)?;
+    Some((i64::try_from(bytes).ok()?, authority, attached))
+}
+
 fn resize_payload_bytes(correlation_id: Option<&str>, idempotency_key: &str) -> Option<i64> {
     resize_payload_size_and_authority(correlation_id, idempotency_key).map(|(bytes, _)| bytes)
 }
@@ -5111,10 +5121,12 @@ impl Orchestrator {
                     .await
             }
             "ResizeVolume" => {
-                let Some((new_size, accepted_authority)) = resize_payload_size_and_authority(
-                    row.correlation_id.as_deref(),
-                    &row.idempotency_key,
-                ) else {
+                let Some((new_size, accepted_authority, journaled_attached_vm_id)) =
+                    resize_payload_size_authority_and_attached(
+                        row.correlation_id.as_deref(),
+                        &row.idempotency_key,
+                    )
+                else {
                     return self
                         .fail_missing_dispatch_payload(
                             row,
@@ -5274,15 +5286,67 @@ impl Orchestrator {
                             ),
                         });
                     }
-                    if let Some(vm_id) = row.volume_attached_vm_id.as_deref() {
-                        return Err(ChvError::InvalidArgument {
-                            field: "attachment".to_string(),
+                    let durable_attached_vm_id = row
+                        .volume_attached_vm_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty());
+                    if durable_attached_vm_id != journaled_attached_vm_id {
+                        return Err(ChvError::Precondition {
+                            code: "RESIZE_ATTACHMENT_MISMATCH".to_string(),
                             reason: format!(
-                                "Core-managed ResizeVolume requires a detached volume; {} is \
-                                 attached to VM {vm_id}",
+                                "Core-managed ResizeVolume operation {} attachment evidence \
+                                 changed since accept (journaled attached_vm_id={:?}, durable \
+                                 attached_vm_id={:?}) for volume {}; refusing to replay under \
+                                 different attachment ownership",
+                                row.operation_id,
+                                journaled_attached_vm_id,
+                                durable_attached_vm_id,
                                 row.resource_id
                             ),
                         });
+                    }
+                    if let Some(vm_id) = durable_attached_vm_id {
+                        if !chv_common::is_safe_id(vm_id) {
+                            return Err(ChvError::InvalidArgument {
+                                field: "attached_vm_id".to_string(),
+                                reason: format!(
+                                    "Core-managed ResizeVolume operation {} has unsafe durable \
+                                     attached_vm_id '{vm_id}'",
+                                    row.operation_id
+                                ),
+                            });
+                        }
+                        let (present, desired_power_state, observed_power_state) =
+                            crate::lifecycle::load_resize_attached_vm_state(&self.pool, vm_id)
+                                .await
+                                .map_err(|e| ChvError::Internal {
+                                    reason: format!(
+                                        "failed to read power state for attached VM {vm_id} \
+                                         during ResizeVolume dispatch: {e}"
+                                    ),
+                                })?;
+                        if let Err(refusal) = crate::lifecycle::check_resize_attached_vm_state(
+                            present,
+                            desired_power_state.as_deref(),
+                            observed_power_state.as_deref(),
+                        ) {
+                            let code = match refusal {
+                                crate::lifecycle::ResizeAttachedVmRefusal::NotFound => {
+                                    "RESIZE_VM_NOT_FOUND"
+                                }
+                                crate::lifecycle::ResizeAttachedVmRefusal::Unobserved => {
+                                    "RESIZE_VM_STATE_UNOBSERVED"
+                                }
+                                crate::lifecycle::ResizeAttachedVmRefusal::NotStopped {
+                                    ..
+                                } => "RESIZE_VM_NOT_STOPPED",
+                            };
+                            return Err(ChvError::Precondition {
+                                code: code.to_string(),
+                                reason: refusal.message(vm_id),
+                            });
+                        }
                     }
                     let expected_generation = row
                         .expected_generation
@@ -5386,6 +5450,7 @@ impl Orchestrator {
                             &owner_id,
                             "data",
                             current_size as u64,
+                            durable_attached_vm_id,
                         )
                         .await
                 } else {
@@ -5406,6 +5471,7 @@ impl Orchestrator {
                             "",
                             "",
                             0,
+                            None,
                         )
                         .await
                 }
@@ -14084,6 +14150,7 @@ mod tests {
                     owner_id: String::new(),
                     volume_kind: String::new(),
                     current_size_bytes: 0,
+                    attached_vm_id: String::new(),
                 },
                 None,
             )
@@ -14166,6 +14233,7 @@ mod tests {
                     owner_id: String::new(),
                     volume_kind: String::new(),
                     current_size_bytes: 0,
+                    attached_vm_id: String::new(),
                 },
                 None,
             )
@@ -14238,6 +14306,7 @@ mod tests {
                     owner_id: String::new(),
                     volume_kind: String::new(),
                     current_size_bytes: 0,
+                    attached_vm_id: String::new(),
                 },
                 None,
             )
@@ -14969,6 +15038,7 @@ mod tests {
                     owner_id: String::new(),
                     volume_kind: String::new(),
                     current_size_bytes: 0,
+                    attached_vm_id: String::new(),
                 },
                 None,
             )
@@ -31172,6 +31242,7 @@ mod tests {
                     owner_id: String::new(),
                     volume_kind: String::new(),
                     current_size_bytes: 0,
+                    attached_vm_id: String::new(),
                 },
                 None,
             )
@@ -31351,6 +31422,7 @@ mod tests {
                     owner_id: String::new(),
                     volume_kind: String::new(),
                     current_size_bytes: 0,
+                    attached_vm_id: String::new(),
                 },
                 None,
             )
@@ -31789,6 +31861,7 @@ mod tests {
                     owner_id: String::new(),
                     volume_kind: String::new(),
                     current_size_bytes: 0,
+                    attached_vm_id: String::new(),
                 },
                 None,
             )
@@ -33228,6 +33301,7 @@ mod tests {
             owner_id: "owner-core".into(),
             volume_kind: "data".into(),
             current_size_bytes: 1024,
+            attached_vm_id: String::new(),
         }
     }
 
@@ -33285,6 +33359,249 @@ mod tests {
                 .await
                 .ok();
         });
+    }
+
+    async fn seed_core_orch_attached_resize_volume(
+        pool: &StorePool,
+        node_id: &str,
+        volume_id: &str,
+        vm_id: &str,
+    ) {
+        seed_core_orch_resize_volume(pool, node_id, volume_id).await;
+        sqlx::query("INSERT INTO vms (vm_id, display_name, node_id) VALUES (?, ?, ?)")
+            .bind(vm_id)
+            .bind(vm_id)
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .expect("seed attached resize vm");
+        sqlx::query(
+            "INSERT INTO vm_desired_state \
+             (vm_id, desired_generation, desired_power_state, target_node_id) \
+             VALUES (?, 1, 'Stopped', ?)",
+        )
+        .bind(vm_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .expect("seed attached resize vm desired");
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status, health_status, node_id, observed_power_state) \
+             VALUES (?, 1, 'Stopped', 'healthy', ?, 'Stopped')",
+        )
+        .bind(vm_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .expect("seed attached resize vm observed");
+        sqlx::query("UPDATE volume_desired_state SET attached_vm_id = ? WHERE volume_id = ?")
+            .bind(vm_id)
+            .bind(volume_id)
+            .execute(pool)
+            .await
+            .expect("attach volume desired state");
+    }
+
+    async fn accept_core_orch_attached_resize(
+        pool: &StorePool,
+        node_id: &str,
+        volume_id: &str,
+        operation_id: &str,
+        expected_generation: u64,
+        new_size_bytes: u64,
+        vm_id: &str,
+    ) -> String {
+        use crate::lifecycle::{LifecycleService as _, LifecycleServiceImplementation};
+        use chv_controlplane_store::{DesiredStateRepository, EventRepository, NodeRepository};
+        let lifecycle = LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let mut request = core_orch_resize_request(
+            node_id,
+            volume_id,
+            operation_id,
+            expected_generation,
+            new_size_bytes,
+        );
+        request.attached_vm_id = vm_id.to_string();
+        let ack = lifecycle
+            .resize_volume(request, None)
+            .await
+            .expect("qualified stopped-attached Core resize must be accepted");
+        let result = ack.result.expect("resize ack result");
+        assert_eq!(result.status, "OK");
+        result.operation_id
+    }
+
+    #[tokio::test]
+    async fn core_resize_volume_attached_stopped_dispatches_and_completes() {
+        let pool = create_test_pool().await;
+        seed_core_orch_attached_resize_volume(
+            &pool,
+            "node-orch-attached",
+            "vol-orch-attached",
+            "vm-orch-attached",
+        )
+        .await;
+        let operation_id = accept_core_orch_attached_resize(
+            &pool,
+            "node-orch-attached",
+            "vol-orch-attached",
+            "op-orch-attached",
+            1,
+            2048,
+            "vm-orch-attached",
+        )
+        .await;
+        let correlation: Option<String> =
+            sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+                .bind(&operation_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            correlation.as_deref(),
+            Some("size=2048;volume-resize-authority=core-managed;attached_vm_id=vm-orch-attached")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_core_resize_services(
+            &pattern,
+            "node-orch-attached",
+            agent.clone(),
+            MockReconcileAgent::default(),
+        );
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.resize_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "one attached resize dispatch: {calls:?}");
+        assert_eq!(calls[0].volume_id, "vol-orch-attached");
+        assert_eq!(
+            calls[0].attached_vm_id, "vm-orch-attached",
+            "dispatch must forward the durable attachment owner to stord"
+        );
+        let (status, error_code, _, _, _, _) = op_row(&pool, &operation_id).await;
+        assert_eq!(status, "Succeeded");
+        assert_eq!(error_code, None);
+        let capacity: i64 = sqlx::query_scalar(
+            "SELECT capacity_bytes FROM volumes WHERE volume_id = 'vol-orch-attached'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(capacity, 2048, "success converges capacity");
+        let (resize_to_bytes, resize_owner): (Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT resize_to_bytes, resize_operation_id \
+             FROM volume_desired_state WHERE volume_id = 'vol-orch-attached'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(resize_to_bytes, None);
+        assert_eq!(resize_owner, None);
+    }
+
+    #[tokio::test]
+    async fn core_resize_volume_attached_dispatch_refuses_non_stopped_vm() {
+        for (idx, mutation, expected_code) in [
+            (
+                0usize,
+                "UPDATE vm_observed_state SET observed_power_state = 'Running', runtime_status = 'Running' WHERE vm_id = 'vm-orch-attached-run'",
+                "RESIZE_VM_NOT_STOPPED",
+            ),
+            (
+                1usize,
+                "UPDATE vm_desired_state SET desired_power_state = 'Paused' WHERE vm_id = 'vm-orch-attached-run'",
+                "RESIZE_VM_NOT_STOPPED",
+            ),
+            (
+                2usize,
+                "UPDATE vm_observed_state SET observed_power_state = NULL WHERE vm_id = 'vm-orch-attached-run'",
+                "RESIZE_VM_STATE_UNOBSERVED",
+            ),
+        ] {
+            let pool = create_test_pool().await;
+            let operation_id = format!("op-orch-attached-run-{idx}");
+            seed_core_orch_attached_resize_volume(
+                &pool,
+                "node-orch-attached-run",
+                "vol-orch-attached-run",
+                "vm-orch-attached-run",
+            )
+            .await;
+            let accepted = accept_core_orch_attached_resize(
+                &pool,
+                "node-orch-attached-run",
+                "vol-orch-attached-run",
+                &operation_id,
+                1,
+                2048,
+                "vm-orch-attached-run",
+            )
+            .await;
+            sqlx::query(mutation).execute(&pool).await.unwrap();
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = MockLifecycleAgent {
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                ..MockLifecycleAgent::default()
+            };
+            spawn_mock_core_resize_services(
+                &pattern,
+                "node-orch-attached-run",
+                agent.clone(),
+                MockReconcileAgent::default(),
+            );
+
+            test_orchestrator(&pool, &pattern)
+                .tick()
+                .await
+                .expect("tick");
+            assert!(
+                agent.resize_calls.lock().unwrap().is_empty(),
+                "case {idx}: non-stopped VM must not reach stord"
+            );
+            let (status, _, error_message, _, _, _) = op_row(&pool, &accepted).await;
+            assert_eq!(status, "RetryPending", "case {idx}");
+            assert!(
+                error_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(expected_code),
+                "case {idx}: expected {expected_code} in {error_message:?}"
+            );
+            let capacity: i64 = sqlx::query_scalar(
+                "SELECT capacity_bytes FROM volumes WHERE volume_id = 'vol-orch-attached-run'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(capacity, 1024, "case {idx}: refusal must not grow capacity");
+        }
     }
 
     #[tokio::test]
@@ -33633,7 +33950,7 @@ mod tests {
                 setup: Some("INSERT INTO vms (vm_id, display_name) VALUES ('vm-orch-q', 'vm')"),
                 mutation: "UPDATE volume_desired_state SET attached_vm_id = 'vm-orch-q' \
                            WHERE volume_id = 'vol-orch-q'",
-                needle: "requires a detached volume",
+                needle: "attachment evidence changed since accept",
             },
             DispatchCase {
                 name: "class changed to lvm",

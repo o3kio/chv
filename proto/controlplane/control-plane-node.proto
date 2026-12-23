@@ -625,15 +625,20 @@ message ResizeVolumeRequest {
   // provenance and are never caller-trusted. `volume_spec_json` carries the
   // remaining durable row facts (`image_type`, `migratable`) so the Core
   // adapter/runtime can revalidate raw/local qualification and growth-only
-  // bounds (`new_size_bytes > current_size_bytes`). Core-managed resize is
-  // qualified for detached local raw standalone data volumes only; all other
-  // classes/attachments remain legacy-only.
+  // bounds (`new_size_bytes > current_size_bytes`). Core-managed resize
+  // qualifies detached local raw standalone data volumes and, with durable
+  // stopped-VM attachment evidence, local raw data volumes attached to a VM
+  // proven Stopped in desired and observed state; all other classes/attachments
+  // remain legacy-only.
   uint64 expected_generation = 5;
   string backend_class = 6;
   bytes volume_spec_json = 7;
   string owner_id = 8;
   string volume_kind = 9;
   uint64 current_size_bytes = 10;
+  // Additive (B3): durable attached VM id for an offline attached resize.
+  // Absent/empty preserves the detached path.
+  string attached_vm_id = 11;
 }
 
 message SnapshotVolumeRequest {

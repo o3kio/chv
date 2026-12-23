@@ -20,23 +20,45 @@ pub(crate) fn resize_size_discriminator(bytes: u64) -> String {
     format!("{RESIZE_SIZE_PREFIX}{bytes}")
 }
 
-/// Row 16: decode a `ResizeVolume` dispatch payload, tolerating the optional
-/// `;volume-resize-authority=<legacy|core-managed>` marker appended after the
-/// historical `size=<bytes>` token. Legacy bytes stay exact `size=<bytes>`.
-pub(crate) fn resize_payload_size_and_authority(value: &str) -> Option<(u64, Option<&str>)> {
+/// Row 16 / B3: decode a `ResizeVolume` dispatch payload, tolerating the
+/// optional `;volume-resize-authority=<legacy|core-managed>` marker appended
+/// after the historical `size=<bytes>` token and, for a Core-managed offline
+/// attached resize, an optional `;attached_vm_id=<vm_id>` marker. Legacy and
+/// detached payloads stay byte-identical to their pre-B3 shapes.
+pub(crate) fn resize_payload_size_and_authority_and_attached(
+    value: &str,
+) -> Option<(u64, Option<&str>, Option<&str>)> {
+    const ATTACHED_PREFIX: &str = "attached_vm_id=";
     let rest = value.strip_prefix(RESIZE_SIZE_PREFIX)?;
-    let (size, authority) = match rest.split_once(';') {
-        None => (rest, None),
-        Some((size, marker)) => {
-            let authority =
-                marker.strip_prefix(chv_controlplane_store::VOLUME_RESIZE_AUTHORITY_PREFIX)?;
-            if authority.contains(';') || authority.is_empty() {
+    let mut parts = rest.split(';');
+    let size = parts.next()?;
+    let mut authority = None;
+    let mut attached = None;
+    if let Some(marker) = parts.next() {
+        let parsed = marker.strip_prefix(chv_controlplane_store::VOLUME_RESIZE_AUTHORITY_PREFIX)?;
+        if parsed.is_empty() {
+            return None;
+        }
+        authority = Some(parsed);
+        if let Some(marker) = parts.next() {
+            let parsed = marker.strip_prefix(ATTACHED_PREFIX)?;
+            if parsed.is_empty() || !chv_common::is_safe_id(parsed) {
                 return None;
             }
-            (size, Some(authority))
+            attached = Some(parsed);
         }
-    };
+    }
+    if parts.next().is_some() {
+        return None;
+    }
     let bytes = size.parse::<u64>().ok()?;
+    Some((bytes, authority, attached))
+}
+
+/// Row 16: decode the size and optional authority marker, ignoring the B3
+/// attached marker for callers that only classify authority.
+pub(crate) fn resize_payload_size_and_authority(value: &str) -> Option<(u64, Option<&str>)> {
+    let (bytes, authority, _attached) = resize_payload_size_and_authority_and_attached(value)?;
     Some((bytes, authority))
 }
 

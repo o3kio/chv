@@ -230,6 +230,12 @@ pub enum MutationCommand {
         /// Durable `volumes.volume_kind` provenance. Core-managed resize is
         /// for standalone `data` volumes only.
         volume_kind: String,
+        /// Additive (B3): explicit durable attached VM identity for an
+        /// attached-volume resize. Absent for the historical detached path and
+        /// omitted from canonical JSON when absent so pre-B3 fingerprints and
+        /// replays stay byte-compatible.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attached_vm_id: Option<VmId>,
     },
     /// Restore one named snapshot onto a detached standalone volume.
     ///
@@ -428,9 +434,19 @@ impl MutationCommand {
             | Self::DeleteVolume { volume_id, .. }
             | Self::DeleteVolumeSnapshot { volume_id, .. }
             | Self::CreateVolume { volume_id, .. }
-            | Self::ResizeVolume { volume_id, .. }
             | Self::RestoreVolume { volume_id, .. } => {
                 vec![OperationSubject::Volume(volume_id.clone())]
+            }
+            Self::ResizeVolume {
+                volume_id,
+                attached_vm_id,
+                ..
+            } => {
+                let mut subjects = vec![OperationSubject::Volume(volume_id.clone())];
+                if let Some(vm_id) = attached_vm_id {
+                    subjects.push(OperationSubject::Vm(vm_id.clone()));
+                }
+                subjects
             }
             Self::AttachVolume { vm_id, attachment } => {
                 let mut subjects = vec![OperationSubject::Vm(vm_id.clone())];
@@ -702,6 +718,12 @@ const STORE_MIGRATION_REFUSAL_CODES: &[&str] = &[
     "MIGRATION_PAUSE_FIRST_UNSUPPORTED",
     "MIGRATION_NETWORK_UNISOLATED",
     "MIGRATION_PRECONDITION_FAILED",
+    "RESIZE_ATTACHED_VM_REQUIRED",
+    "RESIZE_ATTACHED_VM_MISMATCH",
+    "RESIZE_ATTACHMENT_AMBIGUOUS",
+    "RESIZE_VM_NOT_FOUND",
+    "RESIZE_VM_NOT_STOPPED",
+    "RESIZE_VM_STATE_UNOBSERVED",
 ];
 
 fn map_migration_store_error(error: cellhv_core_store::StoreError) -> OperationServiceError {
@@ -846,15 +868,17 @@ impl OperationService {
                 })
                 .map_err(map_migration_store_error);
         }
-        Ok(self.store.accept_operation(&AcceptOperation {
-            operation: &operation,
-            request: &request,
-            desired_vm: desired.as_ref(),
-            metadata: &submission.metadata,
-            idempotency_scope: &submission.idempotency_scope,
-            idempotency_key: &submission.idempotency_key,
-            expected_vm_version: submission.expected_vm_version,
-        })?)
+        self.store
+            .accept_operation(&AcceptOperation {
+                operation: &operation,
+                request: &request,
+                desired_vm: desired.as_ref(),
+                metadata: &submission.metadata,
+                idempotency_scope: &submission.idempotency_scope,
+                idempotency_key: &submission.idempotency_key,
+                expected_vm_version: submission.expected_vm_version,
+            })
+            .map_err(map_migration_store_error)
     }
 
     /// Migration-specific status view: durable role record plus its bound
@@ -1549,6 +1573,19 @@ impl OperationService {
     fn desired_state(&self, submission: &SubmitMutation) -> Result<Option<VmDefinition>> {
         if matches!(submission.command.subject(), OperationSubject::Volume(_)) {
             validate_volume_command(&submission.command)?;
+            if let MutationCommand::ResizeVolume {
+                volume_id,
+                attached_vm_id,
+                ..
+            } = &submission.command
+            {
+                self.store
+                    .validate_volume_resize_attachment(
+                        volume_id.as_str(),
+                        attached_vm_id.as_ref().map(VmId::as_str),
+                    )
+                    .map_err(map_migration_store_error)?;
+            }
             return Ok(None);
         }
         let expected = submission.expected_vm_version.ok_or_else(|| {
@@ -2549,6 +2586,7 @@ fn validate_volume_command(command: &MutationCommand) -> Result<()> {
             nfs_fsid,
             owner_id,
             volume_kind,
+            attached_vm_id,
         } => {
             cellhv_core_types::require_safe_id(volume_id.as_str(), "volume_id")
                 .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
@@ -2611,6 +2649,10 @@ fn validate_volume_command(command: &MutationCommand) -> Result<()> {
                         "core-managed local resize_volume only qualifies raw artifacts, got image_type '{image_type}'"
                     )));
                 }
+            }
+            if let Some(vm_id) = attached_vm_id {
+                cellhv_core_types::require_safe_id(vm_id.as_str(), "attached_vm_id")
+                    .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
             }
             let _ = migratable;
             Ok(())
@@ -6250,6 +6292,7 @@ mod tests {
             nfs_fsid: None,
             owner_id: owner_id.to_owned(),
             volume_kind: volume_kind.to_owned(),
+            attached_vm_id: None,
         }
     }
 
@@ -6517,6 +6560,253 @@ mod tests {
                 "{label} must fail validation, got {error:?}"
             );
         }
+    }
+
+    fn resize_volume_command_with_attached(
+        volume_id: &str,
+        attached_vm_id: Option<&str>,
+    ) -> MutationCommand {
+        let mut command = resize_volume_command(
+            volume_id,
+            "u-operator",
+            "data",
+            "local",
+            3,
+            2,
+            4096,
+            8192,
+            Some("raw"),
+            Some(true),
+        );
+        if let MutationCommand::ResizeVolume {
+            attached_vm_id: slot,
+            ..
+        } = &mut command
+        {
+            *slot = attached_vm_id.map(|vm| VmId::new(vm).unwrap());
+        }
+        command
+    }
+
+    fn attach_storage(service: &mut OperationService, vm_id: &VmId, volume_id: &str) -> u64 {
+        let expected = service.vm(vm_id).unwrap().resource_version.get();
+        service
+            .submit(submission(
+                MutationCommand::AttachVolume {
+                    vm_id: vm_id.clone(),
+                    attachment: cellhv_core_types::StorageAttachmentRef {
+                        attachment_id: "disk-b3".to_owned(),
+                        storage_ref: volume_id.to_owned(),
+                        read_only: false,
+                        size_bytes: None,
+                        seed_from: None,
+                        backend_class: None,
+                        nfs_mount_path: None,
+                        nfs_fsid: None,
+                        image_type: None,
+                        migratable: None,
+                        direct: None,
+                        locator: None,
+                    },
+                },
+                &format!("attach-b3-{volume_id}"),
+                &format!("attach-b3-{volume_id}-key"),
+                expected,
+            ))
+            .unwrap();
+        expected + 1
+    }
+
+    #[test]
+    fn resize_volume_attached_stopped_accepts_replays_and_locks_vm() {
+        let (_dir, _path, mut service) = service();
+        let vm_id = VmId::new("vm-b3-stopped").unwrap();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("vm-b3-stopped"),
+                },
+                "create-b3-stopped",
+                "create-b3-stopped-key",
+                1,
+            ))
+            .unwrap();
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Stopped)
+            .unwrap();
+        attach_storage(&mut service, &vm_id, "vol-b3-stopped");
+
+        let command = resize_volume_command_with_attached("vol-b3-stopped", Some("vm-b3-stopped"));
+        assert_eq!(
+            command.lock_subjects(),
+            vec![
+                OperationSubject::Vm(vm_id.clone()),
+                OperationSubject::Volume(VolumeId::new("vol-b3-stopped").unwrap()),
+            ],
+            "attached resize must lock both the volume and its durable VM so it cannot race StartVm"
+        );
+        let accepted = service
+            .submit(volume_submission(
+                command.clone(),
+                "resize-b3-stopped",
+                "resize-b3-stopped-key",
+            ))
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(
+            accepted.operation.subject,
+            OperationSubject::Volume(VolumeId::new("vol-b3-stopped").unwrap())
+        );
+        let entry = service
+            .operation(&OperationId::new("resize-b3-stopped").unwrap())
+            .unwrap();
+        let envelope = CanonicalRequest::try_from_value(&entry.request)
+            .unwrap()
+            .expect("canonical attached resize envelope");
+        assert_eq!(envelope.command, command);
+        assert_eq!(
+            entry.request["command"]["attached_vm_id"],
+            serde_json::json!("vm-b3-stopped")
+        );
+
+        let replay = service
+            .submit(volume_submission(
+                command,
+                "resize-b3-stopped-replay",
+                "resize-b3-stopped-key",
+            ))
+            .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(replay.operation.id.as_str(), "resize-b3-stopped");
+
+        // Pre-B3 detached canonical JSON stays byte-compatible: no
+        // attached_vm_id key at all when the field is absent.
+        let detached = resize_volume_command_with_attached("vol-b3-detached", None);
+        let detached_json = serde_json::to_value(&detached).unwrap();
+        assert!(
+            detached_json.get("attached_vm_id").is_none(),
+            "absent attached_vm_id must serialize omit for pre-B3 fingerprints: {detached_json}"
+        );
+    }
+
+    #[test]
+    fn resize_volume_attached_refuses_missing_mismatched_and_non_stopped_vm() {
+        let (_dir, _path, mut service) = service();
+        let vm_id = VmId::new("vm-b3-state").unwrap();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("vm-b3-state"),
+                },
+                "create-b3-state",
+                "create-b3-state-key",
+                1,
+            ))
+            .unwrap();
+        let version_after_attach = attach_storage(&mut service, &vm_id, "vol-b3-state");
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Stopped)
+            .unwrap();
+
+        let refuse = |service: &mut OperationService,
+                      label: &str,
+                      command: MutationCommand,
+                      code: &str| {
+            let error = service
+                .submit(volume_submission(
+                    command,
+                    &format!("resize-b3-{label}"),
+                    &format!("resize-b3-{label}-key"),
+                ))
+                .expect_err(label);
+            assert!(
+                matches!(&error, OperationServiceError::Refused { code: actual, .. } if actual == code),
+                "{label} must refuse with {code}, got {error:?}"
+            );
+        };
+
+        refuse(
+            &mut service,
+            "required",
+            resize_volume_command_with_attached("vol-b3-state", None),
+            "RESIZE_ATTACHED_VM_REQUIRED",
+        );
+        refuse(
+            &mut service,
+            "mismatch",
+            resize_volume_command_with_attached("vol-b3-state", Some("vm-other")),
+            "RESIZE_ATTACHED_VM_MISMATCH",
+        );
+        // Supplied attached_vm_id for a detached volume.
+        refuse(
+            &mut service,
+            "supplied-without-attachment",
+            resize_volume_command_with_attached("vol-b3-detached", Some("vm-b3-state")),
+            "RESIZE_ATTACHED_VM_MISMATCH",
+        );
+
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Unknown)
+            .unwrap();
+        refuse(
+            &mut service,
+            "unobserved",
+            resize_volume_command_with_attached("vol-b3-state", Some("vm-b3-state")),
+            "RESIZE_VM_STATE_UNOBSERVED",
+        );
+
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Running)
+            .unwrap();
+        service
+            .submit(submission(
+                MutationCommand::StartVm {
+                    vm_id: vm_id.clone(),
+                },
+                "start-b3-state",
+                "start-b3-state-key",
+                version_after_attach,
+            ))
+            .unwrap();
+        refuse(
+            &mut service,
+            "desired-running",
+            resize_volume_command_with_attached("vol-b3-state", Some("vm-b3-state")),
+            "RESIZE_VM_NOT_STOPPED",
+        );
+        service
+            .submit(submission(
+                MutationCommand::PauseVm {
+                    vm_id: vm_id.clone(),
+                },
+                "pause-b3-state",
+                "pause-b3-state-key",
+                version_after_attach + 1,
+            ))
+            .unwrap();
+        refuse(
+            &mut service,
+            "paused",
+            resize_volume_command_with_attached("vol-b3-state", Some("vm-b3-state")),
+            "RESIZE_VM_NOT_STOPPED",
+        );
+        // Desired stopped but observed still Running must fail closed.
+        service
+            .submit(submission(
+                MutationCommand::StopVm {
+                    vm_id: vm_id.clone(),
+                },
+                "stop-b3-state",
+                "stop-b3-state-key",
+                version_after_attach + 2,
+            ))
+            .unwrap();
+        refuse(
+            &mut service,
+            "observed-running",
+            resize_volume_command_with_attached("vol-b3-state", Some("vm-b3-state")),
+            "RESIZE_VM_NOT_STOPPED",
+        );
     }
 
     #[allow(clippy::too_many_arguments)]

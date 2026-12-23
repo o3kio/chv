@@ -248,9 +248,11 @@ pub enum LegacyVolumeMutation {
         owner_id: String,
         volume_kind: String,
     },
-    /// Row 16: detached standalone data-volume resize. Only the local class,
+    /// Row 16 / B3: standalone data-volume resize. Only the local class,
     /// raw image format, and growth-only sizes are qualified; NFS/export
     /// fields and unknown spec fields are refused before any journal row.
+    /// `attached_vm_id` is the optional durable owner for an offline attached
+    /// resize; absent/empty preserves the detached path.
     Resize {
         volume_id: String,
         /// Caller-observed pre-resize generation, distinct from
@@ -262,6 +264,7 @@ pub enum LegacyVolumeMutation {
         volume_kind: String,
         current_size_bytes: u64,
         new_size_bytes: u64,
+        attached_vm_id: String,
     },
 }
 
@@ -1271,6 +1274,7 @@ pub fn adapt_legacy_volume_mutation(
             volume_kind,
             current_size_bytes,
             new_size_bytes,
+            attached_vm_id,
         } => {
             cellhv_core_types::require_safe_id(&volume_id, "volume_id")?;
             let volume_id = cellhv_core_types::VolumeId::new(volume_id)?;
@@ -1319,6 +1323,12 @@ pub fn adapt_legacy_volume_mutation(
                     "core-managed resize_volume is growth-only: new_size_bytes must be greater than current_size_bytes",
                 );
             }
+            let attached_vm_id = if attached_vm_id.is_empty() {
+                None
+            } else {
+                cellhv_core_types::require_safe_id(&attached_vm_id, "attached_vm_id")?;
+                Some(VmId::new(attached_vm_id)?)
+            };
             let spec = parse_resize_volume_spec(&volume_spec_json)?;
             (
                 volume_id.clone(),
@@ -1335,6 +1345,7 @@ pub fn adapt_legacy_volume_mutation(
                     nfs_fsid: None,
                     owner_id,
                     volume_kind,
+                    attached_vm_id,
                 },
             )
         }
@@ -4755,6 +4766,7 @@ mod tests {
                 volume_kind: kind.into(),
                 current_size_bytes: current,
                 new_size_bytes: new,
+                attached_vm_id: String::new(),
             },
         )
     }
@@ -4796,10 +4808,12 @@ mod tests {
             nfs_fsid,
             owner_id,
             volume_kind,
+            attached_vm_id,
         } = result.submission.command
         else {
             panic!("expected ResizeVolume");
         };
+        assert!(attached_vm_id.is_none());
         assert_eq!(volume_id.as_str(), "vol-core-resize");
         assert_eq!(source_generation, version(7));
         assert_eq!(expected_generation, version(4));

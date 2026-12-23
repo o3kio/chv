@@ -38,6 +38,21 @@ pub enum RuntimeFailure {
     /// #1080 F1: the caller's `expected_generation` did not match this node's
     /// authoritative last-observed volume generation (or none was observed).
     VolumeGenerationMismatch,
+    /// B3: an attached-volume resize must carry the durable attached VM id
+    /// when attachment evidence names an owner.
+    ResizeAttachmentRequired,
+    /// B3: resize `attached_vm_id` disagrees with durable attachment evidence
+    /// or was supplied for a detached volume.
+    ResizeAttachmentMismatch,
+    /// B3: attachment evidence for resize is ambiguous/unverifiable.
+    ResizeAttachmentAmbiguous,
+    /// B3: the attached VM named by durable attachment evidence is missing.
+    ResizeVmNotFound,
+    /// B3: the attached VM is running, paused, transitioning, or otherwise
+    /// not Stopped in both desired and observed state.
+    ResizeVmNotStopped,
+    /// B3: the attached VM has no explicit observed power-state evidence.
+    ResizeVmStateUnobserved,
     /// E04/#939 snapshot or clone copy capacity exhaustion: the destination
     /// lacks space for the copy (pre-check or a copy-time `ENOSPC`/`EDQUOT`).
     ResourceExhausted,
@@ -147,6 +162,12 @@ impl RuntimeFailure {
             Self::SnapshotInUse => "SNAPSHOT_IN_USE",
             Self::VolumeInUse => "VOLUME_IN_USE",
             Self::VolumeGenerationMismatch => "VOLUME_GENERATION_MISMATCH",
+            Self::ResizeAttachmentRequired => "RESIZE_ATTACHED_VM_REQUIRED",
+            Self::ResizeAttachmentMismatch => "RESIZE_ATTACHED_VM_MISMATCH",
+            Self::ResizeAttachmentAmbiguous => "RESIZE_ATTACHMENT_AMBIGUOUS",
+            Self::ResizeVmNotFound => "RESIZE_VM_NOT_FOUND",
+            Self::ResizeVmNotStopped => "RESIZE_VM_NOT_STOPPED",
+            Self::ResizeVmStateUnobserved => "RESIZE_VM_STATE_UNOBSERVED",
             Self::ResourceExhausted => "RESOURCE_EXHAUSTED",
             Self::AttachDiskBufferedIo => "ATTACH_DISK_BUFFERED_IO",
             Self::AttachDiskLiveSpecUnresolved => "ATTACH_DISK_LIVE_SPEC_UNRESOLVED",

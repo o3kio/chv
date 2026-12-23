@@ -365,8 +365,141 @@ test.describe('VM Hardware tab', () => {
 		await expect(disks.getByText('20 GiB')).toBeVisible();
 		expect(detailGets).toBeGreaterThanOrEqual(3);
 		await expect(disks.getByTestId('disk-resize-reason')).toContainText(
-			'Resize requires a detached local raw volume (online resize pending B3)'
+			"standalone data volumes (volume kind is 'unknown')"
 		);
+		await expect(disks.getByTestId('disk-resize-guest-note')).toContainText(
+			"expanding the guest filesystem is the operator's job"
+		);
+	});
+
+	test('resizes a stopped attached local raw volume and states guest filesystem growth', async ({
+		page
+	}) => {
+		const volume = {
+			volume_id: 'vol-data',
+			name: 'data-disk',
+			size: '20.0 GiB',
+			capacity_bytes: 20 * 1024 ** 3,
+			device_name: 'vdb',
+			read_only: false,
+			health: 'healthy',
+			desired_generation: 3,
+			volume_kind: 'data',
+			storage_class: 'local',
+			image_type: 'raw',
+			owner_id: 'u-admin',
+			export_ref: ''
+		};
+		const detail = { summary: { ...baseSummary(), attached_volumes: [volume] } };
+		const payloads: Array<Record<string, unknown>> = [];
+		let detailGets = 0;
+
+		await page.route('**/v1/vms/get', async (route) => {
+			detailGets += 1;
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(detail)
+			});
+		});
+		await page.route('**/v1/volumes/mutate', async (route) => {
+			const body = route.request().postDataJSON() as Record<string, unknown>;
+			payloads.push(body);
+			detail.summary.attached_volumes = [
+				{
+					...volume,
+					size: '30.0 GiB',
+					capacity_bytes: 30 * 1024 ** 3,
+					desired_generation: 4
+				}
+			];
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					accepted: true,
+					task_id: 'task-resize-disk',
+					volume_id: 'vol-data',
+					summary: 'Resizing volume data-disk'
+				})
+			});
+		});
+
+		await gotoHardware(page);
+		const disks = page.getByRole('heading', { name: 'Disks' }).locator('xpath=ancestor::section[1]');
+		const resize = disks.getByTestId('disk-resize-vol-data');
+		await expect(resize).not.toHaveAttribute('aria-disabled', 'true');
+		await expect(disks.getByTestId('disk-resize-reason')).toHaveCount(0);
+		await expect(disks.getByTestId('disk-resize-guest-note')).toContainText(
+			"expanding the guest filesystem is the operator's job"
+		);
+
+		await resize.click();
+		const dialog = page.getByRole('dialog', { name: 'Resize disk' });
+		await expect(dialog).toBeVisible();
+		await expect(dialog.getByTestId('disk-resize-guest-note')).toContainText(
+			"expanding the guest filesystem is the operator's job"
+		);
+		await dialog.getByLabel(/New size \(GiB\)/).fill('30');
+		await dialog.getByRole('button', { name: 'Resize' }).click();
+
+		await expect.poll(() => payloads.length).toBe(1);
+		expect(payloads[0]).toEqual({
+			volume_id: 'vol-data',
+			action: 'resize',
+			force: false,
+			resize_bytes: 30 * 1024 ** 3,
+			expected_generation: 3
+		});
+		await expect(dialog).toHaveCount(0);
+		await expect(disks.getByText('30.0 GiB')).toBeVisible();
+		expect(detailGets).toBeGreaterThanOrEqual(2);
+	});
+
+	test('disables attached disk resize for a running instance with a truthful reason', async ({
+		page
+	}) => {
+		const detail = {
+			summary: baseSummary({
+				power_state: 'Running',
+				desired_power_state: 'Running',
+				observed_power_state: 'Running',
+				attached_volumes: [
+					{
+						volume_id: 'vol-data',
+						name: 'data-disk',
+						size: '20.0 GiB',
+						capacity_bytes: 20 * 1024 ** 3,
+						device_name: 'vdb',
+						read_only: false,
+						health: 'healthy',
+						desired_generation: 3,
+						volume_kind: 'data',
+						storage_class: 'local',
+						image_type: 'raw',
+						owner_id: 'u-admin',
+						export_ref: ''
+					}
+				]
+			})
+		};
+		await page.route('**/v1/vms/get', async (route) => {
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(detail)
+			});
+		});
+
+		await gotoHardware(page);
+		const disks = page.getByRole('heading', { name: 'Disks' }).locator('xpath=ancestor::section[1]');
+		const resize = disks.getByTestId('disk-resize-vol-data');
+		await expect(resize).toHaveAttribute('aria-disabled', 'true');
+		await expect(disks.getByTestId('disk-resize-reason')).toContainText(
+			'Stop the instance before resizing an attached disk'
+		);
+		await resize.click({ force: true });
+		await expect(page.getByRole('dialog')).toHaveCount(0);
 	});
 
 	test('a running VM shows the disabled edit reason and cannot open the dialog', async ({

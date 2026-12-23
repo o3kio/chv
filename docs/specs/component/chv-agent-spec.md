@@ -140,7 +140,9 @@ messages.
 Core operation status observation (#947): `LifecycleService/GetOperationStatus`
 is a read-only, node-scoped view of one Core journal row for the mapped
 `CoreOperationKind` values 1–10: volume kinds `SnapshotVolume`, `CloneVolume`,
-`DeleteVolume`, `DeleteVolumeSnapshot`, `CreateVolume`, `ResizeVolume`, and
+`DeleteVolume`, `DeleteVolumeSnapshot`, `CreateVolume`, `ResizeVolume`
+  (detached local raw and, for B3 step 1, offline-attached local raw with a VM
+  proven `Stopped` in desired+observed state; no hot-plug), and
 `RestoreVolume`; and VM kinds `SnapshotVm`, `UpdateVm`, and `RestoreSnapshot`.
 `PauseVm`/`ResumeVm` have no `CoreOperationKind`/`GetOperationStatus` mapping.
 The control plane's execution poll uses it to terminalise an operation whose

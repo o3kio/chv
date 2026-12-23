@@ -1078,6 +1078,19 @@ impl CoreStore {
         self.get_vm(&definition.id)
     }
 
+    /// B3: validate durable attachment and strict stopped-state evidence for
+    /// a Core-managed volume resize. A detached resize must carry no
+    /// `attached_vm_id`; an attached resize must name the single durable
+    /// storage attachment owner, whose live VM must be `Stopped` in both
+    /// desired and observed state. Fail closed with coded domain errors.
+    pub fn validate_volume_resize_attachment(
+        &self,
+        volume_id: &str,
+        attached_vm_id: Option<&str>,
+    ) -> Result<()> {
+        validate_volume_resize_attachment_conn(&self.conn, volume_id, attached_vm_id)
+    }
+
     pub fn get_vm(&self, vm_id: &VmId) -> Result<VmDefinition> {
         let raw: Option<String> = self
             .conn
@@ -5793,6 +5806,109 @@ fn read_update_vm_effect(
     Ok(Some(effect))
 }
 
+fn validate_volume_resize_attachment_conn(
+    conn: &Connection,
+    volume_id: &str,
+    attached_vm_id: Option<&str>,
+) -> Result<()> {
+    let mut statement = conn.prepare(
+        "SELECT vm_id FROM attachments WHERE kind='storage' AND provider_ref=?1 ORDER BY vm_id",
+    )?;
+    let owners = statement
+        .query_map([volume_id], |row| row.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if owners.len() > 1 {
+        return Err(StoreError::InvalidDomain(format!(
+            "RESIZE_ATTACHMENT_AMBIGUOUS: volume {volume_id} has multiple durable storage attachment owners: {}",
+            owners.join(", ")
+        )));
+    }
+    match (owners.first(), attached_vm_id) {
+        (None, None) => Ok(()),
+        (None, Some(vm_id)) => Err(StoreError::InvalidDomain(format!(
+            "RESIZE_ATTACHED_VM_MISMATCH: volume {volume_id} has no durable storage attachment but resize supplied attached_vm_id '{vm_id}'"
+        ))),
+        (Some(_), None) => Err(StoreError::InvalidDomain(format!(
+            "RESIZE_ATTACHED_VM_REQUIRED: volume {volume_id} is durably attached; an attached resize must carry the durable attached_vm_id"
+        ))),
+        (Some(owner), Some(vm_id)) => {
+            if owner != vm_id {
+                return Err(StoreError::InvalidDomain(format!(
+                    "RESIZE_ATTACHED_VM_MISMATCH: volume {volume_id} is attached to VM '{owner}', not supplied VM '{vm_id}'"
+                )));
+            }
+            let power: Option<(String, String, Option<String>)> = conn
+                .query_row(
+                    "SELECT requested_power_state, observed_power_state, deleted_at FROM vms WHERE vm_id=?1",
+                    [vm_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let Some((requested, observed, deleted_at)) = power else {
+                return Err(StoreError::InvalidDomain(format!(
+                    "RESIZE_VM_NOT_FOUND: volume {volume_id} is attached to missing VM '{vm_id}'"
+                )));
+            };
+            if deleted_at.is_some() {
+                return Err(StoreError::InvalidDomain(format!(
+                    "RESIZE_VM_NOT_FOUND: volume {volume_id} is attached to deleted VM '{vm_id}'"
+                )));
+            }
+            if requested != "stopped" {
+                return Err(StoreError::InvalidDomain(format!(
+                    "RESIZE_VM_NOT_STOPPED: volume {volume_id} attached VM '{vm_id}' desired_power_state is '{requested}', not 'stopped'"
+                )));
+            }
+            if observed == "unknown" {
+                return Err(StoreError::InvalidDomain(format!(
+                    "RESIZE_VM_STATE_UNOBSERVED: volume {volume_id} attached VM '{vm_id}' has no observed power state"
+                )));
+            }
+            if observed != "stopped" {
+                return Err(StoreError::InvalidDomain(format!(
+                    "RESIZE_VM_NOT_STOPPED: volume {volume_id} attached VM '{vm_id}' observed_power_state is '{observed}', not 'stopped'"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn resize_volume_attachment_request(
+    request: &serde_json::Value,
+) -> Result<(String, Option<String>)> {
+    let command = request
+        .get("command")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            StoreError::InvalidDomain("resize request has no command object".to_owned())
+        })?;
+    if command.get("command").and_then(serde_json::Value::as_str) != Some("resize_volume") {
+        return Err(StoreError::InvalidDomain(
+            "resize request command tag is not resize_volume".to_owned(),
+        ));
+    }
+    let volume_id = command
+        .get("volume_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| StoreError::InvalidDomain("resize request has no volume_id".to_owned()))?
+        .to_owned();
+    let attached_vm_id = match command.get("attached_vm_id") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(vm_id)) => Some(vm_id.clone()),
+        Some(_) => {
+            return Err(StoreError::InvalidDomain(
+                "resize request attached_vm_id must be a string".to_owned(),
+            ))
+        }
+    };
+    if let Some(vm_id) = attached_vm_id.as_deref() {
+        cellhv_core_types::require_safe_id(vm_id, "attached_vm_id")
+            .map_err(|error| StoreError::InvalidDomain(error.to_string()))?;
+    }
+    Ok((volume_id, attached_vm_id))
+}
+
 fn persist_accepted_desired_state(
     conn: &Connection,
     request: &AcceptOperation<'_>,
@@ -5885,6 +6001,20 @@ fn persist_accepted_desired_state(
                             "journal-only volume operation must not carry an expected VM version"
                                 .to_owned(),
                         ));
+                    }
+                    if operation.kind == OperationKind::ResizeVolume {
+                        let (volume_id, attached_vm_id) =
+                            resize_volume_attachment_request(request.request)?;
+                        if operation.volume_id().map(|id| id.as_str()) != Some(volume_id.as_str()) {
+                            return Err(StoreError::InvalidDomain(format!(
+                                "resize command volume_id '{volume_id}' disagrees with operation subject volume"
+                            )));
+                        }
+                        validate_volume_resize_attachment_conn(
+                            conn,
+                            &volume_id,
+                            attached_vm_id.as_deref(),
+                        )?;
                     }
                     // The idempotency ledger requires a positive version on
                     // replay. Volume operations carry their generation inside
@@ -13420,6 +13550,167 @@ mod tests {
         );
         assert_eq!(entry.operation.status, OperationStatus::Succeeded);
         assert_eq!(entry.request, request);
+    }
+
+    #[test]
+    fn resize_volume_attached_validation_fails_closed_for_missing_deleted_and_ambiguous_owners() {
+        let (_directory, _path, mut store) = new_store();
+        store.create_vm(&vm("vm-attached", 1)).unwrap();
+        store.create_vm(&vm("vm-second", 1)).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE vms SET requested_power_state='stopped', observed_power_state='stopped' WHERE vm_id='vm-attached'",
+                [],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO attachments (attachment_id,vm_id,kind,provider_ref,requested_state,observed_state,resource_version) VALUES ('disk-a','vm-attached','storage','vol-attached','attached','unknown',1)",
+                [],
+            )
+            .unwrap();
+
+        // Direct store validation and accept both prove the single stopped owner.
+        store
+            .validate_volume_resize_attachment("vol-attached", Some("vm-attached"))
+            .expect("stopped attached owner");
+        let request = serde_json::json!({
+            "command": {
+                "command": "resize_volume",
+                "volume_id": "vol-attached",
+                "source_generation": 3,
+                "expected_generation": 3,
+                "backend_class": "local",
+                "size_bytes": 8192,
+                "current_size_bytes": 4096,
+                "image_type": "raw",
+                "migratable": true,
+                "nfs_mount_path": null,
+                "nfs_fsid": null,
+                "owner_id": "u-operator",
+                "volume_kind": "data",
+                "attached_vm_id": "vm-attached"
+            },
+            "expected_vm_version": null
+        });
+        let operation = volume_operation(
+            "op-resize-attached-store",
+            OperationKind::ResizeVolume,
+            "vol-attached",
+            &request,
+        );
+        let accepted = store
+            .accept_operation(&AcceptOperation {
+                operation: &operation,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "volume-tests",
+                idempotency_key: &IdempotencyKey::new("volume-resize-attached").unwrap(),
+                expected_vm_version: None,
+            })
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+
+        let expect_code = |result: Result<()>, code: &str| {
+            let error = result.expect_err(code);
+            assert!(
+                matches!(
+                    &error,
+                    StoreError::InvalidDomain(message) if message.starts_with(&format!("{code}:"))
+                ),
+                "expected {code}, got {error:?}"
+            );
+        };
+        expect_code(
+            store.validate_volume_resize_attachment("vol-attached", None),
+            "RESIZE_ATTACHED_VM_REQUIRED",
+        );
+        expect_code(
+            store.validate_volume_resize_attachment("vol-attached", Some("vm-second")),
+            "RESIZE_ATTACHED_VM_MISMATCH",
+        );
+        expect_code(
+            store.validate_volume_resize_attachment("vol-detached", Some("vm-attached")),
+            "RESIZE_ATTACHED_VM_MISMATCH",
+        );
+
+        // Two durable storage owners for the same backing is ambiguous.
+        store
+            .conn
+            .execute(
+                "INSERT INTO attachments (attachment_id,vm_id,kind,provider_ref,requested_state,observed_state,resource_version) VALUES ('disk-b','vm-second','storage','vol-attached','attached','unknown',1)",
+                [],
+            )
+            .unwrap();
+        expect_code(
+            store.validate_volume_resize_attachment("vol-attached", Some("vm-attached")),
+            "RESIZE_ATTACHMENT_AMBIGUOUS",
+        );
+        // The transactional accept path repeats the same fail-closed check.
+        let ambiguous_request = serde_json::json!({
+            "command": {
+                "command": "resize_volume",
+                "volume_id": "vol-attached",
+                "source_generation": 3,
+                "expected_generation": 3,
+                "backend_class": "local",
+                "size_bytes": 8192,
+                "current_size_bytes": 4096,
+                "image_type": "raw",
+                "migratable": true,
+                "nfs_mount_path": null,
+                "nfs_fsid": null,
+                "owner_id": "u-operator",
+                "volume_kind": "data",
+                "attached_vm_id": "vm-attached"
+            },
+            "expected_vm_version": null
+        });
+        let ambiguous_operation = volume_operation(
+            "op-resize-attached-ambiguous",
+            OperationKind::ResizeVolume,
+            "vol-attached",
+            &ambiguous_request,
+        );
+        let error = store
+            .accept_operation(&AcceptOperation {
+                operation: &ambiguous_operation,
+                request: &ambiguous_request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "volume-tests",
+                idempotency_key: &IdempotencyKey::new("volume-resize-attached-ambiguous").unwrap(),
+                expected_vm_version: None,
+            })
+            .expect_err("ambiguous accept must roll back");
+        assert!(
+            matches!(
+                &error,
+                StoreError::InvalidDomain(message)
+                    if message.starts_with("RESIZE_ATTACHMENT_AMBIGUOUS:")
+            ),
+            "unexpected error: {error:?}"
+        );
+
+        // A tombstoned/deleted VM is refused as not found.
+        store
+            .conn
+            .execute("DELETE FROM attachments WHERE vm_id='vm-second'", [])
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE vms SET deleted_at='2026-01-01T00:00:00Z' WHERE vm_id='vm-attached'",
+                [],
+            )
+            .unwrap();
+        expect_code(
+            store.validate_volume_resize_attachment("vol-attached", Some("vm-attached")),
+            "RESIZE_VM_NOT_FOUND",
+        );
     }
 
     #[test]

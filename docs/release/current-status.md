@@ -179,14 +179,20 @@ its published artifact.
   claims). Non-local classes (`lvm`, `ceph`, `iscsi`, `nfs`) remain refused on
   core-managed nodes and legacy-only; this is not all-class retirement and has
   no KVM qualification.
-- **Core-managed standalone volume resize (row 16, local detached raw
-  growth-only, #1108).** Merged to `main` as
-  `12fb7a66c4482ae40f1875472949b8d4a70c7940` after the rc.23 cut; it is **not
-  part of rc.23**. Detached local raw standalone `data` volumes can grow
-  through a Core-journaled `ResizeVolume` operation with a positive matching
-  `expected_generation` and no export linkage; non-local classes, qcow2/
-  unknown images, attached volumes, and shrink/equal-size requests remain
-  refused on core-managed nodes and legacy-only. This has no KVM qualification.
+- **Core-managed standalone volume resize (row 16, local raw detached and
+  offline-attached growth-only, #1108 + B3 step 1 #1203).** Merged to `main`
+  as `12fb7a66c4482ae40f1875472949b8d4a70c7940` after the rc.23 cut (detached
+  local raw slice); it is **not part of rc.23**. B3 step 1 (2026-12-23, #1203)
+  additionally qualifies a local raw `data` volume attached to a VM proven
+  `Stopped` in durable desired and observed state with explicit matching
+  `attached_vm_id`, growth-only, with a Core VM-subject race lock, distinct
+  resize oracle (delete/snapshot `any_attachment` unchanged), no hot-plug or
+  `vm.resize-disk`, and operation-scoped stord path with no session/lease.
+  Both slices require a positive matching `expected_generation` and no export
+  linkage; non-local classes, qcow2/unknown images, online/running/paused/
+  unobserved attached volumes, and shrink/equal-size requests remain refused
+  on core-managed nodes and legacy-only. `chvctl vm disk resize` remains
+  deferred to C1b. This has no KVM qualification.
 - **Core-managed standalone volume restore (row 3, local detached raw
   qualification).** Implemented on `main` after the rc.23 cut; it is **not in
   `v0.4.0-rc.22` or `v0.4.0-rc.23`**. Detached local raw standalone `data`

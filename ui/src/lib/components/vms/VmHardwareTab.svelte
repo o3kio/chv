@@ -47,6 +47,9 @@
 	vmName={detail.summary.name}
 	nodeId={detail.summary.node_id}
 	volumes={detail.summary.attached_volumes ?? []}
+	desiredPowerState={detail.summary.desired_power_state ?? null}
+	observedPowerState={detail.summary.observed_power_state ?? null}
+	powerState={detail.summary.power_state}
 />
 
 <VmNetworkSection

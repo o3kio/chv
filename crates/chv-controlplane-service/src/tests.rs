@@ -9042,6 +9042,7 @@ async fn test_resize_volume_persists_resize_to_bytes() {
         owner_id: String::new(),
         volume_kind: String::new(),
         current_size_bytes: 0,
+        attached_vm_id: String::new(),
     };
 
     service.resize_volume(req, None).await.unwrap();
@@ -9103,6 +9104,7 @@ async fn test_resize_volume_preserves_existing_volume_shape() {
         owner_id: String::new(),
         volume_kind: String::new(),
         current_size_bytes: 0,
+        attached_vm_id: String::new(),
     };
 
     service.resize_volume(req, None).await.unwrap();
@@ -9554,6 +9556,7 @@ async fn test_resize_volume_payload_changes_affect_idempotency() {
         owner_id: String::new(),
         volume_kind: String::new(),
         current_size_bytes: 0,
+        attached_vm_id: String::new(),
     };
 
     let req_two = proto::ResizeVolumeRequest {
@@ -9649,6 +9652,7 @@ async fn test_resize_volume_rejects_missing_volume() {
         owner_id: String::new(),
         volume_kind: String::new(),
         current_size_bytes: 0,
+        attached_vm_id: String::new(),
     };
 
     match service.resize_volume(req, None).await {
@@ -12748,6 +12752,7 @@ async fn same_rpc_replay_on_a_different_resource_is_refused() {
         owner_id: String::new(),
         volume_kind: String::new(),
         current_size_bytes: 0,
+        attached_vm_id: String::new(),
     };
     service
         .resize_volume(resize("vol-leg-1"), None)
@@ -26769,6 +26774,7 @@ fn core_resize_request(
         owner_id: "owner-core".into(),
         volume_kind: "data".into(),
         current_size_bytes: 1024,
+        attached_vm_id: String::new(),
     }
 }
 
@@ -26971,6 +26977,337 @@ async fn core_resize_volume_accepts_qualified_detached_local_and_replays() {
     assert_eq!(resize_after, Some(2048));
     assert_eq!(owner_after.as_deref(), Some(operation_id.as_str()));
     assert_eq!(generation_after, recorded_desired);
+}
+
+async fn seed_resize_attached_vm(
+    pool: &StorePool,
+    vm_id: &str,
+    node_id: &str,
+    desired_power_state: Option<&str>,
+    observed_power_state: Option<&str>,
+    runtime_status: &str,
+) {
+    sqlx::query("INSERT INTO vms (vm_id, display_name, node_id) VALUES (?, ?, ?)")
+        .bind(vm_id)
+        .bind(vm_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+         (vm_id, desired_generation, desired_power_state, target_node_id) \
+         VALUES (?, 1, ?, ?)",
+    )
+    .bind(vm_id)
+    .bind(desired_power_state)
+    .bind(node_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, health_status, node_id, observed_power_state) \
+         VALUES (?, 1, ?, 'healthy', ?, ?)",
+    )
+    .bind(vm_id)
+    .bind(runtime_status)
+    .bind(node_id)
+    .bind(observed_power_state)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn core_resize_volume_attached_stopped_accepts_and_replays() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_core_resize_volume(&pool, "node-core-a", Some("core-managed"), "vol-core-a").await;
+    seed_resize_attached_vm(
+        &pool,
+        "vm-core-a",
+        "node-core-a",
+        Some("Stopped"),
+        Some("Stopped"),
+        "Stopped",
+    )
+    .await;
+    sqlx::query(
+        "UPDATE volume_desired_state SET attached_vm_id = 'vm-core-a' \
+         WHERE volume_id = 'vol-core-a'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut request = core_resize_request(
+        "node-core-a",
+        "vol-core-a",
+        "req-core-attached-accept",
+        "auto",
+        2048,
+        1,
+    );
+    request.attached_vm_id = "vm-core-a".into();
+    let ack = service
+        .resize_volume(request.clone(), None)
+        .await
+        .expect("stopped-attached Core resize must accept");
+    let operation_id = ack.result.expect("ack result").operation_id;
+    assert_eq!(
+        operation_id,
+        operation_id_for_request_key(&pool, "req-core-attached-accept").await
+    );
+    let (correlation_id, status): (Option<String>, String) =
+        sqlx::query_as("SELECT correlation_id, status FROM operations WHERE operation_id = ?")
+            .bind(&operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        correlation_id.as_deref(),
+        Some("size=2048;volume-resize-authority=core-managed;attached_vm_id=vm-core-a")
+    );
+    assert_eq!(status, "Accepted");
+    let (resize_to_bytes, resize_operation_id): (Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT resize_to_bytes, resize_operation_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-core-a'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(resize_to_bytes, Some(2048));
+    assert_eq!(resize_operation_id.as_deref(), Some(operation_id.as_str()));
+
+    let replay = service
+        .resize_volume(request.clone(), None)
+        .await
+        .expect("exact attached replay must accept");
+    assert_eq!(
+        replay.result.expect("ack result").operation_id,
+        operation_id
+    );
+    let op_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(op_count, 1, "replay must not journal a second operation");
+
+    let mut changed_attachment = request;
+    changed_attachment.attached_vm_id = "vm-core-other".into();
+    assert_replay_conflict(
+        service.resize_volume(changed_attachment, None).await,
+        "changed-attachment Core replay",
+        &["attached_vm_id", "vm-core-a", "vm-core-other"],
+    );
+    let op_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(op_count, 1);
+}
+
+#[tokio::test]
+async fn core_resize_volume_attached_refuses_unproven_vm_state_without_side_effects() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_core_resize_volume(&pool, "node-core-ar", Some("core-managed"), "vol-core-ar").await;
+    seed_resize_attached_vm(
+        &pool,
+        "vm-core-ar",
+        "node-core-ar",
+        Some("Stopped"),
+        Some("Stopped"),
+        "Stopped",
+    )
+    .await;
+    sqlx::query(
+        "UPDATE volume_desired_state SET attached_vm_id = 'vm-core-ar' \
+         WHERE volume_id = 'vol-core-ar'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let base = core_resize_request(
+        "node-core-ar",
+        "vol-core-ar",
+        "req-core-ar",
+        "auto",
+        2048,
+        1,
+    );
+
+    // Default request without attached_vm_id for an attached volume.
+    assert_core_resize_refused_without_side_effects(
+        &service,
+        &pool,
+        base.clone(),
+        "vol-core-ar",
+        "attached missing owner",
+        "InvalidArgument",
+        "requires attached_vm_id 'vm-core-ar'",
+    )
+    .await;
+
+    let mut with_owner = base.clone();
+    with_owner.attached_vm_id = "vm-core-ar".into();
+
+    let mut mismatched = base.clone();
+    mismatched.attached_vm_id = "vm-core-other".into();
+    assert_core_resize_refused_without_side_effects(
+        &service,
+        &pool,
+        mismatched,
+        "vol-core-ar",
+        "attached owner mismatch",
+        "InvalidArgument",
+        "does not match durable attachment owner",
+    )
+    .await;
+
+    // Detached volume supplied with attached_vm_id.
+    sqlx::query(
+        "UPDATE volume_desired_state SET attached_vm_id = NULL WHERE volume_id = 'vol-core-ar'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_core_resize_refused_without_side_effects(
+        &service,
+        &pool,
+        with_owner.clone(),
+        "vol-core-ar",
+        "supplied id without attachment",
+        "InvalidArgument",
+        "supplied-without-attachment is refused",
+    )
+    .await;
+
+    // Tombstoned/deleted VM is a NotFound refusal.
+    seed_resize_attached_vm(
+        &pool,
+        "vm-core-tomb",
+        "node-core-ar",
+        Some("Stopped"),
+        Some("Stopped"),
+        "Stopped",
+    )
+    .await;
+    sqlx::query(
+        "UPDATE volume_desired_state SET attached_vm_id = 'vm-core-tomb' \
+         WHERE volume_id = 'vol-core-ar'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+          requested_by, desired_generation, requested_at, created_at, updated_at) \
+         VALUES ('op-core-ar-delete-tomb', 'op-core-ar-delete-tomb', 'vm', 'vm-core-tomb', \
+                 'DeleteVm', 'Succeeded', 'test', 1, \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut missing = base.clone();
+    missing.attached_vm_id = "vm-core-tomb".into();
+    let error = service
+        .resize_volume(missing, None)
+        .await
+        .expect_err("attached VM tombstoned");
+    assert!(
+        matches!(error, ControlPlaneServiceError::NotFound(_)),
+        "expected NotFound, got {error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("was not found or has been deleted"),
+        "unexpected refusal: {error}"
+    );
+    let resize_ops: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE operation_type = 'ResizeVolume'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        resize_ops, 0,
+        "tombstoned refusal must journal no ResizeVolume"
+    );
+    // Remove only the synthetic tombstone row so the shared helper below can
+    // keep asserting a globally empty journal for the remaining state cases.
+    sqlx::query("DELETE FROM operations WHERE operation_id = 'op-core-ar-delete-tomb'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "UPDATE volume_desired_state SET attached_vm_id = 'vm-core-ar' \
+         WHERE volume_id = 'vol-core-ar'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let state_cases = [
+        (
+            "desired running",
+            "UPDATE vm_desired_state SET desired_power_state = 'Running' WHERE vm_id = 'vm-core-ar'",
+            "FailedPrecondition",
+            "desired_power_state",
+        ),
+        (
+            "observed paused",
+            "UPDATE vm_desired_state SET desired_power_state = 'Stopped' WHERE vm_id = 'vm-core-ar';              UPDATE vm_observed_state SET observed_power_state = 'Paused', runtime_status = 'Paused' WHERE vm_id = 'vm-core-ar'",
+            "FailedPrecondition",
+            "observed_power_state",
+        ),
+        (
+            "observed unknown label",
+            "UPDATE vm_observed_state SET observed_power_state = 'unknown', runtime_status = 'Unknown' WHERE vm_id = 'vm-core-ar'",
+            "FailedPrecondition",
+            "unobserved",
+        ),
+        (
+            "observed null",
+            "UPDATE vm_observed_state SET observed_power_state = NULL, runtime_status = 'Stopped' WHERE vm_id = 'vm-core-ar'",
+            "FailedPrecondition",
+            "unobserved",
+        ),
+        (
+            "desired paused",
+            "UPDATE vm_desired_state SET desired_power_state = 'Paused' WHERE vm_id = 'vm-core-ar'",
+            "FailedPrecondition",
+            "desired_power_state",
+        ),
+        (
+            "desired transitioning shuts down",
+            "UPDATE vm_desired_state SET desired_power_state = 'ShuttingDown' WHERE vm_id = 'vm-core-ar'",
+            "FailedPrecondition",
+            "desired_power_state",
+        ),
+        (
+            "observed running",
+            "UPDATE vm_desired_state SET desired_power_state = 'Stopped' WHERE vm_id = 'vm-core-ar';              UPDATE vm_observed_state SET observed_power_state = 'Running', runtime_status = 'Running' WHERE vm_id = 'vm-core-ar'",
+            "FailedPrecondition",
+            "observed_power_state",
+        ),
+    ];
+    for (label, sql, variant, needle) in state_cases {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+        assert_core_resize_refused_without_side_effects(
+            &service,
+            &pool,
+            with_owner.clone(),
+            "vol-core-ar",
+            label,
+            variant,
+            needle,
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -27280,13 +27617,13 @@ async fn core_resize_volume_qualification_refuses_unqualified_without_side_effec
     }
     let cases = [
         Case {
-            name: "attached volume",
+            name: "attached volume without owner evidence",
             setup_sql: "UPDATE volume_desired_state SET attached_vm_id = 'vm-core-q' \
                         WHERE volume_id = 'vol-core-q'",
             extra_setup: Some("INSERT INTO vms (vm_id, display_name) VALUES ('vm-core-q', 'vm')"),
             new_size: 2048,
             expected_variant: "InvalidArgument",
-            needle: "requires a detached volume",
+            needle: "requires attached_vm_id 'vm-core-q'",
         },
         Case {
             name: "lvm class",
@@ -27636,9 +27973,9 @@ async fn core_resize_volume_refuses_pending_marker_owners_and_attached_state() {
         &pool,
         request,
         "vol-core-m",
-        "attached durable state",
+        "attached durable state without owner evidence",
         "InvalidArgument",
-        "requires a detached volume",
+        "requires attached_vm_id 'vm-core-m'",
     )
     .await;
 }

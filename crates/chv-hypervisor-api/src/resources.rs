@@ -462,12 +462,15 @@ pub struct ProvisionedVolume {
     pub size_bytes: u64,
 }
 
-/// Row 16: explicit, operation-scoped detached volume resize request.
+/// Row 16 / B3: explicit, operation-scoped volume resize request.
 ///
-/// The qualified Core path is a local raw standalone data volume that is not
-/// attached to any VM and has no live stord session. Every provenance field
-/// is validated both by the runtime and by the resource controller (defense
-/// in depth); nothing is inferred from an ephemeral session or handle.
+/// The qualified Core path is a local raw standalone data volume that is
+/// either detached or attached to a VM proven Stopped in durable desired and
+/// observed state, with no live stord session/handle. `attached_vm_id` carries
+/// the durable owner for an attached resize and is absent for detached resize.
+/// Every provenance field is validated both by the runtime and by the
+/// resource controller (defense in depth); nothing is inferred from an
+/// ephemeral session or handle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeResizeRequest {
     pub volume_id: String,
@@ -481,6 +484,7 @@ pub struct VolumeResizeRequest {
     pub volume_kind: String,
     pub image_type: Option<String>,
     pub operation_id: String,
+    pub attached_vm_id: Option<String>,
 }
 
 #[async_trait]

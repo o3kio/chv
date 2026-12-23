@@ -5,6 +5,7 @@
 // Keeping the payload builders here pins both contracts in Vitest, mirroring
 // the sibling volume-create / volume-delete helpers.
 import type {
+	AttachedVolume,
 	CreateVolumeRequest,
 	ListVolumesResponse,
 	MutateVolumeRequest,
@@ -19,7 +20,115 @@ import {
 import type { OperationContext, OperationOutcomePhase } from './operation-outcome.ts';
 
 export const DISK_RESIZE_DISABLED_REASON =
-	'Resize requires a detached local raw volume (online resize pending B3)';
+	'Resize is only available for attached local raw data volumes on a stopped instance';
+
+export const GUEST_FILESYSTEM_GROWTH_NOTE =
+	'Resizing grows the virtual disk only; expanding the guest filesystem is the operator\'s job.';
+
+export const RESIZE_ACCEPTED_PENDING_NOTE =
+	'Resize is accepted; the guest sees the new disk capacity at its next boot. Expanding the guest filesystem remains the operator\'s job.';
+
+export type AttachedDiskResizeVmState = {
+	desiredPowerState?: string | null;
+	observedPowerState?: string | null;
+	powerState?: string | null;
+};
+
+export type AttachedDiskResizeEvaluation = {
+	enabled: boolean;
+	reason: string;
+	currentBytes: number | null;
+	expectedGeneration: number | null;
+};
+
+function resizePowerState(value: string | null | undefined): string {
+	return (value ?? '').trim().toLowerCase();
+}
+
+/**
+ * Truthful Hardware -> Disks resize gate. Mirrors the Core-managed stopped-attached
+ * qualification (local raw standalone data volume, VM desired + observed Stopped)
+ * and fails closed when capability evidence is absent. Missing storage_class and
+ * image_type follow the server's local/raw defaults for legacy NULL rows.
+ */
+export function evaluateAttachedDiskResize(
+	volume: AttachedVolume,
+	vm: AttachedDiskResizeVmState
+): AttachedDiskResizeEvaluation {
+	const disabled = (reason: string): AttachedDiskResizeEvaluation => ({
+		enabled: false,
+		reason,
+		currentBytes: null,
+		expectedGeneration: null
+	});
+	const desired = resizePowerState(vm.desiredPowerState);
+	const observed = resizePowerState(vm.observedPowerState);
+	if (desired === '' || observed === '' || observed === 'unknown') {
+		return disabled(
+			'Attached disk resize requires desired and observed power state Stopped (state is unobserved).'
+		);
+	}
+	if (desired !== 'stopped' || observed !== 'stopped') {
+		return disabled(
+			'Stop the instance before resizing an attached disk (desired and observed power state must both be Stopped).'
+		);
+	}
+	const rawClass = (volume.storage_class ?? '').trim();
+	const normalizedClass = rawClass.toLowerCase();
+	const isLocal = ['', 'local', 'local-file', 'localdisk'].includes(normalizedClass);
+	if (!isLocal) {
+		return disabled(
+			`Resize supports only local volumes (storage class is '${rawClass || 'unknown'}').`
+		);
+	}
+	const rawImage = (volume.image_type ?? '').trim();
+	if (rawImage !== '' && rawImage !== 'raw') {
+		return disabled(
+			`Resize supports only raw volumes (image type is '${rawImage || 'unknown'}').`
+		);
+	}
+	const kind = (volume.volume_kind ?? '').trim();
+	if (kind !== 'data') {
+		return disabled(
+			`Resize supports only standalone data volumes (volume kind is '${kind || 'unknown'}').`
+		);
+	}
+	if ((volume.export_ref ?? '').trim() !== '') {
+		return disabled('Resize refuses volumes with durable export provenance.');
+	}
+	if ((volume.owner_id ?? '').trim() === '') {
+		return disabled('Resize requires durable volume owner provenance.');
+	}
+	const currentBytes = volume.capacity_bytes;
+	const expectedGeneration = volume.desired_generation;
+	if (
+		typeof currentBytes !== 'number' ||
+		!Number.isSafeInteger(currentBytes) ||
+		currentBytes <= 0 ||
+		typeof expectedGeneration !== 'number' ||
+		!Number.isSafeInteger(expectedGeneration) ||
+		expectedGeneration <= 0
+	) {
+		return disabled(
+			'Resize requires an observed positive volume capacity and desired generation.'
+		);
+	}
+	return { enabled: true, reason: '', currentBytes, expectedGeneration };
+}
+
+export function buildResizeVolumePayload(
+	volumeId: string,
+	newBytes: number,
+	expectedGeneration: number
+): MutateVolumeRequest {
+	return {
+		volume_id: volumeId.trim(),
+		action: 'resize',
+		force: false,
+		resize_bytes: newBytes,
+		expected_generation: expectedGeneration
+	};
+}
 
 export const MISSING_NODE_ERROR =
 	'Placement node is required; the instance has no host placement.';

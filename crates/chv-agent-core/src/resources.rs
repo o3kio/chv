@@ -28,7 +28,9 @@ use crate::volume_lease_client::{
     Promotion, VolumeLeaseManager, REASON_VM_DELETE, REASON_VOLUME_DELETE,
 };
 use async_trait::async_trait;
-use chv_agent_runtime_ch::core_runtime::{VolumeGenerationOracle, VolumeInUseOracle};
+use chv_agent_runtime_ch::core_runtime::{
+    ResizeAttachmentEvidence, VolumeGenerationOracle, VolumeInUseOracle,
+};
 use chv_errors::ChvError;
 use chv_hypervisor_api::resources::NetworkL2Spec;
 use chv_hypervisor_api::resources::ObservedAttachmentSource;
@@ -934,6 +936,71 @@ impl VolumeInUseOracle for NodeCacheVolumeInUse {
         }
         None
     }
+
+    async fn resize_attachment(&self, volume_id: &str) -> ResizeAttachmentEvidence {
+        let cache = self.cache.lock().await;
+        // A cached/resident handle is an active session and always refuses.
+        if cache.volume_handles.contains_key(volume_id) {
+            return ResizeAttachmentEvidence::ActiveHandle {
+                owner: "<cached-volume-handle>".to_string(),
+            };
+        }
+        let mut owners = std::collections::BTreeSet::new();
+        for (vm_id, state) in &cache.vm_attachments {
+            if state.volume_ids.iter().any(|id| id == volume_id) {
+                owners.insert(vm_id.clone());
+            }
+        }
+        for (vm_id, fragment) in &cache.vm_fragments {
+            let Some(spec) = std::str::from_utf8(&fragment.spec_json)
+                .ok()
+                .and_then(|raw| crate::spec::VmSpec::from_json(raw).ok())
+            else {
+                return ResizeAttachmentEvidence::Ambiguous {
+                    reason: format!(
+                        "VM fragment {vm_id} could not be parsed; attachment ownership is unverifiable"
+                    ),
+                };
+            };
+            if spec.disks.iter().any(|disk| disk.volume_id == volume_id) {
+                owners.insert(vm_id.clone());
+            }
+        }
+        if owners.len() > 1 {
+            return ResizeAttachmentEvidence::Ambiguous {
+                reason: format!(
+                    "volume {volume_id} has multiple projected attachment owners: {}",
+                    owners.into_iter().collect::<Vec<_>>().join(", ")
+                ),
+            };
+        }
+        let Some(vm_id) = owners.into_iter().next() else {
+            return ResizeAttachmentEvidence::Detached;
+        };
+        let evidence = cache.vm_power_state_evidence(&vm_id);
+        let spec_desired = cache.vm_fragments.get(&vm_id).and_then(|fragment| {
+            std::str::from_utf8(&fragment.spec_json)
+                .ok()
+                .and_then(|raw| crate::spec::VmSpec::from_json(raw).ok())
+                .map(|spec| spec.desired_state)
+        });
+        let desired_power_state = evidence
+            .map(|state| state.desired_power_state.trim().to_ascii_lowercase())
+            .filter(|state| !state.is_empty())
+            .or_else(|| {
+                spec_desired
+                    .map(|state| state.trim().to_ascii_lowercase())
+                    .filter(|state| !state.is_empty())
+            });
+        let observed_power_state = evidence
+            .map(|state| state.observed_power_state.trim().to_ascii_lowercase())
+            .filter(|state| !state.is_empty());
+        ResizeAttachmentEvidence::Attached {
+            vm_id,
+            desired_power_state,
+            observed_power_state,
+        }
+    }
 }
 
 /// #1080 F1: production [`VolumeGenerationOracle`] over the NodeCache's
@@ -1184,6 +1251,16 @@ fn validate_resize_volume_request(request: &VolumeResizeRequest) -> Result<(), C
             field: "operation_id".to_string(),
             reason: "core-managed volume resize requires a non-empty operation id".to_string(),
         });
+    }
+    if let Some(vm_id) = request.attached_vm_id.as_deref() {
+        if !chv_common::is_safe_id(vm_id) {
+            return Err(ChvError::InvalidArgument {
+                field: "attached_vm_id".to_string(),
+                reason: format!(
+                    "'{vm_id}' is not a safe attached VM id (must be a single path component)"
+                ),
+            });
+        }
     }
     let max = MAX_VOLUME_BYTES as u64;
     for (field, value) in [
@@ -3709,6 +3786,7 @@ mod tests {
 
     fn valid_resize_request() -> VolumeResizeRequest {
         VolumeResizeRequest {
+            attached_vm_id: None,
             volume_id: "vol-resize".to_string(),
             backend_class: "local".to_string(),
             locator: "vol-resize.img".to_string(),

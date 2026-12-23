@@ -248,9 +248,16 @@ export type AttachedVolume = {
 	volume_id: string;
 	name: string;
 	size: string;
+	capacity_bytes?: number;
 	device_name: string;
 	read_only: boolean;
 	health: string;
+	desired_generation?: number;
+	volume_kind?: string;
+	storage_class?: string;
+	image_type?: string;
+	owner_id?: string;
+	export_ref?: string;
 };
 
 export type AttachedNic = {

@@ -52,6 +52,11 @@ struct VolumeLookupRow {
     desired_generation: i64,
     resize_to_bytes: Option<i64>,
     resize_operation_id: Option<String>,
+    /// B3: durable attached-VM presence and strict desired/observed power
+    /// state evidence for an offline attached resize.
+    attached_vm_present: Option<String>,
+    attached_desired_power_state: Option<String>,
+    attached_observed_power_state: Option<String>,
 }
 
 /// Build the lifecycle-service coupling for one BFF request (#706).
@@ -553,9 +558,15 @@ impl ControlPlaneMutationService {
                 v.owner_id as owner_id,
                 vds.desired_generation as desired_generation,
                 vds.resize_to_bytes as resize_to_bytes,
-                vds.resize_operation_id as resize_operation_id
+                vds.resize_operation_id as resize_operation_id,
+                av.vm_id as attached_vm_present,
+                avds.desired_power_state as attached_desired_power_state,
+                avos.observed_power_state as attached_observed_power_state
             FROM volumes v
             JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
+            LEFT JOIN live_vms av ON av.vm_id = vds.attached_vm_id
+            LEFT JOIN vm_desired_state avds ON avds.vm_id = vds.attached_vm_id
+            LEFT JOIN vm_observed_state avos ON avos.vm_id = vds.attached_vm_id
             WHERE v.volume_id = ?
             "#,
         )
@@ -822,6 +833,7 @@ impl ControlPlaneMutationService {
                                 owner_id: String::new(),
                                 volume_kind: String::new(),
                                 current_size_bytes: 0,
+                                attached_vm_id: String::new(),
                             },
                             coupling.as_ref(),
                         )
@@ -889,12 +901,30 @@ impl ControlPlaneMutationService {
                                 "volume {volume_id} has no safe durable owner provenance"
                             ))
                         })?;
-                    if row.vm_id.is_some() {
-                        return Err(BffError::BadRequest(format!(
-                            "core-managed volume resize requires a detached volume; {volume_id} is \
-                             currently attached"
-                        )));
-                    }
+                    let attached_vm_id = match row.vm_id.as_deref() {
+                        Some(vm_id) => {
+                            if !chv_common::is_safe_id(vm_id) {
+                                return Err(BffError::BadRequest(format!(
+                                    "volume {volume_id} has unsafe attached VM id '{vm_id}'"
+                                )));
+                            }
+                            if row.attached_vm_present.as_deref() != Some(vm_id) {
+                                return Err(BffError::BadRequest(
+                                    crate::lifecycle::ResizeAttachedVmRefusal::NotFound
+                                        .message(vm_id),
+                                ));
+                            }
+                            if let Err(refusal) = crate::lifecycle::check_resize_attached_vm_state(
+                                true,
+                                row.attached_desired_power_state.as_deref(),
+                                row.attached_observed_power_state.as_deref(),
+                            ) {
+                                return Err(BffError::BadRequest(refusal.message(vm_id)));
+                            }
+                            vm_id.to_string()
+                        }
+                        None => String::new(),
+                    };
                     if let Some(owner) = row.resize_operation_id.as_deref() {
                         return Err(BffError::Conflict(format!(
                             "volume {volume_id} already has an in-flight resize operation {owner}"
@@ -950,6 +980,7 @@ impl ControlPlaneMutationService {
                                 owner_id: owner_id.to_string(),
                                 volume_kind: "data".to_string(),
                                 current_size_bytes: row.size_bytes as u64,
+                                attached_vm_id,
                             },
                             coupling.as_ref(),
                         )
@@ -995,9 +1026,15 @@ impl ControlPlaneMutationService {
                 v.owner_id as owner_id,
                 vds.desired_generation as desired_generation,
                 vds.resize_to_bytes as resize_to_bytes,
-                vds.resize_operation_id as resize_operation_id
+                vds.resize_operation_id as resize_operation_id,
+                av.vm_id as attached_vm_present,
+                avds.desired_power_state as attached_desired_power_state,
+                avos.observed_power_state as attached_observed_power_state
             FROM volumes v
             JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
+            LEFT JOIN live_vms av ON av.vm_id = vds.attached_vm_id
+            LEFT JOIN vm_desired_state avds ON avds.vm_id = vds.attached_vm_id
+            LEFT JOIN vm_observed_state avos ON avos.vm_id = vds.attached_vm_id
             WHERE v.volume_id = ?
             "#,
         )
@@ -1065,9 +1102,15 @@ impl ControlPlaneMutationService {
                 v.owner_id as owner_id,
                 vds.desired_generation as desired_generation,
                 vds.resize_to_bytes as resize_to_bytes,
-                vds.resize_operation_id as resize_operation_id
+                vds.resize_operation_id as resize_operation_id,
+                av.vm_id as attached_vm_present,
+                avds.desired_power_state as attached_desired_power_state,
+                avos.observed_power_state as attached_observed_power_state
             FROM volumes v
             JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
+            LEFT JOIN live_vms av ON av.vm_id = vds.attached_vm_id
+            LEFT JOIN vm_desired_state avds ON avds.vm_id = vds.attached_vm_id
+            LEFT JOIN vm_observed_state avos ON avos.vm_id = vds.attached_vm_id
             WHERE v.volume_id = ?
             "#,
         )
@@ -1136,9 +1179,15 @@ impl ControlPlaneMutationService {
                 v.owner_id as owner_id,
                 vds.desired_generation as desired_generation,
                 vds.resize_to_bytes as resize_to_bytes,
-                vds.resize_operation_id as resize_operation_id
+                vds.resize_operation_id as resize_operation_id,
+                av.vm_id as attached_vm_present,
+                avds.desired_power_state as attached_desired_power_state,
+                avos.observed_power_state as attached_observed_power_state
             FROM volumes v
             JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
+            LEFT JOIN live_vms av ON av.vm_id = vds.attached_vm_id
+            LEFT JOIN vm_desired_state avds ON avds.vm_id = vds.attached_vm_id
+            LEFT JOIN vm_observed_state avos ON avos.vm_id = vds.attached_vm_id
             WHERE v.volume_id = ?
             "#,
         )
@@ -1206,9 +1255,15 @@ impl ControlPlaneMutationService {
                 v.owner_id as owner_id,
                 vds.desired_generation as desired_generation,
                 vds.resize_to_bytes as resize_to_bytes,
-                vds.resize_operation_id as resize_operation_id
+                vds.resize_operation_id as resize_operation_id,
+                av.vm_id as attached_vm_present,
+                avds.desired_power_state as attached_desired_power_state,
+                avos.observed_power_state as attached_observed_power_state
             FROM volumes v
             JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
+            LEFT JOIN live_vms av ON av.vm_id = vds.attached_vm_id
+            LEFT JOIN vm_desired_state avds ON avds.vm_id = vds.attached_vm_id
+            LEFT JOIN vm_observed_state avos ON avos.vm_id = vds.attached_vm_id
             WHERE v.volume_id = ?
             "#,
         )
@@ -4613,6 +4668,82 @@ mod tests {
                 conflict: false,
             },
             RefusalCase {
+                name: "attached VM desired running",
+                setup: &[
+                    "INSERT INTO vms (vm_id, node_id, display_name) \
+                     VALUES ('vm-bff-att', 'node-bff-core', 'vm-bff-att')",
+                    "INSERT INTO vm_desired_state \
+                     (vm_id, desired_generation, desired_power_state, target_node_id) \
+                     VALUES ('vm-bff-att', 1, 'Running', 'node-bff-core')",
+                    "INSERT INTO vm_observed_state \
+                     (vm_id, observed_generation, runtime_status, health_status, node_id, \
+                      observed_power_state) \
+                     VALUES ('vm-bff-att', 1, 'Stopped', 'healthy', 'node-bff-core', 'Stopped')",
+                    "UPDATE volume_desired_state SET attached_vm_id = 'vm-bff-att' \
+                     WHERE volume_id = 'vol-bff-core'",
+                ],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "attached VM observed running",
+                setup: &[
+                    "INSERT INTO vms (vm_id, node_id, display_name) \
+                     VALUES ('vm-bff-att', 'node-bff-core', 'vm-bff-att')",
+                    "INSERT INTO vm_desired_state \
+                     (vm_id, desired_generation, desired_power_state, target_node_id) \
+                     VALUES ('vm-bff-att', 1, 'Stopped', 'node-bff-core')",
+                    "INSERT INTO vm_observed_state \
+                     (vm_id, observed_generation, runtime_status, health_status, node_id, \
+                      observed_power_state) \
+                     VALUES ('vm-bff-att', 1, 'Running', 'healthy', 'node-bff-core', 'Running')",
+                    "UPDATE volume_desired_state SET attached_vm_id = 'vm-bff-att' \
+                     WHERE volume_id = 'vol-bff-core'",
+                ],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "attached VM observed paused",
+                setup: &[
+                    "INSERT INTO vms (vm_id, node_id, display_name) \
+                     VALUES ('vm-bff-att', 'node-bff-core', 'vm-bff-att')",
+                    "INSERT INTO vm_desired_state \
+                     (vm_id, desired_generation, desired_power_state, target_node_id) \
+                     VALUES ('vm-bff-att', 1, 'Stopped', 'node-bff-core')",
+                    "INSERT INTO vm_observed_state \
+                     (vm_id, observed_generation, runtime_status, health_status, node_id, \
+                      observed_power_state) \
+                     VALUES ('vm-bff-att', 1, 'Paused', 'healthy', 'node-bff-core', 'Paused')",
+                    "UPDATE volume_desired_state SET attached_vm_id = 'vm-bff-att' \
+                     WHERE volume_id = 'vol-bff-core'",
+                ],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "attached VM observed unobserved",
+                setup: &[
+                    "INSERT INTO vms (vm_id, node_id, display_name) \
+                     VALUES ('vm-bff-att', 'node-bff-core', 'vm-bff-att')",
+                    "INSERT INTO vm_desired_state \
+                     (vm_id, desired_generation, desired_power_state, target_node_id) \
+                     VALUES ('vm-bff-att', 1, 'Stopped', 'node-bff-core')",
+                    "INSERT INTO vm_observed_state \
+                     (vm_id, observed_generation, runtime_status, health_status, node_id, \
+                      observed_power_state) \
+                     VALUES ('vm-bff-att', 1, 'Stopped', 'healthy', 'node-bff-core', NULL)",
+                    "UPDATE volume_desired_state SET attached_vm_id = 'vm-bff-att' \
+                     WHERE volume_id = 'vol-bff-core'",
+                ],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+                conflict: false,
+            },
+            RefusalCase {
                 name: "lvm class",
                 setup: &["UPDATE volumes SET storage_class = 'lvm' \
                           WHERE volume_id = 'vol-bff-core'"],
@@ -4813,6 +4944,133 @@ mod tests {
             "unsafe volume id",
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn mutate_volume_core_resize_attached_stopped_forwards_owner_and_replays() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_bff_core_resize_volume(&pool, "node-bff-att", "vol-bff-att").await;
+        sqlx::query(
+            "INSERT INTO vms (vm_id, node_id, display_name) \
+             VALUES ('vm-bff-att', 'node-bff-att', 'vm-bff-att')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vm_desired_state \
+             (vm_id, desired_generation, desired_power_state, target_node_id) \
+             VALUES ('vm-bff-att', 1, 'Stopped', 'node-bff-att')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status, health_status, node_id, \
+              observed_power_state) \
+             VALUES ('vm-bff-att', 1, 'Stopped', 'healthy', 'node-bff-att', 'Stopped')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE volume_desired_state SET attached_vm_id = 'vm-bff-att' \
+             WHERE volume_id = 'vol-bff-att'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let resize_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recording = ControlPlaneMutationService::new(
+            pool.clone(),
+            std::sync::Arc::new(RecordingLifecycle {
+                attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                replace_network_attachment_calls: std::sync::Arc::new(std::sync::Mutex::new(
+                    Vec::new(),
+                )),
+                migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                resize_calls: resize_calls.clone(),
+                restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_error: None,
+            }),
+        );
+        recording
+            .mutate_volume(
+                "vol-bff-att".into(),
+                "resize".into(),
+                false,
+                Some(2048),
+                Some(1),
+                None,
+                "user-1".into(),
+            )
+            .await
+            .expect("stopped-attached Core resize must be admitted");
+        let calls = resize_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].attached_vm_id, "vm-bff-att");
+        assert_eq!(calls[0].backend_class, "local");
+        assert_eq!(calls[0].volume_kind, "data");
+
+        let service = power_service(&pool);
+        let ticket = audit_ticket("volume.resize", "volume", "vol-bff-att");
+        let response = service
+            .mutate_volume_with_audit(
+                "vol-bff-att".into(),
+                "resize".into(),
+                false,
+                Some(2048),
+                Some(1),
+                None,
+                "user-1".into(),
+                Some(&ticket),
+            )
+            .await
+            .expect("stopped-attached Core resize must journal");
+        assert!(response.accepted);
+        assert!(ticket.was_committed());
+        let (operation_id, correlation): (String, Option<String>) = sqlx::query_as(
+            "SELECT operation_id, correlation_id FROM operations \
+             WHERE operation_type = 'ResizeVolume' AND resource_id = 'vol-bff-att'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            correlation.as_deref(),
+            Some("size=2048;volume-resize-authority=core-managed;attached_vm_id=vm-bff-att")
+        );
+        let in_flight = service
+            .mutate_volume(
+                "vol-bff-att".into(),
+                "resize".into(),
+                false,
+                Some(2048),
+                Some(1),
+                None,
+                "user-1".into(),
+            )
+            .await
+            .expect_err("in-flight attached resize must conflict at the BFF");
+        assert!(
+            matches!(&in_flight, BffError::Conflict(message) if message.contains(&operation_id)),
+            "unexpected BFF in-flight refusal: {in_flight:?}"
+        );
+        let operations: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations WHERE operation_type = 'ResizeVolume'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            operations, 1,
+            "in-flight refusal must not journal a second operation"
+        );
     }
 
     #[tokio::test]
