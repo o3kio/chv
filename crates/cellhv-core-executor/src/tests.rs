@@ -41,6 +41,10 @@ fn submit(vm: &str, op: &str) -> SubmitMutation {
         command: MutationCommand::CreateVm {
             definition: VmDefinition {
                 id: VmId::new(vm).unwrap(),
+
+                display_name: None,
+                description: None,
+                labels: std::collections::BTreeMap::new(),
                 name: vm.into(),
                 boot: BootSpec::new("/kernel").unwrap(),
                 compute: ComputeSpec::new(1, 128).unwrap(),
@@ -117,6 +121,10 @@ fn submit_update(
         command: MutationCommand::UpdateVm {
             definition: VmDefinition {
                 id: VmId::new(vm).unwrap(),
+
+                display_name: None,
+                description: None,
+                labels: std::collections::BTreeMap::new(),
                 name: vm.into(),
                 boot: BootSpec::new("/kernel").unwrap(),
                 compute: ComputeSpec::new(vcpus, memory_bytes).unwrap(),
@@ -2868,6 +2876,7 @@ fn lock_subjects_for_entry_is_canonical_for_multi_subject_commands() {
         error: None,
         request_metadata: None,
         recovery_assessment: None,
+        update_vm_effect: None,
     };
     assert_eq!(
         lock_subjects_for_entry(&entry),
@@ -3217,6 +3226,7 @@ fn migration_runtime_failure_codes_and_lock_subjects_are_explicit() {
             error: None,
             request_metadata: None,
             recovery_assessment: None,
+            update_vm_effect: None,
         };
         assert_eq!(
             lock_subjects_for_entry(&entry),
@@ -3250,6 +3260,7 @@ fn migration_runtime_failure_codes_and_lock_subjects_are_explicit() {
         error: None,
         request_metadata: None,
         recovery_assessment: None,
+        update_vm_effect: None,
     };
     assert!(
         lock_subjects_for_entry(&cancel).is_empty(),

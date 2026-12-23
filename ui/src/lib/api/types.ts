@@ -96,6 +96,8 @@ export interface VM {
   user_data?: string;
   meta_data?: string;
   network_config?: string;
+  description?: string | null;
+  labels?: Record<string, string>;
 }
 
 export interface CreateVMInput {

@@ -144,5 +144,7 @@
 		nics={detail.summary.attached_nics ?? []}
 		recentTasks={detail.recent_tasks}
 		snapshotCount={detail.summary.snapshot_count ?? 0}
+		description={detail.summary.description}
+		labels={detail.summary.labels}
 	/>
 {/if}

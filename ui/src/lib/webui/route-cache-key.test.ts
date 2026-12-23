@@ -31,6 +31,9 @@ describe('active route cache key resolution', () => {
 		expect(activeRouteCacheKey('/vms', filtered)).toBe(vmsListCacheKey(filtered));
 		expect(activeRouteCacheKey('/vms/', pageOne)).toBe(vmsListCacheKey(pageOne));
 		expect(vmsListRequest(pageOne).filters).toEqual({});
+		const labelFiltered = new URLSearchParams('label=env%3Dprod');
+		expect(vmsListRequest(labelFiltered).filters).toEqual({ label: 'env=prod' });
+		expect(vmsListCacheKey(labelFiltered)).toContain('"filters":{"label":"env=prod"}');
 	});
 
 	it('matches exact nodes list filter, sort, and normalization request keys', () => {

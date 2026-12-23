@@ -36,7 +36,8 @@ export const VM_FILTER_KEYS = [
 	'power_state',
 	'health',
 	'nodeId',
-	'node_id'
+	'node_id',
+	'label'
 ] as const;
 export const VM_FILTER_ALIASES: Record<string, readonly string[]> = {
 	powerState: ['power_state'],
@@ -152,6 +153,9 @@ export function vmsListRequest(searchParams: URLSearchParams): ListVmsRequest {
 
 	const nodeId = (searchParams.get('nodeId') ?? searchParams.get('node_id') ?? '').trim();
 	if (nodeId && nodeId.toLowerCase() !== 'all') filters.nodeId = nodeId;
+
+	const label = (searchParams.get('label') ?? '').trim();
+	if (label && label.toLowerCase() !== 'all') filters.label = label;
 
 	return { page, page_size: pageSize, filters, sort };
 }

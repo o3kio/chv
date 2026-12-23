@@ -331,7 +331,7 @@ impl ProjectingCoreRuntime {
                 let mut cache = self.cache.lock().await;
                 cache.project_replace_network_attachment(vm_id.as_str(), attachment_id, attachment)
             }
-            MutationCommand::UpdateVm { definition } => {
+            MutationCommand::UpdateVm { definition, .. } => {
                 let mut cache = self.cache.lock().await;
                 let generation = legacy_generation
                     .unwrap_or_else(|| definition.resource_version.get().to_string());
@@ -464,6 +464,10 @@ mod tests {
     fn definition(vm_id: &str) -> VmDefinition {
         VmDefinition {
             id: VmId::new(vm_id).unwrap(),
+
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
             name: format!("{vm_id}-guest"),
             boot: BootSpec::new("/kernel").unwrap(),
             compute: ComputeSpec::new(2, 1024).unwrap(),
@@ -503,6 +507,7 @@ mod tests {
                 legacy_generation: None,
             }),
             recovery_assessment: None,
+            update_vm_effect: None,
         }
     }
 

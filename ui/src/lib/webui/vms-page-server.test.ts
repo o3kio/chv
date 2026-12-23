@@ -106,6 +106,23 @@ describe('buildVmsLoad', () => {
 		expect(result.sort).toEqual({ field: 'cpu', direction: 'desc' });
 	});
 
+	it('passes the label filter through to listVms', async () => {
+		const mockedListVms = vi.mocked(listVms);
+		mockedListVms.mockResolvedValue({
+			items: [],
+			filters: { applied: { label: 'env=prod' } },
+			page: { page: 1, page_size: 50, total_items: 0 }
+		});
+
+		const searchParams = new URL('http://localhost/vms?label=env%3Dprod').searchParams;
+		await buildVmsLoad({ searchParams, token: 'token-123' });
+
+		expect(mockedListVms).toHaveBeenCalledWith(
+			expect.objectContaining({ filters: { label: 'env=prod' } }),
+			'token-123'
+		);
+	});
+
 	it('normalizes malformed page and unsupported filter/sort URL values', async () => {
 		const mockedListVms = vi.mocked(listVms);
 		mockedListVms.mockResolvedValue({

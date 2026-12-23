@@ -6,6 +6,7 @@
 use chv_errors::ChvError;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// Deterministically normalizes a JSON value for durable request identity.
@@ -99,6 +100,96 @@ pub fn require_safe_network_attachment_id(value: &str, field: &str) -> Result<()
         });
     }
     require_safe_id(value, field)
+}
+
+pub const MAX_VM_DISPLAY_NAME_CHARS: usize = 64;
+pub const MAX_VM_DESCRIPTION_CHARS: usize = 1024;
+pub const MAX_VM_LABELS: usize = 32;
+pub const MAX_VM_LABEL_KEY_CHARS: usize = 64;
+pub const MAX_VM_LABEL_VALUE_CHARS: usize = 256;
+
+/// Validate an optional operator-visible VM display name. Mirrors the BFF
+/// create-name charset (ASCII alnum, space, dot, underscore, hyphen).
+pub fn validate_vm_display_name(value: &str) -> Result<(), ChvError> {
+    if value.is_empty() || value.chars().count() > MAX_VM_DISPLAY_NAME_CHARS {
+        return Err(ChvError::InvalidArgument {
+            field: "vm.display_name".to_string(),
+            reason: format!("must be 1..={MAX_VM_DISPLAY_NAME_CHARS} characters"),
+        });
+    }
+    if !value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'.' | b'_' | b'-'))
+    {
+        return Err(ChvError::InvalidArgument {
+            field: "vm.display_name".to_string(),
+            reason: "must match ^[A-Za-z0-9 ._-]+$".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Validate an optional VM description: bounded printable text (no control
+/// characters, including newlines).
+pub fn validate_vm_description(value: &str) -> Result<(), ChvError> {
+    if value.chars().count() > MAX_VM_DESCRIPTION_CHARS {
+        return Err(ChvError::InvalidArgument {
+            field: "vm.description".to_string(),
+            reason: format!("must be at most {MAX_VM_DESCRIPTION_CHARS} characters"),
+        });
+    }
+    if value.chars().any(char::is_control) {
+        return Err(ChvError::InvalidArgument {
+            field: "vm.description".to_string(),
+            reason: "must not contain control characters".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Validate the bounded, path-safe VM label map.
+pub fn validate_vm_labels(labels: &BTreeMap<String, String>) -> Result<(), ChvError> {
+    if labels.len() > MAX_VM_LABELS {
+        return Err(ChvError::InvalidArgument {
+            field: "vm.labels".to_string(),
+            reason: format!("must contain at most {MAX_VM_LABELS} labels"),
+        });
+    }
+    for (key, value) in labels {
+        let key_chars = key.chars().count();
+        if key_chars == 0 || key_chars > MAX_VM_LABEL_KEY_CHARS {
+            return Err(ChvError::InvalidArgument {
+                field: "vm.labels".to_string(),
+                reason: format!("label key must be 1..={MAX_VM_LABEL_KEY_CHARS} characters"),
+            });
+        }
+        let mut key_bytes = key.bytes();
+        let first_ok = key_bytes
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric());
+        if !first_ok
+            || !key.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/')
+            })
+        {
+            return Err(ChvError::InvalidArgument {
+                field: "vm.labels".to_string(),
+                reason: format!("label key {key:?} must match ^[A-Za-z0-9][A-Za-z0-9._/-]*$"),
+            });
+        }
+        if value.chars().count() > MAX_VM_LABEL_VALUE_CHARS
+            || value.chars().any(char::is_control)
+            || !value.is_ascii()
+        {
+            return Err(ChvError::InvalidArgument {
+                field: "vm.labels".to_string(),
+                reason: format!(
+                    "label value for {key:?} must be at most {MAX_VM_LABEL_VALUE_CHARS} printable ASCII characters"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 macro_rules! identifier {
@@ -1071,11 +1162,36 @@ impl TryFrom<RawNetworkAttachmentRef> for NetworkAttachmentRef {
     }
 }
 
+/// Authoritative execution classification for `MutationCommand::UpdateVm`.
+///
+/// Derived at Core acceptance from the stored VM definition before the
+/// accepted definition overwrites it. `MetadataOnly` proves compute did not
+/// change (metadata may have changed or the update may be a complete no-op),
+/// so the runtime must converge without touching the VMM or runtime adapter.
+/// `ComputeChanged` requires the existing compute-update path. Older journals
+/// omit the classification and fall back to that compute path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateVmEffect {
+    MetadataOnly,
+    ComputeChanged,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, try_from = "RawVmDefinition")]
 pub struct VmDefinition {
     pub id: VmId,
     pub name: String,
+    /// Operator-visible display name (rename target). Immutable `name`
+    /// remains the legacy runtime identity; absent falls back to `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Optional operator description, bounded and control-character free.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Operator labels, bounded path-safe key/value map.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
     pub boot: BootSpec,
     pub compute: ComputeSpec,
     pub storage: Vec<StorageAttachmentRef>,
@@ -1227,6 +1343,12 @@ impl HypervisorTuning {
 struct RawVmDefinition {
     id: VmId,
     name: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
     boot: BootSpec,
     compute: ComputeSpec,
     storage: Vec<StorageAttachmentRef>,
@@ -1249,6 +1371,9 @@ impl TryFrom<RawVmDefinition> for VmDefinition {
         let value = Self {
             id: raw.id,
             name: raw.name,
+            display_name: raw.display_name,
+            description: raw.description,
+            labels: raw.labels,
             boot: raw.boot,
             compute: raw.compute,
             storage: raw.storage,
@@ -1269,6 +1394,13 @@ impl VmDefinition {
     pub fn validate(&self) -> Result<(), ChvError> {
         require_safe_id(self.id.as_str(), "vm.id")?;
         require_non_empty("vm.name", &self.name)?;
+        if let Some(display_name) = &self.display_name {
+            validate_vm_display_name(display_name)?;
+        }
+        if let Some(description) = &self.description {
+            validate_vm_description(description)?;
+        }
+        validate_vm_labels(&self.labels)?;
         self.boot.validate()?;
         self.compute.validate()?;
         for attachment in &self.storage {
@@ -1935,6 +2067,10 @@ mod tests {
     fn vm_definition_round_trips() {
         let definition = VmDefinition {
             id: VmId::new("vm-1").unwrap(),
+
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
             name: "test".to_string(),
             boot: BootSpec::new("kernel-ref").unwrap(),
             compute: ComputeSpec::new(2, 1_073_741_824).unwrap(),
@@ -2174,6 +2310,10 @@ mod tests {
         // survive a round trip.
         let definition = VmDefinition {
             id: VmId::new("vm-1").unwrap(),
+
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
             name: "test".to_string(),
             boot: BootSpec::new("kernel-ref").unwrap(),
             compute: ComputeSpec::new(2, 1_073_741_824).unwrap(),
@@ -2428,6 +2568,10 @@ mod tests {
     fn vm_definition_validation_rejects_invalid_tuning() {
         let mut definition = VmDefinition {
             id: VmId::new("vm-1").unwrap(),
+
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
             name: "test".to_string(),
             boot: BootSpec::new("kernel-ref").unwrap(),
             compute: ComputeSpec::new(2, 1_073_741_824).unwrap(),
@@ -2522,6 +2666,9 @@ mod tests {
             };
         let definition_with = |networks: Vec<NetworkAttachmentRef>| VmDefinition {
             id: VmId::new("vm-1").unwrap(),
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
             name: "test".to_string(),
             boot: BootSpec::new("kernel-ref").unwrap(),
             compute: ComputeSpec::new(2, 1_073_741_824).unwrap(),
@@ -3465,5 +3612,111 @@ mod tests {
             clone,
             clone_volume_fingerprint(&source, &target, "snap-1", other_generation).unwrap()
         );
+    }
+
+    #[test]
+    fn vm_metadata_is_serde_additive_and_omitted_when_default() {
+        let pre_b2 = r#"{
+            "id":"vm-1",
+            "name":"test",
+            "boot":{"kernel":"kernel-ref","firmware":null,"initial_disk":null},
+            "compute":{"vcpus":2,"memory_bytes":1073741824},
+            "storage":[],
+            "networks":[],
+            "requested_power_state":"stopped",
+            "observed_power_state":"unknown",
+            "resource_version":1
+        }"#;
+        let decoded: VmDefinition = serde_json::from_str(pre_b2).unwrap();
+        assert_eq!(decoded.display_name, None);
+        assert_eq!(decoded.description, None);
+        assert!(decoded.labels.is_empty());
+        let encoded = serde_json::to_string(&decoded).unwrap();
+        assert!(!encoded.contains("display_name"), "{encoded}");
+        assert!(!encoded.contains("description"), "{encoded}");
+        assert!(!encoded.contains("labels"), "{encoded}");
+        let decoded_with_metadata: VmDefinition = serde_json::from_str(
+            r#"{
+                "id":"vm-1",
+                "name":"test",
+                "display_name":"Web 01",
+                "description":"customer web tier",
+                "labels":{"env":"prod","tier":"web"},
+                "boot":{"kernel":"kernel-ref","firmware":null,"initial_disk":null},
+                "compute":{"vcpus":2,"memory_bytes":1073741824},
+                "storage":[],
+                "networks":[],
+                "requested_power_state":"stopped",
+                "observed_power_state":"unknown",
+                "resource_version":1
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            decoded_with_metadata.display_name.as_deref(),
+            Some("Web 01")
+        );
+        assert_eq!(
+            decoded_with_metadata.description.as_deref(),
+            Some("customer web tier")
+        );
+        assert_eq!(
+            decoded_with_metadata.labels.get("env").map(String::as_str),
+            Some("prod")
+        );
+        let encoded = serde_json::to_string(&decoded_with_metadata).unwrap();
+        let round_trip: VmDefinition = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(round_trip, decoded_with_metadata);
+    }
+
+    #[test]
+    fn vm_metadata_validation_is_bounded_and_rejects_unsafe_values() {
+        for invalid in [
+            String::new(),
+            "bad/name".to_string(),
+            "line\nbreak".to_string(),
+            "x".repeat(MAX_VM_DISPLAY_NAME_CHARS + 1),
+        ] {
+            assert!(
+                validate_vm_display_name(&invalid).is_err(),
+                "accepted invalid display name {invalid:?}"
+            );
+        }
+        for invalid in [
+            "line\nbreak".to_string(),
+            "tab\tvalue".to_string(),
+            "x".repeat(MAX_VM_DESCRIPTION_CHARS + 1),
+        ] {
+            assert!(
+                validate_vm_description(&invalid).is_err(),
+                "accepted invalid description {invalid:?}"
+            );
+        }
+        assert!(validate_vm_description("café web tier").is_ok());
+
+        for (key, value) in [
+            ("", "ok"),
+            ("-leading", "ok"),
+            ("bad key", "ok"),
+            ("env", "line\nbreak"),
+            ("env", "café"),
+            ("env", &"x".repeat(MAX_VM_LABEL_VALUE_CHARS + 1)),
+        ] {
+            let mut labels = BTreeMap::new();
+            labels.insert(key.to_string(), value.to_string());
+            assert!(
+                validate_vm_labels(&labels).is_err(),
+                "accepted invalid label {key:?}={value:?}"
+            );
+        }
+        let mut too_many = BTreeMap::new();
+        for index in 0..=MAX_VM_LABELS {
+            too_many.insert(format!("k{index}"), "v".to_string());
+        }
+        assert!(validate_vm_labels(&too_many).is_err());
+
+        let mut safe = BTreeMap::new();
+        safe.insert("app.kubernetes.io/name".to_string(), "web-01".to_string());
+        assert!(validate_vm_labels(&safe).is_ok());
     }
 }

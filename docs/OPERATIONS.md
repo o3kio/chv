@@ -208,11 +208,22 @@ additional required gates on TTY/`--yes` invocations.
 
 `chvctl vm list` supports `--state <running|stopped|paused|failed|created|deleted|crashed|unknown>`
 (maps to BFF `filters.powerState`), `--node <node_id>` (BFF `filters.nodeId`;
-`all`/empty omits the filter), and `--name <query>` (BFF `filters.query`
-substring search over VM id/name/node). `--label` is currently rejected
-locally with a usage error: the BFF VM list filter contract accepts only
-`query`, `powerState`, `health`, and `nodeId`, and VM list rows do not expose
-labels yet, so the CLI does not invent an unsupported server filter.
+`all`/empty omits the filter), `--name <query>` (BFF `filters.query`
+substring search over VM id/name/node and label keys/values), and
+`--label <key|key=value>` (BFF `filters.label`). Malformed label selectors are
+rejected locally using the same bounded label validation as the BFF/Core.
+
+`chvctl vm set <vm_id> [--name <display_name>] [--description <text> |
+--clear-description] [--label <key=value> ... | --clear-labels]
+[--expected-generation <n>] [--wait [--timeout <seconds>]]` updates operator
+metadata via `POST /v1/vms/metadata` without touching the VMM, config file, or
+VM power state. At least one metadata flag is required. Repeated `--label`
+flags replace the label set (pass `--clear-labels` to remove all labels);
+`--description ""` or `--clear-description` clears the description; malformed
+labels/names/descriptions are rejected locally before any request;
+`--expected-generation` supplies the positive CAS fence. The accepted task is
+journaled as `UpdateVmMetadata`; `--wait` follows the shared bounded task
+watch conventions.
 
 `chvctl vm reboot <vm_id>` and `chvctl vm restart <vm_id>` are equivalent;
 both send the VM mutate action `restart`.
@@ -369,6 +380,12 @@ chvctl task watch <TASK_ID>
 chvctl vm resize <VM_ID> --cpu 4
 chvctl vm resize <VM_ID> --memory 8G
 chvctl vm resize <VM_ID> --cpu 4 --memory 8G
+
+# Rename / describe / label a VM (metadata-only; does not touch the VMM)
+chvctl vm set <VM_ID> --name web-frontend --description "Public web tier"
+chvctl vm set <VM_ID> --label env=prod --label tier=web --expected-generation 7
+chvctl vm set <VM_ID> --clear-description --clear-labels
+chvctl vm list --label env=prod
 
 # Disk and snapshot operations
 chvctl vm disk add <VM_ID> --size 10 --class local --wait

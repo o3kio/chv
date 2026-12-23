@@ -20,6 +20,7 @@ export const BFFEndpoints = {
 	mutateVm: '/v1/vms/mutate',
 	deleteVm: '/v1/vms/delete',
 	resizeVm: '/v1/vms/resize',
+	updateVmMetadata: '/v1/vms/metadata',
 	listTasks: '/v1/tasks',
 	getTask: '/v1/tasks/get',
 	listClusters: '/v1/clusters',

@@ -54,6 +54,10 @@ fn base_submission(vm_id: &str, op_id: &str, command: MutationCommand) -> Submit
 fn create_submission(vm_id: &str, op_id: &str) -> SubmitMutation {
     let definition = VmDefinition {
         id: VmId::new(vm_id).unwrap(),
+
+        display_name: None,
+        description: None,
+        labels: std::collections::BTreeMap::new(),
         name: format!("{vm_id}-guest"),
         boot: BootSpec::new("/kernel").unwrap(),
         compute: ComputeSpec::new(2, 1024).unwrap(),

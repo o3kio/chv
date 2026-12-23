@@ -13,6 +13,7 @@
 		valueOrNotAvailable,
 		valueOrNotObserved
 	} from '#lib/webui/detail-presentation.ts';
+	import { formatVmLabels } from '#lib/webui/vm-metadata.ts';
 
 	interface Props {
 		vmId?: string;
@@ -30,6 +31,8 @@
 		nics?: AttachedNic[];
 		recentTasks?: RelatedTask[];
 		snapshotCount?: number;
+		description?: string | null;
+		labels?: Record<string, string>;
 	}
 
 	let {
@@ -46,7 +49,9 @@
 		volumes = [],
 		nics = [],
 		recentTasks = [],
-		snapshotCount = 0
+		snapshotCount = 0,
+		description = null,
+		labels = {}
 	}: Props = $props();
 
 	const healthSignal = $derived(healthPresentation(health));
@@ -73,7 +78,21 @@
 		valueOrNotAvailable(memory, 'Configured memory allocation was not supplied.')
 	);
 
+	const labelText = $derived(formatVmLabels(labels));
+	const descriptionText = $derived(description?.trim() ?? '');
 	const summaryProps = $derived([
+		{
+			label: 'Description',
+			value: descriptionText || 'Not provided',
+			...(descriptionText
+				? {}
+				: { subtext: 'No description was supplied by the control plane.' })
+		},
+		{
+			label: 'Labels',
+			value: labelText || 'None',
+			...(labelText ? {} : { subtext: 'No labels are assigned to this instance.' })
+		},
 		{
 			label: 'Desired power state',
 			value: desired.value,

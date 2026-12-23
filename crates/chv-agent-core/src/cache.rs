@@ -2154,9 +2154,9 @@ impl NodeCache {
         self.observe_vm_attachment_with_generation(vm_id, &volume_ids, &nics, &generation);
     }
 
-    /// Project a successful compute-only `UpdateVm` into the compatibility VM
-    /// axis while preserving attachment state and never regressing the
-    /// observed generation.
+    /// Project a successful `UpdateVm` (compute and/or operator metadata) into
+    /// the compatibility VM axis while preserving attachment state and never
+    /// regressing the observed generation.
     ///
     /// Unlike `project_vm_with_generation` (used for create/rebuild), this
     /// does not re-freeze per-disk attach generations: the update does not
@@ -2633,6 +2633,10 @@ mod tests {
         };
         VmDefinition {
             id: VmId::new(vm_id).unwrap(),
+
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
             name: format!("{vm_id}-guest"),
             boot: BootSpec::new("/kernel").unwrap(),
             compute: ComputeSpec::new(2, 1024).unwrap(),

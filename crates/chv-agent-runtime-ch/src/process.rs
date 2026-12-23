@@ -14989,6 +14989,7 @@ done
             error: None,
             request_metadata: None,
             recovery_assessment: None,
+            update_vm_effect: None,
         }
     }
 
@@ -15012,6 +15013,7 @@ done
             error: None,
             request_metadata: None,
             recovery_assessment: None,
+            update_vm_effect: None,
         }
     }
 

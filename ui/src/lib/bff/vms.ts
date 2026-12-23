@@ -11,7 +11,9 @@ import type {
 	MutateVmResponse,
 	GetVmConsoleUrlResponse,
 	ResizeVmRequest,
-	ResizeVmResponse
+	ResizeVmResponse,
+	UpdateVmMetadataRequest,
+	UpdateVmMetadataResponse
 } from './types';
 
 export async function listVms(req: ListVmsRequest, token?: string): Promise<ListVmsResponse> {
@@ -148,6 +150,17 @@ export async function replaceVmNic(
 	token?: string
 ): Promise<VmNicMutationResponse> {
 	return bffFetch<VmNicMutationResponse>(BFFEndpoints.replaceVmNic, {
+		method: 'POST',
+		body: JSON.stringify(req),
+		token
+	});
+}
+
+export async function updateVmMetadata(
+	req: UpdateVmMetadataRequest,
+	token?: string
+): Promise<UpdateVmMetadataResponse> {
+	return bffFetch<UpdateVmMetadataResponse>(BFFEndpoints.updateVmMetadata, {
 		method: 'POST',
 		body: JSON.stringify(req),
 		token

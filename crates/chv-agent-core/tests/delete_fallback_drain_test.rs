@@ -32,6 +32,10 @@ use tempfile::TempDir;
 fn definition(vm_id: &str) -> VmDefinition {
     VmDefinition {
         id: VmId::new(vm_id).expect("vm id"),
+
+        display_name: None,
+        description: None,
+        labels: std::collections::BTreeMap::new(),
         name: format!("{vm_id}-guest"),
         boot: BootSpec::new("/kernel").expect("boot"),
         compute: ComputeSpec::new(2, 1024).expect("compute"),
@@ -110,6 +114,7 @@ fn entry(
         error: None,
         request_metadata: None,
         recovery_assessment: None,
+        update_vm_effect: None,
     }
 }
 

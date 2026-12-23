@@ -350,7 +350,9 @@ export function operationTypeMatches(contextAction: string, taskOperation: strin
 		forcestopvm: ['forcestopvm', 'stopvm'],
 		rebootvm: ['rebootvm', 'restartvm'],
 		restartvm: ['restartvm', 'rebootvm'],
-		migratevm: ['migratevm']
+		migratevm: ['migratevm'],
+		updatevmmetadata: ['updatevmmetadata', 'updatevm'],
+		updatevm: ['updatevm', 'updatevmmetadata']
 	};
 	return (aliases[expected] ?? []).includes(actual) || (aliases[actual] ?? []).includes(expected);
 }

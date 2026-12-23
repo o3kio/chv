@@ -703,6 +703,59 @@ describe('liveState', () => {
 		expect(liveState.vms[2].actual_state).toBe('failed');
 	});
 
+	it('maps VM description and labels from inventory without inventing values', async () => {
+		vi.mocked(listNodes).mockResolvedValue({
+			items: [],
+			page: { page: 1, page_size: 100, total_items: 0 }
+		} as any);
+		vi.mocked(listVms).mockResolvedValue({
+			items: [
+				{
+					vm_id: 'vm-meta',
+					name: 'web-server',
+					node_id: 'n-1',
+					power_state: 'Running',
+					desired_power_state: 'Running',
+					observed_power_state: 'Running',
+					power_state_source: 'observed',
+					health: 'healthy',
+					cpu: '2',
+					memory: '4 GiB',
+					volume_count: 0,
+					nic_count: 0,
+					last_task: '',
+					description: 'Primary web frontend',
+					labels: { env: 'prod' }
+				},
+				{
+					vm_id: 'vm-legacy',
+					name: 'legacy',
+					node_id: 'n-1',
+					power_state: 'Running',
+					desired_power_state: 'Running',
+					observed_power_state: 'Running',
+					power_state_source: 'observed',
+					health: 'healthy',
+					cpu: '2',
+					memory: '4 GiB',
+					volume_count: 0,
+					nic_count: 0,
+					last_task: ''
+				}
+			],
+			page: { page: 1, page_size: 100, total_items: 2 },
+			filters: { applied: {} }
+		} as any);
+
+		await liveState.fetchInventory();
+
+		expect(liveState.vms[0]).toMatchObject({
+			description: 'Primary web frontend',
+			labels: { env: 'prod' }
+		});
+		expect(liveState.vms[1]).toMatchObject({ description: null, labels: {} });
+	});
+
 	it('keeps loaded inventory and records the error on a failed refresh (#1120)', async () => {
 		vi.mocked(listNodes).mockResolvedValueOnce({
 			items: [{ node_id: 'node-1', name: 'hv-01', state: 'ready' }],

@@ -4558,15 +4558,21 @@ impl CloudHypervisorCoreRuntime {
         Ok(None)
     }
 
-    /// Apply a compute-only desired-definition update.
+    /// Apply a desired-definition update.
     ///
-    /// The adapter owns the per-VM lifecycle lock across inspection,
-    /// persisted next-boot config convergence, and any VMM side effect. A
-    /// stopped/non-running VM persists the target compute atomically; a
-    /// running VM already at the target converges without a VMM call; a
-    /// running VM needing a live change is refused typed (`Unsupported`)
-    /// before any side effect. Ambiguous post-effect failures map to
-    /// `RuntimeFailure::Ambiguous` so the executor keeps the operation
+    /// When Core acceptance classified the update as `MetadataOnly` (compute
+    /// unchanged, operator metadata changed), convergence is journal-only:
+    /// no adapter/VMM call, no `vm.info` read, no `vm-config.json` write and
+    /// no VMM teardown. Legacy journals that omit the classification fall
+    /// back to the existing compute-update path below.
+    ///
+    /// For compute changes the adapter owns the per-VM lifecycle lock across
+    /// inspection, persisted next-boot config convergence, and any VMM side
+    /// effect. A stopped/non-running VM persists the target compute
+    /// atomically; a running VM already at the target converges without a
+    /// VMM call; a running VM needing a live change is refused typed
+    /// (`Unsupported`) before any side effect. Ambiguous post-effect failures
+    /// map to `RuntimeFailure::Ambiguous` so the executor keeps the operation
     /// inspect-required instead of terminally failing or blindly retrying.
     async fn update_vm(
         &self,
@@ -4587,6 +4593,14 @@ impl CloudHypervisorCoreRuntime {
             .map_err(|_| RuntimeFailure::InvalidRequest)?;
         if journal_vm_id != &definition.id {
             return Err(RuntimeFailure::InvalidRequest);
+        }
+        if operation.update_vm_effect == Some(cellhv_core_types::UpdateVmEffect::MetadataOnly) {
+            info!(
+                vm_id,
+                operation_id = op_id,
+                "vm metadata update converged without VMM or adapter effect"
+            );
+            return Ok(None);
         }
         let outcome = self
             .adapter
@@ -9594,6 +9608,10 @@ mod tests {
     fn migration_preflight_definition(vm_id: &str) -> VmDefinition {
         VmDefinition {
             id: VmId::new(vm_id).unwrap(),
+
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
             name: format!("{vm_id}-guest"),
             boot: BootSpec::new("/kernel").unwrap(),
             compute: ComputeSpec::new(2, 1024).unwrap(),

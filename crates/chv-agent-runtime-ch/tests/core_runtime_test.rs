@@ -101,6 +101,10 @@ fn definition(vm_id: &str, nvols: usize, nnics: usize) -> VmDefinition {
         .collect();
     VmDefinition {
         id: VmId::new(vm_id).expect("vm id"),
+
+        display_name: None,
+        description: None,
+        labels: std::collections::BTreeMap::new(),
         name: format!("{vm_id}-guest"),
         boot: BootSpec::new("/kernel").expect("boot"),
         compute: ComputeSpec::new(2, 1024).expect("compute"),
@@ -146,6 +150,7 @@ fn entry(
         error: None,
         request_metadata: None,
         recovery_assessment: None,
+        update_vm_effect: None,
     }
 }
 
@@ -171,6 +176,7 @@ fn volume_entry(
         error: None,
         request_metadata: None,
         recovery_assessment: None,
+        update_vm_effect: None,
     }
 }
 
@@ -4934,6 +4940,92 @@ async fn update_vm_unimplemented_adapter_is_terminal_unsupported() {
     assert!(
         matches!(result, Err(RuntimeFailure::Unsupported)),
         "deterministic adapter refusal must be Unsupported, got {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn update_vm_metadata_only_skips_adapter_vmm_probe_config_write_and_teardown() {
+    let h = harness(None);
+    let vm_id = "vm-update-metadata-only";
+    // Model a running VM with a persisted next-boot config. Metadata-only
+    // convergence must not probe vm.info, call update_vm_compute, rewrite or
+    // remove vm-config.json, or tear the VMM down.
+    h.adapter.seed_vm(vm_id, "Running");
+    let vm_dir = h.runtime_dir.join("vms").join(vm_id);
+    std::fs::create_dir_all(&vm_dir).unwrap();
+    let config_path = vm_config_file(&vm_dir);
+    let original_config = r#"{"cpus":1,"memory_bytes":1024}"#;
+    std::fs::write(&config_path, original_config).unwrap();
+    // Arm deterministic failures on every VMM-touching seam so any accidental
+    // call fails the test instead of being masked by a mock success.
+    h.adapter.fail_next_vm_info_with(ChvError::Internal {
+        reason: "metadata-only must not call vm_info".to_string(),
+    });
+    h.adapter.fail_next_update_compute_with(ChvError::Internal {
+        reason: "metadata-only must not call update_vm_compute".to_string(),
+    });
+    *h.adapter.fail_delete.lock().unwrap() = true;
+
+    let mut definition = update_definition(vm_id, 4, 4096);
+    definition.display_name = Some("Web 01".to_string());
+    definition.description = Some("customer web tier".to_string());
+    definition
+        .labels
+        .insert("env".to_string(), "prod".to_string());
+    let mut journal = entry(
+        OperationKind::UpdateVm,
+        vm_id,
+        "op-update-metadata-only",
+        envelope(MutationCommand::UpdateVm { definition }),
+    );
+    journal.update_vm_effect = Some(cellhv_core_types::UpdateVmEffect::MetadataOnly);
+    let result = h.runtime.execute(journal).await;
+    assert!(
+        result.is_ok(),
+        "metadata-only update must converge: {result:?}"
+    );
+
+    assert!(h.adapter.update_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.vm_info_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(&config_path).unwrap(),
+        original_config
+    );
+    // The VM stays running and its compute config is untouched.
+    let vms = h.adapter.vms.lock().unwrap();
+    let config = vms.get(vm_id).expect("vm config");
+    assert_eq!((config.cpus, config.memory_bytes), (1, 1024));
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(vm_id)
+            .map(String::as_str),
+        Some("Running")
+    );
+}
+
+#[tokio::test]
+async fn update_vm_legacy_journal_without_classification_uses_compute_path() {
+    let h = harness(None);
+    let vm_id = "vm-update-legacy-journal";
+    h.adapter.seed_vm(vm_id, "Stopped");
+    let mut definition = update_definition(vm_id, 4, 4096);
+    definition.display_name = Some("Legacy".to_string());
+    let journal = entry(
+        OperationKind::UpdateVm,
+        vm_id,
+        "op-update-legacy-journal",
+        envelope(MutationCommand::UpdateVm { definition }),
+    );
+    assert_eq!(journal.update_vm_effect, None);
+    let result = h.runtime.execute(journal).await;
+    assert!(result.is_ok(), "legacy update must converge: {result:?}");
+    assert_eq!(
+        *h.adapter.update_calls.lock().unwrap(),
+        vec![(vm_id.to_string(), 4, 4096)]
     );
 }
 

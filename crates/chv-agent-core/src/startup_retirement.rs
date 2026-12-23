@@ -1052,6 +1052,10 @@ mod tests {
     fn vm(id: &str) -> VmDefinition {
         VmDefinition {
             id: VmId::new(id).unwrap(),
+
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
             name: id.to_string(),
             boot: BootSpec::new("/kernel").unwrap(),
             compute: ComputeSpec::new(1, 1024).unwrap(),

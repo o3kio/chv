@@ -11,7 +11,7 @@ use cellhv_core_types::{
     MigrationPhase, MigrationRestartClass, MigrationRole, ObservedPowerState, Operation,
     OperationEvent, OperationId, OperationKind, OperationRequestMetadata, OperationStatus,
     OperationStep, OperationSubject, OwnershipMarker, RequestedPowerState, ResourceVersion,
-    VmDefinition, VmId, VolumeId, LEGACY_OPERATION_ID_PREFIX,
+    UpdateVmEffect, VmDefinition, VmId, VolumeId, LEGACY_OPERATION_ID_PREFIX,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
@@ -393,6 +393,13 @@ pub struct OperationJournalEntry {
     /// without it is in flight in the live process.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery_assessment: Option<RecoveryAssessmentRecord>,
+    /// Authoritative `UpdateVm` execution classification derived at
+    /// acceptance. Stored as an operation-scoped journal event (not in the
+    /// canonical request), so pre-B2 requests and their fingerprints are
+    /// byte-identical. Legacy rows lack the event and return `None`, which
+    /// retains the existing compute-update execution path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_vm_effect: Option<UpdateVmEffect>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1281,6 +1288,7 @@ impl CoreStore {
                 }
             }
         }
+        let update_vm_effect = derive_update_vm_effect(&tx, request)?;
         let accepted_version = persist_accepted_desired_state(&tx, request)?;
         tx.execute(
             "INSERT INTO operations (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,status,retry_count,max_retries,requested_by,external_operation_id,request_unix_ms,legacy_generation) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
@@ -1294,6 +1302,17 @@ impl CoreStore {
             "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,'operation.accepted','{}')",
             params![format!("{}:accepted", operation.id.as_str()), operation.id.as_str(), operation.vm_id().map(VmId::as_str)],
         )?;
+        if let Some(effect) = update_vm_effect {
+            tx.execute(
+                "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,'operation.update_vm_effect',?4)",
+                params![
+                    format!("{}:update-vm-effect", operation.id.as_str()),
+                    operation.id.as_str(),
+                    operation.vm_id().map(VmId::as_str),
+                    serde_json::to_string(&serde_json::json!({ "effect": effect }))?,
+                ],
+            )?;
+        }
         let accepted = read_operation(&tx, operation.id.as_str())?;
         tx.commit()?;
         Ok(AcceptedOperation {
@@ -5673,6 +5692,109 @@ fn enforce_request_metadata_invariants(
     Ok(())
 }
 
+/// Derive the authoritative `UpdateVm` execution effect inside the
+/// acceptance transaction, before the desired definition overwrites the VM
+/// row. Compute-only, metadata-only, and combined updates all keep the
+/// existing `UpdateVm` journal kind; only an unchanged compute with changed
+/// operator metadata is classified `metadata_only`.
+fn derive_update_vm_effect(
+    conn: &Connection,
+    request: &AcceptOperation<'_>,
+) -> Result<Option<UpdateVmEffect>> {
+    if request.operation.kind != OperationKind::UpdateVm {
+        return Ok(None);
+    }
+    let vm_id = required_vm_id(request.operation)?;
+    let desired = required_desired_vm(request)?;
+    let current_json: String = conn
+        .query_row(
+            "SELECT definition_json FROM vms WHERE vm_id=?1 AND deleted_at IS NULL",
+            [vm_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound {
+            kind: "vm",
+            id: vm_id.to_string(),
+        })?;
+    let current: VmDefinition = serde_json::from_str(&current_json)?;
+    let compute_changed = desired.compute != current.compute;
+    let metadata_changed = desired.display_name != current.display_name
+        || desired.description != current.description
+        || desired.labels != current.labels;
+    Ok(Some(if !compute_changed && metadata_changed {
+        UpdateVmEffect::MetadataOnly
+    } else {
+        UpdateVmEffect::ComputeChanged
+    }))
+}
+
+const UPDATE_VM_EFFECT_EVENT_KIND: &str = "operation.update_vm_effect";
+
+fn read_update_vm_effect(
+    conn: &Connection,
+    operation: &Operation,
+) -> Result<Option<UpdateVmEffect>> {
+    let mut statement = conn.prepare(
+        "SELECT vm_id,payload_json FROM events WHERE operation_id=?1 AND kind=?2 ORDER BY sequence",
+    )?;
+    let rows = statement
+        .query_map(
+            params![operation.id.as_str(), UPDATE_VM_EFFECT_EVENT_KIND],
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
+        )?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    if operation.kind != OperationKind::UpdateVm {
+        return Err(StoreError::Integrity(format!(
+            "operation {} carries an update_vm_effect event on kind {}",
+            operation.id,
+            operation_kind_text(operation.kind)
+        )));
+    }
+    if rows.len() != 1 {
+        return Err(StoreError::Integrity(format!(
+            "operation {} carries multiple update_vm_effect events",
+            operation.id
+        )));
+    }
+    let (event_vm_id, payload_json) = &rows[0];
+    if event_vm_id.as_deref() != operation.vm_id().map(VmId::as_str) {
+        return Err(StoreError::Integrity(format!(
+            "operation {} update_vm_effect event targets a different VM",
+            operation.id
+        )));
+    }
+    let payload: serde_json::Value = serde_json::from_str(payload_json).map_err(|error| {
+        StoreError::Integrity(format!(
+            "operation {} update_vm_effect event is malformed: {error}",
+            operation.id
+        ))
+    })?;
+    let object = payload.as_object().ok_or_else(|| {
+        StoreError::Integrity(format!(
+            "operation {} update_vm_effect event must be a JSON object",
+            operation.id
+        ))
+    })?;
+    if object.len() != 1 || !object.contains_key("effect") {
+        return Err(StoreError::Integrity(format!(
+            "operation {} update_vm_effect event must contain only effect",
+            operation.id
+        )));
+    }
+    let effect: UpdateVmEffect =
+        serde_json::from_value(object["effect"].clone()).map_err(|error| {
+            StoreError::Integrity(format!(
+                "operation {} update_vm_effect event is invalid: {error}",
+                operation.id
+            ))
+        })?;
+    Ok(Some(effect))
+}
+
 fn persist_accepted_desired_state(
     conn: &Connection,
     request: &AcceptOperation<'_>,
@@ -6195,6 +6317,7 @@ fn read_operation_entry(conn: &Connection, id: &str) -> Result<OperationJournalE
             )))
         }
     };
+    let update_vm_effect = read_update_vm_effect(conn, &operation)?;
     let entry = OperationJournalEntry {
         operation,
         request: serde_json::from_str(&request)?,
@@ -6209,6 +6332,7 @@ fn read_operation_entry(conn: &Connection, id: &str) -> Result<OperationJournalE
         // assessment (restart-interruption marker, abandonment, or
         // resolution history) on every journal entry read.
         recovery_assessment: read_latest_recovery_assessment(conn, id.as_str())?.map(|s| s.record),
+        update_vm_effect,
     };
     let outcome_valid = match entry.operation.status {
         OperationStatus::Accepted | OperationStatus::Running => {
@@ -6878,6 +7002,10 @@ mod tests {
     fn vm(id: &str, resource_version: u64) -> VmDefinition {
         VmDefinition {
             id: VmId::new(id).unwrap(),
+
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
             name: "test".to_owned(),
             boot: BootSpec::new("kernel-ref").unwrap(),
             compute: ComputeSpec::new(2, 1_073_741_824).unwrap(),
@@ -9055,6 +9183,331 @@ mod tests {
         drop(store);
         let reopened = CoreStore::open_existing(&path).unwrap();
         assert_eq!(reopened.get_vm(&desired.id).unwrap(), desired);
+    }
+
+    fn accept_update_vm(
+        store: &mut CoreStore,
+        desired: &VmDefinition,
+        request: &serde_json::Value,
+        operation_id: &str,
+        key: &str,
+        expected: u64,
+    ) -> Result<AcceptedOperation> {
+        let operation = Operation {
+            kind: OperationKind::UpdateVm,
+            subject: OperationSubject::Vm(desired.id.clone()),
+            ..operation(
+                operation_id,
+                &canonical_request_fingerprint(request).unwrap(),
+            )
+        };
+        store.accept_operation(&AcceptOperation {
+            operation: &operation,
+            request,
+            desired_vm: Some(desired),
+            metadata: &test_metadata(),
+            idempotency_scope: "metadata-test",
+            idempotency_key: &IdempotencyKey::new(key).unwrap(),
+            expected_vm_version: Some(version(expected)),
+        })
+    }
+
+    #[test]
+    fn update_vm_metadata_effect_event_persists_and_replays_after_reopen() {
+        let (directory, path, mut store) = new_store();
+        let original = vm("vm-1", 1);
+        store.create_vm(&original).unwrap();
+
+        let mut metadata = vm("vm-1", 2);
+        metadata.display_name = Some("Web 01".to_owned());
+        metadata.description = Some("customer web tier".to_owned());
+        metadata.labels.insert("env".to_owned(), "prod".to_owned());
+        let request = serde_json::json!({
+            "command": {"update_vm": {"definition": metadata}},
+            "expected_vm_version": 1,
+        });
+        let accepted = accept_update_vm(
+            &mut store,
+            &metadata,
+            &request,
+            "op-metadata",
+            "metadata-key",
+            1,
+        )
+        .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        let entry = store
+            .operation_entry(&OperationId::new("op-metadata").unwrap())
+            .unwrap();
+        assert_eq!(entry.update_vm_effect, Some(UpdateVmEffect::MetadataOnly));
+        let event_payload: String = store
+            .conn
+            .query_row(
+                "SELECT payload_json FROM events WHERE operation_id='op-metadata' AND kind='operation.update_vm_effect'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(event_payload, r#"{"effect":"metadata_only"}"#);
+
+        let replay = accept_update_vm(
+            &mut store,
+            &metadata,
+            &request,
+            "op-metadata-replay",
+            "metadata-key",
+            1,
+        )
+        .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(replay.operation.id.as_str(), "op-metadata");
+
+        drop(store);
+        let mut reopened = CoreStore::open_existing(&path).unwrap();
+        let reopened_entry = reopened
+            .operation_entry(&OperationId::new("op-metadata").unwrap())
+            .unwrap();
+        assert_eq!(
+            reopened_entry.update_vm_effect,
+            Some(UpdateVmEffect::MetadataOnly)
+        );
+        assert_eq!(reopened.get_vm(&metadata.id).unwrap(), metadata);
+        let replay_after_reopen = accept_update_vm(
+            &mut reopened,
+            &metadata,
+            &request,
+            "op-metadata-replay-2",
+            "metadata-key",
+            1,
+        )
+        .unwrap();
+        assert_eq!(replay_after_reopen.disposition, Acceptance::Replay);
+
+        let mut compute = metadata.clone();
+        compute.resource_version = version(3);
+        compute.compute = ComputeSpec::new(4, 2_147_483_648).unwrap();
+        let compute_request = serde_json::json!({
+            "command": {"update_vm": {"definition": compute}},
+            "expected_vm_version": 2,
+        });
+        accept_update_vm(
+            &mut reopened,
+            &compute,
+            &compute_request,
+            "op-compute",
+            "compute-key",
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            reopened
+                .operation_entry(&OperationId::new("op-compute").unwrap())
+                .unwrap()
+                .update_vm_effect,
+            Some(UpdateVmEffect::ComputeChanged)
+        );
+        drop(reopened);
+        drop(directory);
+    }
+
+    #[test]
+    fn pre_b2_update_vm_without_effect_event_falls_back_and_replays() {
+        let (directory, path, mut store) = new_store();
+        let original = vm("vm-1", 1);
+        store.create_vm(&original).unwrap();
+        let mut desired = vm("vm-1", 2);
+        desired.compute = ComputeSpec::new(4, 2_147_483_648).unwrap();
+        let definition_json = serde_json::to_value(&desired).unwrap();
+        let definition_object = definition_json.as_object().unwrap();
+        for key in ["display_name", "description", "labels"] {
+            assert!(!definition_object.contains_key(key), "{key}");
+        }
+        let request = serde_json::json!({
+            "command": {"update_vm": {"definition": definition_json}},
+            "expected_vm_version": 1,
+        });
+        let stored_request = canonical_json(&request).unwrap();
+        assert!(!stored_request.contains("display_name"));
+        assert!(!stored_request.contains("description"));
+        assert!(!stored_request.contains("labels"));
+        assert!(!stored_request.contains("effect"));
+
+        accept_update_vm(
+            &mut store,
+            &desired,
+            &request,
+            "op-legacy-update",
+            "legacy-key",
+            1,
+        )
+        .unwrap();
+        // Simulate a pre-B2 journal row: no effect event exists at all.
+        store
+            .conn
+            .execute(
+                "DELETE FROM events WHERE operation_id='op-legacy-update' AND kind='operation.update_vm_effect'",
+                [],
+            )
+            .unwrap();
+        let entry = store
+            .operation_entry(&OperationId::new("op-legacy-update").unwrap())
+            .unwrap();
+        assert_eq!(entry.update_vm_effect, None);
+        let stored: String = store
+            .conn
+            .query_row(
+                "SELECT request_json FROM operations WHERE operation_id='op-legacy-update'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, stored_request);
+
+        drop(store);
+        let mut reopened = CoreStore::open_existing(&path).unwrap();
+        assert_eq!(
+            reopened
+                .operation_entry(&OperationId::new("op-legacy-update").unwrap())
+                .unwrap()
+                .update_vm_effect,
+            None
+        );
+        let replay = accept_update_vm(
+            &mut reopened,
+            &desired,
+            &request,
+            "op-legacy-replay",
+            "legacy-key",
+            1,
+        )
+        .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(replay.operation.id.as_str(), "op-legacy-update");
+        assert_eq!(
+            reopened
+                .operation_entry(&OperationId::new("op-legacy-update").unwrap())
+                .unwrap()
+                .update_vm_effect,
+            None
+        );
+        drop(reopened);
+        drop(directory);
+    }
+
+    #[test]
+    fn malformed_or_inconsistent_update_vm_effect_classification_fails_closed() {
+        for mutation in [
+            "UPDATE events SET payload_json='{\"effect\":\"bogus\"}' WHERE kind='operation.update_vm_effect'",
+            "UPDATE events SET payload_json='{\"effect\":\"metadata_only\",\"extra\":true}' WHERE kind='operation.update_vm_effect'",
+            "UPDATE events SET vm_id='vm-2' WHERE kind='operation.update_vm_effect'",
+            "UPDATE events SET vm_id=NULL WHERE kind='operation.update_vm_effect'",
+            "UPDATE events SET kind='operation.accepted' WHERE kind='operation.update_vm_effect'",
+        ] {
+            let (_directory, _path, mut store) = new_store();
+            let original = vm("vm-1", 1);
+            store.create_vm(&original).unwrap();
+            store.create_vm(&vm("vm-2", 1)).unwrap();
+            let mut metadata = vm("vm-1", 2);
+            metadata.display_name = Some("Web 01".to_owned());
+            let request = serde_json::json!({
+                "command": {"update_vm": {"definition": metadata}},
+                "expected_vm_version": 1,
+            });
+            accept_update_vm(
+                &mut store,
+                &metadata,
+                &request,
+                "op-bad-effect",
+                "bad-effect-key",
+                1,
+            )
+            .unwrap();
+            store.conn.execute_batch(mutation).unwrap();
+            if mutation.contains("operation.accepted") {
+                // Renaming the row to a different event kind means the
+                // UpdateVm now has no classification: legacy fallback.
+                assert_eq!(
+                    store
+                        .operation_entry(&OperationId::new("op-bad-effect").unwrap())
+                        .unwrap()
+                        .update_vm_effect,
+                    None
+                );
+            } else {
+                assert!(
+                    matches!(
+                        store.operation_entry(&OperationId::new("op-bad-effect").unwrap()),
+                        Err(StoreError::Integrity(_))
+                    ),
+                    "mutation {mutation:?} must fail closed"
+                );
+            }
+        }
+
+        // A duplicate classification event is integrity corruption.
+        let (_directory, _path, mut store) = new_store();
+        let original = vm("vm-1", 1);
+        store.create_vm(&original).unwrap();
+        let mut metadata = vm("vm-1", 2);
+        metadata.display_name = Some("Web 01".to_owned());
+        let request = serde_json::json!({
+            "command": {"update_vm": {"definition": metadata}},
+            "expected_vm_version": 1,
+        });
+        accept_update_vm(
+            &mut store,
+            &metadata,
+            &request,
+            "op-dup-effect",
+            "dup-effect-key",
+            1,
+        )
+        .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES ('op-dup-effect:extra',999,'op-dup-effect','vm-1','operation.update_vm_effect','{\"effect\":\"metadata_only\"}')",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.operation_entry(&OperationId::new("op-dup-effect").unwrap()),
+            Err(StoreError::Integrity(_))
+        ));
+
+        // An effect event attached to a non-UpdateVm operation is corruption.
+        let (_directory, _path, mut store) = new_store();
+        store.create_vm(&vm("vm-1", 1)).unwrap();
+        let mut desired = vm("vm-1", 2);
+        desired.requested_power_state = RequestedPowerState::Running;
+        let start_request = serde_json::json!({"command":"start"});
+        let mut start = operation(
+            "op-start-effect",
+            &canonical_request_fingerprint(&start_request).unwrap(),
+        );
+        start.kind = OperationKind::StartVm;
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &start,
+                request: &start_request,
+                desired_vm: Some(&desired),
+                metadata: &test_metadata(),
+                idempotency_scope: "metadata-test",
+                idempotency_key: &IdempotencyKey::new("start-effect-key").unwrap(),
+                expected_vm_version: Some(version(1)),
+            })
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES ('op-start-effect:bad-effect',999,'op-start-effect','vm-1','operation.update_vm_effect','{\"effect\":\"metadata_only\"}')",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.operation_entry(&OperationId::new("op-start-effect").unwrap()),
+            Err(StoreError::Integrity(_))
+        ));
     }
 
     #[test]

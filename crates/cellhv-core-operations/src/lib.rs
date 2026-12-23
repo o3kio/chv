@@ -1609,7 +1609,7 @@ impl OperationService {
                         },
                     ));
                 }
-                // `UpdateVm` is a compute-only desired-definition update.
+                // `UpdateVm` may change compute and/or operator metadata.
                 // Every other definition field is immutable here and must
                 // be rejected before journaling or persistence rather than
                 // silently ignored by the executor.
@@ -2989,6 +2989,10 @@ mod tests {
     fn vm(id: &str) -> VmDefinition {
         VmDefinition {
             id: VmId::new(id).unwrap(),
+
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
             name: format!("vm-{id}"),
             boot: BootSpec::new("/kernel").unwrap(),
             compute: ComputeSpec::new(2, 1024).unwrap(),
@@ -4034,6 +4038,265 @@ mod tests {
         assert!(service
             .operation(&OperationId::new("update-missing").unwrap())
             .is_err());
+    }
+
+    #[test]
+    fn update_vm_metadata_only_and_compute_changes_derive_authoritative_effect() {
+        let (_dir, _path, mut service) = service();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("a"),
+                },
+                "create-a",
+                "create-a",
+                1,
+            ))
+            .unwrap();
+        let initial = service.vm(&VmId::new("a").unwrap()).unwrap();
+        let initial_compute = initial.compute.clone();
+
+        let mut metadata_only = initial.clone();
+        metadata_only.resource_version = version(2);
+        metadata_only.display_name = Some("Web 01".to_owned());
+        metadata_only.description = Some("customer web tier".to_owned());
+        metadata_only
+            .labels
+            .insert("env".to_owned(), "prod".to_owned());
+        let command = MutationCommand::UpdateVm {
+            definition: metadata_only.clone(),
+        };
+        let accepted = service
+            .submit(submission(
+                command.clone(),
+                "update-metadata",
+                "update-metadata",
+                1,
+            ))
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        let entry = service
+            .operation(&OperationId::new("update-metadata").unwrap())
+            .unwrap();
+        assert_eq!(entry.operation.kind, OperationKind::UpdateVm);
+        assert_eq!(
+            entry.update_vm_effect,
+            Some(cellhv_core_types::UpdateVmEffect::MetadataOnly)
+        );
+        assert!(entry.request.get("effect").is_none());
+        assert!(entry.request["command"]["update_vm"]
+            .get("effect")
+            .is_none());
+        let stored = service.vm(&VmId::new("a").unwrap()).unwrap();
+        assert_eq!(stored.compute, initial_compute);
+        assert_eq!(stored.display_name.as_deref(), Some("Web 01"));
+        assert_eq!(stored.description.as_deref(), Some("customer web tier"));
+        assert_eq!(stored.labels.get("env").map(String::as_str), Some("prod"));
+        assert_eq!(stored.id, initial.id);
+        assert_eq!(stored.name, initial.name);
+        assert_eq!(stored.boot, initial.boot);
+        assert_eq!(stored.storage, initial.storage);
+        assert_eq!(stored.networks, initial.networks);
+
+        // Exact idempotent replay returns the original operation and
+        // classification without a second acceptance.
+        let replay = service
+            .submit(submission(
+                command,
+                "update-metadata-replay-id",
+                "update-metadata",
+                1,
+            ))
+            .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(
+            replay.operation.id,
+            OperationId::new("update-metadata").unwrap()
+        );
+        assert_eq!(
+            service
+                .operation(&OperationId::new("update-metadata").unwrap())
+                .unwrap()
+                .update_vm_effect,
+            Some(cellhv_core_types::UpdateVmEffect::MetadataOnly)
+        );
+
+        // CAS conflict stays truthful and does not journal a new operation.
+        let mut stale = stored.clone();
+        stale.resource_version = version(2);
+        stale.description = Some("stale".to_owned());
+        let error = service
+            .submit(submission(
+                MutationCommand::UpdateVm { definition: stale },
+                "update-stale-metadata",
+                "update-stale-metadata",
+                1,
+            ))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            OperationServiceError::Store(StoreError::StaleVersion { .. })
+        ));
+        assert!(service
+            .operation(&OperationId::new("update-stale-metadata").unwrap())
+            .is_err());
+
+        // Clearing metadata while leaving compute unchanged is still
+        // metadata-only.
+        let mut cleared = stored.clone();
+        cleared.resource_version = version(3);
+        cleared.display_name = None;
+        cleared.description = None;
+        cleared.labels.clear();
+        service
+            .submit(submission(
+                MutationCommand::UpdateVm {
+                    definition: cleared.clone(),
+                },
+                "update-clear",
+                "update-clear",
+                2,
+            ))
+            .unwrap();
+        assert_eq!(
+            service
+                .operation(&OperationId::new("update-clear").unwrap())
+                .unwrap()
+                .update_vm_effect,
+            Some(cellhv_core_types::UpdateVmEffect::MetadataOnly)
+        );
+
+        // A combined compute+metadata update uses the compute path.
+        let mut combined = cleared;
+        combined.resource_version = version(4);
+        combined.compute = ComputeSpec::new(4, 4096).unwrap();
+        combined.display_name = Some("Web 02".to_owned());
+        service
+            .submit(submission(
+                MutationCommand::UpdateVm {
+                    definition: combined,
+                },
+                "update-combined",
+                "update-combined",
+                3,
+            ))
+            .unwrap();
+        assert_eq!(
+            service
+                .operation(&OperationId::new("update-combined").unwrap())
+                .unwrap()
+                .update_vm_effect,
+            Some(cellhv_core_types::UpdateVmEffect::ComputeChanged)
+        );
+
+        // A compute-only update remains on the existing compute path.
+        let current = service.vm(&VmId::new("a").unwrap()).unwrap();
+        let mut compute_only = current.clone();
+        compute_only.resource_version = version(5);
+        compute_only.compute = ComputeSpec::new(2, 2048).unwrap();
+        service
+            .submit(submission(
+                MutationCommand::UpdateVm {
+                    definition: compute_only,
+                },
+                "update-compute",
+                "update-compute",
+                4,
+            ))
+            .unwrap();
+        assert_eq!(
+            service
+                .operation(&OperationId::new("update-compute").unwrap())
+                .unwrap()
+                .update_vm_effect,
+            Some(cellhv_core_types::UpdateVmEffect::ComputeChanged)
+        );
+    }
+
+    #[test]
+    fn update_vm_rejects_invalid_metadata_and_caller_supplied_classification() {
+        let (_dir, _path, mut service) = service();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("a"),
+                },
+                "create-a",
+                "create-a",
+                1,
+            ))
+            .unwrap();
+        let current = service.vm(&VmId::new("a").unwrap()).unwrap();
+        type MetadataMutation = Box<dyn Fn(&mut VmDefinition)>;
+        let mutations: Vec<(&str, MetadataMutation)> = vec![
+            (
+                "display_name",
+                Box::new(|d| d.display_name = Some("bad/name".to_owned())),
+            ),
+            (
+                "description",
+                Box::new(|d| d.description = Some("bad\ncontrol".to_owned())),
+            ),
+            (
+                "labels",
+                Box::new(|d| {
+                    d.labels.insert("bad key".to_owned(), "value".to_owned());
+                }),
+            ),
+        ];
+        for (index, (field, mutate)) in mutations.iter().enumerate() {
+            let mut candidate = current.clone();
+            candidate.resource_version = version(2);
+            mutate(&mut candidate);
+            let error = service
+                .submit(submission(
+                    MutationCommand::UpdateVm {
+                        definition: candidate,
+                    },
+                    &format!("update-invalid-{index}"),
+                    &format!("update-invalid-{index}"),
+                    1,
+                ))
+                .unwrap_err();
+            assert!(
+                matches!(error, OperationServiceError::Invalid(_)),
+                "{field} validation error: {error:?}"
+            );
+            assert!(service
+                .operation(&OperationId::new(format!("update-invalid-{index}")).unwrap())
+                .is_err());
+        }
+
+        // A caller cannot smuggle an effect classification into the request
+        // envelope; strict deserialization rejects it fail-closed.
+        let definition = serde_json::to_value(current).unwrap();
+        assert!(CanonicalRequest::try_from_value(&serde_json::json!({
+            "command": {"update_vm": {"definition": definition, "effect": "metadata_only"}},
+            "expected_vm_version": 1,
+        }))
+        .is_err());
+        assert!(CanonicalRequest::try_from_value(&serde_json::json!({
+            "command": {"update_vm": {"definition": definition}},
+            "expected_vm_version": 1,
+            "effect": "metadata_only",
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn pre_b2_update_vm_request_canonicalizes_without_metadata_fields() {
+        let definition = vm("a");
+        let value = serde_json::to_value(&definition).unwrap();
+        let value_object = value.as_object().unwrap();
+        assert!(!value_object.contains_key("display_name"));
+        assert!(!value_object.contains_key("description"));
+        assert!(!value_object.contains_key("labels"));
+        let request =
+            canonical_request(&MutationCommand::UpdateVm { definition }, Some(version(1)));
+        let serialized = cellhv_core_types::canonical_json(&request).unwrap();
+        for key in ["display_name", "description", "labels", "effect"] {
+            assert!(!serialized.contains(&format!("\"{key}\"")), "{serialized}");
+        }
     }
 
     #[test]

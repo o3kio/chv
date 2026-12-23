@@ -1167,6 +1167,9 @@ pub struct MockCloudHypervisorAdapter {
     /// test can assert the runtime reached the adapter seam even when the
     /// adapter refuses the update before any state change.
     pub update_calls: Arc<Mutex<Vec<(String, u32, u64)>>>,
+    /// VM ids passed to `vm_info`, in call order. Lets metadata-only update
+    /// tests prove the runtime never probes the VMM.
+    pub vm_info_calls: Arc<Mutex<Vec<String>>>,
     /// A typed one-shot `update_vm_compute` failure. Consumed on use; lets a
     /// test inject a post-side-effect ambiguous outcome or a deterministic
     /// refusal while keeping its stable public failure class.
@@ -1821,6 +1824,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
     }
 
     async fn vm_info(&self, vm_id: &str) -> Result<VmInfo, ChvError> {
+        self.vm_info_calls.lock().unwrap().push(vm_id.to_string());
         if let Some(error) = self.next_vm_info_error.lock().unwrap().take() {
             return Err(error);
         }

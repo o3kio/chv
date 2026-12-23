@@ -20,10 +20,9 @@ pub enum VmCommands {
         /// Search VM id/name/node (maps to BFF `filters.query`)
         #[arg(long)]
         name: Option<String>,
-        /// Filter by VM label (not currently supported by the BFF VM list
-        /// filter contract; rejected locally rather than sent as an
-        /// unsupported filter)
-        #[arg(long)]
+        /// Filter by VM label (`key` or `key=value`; maps to BFF
+        /// `filters.label`)
+        #[arg(long, value_name = "KEY[=VALUE]")]
         label: Option<String>,
     },
     /// Get details of a specific VM
@@ -105,6 +104,40 @@ pub enum VmCommands {
         /// flag fails closed without sending a request.
         #[arg(long)]
         pause_first: bool,
+    },
+    /// Update a VM's display name, description or labels
+    ///
+    /// Pass at least one of --name, --description, --clear-description,
+    /// --label or --clear-labels. Repeated --label flags replace the label
+    /// set. Use --clear-labels to remove all labels and --description ""
+    /// (or --clear-description) to clear the description.
+    Set {
+        /// VM identifier
+        vm_id: String,
+        /// New display name (1-64 chars of [A-Za-z0-9 ._-])
+        #[arg(long)]
+        name: Option<String>,
+        /// New description (pass an empty string to clear)
+        #[arg(long)]
+        description: Option<String>,
+        /// Clear the VM description
+        #[arg(long, conflicts_with = "description")]
+        clear_description: bool,
+        /// Set a label as KEY=VALUE (repeatable; replaces the label set)
+        #[arg(long = "label", value_name = "KEY=VALUE")]
+        labels: Vec<String>,
+        /// Clear all VM labels
+        #[arg(long, conflicts_with = "labels")]
+        clear_labels: bool,
+        /// Caller-observed desired generation for compare-and-swap
+        #[arg(long, value_name = "GENERATION")]
+        expected_generation: Option<u64>,
+        /// Wait for the metadata update task to reach a terminal status
+        #[arg(long)]
+        wait: bool,
+        /// Give up after this many seconds when --wait is set (default 900)
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
     },
     /// Resize a VM's resources
     ///
@@ -271,28 +304,121 @@ pub enum VmSnapshotCommands {
     },
 }
 
+/// Validate a `key` or `key=value` label filter against the shared bounded
+/// label vocabulary. A malformed key is refused locally before any request.
+fn validate_label_filter(label: &str) -> Result<(), CliError> {
+    let (key, value) = match label.split_once('=') {
+        Some((key, value)) => (key.trim(), Some(value.trim())),
+        None => (label, None),
+    };
+    if key.is_empty() {
+        return Err(CliError::Usage(format!(
+            "invalid --label {label:?}: expected KEY or KEY=VALUE"
+        )));
+    }
+    let mut probe = std::collections::BTreeMap::new();
+    probe.insert(key.to_string(), value.unwrap_or("").to_string());
+    cellhv_core_types::validate_vm_labels(&probe)
+        .map_err(|e| CliError::Usage(format!("invalid --label {label:?}: {e}")))
+}
+
+/// Parse repeated `--label KEY=VALUE` flags into a validated label map.
+fn parse_vm_labels(
+    labels: &[String],
+) -> Result<std::collections::BTreeMap<String, String>, CliError> {
+    let mut parsed = std::collections::BTreeMap::new();
+    for raw in labels {
+        let (key, value) = raw.split_once('=').ok_or_else(|| {
+            CliError::Usage(format!("invalid --label {raw:?}: expected KEY=VALUE"))
+        })?;
+        if key.is_empty() {
+            return Err(CliError::Usage(format!(
+                "invalid --label {raw:?}: label key must not be empty"
+            )));
+        }
+        parsed.insert(key.to_string(), value.to_string());
+    }
+    cellhv_core_types::validate_vm_labels(&parsed)
+        .map_err(|e| CliError::Usage(format!("invalid --label: {e}")))?;
+    Ok(parsed)
+}
+
+/// Build the validated BFF `/v1/vms/metadata` request body for `vm set`.
+fn build_vm_set_body(
+    vm_id: &str,
+    name: Option<String>,
+    description: Option<String>,
+    clear_description: bool,
+    labels: &[String],
+    clear_labels: bool,
+    expected_generation: Option<u64>,
+) -> Result<Value, CliError> {
+    if vm_id.trim().is_empty() {
+        return Err(CliError::Usage("vm_id must not be empty".into()));
+    }
+    if name.is_none()
+        && description.is_none()
+        && !clear_description
+        && labels.is_empty()
+        && !clear_labels
+    {
+        return Err(CliError::Usage(
+            "vm set requires at least one of --name, --description, --clear-description, --label or --clear-labels".into(),
+        ));
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("vm_id".into(), json!(vm_id));
+    if let Some(name) = name {
+        cellhv_core_types::validate_vm_display_name(&name)
+            .map_err(|e| CliError::Usage(format!("invalid --name {name:?}: {e}")))?;
+        body.insert("name".into(), json!(name));
+    }
+    if clear_description {
+        body.insert("description".into(), Value::Null);
+    } else if let Some(description) = description {
+        if description.is_empty() {
+            body.insert("description".into(), Value::Null);
+        } else {
+            cellhv_core_types::validate_vm_description(&description)
+                .map_err(|e| CliError::Usage(format!("invalid --description: {e}")))?;
+            body.insert("description".into(), json!(description));
+        }
+    }
+    if clear_labels {
+        body.insert("labels".into(), json!({}));
+    } else if !labels.is_empty() {
+        let parsed = parse_vm_labels(labels)?;
+        body.insert("labels".into(), json!(parsed));
+    }
+    if let Some(expected) = expected_generation {
+        if expected == 0 {
+            return Err(CliError::Usage(
+                "--expected-generation must be a positive integer".into(),
+            ));
+        }
+        body.insert("expected_generation".into(), json!(expected));
+    }
+    Ok(Value::Object(body))
+}
+
 /// Build the BFF `/v1/vms` list request body using the exact filter keys the
-/// UI/BFF contract accepts (`query`, `powerState`, `health`, `nodeId`).
-/// `--label` is rejected locally because neither the BFF filter contract nor
-/// VM list items support labels yet; sending an invented key would only
-/// produce a 400.
+/// UI/BFF contract accepts (`query`, `label`, `powerState`, `health`,
+/// `nodeId`). `--label` is either `key` or `key=value`; the same shared
+/// label validation the BFF/Core uses rejects malformed values locally.
 fn build_vm_list_body(
     state: Option<String>,
     node: Option<String>,
     name: Option<String>,
     label: Option<String>,
 ) -> Result<Value, CliError> {
-    if let Some(label) = label {
-        let label = label.trim();
-        if !label.is_empty() {
-            return Err(CliError::Usage(format!(
-                "--label {label:?} is not supported: the BFF VM list filter \
-                 contract accepts query, powerState, health, and nodeId, and VM \
-                 list items expose no labels yet"
-            )));
-        }
-    }
     let mut filters = serde_json::Map::new();
+    if let Some(label) = label
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        validate_label_filter(&label)?;
+        filters.insert("label".into(), json!(label));
+    }
     if let Some(state) = state
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
@@ -504,6 +630,35 @@ pub async fn execute_with_confirmation(
             });
             client.post("/v1/vms/mutate", &body).await?;
             output::print_status(format, format!("VM {vm_id} migrating to node {to}."));
+        }
+        VmCommands::Set {
+            vm_id,
+            name,
+            description,
+            clear_description,
+            labels,
+            clear_labels,
+            expected_generation,
+            wait,
+            timeout,
+        } => {
+            let body = build_vm_set_body(
+                &vm_id,
+                name,
+                description,
+                clear_description,
+                &labels,
+                clear_labels,
+                expected_generation,
+            )?;
+            let deadline = if wait {
+                Some(super::timeout_deadline(timeout)?)
+            } else {
+                None
+            };
+            let resp = client.post("/v1/vms/metadata", &body).await?;
+            output::print_status(format, format!("VM {vm_id} metadata update accepted."));
+            super::task::finish_task_command(client, resp, wait, timeout, deadline, format).await?;
         }
         VmCommands::Resize { vm_id, cpu, memory } => {
             // Same field names as create: cpu_count / memory_bytes.
@@ -1510,8 +1665,9 @@ fn delete_acceptance_line(vm_id: &str, resp: &Value) -> Result<String, CliError>
 #[cfg(test)]
 mod tests {
     use super::{
-        build_vm_list_body, create_acceptance_line, delete_acceptance_line, parse_size_bytes,
-        read_import_file, resolve_cloud_init_userdata, validate_storage_class,
+        build_vm_list_body, build_vm_set_body, create_acceptance_line, delete_acceptance_line,
+        parse_size_bytes, parse_vm_labels, read_import_file, resolve_cloud_init_userdata,
+        validate_storage_class,
     };
 
     #[test]
@@ -1753,14 +1909,66 @@ mod tests {
     }
 
     #[test]
-    fn vm_list_label_filter_is_rejected_locally_not_invented() {
-        let err = build_vm_list_body(None, None, None, Some("tier=web".to_string()))
-            .expect_err("unsupported label filter is refused");
+    fn vm_list_label_filter_maps_to_the_bff_contract_key() {
+        let body = build_vm_list_body(None, None, None, Some("tier=web".to_string()))
+            .expect("label filter builds");
+        assert_eq!(
+            body,
+            serde_json::json!({ "filters": { "label": "tier=web" } })
+        );
+        let err = build_vm_list_body(None, None, None, Some("=bad".to_string()))
+            .expect_err("empty label key is refused");
         assert!(matches!(err, crate::client::CliError::Usage(_)));
         assert!(err.to_string().contains("--label"), "{err}");
-        assert!(
-            err.to_string().contains("powerState"),
-            "the error names the actual BFF filter contract: {err}"
+    }
+
+    #[test]
+    fn vm_set_body_parses_and_validates_metadata() {
+        let body = build_vm_set_body(
+            "vm-1",
+            Some("Web Frontend".to_string()),
+            Some("primary node".to_string()),
+            false,
+            &["tier=web".to_string(), "env=prod".to_string()],
+            false,
+            Some(7),
+        )
+        .expect("valid set body");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "vm_id": "vm-1",
+                "name": "Web Frontend",
+                "description": "primary node",
+                "labels": { "env": "prod", "tier": "web" },
+                "expected_generation": 7
+            })
         );
+        let clear =
+            build_vm_set_body("vm-1", None, None, true, &[], true, None).expect("clear body");
+        assert_eq!(
+            clear,
+            serde_json::json!({
+                "vm_id": "vm-1",
+                "description": null,
+                "labels": {}
+            })
+        );
+        let err = build_vm_set_body(
+            "vm-1",
+            None,
+            None,
+            false,
+            &["malformed".to_string()],
+            false,
+            None,
+        )
+        .expect_err("malformed label rejected");
+        assert!(matches!(err, crate::client::CliError::Usage(_)));
+        let empty = build_vm_set_body("vm-1", None, None, false, &[], false, None)
+            .expect_err("empty update rejected");
+        assert!(empty.to_string().contains("at least one"));
+        let err = parse_vm_labels(&["=value".to_string()]).expect_err("empty key rejected");
+        assert!(err.to_string().contains("empty"));
     }
 }
