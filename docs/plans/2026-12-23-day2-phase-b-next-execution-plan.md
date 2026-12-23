@@ -63,7 +63,7 @@ To prevent collisions between independently branched WPs:
 | Branch | Core migration | CP migration |
 |---|---|---|
 | B1 PR #1224 | `0017_network_attachment_operations.sql` | `0105_vm_nic_addressing_unique.sql` |
-| B2 #1202 | none planned (extend existing `UpdateVm` operation kind) | `0106_vm_metadata.sql` |
+| B2 #1202 | `0018_update_vm_effect.sql` (reserved after B1 0017; extends existing `UpdateVm` kind with replay-safe effect journaling) | `0106_vm_metadata.sql` |
 | B3 #1203 | none planned (widen existing `ResizeVolume`) | none planned |
 
 If implementation evidence requires a migration on B2/B3 beyond this table,
@@ -121,27 +121,34 @@ reload through existing A1/task refresh.
   `MutationCommand::UpdateVm` validation to permit metadata-only changes
   alongside existing compute-only changes, rejecting all other immutable field
   changes. Preserve CAS through `resource_version`/`expected_generation` and
-  ensure metadata changes are journaled as `UpdateVm` operations.
+  ensure metadata changes are journaled as `UpdateVm` operations. New optional
+  `VmDefinition` metadata fields must serialize omitted when absent/default
+  (`skip_serializing_if`/documented equivalent) so a pre-B2 `UpdateVm` request
+  canonicalizes identically to its stored pre-B2 request and still replays.
 - **Executor/runtime:** add an explicit metadata-only execution path. Capture
   the authoritative effect classification at Core acceptance before the store
   overwrites the stored definition: compare target vs stored `current.compute`
-  and metadata and carry an additive optional classification (for example
-  `metadata_only` / `compute_changed` flags or prior compute, with legacy
-  absent-field semantics falling back to the existing compute path) in the
-  journaled `UpdateVm` request/command. The journaled target `definition`
-  alone cannot distinguish metadata-only from compute resize because
-  acceptance already overwrites the stored definition before dispatch. Reject
-  inconsistent classification fail-closed, and keep deterministic request
-  fingerprinting. In `core_runtime.rs` (which currently calls
-  `update_vm_compute` unconditionally), when the authoritative classification
-  proves compute unchanged and only metadata changed, converge without calling
-  `adapter.update_vm_compute`, without reading Cloud Hypervisor `vm.info`, and
-  without writing/removing `vm-config.json` or tearing down a VMM. Keep
-  compute resize behavior unchanged for stopped/running VMs, preserve legacy
-  journal replay and existing UpdateVm tests, and add unit/integration tests
-  proving metadata-only updates never invoke the VMM/runtime adapter or config
-  write path and that old journals lacking the classification still use the
-  legacy path.
+  and metadata. The journaled target `definition` alone cannot distinguish
+  metadata-only from compute resize because acceptance already overwrites the
+  stored definition before dispatch, and the classification must not perturb
+  the canonical request/fingerprint comparison performed by
+  `resolve_idempotency`. Store the classification in a replay-safe additive
+  Core journal location outside `operation.request` (reserve Core migration
+  `0018_update_vm_effect.sql` for an optional operation-effect column or
+  operation-scoped aux row/event, pinned in the migration fixture, returned
+  through the operation-journal read path for executor/runtime), with legacy
+  rows lacking it falling back to the existing compute path. Reject
+  inconsistent classification fail-closed. In `core_runtime.rs` (which
+  currently calls `update_vm_compute` unconditionally), when the authoritative
+  classification proves compute unchanged and only metadata changed, converge
+  without calling `adapter.update_vm_compute`, without reading Cloud Hypervisor
+  `vm.info`, and without writing/removing `vm-config.json` or tearing down a
+  VMM. Keep compute resize behavior unchanged for stopped/running VMs, add
+  regression tests that a pre-B2 `UpdateVm` request without metadata or
+  classification fields retries/canonicalizes unchanged, and add
+  unit/integration tests proving metadata-only updates never invoke the
+  VMM/runtime adapter or config write path and old journals lacking the
+  classification still use the legacy path.
 - **CP:** add an additive CP migration `0106_vm_metadata.sql` adding
   description/labels storage to `vms` and recreating the `live_vms` view per the
   frozen-column-list rule; pin the migration hash. Extend the CP desired-state
