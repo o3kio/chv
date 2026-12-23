@@ -154,7 +154,10 @@ message DetachVolumeFromVmRequest {
 // `backend` and `expected_old_size_bytes` and MUST carry a non-empty
 // meta.operation_id; it is qualified for detached local raw data volumes only,
 // requires `new_size_bytes > expected_old_size_bytes`, rejects any open or
-// ambiguous session, and is serialized/claimed durably by operation id.
+// ambiguous session, and is serialized/claimed durably by operation id. B3
+// extends the qualified Core path to a local raw data volume attached to a
+// VM proven Stopped in durable desired and observed state; the caller supplies
+// that durable owner as `attached_vm_id`.
 message ResizeVolumeRequest {
   Meta meta = 1;
   string volume_id = 2;
@@ -174,6 +177,10 @@ message ResizeVolumeRequest {
   string owner_id = 7;
   string volume_kind = 8;
   string image_type = 9;
+  // Additive (B3): durable attached VM id for an offline attached resize.
+  // Absent/empty preserves the detached path; stord still refuses any open
+  // session and never hot-plugs or calls vm.resize-disk.
+  string attached_vm_id = 10;
 }
 
 message PrepareSnapshotRequest {

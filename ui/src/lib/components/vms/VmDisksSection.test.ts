@@ -31,7 +31,7 @@ import {
 import { liveState } from '#lib/stores/live-state.svelte.ts';
 import { operationOutcomes } from '#lib/stores/operation-outcome.svelte.ts';
 import { toast } from '#lib/stores/toast.svelte.ts';
-import { DISK_RESIZE_DISABLED_REASON } from '#lib/webui/vm-disks.ts';
+import { GUEST_FILESYSTEM_GROWTH_NOTE, RESIZE_ACCEPTED_PENDING_NOTE } from '#lib/webui/vm-disks.ts';
 import VmDisksSection from './VmDisksSection.svelte';
 
 const ATTACHED = [
@@ -91,8 +91,8 @@ describe('VmDisksSection', () => {
 		toast.clear();
 	});
 
-	it('lists attached volumes, links their pages, and shows Resize disabled with the real reason', () => {
-		renderSection();
+	it('lists attached volumes, links their pages, and fails resize closed when capability evidence is absent', () => {
+		renderSection({ desiredPowerState: 'Stopped', observedPowerState: 'Stopped' });
 
 		const section = screen.getByRole('heading', { name: 'Disks' }).closest('section')!;
 		expect(within(section).getByRole('link', { name: 'root-volume' }).getAttribute('href')).toBe(
@@ -100,14 +100,195 @@ describe('VmDisksSection', () => {
 		);
 		const reason = within(section).getByTestId('disk-resize-reason');
 		expect(reason.id).not.toBe('');
-		expect(reason.textContent).toContain(DISK_RESIZE_DISABLED_REASON);
+		expect(reason.textContent).toContain("standalone data volumes (volume kind is 'unknown')");
 		const resize = within(section).getByTestId('disk-resize-vol-1');
 		expect(resize.getAttribute('aria-disabled')).toBe('true');
 		expect(resize.getAttribute('aria-describedby')).toBe(reason.id);
-		expect(resize.getAttribute('title')).toBe(DISK_RESIZE_DISABLED_REASON);
+		expect(resize.getAttribute('title')).toContain("volume kind is 'unknown'");
 		expect(
 			within(section).getByRole('link', { name: 'Volume page for root-volume' }).getAttribute('href')
 		).toBe('/volumes/vol-1');
+		expect(within(section).getByTestId('disk-resize-guest-note').textContent).toContain(
+			GUEST_FILESYSTEM_GROWTH_NOTE
+		);
+	});
+
+	it('enables resize for a stopped attached local raw data volume and submits through mutateWithRefresh', async () => {
+		vi.mocked(mutateVolume).mockResolvedValueOnce({
+			accepted: true,
+			task_id: 'task-resize-disk',
+			volume_id: 'vol-cap',
+			summary: 'Resizing volume data-disk'
+		});
+		renderSection({
+			desiredPowerState: 'Stopped',
+			observedPowerState: 'Stopped',
+			volumes: [
+				{
+					volume_id: 'vol-cap',
+					name: 'data-disk',
+					size: '20.0 GiB',
+					capacity_bytes: 20 * 1024 ** 3,
+					device_name: 'vdb',
+					read_only: false,
+					health: 'healthy',
+					desired_generation: 4,
+					volume_kind: 'data',
+					storage_class: 'local',
+					image_type: 'raw',
+					owner_id: 'u-operator',
+					export_ref: ''
+				}
+			]
+		});
+
+		const resize = screen.getByTestId('disk-resize-vol-cap');
+		expect(resize.getAttribute('aria-disabled')).toBeNull();
+		expect(screen.queryByTestId('disk-resize-reason')).toBeNull();
+		await fireEvent.click(resize);
+		const dialog = await screen.findByRole('dialog', { name: 'Resize disk' });
+		expect(within(dialog).getByTestId('disk-resize-guest-note').textContent).toContain(
+			GUEST_FILESYSTEM_GROWTH_NOTE
+		);
+		const size = within(dialog).getByLabelText(/New size \(GiB\)/) as HTMLInputElement;
+		expect(size.value).toBe('20');
+		await fireEvent.input(size, { target: { value: '30' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Resize' }));
+
+		await waitFor(() =>
+			expect(mutateVolume).toHaveBeenCalledWith(
+				{
+					volume_id: 'vol-cap',
+					action: 'resize',
+					force: false,
+					resize_bytes: 30 * 1024 ** 3,
+					expected_generation: 4
+				},
+				'test-token'
+			)
+		);
+		await waitFor(() =>
+			expect(liveState.invalidateAndRefresh).toHaveBeenCalledWith({
+				patterns: ['volumes:', 'vms:'],
+				sidebar: true,
+				detailId: 'vm-1',
+				delayMs: undefined
+			})
+		);
+		expect(operationOutcomes.byOperationId('task-resize-disk')?.message).toContain(
+			RESIZE_ACCEPTED_PENDING_NOTE
+		);
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	});
+
+	it('keeps resize disabled for a running instance with a truthful reason', async () => {
+		renderSection({
+			desiredPowerState: 'Running',
+			observedPowerState: 'Running',
+			volumes: [
+				{
+					volume_id: 'vol-cap',
+					name: 'data-disk',
+					size: '20.0 GiB',
+					capacity_bytes: 20 * 1024 ** 3,
+					device_name: 'vdb',
+					read_only: false,
+					health: 'healthy',
+					desired_generation: 4,
+					volume_kind: 'data',
+					storage_class: 'local',
+					image_type: 'raw',
+					owner_id: 'u-operator',
+					export_ref: ''
+				}
+			]
+		});
+
+		const reason = screen.getByTestId('disk-resize-reason');
+		expect(reason.textContent).toContain('Stop the instance before resizing an attached disk');
+		const resize = screen.getByTestId('disk-resize-vol-cap');
+		expect(resize.getAttribute('aria-disabled')).toBe('true');
+		expect(resize.getAttribute('aria-describedby')).toBe(reason.id);
+		await fireEvent.click(resize);
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(mutateVolume).not.toHaveBeenCalled();
+	});
+
+	it('preserves a backend resize refusal verbatim without closing the dialog', async () => {
+		vi.mocked(mutateVolume).mockRejectedValueOnce(
+			new BFFError("volume data-disk is attached to vm-1; stop it first", 409, 'CONFLICT')
+		);
+		renderSection({
+			desiredPowerState: 'Stopped',
+			observedPowerState: 'Stopped',
+			volumes: [
+				{
+					volume_id: 'vol-cap',
+					name: 'data-disk',
+					size: '20.0 GiB',
+					capacity_bytes: 20 * 1024 ** 3,
+					device_name: 'vdb',
+					read_only: false,
+					health: 'healthy',
+					desired_generation: 4,
+					volume_kind: 'data',
+					storage_class: 'local',
+					image_type: 'raw',
+					owner_id: 'u-operator',
+					export_ref: ''
+				}
+			]
+		});
+
+		await fireEvent.click(screen.getByTestId('disk-resize-vol-cap'));
+		const dialog = await screen.findByRole('dialog', { name: 'Resize disk' });
+		await fireEvent.input(within(dialog).getByLabelText(/New size \(GiB\)/), {
+			target: { value: '30' }
+		});
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Resize' }));
+		const error = await within(dialog).findByTestId('disk-resize-error');
+		expect(error.textContent).toBe('volume data-disk is attached to vm-1; stop it first');
+		expect(screen.getByRole('dialog', { name: 'Resize disk' })).toBeTruthy();
+	});
+
+
+	it('validates growth-only size locally before calling mutateVolume', async () => {
+		vi.mocked(mutateVolume).mockResolvedValue({
+			accepted: true,
+			task_id: 'task-resize-disk',
+			volume_id: 'vol-cap',
+			summary: 'Resizing volume data-disk'
+		});
+		renderSection({
+			desiredPowerState: 'Stopped',
+			observedPowerState: 'Stopped',
+			volumes: [
+				{
+					volume_id: 'vol-cap',
+					name: 'data-disk',
+					size: '20.0 GiB',
+					capacity_bytes: 20 * 1024 ** 3,
+					device_name: 'vdb',
+					read_only: false,
+					health: 'healthy',
+					desired_generation: 4,
+					volume_kind: 'data',
+					storage_class: 'local',
+					image_type: 'raw',
+					owner_id: 'u-operator',
+					export_ref: ''
+				}
+			]
+		});
+
+		await fireEvent.click(screen.getByTestId('disk-resize-vol-cap'));
+		const dialog = await screen.findByRole('dialog', { name: 'Resize disk' });
+		await fireEvent.input(within(dialog).getByLabelText(/New size \(GiB\)/), {
+			target: { value: '20' }
+		});
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Resize' }));
+		expect(await within(dialog).findByText('New size must be larger than current size')).toBeTruthy();
+		expect(mutateVolume).not.toHaveBeenCalled();
 	});
 
 	it('adds a disk by creating then attaching as two tracked operations', async () => {

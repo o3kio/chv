@@ -353,11 +353,14 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
         out
     }
 
-    /// Row 16: canonical parameter digest binding an operation-scoped resize
-    /// claim to the exact volume id, backend class, locator, options,
-    /// expected old size, and new size.
+    /// Row 16 / B3: canonical parameter digest binding an operation-scoped
+    /// resize claim to the exact volume id, backend class, locator, options,
+    /// expected old size, new size, and (for attached resize) durable
+    /// `attached_vm_id`. The attached field is fed only when non-empty so
+    /// historical detached operation digests remain byte-identical.
     fn resize_volume_parameter_digest(
         volume_id: &str,
+        attached_vm_id: Option<&str>,
         locator: &BackendLocator,
         expected_old_size_bytes: u64,
         new_size_bytes: u64,
@@ -369,6 +372,10 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
         let mut hasher = Sha256::new();
         feed(&mut hasher, b"resize");
         feed(&mut hasher, volume_id.as_bytes());
+        if let Some(attached_vm_id) = attached_vm_id.filter(|id| !id.is_empty()) {
+            feed(&mut hasher, b"attached_vm_id");
+            feed(&mut hasher, attached_vm_id.as_bytes());
+        }
         feed(&mut hasher, locator.backend_class.as_bytes());
         feed(&mut hasher, locator.locator.as_bytes());
         feed(&mut hasher, &expected_old_size_bytes.to_le_bytes());
@@ -619,6 +626,7 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
             || !req.owner_id.is_empty()
             || !req.volume_kind.is_empty()
             || !req.image_type.is_empty()
+            || !req.attached_vm_id.is_empty()
     }
 
     fn validate_core_resize_locator(
@@ -1092,9 +1100,12 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
         }
     }
 
-    /// Row 16 Core-managed operation-scoped resize body (caller holds the
-    /// per-volume mutation gate). Qualified for detached local raw data
-    /// volumes, growth-only, with durable operation claim replay.
+    /// Row 16 / B3 Core-managed operation-scoped resize body (caller holds
+    /// the per-volume mutation gate). Qualified for detached local raw data
+    /// volumes and local raw data volumes attached to a VM proven Stopped in
+    /// durable desired+observed state, growth-only, with durable operation
+    /// claim replay. Never opens a session, hot-plugs, or calls
+    /// `vm.resize-disk`; any open session still refuses the request.
     async fn resize_volume_core_locked(
         &self,
         req: &proto::ResizeVolumeRequest,
@@ -1164,8 +1175,14 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
                 "Core volume resize requires durable stord operation storage",
             )
         })?;
+        let attached_vm_id = if req.attached_vm_id.is_empty() {
+            None
+        } else {
+            Some(req.attached_vm_id.as_str())
+        };
         let parameter_digest = Self::resize_volume_parameter_digest(
             &req.volume_id,
+            attached_vm_id,
             &locator,
             req.expected_old_size_bytes,
             req.new_size_bytes,
@@ -1328,6 +1345,12 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
                 ),
             });
         }
+        if !req.attached_vm_id.is_empty() && !chv_common::is_safe_id(&req.attached_vm_id) {
+            return Err(ChvError::InvalidArgument {
+                field: "attached_vm_id".to_string(),
+                reason: format!("'{}' is not a safe attached VM id", req.attached_vm_id),
+            });
+        }
         if !req.image_type.is_empty() {
             let image_type =
                 chv_hypervisor_api::resources::normalize_declared_image_type(req.image_type.trim())
@@ -1354,7 +1377,7 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
         {
             return Err(ChvError::VolumeInUse {
                 volume_id: volume_id.to_string(),
-                reason: "an open stord session exists; core-managed resize qualifies detached volumes only"
+                reason: "an open stord session exists; core-managed resize requires a session-free volume (no active handle)"
                     .to_string(),
             });
         }

@@ -143,11 +143,12 @@ impl ProjectingCoreRuntime {
             cache.forget_volume(volume_id.as_str());
             return true;
         }
-        // Row 16: detached standalone volume resize is volume-subject and has
-        // no VM axis to converge. The compatibility cache records the new
+        // Row 16 / B3: standalone volume resize is volume-subject and has no
+        // VM axis to converge. The compatibility cache records the new
         // observed volume generation without inventing an open handle or
-        // attachment; attached resize remains legacy-only and never reaches
-        // the Core journal.
+        // attachment. A stopped-attached resize keeps the existing attachment
+        // projection untouched (never hot-plugged); the VM sees the grown
+        // capacity at its next boot.
         if let MutationCommand::ResizeVolume {
             volume_id,
             source_generation,
@@ -239,7 +240,7 @@ impl ProjectingCoreRuntime {
                     if let Some(generation) = legacy_generation {
                         cache.observe_vm_generation(vm_id, generation);
                     }
-                    cache.update_vm_desired_state(vm_id, "Running");
+                    cache.update_vm_power_state(vm_id, "Running", "Running");
                     true
                 }
             }
@@ -256,7 +257,7 @@ impl ProjectingCoreRuntime {
                     if let Some(generation) = legacy_generation {
                         cache.observe_vm_generation(vm_id, generation);
                     }
-                    cache.update_vm_desired_state(vm_id, "Stopped");
+                    cache.update_vm_power_state(vm_id, "Stopped", "Stopped");
                     true
                 }
             }
@@ -273,7 +274,7 @@ impl ProjectingCoreRuntime {
                     if let Some(generation) = legacy_generation {
                         cache.observe_vm_generation(vm_id, generation);
                     }
-                    cache.update_vm_desired_state(vm_id, "Paused");
+                    cache.update_vm_power_state(vm_id, "Paused", "Paused");
                     true
                 }
             }
@@ -290,7 +291,7 @@ impl ProjectingCoreRuntime {
                     if let Some(generation) = legacy_generation {
                         cache.observe_vm_generation(vm_id, generation);
                     }
-                    cache.update_vm_desired_state(vm_id, "Running");
+                    cache.update_vm_power_state(vm_id, "Running", "Running");
                     true
                 }
             }
@@ -1913,6 +1914,7 @@ mod tests {
             nfs_fsid: None,
             owner_id: "u-operator".to_string(),
             volume_kind: "data".to_string(),
+            attached_vm_id: None,
         }
     }
 

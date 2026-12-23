@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ListVolumesResponse, VolumeListItem } from '#lib/bff/types.ts';
 import {
+	buildResizeVolumePayload,
 	collectAllVolumePages,
+	evaluateAttachedDiskResize,
 	VOLUME_LIST_TRUNCATED_ERROR
 } from './vm-disks.ts';
 
@@ -74,5 +76,62 @@ describe('collectAllVolumePages', () => {
 			VOLUME_LIST_TRUNCATED_ERROR
 		);
 		expect(fetchPage).toHaveBeenCalledTimes(2);
+	});
+});
+
+
+describe('evaluateAttachedDiskResize', () => {
+	const capable = {
+		volume_id: 'vol-cap',
+		name: 'data',
+		size: '20.0 GiB',
+		capacity_bytes: 20 * 1024 ** 3,
+		device_name: 'vdb',
+		read_only: false,
+		health: 'healthy',
+		desired_generation: 3,
+		volume_kind: 'data',
+		storage_class: 'local',
+		image_type: 'raw',
+		owner_id: 'u-operator',
+		export_ref: ''
+	};
+	const stopped = { desiredPowerState: 'Stopped', observedPowerState: 'Stopped' };
+
+	it('enables a stopped local raw data volume with observed capacity and generation', () => {
+		expect(evaluateAttachedDiskResize(capable, stopped)).toEqual({
+			enabled: true,
+			reason: '',
+			currentBytes: 20 * 1024 ** 3,
+			expectedGeneration: 3
+		});
+	});
+
+	it.each([
+		['unobserved observed state', capable, { desiredPowerState: 'Stopped', observedPowerState: null }, 'state is unobserved'],
+		['unknown observed state', capable, { desiredPowerState: 'Stopped', observedPowerState: 'unknown' }, 'state is unobserved'],
+		['running desired state', capable, { desiredPowerState: 'Running', observedPowerState: 'Stopped' }, 'Stop the instance'],
+		['paused observed state', capable, { desiredPowerState: 'Stopped', observedPowerState: 'Paused' }, 'Stop the instance'],
+		['non-local class', { ...capable, storage_class: 'ceph' }, stopped, "storage class is 'ceph'"],
+		['qcow2 image', { ...capable, image_type: 'qcow2' }, stopped, "image type is 'qcow2'"],
+		['non-data kind', { ...capable, volume_kind: 'root' }, stopped, "volume kind is 'root'"],
+		['export provenance', { ...capable, export_ref: 'nfs://export/vol' }, stopped, 'export provenance'],
+		['missing owner', { ...capable, owner_id: '' }, stopped, 'owner provenance'],
+		['missing capacity', { ...capable, capacity_bytes: undefined }, stopped, 'capacity'],
+		['missing generation', { ...capable, desired_generation: undefined }, stopped, 'generation']
+	] as const)('fails closed for %s', (_label, volume, vm, expected) => {
+		const result = evaluateAttachedDiskResize(volume, vm);
+		expect(result.enabled).toBe(false);
+		expect(result.reason).toContain(expected);
+	});
+
+	it('builds the growth payload with expected_generation and force false', () => {
+		expect(buildResizeVolumePayload(' vol-cap ', 30 * 1024 ** 3, 3)).toEqual({
+			volume_id: 'vol-cap',
+			action: 'resize',
+			force: false,
+			resize_bytes: 30 * 1024 ** 3,
+			expected_generation: 3
+		});
 	});
 });

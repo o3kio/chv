@@ -577,6 +577,13 @@ struct NodeCacheV1 {
     network_fragments: BTreeMap<String, LegacyFragment>,
     #[serde(default)]
     vm_attachments: BTreeMap<String, LegacyAttachments>,
+    /// B3: node-local desired+observed power-state evidence for the VM axis.
+    /// Not Core desired state and has no migrated representation; declared so
+    /// a post-B3 cache still imports (`deny_unknown_fields`), accepted and
+    /// ignored.
+    #[serde(default)]
+    #[allow(dead_code)]
+    vm_power_states: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     volume_handles: BTreeMap<String, String>,
     /// E07.3: node-local class-`nfs` lease hints. The migration target

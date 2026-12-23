@@ -6,19 +6,34 @@
 	import { HardDrive, Link2, Plus } from 'lucide-svelte';
 	import type { AttachedVolume } from '#lib/bff/types.ts';
 	import { healthPresentation } from '#lib/webui/detail-presentation.ts';
-	import { DISK_RESIZE_DISABLED_REASON } from '#lib/webui/vm-disks.ts';
+	import {
+		evaluateAttachedDiskResize,
+		GUEST_FILESYSTEM_GROWTH_NOTE
+	} from '#lib/webui/vm-disks.ts';
 	import VmAddDiskDialog from './VmAddDiskDialog.svelte';
 	import VmAttachDiskDialog from './VmAttachDiskDialog.svelte';
 	import VmDetachDiskDialog from './VmDetachDiskDialog.svelte';
+	import VmDiskResizeDialog from './VmDiskResizeDialog.svelte';
 
 	interface Props {
 		vmId: string;
 		vmName?: string;
 		nodeId: string;
 		volumes?: AttachedVolume[];
+		desiredPowerState?: string | null;
+		observedPowerState?: string | null;
+		powerState?: string | null;
 	}
 
-	let { vmId, vmName = '', nodeId, volumes = [] }: Props = $props();
+	let {
+		vmId,
+		vmName = '',
+		nodeId,
+		volumes = [],
+		desiredPowerState = null,
+		observedPowerState = null,
+		powerState = null
+	}: Props = $props();
 
 	const resizeReasonId = $props.id();
 	let addOpen = $state(false);
@@ -26,6 +41,12 @@
 	let detachOpen = $state(false);
 	let detachVolumeId = $state('');
 	let detachVolumeName = $state('');
+	let resizeOpen = $state(false);
+	let resizeVolumeId = $state('');
+	let resizeVolumeName = $state('');
+	let resizeCurrentBytes = $state(0);
+	let resizeCurrentSize = $state('');
+	let resizeExpectedGeneration = $state(0);
 
 	const columns = [
 		{ key: 'name', label: 'Volume' },
@@ -38,20 +59,39 @@
 	const rows = $derived(
 		volumes.map((volume) => {
 			const health = healthPresentation(volume.health, 'No volume health signal was supplied.');
+			const resize = evaluateAttachedDiskResize(volume, {
+				desiredPowerState,
+				observedPowerState,
+				powerState
+			});
 			return {
 				volume_id: volume.volume_id,
 				name: volume.name || volume.volume_id || 'Not available',
 				size: volume.size || 'Not available',
 				device_name: volume.device_name || 'Not observed',
-				health: { label: health.value, tone: health.tone }
+				health: { label: health.value, tone: health.tone },
+				resize
 			};
 		})
+	);
+	const disabledResizeReasons = $derived(
+		rows.filter((row) => !row.resize.enabled).map((row) => ({ id: row.volume_id, reason: row.resize.reason }))
 	);
 
 	function openDetach(volumeId: string, fallbackName: string) {
 		detachVolumeId = volumeId;
 		detachVolumeName = fallbackName;
 		detachOpen = true;
+	}
+
+	function openResize(row: Record<string, any>) {
+		if (!row.resize.enabled) return;
+		resizeVolumeId = String(row.volume_id);
+		resizeVolumeName = String(row.name);
+		resizeCurrentBytes = Number(row.resize.currentBytes);
+		resizeCurrentSize = String(row.size);
+		resizeExpectedGeneration = Number(row.resize.expectedGeneration);
+		resizeOpen = true;
 	}
 </script>
 
@@ -97,9 +137,10 @@
 						<button
 							type="button"
 							class="inline-action"
-							aria-disabled="true"
-							aria-describedby={resizeReasonId}
-							title={DISK_RESIZE_DISABLED_REASON}
+							aria-disabled={row.resize.enabled ? undefined : 'true'}
+							aria-describedby={row.resize.enabled ? undefined : resizeReasonId}
+							title={row.resize.enabled ? 'Grow this attached disk' : row.resize.reason}
+							onclick={() => openResize(row)}
 							data-testid={`disk-resize-${row.volume_id}`}
 						>
 							Resize
@@ -125,8 +166,15 @@
 				{/if}
 			{/snippet}
 		</InventoryTable>
-		<p id={resizeReasonId} class="resize-note" data-testid="disk-resize-reason">
-			{DISK_RESIZE_DISABLED_REASON}. Open a volume page to resize it after detaching.
+		{#if disabledResizeReasons.length > 0}
+			<div id={resizeReasonId} class="resize-note" data-testid="disk-resize-reason">
+				{#each disabledResizeReasons as item (item.id)}
+					<p>{item.reason}</p>
+				{/each}
+			</div>
+		{/if}
+		<p class="resize-note" data-testid="disk-resize-guest-note">
+			{GUEST_FILESYSTEM_GROWTH_NOTE}
 		</p>
 	{/if}
 </SectionCard>
@@ -139,6 +187,16 @@
 	{vmName}
 	volumeId={detachVolumeId}
 	volumeName={detachVolumeName}
+/>
+<VmDiskResizeDialog
+	bind:open={resizeOpen}
+	{vmId}
+	{vmName}
+	volumeId={resizeVolumeId}
+	volumeName={resizeVolumeName}
+	currentBytes={resizeCurrentBytes}
+	currentSizeLabel={resizeCurrentSize}
+	expectedGeneration={resizeExpectedGeneration}
 />
 
 <style>

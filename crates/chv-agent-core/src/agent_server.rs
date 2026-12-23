@@ -6764,6 +6764,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     volume_kind: inner.volume_kind.clone(),
                     current_size_bytes: inner.current_size_bytes,
                     new_size_bytes: inner.new_size_bytes,
+                    attached_vm_id: inner.attached_vm_id.clone(),
                 },
             )
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -16273,6 +16274,7 @@ mod tests {
             owner_id: owner_id.to_string(),
             volume_kind: volume_kind.to_string(),
             current_size_bytes,
+            attached_vm_id: String::new(),
         }
     }
 
@@ -16333,10 +16335,12 @@ mod tests {
             nfs_fsid,
             owner_id,
             volume_kind,
+            attached_vm_id,
         } = command
         else {
             panic!("expected ResizeVolume command");
         };
+        assert!(attached_vm_id.is_none());
         assert_eq!(volume_id.as_str(), "vol-core-resize-local");
         assert_eq!(source_generation, cellhv_core_types::ResourceVersion::ONE);
         assert_eq!(expected_generation, cellhv_core_types::ResourceVersion::ONE);
@@ -24116,6 +24120,7 @@ mod tests {
                         nfs_fsid: None,
                         owner_id: "u-operator".to_owned(),
                         volume_kind: "data".to_owned(),
+                        attached_vm_id: None,
                     },
                 )
             }

@@ -264,9 +264,11 @@ both send the VM mutate action `restart`.
   (`action = "resize"`, `force = false`, `resize_bytes = GiB × 1024^3`).
   `--size` is GiB (`1..=65536`). `--expected-generation 0` is rejected
   locally; an omitted flag is omitted from the request body. Core-managed
-  resize is qualified only for detached local raw `data` volumes, growth-only,
-  and requires a positive matching generation; non-local classes and attached
-  volumes remain legacy-only.
+  resize is qualified for local raw `data` volumes only, growth-only, and
+  requires a positive matching generation; it supports detached volumes and
+  volumes attached to a VM proven `Stopped` in durable desired and observed
+  state. Non-local classes and online/non-stopped attached resize remain
+  legacy-only.
 - `chvctl vm snapshot list <vm_id>` — list snapshots via `POST
   /v1/vms/snapshots` (`{"vm_id": ...}`). Table columns: `snapshot_id`, `name`,
   `status`, `size_bytes`, `includes_memory`, `created_at`.
@@ -1448,40 +1450,58 @@ retrying or cleaning up manually.
 `ResizeVolume` RPC behind it) resizes a standalone volume. There is no
 `chvctl volume resize` command; direct API callers use the mutate route. On a
 core-managed node the Core-journaled `ResizeVolume` operation is qualified
-**only** for detached local raw `data` standalone volumes with no NFS export
-linkage, safe volume/owner IDs, positive bounded growth-only sizes
+**only** for local raw `data` standalone volumes with no NFS export linkage,
+safe volume/owner IDs, positive bounded growth-only sizes
 (`new_size_bytes > current capacity_bytes`), and a positive
-`expected_generation`. The operation status is **Open — local detached raw growth-only qualification**; this is not all-class/all-case retirement.
+`expected_generation`, either detached or attached to exactly one VM proven
+`Stopped` in durable desired and observed power state with explicit matching
+`attached_vm_id` (B3 step 1, #1203). The operation status is **Open — local
+raw detached and offline-attached growth-only qualification**; this is not
+all-class/online/all-case retirement.
 
 Missing/NULL node authority resolves fail-open as `legacy` (pre-#378
 compatibility). Refused before any journal/side effect: explicit
 unknown/`core-native` or changed authority, non-local classes (`lvm`, `ceph`,
-`iscsi`, `nfs`), qcow2/unknown images, NFS export linkage/fields, attached
-volumes, unsafe IDs, shrink or equal-size requests, stale/missing
-`expected_generation` on core-managed nodes, and a resize already owned by
-another operation.
-Those classes and attached volumes remain on the legacy path unchanged. The
-control plane persists `expected_generation` and an owner-guarded
-`resize_operation_id` marker in `volume_desired_state` (migration `0102`);
-stale or other-operation terminal acks cannot clear or overwrite a newer
-marker or capacity, and capacity only moves monotonically on a matching
+`iscsi`, `nfs`), qcow2/unknown images, NFS export linkage/fields, unsafe IDs,
+shrink or equal-size requests, stale/missing `expected_generation` on
+core-managed nodes, a resize already owned by another operation, and for
+attached volumes a missing/mismatched/unobserved VM, ambiguous/multiple
+attachment owners, or a VM not strictly `Stopped` in both desired and observed
+state.
+Those unqualified classes and online/non-stopped attached cases remain on the
+legacy path unchanged. The control plane persists `expected_generation` and an
+owner-guarded `resize_operation_id` marker in `volume_desired_state` (migration
+`0102`); stale or other-operation terminal acks cannot clear or overwrite a
+newer marker or capacity, and capacity only moves monotonically on a matching
 success. A failed resize releases only its owned marker without changing
-capacity.
+capacity. B3 adds no new migration.
 
 On the node the operation travels as a volume-subject Core command (migration
 `0011`, no standalone Core volume table) after the adapter/runtime re-check
 provenance, class, raw image, size/growth, generation oracles, and durable
-attachment. Stord serializes the resize with other volume mutations on a
-per-volume gate, rejects any open or ambiguous session, requires the canonical
-local `{volume_id}.img` carrier with no-follow validation, probes the exact old
-size, and grows the carrier only to exactly the requested size with file and
-parent-directory sync before reporting success. Durable mutation claims bind
-operation ID + volume ID + locator + old/new size + options; crash recovery
-commits pending work only when the artifact has exactly the new size and no
-`.part` sibling remains, otherwise it fails closed as ambiguous. A reported
-backend failure aborts the pending claim so replay cannot promote a false
-success. Detached resize creates no open session or lease and projects only the
-observed volume generation, never the VM axis.
+attachment evidence. For an attached resize the command carries the explicit
+durable `attached_vm_id`, includes the VM subject in the operation lock set so
+it cannot race `StartVm`, and remains fail-closed on an active/resident
+attachment handle or open session; the shared delete/snapshot `any_attachment`
+oracle is unchanged and a distinct resize oracle carries attachment/power-state
+evidence. The runtime re-checks the bound Core VM authority for
+desired+observed `Stopped` and never hot-plugs or calls `vm.resize-disk`; the
+new capacity is visible to the guest at its next boot, and growing the guest
+filesystem is the operator's responsibility. Stord serializes the resize with
+other volume mutations on a per-volume gate, rejects any open or ambiguous
+session, requires the canonical local `{volume_id}.img` carrier with no-follow
+validation, probes the exact old size, and grows the carrier only to exactly
+the requested size with file and parent-directory sync before reporting
+success. Durable mutation claims bind operation ID + volume ID + locator +
+old/new size + options, plus `attached_vm_id` only when non-empty; crash
+recovery commits pending work only when the artifact has exactly the new size
+and no `.part` sibling remains, otherwise it fails closed as ambiguous. A
+reported backend failure aborts the pending claim so replay cannot promote a
+false success. Offline attached resize creates no open session or lease and
+projects only the observed volume generation, never the VM axis. In the Web UI
+Hardware → Disks enables resize for stopped attached local raw `data` volumes,
+shows truthful disabled reasons, and notes that guest filesystem growth is the
+operator's job.
 
 Operational checks:
 
@@ -2208,7 +2228,8 @@ was observed and how it was verified — it is recorded in the journal.
 `SnapshotVolume`, `CloneVolume`, `DeleteVolume` (#1080), `SnapshotVm`,
 narrowly implemented Core `RestoreSnapshot` (row 4; **Open — narrow
 stopped-VM artifact qualification**), and qualified Core `ResizeVolume`
-execute asynchronously in the node's Core executor, so the dispatch ack only
+(local raw detached and offline-attached growth-only) execute asynchronously
+in the node's Core executor, so the dispatch ack only
 reports `in_progress`. If the
 terminal ack is lost (agent crash, dropped connection, control-plane restart),
 the operation used to stay `RetryPending` with its `snapshot_op` marker set

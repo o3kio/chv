@@ -222,9 +222,11 @@ derived from Core execution** — never an independent authority.
   (#1103, local carrier family only; non-local classes refused), local-qualified
   standalone `create_volume` (row 1), detached local raw `restore_volume`
   (row 3; non-local classes, qcow2/unknown images, attached volumes, and
-  live/ambiguous leases refused), detached local raw growth-only
-  `resize_volume` (row 16; non-local classes, qcow2/unknown images, and attached
-  volumes refused), `restore_snapshot` (row 4 narrow stopped-VM artifact
+  live/ambiguous leases refused), local raw growth-only `resize_volume`
+  (row 16; B3 step 1 allows detached or offline-attached volumes whose VM is
+  proven `Stopped` in desired and observed state with explicit matching
+  `attached_vm_id`; non-local classes, qcow2/unknown images, and online/
+  non-stopped attached volumes refused), `restore_snapshot` (row 4 narrow stopped-VM artifact
   qualification; on `main` after the rc.23 cut, not in rc.22/rc.23), and
   `UpdateVm` (compute and/or operator metadata) via `resize_vm` and
   `apply_vm_desired_state` generation ≥ 2 are also core-routed; the current
@@ -337,6 +339,24 @@ derived from Core execution** — never an independent authority.
   **Open — local detached raw growth-only qualification**; see
   [`legacy-authority-retirement.md`](ops/legacy-authority-retirement.md) row
   16 and [`row-16-volume-resize.md`](../design/row-16-volume-resize.md).)*
+  *(Dated note, 2026-12-23 — Row 16 B3 step 1 offline attached local raw
+  growth-only qualification: Core-managed `resize_volume` now also accepts a
+  local raw `data` volume attached to a VM proven `Stopped` in durable desired
+  and observed state with explicit matching `attached_vm_id`. The additive
+  optional `attached_vm_id` is validated by the Core store and CP/BFF against
+  durable attachment evidence (typed `RESIZE_*` refusals for missing/
+  mismatched/required/ambiguous/unobserved/non-stopped VMs), included in
+  `OperationSubject::Vm` lock subjects for attached resize to serialize against
+  `StartVm`, and forwarded through orchestrator/runtime/stord and digest only
+  when non-empty (detached fingerprints/digests unchanged). The runtime adds a
+  distinct `VolumeInUseOracle::resize_attachment` oracle exposing ownership and
+  power-state evidence while delete/snapshot `any_attachment` remains
+  fail-closed; active/resident handles and sessions still refuse, and no
+  hot-plug or `vm.resize-disk` occurs. Stord remains session-free with durable
+  claims. Status remains **Open — local raw detached and offline-attached
+  growth-only qualification**; non-local classes and online attached resize
+  remain legacy-only, and `chvctl vm disk resize` remains deferred to C1b. See
+  [`row-16-volume-resize.md`](../design/row-16-volume-resize.md).)*
   *(Dated note, 2026-12-18 — Row 4 narrow stopped-VM artifact qualification:
   `restore_snapshot` is core-routed in core-managed mode as a VM-subject
   journal-only Core operation (`RestoreSnapshot`, additive migration

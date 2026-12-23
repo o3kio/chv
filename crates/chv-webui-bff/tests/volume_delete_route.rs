@@ -2345,3 +2345,81 @@ async fn linked_nfs_delete_fails_closed_on_unknown_ambiguous_stale_uid_and_store
     );
     assert_delete_journaled_nothing(&state, "vol-linked-refuse").await;
 }
+
+/// B3: VM detail attached-volume projection carries the durable capability
+/// evidence Hardware -> Disks needs to enable/disable stopped-attached resize
+/// truthfully (capacity/generation/kind/class/image/owner/export).
+#[tokio::test]
+async fn vm_detail_attached_volume_exposes_resize_capability_evidence() {
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+    seed_vm(&state, "vm-resize", "u-operator", "Active").await;
+    seed_vm_observed(&state, "vm-resize", "Stopped").await;
+    sqlx::query(
+        "UPDATE vm_desired_state SET desired_power_state = 'Stopped' \
+         WHERE vm_id = 'vm-resize'",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE vm_observed_state SET observed_power_state = 'Stopped' \
+         WHERE vm_id = 'vm-resize'",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    seed_data_volume(
+        &state,
+        "vol-resize-cap",
+        Some("u-operator"),
+        Some("vm-resize"),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE volumes SET storage_class = 'local', image_type = 'raw' \
+         WHERE volume_id = 'vol-resize-cap'",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let token = token_for(&state, "u-operator", "operator");
+    let (status, detail) = post(&state, &token, "/v1/vms/get", r#"{"vm_id":"vm-resize"}"#).await;
+    assert_eq!(status, StatusCode::OK, "vm detail body: {detail}");
+    let volumes = detail
+        .pointer("/summary/attached_volumes")
+        .and_then(Value::as_array)
+        .expect("summary.attached_volumes");
+    assert_eq!(volumes.len(), 1);
+    let volume = &volumes[0];
+    assert_eq!(
+        volume.get("volume_id").and_then(Value::as_str),
+        Some("vol-resize-cap")
+    );
+    assert_eq!(
+        volume.get("capacity_bytes").and_then(Value::as_i64),
+        Some(1073741824)
+    );
+    assert_eq!(
+        volume.get("desired_generation").and_then(Value::as_i64),
+        Some(1)
+    );
+    assert_eq!(
+        volume.get("volume_kind").and_then(Value::as_str),
+        Some("data")
+    );
+    assert_eq!(
+        volume.get("storage_class").and_then(Value::as_str),
+        Some("local")
+    );
+    assert_eq!(
+        volume.get("image_type").and_then(Value::as_str),
+        Some("raw")
+    );
+    assert_eq!(
+        volume.get("owner_id").and_then(Value::as_str),
+        Some("u-operator")
+    );
+    assert_eq!(volume.get("export_ref").and_then(Value::as_str), Some(""));
+}

@@ -202,6 +202,13 @@ impl chv_agent_runtime_ch::core_runtime::VolumeInUseOracle for NoVolumeInUse {
     async fn any_attachment(&self, _volume_id: &str) -> Option<String> {
         None
     }
+
+    async fn resize_attachment(
+        &self,
+        _volume_id: &str,
+    ) -> chv_agent_runtime_ch::core_runtime::ResizeAttachmentEvidence {
+        chv_agent_runtime_ch::core_runtime::ResizeAttachmentEvidence::Detached
+    }
 }
 
 /// #1080 F1: test generation oracle; `Some(value)` models this node's
@@ -237,6 +244,39 @@ impl chv_agent_runtime_ch::core_runtime::VolumeInUseOracle for StaticAnyAttachme
 
     async fn any_attachment(&self, _volume_id: &str) -> Option<String> {
         Some(self.0.clone())
+    }
+
+    async fn resize_attachment(
+        &self,
+        _volume_id: &str,
+    ) -> chv_agent_runtime_ch::core_runtime::ResizeAttachmentEvidence {
+        chv_agent_runtime_ch::core_runtime::ResizeAttachmentEvidence::Attached {
+            vm_id: self.0.clone(),
+            desired_power_state: Some("Stopped".to_string()),
+            observed_power_state: Some("Stopped".to_string()),
+        }
+    }
+}
+
+/// B3: configurable resize evidence oracle. `any_attachment` stays
+/// fail-closed so tests prove resize uses only the distinct evidence path.
+struct StaticResizeEvidence(chv_agent_runtime_ch::core_runtime::ResizeAttachmentEvidence);
+
+#[async_trait::async_trait]
+impl chv_agent_runtime_ch::core_runtime::VolumeInUseOracle for StaticResizeEvidence {
+    async fn running_attachment(&self, _volume_id: &str) -> Option<String> {
+        None
+    }
+
+    async fn any_attachment(&self, _volume_id: &str) -> Option<String> {
+        Some("<fail-closed-any-attachment>".to_string())
+    }
+
+    async fn resize_attachment(
+        &self,
+        _volume_id: &str,
+    ) -> chv_agent_runtime_ch::core_runtime::ResizeAttachmentEvidence {
+        self.0.clone()
     }
 }
 
@@ -9347,6 +9387,13 @@ async fn restore_volume_maps_backend_failure_without_projection() {
 }
 
 fn resize_volume_command(volume_id: &str) -> MutationCommand {
+    resize_volume_command_attached(volume_id, None)
+}
+
+fn resize_volume_command_attached(
+    volume_id: &str,
+    attached_vm_id: Option<&str>,
+) -> MutationCommand {
     MutationCommand::ResizeVolume {
         volume_id: VolumeId::new(volume_id).expect("volume id"),
         source_generation: ResourceVersion::new(3).expect("version"),
@@ -9360,6 +9407,7 @@ fn resize_volume_command(volume_id: &str) -> MutationCommand {
         nfs_fsid: None,
         owner_id: "u-operator".to_string(),
         volume_kind: "data".to_string(),
+        attached_vm_id: attached_vm_id.map(|vm| VmId::new(vm).expect("vm id")),
     }
 }
 
@@ -9419,6 +9467,184 @@ async fn resize_volume_local_executes_without_session_or_vm_projection() {
 }
 
 #[tokio::test]
+async fn resize_volume_stopped_attached_local_raw_grows_and_forwards_owner() {
+    let attached = harness_with(|rt| {
+        rt.with_volume_in_use(Arc::new(StaticAnyAttachment("vm-stopped".to_string())))
+    });
+    let volume_id = "vol-resize-attached";
+    let result = execute_resize(
+        &attached,
+        volume_id,
+        resize_volume_command_attached(volume_id, Some("vm-stopped")),
+    )
+    .await;
+    assert!(
+        result.is_ok(),
+        "stopped-attached local raw resize must succeed: {result:?}"
+    );
+    assert_eq!(result.unwrap(), None, "no VM desired state is projected");
+    let resize_calls = attached.controller.resize_calls.lock().unwrap().clone();
+    assert_eq!(resize_calls.len(), 1);
+    assert_eq!(
+        resize_calls[0].attached_vm_id.as_deref(),
+        Some("vm-stopped"),
+        "stord receives the explicit attachment owner; runtime never hot-plugs"
+    );
+    assert_eq!(
+        calls(&attached.controller),
+        vec![format!("resize:{volume_id}")],
+        "offline attached resize must not open a session, start/stop a VM, or hot-plug"
+    );
+    assert!(attached.adapter.vms.lock().unwrap().is_empty());
+
+    let missing_owner = harness_with(|rt| {
+        rt.with_volume_in_use(Arc::new(StaticAnyAttachment("vm-stopped".to_string())))
+    });
+    let result = execute_resize(
+        &missing_owner,
+        "vol-resize-attached-missing-owner",
+        resize_volume_command("vol-resize-attached-missing-owner"),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::ResizeAttachmentRequired)),
+        "attached volume without attached_vm_id must refuse, got {result:?}"
+    );
+    assert!(missing_owner
+        .controller
+        .resize_calls
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert!(calls(&missing_owner.controller).is_empty());
+}
+
+#[tokio::test]
+async fn resize_volume_refuses_mismatched_ambiguous_handles_and_vm_states() {
+    use chv_agent_runtime_ch::core_runtime::ResizeAttachmentEvidence;
+    let evidence_cases: Vec<(&str, ResizeAttachmentEvidence, Option<RuntimeFailure>)> = vec![
+        (
+            "attached owner mismatch",
+            ResizeAttachmentEvidence::Attached {
+                vm_id: "vm-durable".to_string(),
+                desired_power_state: Some("Stopped".to_string()),
+                observed_power_state: Some("Stopped".to_string()),
+            },
+            Some(RuntimeFailure::ResizeAttachmentMismatch),
+        ),
+        (
+            "supplied id without attachment",
+            ResizeAttachmentEvidence::Detached,
+            Some(RuntimeFailure::ResizeAttachmentMismatch),
+        ),
+        (
+            "ambiguous ownership",
+            ResizeAttachmentEvidence::Ambiguous {
+                reason: "two fragments".to_string(),
+            },
+            Some(RuntimeFailure::ResizeAttachmentAmbiguous),
+        ),
+        (
+            "active resident handle",
+            ResizeAttachmentEvidence::ActiveHandle {
+                owner: "vm-handle".to_string(),
+            },
+            Some(RuntimeFailure::VolumeInUse),
+        ),
+        (
+            "oracle refused",
+            ResizeAttachmentEvidence::Refused {
+                reason: "unresolved".to_string(),
+            },
+            Some(RuntimeFailure::VolumeInUse),
+        ),
+        (
+            "desired running",
+            ResizeAttachmentEvidence::Attached {
+                vm_id: "vm-state".to_string(),
+                desired_power_state: Some("Running".to_string()),
+                observed_power_state: Some("Stopped".to_string()),
+            },
+            Some(RuntimeFailure::ResizeVmNotStopped),
+        ),
+        (
+            "paused both",
+            ResizeAttachmentEvidence::Attached {
+                vm_id: "vm-state".to_string(),
+                desired_power_state: Some("Paused".to_string()),
+                observed_power_state: Some("Paused".to_string()),
+            },
+            Some(RuntimeFailure::ResizeVmNotStopped),
+        ),
+        (
+            "observed running",
+            ResizeAttachmentEvidence::Attached {
+                vm_id: "vm-state".to_string(),
+                desired_power_state: Some("Stopped".to_string()),
+                observed_power_state: Some("Running".to_string()),
+            },
+            Some(RuntimeFailure::ResizeVmNotStopped),
+        ),
+        (
+            "missing desired",
+            ResizeAttachmentEvidence::Attached {
+                vm_id: "vm-state".to_string(),
+                desired_power_state: None,
+                observed_power_state: Some("Stopped".to_string()),
+            },
+            Some(RuntimeFailure::ResizeVmStateUnobserved),
+        ),
+        (
+            "missing observed",
+            ResizeAttachmentEvidence::Attached {
+                vm_id: "vm-state".to_string(),
+                desired_power_state: Some("Stopped".to_string()),
+                observed_power_state: None,
+            },
+            Some(RuntimeFailure::ResizeVmStateUnobserved),
+        ),
+        (
+            "unknown observed",
+            ResizeAttachmentEvidence::Attached {
+                vm_id: "vm-state".to_string(),
+                desired_power_state: Some("Stopped".to_string()),
+                observed_power_state: Some("Unknown".to_string()),
+            },
+            Some(RuntimeFailure::ResizeVmStateUnobserved),
+        ),
+    ];
+    for (label, evidence, expected) in evidence_cases {
+        let h = harness_with(|rt| rt.with_volume_in_use(Arc::new(StaticResizeEvidence(evidence))));
+        let volume_id = "vol-resize-evidence";
+        let requested_owner =
+            if label == "supplied id without attachment" || label == "attached owner mismatch" {
+                Some("vm-request")
+            } else {
+                Some("vm-state")
+            };
+        let result = execute_resize(
+            &h,
+            volume_id,
+            resize_volume_command_attached(volume_id, requested_owner),
+        )
+        .await;
+        let expected = expected.expect("expected refusal");
+        assert!(
+            matches!(result, Err(ref failure) if std::mem::discriminant(failure) == std::mem::discriminant(&expected)),
+            "{label}: expected {expected:?}, got {result:?}"
+        );
+        assert!(
+            h.controller.resize_calls.lock().unwrap().is_empty(),
+            "{label}: must refuse before stord"
+        );
+        assert!(
+            calls(&h.controller).is_empty(),
+            "{label}: must not touch VM/session lifecycle"
+        );
+    }
+}
+
+#[tokio::test]
 async fn resize_volume_refuses_attachment_and_surviving_session() {
     let attached = harness_with(|rt| {
         rt.with_volume_in_use(Arc::new(StaticAnyAttachment("vm-stopped".to_string())))
@@ -9430,8 +9656,8 @@ async fn resize_volume_refuses_attachment_and_surviving_session() {
     )
     .await;
     assert!(
-        matches!(result, Err(RuntimeFailure::VolumeInUse)),
-        "any durable attachment must refuse resize with VolumeInUse, got {result:?}"
+        matches!(result, Err(RuntimeFailure::ResizeAttachmentRequired)),
+        "durable attachment without explicit attached_vm_id must refuse, got {result:?}"
     );
     assert!(attached.controller.resize_calls.lock().unwrap().is_empty());
     assert!(calls(&attached.controller).is_empty());

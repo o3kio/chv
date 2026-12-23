@@ -5712,6 +5712,8 @@ impl OperationRepository {
             value
                 .split_once(';')
                 .and_then(|(_, marker)| marker.strip_prefix(crate::VOLUME_RESIZE_AUTHORITY_PREFIX))
+                .map(|authority| authority.split(';').next().unwrap_or(authority))
+                .filter(|authority| !authority.is_empty())
         }
         let correlation_authority = correlation_id.as_deref().and_then(marker_authority);
         let key_authority = idempotency_key

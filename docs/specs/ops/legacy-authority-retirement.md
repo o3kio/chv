@@ -58,10 +58,12 @@ Compatibility-routed to Core in `core-managed` (translate and submit through
 volumes only; non-local classes fail closed before journaling),
 `attach_volume`, `detach_volume`, `snapshot_volume`, `clone_volume`,
 `delete_volume_snapshot` (standalone `data` volumes on the local carrier
-family; non-local classes fail closed), `resize_volume` (detached local raw
-`data` standalone volumes growth-only with a positive `expected_generation`;
-non-local classes, qcow2/unknown images, and attached volumes fail closed
-before side effects), `restore_volume` (Row 3: detached local raw `data`
+family; non-local classes fail closed), `resize_volume` (B3 step 1: local raw
+`data` standalone volumes growth-only with a positive `expected_generation`,
+detached or attached to a VM proven `Stopped` in durable desired and observed
+state with explicit matching `attached_vm_id`; non-local classes,
+qcow2/unknown images, and online/running/paused/unobserved attached volumes
+fail closed before side effects), `restore_volume` (Row 3: detached local raw `data`
 standalone volumes only with a positive matching `expected_generation`;
 non-local classes, qcow2/unknown images, attached volumes, and live/ambiguous
 leases are refused by Core, while the legacy direct-stord path remains only
@@ -135,8 +137,10 @@ is the inverse gate: available only in core-managed mode.
   `Stop`, `Reboot`, `Pause`, `Resume`, `Delete`, `UpdateVm` for VMs (compute
   resize and/or operator metadata); `AttachVolume`/`DetachVolume`; volume
   `Create` (local raw `data` only), `Delete`, `Snapshot`, `DeleteSnapshot`
-  (standalone local-carrier `data` only), `Resize` (detached local raw `data`
-  growth-only only), `Clone`; VM `Snapshot`, VM `RestoreSnapshot` (row 4:
+  (standalone local-carrier `data` only), `Resize` (local raw `data`
+  growth-only, detached or offline-attached with explicit matching
+  `attached_vm_id` and a VM proven `Stopped` in desired+observed state),
+  `Clone`; VM `Snapshot`, VM `RestoreSnapshot` (row 4:
   journal-only VM-subject command carrying a positive observed generation)),
   deterministic namespaced operation IDs/idempotency mapping,
   durable audit metadata, and fail-closed refusal of forced actions and
@@ -259,10 +263,13 @@ is the inverse gate: available only in core-managed mode.
   never sends Core restore rows through the legacy copy replay lane even
   after a node downgrade; the Core-managed arms derive all provenance from durable
   volume rows. Create qualifies only local raw `data` volumes with no NFS export
-  linkage; resize qualifies only detached local raw `data` standalone volumes
-  with no NFS export linkage, positive bounded growth-only sizes, and a positive
-  caller `expected_generation`. The legacy arms preserve all classes, NFS
-  resolution, and attached resize behavior. Only core-managed-marked
+  linkage; resize qualifies local raw `data` standalone volumes with no NFS
+  export linkage, positive bounded growth-only sizes, and a positive caller
+  `expected_generation`, either detached or attached to a VM proven `Stopped`
+  in durable desired and observed state with explicit matching
+  `attached_vm_id` (runtime keeps a Core VM-subject lock as the race fence and
+  never hot-plugs). The legacy arms preserve all classes, NFS resolution, and
+  attached resize behavior. Only core-managed-marked
   `CreateVolume`/`ResizeVolume` rows participate in Core ack/observation;
   legacy and pre-marker rows keep the bounded lifecycle retry path. Row 10
   copy dispatch validates the durable copy authority before send: marked
@@ -279,12 +286,14 @@ is the inverse gate: available only in core-managed mode.
   (pre-#378 fail-open compatibility), accept explicit `legacy`/`core-managed`
   authority, and refuse explicit unknown/`core-native` authority before
   journaling anything. On `core-managed`, create requires local/raw/data/no-NFS
-  qualification and resize requires provenance/class/raw/detached/no-export/
-  data/growth qualification plus a positive `expected_generation`, refusing
-  unqualified or stale requests before any journal/marker side effect; legacy
-  create and resize preserve all classes and attached behavior. The agent's
-  `resize_volume` routes only qualified core-managed requests to Core
-  submit/wait-ack and fails closed otherwise.
+  qualification and resize requires provenance/class/raw/no-export/data/growth
+  qualification plus a positive `expected_generation`, either detached or
+  attached to a VM proven `Stopped` in durable desired and observed state with
+  explicit matching `attached_vm_id`, refusing unqualified or stale requests
+  before any journal/marker side effect; legacy create and resize preserve all
+  classes and attached behavior. The agent's `resize_volume` routes only
+  qualified core-managed requests to Core submit/wait-ack and fails closed
+  otherwise.
 - Proto/schema carriers retained for compatibility (not removed here):
   `proto/controlplane/control-plane-node.proto` `AuthorityMode` and
   `legacy_copy_replay_v1`, migration `0057_node_authority_mode.sql`, and
@@ -313,7 +322,7 @@ evidence plus an updated mode-matrix/checklist row; do not close by prose.
 | 13 | Shared Controller-facing stack in core-managed (legacy gRPC `AgentServer`, enrollment/inventory, console server, metrics listener, stord/nwd supervisor, `apply_network_policy` carve-out) | Still composed in core-managed; some are not authority-specific. `apply_network_policy` is accepted by #355 M2.2b as a shared policy carrier, not a legacy mutation blocker | Decouple/keep product-required surfaces; retire only authority-specific legacy parts in the removal change; do not delete still-supported console/metrics/supervisor behavior or `apply_network_policy` blindly | **Retained — decouple at removal** |
 | 14 | Authority-mode branching in CP/BFF/agent (`legacy` vs `core-managed` special cases, config enum, inventory mapping) | Code branches exist for accept-time guards and mode reporting | Delete legacy branches with mode collapse; stale `legacy` config must fail closed with migration error; historical rows retained | **Retained — removal after gate** |
 | 15 | Release/rollback/migration gate (mode-matrix exit criteria 5–7) | v0.4.0 deprecation announcement planned/added in this change (see CHANGELOG); no published removal release; compatibility matrix lacks removal-era row; no maintainer removal record | Ship deprecation/migration guidance in released notes; update compatibility/rollback matrix to drop `legacy` rollback target; record maintainer removal decision/date and go/no-go evidence | **Open** |
-| 16 | Standalone volume resize (`ResizeVolume` / AgentServer `resize_volume`; explicit BFF `mutate_volume` `action = "resize"`) | Legacy path unchanged for all classes and attached volumes. Core-managed resize is qualified **only** for detached local raw `data` standalone volumes with no NFS export linkage, safe IDs/owner, positive bounded growth-only size, and a positive caller `expected_generation`: fail-open missing/NULL authority as `legacy` plus explicit `legacy`/`core-managed` authority (explicit unknown/`core-native` and mode changes refuse pre-journal/pre-send) and durable-row provenance resolution, Core-journaled `ResizeVolume` (additive migration `0011_resize_volume_operation.sql`; CP migration `0102` persists `resize_operation_id`), executor/projection, and stord operation-scoped detached resize with durable claims and no session/lease. Non-local classes (`lvm`, `ceph`, `iscsi`, `nfs`), qcow2/unknown images, and attached volumes remain refused on core-managed nodes and legacy-only; no claim of all-class/all-case retirement is made. Distinct from VM resize row 7 | Non-local and attached core-managed resize still need backend-qualified Core implementations or an explicit unsupported disposition/removal before the legacy `resize_volume` handler can be deleted | **Open — local detached raw growth-only qualification** |
+| 16 | Standalone volume resize (`ResizeVolume` / AgentServer `resize_volume`; explicit BFF `mutate_volume` `action = "resize"`) | Legacy path unchanged for non-local/qcow2/online-attached cases. Core-managed resize is qualified **only** for local raw `data` standalone volumes with no NFS export linkage, safe IDs/owner, positive bounded growth-only size, and a positive caller `expected_generation`, either detached or attached to a VM proven `Stopped` in durable desired and observed state with explicit matching `attached_vm_id` (B3 step 1, #1203): fail-open missing/NULL authority as `legacy` plus explicit `legacy`/`core-managed` authority (explicit unknown/`core-native` and mode changes refuse pre-journal/pre-send) and durable-row provenance/attachment/power-state resolution, Core-journaled `ResizeVolume` (additive migration `0011_resize_volume_operation.sql`; CP migration `0102` persists `resize_operation_id`; no new B3 migration), Core VM-subject lock for attached resize, executor/projection, and stord operation-scoped resize with durable claims and no session/lease. Offline attached resize requires missing/running/paused/transitioning/unobserved/ambiguous evidence to fail closed typed and never hot-plugs or calls `vm.resize-disk`; shared delete/snapshot `any_attachment` remains fail-closed and a distinct resize oracle carries attachment/power evidence. Non-local classes (`lvm`, `ceph`, `iscsi`, `nfs`), qcow2/unknown images, online/running/paused/unobserved attached volumes, and `chvctl vm disk resize` (deferred C1b) remain refused or unimplemented; no claim of all-class/online/all-case retirement is made. Distinct from VM resize row 7 | Non-local classes and online attached resize still need backend-qualified Core implementations or an explicit unsupported disposition/removal before the legacy `resize_volume` handler can be deleted | **Open — local raw detached and offline-attached growth-only qualification** |
 | 17 | Standalone volume snapshot delete (`DeleteVolumeSnapshot`) | Core-routed in core-managed mode (#1103, additive migration `0009_delete_volume_snapshot_operation.sql`) for detached, lease-clean standalone `data` volumes on the local carrier family: accept-time existence/ambiguity probe via read-only `StatVolumeSnapshot`, generation fencing/replay, authority/provenance checks, executor runtime, and stord operation-scoped pending/committed deletion records. Legacy direct-stord deletion is preserved; non-local classes, attached volumes, and invalid authority fail closed | Retain evidence; non-local carrier classes remain refused on core-managed nodes and legacy-only, consistent with their unqualified storage-class status | **Closed for local carrier family — #1103** |
 
 ## 3. Exit criteria traceability
@@ -329,16 +338,16 @@ map to this checklist as follows:
    blocked by checklist rows 1 (non-local classes remain legacy-only),
    3 (non-local/qcow2/attached restore remains legacy-only), 4 (narrow
    stopped-VM artifact qualification only), 5–6, 8–10, 13, and 16 (non-local
-   classes remain legacy-only; row 16 non-local/attached resize remains
-   legacy-only).
+   classes remain legacy-only; row 16 non-local classes and online attached
+   resize remain legacy-only).
 3. Compatibility adapter paths have replacement or documented intentionally
    unsupported status — blocked by rows 1 (non-local classes), 3 (non-local/
    qcow2/attached restore), 4 (narrow stopped-VM artifact qualification only),
-   5–6, 8–10, 13, and 16 (non-local and attached resize).
+   5–6, 8–10, 13, and 16 (non-local and online attached resize).
 4. Remaining Core executor gaps implemented or explicitly out of scope —
    blocked by row 8 (network attach/detach), the non-local/qcow2/attached
    volume-restore qualification gap in row 3, the row 4 narrow stopped-VM
-   artifact qualification gap, the non-local/attached volume-resize
+   artifact qualification gap, the non-local/online-attached volume-resize
    qualification gap in row 16, and the other open lifecycle parity gaps.
 5. Deprecation announcement and migration guidance shipped in CHANGELOG and
    release notes for at least one published minor release — #1050 adds the
@@ -449,6 +458,51 @@ Row 16 update (2026-12-18, local detached raw growth-only qualification):
   non-local/attached classes are implemented/qualified or explicitly
   dispositioned and the legacy handler is removed; this change does not claim
   full row 16 retirement. Design writeup:
+  [`row-16-volume-resize.md`](../../design/row-16-volume-resize.md).
+
+Row 16 B3 step 1 update (2026-12-23, offline attached local raw growth-only
+qualification, #1203):
+
+- Core-managed `ResizeVolume` now also qualifies a local raw `data` volume
+  attached to exactly one VM when durable evidence proves that VM `Stopped` in
+  both desired and observed power state. Detached local raw behavior, growth-only
+  bounds, positive caller `expected_generation`, provenance, CAS/replay,
+  idempotency, and legacy behavior are preserved unchanged. Non-local classes,
+  qcow2/unknown images, online/running/paused/transitioning/unobserved/ambiguous
+  attachment cases, and hot-plug remain refused; `chvctl vm disk resize`
+  remains deferred to C1b. Status remains **Open — local raw detached and
+  offline-attached growth-only qualification**.
+- `MutationCommand::ResizeVolume` and the control-plane/stord `ResizeVolume`
+  requests carry an optional additive `attached_vm_id` (omitted/skip-serialized
+  when absent so pre-B3 detached canonical requests/fingerprints/digests and
+  replays stay byte-compatible). The Core store validates durable attachment
+  ownership and strict desired+observed `Stopped` state before journaling and
+  transactionally on accept, with typed refusals
+  (`RESIZE_ATTACHMENT_AMBIGUOUS`, `RESIZE_ATTACHED_VM_REQUIRED`,
+  `RESIZE_ATTACHED_VM_MISMATCH`, `RESIZE_VM_NOT_FOUND`,
+  `RESIZE_VM_NOT_STOPPED`, `RESIZE_VM_STATE_UNOBSERVED`). Attached resize
+  includes `OperationSubject::Vm(attached_vm_id)` in `lock_subjects()` so it
+  serializes against `StartVm`.
+- The runtime adds a distinct fail-closed resize oracle
+  (`VolumeInUseOracle::resize_attachment`) exposing attachment ownership and
+  desired/observed power-state evidence; the shared destructive
+  `VolumeInUseOracle::any_attachment` used by delete/snapshot gates is not
+  loosened. The runtime separately refuses active/resident in-memory attachment
+  handles/sessions, re-checks bound Core authority for stopped state, forwards
+  the durable owner to stord, creates no VM-axis mutation/session, and never
+  hot-plugs or calls `vm.resize-disk`.
+- CP/BFF admission and orchestrator dispatch derive durable attachment and
+  desired/observed VM power state, journal/replay/validate the explicit
+  `attached_vm_id` (detached payloads unchanged), and recheck strict stopped
+  state before send. No new CP or Core migration is added. Stord refuses any
+  open/ambiguous session or active handle, binds `attached_vm_id` into the
+  resize claim digest only when non-empty, and remains session-free.
+- Web UI Hardware → Disks enables Resize for stopped attached local raw `data`
+  volumes from BFF capability evidence, shows truthful per-volume disabled
+  reasons and the guest-filesystem-growth-is-operator's-job note, uses
+  `mutateWithRefresh()`, and preserves the existing volume-page path. Evidence
+  spans Core/CP/BFF/runtime/stord tests, Vitest, and Hardware → Disks e2e.
+  Design writeup:
   [`row-16-volume-resize.md`](../../design/row-16-volume-resize.md).
 
 Row 3 update (2026-12-18, local detached raw qualification):
@@ -1416,7 +1470,7 @@ tests. Legacy bodies are retained. Generic gate-placement evidence:
 | `resume_vm` | 9 | Core-journaled `ResumeVm` (migration 0014) with non-clearing operation-scoped resume fence authorization; execution-acked replay; no `GetOperationStatus` kind mapping |
 | `attach_volume` | E07 | Core durable attach path |
 | `detach_volume` | E07 | Core durable detach path |
-| `resize_volume` | 16 | Detached local raw growth-only qualification |
+| `resize_volume` | 16 | Local raw detached and offline-attached (VM desired+observed Stopped) growth-only qualification; online/non-local refused |
 | `snapshot_volume` | E04 | Core volume snapshot path |
 | `restore_volume` | 3 | Detached local raw qualification; unqualified classes/cases refused before side effects |
 | `delete_volume_snapshot` | 17 | Local-carrier-family standalone delete qualification |

@@ -423,6 +423,7 @@ async fn resize_volume_smoke() {
             owner_id: String::new(),
             volume_kind: String::new(),
             image_type: String::new(),
+            attached_vm_id: String::new(),
         })
         .await
         .unwrap()
@@ -539,6 +540,7 @@ async fn resize_volume_missing_session_returns_not_found() {
             owner_id: String::new(),
             volume_kind: String::new(),
             image_type: String::new(),
+            attached_vm_id: String::new(),
         })
         .await
         .unwrap()
@@ -1294,11 +1296,28 @@ fn core_resize_request(
         owner_id: "u-operator".to_string(),
         volume_kind: "data".to_string(),
         image_type: "raw".to_string(),
+        attached_vm_id: String::new(),
     }
 }
 
 fn core_resize_parameter_digest(
     volume_id: &str,
+    locator: &BackendLocator,
+    expected_old_size_bytes: u64,
+    new_size_bytes: u64,
+) -> String {
+    core_resize_parameter_digest_with_attached(
+        volume_id,
+        None,
+        locator,
+        expected_old_size_bytes,
+        new_size_bytes,
+    )
+}
+
+fn core_resize_parameter_digest_with_attached(
+    volume_id: &str,
+    attached_vm_id: Option<&str>,
     locator: &BackendLocator,
     expected_old_size_bytes: u64,
     new_size_bytes: u64,
@@ -1311,6 +1330,10 @@ fn core_resize_parameter_digest(
     let mut hasher = Sha256::new();
     feed(&mut hasher, b"resize");
     feed(&mut hasher, volume_id.as_bytes());
+    if let Some(attached_vm_id) = attached_vm_id.filter(|id| !id.is_empty()) {
+        feed(&mut hasher, b"attached_vm_id");
+        feed(&mut hasher, attached_vm_id.as_bytes());
+    }
     feed(&mut hasher, locator.backend_class.as_bytes());
     feed(&mut hasher, locator.locator.as_bytes());
     feed(&mut hasher, &expected_old_size_bytes.to_le_bytes());
@@ -1421,6 +1444,148 @@ async fn core_resize_volume_detached_local_and_replay() {
     );
 }
 
+/// B3: stopped-attached local raw resize succeeds through stord (which never
+/// verifies VM ownership or hot-plugs), is idempotent by operation + attached
+/// owner digest, and refuses an attached-owner mismatch on replay.
+#[tokio::test]
+async fn core_resize_volume_attached_stopped_local_and_replay() {
+    let (dir, _socket, db_path, mut client) = setup_core_server().await;
+    let volume_id = "vol-core-resize-att";
+    let path = dir.path().join(format!("{volume_id}.img"));
+    std::fs::write(&path, vec![0u8; 4096]).unwrap();
+    let request = || {
+        let mut request = core_resize_request("op-resize-att", volume_id, 4096, 8192);
+        request.attached_vm_id = "vm-attached".to_string();
+        request
+    };
+
+    let resp = client.resize_volume(request()).await.unwrap().into_inner();
+    assert_eq!(resp.status, "OK", "{resp:?}");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+    let sessions = client
+        .list_volume_sessions(ListVolumeSessionsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        sessions.sessions.is_empty(),
+        "stopped-attached resize must not open a stord session"
+    );
+
+    let replay = client.resize_volume(request()).await.unwrap().into_inner();
+    assert_eq!(replay.status, "OK", "{replay:?}");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+
+    let mut mismatched = request();
+    mismatched.attached_vm_id = "vm-other".to_string();
+    let conflict = client.resize_volume(mismatched).await.unwrap().into_inner();
+    assert_eq!(conflict.status, "error");
+    assert_eq!(conflict.error_code, "CONFLICT");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+
+    let store = SessionStore::new(&db_path).unwrap();
+    let claim = store
+        .probe_volume_mutation(
+            "op-resize-att",
+            volume_id,
+            chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+            &core_resize_parameter_digest_with_attached(
+                volume_id,
+                Some("vm-attached"),
+                request().backend.as_ref().unwrap(),
+                4096,
+                8192,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claim.state,
+        chv_stord_core::store::VolumeMutationBegin::Committed
+    );
+}
+
+/// B3: an active stord handle/session still fails closed for an attached
+/// resize request; after close, a backend failure aborts the pending claim
+/// and the same attached operation retries fresh and succeeds.
+#[tokio::test]
+async fn core_resize_volume_attached_refuses_active_handle_and_retries_after_failure() {
+    let (dir, _socket, db_path, mut client) = setup_core_server().await;
+    let volume_id = "vol-core-att-handle";
+    let path = dir.path().join(format!("{volume_id}.img"));
+    std::fs::write(&path, vec![0u8; 4096]).unwrap();
+    let request = || {
+        let mut request = core_resize_request("op-att-handle", volume_id, 4096, 8192);
+        request.attached_vm_id = "vm-attached".to_string();
+        request
+    };
+    let open = client
+        .open_volume(OpenVolumeRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            backend: Some(BackendLocator {
+                backend_class: "local".to_string(),
+                locator: format!("{volume_id}.img"),
+                options: Default::default(),
+            }),
+            policy: None,
+            lease: None,
+            standby: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let refusal = client.resize_volume(request()).await.unwrap().into_inner();
+    assert_eq!(refusal.status, "error");
+    assert_eq!(refusal.error_code, "VOLUME_IN_USE");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 4096);
+    client
+        .close_volume(CloseVolumeRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            attachment_handle: open.attachment_handle,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    // A non-raw carrier makes the backend resize fail after the pending claim
+    // is written; that failure must abort the claim so a retry succeeds.
+    let mut qcow = vec![0u8; 4096];
+    qcow[..4].copy_from_slice(b"QFI\xfb");
+    std::fs::write(&path, qcow).unwrap();
+    let failed = client.resize_volume(request()).await.unwrap().into_inner();
+    assert_eq!(failed.status, "error");
+    assert_eq!(failed.error_code, "INVALID_ARGUMENT");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 4096);
+    let store = SessionStore::new(&db_path).unwrap();
+    let digest = core_resize_parameter_digest_with_attached(
+        volume_id,
+        Some("vm-attached"),
+        request().backend.as_ref().unwrap(),
+        4096,
+        8192,
+    );
+    assert!(
+        store
+            .probe_volume_mutation(
+                "op-att-handle",
+                volume_id,
+                chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+                &digest,
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "reported backend failure must abort the pending claim"
+    );
+    std::fs::write(&path, vec![0u8; 4096]).unwrap();
+    let retried = client.resize_volume(request()).await.unwrap().into_inner();
+    assert_eq!(retried.status, "OK", "{retried:?}");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+}
+
 /// Row 16: open/attached sessions fail closed on the Core path, and only the
 /// session-first legacy path (all additive fields absent) can resize an
 /// attached volume.
@@ -1470,6 +1635,7 @@ async fn core_resize_volume_refuses_open_session_but_legacy_path_still_works() {
             owner_id: String::new(),
             volume_kind: String::new(),
             image_type: String::new(),
+            attached_vm_id: String::new(),
         })
         .await
         .unwrap()
@@ -1510,6 +1676,7 @@ async fn core_resize_volume_refuses_unqualified_requests_without_side_effects() 
     });
     push("zero generation", |r| r.expected_generation = 0);
     push("bad owner", |r| r.owner_id = "../owner".into());
+    push("unsafe attached vm", |r| r.attached_vm_id = "../vm".into());
     push("non-data kind", |r| r.volume_kind = "root".into());
     push("non-local class", |r| {
         r.backend.as_mut().unwrap().backend_class = "lvm".into()

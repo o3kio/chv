@@ -313,6 +313,18 @@ pub struct VmNicAttachment {
     pub mac_address: String,
 }
 
+/// B3: node-local power-state evidence for a projected VM, populated from
+/// authoritative Core projections / successful power-op projections. Stored
+/// separately from the legacy `VmSpec` shape because that spec carries only
+/// desired state and is shared with the legacy migration importer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmPowerStateEvidence {
+    #[serde(default)]
+    pub desired_power_state: String,
+    #[serde(default)]
+    pub observed_power_state: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmAttachmentState {
     #[serde(default)]
@@ -708,6 +720,11 @@ pub struct NodeCache {
     pub network_fragments: HashMap<String, DesiredStateFragment>,
     #[serde(default)]
     pub vm_attachments: HashMap<String, VmAttachmentState>,
+    /// B3: desired + observed power-state evidence for the VM axis. Absent in
+    /// an old `cache.json` and omitted when empty. Declared/ignored by the
+    /// legacy migration schema so pre-B3 caches still load and import.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vm_power_states: BTreeMap<String, VmPowerStateEvidence>,
     #[serde(default)]
     pub volume_handles: HashMap<String, String>,
     /// E07.3: committed class-`nfs` lease hints, keyed by volume id. Absent
@@ -829,6 +846,29 @@ fn projected_vm_spec(def: &cellhv_core_types::VmDefinition) -> serde_json::Value
     })
 }
 
+fn requested_power_state_evidence(state: cellhv_core_types::RequestedPowerState) -> &'static str {
+    match state {
+        cellhv_core_types::RequestedPowerState::Running => "running",
+        cellhv_core_types::RequestedPowerState::Stopped => "stopped",
+        cellhv_core_types::RequestedPowerState::Paused => "paused",
+    }
+}
+
+fn observed_power_state_evidence(state: cellhv_core_types::ObservedPowerState) -> &'static str {
+    match state {
+        cellhv_core_types::ObservedPowerState::Unknown => "unknown",
+        cellhv_core_types::ObservedPowerState::Created => "created",
+        cellhv_core_types::ObservedPowerState::Running => "running",
+        cellhv_core_types::ObservedPowerState::Stopped => "stopped",
+        cellhv_core_types::ObservedPowerState::Paused => "paused",
+        cellhv_core_types::ObservedPowerState::Failed => "failed",
+    }
+}
+
+fn normalize_power_state_label(label: &str) -> String {
+    label.trim().to_ascii_lowercase()
+}
+
 impl NodeCache {
     pub fn new(node_id: impl Into<String>) -> Self {
         Self {
@@ -854,6 +894,7 @@ impl NodeCache {
             volume_fragments: HashMap::new(),
             network_fragments: HashMap::new(),
             vm_attachments: HashMap::new(),
+            vm_power_states: BTreeMap::new(),
             volume_handles: HashMap::new(),
             volume_leases: BTreeMap::new(),
             migration_intents: BTreeMap::new(),
@@ -1399,6 +1440,7 @@ impl NodeCache {
         self.vm_generations.remove(vm_id);
         self.vm_fragments.remove(vm_id);
         self.vm_attachments.remove(vm_id);
+        self.vm_power_states.remove(vm_id);
         self.pre_existing_volume_generations.remove(vm_id);
         self.lease_fenced_vms.remove(vm_id);
         self.migration_intents.remove(vm_id);
@@ -1517,6 +1559,10 @@ impl NodeCache {
 
     pub fn vm_attachment_state(&self, vm_id: &str) -> Option<&VmAttachmentState> {
         self.vm_attachments.get(vm_id)
+    }
+
+    pub fn vm_power_state_evidence(&self, vm_id: &str) -> Option<&VmPowerStateEvidence> {
+        self.vm_power_states.get(vm_id)
     }
 
     /// Re-project one successful dynamic attach into the VM's cached desired
@@ -1957,14 +2003,38 @@ impl NodeCache {
     }
 
     pub fn update_vm_desired_state(&mut self, vm_id: &str, desired_state: &str) {
-        if let Some(frag) = self.vm_fragments.get_mut(vm_id) {
-            if let Ok(mut spec) = serde_json::from_slice::<serde_json::Value>(&frag.spec_json) {
-                spec["desired_state"] = serde_json::Value::String(desired_state.to_string());
-                if let Ok(bytes) = serde_json::to_vec(&spec) {
-                    frag.spec_json = bytes;
+        if self.vm_fragments.contains_key(vm_id) {
+            if let Some(frag) = self.vm_fragments.get_mut(vm_id) {
+                if let Ok(mut spec) = serde_json::from_slice::<serde_json::Value>(&frag.spec_json) {
+                    spec["desired_state"] = serde_json::Value::String(desired_state.to_string());
+                    if let Ok(bytes) = serde_json::to_vec(&spec) {
+                        frag.spec_json = bytes;
+                    }
                 }
             }
+            self.vm_power_states
+                .entry(vm_id.to_string())
+                .or_default()
+                .desired_power_state = normalize_power_state_label(desired_state);
         }
+    }
+
+    /// B3: record both desired and observed power-state evidence after a
+    /// successful power operation whose observed outcome is known.
+    pub fn update_vm_power_state(
+        &mut self,
+        vm_id: &str,
+        desired_state: &str,
+        observed_state: &str,
+    ) {
+        if !self.vm_fragments.contains_key(vm_id) {
+            return;
+        }
+        self.update_vm_desired_state(vm_id, desired_state);
+        self.vm_power_states
+            .entry(vm_id.to_string())
+            .or_default()
+            .observed_power_state = normalize_power_state_label(observed_state);
     }
 
     pub fn vm_volume_handles(&self) -> Vec<(String, String)> {
@@ -2134,6 +2204,15 @@ impl NodeCache {
             },
         );
         self.observe_generation("vm", vm_id, generation.clone());
+        self.vm_power_states.insert(
+            vm_id.to_string(),
+            VmPowerStateEvidence {
+                desired_power_state: requested_power_state_evidence(def.requested_power_state)
+                    .to_string(),
+                observed_power_state: observed_power_state_evidence(def.observed_power_state)
+                    .to_string(),
+            },
+        );
         let volume_ids = def
             .storage
             .iter()
@@ -2196,6 +2275,15 @@ impl NodeCache {
             },
         );
         self.observe_generation("vm", vm_id, generation);
+        self.vm_power_states.insert(
+            vm_id.to_string(),
+            VmPowerStateEvidence {
+                desired_power_state: requested_power_state_evidence(def.requested_power_state)
+                    .to_string(),
+                observed_power_state: observed_power_state_evidence(def.observed_power_state)
+                    .to_string(),
+            },
+        );
         let volume_ids = def
             .storage
             .iter()
@@ -2243,6 +2331,7 @@ impl NodeCache {
         self.vm_fragments.clear();
         self.vm_generations.clear();
         self.vm_attachments.clear();
+        self.vm_power_states.clear();
         for def in vms {
             let generation = observed_generations
                 .get(def.id.as_str())

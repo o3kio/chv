@@ -538,9 +538,16 @@ pub async fn get_vm(
                          WHEN v.capacity_bytes >= 1048576 THEN printf('%.1f MiB', CAST(v.capacity_bytes AS REAL)/1048576.0)
                          WHEN v.capacity_bytes >= 1024 THEN printf('%.1f KiB', CAST(v.capacity_bytes AS REAL)/1024.0)
                          ELSE printf('%d B', v.capacity_bytes) END AS size,
+                    COALESCE(v.capacity_bytes, 0) AS capacity_bytes,
                     COALESCE(vds.device_name, '') AS device_name,
                     COALESCE(vds.read_only, false) AS read_only,
-                    COALESCE(vos.health_status, 'unknown') AS health
+                    COALESCE(vos.health_status, 'unknown') AS health,
+                    vds.desired_generation AS desired_generation,
+                    COALESCE(v.volume_kind, '') AS volume_kind,
+                    COALESCE(v.storage_class, '') AS storage_class,
+                    COALESCE(v.image_type, '') AS image_type,
+                    COALESCE(v.owner_id, '') AS owner_id,
+                    COALESCE(v.export_ref, '') AS export_ref
                 -- #887: a succeeded-delete tombstone must not remain displayed
                 -- as attached, even when a not-yet-completed VM delete still
                 -- leaves its volume_desired_state.attached_vm_id pointing here.
@@ -562,9 +569,16 @@ pub async fn get_vm(
                         "volume_id": v.volume_id,
                         "name": v.name,
                         "size": v.size,
+                        "capacity_bytes": v.capacity_bytes,
                         "device_name": v.device_name,
                         "read_only": v.read_only,
                         "health": v.health,
+                        "desired_generation": v.desired_generation,
+                        "volume_kind": v.volume_kind,
+                        "storage_class": v.storage_class,
+                        "image_type": v.image_type,
+                        "owner_id": v.owner_id,
+                        "export_ref": v.export_ref,
                     })
                 })
                 .collect();
@@ -2969,9 +2983,16 @@ struct VmVolumeRow {
     volume_id: String,
     name: String,
     size: String,
+    capacity_bytes: i64,
     device_name: String,
     read_only: bool,
     health: String,
+    desired_generation: i64,
+    volume_kind: String,
+    storage_class: String,
+    image_type: String,
+    owner_id: String,
+    export_ref: String,
 }
 
 #[derive(sqlx::FromRow)]
