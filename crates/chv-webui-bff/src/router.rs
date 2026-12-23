@@ -533,6 +533,18 @@ pub fn bff_router_unaudited(state: AppState) -> Router<AppState> {
             post(crate::handlers::snapshots::restore_snapshot),
         )
         .route(
+            "/v1/vms/nics/attach",
+            post(crate::handlers::vm_nics::attach_vm_nic),
+        )
+        .route(
+            "/v1/vms/nics/detach",
+            post(crate::handlers::vm_nics::detach_vm_nic),
+        )
+        .route(
+            "/v1/vms/nics/replace",
+            post(crate::handlers::vm_nics::replace_vm_nic),
+        )
+        .route(
             "/v1/tokens/create",
             post(crate::handlers::tokens::create_token),
         )

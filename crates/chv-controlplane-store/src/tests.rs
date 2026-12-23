@@ -21201,4 +21201,1349 @@ async fn review1081_delete_tombstone_requires_successful_delete_and_no_live_inca
     );
 }
 
+/// Review major 1: node removal fails queued network attachment operations in
+/// the tombstone transaction and reverts their optimistic NIC desired state.
+async fn seed_network_removal_fixture(pool: &StorePool, node_id: &str, vm_id: &str) {
+    sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, ?, ?)")
+        .bind(node_id)
+        .bind(node_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?, ?, ?)")
+        .bind(vm_id)
+        .bind(node_id)
+        .bind(vm_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO networks (network_id, node_id, display_name) VALUES ('net-rm', ?, 'net-rm')",
+    )
+    .bind(node_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn nic_row_for_test(
+    nic_id: &str,
+    vm_id: &str,
+    mac: &str,
+    ip: &str,
+) -> crate::desired_state::VmNicDesiredStateRow {
+    crate::desired_state::VmNicDesiredStateRow {
+        nic_id: nic_id.into(),
+        vm_id: vm_id.into(),
+        network_id: "net-rm".into(),
+        mac_address: Some(mac.into()),
+        ip_address: Some(ip.into()),
+        nic_model: "virtio".into(),
+    }
+}
+
+async fn write_nic_row_for_node_removal_test(
+    pool: &StorePool,
+    row: &crate::desired_state::VmNicDesiredStateRow,
+) {
+    sqlx::query(
+        "INSERT INTO vm_nic_desired_state \
+         (nic_id, vm_id, network_id, mac_address, ip_address, nic_model) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&row.nic_id)
+    .bind(&row.vm_id)
+    .bind(&row.network_id)
+    .bind(&row.mac_address)
+    .bind(&row.ip_address)
+    .bind(&row.nic_model)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn read_nic_row_for_node_removal_test(
+    pool: &StorePool,
+    nic_id: &str,
+) -> Option<crate::desired_state::VmNicDesiredStateRow> {
+    sqlx::query_as::<_, crate::desired_state::VmNicDesiredStateRow>(
+        "SELECT nic_id, vm_id, network_id, mac_address, ip_address, nic_model \
+         FROM vm_nic_desired_state WHERE nic_id = ?",
+    )
+    .bind(nic_id)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+async fn seed_queued_network_operation(
+    pool: &StorePool,
+    operation_id: &str,
+    operation_type: &str,
+    vm_id: &str,
+    revert: &NetworkAttachmentRevert,
+) {
+    use chv_controlplane_types::domain::{Generation, OperationStatus, ResourceKind};
+
+    let correlation = serde_json::json!({ "revert": revert }).to_string();
+    OperationRepository::new(pool.clone())
+        .create_or_get(&OperationCreateInput {
+            operation_id: OperationId::new(operation_id).unwrap(),
+            idempotency_key: format!("{operation_type}:{operation_id}"),
+            resource_kind: ResourceKind::Vm,
+            resource_id: Some(ResourceId::new(vm_id).unwrap()),
+            operation_type: operation_type.into(),
+            status: OperationStatus::Accepted,
+            requested_by: Some("admin".into()),
+            updated_by: Some("admin".into()),
+            desired_generation: Some(Generation::new(1)),
+            observed_generation: None,
+            correlation_id: Some(correlation),
+            requested_unix_ms: 1000,
+        })
+        .await
+        .unwrap();
+}
+
+async fn tombstone_network_removal_node(node_id: &str) -> NodeRemovalInput {
+    NodeRemovalInput {
+        node_id: NodeId::new(node_id).unwrap(),
+        operation_id: format!("op-remove-{node_id}"),
+        reason: "retire".into(),
+        removed_by: None,
+        removed_unix_ms: 2000,
+    }
+}
+
+async fn assert_operation_failed_node_removed(pool: &StorePool, operation_id: &str) {
+    let (status, code): (String, Option<String>) =
+        sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+            .bind(operation_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "Failed");
+    assert_eq!(code.as_deref(), Some("NODE_REMOVED"));
+}
+
+#[tokio::test]
+async fn tombstone_node_reverts_queued_network_attach_detach_and_replace() {
+    // Attach: prior None, expected Some(row) -> removal deletes the row.
+    {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        seed_network_removal_fixture(&pool, "node-rm-attach", "vm-rm-attach").await;
+        let expected = nic_row_for_test(
+            "nic-rm-attach",
+            "vm-rm-attach",
+            "02:00:00:00:01:01",
+            "10.70.0.11",
+        );
+        write_nic_row_for_node_removal_test(&pool, &expected).await;
+        let revert = NetworkAttachmentRevert {
+            vm_id: "vm-rm-attach".into(),
+            nic_id: "nic-rm-attach".into(),
+            prior: None,
+            expected: Some(expected),
+        };
+        seed_queued_network_operation(
+            &pool,
+            "op-rm-attach",
+            "AttachNetwork",
+            "vm-rm-attach",
+            &revert,
+        )
+        .await;
+        NodeRepository::new(pool.clone())
+            .tombstone_node(
+                &tombstone_network_removal_node("node-rm-attach").await,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_operation_failed_node_removed(&pool, "op-rm-attach").await;
+        assert_eq!(
+            read_nic_row_for_node_removal_test(&pool, "nic-rm-attach").await,
+            None
+        );
+    }
+
+    // Detach: prior Some(row), expected None -> removal restores the row.
+    {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        seed_network_removal_fixture(&pool, "node-rm-detach", "vm-rm-detach").await;
+        let prior = nic_row_for_test(
+            "nic-rm-detach",
+            "vm-rm-detach",
+            "02:00:00:00:02:01",
+            "10.70.0.21",
+        );
+        let revert = NetworkAttachmentRevert {
+            vm_id: "vm-rm-detach".into(),
+            nic_id: "nic-rm-detach".into(),
+            prior: Some(prior.clone()),
+            expected: None,
+        };
+        seed_queued_network_operation(
+            &pool,
+            "op-rm-detach",
+            "DetachNetwork",
+            "vm-rm-detach",
+            &revert,
+        )
+        .await;
+        NodeRepository::new(pool.clone())
+            .tombstone_node(
+                &tombstone_network_removal_node("node-rm-detach").await,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_operation_failed_node_removed(&pool, "op-rm-detach").await;
+        assert_eq!(
+            read_nic_row_for_node_removal_test(&pool, "nic-rm-detach").await,
+            Some(prior)
+        );
+    }
+
+    // Replace: prior Some(old), expected Some(new) -> removal restores old.
+    {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        seed_network_removal_fixture(&pool, "node-rm-replace", "vm-rm-replace").await;
+        let prior = nic_row_for_test(
+            "nic-rm-replace",
+            "vm-rm-replace",
+            "02:00:00:00:03:01",
+            "10.70.0.31",
+        );
+        let expected = nic_row_for_test(
+            "nic-rm-replace",
+            "vm-rm-replace",
+            "02:00:00:00:03:02",
+            "10.70.0.32",
+        );
+        write_nic_row_for_node_removal_test(&pool, &expected).await;
+        let revert = NetworkAttachmentRevert {
+            vm_id: "vm-rm-replace".into(),
+            nic_id: "nic-rm-replace".into(),
+            prior: Some(prior.clone()),
+            expected: Some(expected),
+        };
+        seed_queued_network_operation(
+            &pool,
+            "op-rm-replace",
+            "ReplaceNetworkAttachment",
+            "vm-rm-replace",
+            &revert,
+        )
+        .await;
+        NodeRepository::new(pool.clone())
+            .tombstone_node(
+                &tombstone_network_removal_node("node-rm-replace").await,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_operation_failed_node_removed(&pool, "op-rm-replace").await;
+        assert_eq!(
+            read_nic_row_for_node_removal_test(&pool, "nic-rm-replace").await,
+            Some(prior)
+        );
+    }
+}
+
+#[tokio::test]
+async fn tombstone_node_network_revert_is_failure_only_and_preserves_cas_and_owner_guards() {
+    use chv_controlplane_types::domain::{Generation, OperationStatus, ResourceKind};
+
+    // Succeeded operation is not captured or reverted: a later terminal
+    // outcome owns the current NIC row.
+    {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        seed_network_removal_fixture(&pool, "node-rm-succ", "vm-rm-succ").await;
+        let prior = nic_row_for_test(
+            "nic-rm-succ",
+            "vm-rm-succ",
+            "02:00:00:00:04:01",
+            "10.70.0.41",
+        );
+        let expected = nic_row_for_test(
+            "nic-rm-succ",
+            "vm-rm-succ",
+            "02:00:00:00:04:02",
+            "10.70.0.42",
+        );
+        write_nic_row_for_node_removal_test(&pool, &expected).await;
+        let revert = NetworkAttachmentRevert {
+            vm_id: "vm-rm-succ".into(),
+            nic_id: "nic-rm-succ".into(),
+            prior: Some(prior),
+            expected: Some(expected.clone()),
+        };
+        let correlation = serde_json::json!({ "revert": revert }).to_string();
+        OperationRepository::new(pool.clone())
+            .create_or_get(&OperationCreateInput {
+                operation_id: OperationId::new("op-rm-succ").unwrap(),
+                idempotency_key: "ReplaceNetworkAttachment:op-rm-succ".into(),
+                resource_kind: ResourceKind::Vm,
+                resource_id: Some(ResourceId::new("vm-rm-succ").unwrap()),
+                operation_type: "ReplaceNetworkAttachment".into(),
+                status: OperationStatus::Succeeded,
+                requested_by: Some("admin".into()),
+                updated_by: Some("admin".into()),
+                desired_generation: Some(Generation::new(1)),
+                observed_generation: None,
+                correlation_id: Some(correlation),
+                requested_unix_ms: 1000,
+            })
+            .await
+            .unwrap();
+        NodeRepository::new(pool.clone())
+            .tombstone_node(&tombstone_network_removal_node("node-rm-succ").await, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_nic_row_for_node_removal_test(&pool, "nic-rm-succ").await,
+            Some(expected),
+            "succeeded network operation must not be reverted by node removal"
+        );
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = 'op-rm-succ'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "Succeeded");
+    }
+
+    // Expected-row CAS: a newer attachment mutation replaced the optimistic
+    // row; removal must not clobber it with the old prior row.
+    {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        seed_network_removal_fixture(&pool, "node-rm-cas", "vm-rm-cas").await;
+        let prior = nic_row_for_test("nic-rm-cas", "vm-rm-cas", "02:00:00:00:05:01", "10.70.0.51");
+        let expected =
+            nic_row_for_test("nic-rm-cas", "vm-rm-cas", "02:00:00:00:05:02", "10.70.0.52");
+        let newer = nic_row_for_test("nic-rm-cas", "vm-rm-cas", "02:00:00:00:05:03", "10.70.0.53");
+        write_nic_row_for_node_removal_test(&pool, &newer).await;
+        let revert = NetworkAttachmentRevert {
+            vm_id: "vm-rm-cas".into(),
+            nic_id: "nic-rm-cas".into(),
+            prior: Some(prior),
+            expected: Some(expected),
+        };
+        seed_queued_network_operation(
+            &pool,
+            "op-rm-cas",
+            "ReplaceNetworkAttachment",
+            "vm-rm-cas",
+            &revert,
+        )
+        .await;
+        NodeRepository::new(pool.clone())
+            .tombstone_node(&tombstone_network_removal_node("node-rm-cas").await, None)
+            .await
+            .unwrap();
+        assert_operation_failed_node_removed(&pool, "op-rm-cas").await;
+        assert_eq!(
+            read_nic_row_for_node_removal_test(&pool, "nic-rm-cas").await,
+            Some(newer),
+            "expected-row CAS must preserve a newer NIC row"
+        );
+    }
+
+    // Cross-VM owner guard: detach revert must not steal a NIC id now owned
+    // by another VM.
+    {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        seed_network_removal_fixture(&pool, "node-rm-owner", "vm-rm-owner").await;
+        sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES ('vm-rm-other', 'node-rm-owner', 'other')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let prior = nic_row_for_test(
+            "nic-rm-owner",
+            "vm-rm-owner",
+            "02:00:00:00:06:01",
+            "10.70.0.61",
+        );
+        let other = nic_row_for_test(
+            "nic-rm-owner",
+            "vm-rm-other",
+            "02:00:00:00:06:02",
+            "10.70.0.62",
+        );
+        write_nic_row_for_node_removal_test(&pool, &other).await;
+        let revert = NetworkAttachmentRevert {
+            vm_id: "vm-rm-owner".into(),
+            nic_id: "nic-rm-owner".into(),
+            prior: Some(prior),
+            expected: None,
+        };
+        seed_queued_network_operation(
+            &pool,
+            "op-rm-owner",
+            "DetachNetwork",
+            "vm-rm-owner",
+            &revert,
+        )
+        .await;
+        NodeRepository::new(pool.clone())
+            .tombstone_node(&tombstone_network_removal_node("node-rm-owner").await, None)
+            .await
+            .unwrap();
+        assert_operation_failed_node_removed(&pool, "op-rm-owner").await;
+        assert_eq!(
+            read_nic_row_for_node_removal_test(&pool, "nic-rm-owner").await,
+            Some(other),
+            "cross-VM owner guard must preserve another VM's NIC row"
+        );
+    }
+}
+
+#[tokio::test]
+async fn concurrent_duplicate_vm_nic_upserts_are_rejected_atomically() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_network_removal_fixture(&pool, "node-uniq", "vm-uniq").await;
+    sqlx::query(
+        "INSERT INTO networks (network_id, node_id, display_name)          VALUES ('net-rm-2', 'node-uniq', 'net-rm-2')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let repo = DesiredStateRepository::new(pool.clone());
+
+    let mut first = nic_row_for_test("nic-uniq-a", "vm-uniq", "02:00:00:01:00:01", "10.71.0.11");
+    let mut second = nic_row_for_test("nic-uniq-b", "vm-uniq", "02:00:00:01:00:01", "10.71.0.12");
+    // Exercise the serialized upsert transaction with two concurrent callers.
+    let (a, b) = tokio::join!(
+        repo.upsert_vm_nic(&first, None),
+        repo.upsert_vm_nic(&second, None)
+    );
+    let a_ok = a.is_ok();
+    let b_ok = b.is_ok();
+    assert!(
+        a_ok ^ b_ok,
+        "exactly one conflicting concurrent MAC write must succeed: a={a:?}, b={b:?}"
+    );
+    let loser = if a_ok { &b } else { &a };
+    match loser {
+        Err(StoreError::Conflict { entity, reason, .. }) => {
+            assert_eq!(*entity, "vm_nic");
+            assert!(
+                reason.contains("MAC address"),
+                "unexpected reason: {reason}"
+            );
+        }
+        other => panic!("loser must be a typed Conflict, got {other:?}"),
+    }
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM vm_nic_desired_state WHERE vm_id = 'vm-uniq'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        count, 1,
+        "conflicting optimistic NIC row must not be stored"
+    );
+
+    // Normalize the post-race baseline to the `first` row so the remaining
+    // assertions do not depend on which concurrent caller happened to win.
+    sqlx::query("DELETE FROM vm_nic_desired_state WHERE vm_id = 'vm-uniq'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    repo.upsert_vm_nic(&first, None)
+        .await
+        .expect("establish deterministic baseline NIC row");
+
+    // Same-network duplicate IP is also rejected by the serialized guard.
+    second.mac_address = Some("02:00:00:01:00:02".into());
+    second.ip_address = Some("10.71.0.11".into());
+    second.nic_id = "nic-uniq-c".into();
+    let ip_loser = repo
+        .upsert_vm_nic(&second, None)
+        .await
+        .expect_err("duplicate same-network IP must be refused");
+    match ip_loser {
+        StoreError::Conflict { reason, .. } => {
+            assert!(reason.contains("IP address"), "unexpected reason: {reason}")
+        }
+        other => panic!("expected Conflict, got {other:?}"),
+    }
+
+    // The same IP on a distinct network remains valid.
+    let mut other_network = second.clone();
+    other_network.nic_id = "nic-uniq-d".into();
+    other_network.network_id = "net-rm-2".into();
+    other_network.mac_address = Some("02:00:00:01:00:03".into());
+    repo.upsert_vm_nic(&other_network, None)
+        .await
+        .expect("same IP on a distinct network must be allowed");
+
+    // Re-updating the same attachment with its own MAC/IP remains valid.
+    first.ip_address = Some("10.71.0.19".into());
+    repo.upsert_vm_nic(&first, None)
+        .await
+        .expect("same-attachment update preserving its own MAC/IP must be allowed");
+
+    // The database unique indexes independently reject a raw duplicate insert
+    // that bypasses the repository guard.
+    let raw_duplicate = sqlx::query(
+        "INSERT INTO vm_nic_desired_state \
+         (nic_id, vm_id, network_id, mac_address, ip_address, nic_model) \
+         VALUES ('nic-uniq-raw', 'vm-uniq', 'net-rm', '02:00:00:01:00:01', \
+                 '10.71.0.99', 'virtio')",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        matches!(
+            raw_duplicate,
+            Err(sqlx::Error::Database(ref db_err)) if db_err.is_unique_violation()
+        ),
+        "raw duplicate MAC insert must hit the unique index, got {raw_duplicate:?}"
+    );
+    let raw_duplicate_ip = sqlx::query(
+        "INSERT INTO vm_nic_desired_state \
+         (nic_id, vm_id, network_id, mac_address, ip_address, nic_model) \
+         VALUES ('nic-uniq-raw-ip', 'vm-uniq', 'net-rm', '02:00:00:01:00:04', \
+                 '10.71.0.19', 'virtio')",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        matches!(
+            raw_duplicate_ip,
+            Err(sqlx::Error::Database(ref db_err)) if db_err.is_unique_violation()
+        ),
+        "raw duplicate shared-network IP insert must hit the unique index, got {raw_duplicate_ip:?}"
+    );
+}
+
+#[tokio::test]
+async fn node_removal_network_revert_fails_closed_on_colliding_prior_addressing() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_network_removal_fixture(&pool, "node-rm-collide", "vm-rm-collide").await;
+    let prior = nic_row_for_test(
+        "nic-rm-collide",
+        "vm-rm-collide",
+        "02:00:00:02:00:01",
+        "10.72.0.1",
+    );
+    let optimistic = nic_row_for_test(
+        "nic-rm-collide",
+        "vm-rm-collide",
+        "02:00:00:02:00:02",
+        "10.72.0.2",
+    );
+    write_nic_row_for_node_removal_test(&pool, &optimistic).await;
+    // Another attachment took the prior MAC while the optimistic row existed.
+    let sibling = nic_row_for_test(
+        "nic-rm-sibling",
+        "vm-rm-collide",
+        "02:00:00:02:00:01",
+        "10.72.0.3",
+    );
+    write_nic_row_for_node_removal_test(&pool, &sibling).await;
+    let revert = NetworkAttachmentRevert {
+        vm_id: "vm-rm-collide".into(),
+        nic_id: "nic-rm-collide".into(),
+        prior: Some(prior),
+        expected: Some(optimistic.clone()),
+    };
+    seed_queued_network_operation(
+        &pool,
+        "op-rm-collide",
+        "ReplaceNetworkAttachment",
+        "vm-rm-collide",
+        &revert,
+    )
+    .await;
+    let err = NodeRepository::new(pool.clone())
+        .tombstone_node(
+            &tombstone_network_removal_node("node-rm-collide").await,
+            None,
+        )
+        .await
+        .expect_err("colliding revert must abort node removal instead of stranding state");
+    match err {
+        StoreError::Conflict { entity, id, reason } => {
+            assert_eq!(entity, "vm_nic");
+            assert_eq!(id, "nic-rm-collide");
+            assert!(reason.contains("MAC address"), "{reason}");
+            assert!(reason.contains("nic-rm-sibling"), "{reason}");
+        }
+        other => panic!("expected typed Conflict, got {other:?}"),
+    }
+    // The whole tombstone transaction rolled back: the node is still live,
+    // the operation is still active, and both NIC rows are coherent.
+    let removed_at: Option<String> =
+        sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = 'node-rm-collide'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(removed_at, None);
+    let (status, code): (String, Option<String>) = sqlx::query_as(
+        "SELECT status, error_code FROM operations WHERE operation_id = 'op-rm-collide'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "Accepted");
+    assert_eq!(code, None);
+    assert_eq!(
+        read_nic_row_for_node_removal_test(&pool, "nic-rm-collide").await,
+        Some(optimistic),
+        "failed removal must preserve the pre-transaction optimistic row"
+    );
+    assert_eq!(
+        read_nic_row_for_node_removal_test(&pool, "nic-rm-sibling").await,
+        Some(sibling),
+        "existing sibling addressing must stay intact"
+    );
+}
+
+async fn seed_queued_network_operation_at(
+    pool: &StorePool,
+    operation_id: &str,
+    operation_type: &str,
+    vm_id: &str,
+    revert: &NetworkAttachmentRevert,
+    requested_unix_ms: i64,
+) {
+    use chv_controlplane_types::domain::{Generation, OperationStatus, ResourceKind};
+
+    let correlation = serde_json::json!({ "revert": revert }).to_string();
+    OperationRepository::new(pool.clone())
+        .create_or_get(&OperationCreateInput {
+            operation_id: OperationId::new(operation_id).unwrap(),
+            idempotency_key: format!("{operation_type}:{operation_id}"),
+            resource_kind: ResourceKind::Vm,
+            resource_id: Some(ResourceId::new(vm_id).unwrap()),
+            operation_type: operation_type.into(),
+            status: OperationStatus::Accepted,
+            requested_by: Some("admin".into()),
+            updated_by: Some("admin".into()),
+            desired_generation: Some(Generation::new(1)),
+            observed_generation: None,
+            correlation_id: Some(correlation),
+            requested_unix_ms,
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn terminal_network_attachment_failure_propagates_revert_collision_and_rolls_back_status() {
+    use chv_controlplane_types::domain::OperationStatus;
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_network_removal_fixture(&pool, "node-rm-term", "vm-rm-term").await;
+    let prior = nic_row_for_test(
+        "nic-rm-term",
+        "vm-rm-term",
+        "02:00:00:04:10:01",
+        "10.74.10.1",
+    );
+    let optimistic = nic_row_for_test(
+        "nic-rm-term",
+        "vm-rm-term",
+        "02:00:00:04:10:02",
+        "10.74.10.2",
+    );
+    write_nic_row_for_node_removal_test(&pool, &optimistic).await;
+    let sibling = nic_row_for_test(
+        "nic-rm-term-sibling",
+        "vm-rm-term",
+        "02:00:00:04:10:01",
+        "10.74.10.3",
+    );
+    write_nic_row_for_node_removal_test(&pool, &sibling).await;
+    let revert = NetworkAttachmentRevert {
+        vm_id: "vm-rm-term".into(),
+        nic_id: "nic-rm-term".into(),
+        prior: Some(prior),
+        expected: Some(optimistic.clone()),
+    };
+    seed_queued_network_operation(
+        &pool,
+        "op-rm-term",
+        "ReplaceNetworkAttachment",
+        "vm-rm-term",
+        &revert,
+    )
+    .await;
+
+    let err = OperationRepository::new(pool.clone())
+        .complete_terminal_network_attachment_operation(
+            &OperationStatusUpdateInput {
+                operation_id: OperationId::new("op-rm-term").unwrap(),
+                status: OperationStatus::Failed,
+                error_code: Some("AGENT_FAILED".into()),
+                error_message: Some("attach failed".into()),
+                observed_generation: None,
+                updated_by: Some("orchestrator".into()),
+                updated_unix_ms: 2000,
+            },
+            Some(&revert),
+            TerminalStatusGuard::ActiveOnly,
+        )
+        .await
+        .expect_err("colliding terminal revert must propagate typed Conflict");
+    assert!(matches!(err, StoreError::Conflict { .. }), "{err:?}");
+    let (status, code): (String, Option<String>) = sqlx::query_as(
+        "SELECT status, error_code FROM operations WHERE operation_id = 'op-rm-term'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "Accepted");
+    assert_eq!(code, None);
+    assert_eq!(
+        read_nic_row_for_node_removal_test(&pool, "nic-rm-term").await,
+        Some(optimistic),
+        "failed terminal revert must roll back the optimistic delete/replace"
+    );
+    assert_eq!(
+        read_nic_row_for_node_removal_test(&pool, "nic-rm-term-sibling").await,
+        Some(sibling)
+    );
+}
+
+#[tokio::test]
+async fn terminal_network_attachment_failure_with_missing_or_malformed_correlation_fails_closed() {
+    use chv_controlplane_types::domain::{OperationStatus, ResourceKind};
+
+    for (case, correlation) in [
+        ("missing", None),
+        ("empty", Some("   ")),
+        ("malformed-json", Some("{not-json")),
+        ("missing-revert", Some("{}")),
+    ] {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        seed_network_removal_fixture(&pool, "node-rm-term-bad", "vm-rm-term-bad").await;
+        let optimistic = nic_row_for_test(
+            "nic-rm-term-bad",
+            "vm-rm-term-bad",
+            "02:00:00:04:11:01",
+            "10.74.11.1",
+        );
+        write_nic_row_for_node_removal_test(&pool, &optimistic).await;
+        OperationRepository::new(pool.clone())
+            .create_or_get(&OperationCreateInput {
+                operation_id: OperationId::new("op-rm-term-bad").unwrap(),
+                idempotency_key: "AttachNetwork:op-rm-term-bad".into(),
+                resource_kind: ResourceKind::Vm,
+                resource_id: Some(ResourceId::new("vm-rm-term-bad").unwrap()),
+                operation_type: "AttachNetwork".into(),
+                status: OperationStatus::Accepted,
+                requested_by: Some("admin".into()),
+                updated_by: Some("admin".into()),
+                desired_generation: Some(Generation::new(1)),
+                observed_generation: None,
+                correlation_id: correlation.map(str::to_string),
+                requested_unix_ms: 1000,
+            })
+            .await
+            .unwrap();
+        let err = OperationRepository::new(pool.clone())
+            .complete_terminal_and_clear_snapshot_intent_for_operation(
+                &OperationStatusUpdateInput {
+                    operation_id: OperationId::new("op-rm-term-bad").unwrap(),
+                    status: OperationStatus::Failed,
+                    error_code: Some("AGENT_FAILED".into()),
+                    error_message: Some("attach failed".into()),
+                    observed_generation: None,
+                    updated_by: Some("orchestrator".into()),
+                    updated_unix_ms: 2000,
+                },
+                TerminalStatusGuard::ActiveOnly,
+            )
+            .await
+            .expect_err(&format!(
+                "{case}: malformed/missing correlation must fail closed"
+            ));
+        assert!(
+            matches!(err, StoreError::InvalidConfiguration { .. }),
+            "{case}: expected InvalidConfiguration, got {err:?}"
+        );
+        let (status, code): (String, Option<String>) = sqlx::query_as(
+            "SELECT status, error_code FROM operations WHERE operation_id = 'op-rm-term-bad'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "Accepted", "{case}");
+        assert_eq!(code, None, "{case}");
+        assert_eq!(
+            read_nic_row_for_node_removal_test(&pool, "nic-rm-term-bad").await,
+            Some(optimistic),
+            "{case}: optimistic NIC row must remain intact when status transaction aborts"
+        );
+    }
+}
+
+#[tokio::test]
+async fn node_removal_network_revert_folds_overlapping_queued_ops_newest_first() {
+    // Initial-existing NIC: queued DetachNetwork followed by AttachNetwork
+    // leaves the newest row present; newest-first folding restores the
+    // original pre-detach row instead of leaving the later attach row.
+    {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        seed_network_removal_fixture(&pool, "node-rm-fold-restore", "vm-rm-fold-restore").await;
+        let original = nic_row_for_test(
+            "nic-rm-fold-restore",
+            "vm-rm-fold-restore",
+            "02:00:00:03:00:01",
+            "10.73.0.1",
+        );
+        let reattached = nic_row_for_test(
+            "nic-rm-fold-restore",
+            "vm-rm-fold-restore",
+            "02:00:00:03:00:02",
+            "10.73.0.2",
+        );
+        write_nic_row_for_node_removal_test(&pool, &reattached).await;
+        let detach_revert = NetworkAttachmentRevert {
+            vm_id: "vm-rm-fold-restore".into(),
+            nic_id: "nic-rm-fold-restore".into(),
+            prior: Some(original.clone()),
+            expected: None,
+        };
+        let attach_revert = NetworkAttachmentRevert {
+            vm_id: "vm-rm-fold-restore".into(),
+            nic_id: "nic-rm-fold-restore".into(),
+            prior: None,
+            expected: Some(reattached.clone()),
+        };
+        seed_queued_network_operation_at(
+            &pool,
+            "op-rm-fold-detach",
+            "DetachNetwork",
+            "vm-rm-fold-restore",
+            &detach_revert,
+            1000,
+        )
+        .await;
+        // Same requested_at second, operation_id DESC is the deterministic
+        // tiebreak: "op-rm-fold-z-attach" sorts before "...-detach".
+        seed_queued_network_operation_at(
+            &pool,
+            "op-rm-fold-z-attach",
+            "AttachNetwork",
+            "vm-rm-fold-restore",
+            &attach_revert,
+            1000,
+        )
+        .await;
+        NodeRepository::new(pool.clone())
+            .tombstone_node(
+                &tombstone_network_removal_node("node-rm-fold-restore").await,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_operation_failed_node_removed(&pool, "op-rm-fold-detach").await;
+        assert_operation_failed_node_removed(&pool, "op-rm-fold-z-attach").await;
+        assert_eq!(
+            read_nic_row_for_node_removal_test(&pool, "nic-rm-fold-restore").await,
+            Some(original),
+            "folding must restore the state before the oldest queued mutation"
+        );
+    }
+
+    // Initial-absent NIC: queued AttachNetwork -> ReplaceNetworkAttachment ->
+    // DetachNetwork leaves no row. Newest-first folding of all three must end
+    // absent instead of stranding an intermediate attached row.
+    {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        seed_network_removal_fixture(&pool, "node-rm-fold-absent", "vm-rm-fold-absent").await;
+        let attached = nic_row_for_test(
+            "nic-rm-fold-absent",
+            "vm-rm-fold-absent",
+            "02:00:00:03:01:01",
+            "10.73.1.1",
+        );
+        let replaced = nic_row_for_test(
+            "nic-rm-fold-absent",
+            "vm-rm-fold-absent",
+            "02:00:00:03:01:02",
+            "10.73.1.2",
+        );
+        let attach_revert = NetworkAttachmentRevert {
+            vm_id: "vm-rm-fold-absent".into(),
+            nic_id: "nic-rm-fold-absent".into(),
+            prior: None,
+            expected: Some(attached.clone()),
+        };
+        let replace_revert = NetworkAttachmentRevert {
+            vm_id: "vm-rm-fold-absent".into(),
+            nic_id: "nic-rm-fold-absent".into(),
+            prior: Some(attached),
+            expected: Some(replaced.clone()),
+        };
+        let detach_revert = NetworkAttachmentRevert {
+            vm_id: "vm-rm-fold-absent".into(),
+            nic_id: "nic-rm-fold-absent".into(),
+            prior: Some(replaced),
+            expected: None,
+        };
+        seed_queued_network_operation_at(
+            &pool,
+            "op-rm-fold-a1",
+            "AttachNetwork",
+            "vm-rm-fold-absent",
+            &attach_revert,
+            1000,
+        )
+        .await;
+        seed_queued_network_operation_at(
+            &pool,
+            "op-rm-fold-a2",
+            "ReplaceNetworkAttachment",
+            "vm-rm-fold-absent",
+            &replace_revert,
+            2000,
+        )
+        .await;
+        seed_queued_network_operation_at(
+            &pool,
+            "op-rm-fold-a3",
+            "DetachNetwork",
+            "vm-rm-fold-absent",
+            &detach_revert,
+            3000,
+        )
+        .await;
+        NodeRepository::new(pool.clone())
+            .tombstone_node(
+                &tombstone_network_removal_node("node-rm-fold-absent").await,
+                None,
+            )
+            .await
+            .unwrap();
+        for op_id in ["op-rm-fold-a1", "op-rm-fold-a2", "op-rm-fold-a3"] {
+            assert_operation_failed_node_removed(&pool, op_id).await;
+        }
+        assert_eq!(
+            read_nic_row_for_node_removal_test(&pool, "nic-rm-fold-absent").await,
+            None,
+            "folding all three queued mutations must return to the initial absent state"
+        );
+    }
+}
+
+#[tokio::test]
+async fn node_removal_network_revert_fails_closed_on_missing_or_malformed_correlation() {
+    for (case, correlation) in [
+        ("missing", None),
+        ("malformed-json", Some("not-json")),
+        ("missing-revert", Some("{}")),
+        (
+            "malformed-revert",
+            Some(r#"{"revert":{"vm_id":"vm-rm-bad"}}"#),
+        ),
+    ] {
+        use chv_controlplane_types::domain::{Generation, OperationStatus, ResourceKind};
+
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        seed_network_removal_fixture(&pool, "node-rm-bad", "vm-rm-bad").await;
+        let row = nic_row_for_test("nic-rm-bad", "vm-rm-bad", "02:00:00:04:00:01", "10.74.0.1");
+        write_nic_row_for_node_removal_test(&pool, &row).await;
+        OperationRepository::new(pool.clone())
+            .create_or_get(&OperationCreateInput {
+                operation_id: OperationId::new("op-rm-bad").unwrap(),
+                idempotency_key: "AttachNetwork:op-rm-bad".into(),
+                resource_kind: ResourceKind::Vm,
+                resource_id: Some(ResourceId::new("vm-rm-bad").unwrap()),
+                operation_type: "AttachNetwork".into(),
+                status: OperationStatus::Accepted,
+                requested_by: Some("admin".into()),
+                updated_by: Some("admin".into()),
+                desired_generation: Some(Generation::new(1)),
+                observed_generation: None,
+                correlation_id: correlation.map(str::to_string),
+                requested_unix_ms: 1000,
+            })
+            .await
+            .unwrap();
+        let err = NodeRepository::new(pool.clone())
+            .tombstone_node(&tombstone_network_removal_node("node-rm-bad").await, None)
+            .await
+            .expect_err(&format!(
+                "{case}: missing/malformed correlation must fail closed"
+            ));
+        match err {
+            StoreError::InvalidConfiguration { reason } => {
+                assert!(reason.contains("op-rm-bad"), "{case}: {reason}");
+                assert!(
+                    reason.contains("correlation") || reason.contains("revert"),
+                    "{case}: {reason}"
+                );
+            }
+            other => panic!("{case}: expected typed InvalidConfiguration, got {other:?}"),
+        }
+        let removed_at: Option<String> =
+            sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = 'node-rm-bad'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(removed_at, None, "{case}");
+        let (status, code): (String, Option<String>) = sqlx::query_as(
+            "SELECT status, error_code FROM operations WHERE operation_id = 'op-rm-bad'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "Accepted", "{case}");
+        assert_eq!(code, None, "{case}");
+        assert_eq!(
+            read_nic_row_for_node_removal_test(&pool, "nic-rm-bad").await,
+            Some(row),
+            "{case}: NIC row must remain intact after failed removal"
+        );
+    }
+}
+
 include!("tests_1081_authoritative_clear.rs");
+
+/// Stage a file-backed database through migration 0104 (the schema before
+/// `0105_vm_nic_addressing_unique`) for migration-preflight regression tests.
+async fn pre_0105_database(db_name: &str) -> (tempfile::TempDir, StorePool) {
+    use crate::ControlPlaneStoreConfig;
+    use std::str::FromStr;
+
+    fn migration_version(entry: &std::fs::DirEntry) -> Option<u64> {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .split('_')
+            .next()
+            .and_then(|prefix| prefix.parse().ok())
+    }
+
+    let source_dir = crate::migrations_path(None).into_owned();
+    let staging = tempfile::tempdir().expect("staging dir");
+    for entry in std::fs::read_dir(&source_dir).expect("read migrations") {
+        let entry = entry.expect("migration entry");
+        let Some(version) = migration_version(&entry) else {
+            continue;
+        };
+        if version > 104 {
+            continue;
+        }
+        std::fs::copy(entry.path(), staging.path().join(entry.file_name()))
+            .expect("copy migration");
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("sqlite://{}", dir.path().join(db_name).display());
+    let options = sqlx::sqlite::SqliteConnectOptions::from_str(&url)
+        .expect("sqlite options")
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+        .pragma("foreign_keys", "ON")
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(8)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with(options)
+        .await
+        .expect("pool");
+    let old_config = ControlPlaneStoreConfig {
+        database_url: url,
+        migrations_dir: staging.path().to_path_buf(),
+        max_connections: 8,
+        acquire_timeout_secs: 5,
+    };
+    crate::migrator(Some(&old_config))
+        .await
+        .expect("pre-0105 migrator")
+        .run(&pool)
+        .await
+        .expect("apply migrations through 0104");
+    let applied: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .expect("max applied version");
+    assert_eq!(applied, 104, "fixture must stop at pre-0105 schema");
+    (dir, pool)
+}
+
+type Pre0105NicRow<'a> = (&'a str, &'a str, &'a str, Option<&'a str>, Option<&'a str>);
+
+async fn seed_pre_0105_vm_nic_rows(pool: &StorePool, rows: &[Pre0105NicRow<'_>]) {
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ('vm-dup', 'dup')")
+        .execute(pool)
+        .await
+        .expect("seed vm");
+    for network_id in ["net-a", "net-b"] {
+        sqlx::query("INSERT INTO networks (network_id, display_name) VALUES (?, ?)")
+            .bind(network_id)
+            .bind(network_id)
+            .execute(pool)
+            .await
+            .expect("seed network");
+    }
+    for (nic_id, network_id, vm_id, mac_address, ip_address) in rows {
+        sqlx::query(
+            "INSERT INTO vm_nic_desired_state \
+             (nic_id, vm_id, network_id, mac_address, ip_address) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(nic_id)
+        .bind(vm_id)
+        .bind(network_id)
+        .bind(mac_address)
+        .bind(ip_address)
+        .execute(pool)
+        .await
+        .expect("seed nic row");
+    }
+}
+
+#[tokio::test]
+async fn migration_0105_preflight_rejects_duplicate_rows_without_touching_database() {
+    let (_dir, pool) = pre_0105_database("dirty-0105.db").await;
+    seed_pre_0105_vm_nic_rows(
+        &pool,
+        &[
+            (
+                "nic-a",
+                "net-a",
+                "vm-dup",
+                Some("02:00:00:00:00:01"),
+                Some("10.0.0.5"),
+            ),
+            (
+                "nic-b",
+                "net-a",
+                "vm-dup",
+                Some(" 02:00:00:00:00:01 "),
+                Some("10.0.0.5 "),
+            ),
+            // Same IP on a distinct network remains valid and must not be
+            // reported as a conflict.
+            (
+                "nic-c",
+                "net-b",
+                "vm-dup",
+                Some("02:00:00:00:00:03"),
+                Some("10.0.0.5"),
+            ),
+        ],
+    )
+    .await;
+
+    let error = crate::run_migrations(&pool, None)
+        .await
+        .expect_err("duplicate addressing rows must fail startup migration preflight");
+    let StoreError::InvalidConfiguration { reason } = &error else {
+        panic!("expected typed InvalidConfiguration startup error, got {error:?}");
+    };
+    assert!(
+        reason.contains("0105_vm_nic_addressing_unique"),
+        "diagnostic must name the migration: {reason}"
+    );
+    assert!(
+        reason.contains("vm-dup") && reason.contains("nic-a") && reason.contains("nic-b"),
+        "diagnostic must name the conflicting VM and rows: {reason}"
+    );
+    assert!(
+        reason.contains("mac_address")
+            && reason.contains("02:00:00:00:00:01")
+            && reason.contains("column ip_address")
+            && reason.contains("10.0.0.5"),
+        "diagnostic must name both conflicting columns and normalized values: {reason}"
+    );
+    assert!(
+        !reason.contains("nic-c"),
+        "same IP on a distinct network must not be flagged: {reason}"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        104,
+        "failed preflight must leave the database at its pre-0105 migration state"
+    );
+    let indexes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master \
+         WHERE type = 'index' AND name IN \
+         ('idx_vm_nic_desired_unique_mac', 'idx_vm_nic_desired_unique_network_ip')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(indexes, 0, "preflight refusal must not create 0105 indexes");
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vm_nic_desired_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows, 3,
+        "preflight refusal must not delete or rewrite existing rows"
+    );
+}
+
+#[tokio::test]
+async fn migration_0105_clean_populated_upgrade_preserves_rows_and_enforces_uniqueness() {
+    let (_dir, pool) = pre_0105_database("clean-0105.db").await;
+    seed_pre_0105_vm_nic_rows(
+        &pool,
+        &[
+            (
+                "nic-1",
+                "net-a",
+                "vm-dup",
+                Some("02:00:00:00:00:11"),
+                Some("10.0.0.11"),
+            ),
+            // Same IP on a distinct network is allowed by the partial index.
+            (
+                "nic-2",
+                "net-b",
+                "vm-dup",
+                Some("02:00:00:00:00:12"),
+                Some("10.0.0.11"),
+            ),
+            ("nic-3", "net-b", "vm-dup", None, Some("")),
+        ],
+    )
+    .await;
+
+    crate::run_migrations(&pool, None)
+        .await
+        .expect("clean populated pre-0105 database must upgrade to 0105");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        105
+    );
+    let indexes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master \
+         WHERE type = 'index' AND name IN \
+         ('idx_vm_nic_desired_unique_mac', 'idx_vm_nic_desired_unique_network_ip')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(indexes, 2, "0105 unique indexes must exist after upgrade");
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vm_nic_desired_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 3, "clean upgrade must preserve every existing row");
+
+    let duplicate = sqlx::query(
+        "INSERT INTO vm_nic_desired_state \
+         (nic_id, vm_id, network_id, mac_address, ip_address) \
+         VALUES ('nic-dup-after', 'vm-dup', 'net-a', '02:00:00:00:00:11', '10.0.0.99')",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        duplicate.is_err(),
+        "post-upgrade duplicate MAC must be rejected by the unique index"
+    );
+}
+
+#[tokio::test]
+async fn migration_0105_preflight_propagates_database_errors() {
+    let (_dir, pool) = pre_0105_database("broken-schema-0105.db").await;
+    sqlx::query("ALTER TABLE vm_nic_desired_state RENAME TO vm_nic_desired_state_old")
+        .execute(&pool)
+        .await
+        .expect("rename table");
+    sqlx::query("CREATE TABLE vm_nic_desired_state (nic_id TEXT PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .expect("create malformed table");
+    let error = crate::run_migrations(&pool, None)
+        .await
+        .expect_err("malformed table must surface the database error");
+    assert!(
+        matches!(error, StoreError::Database(_)),
+        "expected typed Database error, got {error:?}"
+    );
+    let applied: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        applied, 104,
+        "database error must not advance the pre-0105 schema version"
+    );
+}
+
+#[tokio::test]
+async fn migration_0105_post_preflight_duplicate_insert_reports_conflict_and_stays_pre_0105() {
+    let (_dir, pool) = pre_0105_database("race-0105.db").await;
+    seed_pre_0105_vm_nic_rows(
+        &pool,
+        &[(
+            "nic-race-base",
+            "net-a",
+            "vm-dup",
+            Some("02:00:00:00:00:21"),
+            Some("10.0.0.21"),
+        )],
+    )
+    .await;
+    crate::db::POST_PREFLIGHT_DUPLICATE_INJECTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let result = crate::run_migrations(&pool, None).await;
+    crate::db::POST_PREFLIGHT_DUPLICATE_INJECTED.store(false, std::sync::atomic::Ordering::SeqCst);
+    let error = result.expect_err("post-preflight duplicate must fail with actionable conflict");
+    let StoreError::InvalidConfiguration { reason } = &error else {
+        panic!("expected InvalidConfiguration after migration race, got {error:?}");
+    };
+    assert!(
+        reason.contains("0105_vm_nic_addressing_unique")
+            && reason.contains("vm-dup")
+            && reason.contains("nic-race-base")
+            && reason.contains("nic-race"),
+        "race diagnostic must name migration and conflicting rows: {reason}"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        104,
+        "failed unique-index migration must leave the database at pre-0105"
+    );
+    let indexes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master \
+         WHERE type = 'index' AND name IN \
+         ('idx_vm_nic_desired_unique_mac', 'idx_vm_nic_desired_unique_network_ip')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(indexes, 0, "failed migration must not leave 0105 indexes");
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vm_nic_desired_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows, 2,
+        "conflicting rows must be preserved for operator resolution"
+    );
+}

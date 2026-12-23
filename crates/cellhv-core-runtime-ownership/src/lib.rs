@@ -526,12 +526,10 @@ fn validate_component(value: &str, min: usize, max: usize) -> Result<(), MarkerE
 }
 
 fn validate_basename(value: &str, min: usize, max: usize) -> Result<(), MarkerError> {
-    if value == "."
-        || value == ".."
-        || !(min..=max).contains(&value.len())
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    // Canonical safe-id contract (non-empty, <=128, [A-Za-z0-9._-], never
+    // '.', never any '..' substring) via the shared Core type gate.
+    if !(min..=max).contains(&value.len())
+        || cellhv_core_types::require_safe_id(value, "basename").is_err()
     {
         return Err(MarkerError::Token);
     }

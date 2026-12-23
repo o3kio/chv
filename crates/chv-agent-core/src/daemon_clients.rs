@@ -1953,6 +1953,7 @@ impl NwdClient {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn attach_vm_nic(
         &mut self,
         nic_id: &str,
@@ -1960,8 +1961,9 @@ impl NwdClient {
         network_id: &str,
         mac_address: &str,
         ip_address: &str,
+        replace_mac_address: &str,
         operation_id: Option<&str>,
-    ) -> Result<(String, String), ChvError> {
+    ) -> Result<chv_hypervisor_api::resources::VmNicAttachResult, ChvError> {
         let req = AttachVmNicRequest {
             meta: Some(chv_nwd_api::chv_nwd_api::Meta {
                 operation_id: operation_id.unwrap_or("").to_string(),
@@ -1978,6 +1980,7 @@ impl NwdClient {
                 tap_name: "".to_string(),
                 ip_address: ip_address.to_string(),
             }),
+            replace_mac_address: replace_mac_address.to_string(),
         };
         let span = tracing::info_span!("attach_vm_nic", operation_id = operation_id.unwrap_or(""));
         let resp = self
@@ -2007,7 +2010,11 @@ impl NwdClient {
                 reason: "attach_vm_nic returned empty tap_handle".to_string(),
             });
         }
-        Ok((resp.namespace_handle, resp.tap_handle))
+        Ok(chv_hypervisor_api::resources::VmNicAttachResult {
+            namespace_handle: resp.namespace_handle,
+            tap_handle: resp.tap_handle,
+            tap_created: resp.tap_created,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

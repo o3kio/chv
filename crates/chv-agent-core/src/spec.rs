@@ -414,6 +414,11 @@ where
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct NicSpec {
     pub network_id: String,
+    /// Stable Core attachment id when the control plane supplies one. Absent
+    /// keeps the legacy derived `{vm_id}-{network_id}` convention, preserving
+    /// the pre-B1 wire shape for create specs.
+    #[serde(default)]
+    pub attachment_id: Option<String>,
     pub mac_address: String,
     pub ip_address: String,
     #[serde(default)]
@@ -1198,6 +1203,7 @@ mod tests {
             disks: vec![],
             nics: vec![NicSpec {
                 network_id: "net-1".to_string(),
+                attachment_id: None,
                 mac_address: "".to_string(),
                 ip_address: "10.0.0.2".to_string(),
                 tap_name: "tap0".to_string(),

@@ -5,6 +5,7 @@
 	import type { VmDetailModel } from '#lib/webui/vm-detail-model.ts';
 	import VmComputeSection from './VmComputeSection.svelte';
 	import VmDisksSection from './VmDisksSection.svelte';
+	import VmNetworkSection from './VmNetworkSection.svelte';
 
 	interface Props {
 		detail: VmDetailModel;
@@ -46,6 +47,15 @@
 	vmName={detail.summary.name}
 	nodeId={detail.summary.node_id}
 	volumes={detail.summary.attached_volumes ?? []}
+/>
+
+<VmNetworkSection
+	vmId={detail.summary.vm_id}
+	vmName={detail.summary.name}
+	nics={detail.summary.attached_nics ?? []}
+	desiredPowerState={detail.summary.desired_power_state ?? null}
+	runtimeStatus={detail.summary.runtime_status ?? null}
+	explicitObservedPowerState={detail.summary.explicit_observed_power_state ?? null}
 />
 
 <SectionCard title="Instance configuration" icon={Activity}>

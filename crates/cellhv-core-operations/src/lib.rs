@@ -112,6 +112,14 @@ pub enum MutationCommand {
         vm_id: VmId,
         attachment_id: String,
     },
+    ReplaceNetworkAttachment {
+        vm_id: VmId,
+        /// The existing attachment id being replaced in place.
+        attachment_id: String,
+        /// Complete replacement attachment; its `attachment_id` must equal
+        /// `attachment_id` so replace cannot alias a different NIC.
+        attachment: cellhv_core_types::NetworkAttachmentRef,
+    },
     SnapshotVolume {
         volume_id: VolumeId,
         snapshot_name: String,
@@ -317,6 +325,7 @@ impl MutationCommand {
             | Self::DetachVolume { vm_id, .. }
             | Self::AttachNetwork { vm_id, .. }
             | Self::DetachNetwork { vm_id, .. }
+            | Self::ReplaceNetworkAttachment { vm_id, .. }
             | Self::SnapshotVm { vm_id, .. }
             | Self::RestoreSnapshot { vm_id, .. }
             | Self::MigrateVm { vm_id, .. }
@@ -348,6 +357,7 @@ impl MutationCommand {
             | Self::DetachVolume { vm_id, .. }
             | Self::AttachNetwork { vm_id, .. }
             | Self::DetachNetwork { vm_id, .. }
+            | Self::ReplaceNetworkAttachment { vm_id, .. }
             | Self::SnapshotVm { vm_id, .. }
             | Self::RestoreSnapshot { vm_id, .. }
             | Self::MigrateVm { vm_id, .. }
@@ -463,6 +473,7 @@ impl MutationCommand {
             Self::DetachVolume { .. } => OperationKind::DetachVolume,
             Self::AttachNetwork { .. } => OperationKind::AttachNetwork,
             Self::DetachNetwork { .. } => OperationKind::DetachNetwork,
+            Self::ReplaceNetworkAttachment { .. } => OperationKind::ReplaceNetworkAttachment,
             Self::SnapshotVolume { .. } => OperationKind::SnapshotVolume,
             Self::CloneVolume { .. } => OperationKind::CloneVolume,
             Self::DeleteVolume { .. } => OperationKind::DeleteVolume,
@@ -651,7 +662,7 @@ impl OperationServiceError {
     /// the offered intent is older than the highest generation already
     /// accepted for the same resource. Deterministic for that intent, so
     /// the agent tags the RPC status with
-    /// [`chv_common::STALE_GENERATION_REFUSAL`] and the control plane
+    /// `chv_common::STALE_GENERATION_REFUSAL` and the control plane
     /// terminalises it instead of retrying.
     pub fn is_stale_generation(&self) -> bool {
         matches!(
@@ -1748,19 +1759,104 @@ impl OperationService {
                 Ok(Some(current))
             }
             MutationCommand::AttachNetwork { vm_id, attachment } => {
-                let _ = (vm_id, attachment);
-                Err(OperationServiceError::Invalid(
-                    "dynamic attach/detach is unsupported for Core M1".to_string(),
-                ))
+                // B1: attach is a dedicated attachment operation. Validate the
+                // attachment and append it to the durable desired topology.
+                // NICs are unique by `attachment_id` only: a VM may carry
+                // multiple NICs on the same network.
+                attachment
+                    .validate()
+                    .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                let mut current = self.store.get_vm(vm_id)?;
+                if let Some(existing) = current
+                    .networks
+                    .iter()
+                    .find(|item| item.attachment_id == attachment.attachment_id)
+                {
+                    if existing == attachment {
+                        // Idempotent convergence: a prior attempt may have
+                        // advanced the accepted desired topology and then
+                        // failed in the executor. Advance the version so the
+                        // retry re-executes and converges.
+                        current.resource_version = expected_next(expected)?;
+                        return Ok(Some(current));
+                    }
+                    return Err(OperationServiceError::Invalid(format!(
+                        "network attachment {} is already attached to vm {}",
+                        attachment.attachment_id, vm_id
+                    )));
+                }
+                current.networks.push(attachment.clone());
+                current.resource_version = expected_next(expected)?;
+                current
+                    .validate()
+                    .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                Ok(Some(current))
             }
             MutationCommand::DetachNetwork {
                 vm_id,
                 attachment_id,
             } => {
-                let _ = (vm_id, attachment_id);
-                Err(OperationServiceError::Invalid(
-                    "dynamic attach/detach is unsupported for Core M1".to_string(),
-                ))
+                cellhv_core_types::require_safe_network_attachment_id(
+                    attachment_id,
+                    "network.attachment_id",
+                )
+                .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                // A missing attachment converges idempotently: a prior attempt
+                // may have advanced the accepted desired topology and then
+                // failed in the executor, so a fresh retry must not be refused
+                // as "not attached". Advance the version and let the runtime's
+                // NotFound arm finish the removal.
+                let mut current = self.store.get_vm(vm_id)?;
+                let before = current.networks.len();
+                current
+                    .networks
+                    .retain(|item| item.attachment_id != *attachment_id);
+                current.resource_version = expected_next(expected)?;
+                if current.networks.len() != before {
+                    current
+                        .validate()
+                        .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                }
+                Ok(Some(current))
+            }
+            MutationCommand::ReplaceNetworkAttachment {
+                vm_id,
+                attachment_id,
+                attachment,
+            } => {
+                attachment
+                    .validate()
+                    .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                if attachment.attachment_id != *attachment_id {
+                    return Err(OperationServiceError::Invalid(format!(
+                        "replacement attachment_id '{}' must equal replaced attachment_id '{}'",
+                        attachment.attachment_id, attachment_id
+                    )));
+                }
+                let mut current = self.store.get_vm(vm_id)?;
+                let Some(index) = current
+                    .networks
+                    .iter()
+                    .position(|item| item.attachment_id == *attachment_id)
+                else {
+                    return Err(OperationServiceError::Invalid(format!(
+                        "network attachment {} is not attached to vm {}",
+                        attachment_id, vm_id
+                    )));
+                };
+                if current.networks[index] == *attachment {
+                    // Same-attachment replay converges idempotently.
+                    current.resource_version = expected_next(expected)?;
+                    return Ok(Some(current));
+                }
+                // Replace atomically in the next definition: there is no
+                // intermediate no-NIC definition for this attachment id.
+                current.networks[index] = attachment.clone();
+                current.resource_version = expected_next(expected)?;
+                current
+                    .validate()
+                    .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                Ok(Some(current))
             }
             MutationCommand::RebootVm { vm_id } => {
                 let current =
@@ -2087,24 +2183,15 @@ fn validate_snapshot_name(snapshot_name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Strict path-safe identifier mirrored locally from
-/// `chv_common::is_safe_id` (this crate is dependency-isolated from
-/// `chv-common`). Accepts only non-empty ASCII letters, digits, `.`, `_`,
-/// and `-`, with no `..`. Used for row-3 Core restore identity fields so the
-/// operations/journals boundary matches the agent runtime, controller, and
-/// stord `is_safe_id` gates.
+/// Strict path-safe identifier using the canonical shared `chv-common`
+/// validator. Keeps the Core operations/journal boundary byte-identical to
+/// Core types, control plane, agent runtime, BFF, and stord gates.
 fn require_strict_safe_id(value: &str, field: &str) -> Result<()> {
-    let safe = !value.is_empty()
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        && !value.contains("..");
-    if !safe {
-        return Err(OperationServiceError::Invalid(format!(
-            "{field} must be a safe ASCII identifier (letters, digits, '.', '_', '-'; no '..')"
-        )));
-    }
-    Ok(())
+    cellhv_core_types::require_safe_id(value, field).map_err(|error| {
+        OperationServiceError::Invalid(format!(
+            "{field} must be a safe ASCII identifier (letters, digits, '.', '_', '-'; max 128 characters; no '.', '..', or ':'): {error}"
+        ))
+    })
 }
 
 /// Validate a Core-managed VM snapshot restore path before journaling.
@@ -3950,8 +4037,97 @@ mod tests {
     }
 
     #[test]
-    fn attachment_operations_are_rejected() {
+    fn network_attach_rejects_duplicate_mac_and_same_network_ip_before_journaling() {
         let (_dir, _path, mut service) = service();
+        let vm_id = VmId::new("a").unwrap();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("a"),
+                },
+                "op-1",
+                "dup-create",
+                1,
+            ))
+            .unwrap();
+
+        let attach = |service: &mut OperationService,
+                      id: &str,
+                      attachment: cellhv_core_types::NetworkAttachmentRef,
+                      expected: u64,
+                      key: &str| {
+            service.submit(submission(
+                MutationCommand::AttachNetwork {
+                    vm_id: VmId::new("a").unwrap(),
+                    attachment,
+                },
+                id,
+                key,
+                expected,
+            ))
+        };
+        let with_addressing = |id: &str, mac: &str, ip: &str, network: &str| {
+            cellhv_core_types::NetworkAttachmentRef {
+                attachment_id: id.to_owned(),
+                network_ref: network.to_owned(),
+                mac_address: Some(mac.to_owned()),
+                addressing: Some(cellhv_core_types::NicAddressing {
+                    ip_address: ip.to_owned(),
+                    cidr: "10.50.0.0/24".to_owned(),
+                    gateway: "10.50.0.1".to_owned(),
+                }),
+                firewall_policy_json: None,
+                l2: None,
+            }
+        };
+        attach(
+            &mut service,
+            "op-2",
+            with_addressing("nic-1", "02:00:00:00:01:01", "10.50.0.11", "net-a"),
+            1,
+            "dup-first",
+        )
+        .unwrap();
+
+        let duplicate_mac = attach(
+            &mut service,
+            "op-3",
+            with_addressing("nic-2", "02:00:00:00:01:01", "10.50.0.12", "net-b"),
+            2,
+            "dup-mac",
+        )
+        .expect_err("duplicate MAC across networks must be rejected");
+        assert!(
+            matches!(duplicate_mac, OperationServiceError::Invalid(ref message) if message.contains("duplicate MAC")),
+            "{duplicate_mac:?}"
+        );
+
+        let duplicate_ip = attach(
+            &mut service,
+            "op-4",
+            with_addressing("nic-3", "02:00:00:00:01:03", "10.50.0.11", "net-a"),
+            2,
+            "dup-ip",
+        )
+        .expect_err("duplicate IP on the same network must be rejected");
+        assert!(
+            matches!(duplicate_ip, OperationServiceError::Invalid(ref message) if message.contains("duplicate IP")),
+            "{duplicate_ip:?}"
+        );
+
+        // Refusals happened before journaling: only the create and first
+        // attach operations exist and the VM topology is unchanged.
+        assert_eq!(service.store.list_operations(10).unwrap().len(), 2);
+        let current = service.vm(&vm_id).unwrap();
+        assert_eq!(current.networks.len(), 1);
+        assert_eq!(current.networks[0].attachment_id, "nic-1");
+        assert_eq!(current.resource_version.get(), 2);
+    }
+
+    #[test]
+    fn network_attach_detach_and_replace_build_the_next_topology_through_the_journal() {
+        let (_dir, _path, mut service) = service();
+        let vm_id = VmId::new("a").unwrap();
         service
             .submit(submission(
                 MutationCommand::CreateVm {
@@ -3963,30 +4139,257 @@ mod tests {
             ))
             .unwrap();
 
-        let attach_cmd = MutationCommand::AttachNetwork {
-            vm_id: cellhv_core_types::VmId::new("a").unwrap(),
-            attachment: cellhv_core_types::NetworkAttachmentRef {
-                attachment_id: "nic-1".to_owned(),
-                network_ref: "network-1".to_owned(),
+        let nic =
+            |attachment_id: &str, network_ref: &str| cellhv_core_types::NetworkAttachmentRef {
+                attachment_id: attachment_id.to_owned(),
+                network_ref: network_ref.to_owned(),
                 mac_address: None,
                 addressing: None,
                 firewall_policy_json: None,
                 l2: None,
-            },
-        };
-        let err = service
-            .submit(submission(attach_cmd, "op-2", "attach", 1))
-            .unwrap_err();
-        assert!(err.to_string().contains("unsupported for Core M1"));
+            };
+        let first = nic("nic-1", "network-1");
+        let second_same_network = nic("nic-2", "network-1");
 
-        let detach_cmd = MutationCommand::DetachNetwork {
-            vm_id: cellhv_core_types::VmId::new("a").unwrap(),
-            attachment_id: "nic-1".to_owned(),
-        };
+        // Attach succeeds and advances the version.
+        let accepted = service
+            .submit(submission(
+                MutationCommand::AttachNetwork {
+                    vm_id: vm_id.clone(),
+                    attachment: first.clone(),
+                },
+                "op-2",
+                "attach",
+                1,
+            ))
+            .unwrap();
+        assert_eq!(accepted.operation.kind, OperationKind::AttachNetwork);
+        let after_attach = service.vm(&vm_id).unwrap();
+        assert_eq!(after_attach.networks, vec![first.clone()]);
+        assert_eq!(after_attach.resource_version.get(), 2);
+
+        // Multiple NICs on the same network are allowed: uniqueness is by
+        // attachment_id only.
+        service
+            .submit(submission(
+                MutationCommand::AttachNetwork {
+                    vm_id: vm_id.clone(),
+                    attachment: second_same_network.clone(),
+                },
+                "op-2b",
+                "attach-second-same-network",
+                2,
+            ))
+            .unwrap();
+        let after_second = service.vm(&vm_id).unwrap();
+        assert_eq!(
+            after_second.networks,
+            vec![first.clone(), second_same_network]
+        );
+        assert_eq!(after_second.resource_version.get(), 3);
+
+        // Idempotent replay of the same attachment advances the version.
+        service
+            .submit(submission(
+                MutationCommand::AttachNetwork {
+                    vm_id: vm_id.clone(),
+                    attachment: first.clone(),
+                },
+                "op-3",
+                "attach-again",
+                3,
+            ))
+            .unwrap();
+        let after_retry = service.vm(&vm_id).unwrap();
+        assert_eq!(after_retry.networks.len(), 2);
+        assert_eq!(after_retry.resource_version.get(), 4);
+
+        // A conflicting attachment under the same id is refused.
         let err = service
-            .submit(submission(detach_cmd, "op-3", "detach", 1))
+            .submit(submission(
+                MutationCommand::AttachNetwork {
+                    vm_id: vm_id.clone(),
+                    attachment: nic("nic-1", "network-other"),
+                },
+                "op-3b",
+                "attach-conflicting-spec",
+                4,
+            ))
             .unwrap_err();
-        assert!(err.to_string().contains("unsupported for Core M1"));
+        assert!(matches!(err, OperationServiceError::Invalid(_)), "{err:?}");
+        assert!(err.to_string().contains("is already attached"), "{err}");
+
+        // Invalid attachment and stale CAS conflict are rejected before
+        // journaling.
+        let err = service
+            .submit(submission(
+                MutationCommand::AttachNetwork {
+                    vm_id: vm_id.clone(),
+                    attachment: nic("nic-invalid", "../network"),
+                },
+                "op-3c",
+                "attach-invalid",
+                4,
+            ))
+            .unwrap_err();
+        assert!(matches!(err, OperationServiceError::Invalid(_)), "{err:?}");
+        let err = service
+            .submit(submission(
+                MutationCommand::AttachNetwork {
+                    vm_id: vm_id.clone(),
+                    attachment: nic("nic-cas", "network-1"),
+                },
+                "op-3d",
+                "attach-stale-cas",
+                2,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OperationServiceError::Store(StoreError::StaleVersion { .. })
+            ),
+            "{err:?}"
+        );
+
+        // Replace changes only the target NIC and keeps other NICs intact.
+        let replacement = cellhv_core_types::NetworkAttachmentRef {
+            mac_address: Some("02:00:00:00:00:01".to_owned()),
+            ..nic("nic-1", "network-2")
+        };
+        let accepted = service
+            .submit(submission(
+                MutationCommand::ReplaceNetworkAttachment {
+                    vm_id: vm_id.clone(),
+                    attachment_id: "nic-1".to_owned(),
+                    attachment: replacement.clone(),
+                },
+                "op-4",
+                "replace",
+                4,
+            ))
+            .unwrap();
+        assert_eq!(
+            accepted.operation.kind,
+            OperationKind::ReplaceNetworkAttachment
+        );
+        let after_replace = service.vm(&vm_id).unwrap();
+        assert_eq!(after_replace.networks.len(), 2);
+        assert!(after_replace.networks.contains(&replacement));
+        assert_eq!(
+            after_replace
+                .networks
+                .iter()
+                .find(|item| item.attachment_id == "nic-2")
+                .map(|item| item.network_ref.as_str()),
+            Some("network-1")
+        );
+        assert_eq!(after_replace.resource_version.get(), 5);
+
+        // Same-attachment replace replay is idempotent and advances version.
+        service
+            .submit(submission(
+                MutationCommand::ReplaceNetworkAttachment {
+                    vm_id: vm_id.clone(),
+                    attachment_id: "nic-1".to_owned(),
+                    attachment: replacement.clone(),
+                },
+                "op-4b",
+                "replace-again",
+                5,
+            ))
+            .unwrap();
+        assert_eq!(service.vm(&vm_id).unwrap().resource_version.get(), 6);
+
+        // Missing target replace is invalid.
+        let err = service
+            .submit(submission(
+                MutationCommand::ReplaceNetworkAttachment {
+                    vm_id: vm_id.clone(),
+                    attachment_id: "nic-missing".to_owned(),
+                    attachment: nic("nic-missing", "network-2"),
+                },
+                "op-4c",
+                "replace-missing",
+                6,
+            ))
+            .unwrap_err();
+        assert!(matches!(err, OperationServiceError::Invalid(_)), "{err:?}");
+
+        // Mismatched attachment id is explicitly rejected.
+        let err = service
+            .submit(submission(
+                MutationCommand::ReplaceNetworkAttachment {
+                    vm_id: vm_id.clone(),
+                    attachment_id: "nic-1".to_owned(),
+                    attachment: nic("nic-other", "network-2"),
+                },
+                "op-4d",
+                "replace-mismatched-id",
+                6,
+            ))
+            .unwrap_err();
+        assert!(matches!(err, OperationServiceError::Invalid(_)), "{err:?}");
+
+        // Detach validates attachment_id at the Core boundary: empty,
+        // path-unsafe, and colon-containing ids are rejected before
+        // journaling or changing desired state.
+        for (operation_id, attachment_id) in [
+            ("op-4e", ""),
+            ("op-4f", "../escape"),
+            ("op-4g", "nic:colon"),
+        ] {
+            let err = service
+                .submit(submission(
+                    MutationCommand::DetachNetwork {
+                        vm_id: vm_id.clone(),
+                        attachment_id: attachment_id.to_owned(),
+                    },
+                    operation_id,
+                    "detach-invalid-id",
+                    6,
+                ))
+                .unwrap_err();
+            assert!(
+                matches!(err, OperationServiceError::Invalid(_)),
+                "detach {attachment_id:?} must fail typed Invalid, got {err:?}"
+            );
+            assert_eq!(
+                service.vm(&vm_id).unwrap().resource_version.get(),
+                6,
+                "refused detach {attachment_id:?} must not advance the version"
+            );
+        }
+
+        // Detach of a missing attachment converges idempotently.
+        service
+            .submit(submission(
+                MutationCommand::DetachNetwork {
+                    vm_id: vm_id.clone(),
+                    attachment_id: "nic-missing".to_owned(),
+                },
+                "op-5",
+                "detach-missing",
+                6,
+            ))
+            .unwrap();
+        assert_eq!(service.vm(&vm_id).unwrap().resource_version.get(), 7);
+
+        // Detach removes the target attachment.
+        service
+            .submit(submission(
+                MutationCommand::DetachNetwork {
+                    vm_id: vm_id.clone(),
+                    attachment_id: "nic-2".to_owned(),
+                },
+                "op-6",
+                "detach",
+                7,
+            ))
+            .unwrap();
+        let after_detach = service.vm(&vm_id).unwrap();
+        assert_eq!(after_detach.networks, vec![replacement]);
+        assert_eq!(after_detach.resource_version.get(), 8);
     }
 
     #[test]

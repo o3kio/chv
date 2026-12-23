@@ -4148,12 +4148,24 @@ async fn await_core_topology_outcome(
                         _ => "INTERNAL",
                     })
                     .to_string();
+                let reason = entry
+                    .error
+                    .as_ref()
+                    .and_then(|error| error.get("reason"))
+                    .and_then(|reason| reason.as_str())
+                    .filter(|reason| !reason.trim().is_empty());
+                let human_summary = match reason {
+                    Some(reason) => format!(
+                        "core operation {operation_id} terminally {status_word} ({code}): {reason}"
+                    ),
+                    None => {
+                        format!("core operation {operation_id} terminally {status_word} ({code})")
+                    }
+                };
                 return Ok(CoreTopologyOutcome {
                     status: status_word.to_string(),
-                    error_code: code.clone(),
-                    human_summary: format!(
-                        "core operation {operation_id} terminally {status_word} ({code})"
-                    ),
+                    error_code: code,
+                    human_summary,
                 });
             }
             OperationStatus::Accepted | OperationStatus::Running => {}
@@ -4687,11 +4699,12 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                         &nic.network_id,
                         &nic.mac_address,
                         &nic.ip_address,
+                        "",
                         Some(op_id),
                     )
                     .await;
-                let (_ns, tap_handle) = match nic_result {
-                    Ok(attached) => attached,
+                let tap_handle = match nic_result {
+                    Ok(attached) => attached.tap_handle,
                     Err(e) => {
                         prepared
                             .unwind(UnwindContext {
@@ -8040,6 +8053,201 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "network interface added".to_string(),
+                receiver_url: String::new(),
+            }),
+        }))
+    }
+
+    async fn attach_network(
+        &self,
+        req: Request<proto::AttachNetworkRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "attach_network")
+            .await?;
+        let inner = req.into_inner();
+        let Some(ref authority) = self.core_authority else {
+            return Err(Status::unimplemented(
+                "attach_network requires core-managed mode",
+            ));
+        };
+        let meta = inner
+            .meta
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        let proto_attachment = inner
+            .attachment
+            .clone()
+            .ok_or_else(|| Status::invalid_argument("missing attachment"))?;
+        let attachment =
+            crate::legacy_core_adapter::network_attachment_from_proto(proto_attachment)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
+            operation_id: meta.operation_id.clone(),
+            requested_by: meta.requested_by.clone(),
+            target_node_id: meta.target_node_id.clone(),
+            desired_state_version: meta.desired_state_version.clone(),
+            request_unix_ms: meta.request_unix_ms,
+        };
+        let vm_id = cellhv_core_types::VmId::new(&inner.vm_id)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let expected_version = legacy_expected_core_version(
+            authority,
+            &meta.target_node_id,
+            &vm_id,
+            &meta.operation_id,
+        )
+        .await?;
+        let intent = crate::legacy_core_adapter::adapt_legacy_vm_mutation(
+            &legacy_meta,
+            &meta.target_node_id,
+            crate::legacy_core_adapter::LegacyVmMutation::AttachNetwork {
+                vm_id: inner.vm_id.clone(),
+                attachment,
+            },
+            expected_version,
+        )
+        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let core_operation_id = intent.submission.operation_id.clone();
+        authority
+            .submit(intent.submission)
+            .await
+            .map_err(map_authority_error)?;
+        let outcome = await_core_topology_outcome(authority, &core_operation_id).await?;
+        Ok(Response::new(proto::AckResponse {
+            result: Some(proto::ResultMeta {
+                operation_id: meta.operation_id.clone(),
+                status: outcome.status,
+                node_observed_generation: self.cache.lock().await.observed_generation.clone(),
+                error_code: outcome.error_code,
+                human_summary: outcome.human_summary,
+                receiver_url: String::new(),
+            }),
+        }))
+    }
+
+    async fn detach_network(
+        &self,
+        req: Request<proto::DetachNetworkRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "detach_network")
+            .await?;
+        let inner = req.into_inner();
+        let Some(ref authority) = self.core_authority else {
+            return Err(Status::unimplemented(
+                "detach_network requires core-managed mode",
+            ));
+        };
+        let meta = inner
+            .meta
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
+            operation_id: meta.operation_id.clone(),
+            requested_by: meta.requested_by.clone(),
+            target_node_id: meta.target_node_id.clone(),
+            desired_state_version: meta.desired_state_version.clone(),
+            request_unix_ms: meta.request_unix_ms,
+        };
+        let vm_id = cellhv_core_types::VmId::new(&inner.vm_id)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let expected_version = legacy_expected_core_version(
+            authority,
+            &meta.target_node_id,
+            &vm_id,
+            &meta.operation_id,
+        )
+        .await?;
+        let intent = crate::legacy_core_adapter::adapt_legacy_vm_mutation(
+            &legacy_meta,
+            &meta.target_node_id,
+            crate::legacy_core_adapter::LegacyVmMutation::DetachNetwork {
+                vm_id: inner.vm_id.clone(),
+                attachment_id: inner.attachment_id.clone(),
+            },
+            expected_version,
+        )
+        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let core_operation_id = intent.submission.operation_id.clone();
+        authority
+            .submit(intent.submission)
+            .await
+            .map_err(map_authority_error)?;
+        let outcome = await_core_topology_outcome(authority, &core_operation_id).await?;
+        Ok(Response::new(proto::AckResponse {
+            result: Some(proto::ResultMeta {
+                operation_id: meta.operation_id.clone(),
+                status: outcome.status,
+                node_observed_generation: self.cache.lock().await.observed_generation.clone(),
+                error_code: outcome.error_code,
+                human_summary: outcome.human_summary,
+                receiver_url: String::new(),
+            }),
+        }))
+    }
+
+    async fn replace_network_attachment(
+        &self,
+        req: Request<proto::ReplaceNetworkAttachmentRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "replace_network_attachment")
+            .await?;
+        let inner = req.into_inner();
+        let Some(ref authority) = self.core_authority else {
+            return Err(Status::unimplemented(
+                "replace_network_attachment requires core-managed mode",
+            ));
+        };
+        let meta = inner
+            .meta
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        let proto_attachment = inner
+            .attachment
+            .clone()
+            .ok_or_else(|| Status::invalid_argument("missing attachment"))?;
+        let attachment =
+            crate::legacy_core_adapter::network_attachment_from_proto(proto_attachment)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
+            operation_id: meta.operation_id.clone(),
+            requested_by: meta.requested_by.clone(),
+            target_node_id: meta.target_node_id.clone(),
+            desired_state_version: meta.desired_state_version.clone(),
+            request_unix_ms: meta.request_unix_ms,
+        };
+        let vm_id = cellhv_core_types::VmId::new(&inner.vm_id)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let expected_version = legacy_expected_core_version(
+            authority,
+            &meta.target_node_id,
+            &vm_id,
+            &meta.operation_id,
+        )
+        .await?;
+        let intent = crate::legacy_core_adapter::adapt_legacy_vm_mutation(
+            &legacy_meta,
+            &meta.target_node_id,
+            crate::legacy_core_adapter::LegacyVmMutation::ReplaceNetworkAttachment {
+                vm_id: inner.vm_id.clone(),
+                attachment_id: inner.attachment_id.clone(),
+                attachment,
+            },
+            expected_version,
+        )
+        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let core_operation_id = intent.submission.operation_id.clone();
+        authority
+            .submit(intent.submission)
+            .await
+            .map_err(map_authority_error)?;
+        let outcome = await_core_topology_outcome(authority, &core_operation_id).await?;
+        Ok(Response::new(proto::AckResponse {
+            result: Some(proto::ResultMeta {
+                operation_id: meta.operation_id.clone(),
+                status: outcome.status,
+                node_observed_generation: self.cache.lock().await.observed_generation.clone(),
+                error_code: outcome.error_code,
+                human_summary: outcome.human_summary,
                 receiver_url: String::new(),
             }),
         }))
@@ -13715,6 +13923,7 @@ mod tests {
                         }),
                         namespace_handle: String::new(),
                         tap_handle: String::new(),
+                        tap_created: false,
                     },
                 ));
             }
@@ -13732,6 +13941,7 @@ mod tests {
                     }),
                     namespace_handle: format!("ns-{network_id}"),
                     tap_handle: format!("tap-{network_id}"),
+                    tap_created: true,
                 },
             ))
         }
@@ -21275,9 +21485,10 @@ mod tests {
         SnapshotVm => ("snapshot_vm", "E04", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
         RestoreSnapshot => ("restore_snapshot", "4", "grpc-lifecycle", CoreRouted, "core-routed for the narrow stopped-VM artifact slice (row 4); unqualified cases fail closed before side effects; legacy handler retained", CORE_ROUTED_EVIDENCE),
 
-        // Core executor network attachment commands (no gRPC RPC exists).
-        AttachNetworkCommand => ("AttachNetwork", "8", "core-executor", CoreExecutorUnsupported, "no gRPC RPC; Core executor returns Unsupported; no cache/projection side effect", "row_8_network_attachment_commands_return_unsupported"),
-        DetachNetworkCommand => ("DetachNetwork", "8", "core-executor", CoreExecutorUnsupported, "no gRPC RPC; Core executor returns Unsupported; no cache/projection side effect", "row_8_network_attachment_commands_return_unsupported"),
+        // B1 (#1201): Core-routed stopped-VM network attachment operations.
+        AttachNetwork => ("attach_network", "8", "grpc-lifecycle", CoreRouted, "core-routed in core-managed: journaled AttachNetwork executed only for a stopped VM (runtime refuses running with typed Unsupported); legacy AddNet retained", "stopped_vm_network_attach_writes_config_and_nwd_port"),
+        DetachNetwork => ("detach_network", "8", "grpc-lifecycle", CoreRouted, "core-routed in core-managed: journaled DetachNetwork executed only for a stopped VM and idempotent when already detached; legacy RemoveDevice retained", "stopped_vm_network_detach_removes_nwd_port_and_config_idempotently"),
+        ReplaceNetworkAttachment => ("replace_network_attachment", "8", "grpc-lifecycle", CoreRouted, "core-routed in core-managed: atomic journaled ReplaceNetworkAttachment executed only for a stopped VM; legacy path has no replace carrier", "stopped_vm_network_replace_creates_new_port_before_removing_old"),
 
         // Shared carve-outs, inverse gate, observation surface, and control-plane-only action.
         ApplyNetworkPolicy => ("apply_network_policy", "8", "grpc-lifecycle", SharedCarveOut, "accepted in core-managed as shared firewall-policy carrier (#355 M2.2b carve-out); retain", "apply_network_policy_accepted_in_core_managed_mode"),
@@ -21353,6 +21564,16 @@ mod tests {
                 Self::AddDisk => lifecycle!(add_disk, proto::AddDiskRequest),
                 Self::RemoveDevice => lifecycle!(remove_device, proto::RemoveDeviceRequest),
                 Self::AddNet => lifecycle!(add_net, proto::AddNetRequest),
+                Self::AttachNetwork => {
+                    lifecycle!(attach_network, proto::AttachNetworkRequest)
+                }
+                Self::DetachNetwork => {
+                    lifecycle!(detach_network, proto::DetachNetworkRequest)
+                }
+                Self::ReplaceNetworkAttachment => lifecycle!(
+                    replace_network_attachment,
+                    proto::ReplaceNetworkAttachmentRequest
+                ),
                 Self::ResizeDisk => lifecycle!(resize_disk, proto::ResizeDiskRequest),
                 Self::CoredumpVm => lifecycle!(coredump_vm, proto::CoredumpVmRequest),
                 Self::StartNetwork => lifecycle!(start_network, proto::StartNetworkRequest),
@@ -21441,9 +21662,6 @@ mod tests {
                     .map(|_| ())
                 }
                 Self::RemoveNode => lifecycle!(remove_node, proto::RemoveNodeRequest),
-                Self::AttachNetworkCommand | Self::DetachNetworkCommand => {
-                    unreachable!("Core executor commands have no gRPC RPC; see the runtime test")
-                }
             }
         }
     }
@@ -21610,14 +21828,14 @@ mod tests {
                 .count()
         };
         assert_eq!(count(EffectorClass::FailClosedLegacyOnly), 14);
-        assert_eq!(count(EffectorClass::CoreRouted), 22);
-        assert_eq!(count(EffectorClass::CoreExecutorUnsupported), 2);
+        assert_eq!(count(EffectorClass::CoreRouted), 25);
+        assert_eq!(count(EffectorClass::CoreExecutorUnsupported), 0);
         assert_eq!(count(EffectorClass::SharedCarveOut), 7);
         assert_eq!(count(EffectorClass::CoreOnlyInverseGate), 1);
         assert_eq!(count(EffectorClass::ObservationSurface), 1);
         assert_eq!(count(EffectorClass::ControlPlaneOnly), 1);
-        assert_eq!(Row89Effector::ALL.len(), 48);
-        assert_eq!(table_grpc_names.len(), 46);
+        assert_eq!(Row89Effector::ALL.len(), 49);
+        assert_eq!(table_grpc_names.len(), 49);
 
         let out_of_scope: std::collections::BTreeSet<&str> = OUT_OF_SCOPE_AGENT_RPCS
             .iter()
@@ -21971,7 +22189,7 @@ mod tests {
                 effector.name()
             );
         }
-        assert_eq!(checked, 22, "all Core-routed handlers must be exercised");
+        assert_eq!(checked, 25, "all Core-routed handlers must be exercised");
     }
 
     /// Shared carve-out and gate surfaces keep their explicit contracts:

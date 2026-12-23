@@ -676,11 +676,11 @@ fn validate_record_schema(version: u32) -> Result<(), ChvError> {
     Ok(())
 }
 
-/// Validate an id before it becomes a file name. `chv_common::is_safe_id`
+/// Validate an id before it becomes a file name. `chv_common::is_safe_filesystem_id`
 /// already rejects separators/traversal/control characters; also reject the
 /// single-dot component and empty ids.
 pub(crate) fn validate_journal_id(field: &str, id: &str) -> Result<(), ChvError> {
-    if id == "." || id == ".." || !chv_common::is_safe_id(id) {
+    if id == "." || id == ".." || !chv_common::is_safe_filesystem_id(id) {
         return Err(ChvError::InvalidArgument {
             field: field.to_string(),
             reason: format!("'{id}' is not a safe journal id"),

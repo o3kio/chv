@@ -1,20 +1,29 @@
 use crate::audit_coupling::AdoptedAudit;
 use crate::error::ControlPlaneServiceError;
+use crate::network_attachment::{
+    apply_durable_network_attachment_fields, core_validation_error, decode_correlation,
+    encode_correlation, ensure_network_attachment_addressing_unique,
+    fill_missing_network_attachment_addressing, load_live_network_attachment_fields,
+    network_attachment_from_proto, nic_row_from_attachment, normalize_optional_string,
+    NetworkAttachmentCorrelation, NETWORK_ATTACHMENT_STOPPED_MESSAGE,
+};
 use crate::node_endpoint::resolve_node_endpoint;
 use async_trait::async_trait;
+use cellhv_core_types::NetworkAttachmentRef;
 use chv_config::AgentTransportConfig;
 use chv_controlplane_store::{
     destroy_lease_gate, snapshot_name_from_correlation, AttachPlacementGuard,
     AutoOperationCreateInput, AutoOperationKey, DesiredStateRepository, DestroyLeaseClearance,
-    DestroyLeaseRow, EventAppendInput, EventRepository, NetworkStatusPatchInput,
-    NodeDrainIntentInput, NodeLifecycleRow, NodeRemovalInput, NodeRepository,
-    NodeSchedulingPatchInput, NodeStatePatchInput, NodeWorkloadRow, OperationCreateInput,
-    OperationRepository, OperationStatusUpdateInput, ReclaimCloneTarget, ReclaimCloneTargetOutcome,
-    RestoreSnapshotReplayRecord, RestoreVolumeReplayRecord, SnapshotDeleteReplayRecord,
-    SnapshotIntentClear, TerminalStatusGuard, VmDesiredStateInput, VmPowerStatePatchInput,
-    VmResourcesPatchInput, VmTeardownOperation, VolumeAttachmentPatchInput, VolumeLeaseRepository,
-    VolumePlacementGuard, VolumeResizePatchInput, AUTHORITY_MODE_CORE_MANAGED,
-    AUTHORITY_MODE_LEGACY, DESIRED_GENERATION_AUTO, VOLUME_COPY_AUTHORITY_PREFIX,
+    DestroyLeaseRow, EventAppendInput, EventRepository, NetworkAttachmentRevert,
+    NetworkStatusPatchInput, NodeDrainIntentInput, NodeLifecycleRow, NodeRemovalInput,
+    NodeRepository, NodeSchedulingPatchInput, NodeStatePatchInput, NodeWorkloadRow,
+    OperationCreateInput, OperationRepository, OperationStatusUpdateInput, ReclaimCloneTarget,
+    ReclaimCloneTargetOutcome, RestoreSnapshotReplayRecord, RestoreVolumeReplayRecord,
+    SnapshotDeleteReplayRecord, SnapshotIntentClear, TerminalStatusGuard, VmDesiredStateInput,
+    VmPowerStatePatchInput, VmResourcesPatchInput, VmTeardownOperation, VolumeAttachmentPatchInput,
+    VolumeLeaseRepository, VolumePlacementGuard, VolumeResizePatchInput,
+    AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_LEGACY, DESIRED_GENERATION_AUTO,
+    VOLUME_COPY_AUTHORITY_PREFIX,
 };
 use chv_controlplane_types::domain::{
     EventSeverity, EventType, Generation, NodeId, NodeState, OperationId, OperationStatus,
@@ -37,17 +46,11 @@ fn require_strict_safe_restore_id(
     value: &str,
     field: &str,
 ) -> Result<(), ControlPlaneServiceError> {
-    let safe = !value.is_empty()
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        && !value.contains("..");
-    if !safe {
-        return Err(ControlPlaneServiceError::InvalidArgument(format!(
-            "{field} must be a safe ASCII identifier (letters, digits, '.', '_', '-'; no '..')"
-        )));
-    }
-    Ok(())
+    chv_common::validate_safe_id(value).map_err(|reason| {
+        ControlPlaneServiceError::InvalidArgument(format!(
+            "{field} must be a safe ASCII identifier (letters, digits, '.', '_', '-'; max 128 characters; no '.', '..', or ':'): {reason}"
+        ))
+    })
 }
 
 fn validate_restore_snapshot_path(snapshot_path: &str) -> Result<(), ControlPlaneServiceError> {
@@ -368,6 +371,26 @@ pub trait LifecycleService: Send + Sync {
     async fn add_net(
         &self,
         request: proto::AddNetRequest,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
+
+    /// B1 (#1201): explicit stopped-VM network attachment operations. These
+    /// require exact `core-managed` authority and a durably stopped VM.
+    async fn attach_network(
+        &self,
+        request: proto::AttachNetworkRequest,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
+
+    async fn detach_network(
+        &self,
+        request: proto::DetachNetworkRequest,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
+
+    async fn replace_network_attachment(
+        &self,
+        request: proto::ReplaceNetworkAttachmentRequest,
         audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
@@ -727,6 +750,17 @@ enum RestoreSnapshotAuthority {
     CoreManaged,
 }
 
+/// B1 (#1201): durable authority class selected for explicit network
+/// attachment operations. Exactly `legacy` is refused for the explicit RPCs
+/// with the typed core-managed-mode Unsupported; exactly `core-managed`
+/// admits the stopped-VM operation. Missing/NULL/`core-native`/unknown modes
+/// fail closed with `FailedPrecondition`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NetworkAttachmentAuthority {
+    Legacy,
+    CoreManaged,
+}
+
 /// Row 4: validated durable plan for a Core-managed VM snapshot restore.
 #[derive(Debug, Clone)]
 struct CoreRestoreSnapshotPlan {
@@ -1036,6 +1070,42 @@ impl LifecycleServiceImplementation {
                 node_observed_generation: "".into(),
                 error_code: "".into(),
                 human_summary: summary.into(),
+                receiver_url: String::new(),
+            }),
+        }
+    }
+
+    /// Truthful replay acknowledgement for a network operation already
+    /// recorded with a terminal non-success status. The `ResultMeta.status`
+    /// and `error_code` carry the recorded outcome rather than `"OK"`, and the
+    /// summary never claims the mutation was accepted or applied.
+    fn recorded_terminal_failure_ack(
+        operation_id: &OperationId,
+        operation_type: &str,
+        status: &str,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+    ) -> proto::AckResponse {
+        let code = error_code.unwrap_or("").trim();
+        let reason = error_message.unwrap_or("").trim();
+        let mut summary = format!(
+            "replayed {operation_type} operation {operation_id} already reached terminal status \
+             {status}"
+        );
+        if !code.is_empty() {
+            summary.push_str(&format!(" ({code})"));
+        }
+        if !reason.is_empty() {
+            summary.push_str(&format!(": {reason}"));
+        }
+        summary.push_str("; desired state was not reapplied");
+        proto::AckResponse {
+            result: Some(proto::ResultMeta {
+                operation_id: operation_id.to_string(),
+                status: status.to_string(),
+                node_observed_generation: "".into(),
+                error_code: code.to_string(),
+                human_summary: summary,
                 receiver_url: String::new(),
             }),
         }
@@ -2199,6 +2269,505 @@ impl LifecycleServiceImplementation {
             }
         };
         Ok((authority, node_id))
+    }
+
+    /// B1 (#1201): resolve the VM's durable node and authority for explicit
+    /// network attachment operations. Mirrors `resolve_restore_snapshot_authority`:
+    /// the durable VM placement decides authority and dispatch target.
+    /// Missing VM row is `InvalidArgument`; missing/invalid node and
+    /// missing/NULL/unknown authority are `FailedPrecondition`.
+    async fn resolve_network_attachment_authority(
+        &self,
+        vm_id: &ResourceId,
+    ) -> Result<(NetworkAttachmentAuthority, NodeId), ControlPlaneServiceError> {
+        let vm_node: Option<Option<String>> = sqlx::query_scalar(
+            r#"
+            SELECT COALESCE(vds.target_node_id, v.node_id)
+            FROM live_vms v
+            LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+            WHERE v.vm_id = ?
+            "#,
+        )
+        .bind(vm_id.as_str())
+        .fetch_optional(self.desired_state_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to resolve placement for vm {vm_id}: {e}"
+            ))
+        })?;
+        let Some(vm_node) = vm_node else {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "vm network attachment requires a durable vm record for {vm_id}"
+            )));
+        };
+        let node_id = vm_node
+            .as_deref()
+            .filter(|node| !node.trim().is_empty())
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "vm {vm_id} has no owning node; network attachment authority cannot be proven"
+                ))
+            })
+            .and_then(|node| {
+                NodeId::new(node).map_err(|_| {
+                    ControlPlaneServiceError::FailedPrecondition(format!(
+                        "vm {vm_id} has an invalid owning node id '{node}'"
+                    ))
+                })
+            })?;
+        let mode = self.node_repo.get_authority_mode(&node_id).await?;
+        let authority = match mode.as_deref() {
+            Some(AUTHORITY_MODE_LEGACY) => NetworkAttachmentAuthority::Legacy,
+            Some(AUTHORITY_MODE_CORE_MANAGED) => NetworkAttachmentAuthority::CoreManaged,
+            other => {
+                return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                    "vm network attachment on node {node_id} requires an explicit 'legacy' or \
+                     'core-managed' authority, found {}",
+                    other.unwrap_or("<missing>")
+                )));
+            }
+        };
+        Ok((authority, node_id))
+    }
+
+    /// B1 (#1201): strict stopped-VM admission. Both durable desired state
+    /// and a durable observation must exist and prove the VM quiescent.
+    /// Admission follows the shared BFF power-state precedence: authority
+    /// `runtime_status` trimmed to `Failed`/`Pending` fails closed before any
+    /// explicit observed power; otherwise an explicit observed power state
+    /// (trimmed; empty or case-insensitive `unknown` is absent) overrides the
+    /// legacy `runtime_status`. Desired `Stopped`/`Created` and observed
+    /// `Stopped`/`Created`/`Shutdown` are eligible; any missing, Failed/Pending,
+    /// running, or unrecognized state fails closed with the exact
+    /// operator-facing Unsupported message.
+    async fn ensure_vm_stopped_for_network_attachment(
+        &self,
+        vm_id: &ResourceId,
+    ) -> Result<(), ControlPlaneServiceError> {
+        type StoppedStateRow = (Option<String>, String, Option<String>);
+        let state: Option<StoppedStateRow> = sqlx::query_as(
+            r#"
+            SELECT vds.desired_power_state, vos.runtime_status, vos.observed_power_state
+            FROM live_vms v
+            JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+            JOIN vm_observed_state vos ON vos.vm_id = v.vm_id
+            WHERE v.vm_id = ?
+            "#,
+        )
+        .bind(vm_id.as_str())
+        .fetch_optional(self.desired_state_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to read network attachment power state for vm {vm_id}: {e}"
+            ))
+        })?;
+        let Some((desired_power_state, runtime_status, observed_power_state)) = state else {
+            tracing::debug!(
+                vm_id = %vm_id,
+                "network attachment refused: durable desired/observed VM state is missing"
+            );
+            return Err(ControlPlaneServiceError::Unsupported(
+                NETWORK_ATTACHMENT_STOPPED_MESSAGE.to_string(),
+            ));
+        };
+        let runtime = runtime_status.trim();
+        if matches!(runtime, "Failed" | "Pending") {
+            tracing::debug!(
+                vm_id = %vm_id,
+                desired_power_state = ?desired_power_state,
+                runtime_status = %runtime_status,
+                observed_power_state = ?observed_power_state,
+                "network attachment refused: authority runtime status is Failed/Pending"
+            );
+            return Err(ControlPlaneServiceError::Unsupported(
+                NETWORK_ATTACHMENT_STOPPED_MESSAGE.to_string(),
+            ));
+        }
+        let explicit_observed = observed_power_state
+            .as_deref()
+            .map(str::trim)
+            .filter(|state| !state.is_empty() && !state.eq_ignore_ascii_case("unknown"));
+        let observed = match explicit_observed {
+            Some(state) => Some(state),
+            None => (!runtime.is_empty()).then_some(runtime),
+        };
+        let desired_stopped = desired_power_state
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|state| matches!(state, "Stopped" | "Created"));
+        let observed_stopped =
+            observed.is_some_and(|state| matches!(state, "Stopped" | "Created" | "Shutdown"));
+        if !desired_stopped || !observed_stopped {
+            tracing::debug!(
+                vm_id = %vm_id,
+                desired_power_state = ?desired_power_state,
+                runtime_status = %runtime_status,
+                observed_power_state = ?observed_power_state,
+                "network attachment refused: VM is not durably stopped"
+            );
+            return Err(ControlPlaneServiceError::Unsupported(
+                NETWORK_ATTACHMENT_STOPPED_MESSAGE.to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// B1 (#1201): preserve the legacy undispatchable ordering (request-node
+    /// admission, then desired-state-version validation) and report whether
+    /// the request or durable effective node is exact `core-managed`.
+    async fn core_managed_network_route_requested(
+        &self,
+        operation: &str,
+        node_id: &NodeId,
+        effective_node_id: Option<&str>,
+        meta: &proto::RequestMeta,
+    ) -> Result<bool, ControlPlaneServiceError> {
+        self.require_node_admits_operation(operation, node_id)
+            .await?;
+        if meta.desired_state_version != DESIRED_GENERATION_AUTO {
+            Self::desired_generation_from_meta(meta)?;
+        }
+        let mut candidates = vec![node_id.clone()];
+        if let Some(effective_node_id) = effective_node_id {
+            if effective_node_id != node_id.as_str() {
+                let effective = NodeId::new(effective_node_id).map_err(|e| {
+                    ControlPlaneServiceError::Internal(format!(
+                        "invalid durable dispatch node id '{effective_node_id}': {e}"
+                    ))
+                })?;
+                candidates.push(effective);
+            }
+        }
+        for candidate in candidates {
+            if self
+                .node_repo
+                .get_authority_mode(&candidate)
+                .await?
+                .as_deref()
+                == Some(AUTHORITY_MODE_CORE_MANAGED)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn prepare_attach_network_plan(
+        &self,
+        vm_id: &ResourceId,
+        mut attachment: NetworkAttachmentRef,
+    ) -> Result<NetworkAttachmentCorrelation, ControlPlaneServiceError> {
+        let fields = load_live_network_attachment_fields(
+            self.desired_state_repo.pool(),
+            &attachment.network_ref,
+        )
+        .await?;
+        apply_durable_network_attachment_fields(&mut attachment, &fields)?;
+        fill_missing_network_attachment_addressing(&mut attachment, &fields, vm_id.as_str())?;
+        let expected = nic_row_from_attachment(vm_id.as_str(), &attachment);
+        let existing = self
+            .desired_state_repo
+            .get_vm_nic(vm_id, &expected.nic_id)
+            .await?;
+        if let Some(existing_row) = existing.as_ref() {
+            if *existing_row != expected {
+                return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                    "network attachment '{}' is already attached to vm {} with a different \
+                     configuration",
+                    expected.nic_id, vm_id
+                )));
+            }
+        } else {
+            let siblings = self.desired_state_repo.list_vm_nics(vm_id).await?;
+            ensure_network_attachment_addressing_unique(&attachment, &siblings)?;
+        }
+        let revert = NetworkAttachmentRevert {
+            vm_id: vm_id.as_str().to_string(),
+            nic_id: expected.nic_id.clone(),
+            prior: existing,
+            expected: Some(expected),
+        };
+        Ok(NetworkAttachmentCorrelation {
+            attachment_id: attachment.attachment_id.clone(),
+            attachment: Some(attachment),
+            revert,
+        })
+    }
+
+    async fn prepare_detach_network_plan(
+        &self,
+        vm_id: &ResourceId,
+        attachment_id: &str,
+    ) -> Result<NetworkAttachmentCorrelation, ControlPlaneServiceError> {
+        let attachment_id = attachment_id.trim().to_string();
+        cellhv_core_types::require_safe_network_attachment_id(
+            &attachment_id,
+            "network.attachment_id",
+        )
+        .map_err(core_validation_error)?;
+        let existing = self
+            .desired_state_repo
+            .get_vm_nic(vm_id, &attachment_id)
+            .await?;
+        let revert = NetworkAttachmentRevert {
+            vm_id: vm_id.as_str().to_string(),
+            nic_id: attachment_id.clone(),
+            prior: existing,
+            expected: None,
+        };
+        Ok(NetworkAttachmentCorrelation {
+            attachment_id,
+            attachment: None,
+            revert,
+        })
+    }
+
+    async fn prepare_replace_network_attachment_plan(
+        &self,
+        vm_id: &ResourceId,
+        attachment_id: &str,
+        mut attachment: NetworkAttachmentRef,
+    ) -> Result<NetworkAttachmentCorrelation, ControlPlaneServiceError> {
+        let attachment_id = attachment_id.trim().to_string();
+        if attachment.attachment_id != attachment_id {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "replacement attachment_id '{}' must equal replaced attachment_id '{}'",
+                attachment.attachment_id, attachment_id
+            )));
+        }
+        let fields = load_live_network_attachment_fields(
+            self.desired_state_repo.pool(),
+            &attachment.network_ref,
+        )
+        .await?;
+        apply_durable_network_attachment_fields(&mut attachment, &fields)?;
+        let existing = self
+            .desired_state_repo
+            .get_vm_nic(vm_id, &attachment_id)
+            .await?
+            .ok_or_else(|| {
+                ControlPlaneServiceError::InvalidArgument(format!(
+                    "network attachment {attachment_id} is not attached to vm {vm_id}"
+                ))
+            })?;
+        if attachment.mac_address.is_none() {
+            if let Some(existing_mac) = existing
+                .mac_address
+                .as_deref()
+                .map(str::trim)
+                .filter(|mac| !mac.is_empty())
+            {
+                attachment.mac_address = Some(
+                    cellhv_core_types::canonical_mac_address(existing_mac, "network.mac_address")
+                        .map_err(core_validation_error)?,
+                );
+            }
+        }
+        if attachment.addressing.is_none()
+            && existing.network_id == attachment.network_ref
+            && existing
+                .ip_address
+                .as_deref()
+                .is_some_and(|ip| !ip.trim().is_empty())
+        {
+            attachment.addressing = Some(cellhv_core_types::NicAddressing {
+                ip_address: existing
+                    .ip_address
+                    .clone()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+                cidr: fields.cidr.clone(),
+                gateway: if fields.gateway.is_empty() {
+                    chv_common::default_gateway_for_cidr(&fields.cidr).map_err(|reason| {
+                        ControlPlaneServiceError::InvalidArgument(format!(
+                            "network '{}' cannot derive a default gateway: {reason}",
+                            fields.network_id
+                        ))
+                    })?
+                } else {
+                    fields.gateway.clone()
+                },
+            });
+        }
+        fill_missing_network_attachment_addressing(&mut attachment, &fields, vm_id.as_str())?;
+        let expected = nic_row_from_attachment(vm_id.as_str(), &attachment);
+        let siblings = self.desired_state_repo.list_vm_nics(vm_id).await?;
+        ensure_network_attachment_addressing_unique(&attachment, &siblings)?;
+        let revert = NetworkAttachmentRevert {
+            vm_id: vm_id.as_str().to_string(),
+            nic_id: attachment_id.clone(),
+            prior: Some(existing),
+            expected: Some(expected),
+        };
+        Ok(NetworkAttachmentCorrelation {
+            attachment_id,
+            attachment: Some(attachment),
+            revert,
+        })
+    }
+
+    async fn ensure_network_operation_replay_matches(
+        &self,
+        operation_id: &OperationId,
+        operation_type: &str,
+        vm_id: &ResourceId,
+        correlation: &NetworkAttachmentCorrelation,
+    ) -> Result<(), ControlPlaneServiceError> {
+        let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT operation_type, resource_id, correlation_id \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(operation_id.as_str())
+        .fetch_optional(self.operation_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to read replayed {operation_type} operation {operation_id}: {e}"
+            ))
+        })?;
+        let Some((recorded_type, recorded_resource, recorded_correlation)) = row else {
+            return Err(ControlPlaneServiceError::Internal(format!(
+                "replayed {operation_type} operation {operation_id} disappeared from the journal"
+            )));
+        };
+        if recorded_type != operation_type || recorded_resource.as_deref() != Some(vm_id.as_str()) {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {operation_id} already exists for {recorded_type} on resource {}, \
+                 not this {operation_type} on resource {vm_id}",
+                recorded_resource.as_deref().unwrap_or("<none>")
+            )));
+        }
+        let recorded = decode_correlation(recorded_correlation.as_deref()).map_err(|error| {
+            ControlPlaneServiceError::Conflict(format!(
+                "operation {operation_id} has no valid network attachment correlation payload: \
+                 {error}"
+            ))
+        })?;
+        if recorded.attachment_id != correlation.attachment_id
+            || recorded.attachment != correlation.attachment
+        {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {operation_id} already exists with a different network attachment request"
+            )));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn accept_core_network_operation(
+        &self,
+        operation_type: &str,
+        vm_node_id: NodeId,
+        vm_id: &ResourceId,
+        meta: &proto::RequestMeta,
+        correlation: &NetworkAttachmentCorrelation,
+        audit: Option<&AdoptedAudit<'_>>,
+        success_summary: &str,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+        let correlation_json = encode_correlation(correlation)?;
+        let discriminator = if operation_type == "DetachNetwork" {
+            format!("attachment_id={}", correlation.attachment_id)
+        } else {
+            let network_ref = correlation
+                .attachment
+                .as_ref()
+                .map(|attachment| attachment.network_ref.as_str())
+                .unwrap_or("");
+            format!(
+                "attachment_id={}:network={}",
+                correlation.attachment_id, network_ref
+            )
+        };
+        let (operation_id, _, operation_created) = self
+            .create_operation_and_emit_with_correlation_and_dispatch(
+                operation_type,
+                vm_node_id.clone(),
+                ResourceKind::Vm,
+                Some(vm_id.clone()),
+                meta,
+                Some(discriminator),
+                Some(correlation_json),
+                Some(vm_node_id.as_str()),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+        if !operation_created {
+            self.ensure_network_operation_replay_matches(
+                &operation_id,
+                operation_type,
+                vm_id,
+                correlation,
+            )
+            .await?;
+            // M4: a replay must not unconditionally rewrite the optimistic NIC
+            // desired state. A terminal (or already-accepted) operation has
+            // either committed its final state or been reverted by the
+            // orchestrator on failure; only an operation still at its original
+            // `Pending` state (crash between journal insert and intent write)
+            // may safely materialize the intent and accept. Preserve the
+            // authoritative node-removal refusal for replays.
+            let outcome = self
+                .operation_repo
+                .operation_outcome_details(&operation_id)
+                .await?;
+            let Some((status, error_code, error_message)) = outcome else {
+                return Err(ControlPlaneServiceError::Internal(format!(
+                    "replayed {operation_type} operation {operation_id} disappeared from the journal"
+                )));
+            };
+            if status == "Failed" && error_code.as_deref() == Some("NODE_REMOVED") {
+                return Err(Self::node_removed_during_admission());
+            }
+            if status != "Pending" {
+                if matches!(
+                    status.as_str(),
+                    "Succeeded" | "Accepted" | "Running" | "RetryPending" | "AwaitingOperatorInput"
+                ) {
+                    return Ok(Self::ok_ack(&operation_id, success_summary));
+                }
+                // A recorded terminal failure (Failed/Rejected/Cancelled/
+                // Stale/Conflict/other) must not be reported as an accepted
+                // or successful replay. Propagate the recorded status, code,
+                // and reason truthfully without reapplying the intent.
+                return Ok(Self::recorded_terminal_failure_ack(
+                    &operation_id,
+                    operation_type,
+                    &status,
+                    error_code.as_deref(),
+                    error_message.as_deref(),
+                ));
+            }
+        }
+        let expected = correlation.revert.expected.clone();
+        let attachment_id = correlation.attachment_id.clone();
+        let vm_id_for_persist = vm_id.clone();
+        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
+            match expected.as_ref() {
+                Some(row) => {
+                    self.desired_state_repo
+                        .upsert_vm_nic(row, audit.map(AdoptedAudit::insert))
+                        .await
+                }
+                None => self
+                    .desired_state_repo
+                    .delete_vm_nic(
+                        &vm_id_for_persist,
+                        &attachment_id,
+                        audit.map(AdoptedAudit::insert),
+                    )
+                    .await
+                    .map(|_| ()),
+            }
+        })
+        .await?;
+        Ok(Self::ok_ack(&operation_id, success_summary))
     }
 
     /// Row 4: refuse to let an operation accepted under Core authority fall
@@ -8852,28 +9421,57 @@ impl LifecycleService for LifecycleServiceImplementation {
         let node_id = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
         let effective_node_id = self.resolve_undispatchable_effective_node(&vm_id).await?;
-        self.reject_core_managed_undispatchable(
-            "remove_device",
-            &node_id,
-            effective_node_id.as_deref(),
-            &meta,
-        )
-        .await?;
-
-        let (operation_id, _, _) = self
-            .create_operation_and_emit(
-                "RemoveDevice",
-                node_id.clone(),
-                ResourceKind::Vm,
-                Some(vm_id.clone()),
+        let core_managed = self
+            .core_managed_network_route_requested(
+                "remove_device",
+                &node_id,
+                effective_node_id.as_deref(),
                 &meta,
-                Some(format!("device_id={}", request.device_id)),
             )
             .await?;
+        if !core_managed {
+            let (operation_id, _, _) = self
+                .create_operation_and_emit(
+                    "RemoveDevice",
+                    node_id.clone(),
+                    ResourceKind::Vm,
+                    Some(vm_id.clone()),
+                    &meta,
+                    Some(format!("device_id={}", request.device_id)),
+                )
+                .await?;
 
-        self.accept_operation_adopted(&operation_id, audit).await?;
+            self.accept_operation_adopted(&operation_id, audit).await?;
 
-        Ok(Self::ok_ack(&operation_id, "remove device accepted"))
+            return Ok(Self::ok_ack(&operation_id, "remove device accepted"));
+        }
+
+        // B1 (#1201): a core-managed node admits the legacy removal carrier
+        // only for a durably stopped VM and routes it through the explicit
+        // Core DetachNetwork operation (the agent's legacy RemoveDevice stays
+        // unimplemented in core-managed mode).
+        self.ensure_vm_stopped_for_network_attachment(&vm_id)
+            .await?;
+        let (authority, vm_node_id) = self.resolve_network_attachment_authority(&vm_id).await?;
+        if !matches!(authority, NetworkAttachmentAuthority::CoreManaged) {
+            return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                "vm {vm_id} network attachment on node {vm_node_id} requires a 'core-managed' \
+                 authority for core-managed dispatch"
+            )));
+        }
+        let correlation = self
+            .prepare_detach_network_plan(&vm_id, &request.device_id)
+            .await?;
+        self.accept_core_network_operation(
+            "DetachNetwork",
+            vm_node_id,
+            &vm_id,
+            &meta,
+            &correlation,
+            audit,
+            "remove device accepted",
+        )
+        .await
     }
 
     async fn add_net(
@@ -8885,28 +9483,198 @@ impl LifecycleService for LifecycleServiceImplementation {
         let node_id = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
         let effective_node_id = self.resolve_undispatchable_effective_node(&vm_id).await?;
-        self.reject_core_managed_undispatchable(
-            "add_net",
-            &node_id,
-            effective_node_id.as_deref(),
-            &meta,
-        )
-        .await?;
-
-        let (operation_id, _, _) = self
-            .create_operation_and_emit(
-                "AddNet",
-                node_id.clone(),
-                ResourceKind::Vm,
-                Some(vm_id.clone()),
+        let core_managed = self
+            .core_managed_network_route_requested(
+                "add_net",
+                &node_id,
+                effective_node_id.as_deref(),
                 &meta,
-                Some(format!("net_id={}", request.net_id)),
             )
             .await?;
+        if !core_managed {
+            let (operation_id, _, _) = self
+                .create_operation_and_emit(
+                    "AddNet",
+                    node_id.clone(),
+                    ResourceKind::Vm,
+                    Some(vm_id.clone()),
+                    &meta,
+                    Some(format!("net_id={}", request.net_id)),
+                )
+                .await?;
 
-        self.accept_operation_adopted(&operation_id, audit).await?;
+            self.accept_operation_adopted(&operation_id, audit).await?;
 
-        Ok(Self::ok_ack(&operation_id, "add net accepted"))
+            return Ok(Self::ok_ack(&operation_id, "add net accepted"));
+        }
+
+        // B1 (#1201): a core-managed node admits the legacy AddNet carrier
+        // only for a durably stopped VM and routes it through the explicit
+        // Core AttachNetwork operation (the agent's legacy AddNet stays
+        // unimplemented in core-managed mode).
+        self.ensure_vm_stopped_for_network_attachment(&vm_id)
+            .await?;
+        let (authority, vm_node_id) = self.resolve_network_attachment_authority(&vm_id).await?;
+        if !matches!(authority, NetworkAttachmentAuthority::CoreManaged) {
+            return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                "vm {vm_id} network attachment on node {vm_node_id} requires a 'core-managed' \
+                 authority for core-managed dispatch"
+            )));
+        }
+        let net_id = request.net_id.trim().to_string();
+        let mac_address = normalize_optional_string(Some(request.mac_address))
+            .map(|mac| {
+                cellhv_core_types::canonical_mac_address(&mac, "network.mac_address")
+                    .map_err(core_validation_error)
+            })
+            .transpose()?;
+        let attachment = NetworkAttachmentRef {
+            attachment_id: format!("{}-{}", vm_id.as_str(), net_id),
+            network_ref: net_id,
+            mac_address,
+            addressing: None,
+            firewall_policy_json: None,
+            l2: None,
+        };
+        attachment.validate().map_err(core_validation_error)?;
+        let correlation = self.prepare_attach_network_plan(&vm_id, attachment).await?;
+        self.accept_core_network_operation(
+            "AttachNetwork",
+            vm_node_id,
+            &vm_id,
+            &meta,
+            &correlation,
+            audit,
+            "add net accepted",
+        )
+        .await
+    }
+
+    async fn attach_network(
+        &self,
+        request: proto::AttachNetworkRequest,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+        let meta = self.meta_from_request(request.meta)?;
+        let _request_node = Self::parse_node_id(request.node_id)?;
+        let vm_id = Self::parse_vm_id(request.vm_id)?;
+        let (authority, vm_node_id) = self.resolve_network_attachment_authority(&vm_id).await?;
+        if !matches!(authority, NetworkAttachmentAuthority::CoreManaged) {
+            return Err(ControlPlaneServiceError::Unsupported(
+                "attach_network requires core-managed mode".into(),
+            ));
+        }
+        self.require_node_admits_operation("AttachNetwork", &vm_node_id)
+            .await?;
+        if meta.desired_state_version != DESIRED_GENERATION_AUTO {
+            Self::desired_generation_from_meta(&meta)?;
+        }
+        let proto_attachment = request.attachment.ok_or_else(|| {
+            ControlPlaneServiceError::InvalidArgument("missing attachment".into())
+        })?;
+        let attachment = network_attachment_from_proto(proto_attachment)?;
+        self.ensure_vm_stopped_for_network_attachment(&vm_id)
+            .await?;
+        let correlation = self.prepare_attach_network_plan(&vm_id, attachment).await?;
+        self.accept_core_network_operation(
+            "AttachNetwork",
+            vm_node_id,
+            &vm_id,
+            &meta,
+            &correlation,
+            audit,
+            "attach network accepted",
+        )
+        .await
+    }
+
+    async fn detach_network(
+        &self,
+        request: proto::DetachNetworkRequest,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+        let meta = self.meta_from_request(request.meta)?;
+        let _request_node = Self::parse_node_id(request.node_id)?;
+        let vm_id = Self::parse_vm_id(request.vm_id)?;
+        let (authority, vm_node_id) = self.resolve_network_attachment_authority(&vm_id).await?;
+        if !matches!(authority, NetworkAttachmentAuthority::CoreManaged) {
+            return Err(ControlPlaneServiceError::Unsupported(
+                "detach_network requires core-managed mode".into(),
+            ));
+        }
+        self.require_node_admits_operation("DetachNetwork", &vm_node_id)
+            .await?;
+        if meta.desired_state_version != DESIRED_GENERATION_AUTO {
+            Self::desired_generation_from_meta(&meta)?;
+        }
+        let attachment_id = request.attachment_id.trim().to_string();
+        cellhv_core_types::require_safe_network_attachment_id(
+            &attachment_id,
+            "network.attachment_id",
+        )
+        .map_err(core_validation_error)?;
+        self.ensure_vm_stopped_for_network_attachment(&vm_id)
+            .await?;
+        let correlation = self
+            .prepare_detach_network_plan(&vm_id, &attachment_id)
+            .await?;
+        self.accept_core_network_operation(
+            "DetachNetwork",
+            vm_node_id,
+            &vm_id,
+            &meta,
+            &correlation,
+            audit,
+            "detach network accepted",
+        )
+        .await
+    }
+
+    async fn replace_network_attachment(
+        &self,
+        request: proto::ReplaceNetworkAttachmentRequest,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+        let meta = self.meta_from_request(request.meta)?;
+        let _request_node = Self::parse_node_id(request.node_id)?;
+        let vm_id = Self::parse_vm_id(request.vm_id)?;
+        let (authority, vm_node_id) = self.resolve_network_attachment_authority(&vm_id).await?;
+        if !matches!(authority, NetworkAttachmentAuthority::CoreManaged) {
+            return Err(ControlPlaneServiceError::Unsupported(
+                "replace_network_attachment requires core-managed mode".into(),
+            ));
+        }
+        self.require_node_admits_operation("ReplaceNetworkAttachment", &vm_node_id)
+            .await?;
+        if meta.desired_state_version != DESIRED_GENERATION_AUTO {
+            Self::desired_generation_from_meta(&meta)?;
+        }
+        let proto_attachment = request.attachment.ok_or_else(|| {
+            ControlPlaneServiceError::InvalidArgument("missing attachment".into())
+        })?;
+        let attachment = network_attachment_from_proto(proto_attachment)?;
+        let attachment_id = request.attachment_id.trim().to_string();
+        if attachment.attachment_id != attachment_id {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "replacement attachment_id '{}' must equal replaced attachment_id '{}'",
+                attachment.attachment_id, attachment_id
+            )));
+        }
+        self.ensure_vm_stopped_for_network_attachment(&vm_id)
+            .await?;
+        let correlation = self
+            .prepare_replace_network_attachment_plan(&vm_id, &attachment_id, attachment)
+            .await?;
+        self.accept_core_network_operation(
+            "ReplaceNetworkAttachment",
+            vm_node_id,
+            &vm_id,
+            &meta,
+            &correlation,
+            audit,
+            "replace network attachment accepted",
+        )
+        .await
     }
 
     async fn resize_disk(

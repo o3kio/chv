@@ -742,6 +742,61 @@ pub struct NodeCache {
     pub connectivity_state: ConnectivityState,
 }
 
+/// Encode one Core network attachment in the legacy `VmSpec.nics` JSON shape.
+/// Shared by the full VM projection and the per-mutation network projections
+/// so attach/detach/replace keep the same lossless field set.
+fn network_attachment_nic_json(
+    vm_id: &str,
+    network: &cellhv_core_types::NetworkAttachmentRef,
+) -> serde_json::Value {
+    let addressing = network.addressing.as_ref();
+    let l2 = network.l2.as_ref();
+    serde_json::json!({
+        "network_id": network.network_ref.clone(),
+        "attachment_id": network.attachment_id.clone(),
+        "mac_address": network
+            .mac_address
+            .clone()
+            .unwrap_or_else(|| projected_mac(vm_id, &network.network_ref, &network.attachment_id)),
+        "ip_address": addressing.map(|a| a.ip_address.clone()).unwrap_or_default(),
+        "tap_name": "",
+        "cidr": addressing.map(|a| a.cidr.clone()).unwrap_or_else(|| chv_hypervisor_api::resources::DEFAULT_NIC_CIDR.to_string()),
+        "gateway": addressing.map(|a| a.gateway.clone()).unwrap_or_default(),
+        "firewall_policy_json": network.firewall_policy_json.clone(),
+        "vlan_id": l2.and_then(|l| l.vlan_id),
+        "uplink_iface": l2.and_then(|l| l.uplink_iface.clone()),
+        "l2_segment_id": l2.and_then(|l| l.l2_segment_id.clone()),
+        "mtu": l2.and_then(|l| l.mtu),
+        "dhcp_mode": l2.and_then(|l| l.dhcp_mode.clone()),
+        "migratable": l2.map(|l| l.migratable),
+        "role": l2.and_then(|l| l.role.clone()),
+    })
+}
+
+/// Resolve the attachment id of a projected `VmSpec.nics` entry, falling back
+/// to the legacy `{vm_id}-{network_id}` convention for pre-B1 fragments that
+/// have no explicit `attachment_id` field.
+fn projected_nic_attachment_id(vm_id: &str, nic: &serde_json::Value) -> Option<String> {
+    if let Some(id) = nic.get("attachment_id").and_then(|value| value.as_str()) {
+        if !id.is_empty() {
+            return Some(id.to_string());
+        }
+    }
+    nic.get("network_id")
+        .and_then(|value| value.as_str())
+        .map(|network_id| {
+            cellhv_nodecache_migration::legacy_network_attachment_id(vm_id, network_id)
+        })
+}
+
+fn vm_nic_attachment(network: &cellhv_core_types::NetworkAttachmentRef) -> VmNicAttachment {
+    VmNicAttachment {
+        nic_id: network.attachment_id.clone(),
+        network_id: network.network_ref.clone(),
+        mac_address: network.mac_address.clone().unwrap_or_default(),
+    }
+}
+
 fn projected_vm_spec(def: &cellhv_core_types::VmDefinition) -> serde_json::Value {
     let vm_id = def.id.as_str();
     let desired_state = match def.requested_power_state {
@@ -765,17 +820,9 @@ fn projected_vm_spec(def: &cellhv_core_types::VmDefinition) -> serde_json::Value
         "firmware_path": def.boot.firmware.clone(),
         "disk_seed_path": def.boot.initial_disk.clone(),
         "disks": def.storage.iter().map(storage_disk_json).collect::<Vec<_>>(),
-        "nics": def.networks.iter().map(|network| {
-            let addressing = network.addressing.as_ref();
-            serde_json::json!({
-                "network_id": network.network_ref.clone(),
-                "mac_address": network.mac_address.clone().unwrap_or_else(|| projected_mac(vm_id, &network.network_ref, &network.attachment_id)),
-                "ip_address": addressing.map(|a| a.ip_address.clone()).unwrap_or_default(),
-                "tap_name": "",
-                "cidr": addressing.map(|a| a.cidr.clone()).unwrap_or_else(|| chv_hypervisor_api::resources::DEFAULT_NIC_CIDR.to_string()),
-                "gateway": addressing.map(|a| a.gateway.clone()).unwrap_or_default(),
-            })
-        }).collect::<Vec<_>>(),
+        "nics": def.networks.iter()
+            .map(|network| network_attachment_nic_json(vm_id, network))
+            .collect::<Vec<_>>(),
         "desired_state": desired_state,
         "cloud_init_userdata": def.cloud_init_userdata.clone(),
         "hypervisor_overrides": hypervisor_overrides,
@@ -1544,6 +1591,128 @@ impl NodeCache {
         self.vm_fragments.insert(vm_id.to_string(), fragment);
         if let Some(state) = self.vm_attachments.get_mut(vm_id) {
             state.volume_ids.retain(|id| id != volume_id);
+        }
+        true
+    }
+
+    /// Re-project one successful stopped-VM network attach into the VM's
+    /// cached desired spec and attachment axis. Returns false when the VM has
+    /// no fragment or already carries the attachment.
+    pub fn project_attach_network(
+        &mut self,
+        vm_id: &str,
+        network: &cellhv_core_types::NetworkAttachmentRef,
+    ) -> bool {
+        let Some(fragment) = self.vm_fragments.get(vm_id) else {
+            return false;
+        };
+        let Ok(raw) = std::str::from_utf8(&fragment.spec_json) else {
+            return false;
+        };
+        let Ok(mut spec) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return false;
+        };
+        let Some(nics) = spec.get_mut("nics").and_then(|value| value.as_array_mut()) else {
+            return false;
+        };
+        if nics.iter().any(|nic| {
+            projected_nic_attachment_id(vm_id, nic).as_deref()
+                == Some(network.attachment_id.as_str())
+        }) {
+            return false;
+        }
+        nics.push(network_attachment_nic_json(vm_id, network));
+        let mut fragment = fragment.clone();
+        if let Ok(encoded) = serde_json::to_vec(&spec) {
+            fragment.spec_json = encoded;
+        }
+        self.vm_fragments.insert(vm_id.to_string(), fragment);
+        let nic = vm_nic_attachment(network);
+        self.observe_vm_attachment(vm_id, &[], std::slice::from_ref(&nic));
+        true
+    }
+
+    /// Re-project one successful stopped-VM network detach into the VM's
+    /// cached desired spec and attachment axis. Returns false when the VM has
+    /// no fragment or did not carry the attachment.
+    pub fn project_detach_network(&mut self, vm_id: &str, attachment_id: &str) -> bool {
+        let Some(fragment) = self.vm_fragments.get(vm_id) else {
+            return false;
+        };
+        let Ok(raw) = std::str::from_utf8(&fragment.spec_json) else {
+            return false;
+        };
+        let Ok(mut spec) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return false;
+        };
+        let Some(nics) = spec.get_mut("nics").and_then(|value| value.as_array_mut()) else {
+            return false;
+        };
+        let before = nics.len();
+        nics.retain(|nic| {
+            projected_nic_attachment_id(vm_id, nic).as_deref() != Some(attachment_id)
+        });
+        if nics.len() == before {
+            return false;
+        }
+        let mut fragment = fragment.clone();
+        if let Ok(encoded) = serde_json::to_vec(&spec) {
+            fragment.spec_json = encoded;
+        }
+        self.vm_fragments.insert(vm_id.to_string(), fragment);
+        let mut remove_vm_state = false;
+        if let Some(state) = self.vm_attachments.get_mut(vm_id) {
+            state.nics.retain(|nic| nic.nic_id != attachment_id);
+            remove_vm_state = state.volume_ids.is_empty() && state.nics.is_empty();
+        }
+        if remove_vm_state {
+            self.vm_attachments.remove(vm_id);
+        }
+        true
+    }
+
+    /// Re-project one successful stopped-VM network replacement atomically
+    /// into the cached desired spec and attachment axis. Returns false when
+    /// the VM has no fragment or does not carry the target attachment.
+    pub fn project_replace_network_attachment(
+        &mut self,
+        vm_id: &str,
+        attachment_id: &str,
+        network: &cellhv_core_types::NetworkAttachmentRef,
+    ) -> bool {
+        let Some(fragment) = self.vm_fragments.get(vm_id) else {
+            return false;
+        };
+        let Ok(raw) = std::str::from_utf8(&fragment.spec_json) else {
+            return false;
+        };
+        let Ok(mut spec) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return false;
+        };
+        let Some(nics) = spec.get_mut("nics").and_then(|value| value.as_array_mut()) else {
+            return false;
+        };
+        let Some(slot) = nics
+            .iter_mut()
+            .find(|nic| projected_nic_attachment_id(vm_id, nic).as_deref() == Some(attachment_id))
+        else {
+            return false;
+        };
+        *slot = network_attachment_nic_json(vm_id, network);
+        let mut fragment = fragment.clone();
+        if let Ok(encoded) = serde_json::to_vec(&spec) {
+            fragment.spec_json = encoded;
+        }
+        self.vm_fragments.insert(vm_id.to_string(), fragment);
+        let updated = vm_nic_attachment(network);
+        let state = self.vm_attachments.entry(vm_id.to_string()).or_default();
+        match state
+            .nics
+            .iter_mut()
+            .find(|existing| existing.nic_id == attachment_id)
+        {
+            Some(existing) => *existing = updated,
+            None => state.nics.push(updated),
         }
         true
     }

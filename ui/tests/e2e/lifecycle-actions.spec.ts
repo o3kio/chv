@@ -405,7 +405,8 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await expect
 			.poll(() => completedLists >= 1 && completedGets >= 1, { timeout: 2_000 })
 			.toBe(true);
-		await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1);
+		await flushPageTasks(page);
+		await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 250);
 		apiActivity.length = 0;
 		listRequests = 0;
 		completedLists = 0;
@@ -580,7 +581,8 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await expect
 			.poll(() => completedLists >= 1 && completedGets >= 1, { timeout: 2_000 })
 			.toBe(true);
-		await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1);
+		await flushPageTasks(page);
+		await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 250);
 		listRequests = 0;
 		completedLists = 0;
 		getRequests = 0;
@@ -598,6 +600,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await page.clock.runFor(2_000);
 		await expect.poll(() => getRequests, { timeout: 3_000 }).toBe(1);
 		await expect.poll(() => completedGets, { timeout: 3_000 }).toBe(1);
+		await flushPageTasks(page);
 		expect(completedMutations).toBe(0);
 		await expect(pause).toHaveAttribute('data-pending', 'true');
 		await expect(pause.locator('[data-spinner]')).toBeVisible();
@@ -612,6 +615,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await page.clock.runFor(2_000);
 		const resume = group.locator('[data-action-id="resume"]');
 		await expect(resume).toBeEnabled({ timeout: 3_000 });
+		await flushPageTasks(page);
 		await expect(resume).toHaveAttribute('aria-label', 'Resume');
 		await expect(group.locator('[data-action-id="pause"]')).toHaveCount(0);
 		const dismissToast = page.getByRole('button', { name: 'Dismiss notification' });
@@ -626,8 +630,17 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await expect(resume.locator('[data-spinner]')).toBeVisible();
 
 		// The observed fixture is still paused during the next poll, so Resume
-		// stays pending until running is observed.
+		// stays pending until running is observed. Wait for that poll to settle
+		// before advancing to the next 2 s tick so the timer is registered.
+		const requestsBeforeStillPausedPoll = getRequests;
 		await page.clock.runFor(2_000);
+		await expect
+			.poll(() => getRequests, { timeout: 3_000 })
+			.toBe(requestsBeforeStillPausedPoll + 1);
+		await expect
+			.poll(() => completedGets, { timeout: 3_000 })
+			.toBe(requestsBeforeStillPausedPoll + 1);
+		await flushPageTasks(page);
 		await expect(resume).toHaveAttribute('data-pending', 'true');
 		currentDetail = runningDetail;
 		await page.clock.runFor(2_000);

@@ -34,7 +34,9 @@ use chv_hypervisor_api::resources::NetworkL2Spec;
 use chv_hypervisor_api::resources::ObservedAttachmentSource;
 use chv_hypervisor_api::resources::ObservedVmAttachments;
 use chv_hypervisor_api::resources::VmNicAttachmentRef;
-use chv_hypervisor_api::resources::{HostResourceController, VolumeResizeRequest};
+use chv_hypervisor_api::resources::{
+    HostResourceController, VmNicAttachResult, VolumeResizeRequest,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -671,7 +673,7 @@ impl HostResourceController for AgentResourceController {
         mac_address: &str,
         ip_address: &str,
         operation_id: Option<&str>,
-    ) -> Result<(String, String), ChvError> {
+    ) -> Result<VmNicAttachResult, ChvError> {
         let mut client = NwdClient::connect(&self.nwd_socket).await?;
         client
             .attach_vm_nic(
@@ -680,6 +682,31 @@ impl HostResourceController for AgentResourceController {
                 network_id,
                 mac_address,
                 ip_address,
+                "",
+                operation_id,
+            )
+            .await
+    }
+
+    async fn attach_vm_nic_replacing(
+        &self,
+        nic_id: &str,
+        vm_id: &str,
+        network_id: &str,
+        mac_address: &str,
+        ip_address: &str,
+        replace_mac_address: &str,
+        operation_id: Option<&str>,
+    ) -> Result<VmNicAttachResult, ChvError> {
+        let mut client = NwdClient::connect(&self.nwd_socket).await?;
+        client
+            .attach_vm_nic(
+                nic_id,
+                vm_id,
+                network_id,
+                mac_address,
+                ip_address,
+                replace_mac_address,
                 operation_id,
             )
             .await

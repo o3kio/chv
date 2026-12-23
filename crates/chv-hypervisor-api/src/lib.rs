@@ -418,6 +418,31 @@ pub trait SnapshotResumeGate: Send + Sync {
     async fn resume_admitted(&self, vm_id: &str, operation_id: &str);
 }
 
+/// One stopped-VM network attachment mutation executed by a hypervisor
+/// adapter while the adapter holds the per-VM lifecycle lock and has proven
+/// the VM stopped.
+///
+/// The callback owns the nwd side effects and the persisted
+/// `vm-config.json`/cloud-init mutation. Returning `Err` keeps the adapter's
+/// teardown and rollback path intact; the adapter must not mutate the VMM
+/// after a failed callback.
+#[async_trait]
+pub trait StoppedVmNetworkMutation: Send + Sync {
+    async fn apply(&self) -> Result<(), ChvError>;
+}
+
+/// Outcome of [`HypervisorAdapter::apply_stopped_vm_network_mutation`].
+#[derive(Debug)]
+pub enum StoppedVmNetworkMutationError {
+    /// The adapter could not prove the VM is in a stopped CH state
+    /// (`Stopped`/`Created`/`Shutdown`), or could not read its state safely.
+    /// Carries diagnostic context; callers map it to the stable public
+    /// operator-facing refusal.
+    RequiresStoppedVm { reason: String },
+    /// The pre-callback VMM teardown or the mutation callback failed.
+    Failed(ChvError),
+}
+
 #[async_trait]
 pub trait HypervisorAdapter: Send + Sync + 'static {
     // --- VM Lifecycle ---
@@ -479,6 +504,34 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
         Err(ChvError::Unimplemented {
             reason: "compute update is unsupported by this hypervisor adapter".to_string(),
         })
+    }
+
+    /// Run a stopped-VM network attachment mutation under the adapter's
+    /// per-VM lifecycle lock and stopped-state proof.
+    ///
+    /// The adapter MUST prove the VM stopped under the lock before invoking
+    /// `mutation`, MUST hold the lock across the proof, teardown, callback and
+    /// any rollback/cleanup, and MUST reject any state it cannot prove is one
+    /// of the Cloud Hypervisor stopped vocabulary (`Stopped`, `Created`,
+    /// `Shutdown`) or an absent/`NotFound` VMM. Every tracked VMM reporting
+    /// that stopped vocabulary is torn down BEFORE `mutation` runs so its
+    /// stale loaded config cannot be reused by the next start; a teardown
+    /// failure MUST restore the live runtime entry and fail without running
+    /// the callback, while a callback failure after successful teardown
+    /// leaves the VMM truthfully retired so a retry converges. The default
+    /// fails closed as `Unimplemented`.
+    async fn apply_stopped_vm_network_mutation(
+        &self,
+        _vm_id: &str,
+        _operation_id: Option<&str>,
+        _mutation: &dyn StoppedVmNetworkMutation,
+    ) -> Result<(), StoppedVmNetworkMutationError> {
+        Err(StoppedVmNetworkMutationError::Failed(
+            ChvError::Unimplemented {
+                reason: "stopped-VM network mutation is unsupported by this hypervisor adapter"
+                    .to_string(),
+            },
+        ))
     }
 
     async fn add_disk(

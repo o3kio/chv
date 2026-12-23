@@ -547,6 +547,38 @@ fn assert_vm(vm_id: &str, vm: &serde_json::Value) {
         }
         other => panic!("unexpected VM fixture {other}: {vm:?}"),
     }
+    let (expected_runtime, expected_explicit) = match vm_id {
+        "vm-desired-only" | "vm-bare" => (None, None),
+        "vm-healthy" | "vm-unknown" | "vm-uppercase" | "vm-null-health" => (Some("Running"), None),
+        "vm-failed" => (Some("Failed"), None),
+        "vm-explicit-running" => (Some("Running"), Some("Running")),
+        "vm-explicit-stopped" => (Some("Running"), Some("Stopped")),
+        "vm-explicit-unknown" => (Some("Running"), Some("unknown")),
+        "vm-explicit-empty-healthy" => (Some("Running"), Some("")),
+        "vm-failed-stale-observed" => (Some("Failed"), Some("Running")),
+        "vm-pending-stale-observed" => (Some("Pending"), Some("Running")),
+        other => panic!("unexpected VM fixture {other}: {vm:?}"),
+    };
+    match expected_runtime {
+        Some(runtime) => assert_eq!(
+            vm["runtime_status"], runtime,
+            "{vm_id}: runtime_status must expose the raw runtime fallback: {vm:?}"
+        ),
+        None => assert!(
+            vm["runtime_status"].is_null(),
+            "{vm_id}: missing observed row must expose null runtime_status: {vm:?}"
+        ),
+    }
+    match expected_explicit {
+        Some(power) => assert_eq!(
+            vm["explicit_observed_power_state"], power,
+            "{vm_id}: explicit_observed_power_state must stay raw before #799 qualification: {vm:?}"
+        ),
+        None => assert!(
+            vm["explicit_observed_power_state"].is_null(),
+            "{vm_id}: absent explicit power must expose null: {vm:?}"
+        ),
+    }
 }
 
 #[tokio::test]

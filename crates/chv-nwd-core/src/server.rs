@@ -1,3 +1,4 @@
+use crate::dhcp::DhcpStore;
 use crate::executor::NetworkExecutor;
 use crate::handlers::NetworkServiceImpl;
 use crate::link_monitor::{link_health_loop, LinkHealthSnapshot};
@@ -52,6 +53,14 @@ impl<E: NetworkExecutor> NetworkServer<E> {
     /// recovered topology.
     pub fn with_policy_store(mut self, store: PolicyStore) -> Self {
         self.inner.set_policy_store(Arc::new(store));
+        self
+    }
+
+    /// Point DHCP reservation persistence at an explicit state/runtime
+    /// directory. Production uses the default paths; tests inject a tempdir so
+    /// RPC paths never touch the daemon's host state directory.
+    pub fn with_dhcp_store(mut self, store: DhcpStore) -> Self {
+        self.inner.set_dhcp_store(store);
         self
     }
 

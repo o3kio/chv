@@ -247,6 +247,9 @@ fn is_execution_acked_operation(row: &AcceptedOperationRow) -> bool {
             | "ResizeVm"
             | "PauseVm"
             | "ResumeVm"
+            | "AttachNetwork"
+            | "DetachNetwork"
+            | "ReplaceNetworkAttachment"
     )
 }
 
@@ -1454,7 +1457,7 @@ const CLAIM_ACCEPTED_OPERATIONS_SQL: &str = r#"
               SELECT 1 FROM nodes n
               WHERE n.node_id = COALESCE(
                   CASE WHEN o.operation_type IN (
-                            'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume', 'RestoreSnapshot'
+                            'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume', 'RestoreSnapshot', 'AttachNetwork', 'DetachNetwork', 'ReplaceNetworkAttachment'
                        ) THEN o.dispatch_node_id END,
                   (SELECT target_node_id FROM vm_desired_state WHERE vm_id = o.resource_id),
                   CASE WHEN o.operation_type = 'RestoreSnapshot'
@@ -1478,7 +1481,7 @@ const CLAIM_ACCEPTED_OPERATIONS_SQL: &str = r#"
         correlation_id,
         COALESCE(
             CASE WHEN operations.operation_type IN (
-                      'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume', 'RestoreSnapshot'
+                      'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume', 'RestoreSnapshot', 'AttachNetwork', 'DetachNetwork', 'ReplaceNetworkAttachment'
                  ) THEN operations.dispatch_node_id END,
             (SELECT target_node_id FROM vm_desired_state WHERE vm_id = operations.resource_id),
             CASE WHEN operations.operation_type = 'RestoreSnapshot'
@@ -1512,7 +1515,7 @@ const CLAIM_RETRY_OPERATIONS_SQL: &str = r#"
               SELECT 1 FROM nodes n
               WHERE n.node_id = COALESCE(
                   CASE WHEN o.operation_type IN (
-                            'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume', 'RestoreSnapshot'
+                            'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume', 'RestoreSnapshot', 'AttachNetwork', 'DetachNetwork', 'ReplaceNetworkAttachment'
                        ) THEN o.dispatch_node_id END,
                   (SELECT target_node_id FROM vm_desired_state WHERE vm_id = o.resource_id),
                   CASE WHEN o.operation_type = 'RestoreSnapshot'
@@ -1536,7 +1539,7 @@ const CLAIM_RETRY_OPERATIONS_SQL: &str = r#"
         correlation_id,
         COALESCE(
             CASE WHEN operations.operation_type IN (
-                      'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume', 'RestoreSnapshot'
+                      'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume', 'RestoreSnapshot', 'AttachNetwork', 'DetachNetwork', 'ReplaceNetworkAttachment'
                  ) THEN operations.dispatch_node_id END,
             (SELECT target_node_id FROM vm_desired_state WHERE vm_id = operations.resource_id),
             CASE WHEN operations.operation_type = 'RestoreSnapshot'
@@ -5030,6 +5033,82 @@ impl Orchestrator {
                     )
                     .await
             }
+            "AttachNetwork" => {
+                let correlation = decode_network_dispatch_correlation(row)?;
+                let attachment =
+                    correlation
+                        .attachment
+                        .as_ref()
+                        .ok_or_else(|| ChvError::InvalidArgument {
+                            field: "attachment".to_string(),
+                            reason: format!(
+                                "AttachNetwork operation {} has no attachment payload",
+                                row.operation_id
+                            ),
+                        })?;
+                let attachment =
+                    overlay_dispatch_network_attachment(&self.pool, attachment).await?;
+                client
+                    .attach_network(
+                        node_id,
+                        &row.resource_id,
+                        crate::network_attachment::attachment_to_proto(&attachment),
+                        &generation,
+                        &row.operation_id,
+                        None,
+                    )
+                    .await
+            }
+            "DetachNetwork" => {
+                let correlation = decode_network_dispatch_correlation(row)?;
+                client
+                    .detach_network(
+                        node_id,
+                        &row.resource_id,
+                        &correlation.attachment_id,
+                        &generation,
+                        &row.operation_id,
+                        None,
+                    )
+                    .await
+            }
+            "ReplaceNetworkAttachment" => {
+                let correlation = decode_network_dispatch_correlation(row)?;
+                let attachment =
+                    correlation
+                        .attachment
+                        .as_ref()
+                        .ok_or_else(|| ChvError::InvalidArgument {
+                            field: "attachment".to_string(),
+                            reason: format!(
+                                "ReplaceNetworkAttachment operation {} has no attachment payload",
+                                row.operation_id
+                            ),
+                        })?;
+                if attachment.attachment_id != correlation.attachment_id {
+                    return Err(ChvError::InvalidArgument {
+                        field: "attachment_id".to_string(),
+                        reason: format!(
+                            "ReplaceNetworkAttachment operation {} replacement attachment_id \
+                             '{}' does not match the replaced id '{}'",
+                            row.operation_id, attachment.attachment_id, correlation.attachment_id
+                        ),
+                    });
+                }
+                let attachment =
+                    overlay_dispatch_network_attachment(&self.pool, attachment).await?;
+                client
+                    .replace_network_attachment(
+                        node_id,
+                        &row.resource_id,
+                        &correlation.attachment_id,
+                        crate::network_attachment::attachment_to_proto(&attachment),
+                        &generation,
+                        &row.operation_id,
+                        None,
+                    )
+                    .await
+            }
             "ResizeVolume" => {
                 let Some((new_size, accepted_authority)) = resize_payload_size_and_authority(
                     row.correlation_id.as_deref(),
@@ -6912,7 +6991,14 @@ impl Orchestrator {
                 // handling. Any other operation type fails closed into the
                 // existing arms below, which apply their normal terminal or
                 // retry policy to the error.
-                if matches!(row.operation_type.as_str(), "AttachVolume" | "DetachVolume") {
+                if matches!(
+                    row.operation_type.as_str(),
+                    "AttachVolume"
+                        | "DetachVolume"
+                        | "AttachNetwork"
+                        | "DetachNetwork"
+                        | "ReplaceNetworkAttachment"
+                ) {
                     if let ChvError::CoreOperationPending { operation_id, .. } = e {
                         let pending_id =
                             OperationId::new(row.operation_id.clone()).map_err(|e| {
@@ -8319,6 +8405,54 @@ impl Orchestrator {
         status_update: &chv_controlplane_store::OperationStatusUpdateInput,
         guard: TerminalStatusGuard,
     ) -> Result<bool, ChvError> {
+        // B1 (#1201): Core-managed network attachment operations carry the
+        // optimistic `vm_nic_desired_state` snapshot in the correlation
+        // envelope. Commit the terminal status write and the failure-only
+        // NIC-row revert in one transaction; a successful attach replaces the
+        // intent it already persisted at accept time.
+        if matches!(
+            row.operation_type.as_str(),
+            "AttachNetwork" | "DetachNetwork" | "ReplaceNetworkAttachment"
+        ) {
+            let revert = if status_update.status == OperationStatus::Succeeded {
+                None
+            } else {
+                Some(
+                    chv_controlplane_store::network_attachment_revert_from_correlation(
+                        row.correlation_id.as_deref(),
+                    )
+                    .map_err(|error| ChvError::Internal {
+                        reason: format!(
+                            "failed to parse network attachment revert for {} {}: {error}",
+                            row.operation_type, row.operation_id
+                        ),
+                    })?,
+                )
+            };
+            let applied = self
+                .operation_repo
+                .complete_terminal_network_attachment_operation(
+                    status_update,
+                    revert.as_ref(),
+                    guard,
+                )
+                .await
+                .map_err(|error| ChvError::Internal {
+                    reason: format!(
+                        "failed to terminalize {} {} with its network attachment revert: {error}",
+                        row.operation_type, row.operation_id
+                    ),
+                })?;
+            if applied && status_update.status != OperationStatus::Succeeded {
+                tracing::warn!(
+                    operation_id = %row.operation_id,
+                    operation_type = %row.operation_type,
+                    vm_id = %row.resource_id,
+                    "terminal network attachment failure; reverted the optimistic NIC desired state"
+                );
+            }
+            return Ok(applied);
+        }
         // #988 round 3: the optimistic-topology revert is failure-only. A
         // successful Attach/Detach already wrote the intended `attached_vm_id`
         // at accept time; reverting on `Succeeded` would clear a fresh attach
@@ -9042,6 +9176,7 @@ impl Orchestrator {
         let nic_rows = sqlx::query_as::<_, VmNicRow>(
             r#"
             SELECT
+                nic_id,
                 network_id,
                 mac_address,
                 ip_address
@@ -9326,8 +9461,11 @@ impl Orchestrator {
                     .get(&n.network_id)
                     .cloned()
                     .unwrap_or_default();
+                let legacy_attachment_id = format!("{vm_id}-{}", n.network_id);
+                let attachment_id = (n.nic_id != legacy_attachment_id).then_some(n.nic_id);
                 AgentNicSpec {
                     network_id: n.network_id,
+                    attachment_id,
                     mac_address: n.mac_address.unwrap_or_default(),
                     ip_address: n.ip_address.unwrap_or_default(),
                     cidr: network.cidr,
@@ -9692,6 +9830,7 @@ struct VolumeDesiredStateRow {
 
 #[derive(sqlx::FromRow)]
 struct VmNicRow {
+    nic_id: String,
     network_id: String,
     mac_address: Option<String>,
     ip_address: Option<String>,
@@ -9801,6 +9940,11 @@ struct AgentDiskSpec {
 #[derive(serde::Serialize)]
 struct AgentNicSpec {
     network_id: String,
+    /// B1 (#1201): explicit attachment identity from `vm_nic_desired_state`,
+    /// emitted only when it differs from the historical `{vm_id}-{network_id}`
+    /// derivation so pre-B1 serialized specs stay byte-identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attachment_id: Option<String>,
     mac_address: String,
     ip_address: String,
     cidr: String,
@@ -9828,6 +9972,55 @@ struct AgentNicSpec {
     migratable: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<String>,
+}
+
+fn decode_network_dispatch_correlation(
+    row: &AcceptedOperationRow,
+) -> Result<crate::network_attachment::NetworkAttachmentCorrelation, ChvError> {
+    crate::network_attachment::decode_correlation(row.correlation_id.as_deref()).map_err(|error| {
+        ChvError::InvalidArgument {
+            field: "correlation_id".to_string(),
+            reason: format!(
+                "{} operation {} has no valid network attachment correlation payload: {error}",
+                row.operation_type, row.operation_id
+            ),
+        }
+    })
+}
+
+/// Re-read the durable network's firewall/L2 identity immediately before
+/// dispatch and overlay it onto the journaled attachment, mirroring the
+/// admission-time normalization and the VM spec builder.
+async fn overlay_dispatch_network_attachment(
+    pool: &StorePool,
+    attachment: &cellhv_core_types::NetworkAttachmentRef,
+) -> Result<cellhv_core_types::NetworkAttachmentRef, ChvError> {
+    use crate::network_attachment::{
+        apply_durable_network_attachment_fields, load_live_network_attachment_fields,
+    };
+    let fields = load_live_network_attachment_fields(pool, &attachment.network_ref)
+        .await
+        .map_err(map_network_attachment_dispatch_error)?;
+    let mut attachment = attachment.clone();
+    apply_durable_network_attachment_fields(&mut attachment, &fields)
+        .map_err(map_network_attachment_dispatch_error)?;
+    Ok(attachment)
+}
+
+fn map_network_attachment_dispatch_error(error: ControlPlaneServiceError) -> ChvError {
+    match error {
+        ControlPlaneServiceError::InvalidArgument(message) => ChvError::InvalidArgument {
+            field: "attachment".to_string(),
+            reason: message,
+        },
+        ControlPlaneServiceError::NotFound(message) => ChvError::InvalidArgument {
+            field: "network_ref".to_string(),
+            reason: message,
+        },
+        other => ChvError::Internal {
+            reason: format!("network attachment dispatch check failed: {other}"),
+        },
+    }
 }
 
 fn now_unix_ms() -> i64 {
@@ -20761,6 +20954,27 @@ mod tests {
         async fn add_net(
             &self,
             _request: tonic::Request<proto::AddNetRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
+        async fn attach_network(
+            &self,
+            _request: tonic::Request<proto::AttachNetworkRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
+        async fn detach_network(
+            &self,
+            _request: tonic::Request<proto::DetachNetworkRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
+        async fn replace_network_attachment(
+            &self,
+            _request: tonic::Request<proto::ReplaceNetworkAttachmentRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented(""))
         }

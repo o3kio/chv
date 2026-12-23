@@ -81,9 +81,9 @@ pub use db::{
 };
 pub use desired_state::{
     CloneTargetMaterialization, CloneTargetSpec, DesiredStateRepository, NetworkDesiredStateInput,
-    NetworkL2Input, NetworkStatusPatchInput, VmDesiredStateInput, VmPowerStatePatchInput,
-    VmResourcesPatchInput, VolumeAttachmentPatchInput, VolumeDesiredStateInput,
-    VolumeResizePatchInput, VolumeSnapshotPatchInput, VolumeSummaryRow,
+    NetworkL2Input, NetworkStatusPatchInput, VmDesiredStateInput, VmNicDesiredStateRow,
+    VmPowerStatePatchInput, VmResourcesPatchInput, VolumeAttachmentPatchInput,
+    VolumeDesiredStateInput, VolumeResizePatchInput, VolumeSnapshotPatchInput, VolumeSummaryRow,
 };
 pub use enrollment::{
     commit_enrollment, EnrollmentCommit, EnrollmentCommitOutcome, FabricIdentityCommit,
@@ -134,10 +134,11 @@ pub use observed_state::{
     VmObservedStateInput, VolumeObservedStateInput,
 };
 pub use operations::{
-    revert_volume_attachment_in, snapshot_name_from_correlation, snapshot_op_for_operation_type,
-    volume_attachment_established, volume_attachment_established_in, volume_topology_revert_target,
-    AdoptedAcceptance, AttachPlacementGuard, AutoOperationCreateInput, AutoOperationKey,
-    CloneRefusalCompletion, CloneRetentionReason, CloneTargetDiscard, CreateVmFailureCompletion,
+    network_attachment_revert_from_correlation, revert_volume_attachment_in,
+    snapshot_name_from_correlation, snapshot_op_for_operation_type, volume_attachment_established,
+    volume_attachment_established_in, volume_topology_revert_target, AdoptedAcceptance,
+    AttachPlacementGuard, AutoOperationCreateInput, AutoOperationKey, CloneRefusalCompletion,
+    CloneRetentionReason, CloneTargetDiscard, CreateVmFailureCompletion, NetworkAttachmentRevert,
     NodeControlFailureReconciliation, OperationCreateInput, OperationRepository,
     OperationStatusUpdateInput, ReclaimCloneTarget, ReclaimCloneTargetCandidate,
     ReclaimCloneTargetOutcome, RecordedControlPlaneOperation, ResizeVolumeReplayRecord,

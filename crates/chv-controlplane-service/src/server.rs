@@ -1816,6 +1816,51 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         )
     }
 
+    async fn attach_network(
+        &self,
+        request: Request<proto::AttachNetworkRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        audited_adopted_lifecycle_call!(
+            self,
+            request,
+            "AttachNetwork",
+            "attach_network",
+            attach_network,
+            Some("vm"),
+            non_empty(&request.get_ref().vm_id)
+        )
+    }
+
+    async fn detach_network(
+        &self,
+        request: Request<proto::DetachNetworkRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        audited_adopted_lifecycle_call!(
+            self,
+            request,
+            "DetachNetwork",
+            "detach_network",
+            detach_network,
+            Some("vm"),
+            non_empty(&request.get_ref().vm_id)
+        )
+    }
+
+    async fn replace_network_attachment(
+        &self,
+        request: Request<proto::ReplaceNetworkAttachmentRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        audited_adopted_lifecycle_call!(
+            self,
+            request,
+            "ReplaceNetworkAttachment",
+            "replace_network_attachment",
+            replace_network_attachment,
+            Some("vm"),
+            non_empty(&request.get_ref().vm_id)
+        )
+    }
+
     async fn resize_disk(
         &self,
         request: Request<proto::ResizeDiskRequest>,

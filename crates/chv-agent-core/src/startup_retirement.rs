@@ -1034,15 +1034,11 @@ fn quarantine_orphan_vm_dir(
     }))
 }
 
-/// A cache key must be a single path component: a copied/handwritten cache
+/// A cache key must be a canonical safe VM id: a copied/handwritten cache
 /// must not be able to steer the quarantine rename outside the runtime root.
+/// Delegates to the shared canonical safe-id contract used across layers.
 fn safe_vm_component(vm_id: &str) -> bool {
-    !vm_id.is_empty()
-        && vm_id != "."
-        && vm_id != ".."
-        && !vm_id.contains('/')
-        && !vm_id.contains('\\')
-        && !vm_id.contains('\0')
+    chv_common::is_safe_id(vm_id)
 }
 
 #[cfg(test)]

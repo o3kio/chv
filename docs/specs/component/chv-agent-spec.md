@@ -36,12 +36,16 @@
     the observed power state to Core's `vms.observed_power_state` through
     `AuthorityHandle::persist_observed_vm_state` (log-and-continue when
     persistence fails; a failed probe never overwrites persisted state). The
-    control plane stores empty/`unknown` as SQL NULL. Consumers qualify
-    authority `Failed`/`Pending` first, then explicit observed power, then
-    legacy health-based observation, then the desired projection; the BFF
-    surfaces desired versus observed VM power state separately and never
-    labels the Core projection as observed (#799). A Core-journal
-    `runtime_status="Failed"` remains a real authority signal.
+    control plane stores empty/`unknown` as SQL NULL, and BFF/control-plane
+    network-attachment admission plus UI network editability also treat legacy
+    stored blank or case-insensitive explicit `unknown` observed power as
+    absent. Consumers qualify authority `Failed`/`Pending` first, then explicit
+    observed power, then legacy health-based observation, then the desired
+    projection; the BFF surfaces desired versus observed VM power state
+    separately and never labels the Core projection as observed (#799). A
+    Core-journal `runtime_status="Failed"` remains a real authority signal and
+    fails closed for stopped-VM network attachment admission even when a stale
+    explicit observed power state says `Stopped`/`Created`/`Shutdown`.
   - *network observed state (core-managed mode):* the agent reports network
     observed state from `nwd`'s authoritative namespace topology
     (`ListNamespaceState`) on every tick: `ensured` maps to
@@ -161,6 +165,173 @@ journal (legacy-only mode); this deliberately differs from the core-only
 `UNIMPLEMENTED`, because for a read "not observable here" is a first-class
 answer. All non-terminal and error answers keep the control plane's fail-closed
 poll unchanged.
+
+## Core-managed network attachment operations (B1 step 1)
+
+For Core-managed VMs, `MutationCommand::AttachNetwork`,
+`DetachNetwork`, and `ReplaceNetworkAttachment` (additive Core migration
+`0017_network_attachment_operations.sql`) mutate the durable network
+attachment list and are executed by the Core runtime through an adapter-owned
+whole-mutation seam: the adapter acquires the per-VM `vm_op_lock`, proves the
+VM durably stopped (`Stopped`/`Created`/`Shutdown`), tears down any tracked
+VMM reporting that stopped vocabulary before running the mutation callback so
+its loaded config cannot go stale, and holds that lock across the entire
+proof, teardown, config/nwd side-effect, persistence, rollback, and callback.
+A teardown failure restores the tracked runtime entry and fails typed without
+running the callback or writing network state; a callback failure after
+successful teardown leaves the VMM truthfully retired so a retry converges.
+A tracked VMM that liveness probing proves already exited (`Liveness::Exited`)
+is retired before the callback as well: the stale runtime entry is removed,
+removed-VMM teardown is finalized, console log rotation runs, the vsock relay
+is stopped, boot-liveness pending state is cleared, and lifecycle completion is
+released before `mutation.apply()` runs, so even a callback failure leaves no
+stale dead-VMM runtime state behind while still returning the typed failure. A
+running, paused, unreachable, or otherwise unproven VM returns typed
+`Unsupported` with the exact message
+`stop the VM or wait for live NIC hot-plug`; running-VM live NIC hot-plug is
+not implemented by this step.
+
+Attachment identity is the caller-supplied `attachment_id`, unique per VM;
+multiple NICs may share one network, so the persisted/nwd port identity is
+derived from the attachment id and network ref rather than the network id
+alone. Core, control-plane, agent compatibility/runtime, BFF, and UI share the
+canonical safe-id contract from `chv_common::validate_safe_id` (mirrored
+exactly in `ui/src/lib/webui/vm-network.ts`): non-empty, at most 128 ASCII
+bytes/characters, characters limited to `[A-Za-z0-9._-]`, never `.` alone, and
+never any `..` substring. This rejects `:`, `/`, `\`, whitespace, control
+characters, commas, and non-ASCII input; network attachment/network ids
+additionally reject `:` explicitly (`require_safe_network_attachment_id`) so
+they cannot be ambiguous inside `<attachment_id>::<network_ref>`. Core,
+control-plane/proto, agent adapter/runtime, and BFF validate attachment,
+network, and VM ids with this shared contract before journaling or side
+effects; the agent compatibility adapter validates `DetachNetwork`'s bare
+`attachment_id` before journaling, and the runtime rejects invalid ids in
+attach/detach/replace with typed `InvalidRequest`. The agent explicit-RPC MAC
+converter matches the control-plane converter exactly: `None` and empty string
+mean absent, any other value is validated verbatim with `canonical_mac_address`
+(uppercase normalizes to lowercase; surrounding whitespace, whitespace-only,
+and malformed MACs fail closed with no trimming). The canonical port id is the exact colon-free
+`<attachment_id>::<network_ref>`; decoding accepts only two colon-free
+components and matching is exact on the decoded attachment id (never a prefix
+or substring match). Legacy migrated entries without an explicit id remain
+readable and are matched by MAC fallback, and colon-free legacy bare ids or
+colon-free `<attachment_id>::<network_ref>` ids remain compatible. Persisted
+definitions or port ids carrying colon-containing components (for example
+`a::net::x`, which is ambiguous between attachment `a` + network `net::x` and
+attachment `a::net` + network `x`) are no longer accepted: Core validation
+fails, and the runtime fails closed with typed `Conflict` before side effects
+rather than guessing a match. Default attachment-id derivation is deterministic
+and bounded: the legacy `{vm_id}-{network_id}` base is used while it is a safe
+id of at most 128 characters, then `-2` through `-10000`
+(`chv_common::MAX_DERIVED_ATTACHMENT_SUFFIX`); bases that would exceed 128
+characters use a deterministic safe truncated prefix plus a 16-hex FNV-1a hash
+with the numeric suffix, keeping every candidate safe, <=128 characters, and
+distinct per suffix. The UI mirrors the same candidate function and bound; on
+exhaustion the BFF returns a typed error prompting an explicit `attachment_id`
+and the Add NIC dialog exposes an optional explicit NIC-id field for recovery.
+
+- **Attach:** ensure the network topology/firewall, then create the port through
+  nwd `AttachVmNic`, then atomically upsert the `net` entry in the stored
+  `vm-config.json` (temp-file write, fsync, rename, directory sync, and
+  post-write verification). nwd holds its per-network `network_op_lock` across
+  topology read/apply/upsert, policy record/journal, overlay update, delete,
+  and DHCP/DNS scope coordination (lock order `network_op_lock` ->
+  `fabric_ops` -> `policy_persist`/executor/DHCP/nft locks) and serializes
+  NIC operations per network. `refresh_policy_scope` snapshots firewall and NAT
+  halves atomically under that lock and applies both without releasing, so a
+  concurrent policy save cannot be overwritten by a stale guard reversion and a
+  queued save behind delete cannot resurrect a policy journal entry. nwd
+  validates any non-empty MAC/IP/replace-MAC with the shared canonical MAC/IPv4
+  helpers before topology/tap/DHCP mutation, failing typed `InvalidArgument`;
+  empty values remain the legacy no-op. Each attach is transactional: it tracks
+  whether it created the tap or reused an existing same-port tap (returned as
+  `tap_created`), snapshots prior reused-tap link state and the DHCP hosts
+  file, and deletes only a newly created tap (never a pre-existing tap) while
+  restoring prior bridge/MTU/up state and reverting the DHCP reservation when
+  tap setup, DHCP persistence, mandatory eBPF policy/ingress load, or
+  policy-guard refresh fails. Reused-tap restoration re-reads `ip link` detail
+  before every conditional master/MTU/up restore action so changes made by an
+  earlier restore step are observed. DHCP failures propagate and abort the attach;
+  malformed MAC/IP values or DHCP host delimiters fail typed `InvalidArgument`,
+  while empty reservations remain a no-op. Attach/replace policy refresh is
+  sequential and network-scoped (firewall then NAT): if firewall apply succeeds
+  and NAT refresh fails, attach fails closed and rolls back the NIC/DHCP state,
+  while the successful network-scoped firewall policy update intentionally
+  remains persisted (it is not reverted by attach rollback). If nwd
+  compensation itself fails, nwd returns one typed error preserving the
+  original failure code and appending `; rollback also failed: <rollback>` so
+  both causes are reported and the attach remains failed. A runtime config
+  write failure calls nwd detach only when nwd reported `tap_created=true`
+  (newly created port), preserving a reused pre-existing tap and its DHCP
+  reservation; if rollback detach fails the mutation returns typed
+  `NetworkAttachmentRollbackFailed` preserving the original failure
+  code/context and rollback failure rather than claiming the port was
+  restored.
+- **Detach:** nwd validates encoded `<attachment_id>::<network_ref>` port
+  network against `req.network_id` and rejects malformed encoded values before
+  locking/executor, and when the process has resolved attachment metadata also
+  validates VM/network and any non-empty MAC canonically against it, rejecting
+  mismatches typed `InvalidArgument`; legacy bare/MAC ids without `::` and
+  genuine idempotent already-gone detach remain accepted. The runtime preflights
+  durable rollback addressing and refuses with typed `Conflict` before any
+  nwd/config side effect when it is malformed or unavailable: the network id
+  must satisfy the canonical safe-id contract (`chv_common::validate_safe_id`),
+  the MAC and guest IPv4 must be canonical, and when forwarded CIDR/gateway are
+  present both must form a usable addressing tuple with the guest IP (already
+  empty legacy forwarded fields remain accepted with a valid IP); otherwise
+  delete the nwd port, then atomically remove the config entry. nwd deletes the tap first and then
+  removes the DHCP reservation; a reservation rewrite failure fails the RPC
+  with the tap already gone, and retry converges idempotently (tap-absent and
+  missing/already-removed reservation are no-ops). A runtime config failure
+  re-creates the previous port through nwd; a pre-nwd/preflight failure does not
+  enter rollback, while a post-mutation rollback failure is combined with the
+  original failure in typed `NetworkAttachmentRollbackFailed` rather than
+  claiming rollback completed.
+- **Replace:** require the existing attachment and config entry, preflight the
+  same canonical durable rollback addressing (safe network id, canonical
+  MAC/IPv4, and valid forwarded CIDR/gateway when present) before any side
+  effect (typed `Conflict` when unavailable/malformed, after
+  `SideEffectsPoisoned` checks and before nwd attach/detach or config writes),
+  create the new port before deleting the old one, and atomically replace the
+  config entry. Attach/replace DHCP hosts-file updates and DHCP/DNS scope
+  updates are serialized per network with all other shared-conf/hosts mutations
+  under an in-process async mutex plus an OS file lock, use atomic
+  temp/fsync/rename plus directory fsync, preserve the other scope's lines in
+  the shared `dnsmasq-<network>.conf`, reload dnsmasq with SIGHUP, and roll back
+  to exact prior reservation/file bytes (removing newly created files) on any
+  write or dnsmasq start failure, preserving the original typed error and
+  appending `; rollback also failed: <rollback>` when compensation fails.
+  Executor `start_dnsmasq` uses the same staged atomic path. Same-port replacement reuses
+  the tap and passes the previous MAC so nwd updates/replaces the reservation in
+  place; if the replacement nwd attach phase fails, the runtime defensively
+  re-attaches the previous port (including the previous MAC/addressing) only
+  when the failure occurred after the nwd attach phase began, not for
+  pre-mutation validation/topology failures that never touched the old port.
+  Failures compensate in reverse and attempt every applicable compensation: a
+  new-port failure leaves the old port/config; an old-port detach failure rolls
+  back a newly created (`tap_created=true`) new port while preserving a reused
+  pre-existing replacement tap; a config persistence failure re-attaches the
+  old port (releasing a changed same-port reservation when needed) and also
+  attempts to detach the new port if distinct even when old reattach fails.
+  Cloud-init seed rebuild compensation attempts every seed file and `seed.iso`
+  restore, collects all failures (including open/write/remove errors), and
+  folds them into the typed persistence error with
+  `; cloud-init seed rollback also failed: <details>` while truthfully leaving
+  files whose compensation failed in their new state. All rollback failures are
+  collected; if any compensating call fails, the mutation returns typed
+  `NetworkAttachmentRollbackFailed` preserving the original failure
+  code/context plus rollback details rather than claiming the previous
+  topology was restored. On the success path replace updates the port/config as
+  one Core operation and never leaves the VM without a NIC.
+
+The explicit gRPC RPCs `attach_network`, `detach_network`, and
+`replace_network_attachment` require exact `core-managed` authority and
+persist the terminal Core outcome; explicit `legacy` returns typed
+`Unsupported("<snake_case> requires core-managed mode")`. The legacy
+`add_net` and `remove_device` RPCs remain `unimplemented` at the agent in
+`core-managed`; the control plane routes stopped-VM core-managed requests
+through the explicit Core network operations instead. `apply_network_policy`
+remains the shared firewall-policy carrier.
 
 ## Required capabilities
 - idempotent reconcile loop

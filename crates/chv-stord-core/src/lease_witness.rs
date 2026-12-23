@@ -441,7 +441,7 @@ fn release_blocking(
 }
 
 fn validate_actor(volume_id: &str, holder_node_id: &str, epoch: u64) -> Result<(), ChvError> {
-    if !chv_common::is_safe_id(volume_id) {
+    if !chv_common::is_safe_filesystem_id(volume_id) {
         return Err(ChvError::InvalidArgument {
             field: "volume_id".to_string(),
             reason: format!(

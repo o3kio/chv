@@ -219,6 +219,11 @@ pub async fn list_vms(
                 WHEN vds.desired_power_state IS NOT NULL THEN 'desired'
                 ELSE 'unknown'
             END AS power_state_source,
+            -- CP stopped-admission inputs: raw runtime fallback and explicit
+            -- observed power, exposed without #799 qualification so clients
+            -- can mirror the control plane's exact stopped-state gate.
+            vos.runtime_status AS runtime_status,
+            vos.observed_power_state AS explicit_observed_power_state,
             COALESCE(vos.last_error, '') AS last_error,
             COALESCE(vos.health_status, 'unknown') AS health,
             COALESCE(CAST(vds.cpu_count AS TEXT), '') AS cpu,
@@ -264,6 +269,8 @@ pub async fn list_vms(
                 "desired_generation": r.desired_generation,
                 "observed_power_state": r.observed_power_state,
                 "power_state_source": r.power_state_source,
+                "runtime_status": r.runtime_status,
+                "explicit_observed_power_state": r.explicit_observed_power_state,
                 "last_error": r.last_error,
                 "health": r.health,
                 "cpu": r.cpu,
@@ -408,6 +415,9 @@ pub async fn get_vm(
                 WHEN vds.desired_power_state IS NOT NULL THEN 'desired'
                 ELSE 'unknown'
             END AS power_state_source,
+            -- Same raw admission inputs as the list view.
+            vos.runtime_status AS runtime_status,
+            vos.observed_power_state AS explicit_observed_power_state,
             COALESCE(vos.last_error, '') AS last_error,
             COALESCE(vos.health_status, 'unknown') AS health,
             COALESCE(CAST(vds.cpu_count AS TEXT), '') AS cpu,
@@ -559,6 +569,8 @@ pub async fn get_vm(
                     "desired_generation": r.desired_generation,
                     "observed_power_state": r.observed_power_state,
                     "power_state_source": r.power_state_source,
+                    "runtime_status": r.runtime_status,
+                    "explicit_observed_power_state": r.explicit_observed_power_state,
                     "last_error": r.last_error,
                     "health": r.health,
                     "cpu": r.cpu,
@@ -1405,11 +1417,23 @@ pub async fn create_vm(
             let network_cidr = payload
                 .get("network_cidr")
                 .and_then(|v| v.as_str())
-                .unwrap_or("10.200.0.0/24");
-            let network_gateway = payload
-                .get("network_gateway")
-                .and_then(|v| v.as_str())
-                .unwrap_or("10.200.0.1");
+                .map(str::trim)
+                .unwrap_or("10.200.0.0/24")
+                .to_string();
+            let network_gateway = match payload.get("network_gateway").and_then(|v| v.as_str()) {
+                Some(gateway) => gateway.trim().to_string(),
+                None => chv_common::default_gateway_for_cidr(&network_cidr).map_err(|reason| {
+                    BffError::BadRequest(format!(
+                        "invalid network_cidr '{network_cidr}' for implicit network: {reason}"
+                    ))
+                })?,
+            };
+            chv_common::validate_ipv4_network_cidr_gateway(&network_cidr, &network_gateway)
+                .map_err(|reason| {
+                    BffError::BadRequest(format!(
+                        "invalid implicit network addressing for '{network_id}': {reason}"
+                    ))
+                })?;
 
             // Collision guard (#354): an implicit network must never
             // silently share a SUBNET with an existing network usable on
@@ -1439,7 +1463,7 @@ pub async fn create_vm(
 
             if let Some((other, other_cidr)) = existing
                 .iter()
-                .find(|(_, cidr)| cidrs_overlap(cidr, network_cidr))
+                .find(|(_, cidr)| cidrs_overlap(cidr, &network_cidr))
             {
                 return Err(BffError::Conflict(format!(
                     "network '{}': refusing to implicitly create a network with cidr {} — \
@@ -1473,8 +1497,8 @@ pub async fn create_vm(
                 "#,
             )
             .bind(&network_id)
-            .bind(network_cidr)
-            .bind(network_gateway)
+            .bind(&network_cidr)
+            .bind(&network_gateway)
             .bind(&requested_by)
             .execute(&mut *tx)
             .await
@@ -1500,7 +1524,12 @@ pub async fn create_vm(
     // Insert NIC
     let nic_id = format!("{}-{}", vm_id, network_id);
     let mac_address = generate_mac(&vm_id, &network_id);
-    let ip_address = generate_ip(&vm_id, &network_id, &network_cidr);
+    let ip_address = generate_ip(&vm_id, &network_id, &network_cidr).map_err(|reason| {
+        BffError::BadRequest(format!(
+            "network '{}' has invalid IPv4 CIDR: {reason}",
+            network_id
+        ))
+    })?;
 
     sqlx::query(
         r#"
@@ -2504,6 +2533,8 @@ struct VmRow {
     desired_generation: i64,
     observed_power_state: Option<String>,
     power_state_source: String,
+    runtime_status: Option<String>,
+    explicit_observed_power_state: Option<String>,
     last_error: Option<String>,
     health: String,
     cpu: String,
@@ -2523,6 +2554,8 @@ struct VmSummaryRow {
     desired_generation: i64,
     observed_power_state: Option<String>,
     power_state_source: String,
+    runtime_status: Option<String>,
+    explicit_observed_power_state: Option<String>,
     last_error: Option<String>,
     health: String,
     cpu: String,
@@ -2709,21 +2742,9 @@ pub(crate) async fn enforce_user_quota(
 
 /// Deterministically generate a MAC address from vm_id + network_id.
 /// Sets the locally-administered bit to avoid conflicts with OUI space.
+/// Delegates to the shared helper used by the control-plane attachment IPAM.
 pub(crate) fn generate_mac(vm_id: &str, network_id: &str) -> String {
-    let input = format!("{}:{}", vm_id, network_id);
-    let hash = chv_common::fnv1a_hash(&input);
-    let octets = [
-        0x02, // locally administered
-        ((hash >> 8) & 0xFF) as u8,
-        ((hash >> 16) & 0xFF) as u8,
-        ((hash >> 24) & 0xFF) as u8,
-        ((hash >> 32) & 0xFF) as u8,
-        ((hash >> 40) & 0xFF) as u8,
-    ];
-    format!(
-        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5]
-    )
+    chv_common::generate_mac_address(vm_id, network_id)
 }
 
 /// Do two CIDR strings denote overlapping IPv4 subnets? Used by the
@@ -2766,55 +2787,9 @@ pub(crate) fn cidrs_overlap(a: &str, b: &str) -> bool {
 
 /// Deterministically generate an IP within the given CIDR from vm_id + network_id.
 /// Skips .0 (network), .1 (gateway), and .255 (broadcast for /24).
-pub(crate) fn generate_ip(vm_id: &str, network_id: &str, cidr: &str) -> String {
-    if cidr.is_empty() {
-        // Fallback to deterministic 10.x.x.x when no CIDR is configured
-        let hash = chv_common::fnv1a_hash(vm_id);
-        let o2 = ((hash >> 8) & 0xFF) as u8;
-        let o3 = ((hash >> 16) & 0xFF) as u8;
-        let o4 = ((hash >> 24) & 0xFF) as u8;
-        return format!("10.{}.{}.{}", o2, o3, o4);
-    }
-
-    let (base_str, prefix_str) = cidr.split_once('/').unwrap_or((cidr, "24"));
-    let prefix: u32 = prefix_str.parse().unwrap_or(24);
-    let host_bits = 32u32.saturating_sub(prefix);
-    let total_hosts = if host_bits >= 32 {
-        1u32
-    } else {
-        1u32 << host_bits
-    };
-    let usable_hosts = total_hosts.saturating_sub(3).max(1); // exclude network, gateway, broadcast
-
-    // Parse base IP into u32
-    let base_u32 = base_str
-        .split('.')
-        .map(|s| s.parse::<u8>().unwrap_or(0))
-        .fold(0u32, |acc, octet| (acc << 8) | octet as u32);
-
-    // Network address (masked)
-    let mask = if prefix >= 32 {
-        0xFFFFFFFF
-    } else {
-        0xFFFFFFFFu32 << (32 - prefix)
-    };
-    let network_u32 = base_u32 & mask;
-
-    // Deterministic offset from hash of vm_id + network_id
-    let input = format!("{}-{}", vm_id, network_id);
-    let hash = chv_common::fnv1a_hash(&input);
-    let offset = (hash % usable_hosts as u64) as u32;
-
-    // +2 to skip .0 (network) and .1 (gateway)
-    let host_u32 = network_u32 + 2 + offset;
-
-    let octets = [
-        ((host_u32 >> 24) & 0xFF) as u8,
-        ((host_u32 >> 16) & 0xFF) as u8,
-        ((host_u32 >> 8) & 0xFF) as u8,
-        (host_u32 & 0xFF) as u8,
-    ];
-    format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3])
+/// Delegates to the shared helper used by the control-plane attachment IPAM.
+pub(crate) fn generate_ip(vm_id: &str, network_id: &str, cidr: &str) -> Result<String, String> {
+    chv_common::generate_ipv4_address(vm_id, network_id, cidr)
 }
 
 #[cfg(test)]

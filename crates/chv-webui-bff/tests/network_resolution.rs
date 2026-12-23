@@ -417,8 +417,9 @@ async fn network_create_defaults_absent_gateway() {
             .expect("query gateway");
     assert_eq!(stored.as_deref(), Some("10.78.0.254"));
 
-    // Explicit EMPTY gateway → an operator's deliberate L2-only choice,
-    // kept empty (never silently defaulted).
+    // Explicit EMPTY gateway is refused: a network must never persist an
+    // accepted empty gateway that would silently skip the bridge L3 address
+    // and dnsmasq. Omit it to derive the CIDR's first usable host.
     let (status, body) = post_with_token(
         state.clone(),
         "/v1/networks/create",
@@ -426,15 +427,24 @@ async fn network_create_defaults_absent_gateway() {
         r#"{"name":"tenant-l2","cidr":"10.79.0.0/24","gateway":""}"#,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "create body: {body}");
-    let net_id = body["network_id"].as_str().expect("network_id").to_string();
-    let stored: Option<String> =
-        sqlx::query_scalar("SELECT gateway FROM network_desired_state WHERE network_id = ?")
-            .bind(&net_id)
-            .fetch_one(&state.pool)
-            .await
-            .expect("query gateway");
-    assert_eq!(stored.as_deref(), Some(""));
+    assert_eq!(status, StatusCode::BAD_REQUEST, "create body: {body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("gateway")),
+        "empty gateway rejection must be actionable: {body}"
+    );
+    let stored: Option<String> = sqlx::query_scalar(
+        "SELECT gateway FROM network_desired_state WHERE network_id IN \
+         (SELECT network_id FROM networks WHERE display_name = 'tenant-l2')",
+    )
+    .fetch_optional(&state.pool)
+    .await
+    .expect("query rejected network");
+    assert_eq!(
+        stored, None,
+        "rejected network must not persist desired state"
+    );
 
     // JSON null is NOT an explicit empty string — it means "no value",
     // same as absent, and defaults (pinned: pre-fix it silently
@@ -459,6 +469,122 @@ async fn network_create_defaults_absent_gateway() {
         Some("10.80.0.1"),
         "JSON null must default like an absent field"
     );
+}
+
+#[tokio::test]
+async fn network_create_and_update_reject_malformed_or_unusable_cidr_and_gateway() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+
+    for (label, payload) in [
+        (
+            "noncanonical cidr",
+            r#"{"name":"bad-nc","cidr":"10.0.0.5/24"}"#,
+        ),
+        (
+            "malformed cidr",
+            r#"{"name":"bad-mal","cidr":"not-a-cidr"}"#,
+        ),
+        (
+            "out-of-range prefix",
+            r#"{"name":"bad-pfx","cidr":"10.0.0.0/33"}"#,
+        ),
+        (
+            "slash-31 cidr",
+            r#"{"name":"bad-31","cidr":"10.66.0.0/31"}"#,
+        ),
+        (
+            "slash-32 cidr",
+            r#"{"name":"bad-32","cidr":"10.66.0.1/32"}"#,
+        ),
+        ("empty cidr", r#"{"name":"bad-empty","cidr":""}"#),
+        (
+            "out-of-subnet gateway",
+            r#"{"name":"bad-gw-out","cidr":"10.66.0.0/24","gateway":"10.67.0.1"}"#,
+        ),
+        (
+            "network gateway",
+            r#"{"name":"bad-gw-net","cidr":"10.66.0.0/24","gateway":"10.66.0.0"}"#,
+        ),
+        (
+            "broadcast gateway",
+            r#"{"name":"bad-gw-bc","cidr":"10.66.0.0/24","gateway":"10.66.0.255"}"#,
+        ),
+        (
+            "reserved gateway",
+            r#"{"name":"bad-gw-res","cidr":"10.66.0.0/24","gateway":"0.0.0.0"}"#,
+        ),
+        (
+            "malformed gateway",
+            r#"{"name":"bad-gw-mal","cidr":"10.66.0.0/24","gateway":"10.66.0.300"}"#,
+        ),
+    ] {
+        let (status, body) =
+            post_with_token(state.clone(), "/v1/networks/create", &token, payload).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {body}");
+    }
+    let created: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM network_desired_state WHERE network_id LIKE 'net-%' \
+         AND cidr IN ('10.0.0.5/24','not-a-cidr','10.0.0.0/33','10.66.0.0/31','10.66.0.1/32','10.66.0.0/24')",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        created, 0,
+        "invalid network creates must not persist desired state"
+    );
+
+    let net_id = create_network(&state, &token, "tenant-valid", "10.68.0.0/24").await;
+    for (label, payload) in [
+        (
+            "update noncanonical cidr",
+            serde_json::json!({
+                "network_id": net_id, "cidr": "10.68.0.5/24"
+            }),
+        ),
+        (
+            "update slash-31 cidr",
+            serde_json::json!({
+                "network_id": net_id, "cidr": "10.68.0.0/31"
+            }),
+        ),
+        (
+            "update empty gateway",
+            serde_json::json!({
+                "network_id": net_id, "gateway": ""
+            }),
+        ),
+        (
+            "update broadcast gateway",
+            serde_json::json!({
+                "network_id": net_id, "gateway": "10.68.0.255"
+            }),
+        ),
+        (
+            "update equal/existing ip gateway",
+            serde_json::json!({
+                "network_id": net_id, "gateway": "10.68.0.0"
+            }),
+        ),
+    ] {
+        let (status, body) = post_with_token(
+            state.clone(),
+            "/v1/networks/update",
+            &token,
+            &payload.to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {body}");
+    }
+    let stored: Option<(String, String)> =
+        sqlx::query_as("SELECT cidr, gateway FROM network_desired_state WHERE network_id = ?")
+            .bind(&net_id)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, Some(("10.68.0.0/24".into(), "10.68.0.1".into())));
 }
 
 #[tokio::test]

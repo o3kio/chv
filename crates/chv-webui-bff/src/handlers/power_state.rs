@@ -19,7 +19,7 @@ pub(super) fn explicit_observed_power(raw: Option<&str>) -> Option<&str> {
 /// Authority states are not observations of the hypervisor power state and
 /// take precedence over any stale explicit observed power.
 pub(super) fn is_authority_state(status: Option<&str>) -> bool {
-    matches!(status, Some("Failed" | "Pending"))
+    matches!(status.map(str::trim), Some("Failed" | "Pending"))
 }
 
 pub(super) fn is_running_power_state(status: &str) -> bool {
@@ -44,4 +44,30 @@ pub(super) fn is_volume_freeing_state(status: &str) -> bool {
         status.trim().to_ascii_lowercase().as_str(),
         "stopped" | "failed" | "deleted"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{explicit_observed_power, is_authority_state};
+
+    #[test]
+    fn explicit_observed_power_treats_empty_and_unknown_as_absent() {
+        assert_eq!(explicit_observed_power(None), None);
+        assert_eq!(explicit_observed_power(Some("")), None);
+        assert_eq!(explicit_observed_power(Some("   ")), None);
+        assert_eq!(explicit_observed_power(Some("unknown")), None);
+        assert_eq!(explicit_observed_power(Some(" UnKnOwN ")), None);
+        assert_eq!(explicit_observed_power(Some("  Stopped ")), Some("Stopped"));
+    }
+
+    #[test]
+    fn authority_failed_and_pending_states_take_precedence() {
+        assert!(is_authority_state(Some("Failed")));
+        assert!(is_authority_state(Some("Pending")));
+        assert!(is_authority_state(Some(" Failed ")));
+        assert!(is_authority_state(Some("Pending\t")));
+        assert!(!is_authority_state(Some("Stopped")));
+        assert!(!is_authority_state(Some("failed")));
+        assert!(!is_authority_state(None));
+    }
 }

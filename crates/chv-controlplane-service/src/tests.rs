@@ -27581,8 +27581,13 @@ impl UndispatchableLifecycleRpc {
     fn unsupported_message(self) -> &'static str {
         match self {
             Self::AddDisk => "add_disk is unsupported in core-managed mode",
-            Self::RemoveDevice => "remove_device is unsupported in core-managed mode",
-            Self::AddNet => "add_net is unsupported in core-managed mode",
+            // B1 (#1201): AddNet/RemoveDevice are admitted on core-managed
+            // nodes only when the VM durably proves stopped. These fixtures
+            // carry no desired/observed power state, so the strict gate fails
+            // closed with the exact stopped-VM Unsupported message.
+            Self::RemoveDevice | Self::AddNet => {
+                crate::network_attachment::NETWORK_ATTACHMENT_STOPPED_MESSAGE
+            }
             Self::ResizeDisk => "resize_disk is unsupported in core-managed mode",
             Self::SendGratuitousArp => "send_gratuitous_arp is unsupported in core-managed mode",
         }
@@ -29637,4 +29642,2492 @@ async fn core_managed_snapshot_auto_replay_does_not_strip_lookalike_prefix_names
         );
         assert_eq!(operation_count(&pool).await, 2);
     }
+}
+
+// ---------------------------------------------------------------------------
+// B1 (#1201): Core-managed stopped-VM network attachments
+// ---------------------------------------------------------------------------
+
+fn network_attachment_meta(node_id: &str, operation_id: &str) -> proto::RequestMeta {
+    proto::RequestMeta {
+        operation_id: operation_id.into(),
+        requested_by: "test-user".into(),
+        target_node_id: node_id.into(),
+        desired_state_version: "auto".into(),
+        request_unix_ms: 1000,
+    }
+}
+
+fn network_attachment_spec(
+    attachment_id: &str,
+    network_ref: &str,
+    mac_address: Option<&str>,
+) -> proto::NetworkAttachmentSpec {
+    proto::NetworkAttachmentSpec {
+        attachment_id: attachment_id.into(),
+        network_ref: network_ref.into(),
+        mac_address: mac_address.map(str::to_string),
+        addressing: None,
+        firewall_policy_json: None,
+        l2: None,
+    }
+}
+
+const TEST_NETWORK_ATTACHMENT_CIDR: &str = "10.200.0.0/24";
+const TEST_NETWORK_ATTACHMENT_GATEWAY: &str = "10.200.0.1";
+
+async fn seed_live_network_attachment_network(
+    pool: &StorePool,
+    network_id: &str,
+    node_id: Option<&str>,
+) {
+    sqlx::query("INSERT INTO networks (network_id, node_id, display_name) VALUES (?, ?, ?)")
+        .bind(network_id)
+        .bind(node_id)
+        .bind(network_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO network_desired_state \
+         (network_id, desired_generation, desired_status, cidr, gateway) \
+         VALUES (?, 1, 'Ready', ?, ?)",
+    )
+    .bind(network_id)
+    .bind(TEST_NETWORK_ATTACHMENT_CIDR)
+    .bind(TEST_NETWORK_ATTACHMENT_GATEWAY)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn seed_network_attachment_vm_row(pool: &StorePool, vm_id: &str, node_id: Option<&str>) {
+    sqlx::query("INSERT INTO vms (vm_id, display_name, node_id) VALUES (?, ?, ?)")
+        .bind(vm_id)
+        .bind(vm_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn insert_network_attachment_vm_state(
+    pool: &StorePool,
+    vm_id: &str,
+    node_id: &str,
+    desired_power_state: Option<&str>,
+    runtime_status: Option<&str>,
+    observed_power_state: Option<&str>,
+) {
+    if let Some(desired_power_state) = desired_power_state {
+        sqlx::query(
+            "INSERT INTO vm_desired_state \
+             (vm_id, desired_generation, desired_power_state, target_node_id) \
+             VALUES (?, 1, ?, ?)",
+        )
+        .bind(vm_id)
+        .bind(desired_power_state)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    if runtime_status.is_some() || observed_power_state.is_some() {
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status, health_status, node_id, \
+              observed_power_state) \
+             VALUES (?, 1, ?, 'healthy', ?, ?)",
+        )
+        .bind(vm_id)
+        .bind(runtime_status.unwrap_or("Stopped"))
+        .bind(node_id)
+        .bind(observed_power_state)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+async fn seed_network_attachment_vm(
+    pool: &StorePool,
+    vm_id: &str,
+    node_id: &str,
+    desired_power_state: Option<&str>,
+    runtime_status: Option<&str>,
+    observed_power_state: Option<&str>,
+) {
+    seed_network_attachment_vm_row(pool, vm_id, Some(node_id)).await;
+    insert_network_attachment_vm_state(
+        pool,
+        vm_id,
+        node_id,
+        desired_power_state,
+        runtime_status,
+        observed_power_state,
+    )
+    .await;
+}
+
+fn attach_network_request(
+    node_id: &str,
+    vm_id: &str,
+    operation_id: &str,
+    attachment: proto::NetworkAttachmentSpec,
+) -> proto::AttachNetworkRequest {
+    proto::AttachNetworkRequest {
+        meta: Some(network_attachment_meta(node_id, operation_id)),
+        node_id: node_id.into(),
+        vm_id: vm_id.into(),
+        attachment: Some(attachment),
+    }
+}
+
+fn detach_network_request(
+    node_id: &str,
+    vm_id: &str,
+    operation_id: &str,
+    attachment_id: &str,
+) -> proto::DetachNetworkRequest {
+    proto::DetachNetworkRequest {
+        meta: Some(network_attachment_meta(node_id, operation_id)),
+        node_id: node_id.into(),
+        vm_id: vm_id.into(),
+        attachment_id: attachment_id.into(),
+    }
+}
+
+fn replace_network_attachment_request(
+    node_id: &str,
+    vm_id: &str,
+    operation_id: &str,
+    attachment_id: &str,
+    attachment: proto::NetworkAttachmentSpec,
+) -> proto::ReplaceNetworkAttachmentRequest {
+    proto::ReplaceNetworkAttachmentRequest {
+        meta: Some(network_attachment_meta(node_id, operation_id)),
+        node_id: node_id.into(),
+        vm_id: vm_id.into(),
+        attachment_id: attachment_id.into(),
+        attachment: Some(attachment),
+    }
+}
+
+async fn vm_nic_row_for_test(
+    pool: &StorePool,
+    nic_id: &str,
+) -> Option<(String, String, Option<String>, Option<String>, String)> {
+    sqlx::query_as(
+        "SELECT vm_id, network_id, mac_address, ip_address, nic_model \
+         FROM vm_nic_desired_state WHERE nic_id = ?",
+    )
+    .bind(nic_id)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+async fn operation_type_and_dispatch_node(
+    pool: &StorePool,
+    operation_id: &str,
+) -> (String, Option<String>, String, Option<i64>, Option<String>) {
+    sqlx::query_as(
+        "SELECT operation_type, dispatch_node_id, status, desired_generation, correlation_id \
+         FROM operations WHERE operation_id = ?",
+    )
+    .bind(operation_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn assert_network_attachment_accepted(
+    service: &crate::lifecycle::LifecycleServiceImplementation,
+    pool: &StorePool,
+    request: proto::AttachNetworkRequest,
+    expected_operation_type: &str,
+    expected_node: &str,
+    context: &str,
+) -> String {
+    let ack = service
+        .attach_network(request, None)
+        .await
+        .unwrap_or_else(|error| panic!("{context}: attach failed: {error:?}"));
+    let operation_id = ack.result.expect("ack result").operation_id;
+    let (operation_type, dispatch_node, status, desired_generation, correlation) =
+        operation_type_and_dispatch_node(pool, &operation_id).await;
+    assert_eq!(operation_type, expected_operation_type, "{context}");
+    assert_eq!(dispatch_node.as_deref(), Some(expected_node), "{context}");
+    assert_eq!(status, "Accepted", "{context}");
+    assert!(
+        desired_generation.is_some_and(|generation| generation > 0),
+        "{context}: accepted network operation must reserve a positive generation"
+    );
+    assert!(
+        correlation.is_some(),
+        "{context}: correlation payload must be durable"
+    );
+    operation_id
+}
+
+#[tokio::test]
+async fn core_managed_explicit_network_rpcs_accept_stopped_vm_and_mutate_nic_state() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_network_attachment_vm(
+        &pool,
+        "vm-net-1",
+        "node-cm",
+        Some("Stopped"),
+        Some("Stopped"),
+        None,
+    )
+    .await;
+    seed_live_network_attachment_network(&pool, "net-a", Some("node-cm")).await;
+    seed_live_network_attachment_network(&pool, "net-b", Some("node-cm")).await;
+
+    let attach_operation = assert_network_attachment_accepted(
+        &service,
+        &pool,
+        attach_network_request(
+            "node-advisory",
+            "vm-net-1",
+            "op-net-attach-1",
+            network_attachment_spec("nic-1", "net-a", Some("02:00:00:00:00:01")),
+        ),
+        "AttachNetwork",
+        "node-cm",
+        "stopped attach",
+    )
+    .await;
+    assert_ne!(attach_operation, "op-net-attach-1");
+    assert_eq!(
+        vm_nic_row_for_test(&pool, "nic-1").await,
+        Some((
+            "vm-net-1".into(),
+            "net-a".into(),
+            Some("02:00:00:00:00:01".into()),
+            Some(
+                chv_common::default_attach_ipv4_address(
+                    "vm-net-1",
+                    "net-a",
+                    "nic-1",
+                    TEST_NETWORK_ATTACHMENT_CIDR,
+                )
+                .expect("legacy deterministic IPAM"),
+            ),
+            "virtio".into(),
+        ))
+    );
+
+    let replace_ack = service
+        .replace_network_attachment(
+            replace_network_attachment_request(
+                "node-cm",
+                "vm-net-1",
+                "op-net-replace-1",
+                "nic-1",
+                network_attachment_spec("nic-1", "net-b", Some("02:00:00:00:00:02")),
+            ),
+            None,
+        )
+        .await
+        .expect("stopped replace must be accepted");
+    let replace_operation_id = replace_ack.result.expect("ack result").operation_id;
+    let (operation_type, dispatch_node, status, desired_generation, _) =
+        operation_type_and_dispatch_node(&pool, &replace_operation_id).await;
+    assert_eq!(operation_type, "ReplaceNetworkAttachment");
+    assert_eq!(dispatch_node.as_deref(), Some("node-cm"));
+    assert_eq!(status, "Accepted");
+    assert!(desired_generation.is_some());
+    assert_eq!(
+        vm_nic_row_for_test(&pool, "nic-1").await,
+        Some((
+            "vm-net-1".into(),
+            "net-b".into(),
+            Some("02:00:00:00:00:02".into()),
+            Some(
+                chv_common::default_attach_ipv4_address(
+                    "vm-net-1",
+                    "net-b",
+                    "nic-1",
+                    TEST_NETWORK_ATTACHMENT_CIDR,
+                )
+                .expect("legacy deterministic IPAM"),
+            ),
+            "virtio".into(),
+        ))
+    );
+
+    let detach_ack = service
+        .detach_network(
+            detach_network_request("node-cm", "vm-net-1", "op-net-detach-1", "nic-1"),
+            None,
+        )
+        .await
+        .expect("stopped detach must be accepted");
+    let detach_operation_id = detach_ack.result.expect("ack result").operation_id;
+    let (operation_type, dispatch_node, status, desired_generation, _) =
+        operation_type_and_dispatch_node(&pool, &detach_operation_id).await;
+    assert_eq!(operation_type, "DetachNetwork");
+    assert_eq!(dispatch_node.as_deref(), Some("node-cm"));
+    assert_eq!(status, "Accepted");
+    assert!(desired_generation.is_some());
+    assert_eq!(vm_nic_row_for_test(&pool, "nic-1").await, None);
+}
+
+#[tokio::test]
+async fn core_managed_network_attachment_accepts_quiescent_state_variants() {
+    let variants = [
+        (
+            "desired-stopped-runtime-created",
+            "Stopped",
+            "Created",
+            None,
+        ),
+        (
+            "desired-created-runtime-shutdown",
+            "Created",
+            "Shutdown",
+            None,
+        ),
+        (
+            "explicit-observed-stopped-overrides-runtime",
+            "Stopped",
+            "Created",
+            Some("Stopped"),
+        ),
+        (
+            "explicit-unknown-falls-back-to-runtime",
+            "Stopped",
+            "Shutdown",
+            Some(" UnKnOwN "),
+        ),
+    ];
+    for (label, desired, runtime, observed) in variants {
+        let (service, pool) = snapshot_family_test_service().await;
+        seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+        seed_network_attachment_vm(
+            &pool,
+            "vm-net-state",
+            "node-cm",
+            Some(desired),
+            Some(runtime),
+            observed,
+        )
+        .await;
+        seed_live_network_attachment_network(&pool, "net-state", Some("node-cm")).await;
+
+        assert_network_attachment_accepted(
+            &service,
+            &pool,
+            attach_network_request(
+                "node-cm",
+                "vm-net-state",
+                &format!("op-{label}"),
+                network_attachment_spec("nic-state", "net-state", None),
+            ),
+            "AttachNetwork",
+            "node-cm",
+            label,
+        )
+        .await;
+        assert!(
+            vm_nic_row_for_test(&pool, "nic-state").await.is_some(),
+            "{label}: accepted attach must persist the NIC desired row"
+        );
+    }
+}
+
+#[tokio::test]
+async fn core_managed_network_attachment_refuses_unproven_or_running_vm_without_side_effects() {
+    let cases = [
+        ("desired-running", Some("Running"), Some("Stopped"), None),
+        ("runtime-running", Some("Stopped"), Some("Running"), None),
+        (
+            "explicit-observed-running-overrides-runtime",
+            Some("Stopped"),
+            Some("Stopped"),
+            Some("Running"),
+        ),
+        (
+            "runtime-failed-overrides-explicit-stopped",
+            Some("Stopped"),
+            Some("Failed"),
+            Some("Stopped"),
+        ),
+        (
+            "runtime-pending-overrides-explicit-shutdown",
+            Some("Created"),
+            Some("Pending"),
+            Some("Shutdown"),
+        ),
+        (
+            "trimmed-runtime-failed-overrides-explicit-stopped",
+            Some("Stopped"),
+            Some(" Failed "),
+            Some("Stopped"),
+        ),
+        (
+            "observed-failed",
+            Some("Stopped"),
+            Some("Stopped"),
+            Some("Failed"),
+        ),
+        (
+            "observed-pending",
+            Some("Stopped"),
+            Some("Stopped"),
+            Some("Pending"),
+        ),
+        (
+            "explicit-observed-unknown-with-running-runtime",
+            Some("Stopped"),
+            Some("Running"),
+            Some("Unknown"),
+        ),
+        ("missing-desired-row", None, Some("Stopped"), None),
+        ("missing-observed-row", Some("Stopped"), None, None),
+        ("desired-blank", Some("   "), Some("Stopped"), None),
+        (
+            "unrecognized-desired",
+            Some("Paused"),
+            Some("Stopped"),
+            None,
+        ),
+    ];
+    for (label, desired, runtime, observed) in cases {
+        let (service, pool) = snapshot_family_test_service().await;
+        seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+        seed_network_attachment_vm(
+            &pool,
+            "vm-net-refuse",
+            "node-cm",
+            desired,
+            runtime,
+            observed,
+        )
+        .await;
+        seed_live_network_attachment_network(&pool, "net-refuse", Some("node-cm")).await;
+
+        let error = service
+            .attach_network(
+                attach_network_request(
+                    "node-cm",
+                    "vm-net-refuse",
+                    "op-net-refused",
+                    network_attachment_spec("nic-refused", "net-refuse", None),
+                ),
+                None,
+            )
+            .await
+            .expect_err("non-stopped VM must fail closed");
+        match error {
+            ControlPlaneServiceError::Unsupported(message) => {
+                assert_eq!(
+                    message,
+                    crate::network_attachment::NETWORK_ATTACHMENT_STOPPED_MESSAGE,
+                    "{label}"
+                );
+            }
+            other => panic!("{label}: expected Unsupported, got {other:?}"),
+        }
+        assert_eq!(
+            operation_count(&pool).await,
+            0,
+            "{label}: refusal must not journal an operation"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM vm_nic_desired_state")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0,
+            "{label}: refusal must not write NIC desired state"
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_network_rpcs_require_core_managed_authority() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-legacy", Some("legacy")).await;
+    seed_network_attachment_vm(
+        &pool,
+        "vm-legacy-net",
+        "node-legacy",
+        Some("Stopped"),
+        Some("Stopped"),
+        None,
+    )
+    .await;
+    seed_live_network_attachment_network(&pool, "net-legacy", Some("node-legacy")).await;
+
+    let attach_error = service
+        .attach_network(
+            attach_network_request(
+                "node-legacy",
+                "vm-legacy-net",
+                "op-legacy-attach",
+                network_attachment_spec("nic-legacy", "net-legacy", None),
+            ),
+            None,
+        )
+        .await
+        .expect_err("legacy attach must be refused");
+    assert!(matches!(
+        attach_error,
+        ControlPlaneServiceError::Unsupported(ref message)
+            if message == "attach_network requires core-managed mode"
+    ));
+
+    let detach_error = service
+        .detach_network(
+            detach_network_request(
+                "node-legacy",
+                "vm-legacy-net",
+                "op-legacy-detach",
+                "nic-legacy",
+            ),
+            None,
+        )
+        .await
+        .expect_err("legacy detach must be refused");
+    assert!(matches!(
+        detach_error,
+        ControlPlaneServiceError::Unsupported(ref message)
+            if message == "detach_network requires core-managed mode"
+    ));
+
+    let replace_error = service
+        .replace_network_attachment(
+            replace_network_attachment_request(
+                "node-legacy",
+                "vm-legacy-net",
+                "op-legacy-replace",
+                "nic-legacy",
+                network_attachment_spec("nic-legacy", "net-legacy", None),
+            ),
+            None,
+        )
+        .await
+        .expect_err("legacy replace must be refused");
+    assert!(matches!(
+        replace_error,
+        ControlPlaneServiceError::Unsupported(ref message)
+            if message == "replace_network_attachment requires core-managed mode"
+    ));
+    assert_eq!(operation_count(&pool).await, 0);
+
+    for (label, seed_inventory, mode) in [
+        ("null-authority", true, None),
+        ("no-inventory", false, None),
+        ("core-native", true, Some("core-native")),
+        ("unknown-mode", true, Some("future-mode")),
+    ] {
+        let (service, pool) = snapshot_family_test_service().await;
+        if seed_inventory {
+            seed_node_with_authority_mode(&pool, "node-failclosed", mode).await;
+        } else {
+            seed_node_without_inventory(&pool, "node-failclosed").await;
+        }
+        seed_network_attachment_vm(
+            &pool,
+            "vm-failclosed",
+            "node-failclosed",
+            Some("Stopped"),
+            Some("Stopped"),
+            None,
+        )
+        .await;
+        let error = service
+            .attach_network(
+                attach_network_request(
+                    "node-failclosed",
+                    "vm-failclosed",
+                    "op-failclosed",
+                    network_attachment_spec("nic-failclosed", "net-failclosed", None),
+                ),
+                None,
+            )
+            .await
+            .expect_err("non-explicit authority must fail closed");
+        assert!(
+            matches!(error, ControlPlaneServiceError::FailedPrecondition(_)),
+            "{label}: expected FailedPrecondition, got {error:?}"
+        );
+        assert_eq!(operation_count(&pool).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn core_managed_add_net_and_remove_device_route_stopped_vm_through_network_operations() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_network_attachment_vm(
+        &pool,
+        "vm-legacy-carrier",
+        "node-cm",
+        Some("Stopped"),
+        Some("Stopped"),
+        None,
+    )
+    .await;
+    seed_live_network_attachment_network(&pool, "net-legacy-carrier", Some("node-cm")).await;
+
+    let add_ack = service
+        .add_net(
+            proto::AddNetRequest {
+                meta: Some(network_attachment_meta("node-cm", "op-add-net-1")),
+                node_id: "node-cm".into(),
+                vm_id: "vm-legacy-carrier".into(),
+                tap_name: "tap0".into(),
+                mac_address: "02:00:00:00:00:AA".into(),
+                net_id: "net-legacy-carrier".into(),
+            },
+            None,
+        )
+        .await
+        .expect("stopped core-managed AddNet must be admitted");
+    let add_operation_id = add_ack.result.expect("ack result").operation_id;
+    let (operation_type, dispatch_node, status, desired_generation, correlation) =
+        operation_type_and_dispatch_node(&pool, &add_operation_id).await;
+    assert_eq!(
+        operation_type, "AttachNetwork",
+        "core-managed AddNet must route through the Core AttachNetwork operation"
+    );
+    assert_eq!(dispatch_node.as_deref(), Some("node-cm"));
+    assert_eq!(status, "Accepted");
+    assert!(desired_generation.is_some());
+    assert!(correlation.is_some());
+    let derived_nic_id = "vm-legacy-carrier-net-legacy-carrier";
+    assert_eq!(
+        vm_nic_row_for_test(&pool, derived_nic_id).await,
+        Some((
+            "vm-legacy-carrier".into(),
+            "net-legacy-carrier".into(),
+            Some("02:00:00:00:00:aa".into()),
+            Some(
+                chv_common::generate_ipv4_address(
+                    "vm-legacy-carrier",
+                    "net-legacy-carrier",
+                    TEST_NETWORK_ATTACHMENT_CIDR,
+                )
+                .expect("legacy deterministic IPAM"),
+            ),
+            "virtio".into(),
+        ))
+    );
+
+    let remove_ack = service
+        .remove_device(
+            proto::RemoveDeviceRequest {
+                meta: Some(network_attachment_meta("node-cm", "op-remove-device-1")),
+                node_id: "node-cm".into(),
+                vm_id: "vm-legacy-carrier".into(),
+                device_id: derived_nic_id.into(),
+            },
+            None,
+        )
+        .await
+        .expect("stopped core-managed RemoveDevice must be admitted");
+    let remove_operation_id = remove_ack.result.expect("ack result").operation_id;
+    let (operation_type, dispatch_node, status, desired_generation, _) =
+        operation_type_and_dispatch_node(&pool, &remove_operation_id).await;
+    assert_eq!(
+        operation_type, "DetachNetwork",
+        "core-managed RemoveDevice must route through the Core DetachNetwork operation"
+    );
+    assert_eq!(dispatch_node.as_deref(), Some("node-cm"));
+    assert_eq!(status, "Accepted");
+    assert!(desired_generation.is_some());
+    assert_eq!(vm_nic_row_for_test(&pool, derived_nic_id).await, None);
+}
+
+#[tokio::test]
+async fn core_managed_add_net_and_remove_device_refuse_running_vm_without_journaling() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_network_attachment_vm(
+        &pool,
+        "vm-running-carrier",
+        "node-cm",
+        Some("Running"),
+        Some("Running"),
+        None,
+    )
+    .await;
+    seed_live_network_attachment_network(&pool, "net-running-carrier", Some("node-cm")).await;
+
+    let add_error = service
+        .add_net(
+            proto::AddNetRequest {
+                meta: Some(network_attachment_meta("node-cm", "op-add-running")),
+                node_id: "node-cm".into(),
+                vm_id: "vm-running-carrier".into(),
+                tap_name: "tap0".into(),
+                mac_address: String::new(),
+                net_id: "net-running-carrier".into(),
+            },
+            None,
+        )
+        .await
+        .expect_err("running AddNet must fail closed");
+    assert!(matches!(
+        add_error,
+        ControlPlaneServiceError::Unsupported(ref message)
+            if message == crate::network_attachment::NETWORK_ATTACHMENT_STOPPED_MESSAGE
+    ));
+    assert_eq!(operation_count(&pool).await, 0);
+
+    let remove_error = service
+        .remove_device(
+            proto::RemoveDeviceRequest {
+                meta: Some(network_attachment_meta("node-cm", "op-remove-running")),
+                node_id: "node-cm".into(),
+                vm_id: "vm-running-carrier".into(),
+                device_id: "vm-running-carrier-net-running-carrier".into(),
+            },
+            None,
+        )
+        .await
+        .expect_err("running RemoveDevice must fail closed");
+    assert!(matches!(
+        remove_error,
+        ControlPlaneServiceError::Unsupported(ref message)
+            if message == crate::network_attachment::NETWORK_ATTACHMENT_STOPPED_MESSAGE
+    ));
+    assert_eq!(operation_count(&pool).await, 0);
+}
+
+#[tokio::test]
+async fn core_managed_network_attachment_same_network_nics_get_scoped_default_addressing() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_network_attachment_vm(
+        &pool,
+        "vm-multi-nic",
+        "node-cm",
+        Some("Stopped"),
+        Some("Stopped"),
+        None,
+    )
+    .await;
+    seed_live_network_attachment_network(&pool, "net-multi", Some("node-cm")).await;
+    sqlx::query(
+        "UPDATE network_desired_state SET cidr = '10.48.0.0/24', gateway = '10.48.0.1' \
+         WHERE network_id = 'net-multi'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let default_id = chv_common::default_attachment_id("vm-multi-nic", "net-multi");
+    assert_network_attachment_accepted(
+        &service,
+        &pool,
+        attach_network_request(
+            "node-cm",
+            "vm-multi-nic",
+            "op-multi-default",
+            network_attachment_spec(&default_id, "net-multi", None),
+        ),
+        "AttachNetwork",
+        "node-cm",
+        "first default-id NIC",
+    )
+    .await;
+    let second_id = format!("{default_id}-2");
+    assert_network_attachment_accepted(
+        &service,
+        &pool,
+        attach_network_request(
+            "node-cm",
+            "vm-multi-nic",
+            "op-multi-second",
+            network_attachment_spec(&second_id, "net-multi", None),
+        ),
+        "AttachNetwork",
+        "node-cm",
+        "second same-network NIC",
+    )
+    .await;
+
+    let first_mac =
+        chv_common::default_attach_mac_address("vm-multi-nic", "net-multi", &default_id);
+    let first_ip = chv_common::default_attach_ipv4_address(
+        "vm-multi-nic",
+        "net-multi",
+        &default_id,
+        "10.48.0.0/24",
+    )
+    .expect("valid IPAM");
+    let second_mac =
+        chv_common::default_attach_mac_address("vm-multi-nic", "net-multi", &second_id);
+    let second_ip = chv_common::default_attach_ipv4_address(
+        "vm-multi-nic",
+        "net-multi",
+        &second_id,
+        "10.48.0.0/24",
+    )
+    .expect("valid IPAM");
+    assert_eq!(
+        first_mac,
+        chv_common::generate_mac_address("vm-multi-nic", "net-multi"),
+        "legacy default id must preserve the legacy MAC result"
+    );
+    assert_eq!(
+        first_ip,
+        chv_common::generate_ipv4_address("vm-multi-nic", "net-multi", "10.48.0.0/24")
+            .expect("valid IPAM"),
+        "legacy default id must preserve the legacy IP result"
+    );
+    assert_ne!(first_mac, second_mac);
+    assert_ne!(first_ip, second_ip);
+    assert_eq!(
+        vm_nic_row_for_test(&pool, &default_id).await,
+        Some((
+            "vm-multi-nic".into(),
+            "net-multi".into(),
+            Some(first_mac),
+            Some(first_ip),
+            "virtio".into(),
+        ))
+    );
+    assert_eq!(
+        vm_nic_row_for_test(&pool, &second_id).await,
+        Some((
+            "vm-multi-nic".into(),
+            "net-multi".into(),
+            Some(second_mac),
+            Some(second_ip),
+            "virtio".into(),
+        ))
+    );
+}
+
+#[tokio::test]
+async fn core_managed_network_attachment_rejects_duplicate_mac_and_same_network_ip_before_journaling(
+) {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_network_attachment_vm(
+        &pool,
+        "vm-dup-nic",
+        "node-cm",
+        Some("Stopped"),
+        Some("Stopped"),
+        None,
+    )
+    .await;
+    seed_live_network_attachment_network(&pool, "net-dup-a", Some("node-cm")).await;
+    seed_live_network_attachment_network(&pool, "net-dup-b", Some("node-cm")).await;
+
+    assert_network_attachment_accepted(
+        &service,
+        &pool,
+        attach_network_request(
+            "node-cm",
+            "vm-dup-nic",
+            "op-dup-first",
+            network_attachment_spec("nic-dup-1", "net-dup-a", Some("02:00:00:00:00:71")),
+        ),
+        "AttachNetwork",
+        "node-cm",
+        "first duplicate-test NIC",
+    )
+    .await;
+    assert_eq!(operation_count(&pool).await, 1);
+
+    // Duplicate MAC across networks is rejected before journaling.
+    let duplicate_mac = service
+        .attach_network(
+            attach_network_request(
+                "node-cm",
+                "vm-dup-nic",
+                "op-dup-mac",
+                network_attachment_spec("nic-dup-2", "net-dup-b", Some("02:00:00:00:00:71")),
+            ),
+            None,
+        )
+        .await
+        .expect_err("duplicate MAC must be refused");
+    assert!(
+        matches!(duplicate_mac, ControlPlaneServiceError::Conflict(ref message)
+            if message.contains("MAC address")),
+        "expected Conflict, got {duplicate_mac:?}"
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+    assert_eq!(vm_nic_row_for_test(&pool, "nic-dup-2").await, None);
+
+    // Duplicate IP on the same network is rejected before journaling.
+    let mut first_with_ip =
+        network_attachment_spec("nic-dup-ip-1", "net-dup-c", Some("02:00:00:00:00:81"));
+    first_with_ip.addressing = Some(proto::NicAddressingSpec {
+        ip_address: "10.49.0.5".into(),
+        cidr: "10.49.0.0/24".into(),
+        gateway: "10.49.0.1".into(),
+    });
+    seed_live_network_attachment_network(&pool, "net-dup-c", Some("node-cm")).await;
+    sqlx::query(
+        "UPDATE network_desired_state SET cidr = '10.49.0.0/24', gateway = '10.49.0.1' \
+         WHERE network_id = 'net-dup-c'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_network_attachment_accepted(
+        &service,
+        &pool,
+        attach_network_request("node-cm", "vm-dup-nic", "op-dup-ip-first", first_with_ip),
+        "AttachNetwork",
+        "node-cm",
+        "first same-network IP NIC",
+    )
+    .await;
+    assert_eq!(operation_count(&pool).await, 2);
+
+    let mut second_with_same_ip =
+        network_attachment_spec("nic-dup-ip-2", "net-dup-c", Some("02:00:00:00:00:82"));
+    second_with_same_ip.addressing = Some(proto::NicAddressingSpec {
+        ip_address: "10.49.0.5".into(),
+        cidr: "10.49.0.0/24".into(),
+        gateway: "10.49.0.1".into(),
+    });
+    let duplicate_ip = service
+        .attach_network(
+            attach_network_request(
+                "node-cm",
+                "vm-dup-nic",
+                "op-dup-ip-second",
+                second_with_same_ip,
+            ),
+            None,
+        )
+        .await
+        .expect_err("duplicate same-network IP must be refused");
+    assert!(
+        matches!(duplicate_ip, ControlPlaneServiceError::Conflict(ref message)
+            if message.contains("IP address")),
+        "expected Conflict, got {duplicate_ip:?}"
+    );
+    assert_eq!(operation_count(&pool).await, 2);
+    assert_eq!(vm_nic_row_for_test(&pool, "nic-dup-ip-2").await, None);
+
+    // Replace onto a sibling's MAC/IP is also rejected before journaling.
+    let replace_request = replace_network_attachment_request(
+        "node-cm",
+        "vm-dup-nic",
+        "op-dup-replace",
+        "nic-dup-ip-1",
+        network_attachment_spec("nic-dup-ip-1", "net-dup-c", Some("02:00:00:00:00:82")),
+    );
+    // Add a sibling holding the target MAC on a different network.
+    let mut sibling = network_attachment_spec("nic-dup-3", "net-dup-b", Some("02:00:00:00:00:82"));
+    sibling.addressing = Some(proto::NicAddressingSpec {
+        ip_address: "10.49.0.99".into(),
+        cidr: "10.49.0.0/24".into(),
+        gateway: "10.49.0.1".into(),
+    });
+    assert_network_attachment_accepted(
+        &service,
+        &pool,
+        attach_network_request("node-cm", "vm-dup-nic", "op-dup-sibling", sibling),
+        "AttachNetwork",
+        "node-cm",
+        "sibling MAC holder",
+    )
+    .await;
+    assert_eq!(operation_count(&pool).await, 3);
+    let replace_error = service
+        .replace_network_attachment(replace_request, None)
+        .await
+        .expect_err("replace onto sibling MAC must be refused");
+    assert!(
+        matches!(replace_error, ControlPlaneServiceError::Conflict(ref message)
+            if message.contains("MAC address")),
+        "expected Conflict, got {replace_error:?}"
+    );
+    assert_eq!(operation_count(&pool).await, 3);
+}
+
+#[tokio::test]
+async fn concurrent_duplicate_network_attachment_admissions_accept_only_one() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_network_attachment_vm(
+        &pool,
+        "vm-race-nic",
+        "node-cm",
+        Some("Stopped"),
+        Some("Stopped"),
+        None,
+    )
+    .await;
+    seed_live_network_attachment_network(&pool, "net-race-a", Some("node-cm")).await;
+    seed_live_network_attachment_network(&pool, "net-race-b", Some("node-cm")).await;
+
+    let request_a = attach_network_request(
+        "node-cm",
+        "vm-race-nic",
+        "op-race-mac-a",
+        network_attachment_spec("nic-race-a", "net-race-a", Some("02:00:00:00:00:a1")),
+    );
+    let request_b = attach_network_request(
+        "node-cm",
+        "vm-race-nic",
+        "op-race-mac-b",
+        network_attachment_spec("nic-race-b", "net-race-b", Some("02:00:00:00:00:a1")),
+    );
+    let (result_a, result_b) = tokio::join!(
+        service.attach_network(request_a.clone(), None),
+        service.attach_network(request_b.clone(), None)
+    );
+    let mut accepted = Vec::new();
+    let mut conflicts = Vec::new();
+    for (label, result, nic_id) in [("a", result_a, "nic-race-a"), ("b", result_b, "nic-race-b")] {
+        match result {
+            Ok(_) => accepted.push((label, nic_id)),
+            Err(ControlPlaneServiceError::Conflict(message)) => {
+                assert!(
+                    message.contains("MAC address"),
+                    "loser {label} conflict must explain MAC collision, got: {message}"
+                );
+                conflicts.push(label);
+            }
+            Err(other) => panic!("loser {label} must be typed Conflict, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        accepted.len(),
+        1,
+        "exactly one concurrent duplicate MAC may be accepted"
+    );
+    assert_eq!(
+        conflicts.len(),
+        1,
+        "exactly one concurrent duplicate MAC must conflict"
+    );
+    let (winner_label, winner_nic) = accepted[0];
+    let loser_nic = if winner_label == "a" {
+        "nic-race-b"
+    } else {
+        "nic-race-a"
+    };
+    assert!(
+        vm_nic_row_for_test(&pool, winner_nic).await.is_some(),
+        "winner NIC row must exist"
+    );
+    assert_eq!(
+        vm_nic_row_for_test(&pool, loser_nic).await,
+        None,
+        "loser must not leave a conflicting optimistic NIC row"
+    );
+    let accepted_ops: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE status = 'Accepted'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        accepted_ops, 1,
+        "only the winner may be accepted for dispatch"
+    );
+
+    // Same-attachment replay of the winner still converges after the race.
+    let winner_request = if winner_label == "a" {
+        request_a
+    } else {
+        request_b
+    };
+    service
+        .attach_network(winner_request, None)
+        .await
+        .expect("winner replay must remain idempotent");
+    // Replace preserving the winner's own MAC remains valid under the indexes.
+    let winner_mac = "02:00:00:00:00:a1";
+    let winner_network = if winner_label == "a" {
+        "net-race-a"
+    } else {
+        "net-race-b"
+    };
+    service
+        .replace_network_attachment(
+            replace_network_attachment_request(
+                "node-cm",
+                "vm-race-nic",
+                "op-race-replace-same",
+                winner_nic,
+                network_attachment_spec(winner_nic, winner_network, Some(winner_mac)),
+            ),
+            None,
+        )
+        .await
+        .expect("same-attachment replace preserving MAC must remain valid");
+
+    // Concurrent duplicate same-network IP admission is likewise serialized.
+    let mut ip_a =
+        network_attachment_spec("nic-race-ip-a", "net-race-a", Some("02:00:00:00:00:b1"));
+    ip_a.addressing = Some(proto::NicAddressingSpec {
+        ip_address: "10.73.0.5".into(),
+        cidr: "10.73.0.0/24".into(),
+        gateway: "10.73.0.1".into(),
+    });
+    let mut ip_b =
+        network_attachment_spec("nic-race-ip-b", "net-race-a", Some("02:00:00:00:00:b2"));
+    ip_b.addressing = Some(proto::NicAddressingSpec {
+        ip_address: "10.73.0.5".into(),
+        cidr: "10.73.0.0/24".into(),
+        gateway: "10.73.0.1".into(),
+    });
+    sqlx::query("UPDATE network_desired_state SET cidr = '10.73.0.0/24', gateway = '10.73.0.1' WHERE network_id = 'net-race-a'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (ip_result_a, ip_result_b) = tokio::join!(
+        service.attach_network(
+            attach_network_request("node-cm", "vm-race-nic", "op-race-ip-a", ip_a),
+            None,
+        ),
+        service.attach_network(
+            attach_network_request("node-cm", "vm-race-nic", "op-race-ip-b", ip_b),
+            None,
+        )
+    );
+    let mut ip_accepted = 0;
+    let mut ip_conflicts = 0;
+    for result in [ip_result_a, ip_result_b] {
+        match result {
+            Ok(_) => ip_accepted += 1,
+            Err(ControlPlaneServiceError::Conflict(message)) => {
+                assert!(
+                    message.contains("IP address"),
+                    "IP race loser must explain IP collision, got: {message}"
+                );
+                ip_conflicts += 1;
+            }
+            Err(other) => panic!("IP race loser must be typed Conflict, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        ip_accepted, 1,
+        "exactly one same-network IP NIC may be accepted"
+    );
+    assert_eq!(
+        ip_conflicts, 1,
+        "exactly one duplicate same-network IP must conflict"
+    );
+    let stored_race_ip: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM vm_nic_desired_state \
+         WHERE vm_id = 'vm-race-nic' AND network_id = 'net-race-a' AND ip_address = '10.73.0.5'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored_race_ip, 1,
+        "duplicate same-network IP row must not be persisted"
+    );
+}
+
+#[tokio::test]
+async fn core_managed_network_attachment_replay_and_same_mac_ip_replace_remain_valid() {
+    let (service, pool) = network_replay_fixture().await;
+    let attach_request = attach_network_request(
+        "node-cm",
+        "vm-net-replay",
+        "op-valid-replay",
+        network_attachment_spec("nic-1", "net-a", Some("02:00:00:00:00:91")),
+    );
+    assert_network_attachment_accepted(
+        &service,
+        &pool,
+        attach_request.clone(),
+        "AttachNetwork",
+        "node-cm",
+        "initial attach",
+    )
+    .await;
+    let row_after_attach = vm_nic_row_for_test(&pool, "nic-1").await;
+
+    // Same-attachment replay with identical config is idempotent.
+    service
+        .attach_network(attach_request, None)
+        .await
+        .expect("same-attachment replay must be accepted");
+    assert_eq!(
+        vm_nic_row_for_test(&pool, "nic-1").await,
+        row_after_attach,
+        "replay must keep the same row"
+    );
+
+    // Add a sibling with distinct MAC/IP on the same network.
+    assert_network_attachment_accepted(
+        &service,
+        &pool,
+        attach_network_request(
+            "node-cm",
+            "vm-net-replay",
+            "op-valid-sibling",
+            network_attachment_spec("nic-2", "net-a", Some("02:00:00:00:00:92")),
+        ),
+        "AttachNetwork",
+        "node-cm",
+        "sibling attach",
+    )
+    .await;
+
+    // Replace preserving nic-1's own MAC/IP remains valid because collision
+    // checks compare against the other NICs only.
+    let replacement = network_attachment_spec("nic-1", "net-a", Some("02:00:00:00:00:91"));
+    service
+        .replace_network_attachment(
+            replace_network_attachment_request(
+                "node-cm",
+                "vm-net-replay",
+                "op-valid-replace",
+                "nic-1",
+                replacement,
+            ),
+            None,
+        )
+        .await
+        .expect("replace preserving own MAC/IP must be accepted");
+}
+
+#[tokio::test]
+async fn core_managed_network_attachment_rejects_conflicts_and_missing_replace_target() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_network_attachment_vm(
+        &pool,
+        "vm-conflict",
+        "node-cm",
+        Some("Stopped"),
+        Some("Stopped"),
+        None,
+    )
+    .await;
+    seed_live_network_attachment_network(&pool, "net-conflict-a", Some("node-cm")).await;
+    seed_live_network_attachment_network(&pool, "net-conflict-b", Some("node-cm")).await;
+    sqlx::query(
+        "INSERT INTO vm_nic_desired_state \
+         (nic_id, vm_id, network_id, mac_address, ip_address, nic_model) \
+         VALUES ('nic-conflict', 'vm-conflict', 'net-conflict-a', \
+                 '02:00:00:00:00:21', NULL, 'virtio')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let conflict_error = service
+        .attach_network(
+            attach_network_request(
+                "node-cm",
+                "vm-conflict",
+                "op-attach-conflict",
+                network_attachment_spec("nic-conflict", "net-conflict-b", None),
+            ),
+            None,
+        )
+        .await
+        .expect_err("conflicting attachment under the same id must be rejected");
+    assert!(
+        matches!(conflict_error, ControlPlaneServiceError::InvalidArgument(_)),
+        "expected InvalidArgument, got {conflict_error:?}"
+    );
+    assert_eq!(operation_count(&pool).await, 0);
+    assert_eq!(
+        vm_nic_row_for_test(&pool, "nic-conflict")
+            .await
+            .map(|row| row.1),
+        Some("net-conflict-a".into()),
+        "the existing attachment must remain unchanged"
+    );
+
+    let missing_replace_error = service
+        .replace_network_attachment(
+            replace_network_attachment_request(
+                "node-cm",
+                "vm-conflict",
+                "op-replace-missing",
+                "nic-missing",
+                network_attachment_spec("nic-missing", "net-conflict-b", None),
+            ),
+            None,
+        )
+        .await
+        .expect_err("replace of a missing attachment must be rejected");
+    assert!(
+        matches!(
+            missing_replace_error,
+            ControlPlaneServiceError::InvalidArgument(_)
+        ),
+        "expected InvalidArgument, got {missing_replace_error:?}"
+    );
+    assert_eq!(operation_count(&pool).await, 0);
+
+    let detach_missing_ack = service
+        .detach_network(
+            detach_network_request("node-cm", "vm-conflict", "op-detach-missing", "nic-missing"),
+            None,
+        )
+        .await
+        .expect("detaching a missing attachment must converge idempotently");
+    assert_eq!(detach_missing_ack.result.expect("ack result").status, "OK");
+    assert_eq!(operation_count(&pool).await, 1);
+
+    // A NIC id owned by another VM must not be stolen by a new attach.
+    seed_network_attachment_vm(
+        &pool,
+        "vm-other",
+        "node-cm",
+        Some("Stopped"),
+        Some("Stopped"),
+        None,
+    )
+    .await;
+    seed_network_attachment_vm(
+        &pool,
+        "vm-owner",
+        "node-cm",
+        Some("Stopped"),
+        Some("Stopped"),
+        None,
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO vm_nic_desired_state \
+         (nic_id, vm_id, network_id, mac_address, ip_address, nic_model) \
+         VALUES ('nic-shared', 'vm-owner', 'net-conflict-a', NULL, NULL, 'virtio')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let cross_vm_error = service
+        .attach_network(
+            attach_network_request(
+                "node-cm",
+                "vm-other",
+                "op-attach-cross-vm",
+                network_attachment_spec("nic-shared", "net-conflict-b", None),
+            ),
+            None,
+        )
+        .await
+        .expect_err("a NIC id owned by another VM must conflict");
+    match cross_vm_error {
+        ControlPlaneServiceError::Conflict(message) => {
+            assert!(message.contains("vm_nic"), "unexpected conflict: {message}");
+        }
+        other => panic!("expected Conflict, got {other:?}"),
+    }
+    assert_eq!(
+        vm_nic_row_for_test(&pool, "nic-shared").await,
+        Some((
+            "vm-owner".into(),
+            "net-conflict-a".into(),
+            None,
+            None,
+            "virtio".into(),
+        )),
+        "the failed cross-VM attach must not move or overwrite the existing row"
+    );
+}
+
+#[tokio::test]
+async fn core_managed_network_attachment_rejects_colon_ambiguous_ids_before_journaling() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_network_attachment_vm(
+        &pool,
+        "vm-colon",
+        "node-cm",
+        Some("Stopped"),
+        Some("Stopped"),
+        None,
+    )
+    .await;
+    seed_live_network_attachment_network(&pool, "net-a", Some("node-cm")).await;
+    seed_live_network_attachment_network(&pool, "a", Some("node-cm")).await;
+
+    // Every colon-containing attachment or network id is typed InvalidArgument
+    // at the proto boundary and leaves no operation/NIC row behind.
+    let invalid_attaches = [
+        network_attachment_spec("a::b", "net-a", Some("02:00:00:00:00:71")),
+        network_attachment_spec("a", "net::b", Some("02:00:00:00:00:72")),
+        network_attachment_spec("net:a", "net-a", Some("02:00:00:00:00:73")),
+        network_attachment_spec("a", "net:b", Some("02:00:00:00:00:74")),
+    ];
+    for (index, attachment) in invalid_attaches.into_iter().enumerate() {
+        let error = service
+            .attach_network(
+                attach_network_request(
+                    "node-cm",
+                    "vm-colon",
+                    &format!("op-colon-attach-{index}"),
+                    attachment,
+                ),
+                None,
+            )
+            .await
+            .expect_err("colon-containing attachment/network id must be rejected");
+        assert!(
+            matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+            "attach[{index}] expected InvalidArgument, got {error:?}"
+        );
+    }
+    for (index, attachment_id) in ["a::b", "net:a", "a:b"].into_iter().enumerate() {
+        let error = service
+            .detach_network(
+                detach_network_request(
+                    "node-cm",
+                    "vm-colon",
+                    &format!("op-colon-detach-{index}"),
+                    attachment_id,
+                ),
+                None,
+            )
+            .await
+            .expect_err("colon-containing detach attachment id must be rejected");
+        assert!(
+            matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+            "detach[{index}] expected InvalidArgument, got {error:?}"
+        );
+    }
+    let replace_colon_attachment = service
+        .replace_network_attachment(
+            replace_network_attachment_request(
+                "node-cm",
+                "vm-colon",
+                "op-colon-replace-id",
+                "a::b",
+                network_attachment_spec("a::b", "net-a", Some("02:00:00:00:00:75")),
+            ),
+            None,
+        )
+        .await
+        .expect_err("colon-containing replace attachment id must be rejected");
+    assert!(
+        matches!(
+            replace_colon_attachment,
+            ControlPlaneServiceError::InvalidArgument(_)
+        ),
+        "replace attachment id expected InvalidArgument, got {replace_colon_attachment:?}"
+    );
+    let replace_colon_network = service
+        .replace_network_attachment(
+            replace_network_attachment_request(
+                "node-cm",
+                "vm-colon",
+                "op-colon-replace-net",
+                "nic-a",
+                network_attachment_spec("nic-a", "net::b", Some("02:00:00:00:00:76")),
+            ),
+            None,
+        )
+        .await
+        .expect_err("colon-containing replace network id must be rejected");
+    assert!(
+        matches!(
+            replace_colon_network,
+            ControlPlaneServiceError::InvalidArgument(_)
+        ),
+        "replace network id expected InvalidArgument, got {replace_colon_network:?}"
+    );
+    assert_eq!(
+        operation_count(&pool).await,
+        0,
+        "rejected colon ids must not journal operations"
+    );
+    assert_eq!(vm_nic_row_for_test(&pool, "a::b").await, None);
+    assert_eq!(vm_nic_row_for_test(&pool, "a").await, None);
+
+    // A valid colon-free id "a" remains accepted, and the historical
+    // ambiguous "a::b" attachment is not equivalent to it.
+    assert_network_attachment_accepted(
+        &service,
+        &pool,
+        attach_network_request(
+            "node-cm",
+            "vm-colon",
+            "op-colon-valid-a",
+            network_attachment_spec("a", "a", Some("02:00:00:00:00:77")),
+        ),
+        "AttachNetwork",
+        "node-cm",
+        "valid colon-free attach",
+    )
+    .await;
+    let colliding = service
+        .attach_network(
+            attach_network_request(
+                "node-cm",
+                "vm-colon",
+                "op-colon-collision",
+                network_attachment_spec("a::b", "a", Some("02:00:00:00:00:78")),
+            ),
+            None,
+        )
+        .await
+        .expect_err("ambiguous a::b id must not attach alongside a");
+    assert!(
+        matches!(colliding, ControlPlaneServiceError::InvalidArgument(_)),
+        "collision expected InvalidArgument, got {colliding:?}"
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+    assert_eq!(
+        vm_nic_row_for_test(&pool, "a").await.map(|row| row.1),
+        Some("a".into()),
+        "valid attachment a must remain intact"
+    );
+    assert_eq!(vm_nic_row_for_test(&pool, "a::b").await, None);
+}
+
+async fn network_replay_fixture() -> (crate::lifecycle::LifecycleServiceImplementation, StorePool) {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_network_attachment_vm(
+        &pool,
+        "vm-net-replay",
+        "node-cm",
+        Some("Stopped"),
+        Some("Stopped"),
+        None,
+    )
+    .await;
+    seed_live_network_attachment_network(&pool, "net-a", Some("node-cm")).await;
+    seed_live_network_attachment_network(&pool, "net-b", Some("node-cm")).await;
+    (service, pool)
+}
+
+async fn write_vm_nic_row_for_test(
+    pool: &StorePool,
+    nic_id: &str,
+    vm_id: &str,
+    network_id: &str,
+    mac_address: Option<&str>,
+    ip_address: Option<&str>,
+) {
+    sqlx::query("DELETE FROM vm_nic_desired_state WHERE nic_id = ?")
+        .bind(nic_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_nic_desired_state \
+         (nic_id, vm_id, network_id, mac_address, ip_address, nic_model) \
+         VALUES (?, ?, ?, ?, ?, 'virtio')",
+    )
+    .bind(nic_id)
+    .bind(vm_id)
+    .bind(network_id)
+    .bind(mac_address)
+    .bind(ip_address)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn set_network_operation_status_for_test(
+    pool: &StorePool,
+    operation_id: &str,
+    status: &str,
+    error_code: Option<&str>,
+) {
+    sqlx::query(
+        "UPDATE operations SET status = ?, error_code = ?, \
+         completed_at = CASE WHEN ? IN ('Failed', 'Succeeded') \
+             THEN '2026-01-01T00:00:00Z' ELSE NULL END \
+         WHERE operation_id = ?",
+    )
+    .bind(status)
+    .bind(error_code)
+    .bind(status)
+    .bind(operation_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn operation_status_for_test(
+    pool: &StorePool,
+    operation_id: &str,
+) -> (String, Option<String>) {
+    sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+        .bind(operation_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn core_managed_network_terminal_failure_replays_propagate_recorded_status_code_and_reason() {
+    for (index, (status, code, message)) in [
+        ("Failed", Some("AGENT_FAILED"), "agent apply failed"),
+        (
+            "Rejected",
+            Some("ADDRESSING_CONFLICT"),
+            "address already reserved",
+        ),
+        ("Cancelled", None, "operator cancelled"),
+        ("Stale", Some("STALE_GENERATION"), "newer generation won"),
+        (
+            "Conflict",
+            Some("ADDRESSING_CONFLICT"),
+            "same-network IP is in use",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (service, pool) = network_replay_fixture().await;
+        let attachment_id = format!("nic-replay-{index}");
+        let operation_id = format!("op-replay-status-{index}");
+        let request = attach_network_request(
+            "node-cm",
+            "vm-net-replay",
+            &operation_id,
+            network_attachment_spec(&attachment_id, "net-a", Some("02:00:00:00:00:01")),
+        );
+        let ack = service
+            .attach_network(request.clone(), None)
+            .await
+            .expect("initial attach accepts");
+        let recorded_operation_id = ack.result.expect("ack result").operation_id;
+        sqlx::query("DELETE FROM vm_nic_desired_state WHERE nic_id = ?")
+            .bind(&attachment_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE operations SET status = ?, error_code = ?, error_message = ? \
+             WHERE operation_id = ?",
+        )
+        .bind(status)
+        .bind(code)
+        .bind(message)
+        .bind(&recorded_operation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let replay = service
+            .attach_network(request, None)
+            .await
+            .expect("terminal failure replay must return the recorded outcome");
+        let replay_result = replay.result.expect("ack result");
+        assert_eq!(replay_result.operation_id, recorded_operation_id);
+        assert_eq!(
+            replay_result.status, status,
+            "{status}: replay must propagate the recorded terminal status"
+        );
+        assert_eq!(
+            replay_result.error_code,
+            code.unwrap_or(""),
+            "{status}: replay must propagate the recorded error code"
+        );
+        assert!(
+            replay_result.human_summary.contains(status)
+                && replay_result.human_summary.contains(message)
+                && replay_result
+                    .human_summary
+                    .contains("desired state was not reapplied"),
+            "{status}: replay summary must carry status/reason truthfully, got: {}",
+            replay_result.human_summary
+        );
+        assert!(
+            !replay_result.human_summary.contains("accepted"),
+            "{status}: replay summary must not claim acceptance: {}",
+            replay_result.human_summary
+        );
+        assert_eq!(
+            vm_nic_row_for_test(&pool, &attachment_id).await,
+            None,
+            "{status}: replay must not reapply the failed intent"
+        );
+        assert_eq!(operation_count(&pool).await, 1);
+        assert_eq!(
+            operation_status_for_test(&pool, &recorded_operation_id).await,
+            (status.into(), code.map(str::to_string))
+        );
+    }
+}
+
+#[tokio::test]
+async fn core_managed_network_terminal_replays_preserve_final_state_without_reapplying_intent() {
+    // Failed attach replay must not re-apply the optimistic NIC row that the
+    // orchestrator already reverted.
+    let (service, pool) = network_replay_fixture().await;
+    let attach_request = attach_network_request(
+        "node-cm",
+        "vm-net-replay",
+        "op-replay-attach-failed",
+        network_attachment_spec("nic-1", "net-a", Some("02:00:00:00:00:01")),
+    );
+    let ack = service
+        .attach_network(attach_request.clone(), None)
+        .await
+        .expect("initial attach accepts");
+    let operation_id = ack.result.expect("ack result").operation_id;
+    assert!(vm_nic_row_for_test(&pool, "nic-1").await.is_some());
+    write_vm_nic_row_for_test(&pool, "nic-1", "vm-net-replay", "net-a", None, None).await;
+    sqlx::query("DELETE FROM vm_nic_desired_state WHERE nic_id = 'nic-1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    set_network_operation_status_for_test(&pool, &operation_id, "Failed", Some("AGENT_FAILED"))
+        .await;
+
+    let replay = service
+        .attach_network(attach_request, None)
+        .await
+        .expect("failed replay must return the recorded outcome");
+    let replay_result = replay.result.expect("ack result");
+    assert_eq!(replay_result.operation_id, operation_id);
+    assert_eq!(replay_result.status, "Failed");
+    assert_eq!(replay_result.error_code, "AGENT_FAILED");
+    assert!(
+        replay_result.human_summary.contains("Failed")
+            && replay_result.human_summary.contains("AGENT_FAILED")
+            && replay_result
+                .human_summary
+                .contains("desired state was not reapplied"),
+        "failed replay summary must be truthful, got: {}",
+        replay_result.human_summary
+    );
+    assert!(
+        !replay_result.human_summary.contains("accepted"),
+        "failed replay summary must not claim acceptance: {}",
+        replay_result.human_summary
+    );
+    assert_eq!(
+        vm_nic_row_for_test(&pool, "nic-1").await,
+        None,
+        "failed attach replay must not re-apply the reverted intent"
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+    assert_eq!(
+        operation_status_for_test(&pool, &operation_id).await,
+        ("Failed".into(), Some("AGENT_FAILED".into()))
+    );
+
+    // Succeeded attach replay preserves final state changed by later work.
+    let (service, pool) = network_replay_fixture().await;
+    let attach_request = attach_network_request(
+        "node-cm",
+        "vm-net-replay",
+        "op-replay-attach-succeeded",
+        network_attachment_spec("nic-1", "net-a", Some("02:00:00:00:00:01")),
+    );
+    let ack = service
+        .attach_network(attach_request.clone(), None)
+        .await
+        .expect("initial attach accepts");
+    let operation_id = ack.result.expect("ack result").operation_id;
+    sqlx::query("DELETE FROM vm_nic_desired_state WHERE nic_id = 'nic-1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    set_network_operation_status_for_test(&pool, &operation_id, "Succeeded", None).await;
+
+    service
+        .attach_network(attach_request, None)
+        .await
+        .expect("succeeded replay must acknowledge");
+    assert_eq!(
+        vm_nic_row_for_test(&pool, "nic-1").await,
+        None,
+        "succeeded attach replay must not resurrect a later-detached NIC"
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+
+    // Failed detach replay must not delete the restored prior row.
+    let (service, pool) = network_replay_fixture().await;
+    write_vm_nic_row_for_test(
+        &pool,
+        "nic-1",
+        "vm-net-replay",
+        "net-a",
+        Some("02:00:00:00:00:01"),
+        Some("10.90.0.11"),
+    )
+    .await;
+    let prior_row = vm_nic_row_for_test(&pool, "nic-1").await;
+    let detach_request = detach_network_request(
+        "node-cm",
+        "vm-net-replay",
+        "op-replay-detach-failed",
+        "nic-1",
+    );
+    let ack = service
+        .detach_network(detach_request.clone(), None)
+        .await
+        .expect("initial detach accepts");
+    let operation_id = ack.result.expect("ack result").operation_id;
+    assert_eq!(vm_nic_row_for_test(&pool, "nic-1").await, None);
+    write_vm_nic_row_for_test(
+        &pool,
+        "nic-1",
+        "vm-net-replay",
+        "net-a",
+        Some("02:00:00:00:00:01"),
+        Some("10.90.0.11"),
+    )
+    .await;
+    set_network_operation_status_for_test(&pool, &operation_id, "Failed", Some("AGENT_FAILED"))
+        .await;
+
+    let replay = service
+        .detach_network(detach_request, None)
+        .await
+        .expect("failed detach replay must return the recorded outcome");
+    let replay_result = replay.result.expect("ack result");
+    assert_eq!(replay_result.operation_id, operation_id);
+    assert_eq!(replay_result.status, "Failed");
+    assert_eq!(replay_result.error_code, "AGENT_FAILED");
+    assert!(
+        !replay_result.human_summary.contains("accepted"),
+        "failed detach replay summary must not claim acceptance: {}",
+        replay_result.human_summary
+    );
+    assert_eq!(
+        vm_nic_row_for_test(&pool, "nic-1").await,
+        prior_row,
+        "failed detach replay must not re-delete the reverted NIC"
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+
+    // Succeeded detach replay must not delete a later re-attachment.
+    let (service, pool) = network_replay_fixture().await;
+    write_vm_nic_row_for_test(
+        &pool,
+        "nic-1",
+        "vm-net-replay",
+        "net-a",
+        Some("02:00:00:00:00:01"),
+        Some("10.90.0.11"),
+    )
+    .await;
+    let detach_request = detach_network_request(
+        "node-cm",
+        "vm-net-replay",
+        "op-replay-detach-succeeded",
+        "nic-1",
+    );
+    let ack = service
+        .detach_network(detach_request.clone(), None)
+        .await
+        .expect("initial detach accepts");
+    let operation_id = ack.result.expect("ack result").operation_id;
+    set_network_operation_status_for_test(&pool, &operation_id, "Succeeded", None).await;
+    write_vm_nic_row_for_test(
+        &pool,
+        "nic-1",
+        "vm-net-replay",
+        "net-b",
+        Some("02:00:00:00:00:02"),
+        Some("10.91.0.12"),
+    )
+    .await;
+    let later_row = vm_nic_row_for_test(&pool, "nic-1").await;
+
+    service
+        .detach_network(detach_request, None)
+        .await
+        .expect("succeeded detach replay must acknowledge");
+    assert_eq!(
+        vm_nic_row_for_test(&pool, "nic-1").await,
+        later_row,
+        "succeeded detach replay must preserve the later attachment"
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+
+    // Failed replace replay must not overwrite the reverted prior row.
+    let (service, pool) = network_replay_fixture().await;
+    write_vm_nic_row_for_test(
+        &pool,
+        "nic-1",
+        "vm-net-replay",
+        "net-a",
+        Some("02:00:00:00:00:01"),
+        Some("10.90.0.11"),
+    )
+    .await;
+    let prior_row = vm_nic_row_for_test(&pool, "nic-1").await;
+    let replace_request = replace_network_attachment_request(
+        "node-cm",
+        "vm-net-replay",
+        "op-replay-replace-failed",
+        "nic-1",
+        network_attachment_spec("nic-1", "net-b", Some("02:00:00:00:00:02")),
+    );
+    let ack = service
+        .replace_network_attachment(replace_request.clone(), None)
+        .await
+        .expect("initial replace accepts");
+    let operation_id = ack.result.expect("ack result").operation_id;
+    assert_ne!(vm_nic_row_for_test(&pool, "nic-1").await, prior_row);
+    write_vm_nic_row_for_test(
+        &pool,
+        "nic-1",
+        "vm-net-replay",
+        "net-a",
+        Some("02:00:00:00:00:01"),
+        Some("10.90.0.11"),
+    )
+    .await;
+    set_network_operation_status_for_test(&pool, &operation_id, "Failed", Some("AGENT_FAILED"))
+        .await;
+
+    let replay = service
+        .replace_network_attachment(replace_request, None)
+        .await
+        .expect("failed replace replay must return the recorded outcome");
+    let replay_result = replay.result.expect("ack result");
+    assert_eq!(replay_result.operation_id, operation_id);
+    assert_eq!(replay_result.status, "Failed");
+    assert_eq!(replay_result.error_code, "AGENT_FAILED");
+    assert!(
+        !replay_result.human_summary.contains("accepted"),
+        "failed replace replay summary must not claim acceptance: {}",
+        replay_result.human_summary
+    );
+    assert_eq!(
+        vm_nic_row_for_test(&pool, "nic-1").await,
+        prior_row,
+        "failed replace replay must not re-apply the replacement row"
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+
+    // Succeeded replace replay preserves a later attachment change.
+    let (service, pool) = network_replay_fixture().await;
+    write_vm_nic_row_for_test(
+        &pool,
+        "nic-1",
+        "vm-net-replay",
+        "net-a",
+        Some("02:00:00:00:00:01"),
+        Some("10.90.0.11"),
+    )
+    .await;
+    let replace_request = replace_network_attachment_request(
+        "node-cm",
+        "vm-net-replay",
+        "op-replay-replace-succeeded",
+        "nic-1",
+        network_attachment_spec("nic-1", "net-b", Some("02:00:00:00:00:02")),
+    );
+    let ack = service
+        .replace_network_attachment(replace_request.clone(), None)
+        .await
+        .expect("initial replace accepts");
+    let operation_id = ack.result.expect("ack result").operation_id;
+    set_network_operation_status_for_test(&pool, &operation_id, "Succeeded", None).await;
+    write_vm_nic_row_for_test(
+        &pool,
+        "nic-1",
+        "vm-net-replay",
+        "net-a",
+        Some("02:00:00:00:00:03"),
+        Some("10.92.0.13"),
+    )
+    .await;
+    let later_row = vm_nic_row_for_test(&pool, "nic-1").await;
+
+    service
+        .replace_network_attachment(replace_request, None)
+        .await
+        .expect("succeeded replace replay must acknowledge");
+    assert_eq!(
+        vm_nic_row_for_test(&pool, "nic-1").await,
+        later_row,
+        "succeeded replace replay must preserve the later attachment state"
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+}
+
+#[tokio::test]
+async fn core_managed_network_pending_replay_materializes_intent_and_node_removed_refuses() {
+    let (service, pool) = network_replay_fixture().await;
+    let attach_request = attach_network_request(
+        "node-cm",
+        "vm-net-replay",
+        "op-replay-pending",
+        network_attachment_spec("nic-1", "net-a", Some("02:00:00:00:00:01")),
+    );
+    let ack = service
+        .attach_network(attach_request.clone(), None)
+        .await
+        .expect("initial attach accepts");
+    let operation_id = ack.result.expect("ack result").operation_id;
+    let expected_row = vm_nic_row_for_test(&pool, "nic-1").await;
+    assert!(expected_row.is_some());
+    sqlx::query("DELETE FROM vm_nic_desired_state WHERE nic_id = 'nic-1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    set_network_operation_status_for_test(&pool, &operation_id, "Pending", None).await;
+
+    service
+        .attach_network(attach_request, None)
+        .await
+        .expect("pending replay must re-materialize the crash-interrupted intent");
+    assert_eq!(
+        vm_nic_row_for_test(&pool, "nic-1").await,
+        expected_row,
+        "only a still-Pending replay may safely write the optimistic row"
+    );
+    assert_eq!(
+        operation_status_for_test(&pool, &operation_id).await.0,
+        "Accepted"
+    );
+
+    let (service, pool) = network_replay_fixture().await;
+    let attach_request = attach_network_request(
+        "node-cm",
+        "vm-net-replay",
+        "op-replay-node-removed",
+        network_attachment_spec("nic-1", "net-a", Some("02:00:00:00:00:01")),
+    );
+    let ack = service
+        .attach_network(attach_request.clone(), None)
+        .await
+        .expect("initial attach accepts");
+    let operation_id = ack.result.expect("ack result").operation_id;
+    assert!(vm_nic_row_for_test(&pool, "nic-1").await.is_some());
+    let outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(
+            &NodeRemovalInput {
+                node_id: NodeId::new("node-cm").unwrap(),
+                operation_id: "op-remove-network-replay".into(),
+                reason: "retire".into(),
+                removed_by: None,
+                removed_unix_ms: 2000,
+            },
+            None,
+        )
+        .await
+        .expect("tombstone node");
+    assert!(!outcome.already_removed);
+    assert_eq!(
+        vm_nic_row_for_test(&pool, "nic-1").await,
+        None,
+        "node removal must revert the queued attach optimistic NIC row"
+    );
+    assert_eq!(
+        operation_status_for_test(&pool, &operation_id).await,
+        ("Failed".into(), Some("NODE_REMOVED".into()))
+    );
+
+    let error = service
+        .attach_network(attach_request, None)
+        .await
+        .expect_err("node-removed tombstone replay must keep refusing");
+    match error {
+        ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+            assert_eq!(status, 404);
+            assert_eq!(code, "NODE_NOT_FOUND");
+        }
+        other => panic!("expected node-removed refusal, got {other:?}"),
+    }
+    assert_eq!(vm_nic_row_for_test(&pool, "nic-1").await, None);
+    assert_eq!(
+        operation_status_for_test(&pool, &operation_id).await,
+        ("Failed".into(), Some("NODE_REMOVED".into()))
+    );
+}
+
+#[tokio::test]
+async fn core_managed_network_replay_refuses_idempotency_correlation_mismatch() {
+    let (service, pool) = network_replay_fixture().await;
+    let attach_request = attach_network_request(
+        "node-cm",
+        "vm-net-replay",
+        "op-replay-mismatch",
+        network_attachment_spec("nic-1", "net-a", Some("02:00:00:00:00:01")),
+    );
+    let ack = service
+        .attach_network(attach_request.clone(), None)
+        .await
+        .expect("initial attach accepts");
+    let operation_id = ack.result.expect("ack result").operation_id;
+    let original_row = vm_nic_row_for_test(&pool, "nic-1").await;
+
+    let detach_mismatch = service
+        .detach_network(
+            detach_network_request("node-cm", "vm-net-replay", "op-replay-mismatch", "nic-1"),
+            None,
+        )
+        .await
+        .expect_err("reusing an attach idempotency key for detach must be refused");
+    assert!(
+        matches!(detach_mismatch, ControlPlaneServiceError::Conflict(_)),
+        "expected Conflict, got {detach_mismatch:?}"
+    );
+    assert_eq!(vm_nic_row_for_test(&pool, "nic-1").await, original_row);
+    assert_eq!(operation_count(&pool).await, 1);
+
+    sqlx::query("UPDATE operations SET correlation_id = '{not-json' WHERE operation_id = ?")
+        .bind(&operation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let correlation_mismatch = service
+        .attach_network(attach_request, None)
+        .await
+        .expect_err("malformed replay correlation payload must be refused");
+    assert!(
+        matches!(correlation_mismatch, ControlPlaneServiceError::Conflict(ref message)
+            if message.contains("correlation")),
+        "expected Conflict naming correlation, got {correlation_mismatch:?}"
+    );
+    assert_eq!(vm_nic_row_for_test(&pool, "nic-1").await, original_row);
+    assert_eq!(operation_count(&pool).await, 1);
+}
+
+#[tokio::test]
+async fn core_managed_network_rpc_rejects_malformed_mac_and_empty_addressing_without_side_effects()
+{
+    let (service, pool) = network_replay_fixture().await;
+    let malformed_macs = [
+        "not-a-mac",
+        "02:00:00:00:00",
+        "02:00:00:00:00:00:01",
+        "02:00:00:00:00:0g",
+        "02-00-00-00-00-01",
+        " 02:00:00:00:00:01",
+        "02:00:00:00:00:01 ",
+        "02:00:00:00:00:01\n",
+        "02:00:00:00:00:0\t",
+        "02:00:00:00:00:0\u{1}",
+    ];
+    for (index, malformed) in malformed_macs.iter().enumerate() {
+        let error = service
+            .attach_network(
+                attach_network_request(
+                    "node-cm",
+                    "vm-net-replay",
+                    &format!("op-malformed-mac-{index}"),
+                    network_attachment_spec("nic-malformed", "net-a", Some(malformed)),
+                ),
+                None,
+            )
+            .await
+            .expect_err("malformed MAC must be rejected directly at the CP RPC");
+        assert!(
+            matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+            "{malformed:?}: expected InvalidArgument, got {error:?}"
+        );
+    }
+
+    let mut empty_addressing =
+        network_attachment_spec("nic-empty-ip", "net-a", Some("02:00:00:00:00:01"));
+    empty_addressing.addressing = Some(proto::NicAddressingSpec {
+        ip_address: "   ".into(),
+        cidr: "10.0.0.0/24".into(),
+        gateway: "10.0.0.1".into(),
+    });
+    let error = service
+        .attach_network(
+            attach_network_request("node-cm", "vm-net-replay", "op-empty-ip", empty_addressing),
+            None,
+        )
+        .await
+        .expect_err("empty addressing IP must be rejected at the CP RPC");
+    assert!(
+        matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+        "expected InvalidArgument, got {error:?}"
+    );
+
+    let invalid_addressing_cases = [
+        ("noncanonical-cidr", "10.0.0.10", "10.0.0.5/24", "10.0.0.1"),
+        ("malformed-cidr", "10.0.0.10", "not-a-cidr", "10.0.0.1"),
+        ("prefix-33", "10.0.0.10", "10.0.0.0/33", "10.0.0.1"),
+        ("slash-31", "10.0.0.10", "10.0.0.0/31", "10.0.0.1"),
+        ("slash-32", "10.0.0.10", "10.0.0.0/32", "10.0.0.10"),
+        ("out-of-subnet", "10.0.1.10", "10.0.0.0/24", "10.0.0.1"),
+        ("network-ip", "10.0.0.0", "10.0.0.0/24", "10.0.0.1"),
+        ("broadcast-ip", "10.0.0.255", "10.0.0.0/24", "10.0.0.1"),
+        ("gateway-network", "10.0.0.10", "10.0.0.0/24", "10.0.0.0"),
+        (
+            "gateway-broadcast",
+            "10.0.0.10",
+            "10.0.0.0/24",
+            "10.0.0.255",
+        ),
+        ("gateway-reserved", "10.0.0.10", "10.0.0.0/24", "0.0.0.0"),
+        ("gateway-outside", "10.0.0.10", "10.0.0.0/24", "10.0.1.1"),
+        ("gateway-equals-ip", "10.0.0.10", "10.0.0.0/24", "10.0.0.10"),
+        ("empty-gateway", "10.0.0.10", "10.0.0.0/24", ""),
+        (
+            "noncanonical-gateway",
+            "10.0.0.10",
+            "10.0.0.0/24",
+            "10.0.0.01",
+        ),
+    ];
+    for (index, (label, ip, cidr, gateway)) in invalid_addressing_cases.iter().enumerate() {
+        let mut invalid =
+            network_attachment_spec("nic-invalid-addressing", "net-a", Some("02:00:00:00:00:02"));
+        invalid.addressing = Some(proto::NicAddressingSpec {
+            ip_address: (*ip).into(),
+            cidr: (*cidr).into(),
+            gateway: (*gateway).into(),
+        });
+        let error = service
+            .attach_network(
+                attach_network_request(
+                    "node-cm",
+                    "vm-net-replay",
+                    &format!("op-invalid-addressing-{index}"),
+                    invalid,
+                ),
+                None,
+            )
+            .await
+            .expect_err("invalid addressing must be rejected directly at the CP RPC");
+        assert!(
+            matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+            "{label}: expected InvalidArgument, got {error:?}"
+        );
+    }
+
+    assert_eq!(operation_count(&pool).await, 0);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM vm_nic_desired_state")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn network_attachment_from_proto_enforces_shared_safe_id_contract() {
+    let max_id = "a".repeat(chv_common::SAFE_ID_MAX_LEN);
+    let too_long = "a".repeat(chv_common::SAFE_ID_MAX_LEN + 1);
+    let spec = |attachment_id: &str, network_ref: &str| proto::NetworkAttachmentSpec {
+        attachment_id: attachment_id.into(),
+        network_ref: network_ref.into(),
+        mac_address: None,
+        addressing: None,
+        firewall_policy_json: None,
+        l2: None,
+    };
+    for safe in ["vm-1", "VM_2.test", "default", "net-0", max_id.as_str()] {
+        crate::network_attachment::network_attachment_from_proto(spec(safe, safe))
+            .unwrap_or_else(|error| panic!("{safe:?} must be accepted: {error:?}"));
+    }
+    let rejected = [
+        ("", "net-1"),
+        (".", "net-1"),
+        ("..", "net-1"),
+        ("a..b", "net-1"),
+        ("a:b", "net-1"),
+        ("a/b", "net-1"),
+        ("a\\b", "net-1"),
+        ("a b", "net-1"),
+        ("a\tb", "net-1"),
+        ("a\nb", "net-1"),
+        ("a\u{0}b", "net-1"),
+        ("a,b", "net-1"),
+        ("a\u{e9}b", "net-1"),
+        (too_long.as_str(), "net-1"),
+        ("nic-1", "."),
+        ("nic-1", "a..b"),
+        ("nic-1", "net:1"),
+        ("nic-1", "net/1"),
+        ("nic-1", "net,1"),
+        ("nic-1", too_long.as_str()),
+    ];
+    for (attachment_id, network_ref) in rejected {
+        let error = crate::network_attachment::network_attachment_from_proto(spec(
+            attachment_id,
+            network_ref,
+        ))
+        .expect_err(&format!(
+            "unsafe attachment_id={attachment_id:?} network_ref={network_ref:?} must be rejected"
+        ));
+        assert!(
+            matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+            "expected InvalidArgument, got {error:?}"
+        );
+    }
+}
+
+#[test]
+fn network_attachment_from_proto_mac_normalization_matches_agent_contract() {
+    let valid = |mac: Option<&str>| proto::NetworkAttachmentSpec {
+        attachment_id: "nic-1".into(),
+        network_ref: "net-a".into(),
+        mac_address: mac.map(str::to_string),
+        addressing: None,
+        firewall_policy_json: None,
+        l2: None,
+    };
+    for (input, expected) in [
+        (Some("02:00:00:00:00:AA"), Ok(Some("02:00:00:00:00:aa"))),
+        (Some(""), Ok(None)),
+        (None, Ok(None)),
+        (Some(" 02:00:00:00:00:01"), Err(())),
+        (Some("02:00:00:00:00:01 "), Err(())),
+        (Some("   "), Err(())),
+        (Some("not-a-mac"), Err(())),
+        (Some("02:00:00:00:00:0g"), Err(())),
+        (Some("02:00:00:00:00"), Err(())),
+        (Some("02:00:00:00:00:00:01"), Err(())),
+        (Some("02-00-00-00-00-01"), Err(())),
+        (Some("02:00:00:00:00:01\n"), Err(())),
+    ] {
+        let result = crate::network_attachment::network_attachment_from_proto(valid(input));
+        match expected {
+            Ok(expected_mac) => {
+                let converted =
+                    result.unwrap_or_else(|e| panic!("{input:?} must convert, got {e:?}"));
+                assert_eq!(
+                    converted.mac_address.as_deref(),
+                    expected_mac,
+                    "{input:?}: MAC normalization must match CP/agent contract"
+                );
+            }
+            Err(()) => {
+                let error = result.expect_err(&format!("{input:?} must fail closed"));
+                assert!(
+                    matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+                    "{input:?}: expected InvalidArgument, got {error:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn core_managed_network_attachment_mac_normalization_covers_attach_and_replace() {
+    let (service, pool) = network_replay_fixture().await;
+
+    // Uppercase MAC accepted and canonicalized on attach.
+    service
+        .attach_network(
+            attach_network_request(
+                "node-cm",
+                "vm-net-replay",
+                "op-mac-attach-upper",
+                network_attachment_spec("nic-1", "net-a", Some("02:00:00:00:00:AA")),
+            ),
+            None,
+        )
+        .await
+        .expect("uppercase MAC attach must be accepted");
+    assert_eq!(
+        vm_nic_row_for_test(&pool, "nic-1").await.map(|row| row.2),
+        Some(Some("02:00:00:00:00:aa".into()))
+    );
+
+    // Uppercase MAC accepted and canonicalized on replace.
+    service
+        .replace_network_attachment(
+            replace_network_attachment_request(
+                "node-cm",
+                "vm-net-replay",
+                "op-mac-replace-upper",
+                "nic-1",
+                network_attachment_spec("nic-1", "net-b", Some("02:00:00:00:00:BB")),
+            ),
+            None,
+        )
+        .await
+        .expect("uppercase MAC replace must be accepted");
+    assert_eq!(
+        vm_nic_row_for_test(&pool, "nic-1").await.map(|row| row.2),
+        Some(Some("02:00:00:00:00:bb".into()))
+    );
+
+    // Surrounding/whitespace-only MACs fail closed on both attach and replace
+    // with no row change.
+    for (label, mac) in [
+        ("leading-space", " 02:00:00:00:00:CC"),
+        ("trailing-space", "02:00:00:00:00:CC "),
+        ("whitespace-only", "   "),
+        ("malformed", "not-a-mac"),
+    ] {
+        let attach_error = service
+            .attach_network(
+                attach_network_request(
+                    "node-cm",
+                    "vm-net-replay",
+                    &format!("op-mac-attach-bad-{label}"),
+                    network_attachment_spec("nic-bad-attach", "net-a", Some(mac)),
+                ),
+                None,
+            )
+            .await
+            .expect_err("invalid MAC attach must fail closed");
+        assert!(
+            matches!(attach_error, ControlPlaneServiceError::InvalidArgument(_)),
+            "attach {label}: expected InvalidArgument, got {attach_error:?}"
+        );
+        let replace_error = service
+            .replace_network_attachment(
+                replace_network_attachment_request(
+                    "node-cm",
+                    "vm-net-replay",
+                    &format!("op-mac-replace-bad-{label}"),
+                    "nic-1",
+                    network_attachment_spec("nic-1", "net-b", Some(mac)),
+                ),
+                None,
+            )
+            .await
+            .expect_err("invalid MAC replace must fail closed");
+        assert!(
+            matches!(replace_error, ControlPlaneServiceError::InvalidArgument(_)),
+            "replace {label}: expected InvalidArgument, got {replace_error:?}"
+        );
+    }
+    assert_eq!(
+        vm_nic_row_for_test(&pool, "nic-1").await.map(|row| row.2),
+        Some(Some("02:00:00:00:00:bb".into())),
+        "refused replacements must not mutate the existing row"
+    );
+    assert_eq!(vm_nic_row_for_test(&pool, "nic-bad-attach").await, None);
+
+    // Empty string means absent on attach (deterministic default MAC) and on
+    // replace (inherit the existing attachment MAC).
+    service
+        .attach_network(
+            attach_network_request(
+                "node-cm",
+                "vm-net-replay",
+                "op-mac-attach-empty",
+                network_attachment_spec("nic-2", "net-a", Some("")),
+            ),
+            None,
+        )
+        .await
+        .expect("empty MAC attach must be accepted as absent");
+    assert_eq!(
+        vm_nic_row_for_test(&pool, "nic-2").await.map(|row| row.2),
+        Some(Some(chv_common::default_attach_mac_address(
+            "vm-net-replay",
+            "net-a",
+            "nic-2"
+        )))
+    );
+    service
+        .replace_network_attachment(
+            replace_network_attachment_request(
+                "node-cm",
+                "vm-net-replay",
+                "op-mac-replace-empty",
+                "nic-1",
+                network_attachment_spec("nic-1", "net-b", Some("")),
+            ),
+            None,
+        )
+        .await
+        .expect("empty MAC replace must be accepted as absent/inherited");
+    assert_eq!(
+        vm_nic_row_for_test(&pool, "nic-1").await.map(|row| row.2),
+        Some(Some("02:00:00:00:00:bb".into()))
+    );
 }

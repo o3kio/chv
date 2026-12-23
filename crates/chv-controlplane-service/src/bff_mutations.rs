@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use chv_controlplane_store::StorePool;
+use chv_webui_bff::mutations::VmNicAttachmentRequest;
 use chv_webui_bff::{BffError, MutationService};
 use chv_webui_bff_api::chv_webui_bff_v1::{
     MutateNetworkResponse, MutateNodeResponse, MutateVmResponse, MutateVolumeResponse,
@@ -10,6 +11,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::lifecycle::LifecycleService;
 use crate::ControlPlaneServiceError;
+
+type ValidatedNicAttachmentRequest = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<cellhv_core_types::NicAddressing>,
+);
 
 #[derive(Clone)]
 pub struct ControlPlaneMutationService {
@@ -92,6 +101,13 @@ impl ControlPlaneMutationService {
         // process-local counter let two services (or a service and a BFF
         // handler) observe the same durable floor and mint below each
         // other.
+        // The BFF `MutationService` surface has no caller-supplied operation
+        // id / idempotency token; CP derives replay identity from the
+        // operation discriminator (for network mutations: attachment id plus
+        // network/operation shape). Send an empty `operation_id` so CP mints
+        // the durable id and matches replays by that discriminator. Callers
+        // that need an explicit retry key retry with the same attachment id
+        // (the UI does this via a stable attachment id).
         Ok(proto::RequestMeta {
             operation_id: "".into(),
             requested_by,
@@ -168,13 +184,40 @@ impl ControlPlaneMutationService {
             },
             _ => BffError::Internal(e.to_string()),
         })?;
-        if ack.result.as_ref().map(|r| r.status.as_str()) != Some("OK") {
-            let msg = ack
-                .result
-                .as_ref()
-                .map(|r| r.human_summary.clone())
-                .unwrap_or_else(|| "operation rejected".into());
-            return Err(BffError::BadRequest(msg));
+        if let Some(result) = ack.result.as_ref() {
+            if result.status != "OK" {
+                // Preserve the CP/recorded operation status, structured error
+                // code, and truthful reason instead of collapsing every non-OK
+                // ack (including terminal-failure replays) into HTTP 400.
+                let status_text = result.status.trim();
+                let recorded_code = result.error_code.trim();
+                let (http_status, default_code) = match status_text {
+                    "Conflict" => (409, "CONFLICT"),
+                    "Stale" => (409, "STALE_GENERATION"),
+                    "Rejected" => (400, "REJECTED"),
+                    "Cancelled" => (409, "CANCELLED"),
+                    "Failed" => (409, "FAILED"),
+                    _ => (409, "OPERATION_NOT_OK"),
+                };
+                let code = if recorded_code.is_empty() {
+                    default_code.to_string()
+                } else {
+                    recorded_code.to_string()
+                };
+                let summary = result.human_summary.trim();
+                let message = if !summary.is_empty() {
+                    summary.to_string()
+                } else if !status_text.is_empty() {
+                    format!("operation returned status {status_text}")
+                } else {
+                    "operation rejected".to_string()
+                };
+                return Err(BffError::ClusterApi {
+                    status: http_status,
+                    code,
+                    message,
+                });
+            }
         }
         Ok(ack)
     }
@@ -1357,6 +1400,239 @@ impl ControlPlaneMutationService {
             summary: result.human_summary,
         })
     }
+
+    fn validate_nic_attachment_request(
+        request: &VmNicAttachmentRequest,
+        require_network: bool,
+    ) -> Result<ValidatedNicAttachmentRequest, BffError> {
+        let vm_id = request.vm_id.trim().to_string();
+        if !chv_common::is_safe_id(&vm_id) {
+            return Err(BffError::BadRequest(
+                "vm_id must be a safe ASCII identifier".into(),
+            ));
+        }
+        let attachment_id = request.attachment_id.trim().to_string();
+        if !chv_common::is_safe_id(&attachment_id) {
+            return Err(BffError::BadRequest(
+                "attachment_id must be a safe ASCII identifier".into(),
+            ));
+        }
+        let network_id = match request.network_id.as_deref().map(str::trim) {
+            Some("") | None if require_network => {
+                return Err(BffError::BadRequest(
+                    "network_id is required for this network attachment operation".into(),
+                ))
+            }
+            Some("") | None => None,
+            Some(network_id) if !chv_common::is_safe_id(network_id) => {
+                return Err(BffError::BadRequest(
+                    "network_id must be a safe ASCII identifier".into(),
+                ))
+            }
+            Some(network_id) => Some(network_id.to_string()),
+        };
+        let mac_address = match request.mac_address.as_deref() {
+            Some("") | None if require_network => {
+                return Err(BffError::BadRequest(
+                    "mac_address is required for this network attachment operation".into(),
+                ))
+            }
+            Some("") | None => None,
+            Some(mac_address) => Some(
+                cellhv_core_types::canonical_mac_address(mac_address, "mac_address")
+                    .map_err(|error| BffError::BadRequest(error.to_string()))?,
+            ),
+        };
+        let addressing = match request.addressing.as_ref() {
+            Some(addressing) => {
+                let ip_address = addressing.ip_address.trim().to_string();
+                if ip_address.is_empty() {
+                    return Err(BffError::BadRequest(
+                        "addressing.ip_address is required for this network attachment operation"
+                            .into(),
+                    ));
+                }
+                let cidr = addressing.cidr.trim().to_string();
+                let gateway = addressing.gateway.trim().to_string();
+                chv_common::validate_ipv4_addressing(&ip_address, &cidr, &gateway).map_err(
+                    |reason| {
+                        BffError::BadRequest(format!(
+                            "addressing is invalid for this network attachment operation: {reason}"
+                        ))
+                    },
+                )?;
+                Some(cellhv_core_types::NicAddressing {
+                    ip_address,
+                    cidr,
+                    gateway,
+                })
+            }
+            None if require_network => {
+                return Err(BffError::BadRequest(
+                    "addressing with a non-empty ip_address is required for this network attachment operation"
+                        .into(),
+                ))
+            }
+            None => None,
+        };
+        if require_network && mac_address.is_none() {
+            return Err(BffError::BadRequest(
+                "mac_address is required for this network attachment operation".into(),
+            ));
+        }
+        Ok((vm_id, attachment_id, network_id, mac_address, addressing))
+    }
+
+    async fn lookup_live_vm_node(&self, vm_id: &str) -> Result<String, BffError> {
+        let node_id = sqlx::query_scalar::<_, Option<String>>(
+            r#"
+            SELECT COALESCE(vds.target_node_id, v.node_id)
+            FROM live_vms v
+            LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+            WHERE v.vm_id = ?
+            "#,
+        )
+        .bind(vm_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to look up vm: {}", e)))?
+        .flatten();
+        node_id.ok_or_else(|| BffError::NotFound(format!("vm {} not found", vm_id)))
+    }
+
+    fn nic_attachment_spec(
+        attachment_id: &str,
+        network_id: &str,
+        mac_address: Option<String>,
+        addressing: Option<cellhv_core_types::NicAddressing>,
+    ) -> proto::NetworkAttachmentSpec {
+        proto::NetworkAttachmentSpec {
+            attachment_id: attachment_id.to_string(),
+            network_ref: network_id.to_string(),
+            mac_address,
+            addressing: addressing.map(|addressing| proto::NicAddressingSpec {
+                ip_address: addressing.ip_address,
+                cidr: addressing.cidr,
+                gateway: addressing.gateway,
+            }),
+            firewall_policy_json: None,
+            l2: None,
+        }
+    }
+
+    fn nic_mutation_response(
+        ack: Result<proto::AckResponse, ControlPlaneServiceError>,
+        vm_id: String,
+    ) -> Result<MutateVmResponse, BffError> {
+        let ack = Self::map_ack(ack)?;
+        let result = ack
+            .result
+            .ok_or_else(|| BffError::Internal("missing ack result".into()))?;
+        Ok(MutateVmResponse {
+            accepted: result.status == "OK",
+            task_id: result.operation_id,
+            vm_id,
+            summary: result.human_summary,
+        })
+    }
+
+    async fn attach_vm_nic_inner(
+        &self,
+        request: VmNicAttachmentRequest,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        let (vm_id, attachment_id, network_id, mac_address, addressing) =
+            Self::validate_nic_attachment_request(&request, true)?;
+        let network_id = network_id.ok_or_else(|| {
+            BffError::BadRequest("network_id is required for network attach".into())
+        })?;
+        let node_id = self.lookup_live_vm_node(&vm_id).await?;
+        let mut insert = None;
+        let coupling = build_coupling(audit, &mut insert);
+        let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
+        let ack = self
+            .lifecycle_service
+            .attach_network(
+                proto::AttachNetworkRequest {
+                    meta,
+                    node_id,
+                    vm_id: vm_id.clone(),
+                    attachment: Some(Self::nic_attachment_spec(
+                        &attachment_id,
+                        &network_id,
+                        mac_address,
+                        addressing,
+                    )),
+                },
+                coupling.as_ref(),
+            )
+            .await;
+        Self::nic_mutation_response(ack, vm_id)
+    }
+
+    async fn detach_vm_nic_inner(
+        &self,
+        request: VmNicAttachmentRequest,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        let (vm_id, attachment_id, _, _, _) =
+            Self::validate_nic_attachment_request(&request, false)?;
+        let node_id = self.lookup_live_vm_node(&vm_id).await?;
+        let mut insert = None;
+        let coupling = build_coupling(audit, &mut insert);
+        let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
+        let ack = self
+            .lifecycle_service
+            .detach_network(
+                proto::DetachNetworkRequest {
+                    meta,
+                    node_id,
+                    vm_id: vm_id.clone(),
+                    attachment_id,
+                },
+                coupling.as_ref(),
+            )
+            .await;
+        Self::nic_mutation_response(ack, vm_id)
+    }
+
+    async fn replace_vm_nic_inner(
+        &self,
+        request: VmNicAttachmentRequest,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        let (vm_id, attachment_id, network_id, mac_address, addressing) =
+            Self::validate_nic_attachment_request(&request, true)?;
+        let network_id = network_id.ok_or_else(|| {
+            BffError::BadRequest("network_id is required for network replace".into())
+        })?;
+        let node_id = self.lookup_live_vm_node(&vm_id).await?;
+        let mut insert = None;
+        let coupling = build_coupling(audit, &mut insert);
+        let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
+        let ack = self
+            .lifecycle_service
+            .replace_network_attachment(
+                proto::ReplaceNetworkAttachmentRequest {
+                    meta,
+                    node_id,
+                    vm_id: vm_id.clone(),
+                    attachment_id: attachment_id.clone(),
+                    attachment: Some(Self::nic_attachment_spec(
+                        &attachment_id,
+                        &network_id,
+                        mac_address,
+                        addressing,
+                    )),
+                },
+                coupling.as_ref(),
+            )
+            .await;
+        Self::nic_mutation_response(ack, vm_id)
+    }
 }
 
 #[async_trait]
@@ -1624,6 +1900,34 @@ impl MutationService for ControlPlaneMutationService {
         audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<MutateVmResponse, BffError> {
         self.restore_snapshot_inner(vm_id, source, expected_generation, requested_by, audit)
+            .await
+    }
+
+    async fn attach_vm_nic(
+        &self,
+        request: VmNicAttachmentRequest,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        self.attach_vm_nic_inner(request, requested_by, audit).await
+    }
+
+    async fn detach_vm_nic(
+        &self,
+        request: VmNicAttachmentRequest,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        self.detach_vm_nic_inner(request, requested_by, audit).await
+    }
+
+    async fn replace_vm_nic(
+        &self,
+        request: VmNicAttachmentRequest,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        self.replace_vm_nic_inner(request, requested_by, audit)
             .await
     }
 
@@ -2198,6 +2502,10 @@ mod tests {
     struct RecordingLifecycle {
         attach_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::AttachVolumeRequest>>>,
         detach_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::DetachVolumeRequest>>>,
+        attach_network_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::AttachNetworkRequest>>>,
+        detach_network_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::DetachNetworkRequest>>>,
+        replace_network_attachment_calls:
+            std::sync::Arc<std::sync::Mutex<Vec<proto::ReplaceNetworkAttachmentRequest>>>,
         migrate_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::MigrateVmRequest>>>,
         resize_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::ResizeVolumeRequest>>>,
         restore_snapshot_calls:
@@ -2414,6 +2722,33 @@ mod tests {
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no add_net in the A9 tests")
         }
+        async fn attach_network(
+            &self,
+            request: proto::AttachNetworkRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
+        ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+            self.attach_network_calls.lock().unwrap().push(request);
+            Ok(ok_ack("op-attach-network".to_string()))
+        }
+        async fn detach_network(
+            &self,
+            request: proto::DetachNetworkRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
+        ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+            self.detach_network_calls.lock().unwrap().push(request);
+            Ok(ok_ack("op-detach-network".to_string()))
+        }
+        async fn replace_network_attachment(
+            &self,
+            request: proto::ReplaceNetworkAttachmentRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
+        ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+            self.replace_network_attachment_calls
+                .lock()
+                .unwrap()
+                .push(request);
+            Ok(ok_ack("op-replace-network".to_string()))
+        }
         async fn resize_disk(
             &self,
             _request: proto::ResizeDiskRequest,
@@ -2517,6 +2852,270 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn network_attachment_adapter_resolves_vm_node_and_maps_ack() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) \
+             VALUES ('node-nic', 'node-nic', 'node-nic')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vms (vm_id, display_name, node_id) \
+             VALUES ('vm-nic', 'vm-nic', 'node-nic')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let attach_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let detach_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let replace_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = ControlPlaneMutationService::new(
+            pool,
+            std::sync::Arc::new(RecordingLifecycle {
+                attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                attach_network_calls: attach_calls.clone(),
+                detach_network_calls: detach_calls.clone(),
+                replace_network_attachment_calls: replace_calls.clone(),
+                migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_error: None,
+            }),
+        );
+
+        let response = service
+            .attach_vm_nic(
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    vm_id: "vm-nic".into(),
+                    attachment_id: "vm-nic-net-1".into(),
+                    network_id: Some("net-1".into()),
+                    mac_address: Some("02:00:00:00:00:11".into()),
+                    addressing: Some(cellhv_core_types::NicAddressing {
+                        ip_address: "10.200.0.11".into(),
+                        cidr: "10.200.0.0/24".into(),
+                        gateway: "10.200.0.1".into(),
+                    }),
+                },
+                "operator-1".into(),
+                None,
+            )
+            .await
+            .expect("attach adapter should dispatch through lifecycle");
+        assert!(response.accepted);
+        assert_eq!(response.task_id, "op-attach-network");
+        assert_eq!(response.vm_id, "vm-nic");
+        {
+            let calls = attach_calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            let request = &calls[0];
+            assert_eq!(request.node_id, "node-nic");
+            assert_eq!(request.vm_id, "vm-nic");
+            let meta = request.meta.as_ref().expect("meta");
+            assert_eq!(meta.target_node_id, "node-nic");
+            assert_eq!(meta.requested_by, "operator-1");
+            let attachment = request.attachment.as_ref().expect("attachment");
+            assert_eq!(attachment.attachment_id, "vm-nic-net-1");
+            assert_eq!(attachment.network_ref, "net-1");
+            assert_eq!(attachment.mac_address.as_deref(), Some("02:00:00:00:00:11"));
+            let addressing = attachment.addressing.as_ref().expect("addressing");
+            assert_eq!(addressing.ip_address, "10.200.0.11");
+            assert_eq!(addressing.cidr, "10.200.0.0/24");
+            assert_eq!(addressing.gateway, "10.200.0.1");
+        }
+
+        let detach = service
+            .detach_vm_nic(
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    vm_id: "vm-nic".into(),
+                    attachment_id: "vm-nic-net-1".into(),
+                    network_id: None,
+                    mac_address: None,
+                    addressing: None,
+                },
+                "operator-2".into(),
+                None,
+            )
+            .await
+            .expect("detach adapter should dispatch through lifecycle");
+        assert_eq!(detach.task_id, "op-detach-network");
+        assert_eq!(
+            detach_calls.lock().unwrap()[0].attachment_id,
+            "vm-nic-net-1"
+        );
+
+        let replace = service
+            .replace_vm_nic(
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    vm_id: "vm-nic".into(),
+                    attachment_id: "vm-nic-net-1".into(),
+                    network_id: Some("net-2".into()),
+                    mac_address: Some("02:00:00:00:00:11".into()),
+                    addressing: Some(cellhv_core_types::NicAddressing {
+                        ip_address: "10.201.0.11".into(),
+                        cidr: "10.201.0.0/24".into(),
+                        gateway: "10.201.0.1".into(),
+                    }),
+                },
+                "operator-3".into(),
+                None,
+            )
+            .await
+            .expect("replace adapter should dispatch through lifecycle");
+        assert_eq!(replace.task_id, "op-replace-network");
+        {
+            let replace_calls_guard = replace_calls.lock().unwrap();
+            assert_eq!(replace_calls_guard[0].attachment_id, "vm-nic-net-1");
+            assert_eq!(
+                replace_calls_guard[0]
+                    .attachment
+                    .as_ref()
+                    .expect("replacement attachment")
+                    .network_ref,
+                "net-2"
+            );
+            let replaced_addressing = replace_calls_guard[0]
+                .attachment
+                .as_ref()
+                .expect("replacement attachment")
+                .addressing
+                .as_ref()
+                .expect("replacement addressing");
+            assert_eq!(replaced_addressing.ip_address, "10.201.0.11");
+            assert_eq!(replaced_addressing.cidr, "10.201.0.0/24");
+            assert_eq!(replaced_addressing.gateway, "10.201.0.1");
+        }
+
+        let err = service
+            .attach_vm_nic(
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    vm_id: "vm-missing".into(),
+                    attachment_id: "nic-a".into(),
+                    network_id: Some("net-1".into()),
+                    mac_address: Some("02:00:00:00:00:22".into()),
+                    addressing: Some(cellhv_core_types::NicAddressing {
+                        ip_address: "10.200.0.22".into(),
+                        cidr: "10.200.0.0/24".into(),
+                        gateway: "10.200.0.1".into(),
+                    }),
+                },
+                "operator-1".into(),
+                None,
+            )
+            .await
+            .expect_err("missing VM must fail before lifecycle dispatch");
+        assert!(matches!(err, BffError::NotFound(_)));
+        assert_eq!(attach_calls.lock().unwrap().len(), 1);
+
+        // Empty MAC or addressing must fail closed at the adapter boundary
+        // before any lifecycle dispatch, so nwd/config never receive an empty
+        // reservation.
+        let missing_addressing = service
+            .attach_vm_nic(
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    vm_id: "vm-nic".into(),
+                    attachment_id: "nic-empty-ip".into(),
+                    network_id: Some("net-1".into()),
+                    mac_address: Some("02:00:00:00:00:33".into()),
+                    addressing: None,
+                },
+                "operator-1".into(),
+                None,
+            )
+            .await
+            .expect_err("attach without addressing must be refused");
+        assert!(
+            matches!(missing_addressing, BffError::BadRequest(ref message)
+                if message.contains("addressing")),
+            "unexpected error: {missing_addressing:?}"
+        );
+
+        let whitespace_ip = service
+            .attach_vm_nic(
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    vm_id: "vm-nic".into(),
+                    attachment_id: "nic-empty-ip".into(),
+                    network_id: Some("net-1".into()),
+                    mac_address: Some("02:00:00:00:00:33".into()),
+                    addressing: Some(cellhv_core_types::NicAddressing {
+                        ip_address: "   ".into(),
+                        cidr: "10.200.0.0/24".into(),
+                        gateway: "10.200.0.1".into(),
+                    }),
+                },
+                "operator-1".into(),
+                None,
+            )
+            .await
+            .expect_err("attach with whitespace IP must be refused");
+        assert!(
+            matches!(whitespace_ip, BffError::BadRequest(ref message)
+                if message.contains("addressing.ip_address")),
+            "unexpected error: {whitespace_ip:?}"
+        );
+
+        let missing_mac = service
+            .attach_vm_nic(
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    vm_id: "vm-nic".into(),
+                    attachment_id: "nic-empty-mac".into(),
+                    network_id: Some("net-1".into()),
+                    mac_address: Some("  ".into()),
+                    addressing: Some(cellhv_core_types::NicAddressing {
+                        ip_address: "10.200.0.44".into(),
+                        cidr: "10.200.0.0/24".into(),
+                        gateway: "10.200.0.1".into(),
+                    }),
+                },
+                "operator-1".into(),
+                None,
+            )
+            .await
+            .expect_err("attach with whitespace MAC must be refused");
+        assert!(
+            matches!(missing_mac, BffError::BadRequest(ref message)
+                if message.contains("mac_address")),
+            "unexpected error: {missing_mac:?}"
+        );
+
+        let replace_empty_ip = service
+            .replace_vm_nic(
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    vm_id: "vm-nic".into(),
+                    attachment_id: "vm-nic-net-1".into(),
+                    network_id: Some("net-2".into()),
+                    mac_address: Some("02:00:00:00:00:11".into()),
+                    addressing: Some(cellhv_core_types::NicAddressing {
+                        ip_address: String::new(),
+                        cidr: "10.201.0.0/24".into(),
+                        gateway: "10.201.0.1".into(),
+                    }),
+                },
+                "operator-3".into(),
+                None,
+            )
+            .await
+            .expect_err("replace with empty IP must be refused");
+        assert!(
+            matches!(replace_empty_ip, BffError::BadRequest(ref message)
+                if message.contains("addressing.ip_address")),
+            "unexpected error: {replace_empty_ip:?}"
+        );
+        assert_eq!(
+            attach_calls.lock().unwrap().len(),
+            1,
+            "refused attach requests must not dispatch to the lifecycle service"
+        );
+        assert_eq!(
+            replace_calls.lock().unwrap().len(),
+            1,
+            "refused replace requests must not dispatch to the lifecycle service"
+        );
+    }
+
     /// Issue #656: the BFF mutation service rejects the live path at its
     /// own boundary — before the VM lookup and before dispatching
     /// `MigrateVm` — and never coerces `pause_first=false` to true.
@@ -2533,6 +3132,11 @@ mod tests {
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_error: None,
+                attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                replace_network_attachment_calls: std::sync::Arc::new(std::sync::Mutex::new(
+                    Vec::new(),
+                )),
             }),
         );
 
@@ -2590,6 +3194,11 @@ mod tests {
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_error: None,
+                attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                replace_network_attachment_calls: std::sync::Arc::new(std::sync::Mutex::new(
+                    Vec::new(),
+                )),
             }),
         );
 
@@ -2648,6 +3257,11 @@ mod tests {
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_error: None,
+                attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                replace_network_attachment_calls: std::sync::Arc::new(std::sync::Mutex::new(
+                    Vec::new(),
+                )),
             }),
         );
 
@@ -2689,6 +3303,11 @@ mod tests {
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_error: None,
+                attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                replace_network_attachment_calls: std::sync::Arc::new(std::sync::Mutex::new(
+                    Vec::new(),
+                )),
             }),
         );
 
@@ -2756,6 +3375,11 @@ mod tests {
                     resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                     restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                     restore_snapshot_error: None,
+                    attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                    detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                    replace_network_attachment_calls: std::sync::Arc::new(std::sync::Mutex::new(
+                        Vec::new(),
+                    )),
                 }),
             )
         };
@@ -2931,6 +3555,11 @@ mod tests {
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_error: None,
+                attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                replace_network_attachment_calls: std::sync::Arc::new(std::sync::Mutex::new(
+                    Vec::new(),
+                )),
             }),
         );
 
@@ -3027,6 +3656,11 @@ mod tests {
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_error: None,
+                attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                replace_network_attachment_calls: std::sync::Arc::new(std::sync::Mutex::new(
+                    Vec::new(),
+                )),
             }),
         );
 
@@ -3151,6 +3785,11 @@ mod tests {
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_error: None,
+                attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                replace_network_attachment_calls: std::sync::Arc::new(std::sync::Mutex::new(
+                    Vec::new(),
+                )),
             }),
         );
         service
@@ -3247,6 +3886,11 @@ mod tests {
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_error: None,
+                attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                replace_network_attachment_calls: std::sync::Arc::new(std::sync::Mutex::new(
+                    Vec::new(),
+                )),
             }),
         );
 
@@ -3786,6 +4430,11 @@ mod tests {
                 resize_calls: resize_calls.clone(),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_error: None,
+                attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                replace_network_attachment_calls: std::sync::Arc::new(std::sync::Mutex::new(
+                    Vec::new(),
+                )),
             }),
         );
 
@@ -4430,6 +5079,11 @@ mod tests {
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: restore_snapshot_calls.clone(),
                 restore_snapshot_error: None,
+                attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                replace_network_attachment_calls: std::sync::Arc::new(std::sync::Mutex::new(
+                    Vec::new(),
+                )),
             }),
         );
 
@@ -4510,6 +5164,11 @@ mod tests {
                      snapshot restore authority cannot be proven"
                         .into(),
                 ),
+                attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                replace_network_attachment_calls: std::sync::Arc::new(std::sync::Mutex::new(
+                    Vec::new(),
+                )),
             }),
         );
 
@@ -4563,6 +5222,11 @@ mod tests {
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: restore_snapshot_calls.clone(),
                 restore_snapshot_error: None,
+                attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                replace_network_attachment_calls: std::sync::Arc::new(std::sync::Mutex::new(
+                    Vec::new(),
+                )),
             }),
         );
 
@@ -5061,6 +5725,88 @@ mod tests {
         assert_eq!(outbox_rows(&pool).await, 1, "one outbox row per request");
     }
 
+    fn non_ok_ack(status: &str, error_code: &str, summary: &str) -> proto::AckResponse {
+        proto::AckResponse {
+            result: Some(proto::ResultMeta {
+                operation_id: "op-recorded".into(),
+                status: status.into(),
+                node_observed_generation: String::new(),
+                error_code: error_code.into(),
+                human_summary: summary.into(),
+                receiver_url: String::new(),
+            }),
+        }
+    }
+
+    #[test]
+    fn map_ack_preserves_structured_non_ok_status_code_and_reason() {
+        for (status, recorded_code, expected_http, expected_code, summary) in [
+            (
+                "Conflict",
+                "ADDRESSING_CONFLICT",
+                409,
+                "ADDRESSING_CONFLICT",
+                "same-network IP is in use",
+            ),
+            (
+                "Stale",
+                "STALE_GENERATION",
+                409,
+                "STALE_GENERATION",
+                "newer generation won",
+            ),
+            (
+                "Rejected",
+                "ADDRESSING_CONFLICT",
+                400,
+                "ADDRESSING_CONFLICT",
+                "address already reserved",
+            ),
+            (
+                "Failed",
+                "AGENT_FAILED",
+                409,
+                "AGENT_FAILED",
+                "agent apply failed",
+            ),
+            (
+                "Rejected",
+                "",
+                400,
+                "REJECTED",
+                "request rejected by operation journal",
+            ),
+        ] {
+            let mapped = ControlPlaneMutationService::map_ack(Ok(non_ok_ack(
+                status,
+                recorded_code,
+                summary,
+            )))
+            .expect_err("non-OK ack must not be accepted");
+            match &mapped {
+                BffError::ClusterApi {
+                    status: http,
+                    code,
+                    message,
+                } => {
+                    assert_eq!(*http, expected_http, "{status}: unexpected HTTP status");
+                    assert_eq!(code, expected_code, "{status}: code must be preserved");
+                    assert!(
+                        message.contains(summary),
+                        "{status}: reason must be preserved, got {message}"
+                    );
+                }
+                other => panic!("{status}: expected structured ClusterApi error, got {other:?}"),
+            }
+            let response = mapped.into_response();
+            assert_eq!(
+                response.status().as_u16(),
+                expected_http,
+                "{status}: HTTP response status"
+            );
+        }
+    }
+
     /// #384: the clone race loser surfaces as `Conflict` at the BFF
     /// tier. The control plane's Conflict class (gRPC `ALREADY_EXISTS`)
     /// must map to `BffError::Conflict` — HTTP 409 — not to the generic
@@ -5297,6 +6043,11 @@ mod tests {
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_error: None,
+                attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                replace_network_attachment_calls: std::sync::Arc::new(std::sync::Mutex::new(
+                    Vec::new(),
+                )),
             }),
         );
 
@@ -5518,6 +6269,11 @@ mod tests {
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_error: None,
+                attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                replace_network_attachment_calls: std::sync::Arc::new(std::sync::Mutex::new(
+                    Vec::new(),
+                )),
             }),
         );
         let detach = || {
@@ -5767,6 +6523,11 @@ mod tests {
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_error: None,
+                attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                replace_network_attachment_calls: std::sync::Arc::new(std::sync::Mutex::new(
+                    Vec::new(),
+                )),
             }),
         );
 

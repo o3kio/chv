@@ -6,6 +6,7 @@
 
 pub use chv_hypervisor_api::{
     AddDiskParams, AddNetParams, BootObservation, ComputeUpdateOutcome,
-    HypervisorAdapter as CloudHypervisorAdapter, SnapshotResumeGate, SnapshotVmFailure, VmConfig,
-    VmCounters, VmDiskConfig, VmInfo, VmNicConfig, VmVsockConfig,
+    HypervisorAdapter as CloudHypervisorAdapter, SnapshotResumeGate, SnapshotVmFailure,
+    StoppedVmNetworkMutation, StoppedVmNetworkMutationError, VmConfig, VmCounters, VmDiskConfig,
+    VmInfo, VmNicConfig, VmVsockConfig,
 };

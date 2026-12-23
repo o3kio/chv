@@ -17,10 +17,15 @@ use thiserror::Error;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinError, JoinSet};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeFailure {
     InvalidRequest,
     Unsupported,
+    /// B1 (#1201): a Core-managed network attachment mutation refused because
+    /// the VM is not durably stopped. Same public `UNSUPPORTED` code as
+    /// `Unsupported`, with the exact operator-facing reason in the journaled
+    /// terminal error body.
+    NetworkAttachmentRequiresStoppedVm,
     NotFound,
     Conflict,
     /// E04 snapshot refusal: the source volume is attached to a running VM,
@@ -115,6 +120,16 @@ pub enum RuntimeFailure {
     MigrationDidNotConverge,
     RuntimeUnavailable,
     Internal,
+    /// B1 (#1201) sixth-review B1/M1: a stopped-VM network attachment mutation
+    /// failed and at least one caller-side rollback step also failed. Carries
+    /// the original typed failure (whose public code stays authoritative) plus
+    /// the original failure detail and rollback failure details so the terminal
+    /// journal preserves both causes instead of collapsing to one.
+    NetworkAttachmentRollbackFailed {
+        original: Box<RuntimeFailure>,
+        original_detail: String,
+        rollback: String,
+    },
 }
 impl RuntimeFailure {
     /// The stable public failure code carried into the Core ack/journal.
@@ -123,10 +138,10 @@ impl RuntimeFailure {
     /// example the legacy reconcile path's `vm_observed_state.last_error`)
     /// use this instead of re-spelling the wire string, so the control
     /// plane's code-keyed retention cannot drift from the executor.
-    pub const fn code(self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidRequest => "INVALID_REQUEST",
-            Self::Unsupported => "UNSUPPORTED",
+            Self::Unsupported | Self::NetworkAttachmentRequiresStoppedVm => "UNSUPPORTED",
             Self::NotFound => "NOT_FOUND",
             Self::Conflict => "CONFLICT",
             Self::SnapshotInUse => "SNAPSHOT_IN_USE",
@@ -169,11 +184,41 @@ impl RuntimeFailure {
             Self::MigrationDidNotConverge => "MIGRATION_DID_NOT_CONVERGE",
             Self::RuntimeUnavailable => "RUNTIME_UNAVAILABLE",
             Self::Internal => "INTERNAL",
+            Self::NetworkAttachmentRollbackFailed { original, .. } => original.code(),
         }
     }
 
     fn into_json(self) -> serde_json::Value {
-        serde_json::json!({"code": self.code()})
+        match self {
+            Self::NetworkAttachmentRequiresStoppedVm => serde_json::json!({
+                "code": self.code(),
+                "reason": "stop the VM or wait for live NIC hot-plug",
+            }),
+            Self::NetworkAttachmentRollbackFailed {
+                original,
+                original_detail,
+                rollback,
+            } => {
+                let code = original.code();
+                let original_error = original.into_json();
+                let reason = match original_error.get("reason").and_then(|v| v.as_str()) {
+                    Some(reason) => format!(
+                        "original failure ({code}): {original_detail} ({reason}); rollback also failed: {rollback}"
+                    ),
+                    None => format!(
+                        "original failure ({code}): {original_detail}; rollback also failed: {rollback}"
+                    ),
+                };
+                serde_json::json!({
+                    "code": code,
+                    "reason": reason,
+                    "rollback_failed": true,
+                    "original_error": original_error,
+                    "rollback_failures": rollback,
+                })
+            }
+            _ => serde_json::json!({"code": self.code()}),
+        }
     }
 }
 
@@ -1062,9 +1107,10 @@ async fn execute_one(
                 code: ExecutionFailureCode::ResultInvalid,
             })
         }
-        Err(RuntimeFailure::Unsupported) => {
-            TerminalOutcome::Unsupported(RuntimeFailure::Unsupported.into_json())
-        }
+        Err(
+            error @ (RuntimeFailure::Unsupported
+            | RuntimeFailure::NetworkAttachmentRequiresStoppedVm),
+        ) => TerminalOutcome::Unsupported(error.into_json()),
         // A post-side-effect outcome we cannot prove either way must not be
         // recorded as terminal Failed: that would let a retry/replacement
         // operation re-issue the side effect. Leave the operation Running and

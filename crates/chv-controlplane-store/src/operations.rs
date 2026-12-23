@@ -4054,6 +4054,45 @@ impl OperationRepository {
         Ok(completion)
     }
 
+    /// Atomically write a terminal network attachment operation outcome and
+    /// revert its optimistic `vm_nic_desired_state` write on failure.
+    pub async fn complete_terminal_network_attachment_operation(
+        &self,
+        input: &OperationStatusUpdateInput,
+        revert: Option<&NetworkAttachmentRevert>,
+        guard: TerminalStatusGuard,
+    ) -> Result<bool, StoreError> {
+        let sql = match guard {
+            TerminalStatusGuard::ActiveOnly => COMPLETE_OPERATION_IF_ACTIVE_SQL,
+            TerminalStatusGuard::Unconditional => UPDATE_OPERATION_STATUS_SQL,
+        };
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        let status_applied = sqlx::query(sql)
+            .bind(input.operation_id.as_str())
+            .bind(input.status.as_str())
+            .bind(&input.error_code)
+            .bind(&input.error_message)
+            .bind(
+                input
+                    .observed_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(&input.updated_by)
+            .bind(input.updated_unix_ms)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            > 0;
+        if status_applied && input.status != OperationStatus::Succeeded {
+            if let Some(revert) = revert {
+                let _ = revert_network_attachment_in(&mut tx, revert).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(status_applied)
+    }
+
     /// [`Self::complete_terminal_and_clear_snapshot_intent`] for an
     /// accept-failure path that only carries the operation id.
     ///
@@ -4090,7 +4129,7 @@ impl OperationRepository {
             Some((operation_type, resource_id, resource_kind, correlation_id)) => {
                 let volume_id = resource_id.as_deref().filter(|_| resource_kind == "volume");
                 let snapshot_name = snapshot_name_from_correlation(correlation_id.as_deref());
-                complete_terminal_and_clear_snapshot_intent_in(
+                let completion = complete_terminal_and_clear_snapshot_intent_in(
                     &mut tx,
                     input,
                     &operation_type,
@@ -4099,7 +4138,19 @@ impl OperationRepository {
                     guard,
                     None,
                 )
-                .await?
+                .await?;
+                if completion.status_applied
+                    && input.status != OperationStatus::Succeeded
+                    && matches!(
+                        operation_type.as_str(),
+                        "AttachNetwork" | "DetachNetwork" | "ReplaceNetworkAttachment"
+                    )
+                {
+                    let revert =
+                        network_attachment_revert_from_correlation(correlation_id.as_deref())?;
+                    let _ = revert_network_attachment_in(&mut tx, &revert).await?;
+                }
+                completion
             }
             None => {
                 // No operation row: keep the historical outcome (the status
@@ -4887,8 +4938,21 @@ impl OperationRepository {
         &self,
         operation_id: &OperationId,
     ) -> Result<Option<(String, Option<String>)>, StoreError> {
-        let row = sqlx::query_as::<_, (String, Option<String>)>(
-            "SELECT status, error_code FROM operations WHERE operation_id = $1",
+        Ok(self
+            .operation_outcome_details(operation_id)
+            .await?
+            .map(|(status, error_code, _)| (status, error_code)))
+    }
+
+    /// Current `(status, error_code, error_message)` for one operation. Used
+    /// by idempotent replay acknowledgement paths that must propagate a
+    /// recorded terminal failure truthfully instead of reporting success.
+    pub async fn operation_outcome_details(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<Option<(String, Option<String>, Option<String>)>, StoreError> {
+        let row = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+            "SELECT status, error_code, error_message FROM operations WHERE operation_id = $1",
         )
         .bind(operation_id.as_str())
         .fetch_optional(&self.pool)
@@ -6149,6 +6213,262 @@ pub struct VolumeTopologyRevert<'a> {
     pub volume_id: &'a str,
     pub desired_generation: i64,
     pub attached_vm_id: Option<&'a str>,
+}
+
+/// Failure-only revert for an optimistic network attachment write.
+///
+/// `expected` is the exact durable NIC row this operation wrote at accept
+/// time (`None` for a detach, which deleted the row). The revert only applies
+/// while the current row still equals `expected`, so a newer attachment
+/// operation that already owns the row is never clobbered.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NetworkAttachmentRevert {
+    pub vm_id: String,
+    pub nic_id: String,
+    pub prior: Option<crate::desired_state::VmNicDesiredStateRow>,
+    pub expected: Option<crate::desired_state::VmNicDesiredStateRow>,
+}
+
+/// Extract the network attachment failure-revert payload from an operation's
+/// `correlation_id` JSON envelope.
+///
+/// This is deliberately fail-closed: a missing, malformed, or revert-less
+/// correlation envelope is a typed [`StoreError::InvalidConfiguration`], not
+/// an implicit no-op, because skipping the revert would strand optimistic
+/// `vm_nic_desired_state` under a terminal failed or removed-node operation.
+pub fn network_attachment_revert_from_correlation(
+    correlation_id: Option<&str>,
+) -> Result<NetworkAttachmentRevert, StoreError> {
+    let raw = correlation_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| StoreError::InvalidConfiguration {
+            reason: "network attachment operation is missing correlation JSON".to_string(),
+        })?;
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|error| StoreError::InvalidConfiguration {
+            reason: format!("network attachment correlation JSON is malformed: {error}"),
+        })?;
+    let revert = value
+        .get("revert")
+        .ok_or_else(|| StoreError::InvalidConfiguration {
+            reason: "network attachment correlation JSON has no revert payload".to_string(),
+        })?;
+    serde_json::from_value(revert.clone()).map_err(|error| StoreError::InvalidConfiguration {
+        reason: format!("network attachment correlation revert payload is malformed: {error}"),
+    })
+}
+
+async fn read_vm_nic_desired_state_in(
+    conn: &mut SqliteConnection,
+    vm_id: &str,
+    nic_id: &str,
+) -> Result<Option<crate::desired_state::VmNicDesiredStateRow>, StoreError> {
+    Ok(
+        sqlx::query_as::<_, crate::desired_state::VmNicDesiredStateRow>(
+            "SELECT nic_id, vm_id, network_id, mac_address, ip_address, nic_model \
+         FROM vm_nic_desired_state WHERE vm_id = ? AND nic_id = ?",
+        )
+        .bind(vm_id)
+        .bind(nic_id)
+        .fetch_optional(&mut *conn)
+        .await?,
+    )
+}
+
+pub(crate) async fn revert_network_attachment_in(
+    conn: &mut SqliteConnection,
+    revert: &NetworkAttachmentRevert,
+) -> Result<bool, StoreError> {
+    let current = read_vm_nic_desired_state_in(&mut *conn, &revert.vm_id, &revert.nic_id).await?;
+    if current != revert.expected {
+        return Ok(false);
+    }
+    match &revert.prior {
+        Some(prior) => {
+            let owner: Option<String> =
+                sqlx::query_scalar("SELECT vm_id FROM vm_nic_desired_state WHERE nic_id = ?")
+                    .bind(&prior.nic_id)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            if owner.as_deref().is_some_and(|owner| owner != revert.vm_id) {
+                return Ok(false);
+            }
+            // A failure revert must not resurrect a prior MAC or same-network
+            // IP that another NIC took while the optimistic row was in place.
+            // Colliding prior addressing returns typed `StoreError::Conflict`
+            // below so the caller's terminal-failure or node-removal
+            // transaction rolls back instead of stranding the failed
+            // attachment's optimistic row. Same-nic row replacement is
+            // excluded so equal values on the reverted attachment remain valid.
+            if let Some(mac) = prior
+                .mac_address
+                .as_deref()
+                .map(str::trim)
+                .filter(|mac| !mac.is_empty())
+            {
+                let conflict: Option<String> = sqlx::query_scalar(
+                    r#"
+                    SELECT nic_id FROM vm_nic_desired_state
+                    WHERE vm_id = ?
+                      AND nic_id != ?
+                      AND mac_address IS NOT NULL
+                      AND trim(mac_address) != ''
+                      AND lower(trim(mac_address)) = lower(?)
+                    LIMIT 1
+                    "#,
+                )
+                .bind(&revert.vm_id)
+                .bind(&prior.nic_id)
+                .bind(mac)
+                .fetch_optional(&mut *conn)
+                .await?;
+                if let Some(conflict_nic) = conflict {
+                    return Err(StoreError::Conflict {
+                        entity: "vm_nic",
+                        id: prior.nic_id.clone(),
+                        reason: format!(
+                            "cannot restore prior MAC address {mac:?} for vm {}: \
+                             already used by NIC {conflict_nic}; refusing to strand the \
+                             failed attachment's optimistic row",
+                            revert.vm_id
+                        ),
+                    });
+                }
+            }
+            if let Some(ip) = prior
+                .ip_address
+                .as_deref()
+                .map(str::trim)
+                .filter(|ip| !ip.is_empty())
+            {
+                let conflict: Option<String> = sqlx::query_scalar(
+                    r#"
+                    SELECT nic_id FROM vm_nic_desired_state
+                    WHERE vm_id = ?
+                      AND nic_id != ?
+                      AND network_id = ?
+                      AND ip_address IS NOT NULL
+                      AND trim(ip_address) != ''
+                      AND trim(ip_address) = ?
+                    LIMIT 1
+                    "#,
+                )
+                .bind(&revert.vm_id)
+                .bind(&prior.nic_id)
+                .bind(&prior.network_id)
+                .bind(ip)
+                .fetch_optional(&mut *conn)
+                .await?;
+                if let Some(conflict_nic) = conflict {
+                    return Err(StoreError::Conflict {
+                        entity: "vm_nic",
+                        id: prior.nic_id.clone(),
+                        reason: format!(
+                            "cannot restore prior IP address {ip:?} on network {} for vm {}: \
+                             already used by NIC {conflict_nic}; refusing to strand the \
+                             failed attachment's optimistic row",
+                            prior.network_id, revert.vm_id
+                        ),
+                    });
+                }
+            }
+            let insert_result = sqlx::query(
+                r#"
+                INSERT INTO vm_nic_desired_state (
+                    nic_id, vm_id, network_id, mac_address, ip_address, nic_model,
+                    created_at, updated_at
+                )
+                VALUES (
+                    ?, ?, ?, ?, ?, ?,
+                    strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                    strftime('%Y-%m-%dT%H:%M:%SZ','now')
+                )
+                ON CONFLICT (nic_id) DO UPDATE SET
+                    vm_id = EXCLUDED.vm_id,
+                    network_id = EXCLUDED.network_id,
+                    mac_address = EXCLUDED.mac_address,
+                    ip_address = EXCLUDED.ip_address,
+                    nic_model = EXCLUDED.nic_model,
+                    updated_at = EXCLUDED.updated_at
+                "#,
+            )
+            .bind(&prior.nic_id)
+            .bind(&prior.vm_id)
+            .bind(&prior.network_id)
+            .bind(&prior.mac_address)
+            .bind(&prior.ip_address)
+            .bind(&prior.nic_model)
+            .execute(&mut *conn)
+            .await;
+            match insert_result {
+                Ok(_) => {}
+                Err(sqlx::Error::Database(db_err)) if db_err.is_unique_violation() => {
+                    return Err(StoreError::Conflict {
+                        entity: "vm_nic",
+                        id: prior.nic_id.clone(),
+                        reason: format!(
+                            "cannot restore prior attachment for vm {}: unique addressing \
+                             constraint conflicted while reverting failed network operation",
+                            revert.vm_id
+                        ),
+                    });
+                }
+                Err(other) => return Err(StoreError::from(other)),
+            }
+        }
+        None => {
+            sqlx::query("DELETE FROM vm_nic_desired_state WHERE vm_id = ? AND nic_id = ?")
+                .bind(&revert.vm_id)
+                .bind(&revert.nic_id)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    Ok(true)
+}
+
+/// Apply failure reverts for a set of queued network attachment operations.
+///
+/// `reverts` must be ordered newest-first (the node-removal query orders by
+/// `requested_at DESC, operation_id DESC`). Reverts for the same
+/// `(vm_id, nic_id)` are folded into one effective revert so chained queued
+/// mutations (for example attach then detach, or attach then replace) undo
+/// chronologically to their original prior state instead of leaving an
+/// intermediate optimistic row behind. A CAS mismatch on the folded expected
+/// row preserves a newer owner; addressing collisions surface as typed
+/// [`StoreError::Conflict`] and abort the caller's transaction.
+pub(crate) async fn revert_network_attachments_in(
+    conn: &mut SqliteConnection,
+    reverts: &[NetworkAttachmentRevert],
+) -> Result<(), StoreError> {
+    let mut groups: Vec<((String, String), Vec<&NetworkAttachmentRevert>)> = Vec::new();
+    for revert in reverts {
+        let key = (revert.vm_id.clone(), revert.nic_id.clone());
+        if let Some((_, group)) = groups.iter_mut().find(|(existing, _)| *existing == key) {
+            group.push(revert);
+        } else {
+            groups.push((key, vec![revert]));
+        }
+    }
+    for (_, group) in groups {
+        let Some(newest) = group.first() else {
+            continue;
+        };
+        let mut folded = (*newest).clone();
+        for older in group.iter().skip(1) {
+            if folded.prior == older.expected {
+                folded.prior = older.prior.clone();
+            } else {
+                // A terminal operation (or another owner) intervened between
+                // these queued intents; only the contiguous newest chain may
+                // be undone.
+                break;
+            }
+        }
+        let _ = revert_network_attachment_in(conn, &folded).await?;
+    }
+    Ok(())
 }
 
 /// Current durable generation floor for retiring evidence on a volume whose

@@ -282,6 +282,10 @@ export type VmSummary = {
 	observed_power_state?: string | null;
 	/** #799: where `power_state` came from. */
 	power_state_source?: 'observed' | 'authority' | 'desired' | 'unknown';
+	/** Raw node runtime status; stopped-admission fallback when explicit observed power is blank. */
+	runtime_status?: string | null;
+	/** Raw explicit observed power before #799 qualification; blank falls back to runtime_status. */
+	explicit_observed_power_state?: string | null;
 	health: string;
 	cpu: string;
 	memory: string;

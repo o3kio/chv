@@ -306,25 +306,32 @@ pub async fn create_network(
     let cidr = payload
         .get("cidr")
         .and_then(|v| v.as_str())
+        .map(str::trim)
         .unwrap_or("")
         .to_string();
+    if cidr.is_empty() {
+        return Err(BffError::BadRequest(
+            "cidr is required and must be a canonical IPv4 CIDR such as 10.0.0.0/24".into(),
+        ));
+    }
 
     // N6 (M4.4 re-qualification): an absent gateway must DEFAULT to the
     // cidr's first usable host, exactly like the vm-create implicit-network
-    // fallback always did (its `10.200.0.1` default). Without this, the
-    // network's desired state carries a NULL gateway, the VM spec dispatches
-    // `gateway: ""`, and nwd's ensure skips BOTH the bridge's L3 address and
-    // dnsmasq — VMs attach to an L2-only bridge with no host↔guest
-    // connectivity and no DHCP. Pre-#354 this was masked because
-    // `vm create --network <name>` missed the name lookup and fell back to
-    // the implicit network (which carried the default); #354's correct name
-    // resolution exposed the operator-created network's missing gateway.
-    // An EXPLICIT empty string stays empty (an operator's deliberate
-    // L2-only choice); only an ABSENT field defaults.
+    // fallback always did (its `10.200.0.1` default). A malformed or
+    // non-canonical CIDR, an unusable /31 or /32, or an explicit empty or
+    // invalid gateway fails closed instead of persisting `gateway: ""` and
+    // silently skipping the bridge L3 address and DHCP.
     let gateway = match payload.get("gateway").and_then(|v| v.as_str()) {
-        Some(gateway) => gateway.to_string(),
-        None => default_gateway_for_cidr(&cidr),
+        Some(gateway) => gateway.trim().to_string(),
+        None => default_gateway_for_cidr(&cidr).map_err(|reason| {
+            BffError::BadRequest(format!("invalid network CIDR '{cidr}': {reason}"))
+        })?,
     };
+    chv_common::validate_ipv4_network_cidr_gateway(&cidr, &gateway).map_err(|reason| {
+        BffError::BadRequest(format!(
+            "invalid network CIDR/gateway for '{name}': {reason}"
+        ))
+    })?;
 
     let _bridge_name = payload
         .get("bridge_name")
@@ -724,8 +731,14 @@ pub async fn update_network(
     }
 
     let name = payload.get("name").and_then(|v| v.as_str());
-    let cidr = payload.get("cidr").and_then(|v| v.as_str());
-    let gateway = payload.get("gateway").and_then(|v| v.as_str());
+    let cidr = payload
+        .get("cidr")
+        .and_then(|v| v.as_str())
+        .map(|value| value.trim().to_string());
+    let gateway = payload
+        .get("gateway")
+        .and_then(|v| v.as_str())
+        .map(|value| value.trim().to_string());
     let dhcp_enabled = payload
         .get("dhcp_enabled")
         .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|i| i != 0)))
@@ -806,7 +819,8 @@ pub async fn update_network(
     let existing: ExistingNetworkL2Row = sqlx::query_as(
         r#"SELECT n.vlan_id, n.uplink_iface, n.l2_segment_id, n.mtu, n.dhcp_mode,
                   n.migratable, n.untagged, n.role,
-                  nds.nat_rules_json, COALESCE(nds.nat_enabled, 0)
+                  nds.nat_rules_json, COALESCE(nds.nat_enabled, 0),
+                  nds.cidr, nds.gateway
            FROM networks n
            LEFT JOIN network_desired_state nds ON nds.network_id = n.network_id
            WHERE n.network_id = ?"#,
@@ -826,7 +840,39 @@ pub async fn update_network(
         existing_role,
         existing_nat_json,
         existing_nat_enabled,
+        existing_cidr,
+        existing_gateway,
     ) = existing;
+
+    if cidr.is_some() || gateway.is_some() {
+        let effective_cidr = cidr
+            .as_deref()
+            .or(existing_cidr.as_deref())
+            .unwrap_or("")
+            .trim();
+        let effective_gateway = gateway
+            .as_deref()
+            .or(existing_gateway.as_deref())
+            .unwrap_or("")
+            .trim();
+        if cidr.as_deref().is_some_and(|value| value.is_empty()) || effective_cidr.is_empty() {
+            return Err(BffError::BadRequest(format!(
+                "network {network_id} must have a non-empty canonical IPv4 CIDR"
+            )));
+        }
+        if gateway.as_deref().is_some_and(|value| value.is_empty()) {
+            return Err(BffError::BadRequest(
+                "gateway must not be empty; omit it to derive the CIDR's first usable host".into(),
+            ));
+        }
+        chv_common::validate_ipv4_network_cidr_gateway(effective_cidr, effective_gateway).map_err(
+            |reason| {
+                BffError::BadRequest(format!(
+                    "invalid network CIDR/gateway for {network_id}: {reason}"
+                ))
+            },
+        )?;
+    }
 
     if let Some(vlan) = l2_overrides.vlan_id {
         if existing_vlan != Some(vlan as i64) {
@@ -1000,8 +1046,8 @@ pub async fn update_network(
             WHERE network_id = ?
             "#,
         )
-        .bind(cidr)
-        .bind(gateway)
+        .bind(cidr.as_deref())
+        .bind(gateway.as_deref())
         .bind(dhcp_enabled)
         .bind(ipam_mode)
         .bind(is_default)
@@ -1369,6 +1415,8 @@ type ExistingNetworkL2Row = (
     String,
     Option<String>,
     i64,
+    Option<String>,
+    Option<String>,
 );
 
 fn l2_invalid(code: &str, message: impl Into<String>) -> BffError {
@@ -1991,20 +2039,8 @@ pub async fn mutate_network(
 /// (/31, /32) that network|1 is not a valid host — the gateway then
 /// stays unset and the create proceeds unchanged (the existing L2-only
 /// behavior, now an explicit operator choice rather than a silent one).
-fn default_gateway_for_cidr(cidr: &str) -> String {
-    fn default_gateway_for_cidr_inner(cidr: &str) -> Option<String> {
-        let (addr, prefix) = cidr.split_once('/')?;
-        let addr: std::net::Ipv4Addr = addr.parse().ok()?;
-        let prefix: u32 = prefix.parse().ok()?;
-        if prefix > 30 {
-            // /31 and /32 have no separate host addresses; the point-to-
-            // point and host routes leave no room for a gateway.
-            return None;
-        }
-        let host = u32::from(addr) | 1;
-        Some(std::net::Ipv4Addr::from(host).to_string())
-    }
-    default_gateway_for_cidr_inner(cidr).unwrap_or_default()
+fn default_gateway_for_cidr(cidr: &str) -> Result<String, String> {
+    chv_common::default_gateway_for_cidr(cidr)
 }
 
 #[cfg(test)]

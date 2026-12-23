@@ -634,7 +634,7 @@ async fn update_network_without_firewall_fields_journals_nothing() {
         state.clone(),
         "/v1/networks/update",
         &token,
-        &format!(r#"{{"network_id":"{net_id}","cidr":"10.99.1.0/24"}}"#),
+        &format!(r#"{{"network_id":"{net_id}","cidr":"10.99.0.0/25"}}"#),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "cidr-only body: {body}");

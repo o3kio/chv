@@ -886,6 +886,9 @@ fn action_and_kind(method: &Method, path: &str) -> (String, &'static str) {
         "/v1/vms/snapshots/create" => ("snapshot.create", "snapshot"),
         "/v1/vms/snapshots/delete" => ("snapshot.delete", "snapshot"),
         "/v1/vms/snapshots/restore" => ("snapshot.restore", "snapshot"),
+        "/v1/vms/nics/attach" => ("vm.nic_attach", "vm"),
+        "/v1/vms/nics/detach" => ("vm.nic_detach", "vm"),
+        "/v1/vms/nics/replace" => ("vm.nic_replace", "vm"),
         "/v1/networks/create" => ("network.create", "network"),
         "/v1/networks/delete" => ("network.delete", "network"),
         "/v1/networks/update" => ("network.update", "network"),
@@ -1115,6 +1118,10 @@ const PATH_ACTION_WORDS: &[&str] = &[
     "revoke-certificate",
     "execute",
     "snapshots",
+    "nics",
+    "attach",
+    "detach",
+    "replace",
 ];
 
 fn resource_id_from_path(path: &str) -> Option<String> {

@@ -82,7 +82,11 @@ fence authorizations also use the derived Core operation id; desired
 `Paused` is treated as live by the volume snapshot/clone copy gate; no proto
 `CoreOperationKind`/`GetOperationStatus` mapping is added for these two kinds), `apply_vm_desired_state` (generation 1
 creates, including desired state `Paused`; generations ≥ 2 are compute-only
-`UpdateVm` desired-definition updates), and Row 5 P7-4 `migrate_vm` /
+`UpdateVm` desired-definition updates), Row 8 B1 step 1 explicit
+`attach_network`, `detach_network`, and `replace_network_attachment` (exact
+`core-managed` only, stopped VM only; explicit `legacy` refuses with typed
+`Unsupported("<snake_case> requires core-managed mode")`; additive Core
+migration `0017_network_attachment_operations.sql`), and Row 5 P7-4 `migrate_vm` /
 `cancel_migration` (Core-managed shared-storage migration and journaled
 cancellation control through the additive Core migrations
 `0015_migration_operations.sql` and `0016_migration_cleanup_pending.sql`
@@ -102,7 +106,11 @@ The remaining 14 Core-gated handlers fail closed as gRPC `unimplemented` in
 `apply_network_desired_state`, `power_button_vm`, `add_disk`, `remove_device`,
 `add_net`, `resize_disk`, `coredump_vm`, `start_network`,
 `stop_network`, `restart_network`, `update_overlay`, and
-`send_gratuitous_arp`. `remove_node` is also gRPC
+`send_gratuitous_arp`. `add_net` and `remove_device` remain gRPC
+`unimplemented` at the agent in `core-managed`; the control plane admits them
+on core-managed nodes only for a durably stopped VM and routes them to the
+explicit Core `AttachNetwork`/`DetachNetwork` operations instead of these
+legacy RPCs (B1 step 1). `remove_node` is also gRPC
 `unimplemented` in every authority mode because node removal is a control-plane
 lifecycle action, not a Core-gated legacy effector.
 
@@ -296,7 +304,7 @@ evidence plus an updated mode-matrix/checklist row; do not close by prose.
 | 5 | Live migration (`migrate_vm`/`MigrateVm`) | P7-4 agent parity landed (additive Core migrations `0015_migration_operations.sql` and `0016_migration_cleanup_pending.sql` pinned in `tests/fixtures/immutable-migrations.sha256`, P7-3 operation/record/fence substrate): Core-managed `migrate_vm` routes source/destination shared-storage memory migration through Core submit/wait-ack, validates authorized/role-bound requests and fails closed on absent authority (`FEATURE_UNAVAILABLE`), unknown/legacy modes, pause-first shared mode, per-volume authorizations, and invalid receiver URLs before journaling; destination binds only its advertised address, reuses the durable receiver URL on exact replay, rejects caller-supplied URLs, and does not acknowledge `receiver_url` until the durable destination `receiver_ready_at` marker exists (bounded wait; terminal pre-ready refusal/rollback returns a failed ack with journaled code/reason, active `NeedsAttention` fails closed without an endpoint on both fresh/replay paths, and timeout returns `UNAVAILABLE`); `cancel_migration` journals idempotent durable cancellation control without touching the legacy task registry, reports `not_tracked` when no active target operation exists, reports `cancelled=true` only after a tracked pre-send target operation/record confirms stop within the bounded wait (`MIGRATION_CANCEL_CONFIRM_TIMEOUT`, 4s), and returns `UNAVAILABLE` without false confirmation while a task is at or past the send/receiver-ready boundary or when confirmation times out (it performs no hypervisor effect itself); `GetOperationStatus` observes source/destination/cancel migration kinds with identity binding. Explicit `legacy` behavior is unchanged (mismatched attached authority fails closed). Runtime/Core tests cover preflight refusal codes, standby no-write/no-boot and activation promotion, receiver-ready boundary, pre/post-send cancel, source/destination restart ambiguity, unresolved source intent blocking recovery, and forward-completion. Evidence: `core_managed_migrate_vm_routes_source_and_destination_to_core`, `core_managed_migrate_vm_destination_replay_reuses_durable_receiver_url`, `core_managed_migrate_vm_destination_ack_times_out_until_durable_receiver_ready`, `core_managed_migrate_vm_destination_terminal_failure_returns_journaled_code`, `core_managed_migrate_vm_destination_needs_attention_fails_closed_on_replay`, `core_managed_migrate_vm_destination_refuses_caller_receiver_url_and_unadvertised_bind`, `core_managed_migrate_vm_without_authority_fails_closed`, `legacy_mode_with_attached_authority_refuses_migration_authority_mismatch`, `core_managed_migrate_vm_rejects_unsupported_modes_before_journaling`, `core_managed_migrate_vm_preflight_refusals_carry_contract_codes`, `core_managed_cancel_migration_journals_control_without_legacy_registry`, `core_managed_cancel_migration_confirms_tracked_pre_send_rollback`, `core_managed_cancel_migration_refuses_false_confirmation_after_send_or_receiver_ready`, `core_managed_cancel_migration_timeout_keeps_request_queued`, `core_managed_cancel_migration_refusal_carries_code_metadata`, `core_operation_status_observes_migration_role_and_cancel_kinds`, and `migration_core_runtime_test` scenarios. CP core-managed orchestration/reaper/observation lane (P7-5) is not yet implemented, and no KVM/lab/release qualification is claimed | Add CP core-managed orchestration/observation, receiver ticket/standby/activation coordination, forward recovery, cancellation and drain/re-homing callers; qualify in a reviewed lab run and record evidence (P7-5/P7-6/P7-7; design in [`core-managed-live-migration-design.md`](../cluster/core-managed-live-migration-design.md)) | **Open — agent parity landed; CP core-managed lane and qualification pending** |
 | 6 | Drain semantics / CP-driven re-homing | Legacy reconciler requests migrations and tracks drain; core-managed blocks drain + raises `drain_blocked`, no re-home path implemented | Implement CP-driven re-home/evacuation for core-managed nodes (and its failure/rollback semantics), or record explicit operator procedure and verify no supported deployment relies on auto-evacuation; align docs/tests. Proposed bounded explicit-plan semantics recorded in [`core-managed-live-migration-design.md`](../cluster/core-managed-live-migration-design.md) (Phase 7 P7-2; design only — implementation/evidence not landed) | **Open** |
 | 7 | VM spec update/resize (`UpdateVm`, `ApplyVmDesiredState` gen ≥ 2, direct `resize_vm`) | Implemented: Core `UpdateVm` is a compute-only desired-definition update; legacy desired-state generation ≥ 2 and direct `resize_vm` route to Core; stopped/non-running VMs atomically persist verified next-boot compute config; running VMs already at target converge without a VMM side effect; running VMs needing a live compute change are refused typed (`Unsupported`) before any config write/VMM side effect and are never implicitly restarted. Native `PATCH` journals compute-only updates; CP observes `ResizeVm` through `GetOperationStatus` (`CORE_OPERATION_KIND_UPDATE_VM = 6`); NodeCache projection preserves attachment generations and never regresses generation. Live CPU/memory resize is not implemented or advertised (`live_update_vcpus=false`, `live_update_memory=false`). Evidence: `update_vm_is_compute_only_and_rejects_every_immutable_field`, `update_vm_acceptance_cas_replay_and_topology_preservation`, `update_vm_compute_*`/`legacy_resize_persists_next_boot_compute`, `update_vm_*` runtime tests, `update_vm_projection_preserves_attachment_generations_and_monotonic_generation`, `resize_vm_in_progress_ack_polls_core_update_journal`, `native_update_vm_persists_compute_only_and_rejects_immutable_changes`, `resize_does_not_succeed_before_executor_completion_and_retry_replays_acceptance` | Retain evidence; stopped/next-boot compute updates are supported, while running live compute changes remain explicitly rejected typed until create-time hotplug reservation and guest qualification exist. Design-only [ADR-052](../adr/052-live-vm-cpu-memory-hotplug-reservations.md) defines that future create-time reservation and qualification model; it is not implemented, does not change this **Closed** stopped/next-boot scope, and live CPU/memory resize remains not implemented or advertised (`live_update_vcpus=false`, `live_update_memory=false`) | **Closed** |
-| 8 | Network attach/detach and legacy network handlers (`AttachNetwork`/`DetachNetwork`, `add_net`, `remove_device`, `start_network`, `stop_network`, `restart_network`, `apply_network_desired_state`) | Executor returns `Unsupported` for AttachNetwork/DetachNetwork; AgentServer network handlers `unimplemented` in core-managed; legacy reconcile network mutation arms exist. P3-L1: CP lifecycle admission for `add_net`/`remove_device` fails closed before journaling on exact `core-managed` nodes with typed `Unsupported` (matching the agent's `unimplemented` message); legacy/absent mode fail-open behavior is preserved. `apply_network_policy` is an explicit core-managed carve-out accepted by #355 M2.2b (pinned by `apply_network_policy_accepted_in_core_managed_mode`). The executable disposition matrix below pins all Row 8 surfaces, their evidence tests, and the remaining caller/admission disposition gaps | Implement Core network attachment/operation model or explicitly retire/unsupported-document the affected call paths; confirm no supported network lifecycle depends on them. Retain `apply_network_policy` as shared/core-managed behavior and do not delete it blindly during removal | **Open** |
+| 8 | Network attach/detach/replace and legacy network handlers (`AttachNetwork`/`DetachNetwork`/`ReplaceNetworkAttachment`, `add_net`, `remove_device`, `start_network`, `stop_network`, `restart_network`, `apply_network_desired_state`) | B1 step 1 Core-routes stopped-VM attach/detach/replace on exact `core-managed` nodes: additive Core migration `0017_network_attachment_operations.sql`, explicit attachment-bearing network RPCs, per-network serialized transactional nwd attach, persisted `vm-config.json`/nwd port updates with new-port tracking and compensating rollback (rollback failures typed `NetworkAttachmentRollbackFailed` preserving original failure code/context plus rollback details; nwd combines original and rollback causes), and strict stopped-state admission. CP `add_net`/`remove_device` on core-managed nodes are admitted only when durable desired/observed state proves the VM stopped (routed to `AttachNetwork`/`DetachNetwork`); running, unreachable, or missing-state fails closed with typed `Unsupported("stop the VM or wait for live NIC hot-plug")`. Running-VM live NIC hot-plug remains deferred to B1 step 2. Legacy agent `add_net`/`remove_device` and legacy network handlers remain `unimplemented` in core-managed; legacy/absent authority paths are preserved. `apply_network_policy` remains the explicit #355 M2.2b core-managed carve-out. The executable disposition matrix below pins all Row 8 surfaces, evidence tests, and remaining gaps | Complete running-VM live NIC hot-plug (B1 step 2) and retire or explicitly unsupported-document the remaining legacy network call paths; retain `apply_network_policy` as shared/core-managed behavior and do not delete it blindly during removal | **Open — stopped-VM attach/detach/replace Core-routed; running hot-plug deferred** |
 | 9 | Other legacy-only AgentServer effectors: `pause_vm`, `resume_vm`, `power_button_vm`, `add_disk`, `resize_disk`, `coredump_vm`, `update_overlay`, `send_gratuitous_arp`, `cancel_migration`, `apply_node_desired_state`, `apply_volume_desired_state` | Guarded Pause/Resume Core-managed slice (migration `0014_pause_resume_operations.sql`, migration fixture pinned in `tests/fixtures/immutable-migrations.sha256`): `RequestedPowerState::Paused`, `OperationKind::{PauseVm,ResumeVm}`, adapter/executor arms, NodeCache projection (`Paused`/`Running`) and legacy-cache import acceptance for `Paused`; `resume_vm` retains the handler current-epoch authority check, persists an operation-scoped non-clearing resume authorization on the existing fence under the derived Core operation id before submission, and neither mints a start authorization nor lifts the lease fence; the executor consults the durable fence, admits only the matching resume authorization, and clears just that authorization after adapter resume success while retaining the fence; CP acks both through the execution-ack set with bounded dispatch-error retry (no Core observation/durable CP marker, no `CoreOperationKind`/`GetOperationStatus` mapping). P3-L1: CP lifecycle admission for `add_disk`/`resize_disk`/`send_gratuitous_arp` fails closed before journaling on exact `core-managed` nodes with typed `Unsupported` (matching the agent's `unimplemented` message); legacy/absent mode fail-open behavior is preserved. P7-4 moved `cancel_migration` to Core-routed journaled cancellation control (additive Core migrations `0015_migration_operations.sql` and `0016_migration_cleanup_pending.sql`; missing authority fails closed `FEATURE_UNAVAILABLE`, explicit `legacy` retained, and the Core handler never signals the legacy task registry). The remaining effectors still fail closed `unimplemented` in core-managed; legacy implementations remain. The executable disposition matrix below pins each Row 9 surface and its evidence test | For each remaining effector: replace with Core operation/API, or record intentional unsupported disposition and remove the handler/caller before deleting legacy code. Pause/Resume are not yet a legacy-removal closure claim: no KVM/lab/release qualification or retirement of their legacy implementations is recorded here | **Open — pause/resume and migration cancel Core-routed; remaining effectors disposition required** |
 | 10 | Legacy copy replay / supervised copy lane (`legacy_copy_replay.rs`, `legacy_copy_replay_v1`, CP `SupervisedLegacyCopy`, `[orchestrator.legacy_copy]`) | Row 10 route: core-managed `SnapshotVolume`/`CloneVolume` resolve authority fail-closed, carry a durable `volume-copy-authority=core-managed;` key marker, dispatch/replay/observe through Core without the legacy replay fence, lane, capability, replay metadata, or legacy lane metrics; the agent advertises `legacy_copy_replay_v1` only for exact `legacy`; legacy lane/eligibility/seams exclude core-managed rows and malformed markers and refuse mixed-version/mismatched-authority rows pre-send. Explicit `legacy` compatibility (unmarked keys, lane, replay fence/marker, `[orchestrator.legacy_copy]` parsing) is preserved; the replay fence, lane, capability field, and legacy metrics still exist for that compatibility mode | Keep explicit legacy compatibility until its migration gate closes; then remove legacy replay fence, capability advertisement/field (reserved per ADR-014), CP lane, legacy config behavior, and metrics. Row 10 is not closed by the Core-managed path alone; #1050 remains OPEN/NO-GO | **Open — Core-managed copy path fenced; legacy compatibility retained** |
 | 11 | Legacy `Reconciler` mutation surface (`new_legacy`, `LegacyMutation`, `reconcile_networks/volumes/vms`) | Structurally absent in core-managed (`new_observe_only`); legacy code retained only for opt-in mode | Delete after rows 5–9 no longer require legacy effectors and legacy removal gate passes | **Retained — removal after gate** |
@@ -753,6 +761,426 @@ rc.23 cut, not in rc.22/rc.23):
   qualification or legacy-removal claim is made; Row 9 remains
   **Open — pause/resume Core-routed; remaining effectors disposition required**.
 
+Row 8 update (2026-12-23, B1 #1201 step 1 stopped-VM network attachments; on
+`feat/day2-b1-network-attachments`, not in rc.23 and not a removal claim):
+
+- Core operations (`crates/cellhv-core-operations/src/lib.rs`,
+  `crates/cellhv-core-types/src/lib.rs`) implement `AttachNetwork`,
+  `DetachNetwork`, and the atomic `ReplaceNetworkAttachment` command/kind on
+  additive migration `0017_network_attachment_operations.sql` (SHA-256 pinned
+  in `tests/fixtures/immutable-migrations.sha256`). Attachments validate
+  `NetworkAttachmentRef`; uniqueness is by `attachment_id` only, so multiple
+  NICs may share a network. Core definition validation rejects a duplicate MAC
+  across the VM's NICs and a duplicate IP on the same network, while allowing
+  the same IP on distinct networks. `NetworkAttachmentRef`/`NicAddressing`
+  validation uses shared canonical IPv4/CIDR/gateway helpers from
+  `chv-common`: noncanonical host-bit-set CIDRs (for example `10.0.0.5/24`),
+  malformed or out-of-range prefixes, `/31`/`/32` host or gateway assignments,
+  out-of-subnet addresses, network/broadcast/reserved gateways, empty gateway
+  with a CIDR, and a gateway equal to the guest IP fail closed; legacy ip-only
+  entries with both CIDR and gateway empty remain accepted when the IP itself
+  is canonical. Attach/detach/replace compare-and-swap on `expected_generation`
+  and converge idempotently on matching replay; a conflicting attachment under
+  the same id and a replace with a missing target are `Invalid`. Replace
+  changes the entry in one definition update and never produces an intermediate
+  NIC-less definition; `UpdateVm` still rejects attachment-topology changes.
+  Core store acceptance reconciles `vm_nic_desired_state` rows while leaving
+  storage rows untouched.
+- CP migration `0105_vm_nic_addressing_unique.sql` (SHA-256 pinned in
+  `tests/fixtures/immutable-migrations.sha256`) adds partial unique expression
+  indexes on `vm_nic_desired_state (vm_id, lower(trim(mac_address)))` and
+  `(vm_id, network_id, trim(ip_address))`. `run_migrations` checks migration/table
+  presence through `sqlite_master` and runs a fail-closed preflight scan of
+  `vm_nic_desired_state` before applying 0105, propagating real database errors
+  instead of swallowing them: pre-existing
+  normalized duplicate MACs or same-network duplicate IPs return typed
+  `StoreError::InvalidConfiguration` naming the migration, columns,
+  VM/network, normalized values, conflicting `nic_id`s, and remediation
+  guidance, and leave the database at its pre-0105 migration state with all
+  rows preserved (no silent deletion or best-effort deduplication). If a
+  duplicate row is inserted between preflight and the migration attempt, the
+  failed migration is followed by a diagnostic rescan that returns the same
+  actionable `InvalidConfiguration` report (with the migration error attached)
+  while the database still stays pre-0105.
+  `DesiredStateRepository::upsert_vm_nic` serializes sibling addressing
+  validation and the upsert in one `BEGIN IMMEDIATE` transaction and maps
+  unique-index violations to typed `StoreError::Conflict`; concurrent duplicate
+  MAC or same-network IP admissions therefore accept only one request, while
+  same-attachment replay/replace and the same IP on distinct networks remain
+  valid. Node-removal revert is deterministic and folded per NIC: it orders
+  failed queued network operations newest-first (`requested_at DESC,
+  operation_id DESC`), strictly parses every correlation envelope, and folds
+  overlapping queued ops for the same `(vm_id, nic_id)` so older ops cannot
+  resurrect superseded addressing. Missing, empty, or malformed correlation
+  JSON fails closed with typed `StoreError::InvalidConfiguration`; a prior
+  addressing collision with another NIC performs no partial write and returns
+  typed `StoreError::Conflict`, aborting/rolling back the node-removal
+  transaction (the operation remains non-terminal and the failed attachment's
+  optimistic row is not stranded). Terminal network-operation failure reverts
+  propagate the same typed failures and roll back the terminal status write.
+- Agent runtime (`crates/chv-agent-runtime-ch/src/core_runtime.rs`,
+  `process.rs`) executes these commands through the adapter-owned whole-
+  mutation seam: the adapter acquires the per-VM `vm_op_lock`, proves the VM
+  durably stopped (`Stopped`/`Created`/`Shutdown`), and holds that lock across
+  VMM teardown, the config/nwd side-effect, persistence, rollback, and the
+  network-mutation callback. For every tracked VMM reporting
+  `Stopped`/`Created`/`Shutdown` (including raw `Stopped`, whose loaded config
+  would otherwise keep stale NIC state across the next start), VMM teardown
+  and proof run before the callback and durable mutation: teardown failure
+  restores the runtime entry/VMM and returns typed failure without config/nwd
+  side effects, while a callback failure after successful teardown leaves the
+  VMM truthfully retired and a retry converges. A tracked VMM whose liveness
+  probe reports `Liveness::Exited` is also retired before the callback:
+  removal from the runtime map, dead-VMM teardown finalization, console log
+  rotation, vsock relay stop, boot-liveness clearing, and lifecycle completion
+  all run before `mutation.apply()`, so a callback failure still returns typed
+  failure with no stale dead-VMM runtime state left behind. Running, paused,
+  unreachable, or unproven state returns typed
+  `Unsupported("stop the VM or wait for live NIC hot-plug")`. Attach/replace
+  ensure network topology/firewall (nwd holds the per-network
+  `network_op_lock` across topology read/apply/upsert, ordered before
+  `fabric_ops`, policy persistence, executor, DHCP, and nft locks) and create
+  the nwd port through `AttachVmNic`. nwd policy saves, overlay update, delete,
+  attach/detach, and DHCP/DNS scope handlers serialize on the same per-network
+  lock; `refresh_policy_scope` snapshots firewall and NAT halves atomically
+  under the caller-held lock and applies both without re-reading/releasing, so
+  a concurrent policy save cannot be overwritten by a stale guard reversion and
+  a policy save queued behind delete fails closed `NotFound` without
+  resurrecting the durable journal. Direct nwd attach validates any non-empty
+  MAC/IP/replace-MAC with shared canonical MAC/IPv4 helpers before
+  topology/tap/DHCP mutation (empty remains a legacy no-op), failing typed
+  `InvalidArgument`. nwd serializes NIC operations per network and makes attach
+  transactional per call (tap-created vs reused tracking returned as
+  `tap_created`, prior reused-tap master/MTU/up snapshot, DHCP hosts-file
+  snapshot/undo): reused-tap restoration re-reads `ip link` detail before every
+  conditional master/MTU/up restore so a master change that resets MTU/up is
+  not skipped from a stale snapshot. Handler failures after attach (mandatory
+  eBPF policy/ingress load or policy-guard refresh) roll back through executor
+  compensation, deleting only a newly created tap and restoring reused-tap
+  state plus the prior DHCP reservation. If compensation itself fails, nwd
+  combines original and rollback causes into one typed error preserving the
+  original failure code and appending `; rollback also failed: <rollback>`.
+  Attach/replace policy refresh is sequential and network-scoped (firewall then
+  NAT): if firewall apply succeeds and NAT refresh fails, attach fails closed
+  and rolls back the NIC/DHCP state while the successful network-scoped
+  firewall policy update intentionally persists and is not reverted. DHCP
+  hosts-file and shared-config mutations (attach/replace, detach, DHCP/DNS
+  scope ensure/update, network teardown) serialize per network under an
+  in-process async mutex plus an OS exclusive lock file, rewrite
+  atomically/fsynced, reload dnsmasq with `SIGHUP`, reject delimiter/newline
+  MAC/IP input typed before writing, keep empty MAC/IP as no-ops, and propagate
+  write failures so attach aborts without mutating the prior file.
+  `ensure_dhcp_scope` stages dnsmasq config and initial hosts files and
+  `ensure_dns_scope` stages the shared config through the same runtime-dir
+  atomic temp/fsync/rename plus directory-fsync path, preserving DHCP/DNS lines
+  written by the other scope and rolling back exact prior bytes (or removing
+  newly created files) on any failed write or dnsmasq start; executor
+  `start_dnsmasq` uses the same staged atomic path. Compensation failures
+  preserve the original typed error and append
+  `; rollback also failed: <rollback>`. nwd's local network-id validators
+  (topology/policy/exposure journal store, DHCP/DNS scope, executor
+  sanitization) delegate to canonical `chv_common::validate_safe_id` and match
+  its parity vectors. `DetachVmNic` validates encoded
+  `<attachment_id>::<network_ref>` port network against `req.network_id` and
+  rejects malformed encoded values before locking/executor, and when resolved
+  attachment metadata is available validates VM/network/non-empty canonical MAC
+  against it, failing typed `InvalidArgument`, while preserving legacy
+  bare/MAC ids without `::` and genuine already-gone detach. It removes the tap
+  then the DHCP reservation; if the reservation rewrite fails the RPC fails
+  with the tap already gone and retry converges. Attach then atomically updates
+  the persisted `vm-config.json` `net` entry (temp-file fsync/rename, directory
+  sync, post-write verification, previous-payload restore on post-rename
+  failure) and, on config persistence failure, calls nwd detach only when nwd
+  reported `tap_created=true`, preserving a reused pre-existing tap and its
+  DHCP reservation; if that rollback also fails the mutation returns typed
+  `NetworkAttachmentRollbackFailed` preserving original failure
+  code/context and rollback failure rather than claiming restoration. Replace
+  creates the new port before deleting the old one, with compensating rollback
+  that re-attaches the previous port (using the preflighted network/MAC/IP) and
+  detaches the replacement/config as appropriate; same-port replace reuses the
+  tap, passes the previous MAC for DHCP replacement, and on failed replacement
+  attach defensively re-attaches the previous port only when the failure
+  occurred after the nwd attach phase began, not for pre-mutation
+  validation/topology failures that never touched the old port. Failures
+  compensate in reverse and attempt every applicable compensation: a new-port
+  failure leaves the old port/config; an old-port detach failure detaches a
+  newly created (`tap_created=true`) replacement port while preserving a reused
+  pre-existing replacement tap; a config persistence failure re-attaches the
+  old port (releasing a changed same-port reservation when needed) and always
+  attempts to detach the new port if distinct even when old reattach fails.
+  All rollback failures are collected and combined with the original in typed
+  `NetworkAttachmentRollbackFailed` (preserving original code/context plus
+  structured rollback details) rather than claiming restoration. These rollback
+  steps are compensating actions, not an unconditional distributed transaction;
+  the success path replaces the port/config as one Core operation and never
+  leaves the VM without a NIC. Before any detach/replace side effect it
+  preflights durable rollback addressing with the same canonical contracts nwd
+  rollback attach requires: safe network id (`chv_common::validate_safe_id`),
+  canonical MAC and guest IPv4, and when forwarded CIDR/gateway are present a
+  usable addressing tuple with that IP (empty legacy forwarded fields remain
+  accepted with a valid IP). Malformed, empty, or incomplete metadata refuses
+  with typed `Conflict` before any nwd/config side effect (including
+  persisted/legacy sidecar metadata cases), so it does not detach the old port
+  and then have rollback reattach rejected typed `InvalidArgument`. Detach uses
+  the same preflight, otherwise deletes the nwd port then updates config with
+  reverse re-attach rollback, combines a post-mutation rollback failure with
+  the original typed error rather than claiming restoration, and an
+  already-detached attachment converges idempotently. Cloud-init seed rebuild
+  compensation attempts every seed file and `seed.iso` restore, collects all
+  open/write/remove failures, and folds them into the typed persistence error
+  with `; cloud-init seed rollback also failed: <details>` while leaving any
+  file whose compensation failed truthfully in its new state. Persisted/nwd port
+  identity is derived from the attachment id/network ref so multiple NICs on
+  one network stay distinct. Core, control-plane, agent, BFF, and UI share the
+  canonical safe-id contract from `chv_common::validate_safe_id` (mirrored
+  exactly in UI TS): non-empty, at most 128 ASCII bytes/characters,
+  `[A-Za-z0-9._-]`, never `.` alone, and never any `..` substring, which
+  rejects `:`, `/`, `\\`, whitespace, control characters, commas, and
+  non-ASCII input; network attachment/network ids additionally reject `:`
+  explicitly (`require_safe_network_attachment_id`). Decoding accepts only the
+  exact colon-free `<attachment_id>::<network_ref>` and matches the attachment
+  id exactly, never by prefix. Colon-free legacy bare ids, colon-free encoded
+  ids, and legacy config entries without an id (matched by MAC fallback) remain
+  compatible, but persisted definitions with colon-containing ids now fail
+  validation and ambiguous colon-containing persisted port ids fail closed with
+  typed `Conflict` before side effects instead of being guessed or migrated.
+  Default attachment-id derivation is bounded and deterministic: legacy
+  `{vm_id}-{network_id}` then `-2` through `-10000`, with long bases mapped to
+  a safe <=128-character truncated prefix plus 16-hex FNV-1a hash (same
+  algorithm in `chv-common` and UI); exhaustion prompts an explicit
+  `attachment_id` (BFF typed error; UI optional explicit NIC-id recovery
+  field).
+- Agent compatibility surface (`crates/chv-agent-core/src/agent_server.rs`,
+  `legacy_core_adapter.rs`, `spec.rs`, `projection.rs`) adds explicit
+  `AttachNetwork`/`DetachNetwork`/`ReplaceNetworkAttachment` RPC handlers that
+  require exact `core-managed` authority, preserve positive generation and
+  operation-id identity checks, submit through Core, and return the terminal
+  outcome; explicit `legacy` returns typed
+  `Unsupported("attach_network|detach_network|replace_network_attachment
+  requires core-managed mode")`. `DetachNetwork` validates its bare
+  `attachment_id` with `require_safe_network_attachment_id` before journaling,
+  and agent/control-plane proto attachment conversion shares one MAC contract
+  (`None`/empty absent; any other value canonicalized verbatim without
+  trimming, so uppercase lowercases while surrounding whitespace,
+  whitespace-only, and malformed MACs fail closed). Legacy `add_net` and
+  `remove_device` RPCs remain fail-closed `unimplemented` in `core-managed`.
+- Control plane (`lifecycle.rs`, `network_attachment.rs`, `orchestrator.rs`,
+  `node_client.rs`, `server.rs`, `bff_mutations.rs`) resolves network
+  attachment authority from durable VM placement (`core-managed`/`legacy`
+  only), requires durable `live_vms`, `vm_desired_state`, and
+  `vm_observed_state` rows proving stopped with the shared BFF power-state
+  precedence: desired power must be exact trimmed `Stopped` or `Created`;
+  authority `runtime_status` trimmed to `Failed`/`Pending` fails closed before
+  any explicit observed power; otherwise explicit observed power (trimmed;
+  empty or case-insensitive `unknown` treated as absent) overrides legacy
+  runtime status, and the resulting observed state must be exact trimmed
+  `Stopped`/`Created`/`Shutdown`; missing/blank/`Failed`/`Pending`/unrecognized
+  states fail closed. It also validates live non-`Deleting` network rows plus durable
+  L2/firewall fields. Proto conversion and fill-defaulting validate addressing
+  with the shared canonical IPv4/CIDR/gateway helpers before deriving a missing
+  gateway or admitting the request (rejecting malformed/noncanonical CIDRs,
+  `/31`/`/32`, out-of-subnet/network/broadcast/reserved gateways, empty
+  gateway, and gateway equal to the guest IP with typed `InvalidArgument`).
+  `AttachNetwork`/`DetachNetwork`/`ReplaceNetworkAttachment` journal and
+  dispatch through the Core orchestrator with idempotent replay, network
+  conflict checks, terminal failure revert of the optimistic NIC row, and
+  bounded `CoreOperationPending` retry. Idempotent replay propagates the
+  recorded outcome truthfully: `Pending` re-materializes the crash-interrupted
+  intent, `Succeeded` and still-in-flight statuses acknowledge with `OK`
+  without rewriting state, `Failed/NODE_REMOVED` keeps the typed node-removal
+  refusal, and any other recorded terminal failure (`Failed`/`Rejected`/
+  `Cancelled`/`Stale`/`Conflict`/other) returns the recorded non-`OK` status,
+  `error_code`, and reason summary without claiming acceptance or reapplying
+  the intent. BFF ack mapping preserves those structured non-`OK` replies as
+  typed `ClusterApi` errors with the recorded code/reason instead of collapsing
+  them to HTTP 400: `Conflict`/`Stale`/`Cancelled`/`Failed`/unknown map to 409
+  and `Rejected` to 400, with default codes only when the ack omits one.
+  Admission rejects a duplicate MAC
+  across a VM's NICs and a duplicate IP on the same network with typed
+  `Conflict` before journaling, comparing siblings only so same-attachment
+  replay and replace preserving the same MAC/IP remain valid. Deterministic
+  MAC/IP generation is attachment-scoped through shared `chv-common` helpers:
+  the legacy default `{vm_id}-{network_id}` attachment id preserves legacy
+  results, while additional attachment ids (for example `{base}-2`,
+  `{base}-3`, ...) receive distinct MAC and IP values. Node tombstone reverts
+  queued network operations' optimistic `vm_nic_desired_state` rows in the
+  same transaction using deterministic newest-first ordering and per-NIC
+  folding, failing closed typed on malformed/missing correlation JSON and on
+  addressing collisions (collision returns typed `Conflict` and aborts/rolls
+  back the node removal, leaving the operation non-terminal and no stranding
+  optimistic row); terminal network-operation failure revert errors propagate
+  and roll back the terminal status write. Core-managed
+  `add_net`/`remove_device` admission no longer blanket-rejects
+  in the stopped case: it routes through the explicit network operations after
+  stopped-state proof and canonicalizes legacy `add_net` MACs to lowercase;
+  while `add_disk`, `resize_disk`, `send_gratuitous_arp`, and running/unproven
+  network changes keep the typed fail-closed refusal and legacy/absent
+  authority preserves the historical path.
+- BFF/WebUI: operator/admin-authenticated `POST /v1/vms/nics/attach`,
+  `/detach`, and `/replace` enforce VM ownership before network/IPAM/MAC
+  lookups, validate payloads, audit resource `vm`/id, dispatch through the
+  control plane, and relay typed `Unsupported` as HTTP 501 and `Conflict` as
+  HTTP 409 (`crates/chv-webui-bff/src/handlers/vm_nics.rs`). BFF payloads validate
+  vm/network/attachment ids through the shared canonical safe-id contract.
+  Attach derives a bounded deterministic attachment id (legacy
+  `{vm_id}-{network_id}` first, then `-2`, `-3`, ... through
+  `chv_common::MAX_DERIVED_ATTACHMENT_SUFFIX=10000`; bases that would exceed
+  128 chars use the shared safe truncated-prefix plus 16-hex FNV-1a hash form),
+  probes all bounded candidates, returns a typed error prompting an explicit
+  `attachment_id` on exhaustion, synthesizes attachment-scoped MAC/IPAM
+  addressing, and replace falls back to the same attachment-scoped MAC helper.
+  Default-id allocation is serialized only for deterministic-allocation
+  requests under a bounded, weakly-cleaned per-`(vm_id, network_id)` async
+  lock; explicit-id attach and replace bypass that lock, derived-id `Conflict`
+  retries are bounded (three attempts) before preserving typed `Conflict`, and
+  an omitted `attachment_id` is documented as one-shot for lost-response retries
+  (callers needing stable retry send an explicit id, which the WebUI does). Explicit
+  addressing and stored network CIDR/gateway/derived gateway tuples validate
+  through shared canonical IPv4/CIDR/gateway helpers, and network create/update
+  reject malformed/noncanonical CIDRs, `/31`/`/32`, out-of-subnet or
+  network/broadcast/reserved gateways, gateway equal to guest IP, and explicit
+  empty gateway (`""` was previously accepted as L2-only and now returns typed
+  `BadRequest`). NIC attach/replace preflight strictly requires both the live
+  physical `networks` row and its `network_desired_state` row via INNER JOIN
+  with a non-`Deleting` desired status: missing networks, missing desired-state
+  rows, and tombstoned networks return typed `NotFound`, and a network with an
+  empty or malformed CIDR/gateway returns typed `BadRequest` rather than
+  fabricating a fallback address (the separate VM-creation implicit-network
+  path keeps its existing lenient behavior). The VM list/detail summary
+  additionally exposes raw `runtime_status` and `explicit_observed_power_state`
+  so the UI can mirror CP admission exactly. Hardware → Network lists the same
+  attachment truth as the VM summary, offers Add NIC (network picker, optional
+  MAC), Remove with confirmation, and Change network as one replace operation,
+  enabled only when CP and BFF shared precedence would admit the VM: desired
+  power is exact trimmed `Stopped`/`Created`; authority runtime status
+  `Failed`/`Pending` always disables actions before explicit observed power;
+  otherwise explicit observed power (trimmed; empty or case-insensitive
+  `unknown` absent) overrides raw runtime status and must resolve to exact
+  trimmed `Stopped`/`Created`/`Shutdown`, with the exact disabled reason
+  `stop the VM to change network attachments`; desired `Shutdown` stays
+  disabled while observed `Shutdown` is enabled. Add NIC sends a bounded
+  deterministic unique attachment id and reuses
+  the pending id across retries; `nextAttachmentId` mirrors
+  `derivedAttachmentIdCandidate` and `MAX_DERIVED_ATTACHMENT_SUFFIX` exactly
+  (legacy base, `-2`..`-10000`, hashed safe <=128-char form for long bases),
+  and on exhaustion shows an explicit prompt while the dialog's optional
+  explicit NIC-id field (`VmNetworkAttachmentFields.svelte`, keeping changed
+  Svelte components under 300 lines) recovers with a caller-supplied id. UI
+  attach/replace payload builders prevalidate attachment/vm/network ids with
+  the exact canonical shared safe-id rules (non-empty, <=128 ASCII,
+  `[A-Za-z0-9._-]`, not `.`, no `..`, rejecting `:`/whitespace/control/comma/
+  non-ASCII) matching BFF/Core. All UI mutations use `mutateWithRefresh()`.
+- Evidence: `network_attach_detach_and_replace_build_the_next_topology_through_the_journal`,
+  `network_attachment_ref_rejects_path_unsafe`, `network_attachment_l2_is_serde_additive_and_fail_closed`,
+  `network_config_upsert_remove_replace_round_trip`,
+  `network_config_post_rename_failure_restores_payload_and_retry_converges`,
+  `stopped_vm_network_attach_writes_config_and_nwd_port`,
+  `running_vm_network_attach_is_refused_typed`,
+  `stopped_vm_network_attach_rolls_back_nwd_port_when_config_write_fails`,
+  `stopped_vm_network_detach_removes_nwd_port_and_config_idempotently`,
+  `stopped_vm_network_replace_creates_new_port_before_removing_old`,
+  `stopped_vm_network_replace_rolls_back_new_port_when_old_detach_fails`,
+  `core_managed_explicit_network_rpcs_accept_stopped_vm_and_mutate_nic_state`,
+  `core_managed_network_attachment_accepts_quiescent_state_variants`,
+  `core_managed_network_attachment_refuses_unproven_or_running_vm_without_side_effects`,
+  `explicit_network_rpcs_require_core_managed_authority`,
+  `core_managed_add_net_and_remove_device_route_stopped_vm_through_network_operations`,
+  `core_managed_add_net_and_remove_device_refuse_running_vm_without_journaling`,
+  `core_managed_network_attachment_rejects_conflicts_and_missing_replace_target`,
+  `core_managed_network_attachment_same_network_nics_get_scoped_default_addressing`,
+  `core_managed_network_attachment_rejects_duplicate_mac_and_same_network_ip_before_journaling`,
+  `core_managed_network_attachment_replay_and_same_mac_ip_replace_remain_valid`,
+  `vm_definition_rejects_duplicate_network_mac_and_same_network_ip`,
+  `attachment_scoped_addressing_preserves_legacy_default_and_separates_multi_nics`,
+  `tombstone_node_reverts_queued_network_attach_detach_and_replace`,
+  `stopped_vm_network_mutation_teardown_failure_preserves_state_and_retry_converges`,
+  `stopped_vm_network_mutation_callback_failure_after_teardown_is_truthful`,
+  `detach_rollback_refuses_to_reattach_without_durable_addressing`,
+  `detach_rollback_refuses_to_reattach_without_durable_mac`,
+  `migration_0017_upgrades_populated_0016_schema_preserving_rows_and_network_uniqueness`,
+  `concurrent_duplicate_vm_nic_upserts_are_rejected_atomically`,
+  `node_removal_network_revert_fails_closed_on_colliding_prior_addressing`,
+  `node_removal_network_revert_folds_overlapping_queued_ops_newest_first`,
+  `node_removal_network_revert_fails_closed_on_missing_or_malformed_correlation`,
+  `terminal_network_attachment_failure_propagates_revert_collision_and_rolls_back_status`,
+  `terminal_network_attachment_failure_with_missing_or_malformed_correlation_fails_closed`,
+  `concurrent_duplicate_network_attachment_admissions_accept_only_one`,
+  `core_managed_network_attachment_rejects_colon_ambiguous_ids_before_journaling`,
+  `stopped_vm_network_mutations_reject_colon_ids_and_ambiguous_legacy_ports`,
+  `colon_ambiguous_port_ids_do_not_collide_or_prefix_match`,
+  `vm_nic_routes_generate_unique_attachment_ids_and_scoped_addressing_for_same_network`,
+  `vm_nic_routes_check_ownership_before_network_lookup_and_require_live_network_state`,
+  `vm_nic_routes_dispatch_truthful_tasks_and_record_resource_audit`,
+  `vm_nic_routes_forward_detach_and_replace_payloads`,
+  `vm_nic_routes_deny_viewer_and_non_owner_before_dispatch`,
+  `vm_nic_routes_validate_payloads_before_dispatch`,
+  `vm_nic_routes_relay_typed_unsupported_as_501`,
+  `vm_nic_routes_reject_stored_network_malformed_cidr_and_gateway`,
+  `vm_nic_routes_reject_malformed_mac_addresses_before_dispatch`,
+  `vm_nic_routes_concurrent_explicit_attach_does_not_wait_for_default_allocation_lock`,
+  `vm_nic_routes_concurrent_replace_does_not_wait_for_default_allocation_lock`,
+  `vm_nic_routes_explicit_attachment_id_retry_is_stable_after_lost_response`,
+  `vm_nic_routes_default_attachment_id_omission_is_one_shot_on_lost_response_retry`,
+  `vm_nic_routes_derived_attachment_conflict_reallocates_boundedly_and_returns_typed_conflict`,
+  `network_attachment_adapter_resolves_vm_node_and_maps_ack`,
+  `canonical_ipv4_cidr_parsing_rejects_malformed_and_noncanonical_forms`,
+  `gateway_derivation_and_ipam_reject_unusable_or_malformed_cidrs`,
+  `nic_addressing_validation_rejects_out_of_subnet_reserved_gateway_and_empty_fields`,
+  `nic_addressing_validation_rejects_direct_serde_invalid_values`,
+  `core_managed_network_rpc_rejects_malformed_mac_and_empty_addressing_without_side_effects`,
+  `network_create_and_update_reject_malformed_or_unusable_cidr_and_gateway`,
+  `migration_0105_preflight_propagates_database_errors`,
+  `migration_0105_post_preflight_duplicate_insert_reports_conflict_and_stays_pre_0105`,
+  `map_ack_preserves_structured_non_ok_status_code_and_reason`,
+  `dhcp_hosts_write_failure_leaves_file_untouched_and_reports_error`,
+  `attach_host_rollback_restores_exact_bytes_and_targeted_entries`,
+  `attach_host_rejects_delimiters_and_newlines_without_writing`,
+  `concurrent_dhcp_hosts_mutations_are_serialized_without_lost_updates`,
+  `attach_ebpf_policy_and_ingress_failures_roll_back_via_executor`,
+  `attach_policy_refresh_failure_rolls_back_and_reports_rollback_failure`,
+  `attach_dhcp_write_failure_returns_error_and_preserves_prior_reservation`,
+  `concurrent_attach_detach_replace_ipc_is_serialized_and_preserves_dhcp_state`,
+  `stopped_vm_network_same_port_replace_failure_compensates_previous_port`,
+  `stopped_vm_network_attach_reused_tap_is_preserved_when_config_persistence_fails`,
+  `stopped_vm_network_replace_pre_mutation_failure_does_not_reattach_previous_port`,
+  `stopped_vm_network_replace_config_failure_attempts_new_port_detach_after_old_reattach_fails`,
+  `stopped_vm_network_attach_rollback_failure_reports_combined_error`,
+  `stopped_vm_network_detach_rollback_failure_reports_combined_error`,
+  `attach_nat_refresh_failure_rolls_back_nic_and_keeps_successful_firewall_policy`,
+  `direct_attach_validates_nonempty_mac_ip_and_replace_mac_before_side_effects`,
+  `direct_attach_empty_mac_and_ip_remain_legacy_noop`,
+  `detach_validates_encoded_port_network_and_resolved_metadata`,
+  `ensure_dhcp_scope_writes_config_and_hosts_atomically_and_preserves_existing_on_failure`,
+  `ensure_dhcp_scope_second_write_failure_restores_prior_config`,
+  `ensure_dhcp_scope_start_failure_restores_prior_files_or_removes_new_ones`,
+  `ensure_dhcp_scope_start_failure_reports_combined_rollback_error`,
+  `start_dnsmasq_with_config_rolls_back_conf_and_hosts_on_start_failure`,
+  `ensure_dns_scope_restores_prior_config_on_start_failure`,
+  `concurrent_dhcp_and_dns_scopes_serialize_without_clobbering_shared_config`,
+  `concurrent_policy_save_waits_behind_attach_refresh_without_stale_reversion`,
+  `concurrent_policy_save_waits_behind_delete_and_cannot_resurrect_journal`,
+  `policy_update_waits_for_overlay_refresh_and_never_reverts_guard`,
+  `restore_tap_state_rereads_link_detail_and_restores_master_mtu_and_up`,
+  `detach_preflight_refuses_malformed_persisted_and_legacy_metadata_without_side_effects`,
+  `network_attachment_seed_rollback_failure_surfaces_both_causes_and_truthful_state`,
+  `validate_network_id_matches_canonical_safe_id_parity_vectors`,
+  `dhcp_validate_network_id_matches_canonical_safe_id_parity_vectors`,
+  `sanitize_id_matches_canonical_safe_id_parity_vectors`,
+  `concurrent_ensure_and_attach_are_serialized_by_network_op_lock`,
+  `attach_failure_with_rollback_surfaces_both_original_and_rollback_causes`,
+  `vm_nic_routes_report_derived_id_exhaustion_and_accept_explicit_id_recovery`,
+  `derived_attachment_id_is_bounded_deterministic_and_unique_when_base_is_long`,
+  `derived_attachment_id_keeps_full_legacy_candidates_when_they_fit`,
+  `resize_uses_shared_authority_and_explicit_unknown_power_precedence`,
+  `canonical_safe_id_contract_matches_shared_cross_layer_vectors`,
+  `network_attachment_from_proto_enforces_shared_safe_id_contract`,
+  `is_safe_resource_id_rejects_path_components_and_dots`,
+  and UI `vm-network.test.ts`/`VmNetworkSection.test.ts`/`vm-network-hardware.spec.ts`.
+- Scope truth: B1 step 2 running-VM live NIC hot-plug is not implemented (the
+  running path and legacy `AddNet`/`RemoveDevice` surfaces stay rejected), no
+  legacy handler or compatibility path was deleted, and no KVM/lab/release
+  qualification claim is made. Row 8 remains **Open**.
+
 Row 8/9 update (2026-12-18, P3-L1 CP admission-without-dispatch fix; on `main`
 after the rc.23 cut, not in rc.22/rc.23):
 
@@ -900,11 +1328,12 @@ after the rc.23 cut, not in rc.22/rc.23):
 `crates/chv-agent-core/src/agent_server.rs` carries the executable source of
 truth for the currently composed Row 8/9 surfaces: `Row89Effector`,
 `row_89_effectors!`, and the completeness/count test
-`row_8_9_effector_disposition_table_is_complete`. The table classifies 48
-legacy `AgentServer`/Core-executor surfaces audited for Row 8/9 disposition
+`row_8_9_effector_disposition_table_is_complete`. The table classifies 49
+legacy `AgentServer`/Core-supported surfaces audited for Row 8/9 disposition
 (including Core-routed compatibility handlers owned by other rows and explicit
-gate/contract surfaces): 14 Core-gated legacy-only RPCs, 22 Core-routed
-compatibility RPCs, 2 Core executor-only network commands, and 10 explicit
+gate/contract surfaces): 14 Core-gated legacy-only RPCs, 25 Core-routed
+compatibility RPCs (including the three B1 stopped-VM network attachment RPCs),
+0 Core executor-only unsupported commands, and 10 explicit
 carve-out/gate/observation/control-plane-only/shared-carrier contracts. This
 audit is behavior-neutral: it does not close rows 8/9, delete legacy handlers,
 or claim qualification.
@@ -953,7 +1382,7 @@ the gate. Evidence:
 | `update_overlay` | 9 | Fail closed; legacy body retained; CP internal fan-out fast-fails `UNSUPPORTED_BY_AGENT` |
 | `send_gratuitous_arp` | 9 | Fail closed; legacy body retained; best-effort legacy post-migration cleanup caller; CP admission rejects pre-journal on exact `core-managed` (P3-L1) and has no orchestrator dispatch arm |
 
-#### Core-routed compatibility RPCs (22)
+#### Core-routed compatibility RPCs (25)
 
 These are not gated at request entry in `core-managed`: the generic
 degenerate-request test proves they reach request validation
@@ -988,13 +1417,14 @@ tests. Legacy bodies are retained. Generic gate-placement evidence:
 | `restore_snapshot` | 4 | Narrow stopped-VM artifact qualification; unqualified cases refused before side effects |
 | `migrate_vm` | 5 | P7-4 Core-routed shared-storage memory migration (additive migrations `0015_migration_operations.sql` and `0016_migration_cleanup_pending.sql`): source/destination Core submit/wait-ack, preflight refusal metadata, destination advertised-address bind, durable receiver-URL replay and receiver-ready-gated ACK (failed journaled code on refusal/rollback or active `NeedsAttention`, `UNAVAILABLE` on timeout), fail-closed missing authority/unknown mode/authority mismatch; explicit legacy retained; CP core-managed orchestration pending P7-5 |
 | `cancel_migration` | 9 | P7-4 Core-routed journaled cancellation control (additive migrations `0015_migration_operations.sql` and `0016_migration_cleanup_pending.sql`): durable marker, idempotent replay, `not_tracked` for absent/terminal targets, bounded stop-confirmed `cancelled` only pre-send, `UNAVAILABLE` without false confirmation post-boundary or on timeout, never signals the legacy task registry and performs no hypervisor effect itself; missing authority fails closed `FEATURE_UNAVAILABLE`; explicit legacy retained; CP reaper/forward recovery for the Core lane pending P7-5 |
+| `attach_network` | 8 | B1 step 1 explicit Core-routed stopped-VM attach: exact `core-managed` authority only (explicit `legacy` returns typed `Unsupported("attach_network requires core-managed mode")`), additive migration `0017_network_attachment_operations.sql`, durable desired/observed stopped proof, runtime config+nwd port with new-port tracking and compensating rollback on failure (rollback failures typed `NetworkAttachmentRollbackFailed` preserving original failure code/context plus rollback details); running/unproven refused typed `Unsupported`; legacy `AddNet` retained |
+| `detach_network` | 8 | B1 step 1 explicit Core-routed stopped-VM detach: exact `core-managed` only (legacy typed `Unsupported("detach_network requires core-managed mode")`), additive migration `0017_network_attachment_operations.sql`, idempotent already-detached convergence, reverse compensating rollback (rollback failures typed `NetworkAttachmentRollbackFailed` preserving original failure code/context plus rollback details); legacy `RemoveDevice` retained |
+| `replace_network_attachment` | 8 | B1 step 1 explicit Core-routed stopped-VM replace: exact `core-managed` only (legacy typed `Unsupported("replace_network_attachment requires core-managed mode")`), additive migration `0017_network_attachment_operations.sql`, single atomic Core definition update with create-new-port-before-detach-old and compensating rollback (rollback failures typed `NetworkAttachmentRollbackFailed` preserving original failure code/context plus rollback details, not an unconditional multi-component transaction); no legacy replace carrier |
 
-#### Core executor-only and explicit contract surfaces (12: 2 executor-only + 10 explicit)
+#### Explicit contract surfaces (10)
 
 | Surface | Owner row | Class | Contract / evidence |
 |---|---|---|---|
-| `AttachNetwork` | 8 | Core executor unsupported | No gRPC RPC; executor returns `RuntimeFailure::Unsupported` with no adapter/controller side effect and no cache projection side effect. Evidence: `row_8_network_attachment_commands_return_unsupported` (seeded-VM unchanged plus empty adapter/controller call logs) and `projection_noop_arms_leave_cache_untouched` |
-| `DetachNetwork` | 8 | Core executor unsupported | Same as `AttachNetwork` |
 | `apply_network_policy` | 8 | Shared carve-out | Accepted shared core-managed firewall-policy carrier; retain, do not fold into fail-closed removal. Evidence: `apply_network_policy_accepted_in_core_managed_mode` and `row_8_9_shared_and_gate_surfaces_keep_explicit_contracts` |
 | `migrate_volume` | E08 | Shared carve-out (CP-journaled storage carrier) | Accepted in `core-managed` as the offline local→nfs storage carrier; the CP owns the `MigrateVolume` operation, `volume_migrations` journal, and destination `volume_lease`; the agent relays stord copy/commit/close/reap under that lease and derives node-local locators from the CP-supplied export identity (D-E08-1/D-E08-10). Legacy body retained; no Core-native byte-copy operation kind is claimed. Evidence: `core_managed_e08_volume_migration_carrier_is_reachable` and `core_managed_migrate_volume_passes_the_gate_into_stord_relay` |
 | `get_volume_migration_status` | E08 | Shared carve-out (CP-journaled storage carrier) | Accepted in `core-managed` as the read-only copy status/progress carrier for the CP-journaled migration; legacy body retained. Evidence: `core_managed_e08_volume_migration_carrier_is_reachable` |
@@ -1013,6 +1443,12 @@ tests. Legacy bodies are retained. Generic gate-placement evidence:
   and reaches the core-managed agent's fail-closed `unimplemented`, which CP
   terminalises as `UNSUPPORTED_BY_AGENT`. No UI or `chvctl` caller was found.
   `apply_network_policy` remains an accepted shared carve-out.
+- **VM network attachment is externally reachable through BFF/UI (B1 step 1).**
+  `POST /v1/vms/nics/attach|detach|replace` dispatch through CP explicit
+  network operations for stopped VMs on core-managed nodes; the Hardware →
+  Network UI uses the same routes. The legacy network lifecycle handlers
+  (`start_network`/`stop_network`/`restart_network`) remain fail-closed at the
+  agent in core-managed, and running-VM NIC hot-plug remains deferred.
 - **E08 storage carrier is shared, not fail-closed.** `storage.nfs.enabled`
   is fenced on the legacy authority path, so the CP-journaled offline migration
   can only run on `core-managed` nodes. The six E08 agent RPCs therefore stay
@@ -1020,16 +1456,22 @@ tests. Legacy bodies are retained. Generic gate-placement evidence:
   the operation/journal/lease; the agent relays stord and keeps legacy bodies
   retained). This does not close rows 8/9, remove a legacy handler, or claim a
   Core-native offline byte-copy operation; #1050 remains **NO-GO**.
-- **CP admission-without-dispatch gap (P3-L1).** `add_disk`, `remove_device`,
-  `add_net`, `resize_disk`, and `send_gratuitous_arp` now fail closed in CP
-  admission before journaling on exact `core-managed` request nodes or durable
-  effective claim-target nodes resolved by the full claim `COALESCE` chain
+- **CP admission-without-dispatch gap (P3-L1), narrowed for B1.** `add_disk`,
+  `resize_disk`, and `send_gratuitous_arp` still fail closed in CP admission
+  before journaling on exact `core-managed` request nodes or durable effective
+  claim-target nodes resolved by the full claim `COALESCE` chain
   (`vm_desired_state.target_node_id`, then `volumes.node_id`, then
   `networks.node_id`); no BFF/UI/CLI caller was found, and the typed
-  `Unsupported` maps to gRPC `UNIMPLEMENTED`/BFF 501. Legacy and
-  absent/NULL/other authority modes keep the historical accept/journal behavior
-  and the orchestrator still has no dispatch arm for these five (generic
-  `unsupported operation_type` error).
+  `Unsupported` maps to gRPC `UNIMPLEMENTED`/BFF 501. `add_net` and
+  `remove_device` now follow the same stopped-only gate instead of blanket
+  refusal: on core-managed nodes a durably stopped VM routes through the
+  explicit Core `AttachNetwork`/`DetachNetwork` operations, while running,
+  unreachable, or missing-state fails closed with the exact `Unsupported`
+  message `stop the VM or wait for live NIC hot-plug` before journaling.
+  Legacy and absent/NULL/other authority modes keep the historical
+  accept/journal behavior, and the orchestrator still has no dispatch arm for
+  `AddNet`/`RemoveDevice` themselves (core-managed stopped traffic dispatches
+  the explicit network operation instead).
   Separately, the CP node scheduling/maintenance controls
   (`PauseNodeScheduling`, `ResumeNodeScheduling`, `DrainNode`,
   `EnterMaintenance`, `ExitMaintenance`) previously journaled accepted `node`
@@ -1064,7 +1506,7 @@ Not changed (intentionally, because removal is not yet safe):
 - no legacy-authority schema migration was added or modified; the only schema
   additions are the additive Core operation-kind/migration migrations
   (`0007_snapshot_clone_operations.sql` through
-  `0016_migration_cleanup_pending.sql`, all pinned in
+  `0017_network_attachment_operations.sql`, all pinned in
   `tests/fixtures/immutable-migrations.sha256`);
 - no qualification or removal claim is made; the target stays `2027-06-30`
   and the gate remains **NO-GO** until the rows above close.
