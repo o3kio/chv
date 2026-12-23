@@ -46,6 +46,7 @@ This directory indexes all Architecture Decision Records for CHV. The canonical 
 | [ADR-050](../specs/adr/050-retire-legacy-authority.md) | Retire the Legacy Lifecycle Authority Mode | **Proposed** | Deprecates `authority_mode = "legacy"`, freezes new features on the legacy path with a fail-closed config fence, targets retirement at the 2027-06-30 gate, and requires the parity-gap checklist to close before code removal or `AgentAuthorityMode` collapse. Plan only; no removal or qualification claim. |
 | [ADR-051](../specs/adr/051-active-passive-control-plane-replication.md) | Active-Passive Control-Plane SQLite Replication and Recovery | **Proposed** (design-only) | Replaces HA-lite host failover: one active CP SQLite writer plus one passive non-serving replica on a second host, verified encrypted bundles (DB + credential key + certs + cluster identity), checkpoint-safe commit-ordered stream with durable peer ack, optional S3 in v1 that can become mandatory later via `required = true` (RustFS reference; default-flip deferred), manual fenced `adopt --new-instance` promotion, and truthful WebUI sync status. |
 | [ADR-052](../specs/adr/052-live-vm-cpu-memory-hotplug-reservations.md) | Live VM CPU and Memory Hotplug Reservations and Update Model | **Proposed** (design-only) | Defines create-time vCPU and memory hotplug reservations (`max_vcpus`, `max_memory_bytes`, ACPI-first / virtio-mem-optional), defaults and bounds, additive API/persistence/CAS direction, Core-journaled live resize with fail-closed unsupported/legacy behavior, guest qualification and default-off capability gates, and truthful reservation-vs-allocation UX. No live capability implemented or advertised. |
+| [ADR-053](../specs/adr/053-online-volume-and-network-attachment.md) | Online Volume Resize, Disk Attach, and NIC Attach | **Proposed** (design-only) | Defines explicit online intent, matching active-session safety, storage-then-device and port-then-device ordering, fail-closed old-peer behavior, and default-off capability gates (`online-volume-resize`, `online-volume-attach`, `online-nic-attach`) for running-VM volume growth, disk attach, and NIC attach. No online capability implemented, advertised, or qualified; current stopped/offline behavior is unchanged. |
 
 ## Web UI ADRs
 
@@ -94,6 +95,7 @@ assigned sequentially across the whole repository, never reset per track:
 - **Legacy authority retirement:** `ADR-050`.
 - **Active-passive control-plane replication:** `ADR-051`.
 - **Live compute hotplug reservations:** `ADR-052`.
+- **Online disk/network attachment:** `ADR-053`.
 
 A new ADR takes the next free number after the highest canonical ADR. Do not
 reuse a number in another track. Cross-references use the bare `ADR-NNN` form;
