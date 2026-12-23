@@ -122,15 +122,26 @@ reload through existing A1/task refresh.
   alongside existing compute-only changes, rejecting all other immutable field
   changes. Preserve CAS through `resource_version`/`expected_generation` and
   ensure metadata changes are journaled as `UpdateVm` operations.
-- **Executor/runtime:** add an explicit metadata-only execution path. Compare
-  the journaled definition's compute against the prior/current definition; when
-  compute is unchanged and only metadata changed, converge `UpdateVm` without
-  calling `adapter.update_vm_compute`, without reading Cloud Hypervisor
-  `vm.info`, and without writing/removing `vm-config.json` or tearing down a
-  VMM (`core_runtime.rs` currently calls `update_vm_compute` unconditionally).
-  Keep compute resize behavior unchanged for stopped/running VMs and preserve
-  existing UpdateVm tests. Add unit/integration tests proving metadata-only
-  updates never invoke the VMM/runtime adapter or config write path.
+- **Executor/runtime:** add an explicit metadata-only execution path. Capture
+  the authoritative effect classification at Core acceptance before the store
+  overwrites the stored definition: compare target vs stored `current.compute`
+  and metadata and carry an additive optional classification (for example
+  `metadata_only` / `compute_changed` flags or prior compute, with legacy
+  absent-field semantics falling back to the existing compute path) in the
+  journaled `UpdateVm` request/command. The journaled target `definition`
+  alone cannot distinguish metadata-only from compute resize because
+  acceptance already overwrites the stored definition before dispatch. Reject
+  inconsistent classification fail-closed, and keep deterministic request
+  fingerprinting. In `core_runtime.rs` (which currently calls
+  `update_vm_compute` unconditionally), when the authoritative classification
+  proves compute unchanged and only metadata changed, converge without calling
+  `adapter.update_vm_compute`, without reading Cloud Hypervisor `vm.info`, and
+  without writing/removing `vm-config.json` or tearing down a VMM. Keep
+  compute resize behavior unchanged for stopped/running VMs, preserve legacy
+  journal replay and existing UpdateVm tests, and add unit/integration tests
+  proving metadata-only updates never invoke the VMM/runtime adapter or config
+  write path and that old journals lacking the classification still use the
+  legacy path.
 - **CP:** add an additive CP migration `0106_vm_metadata.sql` adding
   description/labels storage to `vms` and recreating the `live_vms` view per the
   frozen-column-list rule; pin the migration hash. Extend the CP desired-state
