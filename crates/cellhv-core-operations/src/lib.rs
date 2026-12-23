@@ -662,7 +662,7 @@ impl OperationServiceError {
     /// the offered intent is older than the highest generation already
     /// accepted for the same resource. Deterministic for that intent, so
     /// the agent tags the RPC status with
-    /// [`chv_common::STALE_GENERATION_REFUSAL`] and the control plane
+    /// `chv_common::STALE_GENERATION_REFUSAL` and the control plane
     /// terminalises it instead of retrying.
     pub fn is_stale_generation(&self) -> bool {
         matches!(
@@ -2187,9 +2187,9 @@ fn validate_snapshot_name(snapshot_name: &str) -> Result<()> {
 /// validator. Keeps the Core operations/journal boundary byte-identical to
 /// Core types, control plane, agent runtime, BFF, and stord gates.
 fn require_strict_safe_id(value: &str, field: &str) -> Result<()> {
-    chv_common::validate_safe_id(value).map_err(|reason| {
+    cellhv_core_types::require_safe_id(value, field).map_err(|error| {
         OperationServiceError::Invalid(format!(
-            "{field} must be a safe ASCII identifier (letters, digits, '.', '_', '-'; max 128 characters; no '.', '..', or ':'): {reason}"
+            "{field} must be a safe ASCII identifier (letters, digits, '.', '_', '-'; max 128 characters; no '.', '..', or ':'): {error}"
         ))
     })
 }
