@@ -341,7 +341,7 @@ When implemented behind the gates in §7, the flow is:
 #### 3.1 Scope and carrier
 
 Online disk attach uses the existing dedicated Core `AttachVolume` operation
-and its validated `StorageAttachmentRef`; no new proto request carrier is
+and its validated `StorageAttachmentRef`; no new RPC or operation kind is
 required because attach is already a distinct dynamic operation rather than a
 stopped-only mutation. The online intent is explicit at the admission
 boundary: when the target VM is desired+observed `Running`, the CP/BFF MUST
@@ -350,6 +350,16 @@ token, and never dispatch it to a node/agent lacking that token or to a
 stopped/legacy path. If the token is absent, the running-VM attach is refused
 with `FEATURE_UNAVAILABLE` before journaling; an operator may explicitly stop
 the VM and use the existing stopped/next-boot attach path instead.
+
+For online attach the CP/BFF mints or resolves the exact safe `attachment_id`
+at admission (never defaulting it from `volume_id` for online intent) and
+carries the online classification and attachment identity into the Core
+`AttachVolume` command/journal. Any additive request field, validated spec key,
+or Core model field needed to carry them follows ADR-014 and preserves the
+pre-existing stopped/offline attach canonical request and fingerprint when
+absent/default. Execution and replay use the journaled online classification:
+if the VM is no longer provably `Running`, the operation fails closed typed
+and never stages next-boot config or falls back to stopped attach.
 
 Initial qualification scope is local raw `data` volume attach to a strictly
 `Running` VM on its owning node, with safe `attachment_id`/`volume_id`/`vm_id`
@@ -361,10 +371,11 @@ and legacy `AddDisk`/`add_disk` use fail closed for the online claim.
 
 1. **Admission and journal.** CP resolves durable VM/volume placement,
    ownership, class, authority, and strict running state; requires the
-   capability token and positive generation/idempotency identity; journals the
-   Core `AttachVolume` operation with the VM lock subject and desired
-   attachment definition. Replay returns the recorded operation without a
-   second attach.
+   capability token and positive generation/idempotency identity; mints or
+   resolves the exact attachment id; and journals the Core `AttachVolume`
+   operation with the VM lock subject, desired attachment definition, online
+   classification, and attachment identity. Replay returns the recorded
+   operation without a second attach.
 2. **Session and device step.** The runtime opens/attaches the stord session
    with the exact attachment identity (never deriving the disk id merely from
    the volume id), then calls `adapter.add_disk` against the reachable
@@ -427,8 +438,9 @@ adds an explicit VMM step:
 1. **Admission and journal.** CP/BFF validates the input and durable VM/network
    facts, requires strict `Running` desired+observed state and the
    `online-nic-attach` token, and journals the Core network-attachment
-   operation with the VM lock subject. Refusal occurs before journaling or
-   side effects.
+   operation with the VM lock subject and explicit online classification so
+   execution/replay cannot fall back to the stopped seam if the VM state
+   changes. Refusal occurs before journaling or side effects.
 2. **Topology and port.** Under nwd's per-network serialization and lock
    ordering, ensure the network topology/firewall and transactionally attach
    the port through `AttachVmNic` with the same canonical
@@ -456,10 +468,13 @@ adds an explicit VMM step:
    `NetworkAttachmentRollbackFailed` propagation when rollback itself fails.
    A proven `add-net` not-applied failure rolls back the newly created port;
    an ambiguous/lost-reply add-net outcome preserves the port and enters
-   `InspectRequired` because the guest may already see the NIC. No automatic
-   stop/restart, no fallback to stopped mutation, and no blind duplicate
-   add-net retry. The durable desired attachment and observed device/port truth
-   remain separate until both are proven.
+   `InspectRequired` because the guest may already see the NIC. A failure
+   after the device is applied (including a config-write failure) preserves
+   the live port and device and surfaces a partial/inspect-required outcome
+   for idempotent config convergence; it must not roll back or remove a live
+   NIC. No automatic stop/restart, no fallback to stopped mutation, and no
+   blind duplicate add-net retry. The durable desired attachment and observed
+   device/port truth remain separate until both are proven.
 6. **Guest truth.** A successful hotplug exposes the NIC to the guest; the
    guest kernel/network stack must discover and configure it (DHCP or static
    addressing as applicable). Host nwd port existence is not guest-online
@@ -475,12 +490,16 @@ adds an explicit VMM step:
   do not hand-edit generated Rust. Absent `online` retains existing
   stopped/offline semantics. For online resize, absent/empty
   `attachment_id` with `online=true` is invalid; for old peers the field is
-  ignored and must fail closed through existing checks.
+  ignored and must fail closed through existing checks. Online disk attach
+  needs no new request field for online intent; if implementation needs to
+  carry a freshly minted attachment id or the admission classification, use
+  an additive ADR-014 field/spec key/Core model field that stays
+  absent/default for stopped/offline attach.
 - **Explicit capability tokens.** Add the three tokens to the cluster
   compatibility matrix and negotiation/refusal rules, default `false`, not
   advertised by any current build. A token's absence is authoritative and
   refuses before journaling (`FEATURE_UNAVAILABLE`). No support-matrix row may
-  claim yes until Phase Q4 evidence exists.
+  claim yes until Phase O4 evidence exists.
 - **Core journal and operation model.** Record online intent/attachment
   identity in the canonical request/digest; keep pre-existing
   detached/offline canonical requests byte-compatible; use VM/volume lock
@@ -578,8 +597,10 @@ evidence:
   legacy retirement rows 8/9/16 only with linked evidence. Rows 8 and 16 stay
   Open until their remaining non-local classes, stopped-only/live detach/
   replace gaps, and removal criteria are implemented/qualified or explicitly
-  dispositioned. `#1050` stays OPEN/NO-GO; no stable tag or release-branch/
-  release-asset mutation is authorized.
+  dispositioned. Row 9 stays Open while its remaining legacy effectors
+  (including legacy `add_disk`/`resize_disk`/`add_net`) await disposition.
+  `#1050` stays OPEN/NO-GO; no stable tag or release-branch/release-asset
+  mutation is authorized.
 
 ### 8. Open questions and risks
 

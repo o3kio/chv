@@ -1503,8 +1503,8 @@ Hardware → Disks enables resize for stopped attached local raw `data` volumes,
 shows truthful disabled reasons, and notes that guest filesystem growth is the
 operator's job.
 
-**Online disk/NIC changes are design-only (ADR-053).** [ADR-053](specs/adr/053-online-volume-and-network-attachment.md)
-proposes
+**Online disk/NIC changes are design-only (ADR-053).**
+[ADR-053](specs/adr/053-online-volume-and-network-attachment.md) proposes
 online attached volume growth, online disk attach, and live NIC attach for
 running VMs, with explicit additive online intent fields and default-off,
 unadvertised compatibility tokens `online-volume-resize`,

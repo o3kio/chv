@@ -74,13 +74,14 @@ capability token is advertised today.
   the live attachment/session and surface inspection-required or typed failure
   rather than revoking storage under a guest-visible device.
 - **Capabilities and observation.** Providers/callers MUST gate online attach
-  and online grow behind the corresponding capability tokens
-  (`online-attach`, `online-grow` in this contract; node feature tokens
-  `online-volume-attach`, `online-volume-resize` in the compatibility matrix),
-  all default false/unadvertised until qualified. Success requires observed
-  backing-size/attachment state; the guest must still rescan/enable the device
-  and grow its filesystem. No truncate/shrink rollback or implicit VM
-  stop/restart is allowed.
+  and online grow behind the corresponding compatibility-matrix node feature
+  tokens `online-volume-attach` and `online-volume-resize` (both default false
+  and unadvertised until qualified). This amendment adds no separate backend
+  capability token: backend advertisement of `attach`/`grow` remains necessary
+  but does not imply online behavior. Success requires observed backing-size/
+  attachment state; the guest must still rescan/enable the device and grow its
+  filesystem. No truncate/shrink rollback or implicit VM stop/restart is
+  allowed.
 
 ## 1. Scope
 
@@ -202,7 +203,9 @@ matches the requested identity and size.
 Binds an existing volume to one VM device and returns a frontend descriptor.
 
 - **Input:** `volume_id`, `attachment_id`, `vm_id`, `host_id`, access mode,
-  `expected_volume_generation`, optional `vmm_disk_id`, `operation_id`.
+  `expected_volume_generation`, optional `vmm_disk_id`, `operation_id`, and,
+  for online attach (ADR-053, design-only), explicit online intent gated by
+  the compatibility-matrix `online-volume-attach` token.
 - **Precondition:** volume exists and is owned by this backend; no conflicting
   writer; expected generation matches.
 - **Postcondition:** the backend records the attachment with a fresh
@@ -210,11 +213,12 @@ Binds an existing volume to one VM device and returns a frontend descriptor.
   unsupported-frontend refusal.
 - **MUST NOT:** return a path that is not backed by a live attachment record.
 - **Online attach:** when explicit online intent targets a running VM, the
-  attachment identity MUST bind the exact volume/VM/attachment id and the
-  `online-attach` capability MUST be advertised; there is no stopped/next-boot
-  staging fallback. A proven not-applied device presentation may unwind/close
-  the attachment; an ambiguous outcome MUST preserve it for inspection. See
-  the 2026-12-23 ADR-053 amendment.
+  attachment identity MUST bind the exact volume/VM/attachment id, the backend
+  `attach` capability must be advertised, and online admission is gated by
+  the compatibility-matrix `online-volume-attach` token; there is no
+  stopped/next-boot staging fallback. A proven not-applied device
+  presentation may unwind/close the attachment; an ambiguous outcome MUST
+  preserve it for inspection. See the 2026-12-23 ADR-053 amendment.
 - **`nfs` attach:** the input also carries the validated export block
   (`mount_path`, `fsid`, `image_type`, `migratable`). The backend opens/attaches
   the absolute `{mount_path}/{volume_id}.img` locator with those four locator
@@ -290,22 +294,25 @@ Releases host-side resources for an attachment that ended without a VM detach
 Increases logical size.
 
 - **Input:** `volume_id`, `new_size_bytes`, `expected_generation`,
-  `operation_id`.
+  `operation_id`, and, for online grow (ADR-053, design-only), explicit online
+  intent with the exact `attachment_id`/owning VM identity gated by the
+  compatibility-matrix `online-volume-resize` token.
 - **Precondition:** `new_size_bytes` is strictly greater and aligned to the
   backend's required granularity (512 bytes, and the volume's logical block
   size — 4096 bytes in v1, §11.3).
 - **Postcondition:** provisioned size is the new size; generation advances.
 - **MUST NOT:** shrink through this operation. The legacy `resize` RPC keeps
   its existing (backend-dependent) behaviour and is not redefined here.
-- **Online grow:** requires explicit online intent and the `online-grow`
-  capability. The provider MUST allow only the exactly matching active session
-  bound to the volume, attachment id, and VM (matching export path/class/kind),
-  grow the backing artifact to exact size with durable sync, keep that session
-  open, and bind online/attachment identity into the operation claim/digest.
-  Missing/extra/unbound/mismatched/copy sessions fail closed. Storage growth is
-  not guest device resize; the caller must separately present/observe the live
-  device, record partial/ambiguous outcomes for inspection, and never truncate
-  as rollback. See the 2026-12-23 ADR-053 amendment.
+- **Online grow:** requires explicit online intent, the backend `grow`
+  capability, and compatibility-matrix `online-volume-resize` admission. The
+  provider MUST allow only the exactly matching active session bound to the
+  volume, attachment id, and VM (matching export path/class/kind), grow the
+  backing artifact to exact size with durable sync, keep that session open,
+  and bind online/attachment identity into the operation claim/digest. Missing/extra/
+  unbound/mismatched/copy sessions fail closed. Storage growth is not guest
+  device resize; the caller must separately present/observe the live device,
+  record partial/ambiguous outcomes for inspection, and never truncate as
+  rollback. See the 2026-12-23 ADR-053 amendment.
 
 Volvisor's grow response carries `effective_size_bytes` but **not** a
 generation; the agent MUST inspect after a grow to record the new volume
@@ -424,19 +431,22 @@ A backend MUST advertise a set of CHV capability tokens:
 
 `ensure`, `attach`, `detach`, `close`, `grow`, `destroy`, `inspect`,
 `snapshot`, `clone`, `restore`, `delete-snapshot`, `live-migrate`,
-`offline-copy`, `same-host-backing-move`, `report-attachment-state`,
-`online-attach`, `online-grow` (the last two added by the 2026-12-23 ADR-053
-amendment; both default absent/not advertised until qualified).
+`offline-copy`, `same-host-backing-move`, `report-attachment-state`.
+
+Online attach and online grow are modes of `attach` and `grow` gated by the
+compatibility-matrix node feature tokens `online-volume-attach` and
+`online-volume-resize` (ADR-053, design-only, default false and unadvertised
+until qualified); this contract adds no separate backend capability token for
+them. Absence of either node feature token refuses online intent with
+`FEATURE_UNAVAILABLE` before journaling.
 
 `inspect` is mandatory for every backend and MUST NOT be treated as optional;
-the other tokens may be absent. Absence of a token is authoritative: the
-operation MUST be refused with `UNIMPLEMENTED` before any journal write or
+the other tokens may be absent. Absence of a backend token is authoritative:
+the operation MUST be refused with `UNIMPLEMENTED` before any journal write or
 backend call. `close` is gated on `attach` (it releases the same host-side
 attachment): a backend that advertises `attach` MUST also advertise `close`.
 `delete-snapshot` is gated on `snapshot` and is not advertised by any v1
-backend. `online-attach` is gated on `attach` and `online-grow` on `grow`;
-neither is advertised by any current backend until ADR-053 qualification
-completes.
+backend.
 
 ### 5.2 Negotiation
 

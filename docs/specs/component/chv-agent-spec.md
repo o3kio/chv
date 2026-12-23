@@ -336,7 +336,7 @@ persist the terminal Core outcome; explicit `legacy` returns typed
 through the explicit Core network operations instead. `apply_network_policy`
 remains the shared firewall-policy carrier.
 
-## Online disk/NIC resize and attach (ADR-053, design-only)
+## Online volume resize, disk attach, and NIC attach (ADR-053, design-only)
 
 [ADR-053](../adr/053-online-volume-and-network-attachment.md) defines the
 proposed contract for growing an attached volume, attaching a disk, and
