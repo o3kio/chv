@@ -22,7 +22,11 @@ VALUES (
 )
 ON CONFLICT (vm_id) DO UPDATE SET
     node_id = EXCLUDED.node_id,
-    display_name = EXCLUDED.display_name,
+    -- #1202: agent desired-state fragments carry the fragment VM id as
+    -- `display_name` and do not carry operator metadata. Omitting the
+    -- metadata columns here preserves operator display_name, description
+    -- and labels across reconciliation; only the dedicated metadata
+    -- projection updates them after the initial insert.
     tenant_id = EXCLUDED.tenant_id,
     placement_policy = EXCLUDED.placement_policy,
     updated_at = EXCLUDED.updated_at
@@ -385,6 +389,26 @@ UPDATE vm_desired_state SET
     target_node_id = COALESCE($6, target_node_id),
     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch')
 WHERE vm_id = $1 AND desired_generation <= $4
+"#;
+
+const PATCH_VM_METADATA_SQL: &str = r#"
+UPDATE vms SET
+    display_name = COALESCE($2, display_name),
+    description = CASE WHEN $3 = 1 THEN $4 ELSE description END,
+    labels = CASE WHEN $5 = 1 THEN $6 ELSE labels END,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch')
+WHERE vm_id = $1
+  AND EXISTS (SELECT 1 FROM live_vms WHERE vm_id = $1)
+"#;
+
+const PATCH_VM_METADATA_GENERATION_SQL: &str = r#"
+UPDATE vm_desired_state SET
+    desired_generation = $2,
+    requested_by = $3,
+    updated_by = $3,
+    target_node_id = COALESCE($4, target_node_id),
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $5 / 1000.0, 'unixepoch')
+WHERE vm_id = $1 AND desired_generation <= $2
 "#;
 
 const PATCH_VOLUME_ATTACHMENT_SQL: &str = r#"
@@ -813,6 +837,118 @@ impl DesiredStateRepository {
                 _ => StoreError::from(e),
             })?;
         if rows.rows_affected() == 0 {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM vm_desired_state WHERE vm_id = $1)",
+            )
+            .bind(input.vm_id.as_str())
+            .fetch_one(&mut *conn)
+            .await?;
+            if exists {
+                return Err(StoreError::StaleGeneration {
+                    entity: "vm",
+                    id: input.vm_id.to_string(),
+                    incoming: generation,
+                });
+            }
+            return Err(StoreError::NotFound {
+                entity: "vm",
+                id: input.vm_id.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Persist an operator VM metadata update (`display_name`, `description`,
+    /// `labels`) and advance the desired-state generation in one transaction.
+    ///
+    /// `display_name` is unchanged when `None`; `description` is unchanged
+    /// when `None`, cleared by `Some(None)`, and replaced by `Some(Some(_))`;
+    /// `labels` is unchanged when `None` and replaced wholesale when `Some`.
+    /// The write is fenced to live VMs and the caller's generation.
+    pub async fn set_vm_metadata(
+        &self,
+        input: &VmMetadataPatchInput,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<(), StoreError> {
+        // The projection and desired-state generation must commit together:
+        // a stale-generation refusal after the `vms` UPDATE must roll back
+        // the metadata write, whether or not an audit row is attached.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        Self::set_vm_metadata_on(&mut tx, input).await?;
+        if let Some(audit) = audit {
+            enqueue_adopted_row(&mut tx, audit).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn set_vm_metadata_on(
+        conn: &mut sqlx::SqliteConnection,
+        input: &VmMetadataPatchInput,
+    ) -> Result<(), StoreError> {
+        let generation = generation_to_i64(input.desired_generation)?;
+        let labels_json = input
+            .labels
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| StoreError::Conflict {
+                entity: "vm",
+                id: input.vm_id.to_string(),
+                reason: format!("failed to serialize vm labels: {e}"),
+            })?;
+        let (set_description, description, set_labels, labels) =
+            match (&input.description, labels_json) {
+                (Some(description), labels) => (
+                    1_i64,
+                    description.clone(),
+                    labels.is_some() as i64,
+                    labels.unwrap_or_default(),
+                ),
+                (None, labels) => (
+                    0_i64,
+                    None,
+                    labels.is_some() as i64,
+                    labels.unwrap_or_default(),
+                ),
+            };
+        let rows = sqlx::query(PATCH_VM_METADATA_SQL)
+            .bind(input.vm_id.as_str())
+            .bind(&input.display_name)
+            .bind(set_description)
+            .bind(&description)
+            .bind(set_labels)
+            .bind(&labels)
+            .bind(input.requested_unix_ms)
+            .execute(&mut *conn)
+            .await?;
+        if rows.rows_affected() == 0 {
+            let live: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM live_vms WHERE vm_id = $1)")
+                    .bind(input.vm_id.as_str())
+                    .fetch_one(&mut *conn)
+                    .await?;
+            if live {
+                return Err(StoreError::StaleGeneration {
+                    entity: "vm",
+                    id: input.vm_id.to_string(),
+                    incoming: generation,
+                });
+            }
+            return Err(StoreError::NotFound {
+                entity: "vm",
+                id: input.vm_id.to_string(),
+            });
+        }
+        let generation_rows = sqlx::query(PATCH_VM_METADATA_GENERATION_SQL)
+            .bind(input.vm_id.as_str())
+            .bind(generation)
+            .bind(&input.requested_by)
+            .bind(input.target_node_id.as_ref().map(NodeId::as_str))
+            .bind(input.requested_unix_ms)
+            .execute(&mut *conn)
+            .await?;
+        if generation_rows.rows_affected() == 0 {
             let exists: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM vm_desired_state WHERE vm_id = $1)",
             )
@@ -2162,6 +2298,20 @@ pub struct VmPowerStatePatchInput {
     pub updated_by: Option<String>,
     pub target_node_id: Option<NodeId>,
     pub desired_power_state: Option<String>,
+    pub requested_unix_ms: i64,
+}
+
+#[derive(Clone)]
+pub struct VmMetadataPatchInput {
+    pub vm_id: ResourceId,
+    pub display_name: Option<String>,
+    /// `None` = unchanged; `Some(None)` = clear; `Some(Some(_))` = replace.
+    pub description: Option<Option<String>>,
+    /// `None` = unchanged; `Some(map)` = replace (including empty to clear).
+    pub labels: Option<std::collections::BTreeMap<String, String>>,
+    pub desired_generation: Generation,
+    pub requested_by: Option<String>,
+    pub target_node_id: Option<NodeId>,
     pub requested_unix_ms: i64,
 }
 

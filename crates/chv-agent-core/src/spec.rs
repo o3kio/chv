@@ -1,7 +1,7 @@
 use chv_common::hypervisor;
 use chv_errors::ChvError;
-use serde::Deserialize;
-use std::collections::HashMap;
+use serde::{Deserialize, Deserializer};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 fn default_running() -> String {
@@ -10,9 +10,35 @@ fn default_running() -> String {
 
 pub use chv_common::hypervisor::HypervisorOverrides;
 
+/// Distinguish an omitted field (`None`) from a present JSON `null`
+/// (`Some(None)`) for tri-state metadata updates.
+fn deserialize_present_nullable_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct VmSpec {
     pub name: String,
+    /// Operator-visible display name (#1202). Additive: absent preserves the
+    /// current Core metadata on update and leaves it unset on create.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Operator description. Absent preserves; explicit JSON `null` clears.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_nullable_string"
+    )]
+    pub description: Option<Option<String>>,
+    /// Operator labels. Absent preserves; an explicit map (including `{}`)
+    /// replaces the stored label set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<BTreeMap<String, String>>,
     pub cpus: u32,
     pub memory_bytes: u64,
     pub kernel_path: String,
@@ -462,6 +488,15 @@ impl VmSpec {
     }
 
     pub fn validate(&self) -> Result<(), ChvError> {
+        if let Some(display_name) = &self.display_name {
+            cellhv_core_types::validate_vm_display_name(display_name)?;
+        }
+        if let Some(Some(description)) = &self.description {
+            cellhv_core_types::validate_vm_description(description)?;
+        }
+        if let Some(labels) = &self.labels {
+            cellhv_core_types::validate_vm_labels(labels)?;
+        }
         if self.cpus == 0 {
             return Err(ChvError::InvalidArgument {
                 field: "cpus".to_string(),
@@ -1149,6 +1184,9 @@ mod tests {
     fn reject_zero_cpus() {
         let spec = VmSpec {
             name: "test".to_string(),
+            display_name: None,
+            description: None,
+            labels: None,
             cpus: 0,
             memory_bytes: 512,
             kernel_path: "/kernel".to_string(),
@@ -1172,6 +1210,9 @@ mod tests {
     fn reject_missing_kernel() {
         let spec = VmSpec {
             name: "test".to_string(),
+            display_name: None,
+            description: None,
+            labels: None,
             cpus: 1,
             memory_bytes: 512,
             kernel_path: "".to_string(),
@@ -1195,6 +1236,9 @@ mod tests {
     fn reject_empty_mac() {
         let spec = VmSpec {
             name: "test".to_string(),
+            display_name: None,
+            description: None,
+            labels: None,
             cpus: 1,
             memory_bytes: 512,
             kernel_path: "/kernel".to_string(),

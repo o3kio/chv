@@ -6440,6 +6440,107 @@ async fn test_apply_vm_desired_state_persistence() {
     assert_eq!(desired_generation, 1);
 }
 
+/// #1202: an agent desired-state fragment applied after an operator rename
+/// must keep the operator display_name/description/labels rather than reset
+/// display_name to the fragment VM id or clobber metadata.
+#[tokio::test]
+async fn test_apply_vm_desired_state_after_rename_preserves_metadata() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-vm-meta', 'host-vm-meta', 'host-vm-meta')")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let desired_state_repo = DesiredStateRepository::new(pool.clone());
+    let service = ReconcileServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        desired_state_repo.clone(),
+        EventRepository::new(pool.clone()),
+        ObservedStateRepository::new(pool.clone()),
+        OperationRepository::new(pool.clone()),
+    );
+    let request = |generation: &str, spec_json: &str| proto::ApplyVmDesiredStateRequest {
+        meta: Some(proto::RequestMeta {
+            operation_id: "".into(),
+            requested_by: "test-user".into(),
+            target_node_id: "node-vm-meta".into(),
+            desired_state_version: generation.into(),
+            request_unix_ms: 1000,
+        }),
+        node_id: "node-vm-meta".into(),
+        vm_id: "vm-meta-reconcile".into(),
+        fragment: Some(proto::DesiredStateFragment {
+            id: "vm-meta-reconcile".into(),
+            kind: "Vm".into(),
+            generation: generation.into(),
+            spec_json: spec_json.as_bytes().to_vec(),
+            policy_json: vec![],
+            updated_at: "2024-01-01T00:00:00Z".into(),
+            updated_by: "test-user".into(),
+        }),
+    };
+
+    service
+        .apply_vm_desired_state(
+            request(
+                "1",
+                r#"{"cpu_count":2,"memory_bytes":4294967296,"image_ref":"ubuntu-22.04"}"#,
+            ),
+            None,
+        )
+        .await
+        .expect("initial fragment applies");
+
+    desired_state_repo
+        .set_vm_metadata(
+            &VmMetadataPatchInput {
+                vm_id: ResourceId::new("vm-meta-reconcile").unwrap(),
+                display_name: Some("Operator Rename".into()),
+                description: Some(Some("operator description".into())),
+                labels: Some(std::collections::BTreeMap::from([(
+                    "tier".to_string(),
+                    "web".to_string(),
+                )])),
+                desired_generation: Generation::new(2),
+                requested_by: Some("u-operator".into()),
+                target_node_id: None,
+                requested_unix_ms: 2000,
+            },
+            None,
+        )
+        .await
+        .expect("metadata update applies");
+
+    service
+        .apply_vm_desired_state(
+            request(
+                "3",
+                r#"{"cpu_count":4,"memory_bytes":4294967296,"image_ref":"ubuntu-22.04"}"#,
+            ),
+            None,
+        )
+        .await
+        .expect("later fragment applies");
+
+    let row: (String, Option<String>, String, i64, Option<i32>) = sqlx::query_as(
+        "SELECT v.display_name, v.description, v.labels, vds.desired_generation, vds.cpu_count \
+         FROM vms v JOIN vm_desired_state vds ON vds.vm_id = v.vm_id \
+         WHERE v.vm_id = 'vm-meta-reconcile'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0, "Operator Rename");
+    assert_eq!(row.1.as_deref(), Some("operator description"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&row.2).unwrap(),
+        serde_json::json!({"tier": "web"})
+    );
+    assert_eq!(row.3, 3);
+    assert_eq!(row.4, Some(4), "fragment still applies compute intent");
+}
+
 #[tokio::test]
 async fn test_apply_network_desired_state_with_exposures() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;

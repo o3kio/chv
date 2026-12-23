@@ -1,6 +1,7 @@
 import type { AttachedNic, AttachedVolume, RelatedTask, VmSummary } from '#lib/bff/types.ts';
 import { powerPresentation } from '#lib/webui/vm-detail-power.ts';
 import { valueOrNotAvailable, valueOrNotObserved } from '#lib/webui/detail-presentation.ts';
+import { formatVmLabels } from '#lib/webui/vm-metadata.ts';
 
 export type VmDetailErrorKind = 'transient' | 'not-found' | 'definitive';
 
@@ -34,6 +35,9 @@ export type VmDetailModel = {
 		attached_volumes?: AttachedVolume[];
 		attached_nics?: AttachedNic[];
 		snapshot_count?: number;
+		/** #1202: operator metadata projected from Core/CP. */
+		description?: string | null;
+		labels?: Record<string, string>;
 	};
 	sections: { id: string; label: string; count?: number }[];
 	recent_tasks: RelatedTask[];
@@ -117,6 +121,20 @@ function buildConfiguration(
 		{ label: 'Instance ID', ...valueOrNotAvailable(summary.vm_id, 'Instance ID was not supplied.') },
 		{ label: 'Name', ...valueOrNotAvailable(summary.name, 'Instance name was not supplied.') },
 		{
+			label: 'Description',
+			...valueOrNotAvailable(
+				summary.description ?? undefined,
+				'No description was supplied by the control plane.'
+			)
+		},
+		{
+			label: 'Labels',
+			value: formatVmLabels(summary.labels) || 'None',
+			...(formatVmLabels(summary.labels)
+				? {}
+				: { subtext: 'No labels are assigned to this instance.' })
+		},
+		{
 			label: 'Host ID',
 			...valueOrNotAvailable(summary.node_id, 'Host placement was not supplied for this instance.')
 		},
@@ -195,7 +213,9 @@ export function buildDetailModel(
 				cpu: '',
 				memory: '',
 				attached_volumes: [],
-				attached_nics: []
+				attached_nics: [],
+				description: null,
+				labels: {}
 			},
 			sections: buildSections(null),
 			recent_tasks: [],
@@ -222,7 +242,9 @@ export function buildDetailModel(
 			memory: summary.memory,
 			attached_volumes: summary.attached_volumes ?? [],
 			attached_nics: summary.attached_nics ?? [],
-			snapshot_count: summary.snapshot_count ?? 0
+			snapshot_count: summary.snapshot_count ?? 0,
+			description: summary.description ?? null,
+			labels: { ...(summary.labels ?? {}) }
 		},
 		sections: buildSections(summary),
 		recent_tasks: summary.recent_tasks ?? [],

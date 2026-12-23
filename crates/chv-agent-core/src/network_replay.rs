@@ -224,6 +224,10 @@ mod tests {
     fn definition(vm_id: &str, networks: Vec<NetworkAttachmentRef>) -> VmDefinition {
         VmDefinition {
             id: VmId::new(vm_id).unwrap(),
+
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
             name: vm_id.to_string(),
             boot: BootSpec::new("kernel").unwrap(),
             compute: ComputeSpec::new(1, 536_870_912).unwrap(),

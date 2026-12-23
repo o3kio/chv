@@ -20,6 +20,8 @@ export interface SearchItem {
   resourceId?: string;
   /** Placement context for resources that live on a host. */
   hostContext?: string;
+  /** Operator label key/value tokens for VM label matching. */
+  labelTokens?: string;
   meta?: Record<string, unknown>;
 }
 
@@ -391,15 +393,19 @@ export function buildSearchIndex(data: {
         : hostId
           ? `Host ${hostId}`
           : 'Host unassigned';
+      const labelTokens = Object.entries(vm.labels ?? {})
+        .map(([key, value]) => `${key}=${value} ${key} ${value}`)
+        .join(' ');
       items.push({
         id: vm.id,
         type: 'vm',
         name: vm.name,
         description: `State: ${vm.actual_state}${vm.ip_address ? ` · IP: ${vm.ip_address}` : ''}`,
         route: `/vms/${vm.id}`,
-        keywords: `${synonymsFor('instance')} ${vm.name} ${vm.id} ${vm.actual_state} ${hostId} ${host?.name ?? ''} ${vm.ip_address ?? ''}`,
+        keywords: `${synonymsFor('instance')} ${vm.name} ${vm.id} ${vm.actual_state} ${hostId} ${host?.name ?? ''} ${vm.ip_address ?? ''} ${labelTokens}`.trim(),
         resourceId: vm.id,
         hostContext,
+        labelTokens,
         meta: {
           state: vm.actual_state,
           ip: vm.ip_address,
@@ -525,6 +531,12 @@ function exactMatchScore(item: SearchItem, normalizedQuery: string): number | nu
     .filter(Boolean);
   if (identityFields.some((field) => field === normalizedQuery)) return -2;
   if (identityFields.some((field) => field.includes(normalizedQuery))) return -1;
+  if (isResourceType(item.type)) {
+    // Only operator labels (not host/placement keywords) receive the
+    // resource match boost; keyword-only hits remain Fuse-scored.
+    const labelText = normalizePhrase(item.labelTokens ?? '');
+    if (labelText && labelText.includes(normalizedQuery)) return -1;
+  }
   if (!isResourceType(item.type)) {
     const keywordTokens = normalizePhrase(item.keywords ?? '').split(' ');
     if (keywordTokens.includes(normalizedQuery)) return -1;

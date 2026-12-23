@@ -330,6 +330,10 @@ fn convert_vm(
     validate_attachment_projection(id, &storage, &networks, observed)?;
     let definition = VmDefinition {
         id: VmId::new(id.to_owned()).map_err(|error| malformed(&error.to_string()))?,
+
+        display_name: None,
+        description: None,
+        labels: std::collections::BTreeMap::new(),
         name: spec.name,
         boot: BootSpec {
             kernel: spec.kernel_path,

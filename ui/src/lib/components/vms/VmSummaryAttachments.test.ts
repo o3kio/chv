@@ -122,6 +122,47 @@ describe('VmDetailSummaryTab', () => {
 		expect(screen.getByTestId('recorded-failures').textContent).toContain('PLACEMENT_FAILED');
 	});
 
+	it('shows description and labels truthfully, including empty labels', () => {
+		render(VmDetailSummaryTab, {
+			props: {
+				vmId: 'vm-1',
+				name: 'web-server',
+				nodeId: 'node-1',
+				desiredPowerState: 'running',
+				powerState: 'running',
+				observedPowerState: 'running',
+				powerStateSource: 'observed',
+				health: 'healthy',
+				cpu: '2',
+				memory: '4 GiB',
+				description: 'Primary web frontend',
+				labels: { env: 'prod', tier: 'web' }
+			}
+		});
+		expect(screen.getByText('Primary web frontend')).toBeTruthy();
+		expect(screen.getByText('env=prod, tier=web')).toBeTruthy();
+		cleanup();
+
+		render(VmDetailSummaryTab, {
+			props: {
+				vmId: 'vm-1',
+				name: 'web-server',
+				nodeId: 'node-1',
+				desiredPowerState: 'running',
+				powerState: 'running',
+				observedPowerState: 'running',
+				powerStateSource: 'observed',
+				health: 'healthy',
+				cpu: '2',
+				memory: '4 GiB',
+				description: null,
+				labels: {}
+			}
+		});
+		expect(screen.getByText('Not provided')).toBeTruthy();
+		expect(screen.getByText('None')).toBeTruthy();
+	});
+
 	it('shows RetryPending and AwaitingOperatorInput tasks as active operations', () => {
 		render(VmDetailSummaryTab, {
 			props: {

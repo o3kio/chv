@@ -881,6 +881,7 @@ fn action_and_kind(method: &Method, path: &str) -> (String, &'static str) {
         "/v1/vms/create" => ("vm.create", "vm"),
         "/v1/vms/delete" => ("vm.delete", "vm"),
         "/v1/vms/resize" => ("vm.resize", "vm"),
+        "/v1/vms/metadata" => ("vm.update_metadata", "vm"),
         "/v1/vms/mutate" => ("vm.mutate", "vm"),
         "/v1/vms/import" => ("vm.import", "vm"),
         "/v1/vms/snapshots/create" => ("snapshot.create", "snapshot"),

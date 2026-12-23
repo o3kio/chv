@@ -38,7 +38,8 @@
 	const pageDef = getPageDefinition('/vms');
 
 	const filters = [
-		{ key: 'query', label: 'Search', type: 'text' as const, placeholder: 'Name or host...' },
+		{ key: 'query', label: 'Search', type: 'text' as const, placeholder: 'Name or host or label...' },
+		{ key: 'label', label: 'Label', type: 'text' as const, placeholder: 'key or key=value...' },
 		{
 			key: 'powerState',
 			label: 'Power',

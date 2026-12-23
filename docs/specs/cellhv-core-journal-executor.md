@@ -60,11 +60,21 @@ create. Start/reboot consult the durable lease fence before booting/rebooting,
 stop/delete go straight to the adapter, `PauseVm` pauses through the adapter,
 and `ResumeVm` consults the durable fence, admits only the matching
 operation-scoped resume authorization, calls adapter resume, and clears only
-that authorization while retaining the fence. `UpdateVm` is a
-compute-only update: stopped/non-running VMs atomically persist verified
-next-boot compute config; running VMs already at target converge without a VMM
-side effect; running VMs needing a live compute change fail typed `Unsupported`
-before any config write or VMM call, with no implicit restart. Post-side-effect
+that authorization while retaining the fence. `UpdateVm` covers compute and
+optional operator metadata (`display_name`, `description`, `labels`). Core
+acceptance derives the authoritative effect from the stored definition and
+journals `MetadataOnly`/`ComputeChanged` in an operation-scoped `events` row
+outside `operation.request` (legacy rows without classification fall back to
+the compute path; malformed/inconsistent rows fail closed). Every
+compute-unchanged update — metadata changed or a complete no-op — is
+`MetadataOnly` (only an actual compute change is `ComputeChanged`);
+compute-unchanged updates converge without calling `update_vm_compute`,
+reading `vm.info`, writing/removing `vm-config.json`, or tearing down a VMM.
+Stopped/non-running
+compute updates atomically persist verified next-boot compute config; running
+VMs already at target converge without a VMM side effect; running VMs needing
+a live compute change fail typed `Unsupported` before any config write or VMM
+call, with no implicit restart. Post-side-effect
 uncertainty (`OutcomeUnknown`/`Timeout`) maps to `RuntimeFailure::Ambiguous`,
 which leaves the operation non-terminal for inspection/quarantine instead of
 terminal `Failed` or automatic retry. Attach/detach are supported (M3): the
@@ -177,10 +187,10 @@ derived from Core execution** — never an independent authority.
   onto the VM axis;
   `RestoreSnapshot` is a journal-only VM no-op (it saves no cache fragment,
   handle, or generation);
-  `UpdateVm` projects compute into the existing VmSpec fragment and generation
-  while preserving per-disk attachment generations and never regressing the
-  observed generation; network attach/detach remain no-ops because the executor
-  fails them closed as `Unsupported`. Projection is **best-effort**:
+  `UpdateVm` projects compute and operator metadata into the existing VmSpec
+  fragment and generation while preserving per-disk attachment generations and
+  never regressing the observed generation; network attach/detach remain
+  no-ops because the executor fails them closed as `Unsupported`. Projection is **best-effort**:
   any request-parse, projection, or cache-save failure warns and skips; it never
   changes the `Result` the executor sees. The cache is persisted only when a
   projection actually mutated it (a no-op arm or a skipped projection leaves no
@@ -216,7 +226,7 @@ derived from Core execution** — never an independent authority.
   `resize_volume` (row 16; non-local classes, qcow2/unknown images, and attached
   volumes refused), `restore_snapshot` (row 4 narrow stopped-VM artifact
   qualification; on `main` after the rc.23 cut, not in rc.22/rc.23), and
-  compute-only `UpdateVm` via `resize_vm` and
+  `UpdateVm` (compute and/or operator metadata) via `resize_vm` and
   `apply_vm_desired_state` generation ≥ 2 are also core-routed; the current
   parity-gap inventory is
   [`legacy-authority-retirement.md`](ops/legacy-authority-retirement.md).)*
@@ -232,7 +242,7 @@ derived from Core execution** — never an independent authority.
   `send_gratuitous_arp` (nwd), and `cancel_migration`. The Core-routed handlers
   are `create_vm`, `start_vm`, `stop_vm`, `reboot_vm`, `delete_vm`,
   `resize_vm`, `apply_vm_desired_state` (generation 1 creates and generation ≥ 2
-  compute-only `UpdateVm`), `attach_volume`, `detach_volume`, `create_volume`
+  `UpdateVm` for compute and/or operator metadata), `attach_volume`, `detach_volume`, `create_volume`
   (backend class `local` only; non-local classes remain refused pre-journal),
   `delete_volume`, `resize_volume`, `restore_volume`, `delete_volume_snapshot`,
   `snapshot_volume`, `clone_volume`, `snapshot_vm`, `restore_snapshot`,
@@ -271,11 +281,12 @@ derived from Core execution** — never an independent authority.
   [`docs/design/issue-522-volume-delete-api.md`](../design/issue-522-volume-delete-api.md)
   §5.1.1.)*
   *(Dated note, 2026-12-18 — Row 7: `resize_vm` and `apply_vm_desired_state`
-  generations ≥ 2 are core-routed as compute-only `UpdateVm`. Stopped/non-running
-  updates persist next-boot config; running VMs already at target converge;
-  running live compute changes are refused typed before side effects and live
-  resize is not advertised. The older 28-mutator enumeration above is kept as
-  historical context; those two surfaces are no longer in the current
+  generations ≥ 2 are core-routed as `UpdateVm`. Stopped/non-running updates
+  persist next-boot config; metadata-only updates skip all adapter/VMM/config
+  paths and do not require a stopped VM; running VMs already at target
+  converge; running live compute changes are refused typed before side effects
+  and live resize is not advertised. The older 28-mutator enumeration above is
+  kept as historical context; those two surfaces are no longer in the current
   fail-closed set.)*
   *(Dated note, 2026-12-18 — Row 1 local-only qualification: standalone
   `create_volume` is core-routed in core-managed mode as a volume-subject Core

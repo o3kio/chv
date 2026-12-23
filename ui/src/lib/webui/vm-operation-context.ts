@@ -59,6 +59,11 @@ const ACTION_META: Record<
 		action: 'MigrateVm',
 		actionLabel: ACTION_LABELS.migrateInstance,
 		pendingNote: 'The migration target is not confirmed until the task completes.'
+	},
+	metadata: {
+		action: 'UpdateVmMetadata',
+		actionLabel: ACTION_LABELS.updateInstanceMetadata,
+		pendingNote: 'Metadata changes are applied without restarting or touching the instance.'
 	}
 };
 

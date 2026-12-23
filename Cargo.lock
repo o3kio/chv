@@ -1736,6 +1736,7 @@ dependencies = [
  "async-trait",
  "axum 0.7.9",
  "bcrypt",
+ "cellhv-core-types",
  "chv-common",
  "chv-config",
  "chv-controlplane-service",

@@ -162,7 +162,34 @@ delta are derived from the resolved pair — an omitted dimension contributes a
 zero delta, never a fabricated `0` — and the response `summary` names only
 the dimensions the resize actually changes.
 
-### 3.5.2 Clone-target reclaim (`POST /v1/volumes/reclaim-clone-target`)
+### 3.5.2 VM metadata (`POST /v1/vms/metadata`)
+
+Operator/admin, VM-owner-gated metadata mutation for display name, description,
+and labels:
+
+```json
+{"vm_id":"vm-a","name":"web-frontend","description":"public web","labels":{"env":"prod"}}
+```
+
+At least one of `name`, `description`, or `labels` is required. `name`
+(`display_name` is accepted as an alias and must agree when both are present)
+uses the bounded display-name vocabulary; `description` is bounded and `null`
+or `""` clears it; `labels` is a bounded string map and `null` clears it to
+`{}`; optional `expected_generation` is a positive compare-and-swap fence.
+Malformed payloads are rejected before journaling. Accepted requests answer
+`{accepted, task_id, vm_id, summary, next_refresh_path}` and journal
+`UpdateVmMetadata` with an idempotency key derived from the canonical payload;
+an identical replay of a live/succeeded operation returns the recorded
+operation with `recorded_status`, while a retry after a terminal failure
+retires the key with `:superseded:<operation_id>` and mints a fresh operation
+(disclosed as `retried_after`) instead of replaying `accepted: true`.
+On core-managed nodes CP dispatches the update through generation ≥ 2 desired
+state so Core derives and executes a metadata-only `UpdateVm` without touching
+the VMM, config file, or power state. `POST /v1/vms` accepts `filters.label`
+(`key` or `key=value`) and matches labels in `filters.query`; list/detail
+responses include additive `description` and `labels` fields.
+
+### 3.5.3 Clone-target reclaim (`POST /v1/volumes/reclaim-clone-target`)
 
 Admin-only audited repair for a retained clone target whose `CloneVolume`
 operation terminally failed after a re-dispatch (#990):

@@ -933,7 +933,7 @@ fn migration_idempotency_generation(
 }
 
 /// Translate a legacy `ApplyVmDesiredState` update (generation >= 2) into a
-/// Core compute-only `UpdateVm`.
+/// Core `UpdateVm` (compute and/or operator metadata).
 ///
 /// The target definition is built from the **current** Core definition with
 /// only `compute` replaced from the legacy spec. Every other modeled field
@@ -962,10 +962,27 @@ pub fn adapt_legacy_vm_update(
     if current.id != vm_id {
         return invalid("vm_id", "must match the current Core VM id");
     }
+    let display_name_present = spec.display_name.is_some();
+    let description_present = spec.description.is_some();
+    let labels_present = spec.labels.is_some();
     let converted = convert_create_spec(vm_id.as_str(), spec)?;
-    reject_immutable_update_changes(current, &converted)?;
+    reject_immutable_update_changes(current, &converted, display_name_present)?;
     let mut definition = current.clone();
     definition.compute = converted.compute;
+    // Metadata is tri-state on the legacy wire: omitted fields preserve the
+    // stored value, an explicit description `null` clears it, and an explicit
+    // labels map (including `{}`) replaces the stored map. Compute and metadata
+    // travel together through the existing UpdateVm command; Core acceptance
+    // derives whether execution is metadata-only.
+    if display_name_present {
+        definition.display_name = converted.display_name;
+    }
+    if description_present {
+        definition.description = converted.description;
+    }
+    if labels_present {
+        definition.labels = converted.labels;
+    }
     definition.resource_version = expected_core_version.next()?;
     definition.validate()?;
     build_vm_intent(
@@ -978,8 +995,8 @@ pub fn adapt_legacy_vm_update(
     )
 }
 
-/// Translate a legacy direct `ResizeVm` RPC into the same compute-only Core
-/// `UpdateVm` contract. Absent fields keep the current compute value.
+/// Translate a legacy direct `ResizeVm` RPC into the same Core `UpdateVm`
+/// contract. Absent fields keep the current compute value.
 pub fn adapt_legacy_vm_resize(
     meta: &LegacyRequestMeta,
     node_id: &str,
@@ -1021,17 +1038,23 @@ pub fn adapt_legacy_vm_resize(
 fn reject_immutable_update_changes(
     current: &VmDefinition,
     converted: &VmDefinition,
+    display_name_present: bool,
 ) -> Result<(), ChvError> {
     let reject = |field: &str| {
         invalid::<()>(
             field,
-            "UpdateVm is compute-only; this field is immutable and must use its own operation",
+            "UpdateVm may only change compute or metadata; this field is immutable and must use its own operation",
         )
     };
     if converted.id != current.id {
         return reject("id").map(|_| ());
     }
-    if converted.name != current.name {
+    // The legacy spec's `name` field has historically carried the CP's
+    // operator display name. A B2 spec that carries the additive
+    // `display_name` field renames through metadata while the Core identity
+    // `name` stays immutable; specs without `display_name` retain the
+    // pre-B2 refusal.
+    if converted.name != current.name && !display_name_present {
         return reject("name").map(|_| ());
     }
     if converted.boot != current.boot {
@@ -2156,6 +2179,9 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
         .filter(|path| !path.trim().is_empty());
     let definition = VmDefinition {
         id: VmId::new(vm_id)?,
+        display_name: spec.display_name,
+        description: spec.description.flatten(),
+        labels: spec.labels.unwrap_or_default(),
         name: spec.name,
         boot: BootSpec {
             kernel: spec.kernel_path,
@@ -2528,6 +2554,9 @@ mod tests {
     fn minimal_spec() -> VmSpec {
         VmSpec {
             name: "guest".to_owned(),
+            display_name: None,
+            description: None,
+            labels: None,
             cpus: 2,
             memory_bytes: 1024,
             kernel_path: "/kernel".to_owned(),
@@ -4297,7 +4326,7 @@ mod tests {
             version(1),
         )
         .unwrap();
-        let MutationCommand::UpdateVm { definition } = &first.submission.command else {
+        let MutationCommand::UpdateVm { definition, .. } = &first.submission.command else {
             panic!("expected update command")
         };
         assert_eq!(definition.compute.vcpus, 4);
@@ -4373,7 +4402,7 @@ mod tests {
             version(1),
         )
         .unwrap();
-        let MutationCommand::UpdateVm { definition } = intent.submission.command else {
+        let MutationCommand::UpdateVm { definition, .. } = intent.submission.command else {
             panic!("expected update command")
         };
         assert_eq!(definition.compute.vcpus, 3);

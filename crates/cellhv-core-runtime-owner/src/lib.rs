@@ -871,6 +871,10 @@ mod tests {
             command: MutationCommand::CreateVm {
                 definition: VmDefinition {
                     id: VmId::new(vm).unwrap(),
+
+                    display_name: None,
+                    description: None,
+                    labels: std::collections::BTreeMap::new(),
                     name: vm.into(),
                     boot: BootSpec::new("/kernel").unwrap(),
                     compute: ComputeSpec::new(1, 128).unwrap(),
@@ -1291,6 +1295,10 @@ mod tests {
             command: MutationCommand::CreateVm {
                 definition: VmDefinition {
                     id: VmId::new(vm).unwrap(),
+
+                    display_name: None,
+                    description: None,
+                    labels: std::collections::BTreeMap::new(),
                     name: vm.into(),
                     boot: BootSpec::new("/kernel").unwrap(),
                     compute: ComputeSpec::new(1, 128).unwrap(),

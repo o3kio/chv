@@ -5367,6 +5367,314 @@ async fn test_set_vm_resources_stale_vs_not_found() {
     }
 }
 
+/// #1202: VM metadata patches commit the `vms` projection, the desired-state
+/// generation and the audit outbox atomically, preserve untouched fields,
+/// refuse stale generations without partial writes, and treat delete
+/// tombstones as not found.
+#[tokio::test]
+async fn test_set_vm_metadata_atomic_cas_clear_and_tombstone() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    let vm_id = ResourceId::new("vm-meta-cas").unwrap();
+    repo.upsert_vm(
+        &VmDesiredStateInput {
+            vm_id: vm_id.clone(),
+            node_id: None,
+            display_name: "vm-meta-cas".into(),
+            tenant_id: None,
+            placement_policy: None,
+            desired_generation: Generation::new(5),
+            desired_status: Some("Running".into()),
+            requested_by: Some("tester".into()),
+            updated_by: Some("tester".into()),
+            target_node_id: None,
+            cpu_count: Some(2),
+            memory_bytes: Some(1024),
+            image_ref: Some("img".into()),
+            boot_mode: None,
+            desired_power_state: Some("Running".into()),
+            vsock_enabled: None,
+            requested_unix_ms: 1_000,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    let audit = test_audit_insert("ob-vm-meta", "UpdateVmMetadata", "vm", "vm-meta-cas");
+    let mut labels = std::collections::BTreeMap::new();
+    labels.insert("tier".into(), "web".into());
+    labels.insert("env".into(), "prod".into());
+    repo.set_vm_metadata(
+        &VmMetadataPatchInput {
+            vm_id: vm_id.clone(),
+            display_name: Some("Web Frontend".into()),
+            description: Some(Some("primary node".into())),
+            labels: Some(labels),
+            desired_generation: Generation::new(6),
+            requested_by: Some("u-operator".into()),
+            target_node_id: None,
+            requested_unix_ms: 2_000,
+        },
+        Some(&audit),
+    )
+    .await
+    .unwrap();
+
+    let (name, description, stored_labels): (String, Option<String>, String) = sqlx::query_as(
+        "SELECT display_name, description, labels FROM vms WHERE vm_id = 'vm-meta-cas'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(name, "Web Frontend");
+    assert_eq!(description.as_deref(), Some("primary node"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stored_labels).unwrap(),
+        serde_json::json!({"env": "prod", "tier": "web"})
+    );
+    let (generation, updated_by): (i64, Option<String>) = sqlx::query_as(
+        "SELECT desired_generation, updated_by FROM vm_desired_state WHERE vm_id = 'vm-meta-cas'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(generation, 6);
+    assert_eq!(updated_by.as_deref(), Some("u-operator"));
+    let (outbox_id,): (String,) = sqlx::query_as("SELECT outbox_id FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox_id, "ob-vm-meta");
+
+    // Description-only clear leaves display_name/labels intact.
+    repo.set_vm_metadata(
+        &VmMetadataPatchInput {
+            vm_id: vm_id.clone(),
+            display_name: None,
+            description: Some(None),
+            labels: None,
+            desired_generation: Generation::new(7),
+            requested_by: Some("u-operator".into()),
+            target_node_id: None,
+            requested_unix_ms: 3_000,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let (name, description, stored_labels): (String, Option<String>, String) = sqlx::query_as(
+        "SELECT display_name, description, labels FROM vms WHERE vm_id = 'vm-meta-cas'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(name, "Web Frontend");
+    assert_eq!(description, None);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stored_labels).unwrap(),
+        serde_json::json!({"env": "prod", "tier": "web"})
+    );
+
+    // A stale generation must not partially write the projection.
+    let error = repo
+        .set_vm_metadata(
+            &VmMetadataPatchInput {
+                vm_id: vm_id.clone(),
+                display_name: Some("Stale Write".into()),
+                description: Some(Some("must not land".into())),
+                labels: Some(Default::default()),
+                desired_generation: Generation::new(6),
+                requested_by: Some("u-operator".into()),
+                target_node_id: None,
+                requested_unix_ms: 4_000,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        StoreError::StaleGeneration { entity: "vm", .. }
+    ));
+    let (name, description, stored_labels): (String, Option<String>, String) = sqlx::query_as(
+        "SELECT display_name, description, labels FROM vms WHERE vm_id = 'vm-meta-cas'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        name, "Web Frontend",
+        "stale refusal rolls back display_name"
+    );
+    assert_eq!(description, None, "stale refusal rolls back description");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stored_labels).unwrap(),
+        serde_json::json!({"env": "prod", "tier": "web"}),
+        "stale refusal rolls back labels"
+    );
+    let generation: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM vm_desired_state WHERE vm_id = 'vm-meta-cas'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(generation, 7);
+
+    // Missing VM -> NotFound.
+    let missing = repo
+        .set_vm_metadata(
+            &VmMetadataPatchInput {
+                vm_id: ResourceId::new("vm-meta-missing").unwrap(),
+                display_name: Some("Nope".into()),
+                description: None,
+                labels: None,
+                desired_generation: Generation::new(1),
+                requested_by: None,
+                target_node_id: None,
+                requested_unix_ms: 5_000,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(missing, StoreError::NotFound { entity: "vm", .. }));
+
+    // A succeeded DeleteVm tombstone is not live -> NotFound, no mutation.
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+          requested_by, desired_generation, requested_at, created_at, updated_at) \
+         VALUES ('op-meta-del', 'idem-op-meta-del', 'vm', 'vm-meta-cas', 'DeleteVm', 'Succeeded', \
+                 'tester', 8, strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let tombstoned = repo
+        .set_vm_metadata(
+            &VmMetadataPatchInput {
+                vm_id: vm_id.clone(),
+                display_name: Some("After Delete".into()),
+                description: None,
+                labels: None,
+                desired_generation: Generation::new(9),
+                requested_by: None,
+                target_node_id: None,
+                requested_unix_ms: 6_000,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        tombstoned,
+        StoreError::NotFound { entity: "vm", .. }
+    ));
+    let name: String =
+        sqlx::query_scalar("SELECT display_name FROM vms WHERE vm_id = 'vm-meta-cas'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(name, "Web Frontend");
+}
+
+/// #1202: an agent desired-state fragment re-applied after a rename must not
+/// reset operator display_name/description/labels to the fragment VM ID or
+/// clobber the metadata; the stale-generation refusal also leaves metadata
+/// untouched while a newer fragment still preserves it.
+#[tokio::test]
+async fn test_vm_fragment_reconcile_preserves_operator_metadata() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES ('n-meta', 'h', 'h')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let node_id = NodeId::new("n-meta").unwrap();
+    let fragment = |generation: u64| VmDesiredStateInput {
+        vm_id: ResourceId::new("vm-reconcile-meta").unwrap(),
+        node_id: Some(node_id.clone()),
+        display_name: "vm-reconcile-meta".into(),
+        tenant_id: None,
+        placement_policy: None,
+        desired_generation: Generation::new(generation),
+        desired_status: None,
+        requested_by: Some("agent".into()),
+        updated_by: None,
+        target_node_id: Some(node_id.clone()),
+        cpu_count: Some(2),
+        memory_bytes: Some(2048),
+        image_ref: Some("img".into()),
+        boot_mode: None,
+        desired_power_state: Some("Running".into()),
+        vsock_enabled: None,
+        requested_unix_ms: generation as i64 * 1_000,
+    };
+    repo.upsert_vm(&fragment(1), None).await.unwrap();
+    repo.set_vm_metadata(
+        &VmMetadataPatchInput {
+            vm_id: ResourceId::new("vm-reconcile-meta").unwrap(),
+            display_name: Some("Operator Name".into()),
+            description: Some(Some("operator description".into())),
+            labels: Some(std::collections::BTreeMap::from([(
+                "tier".to_string(),
+                "web".to_string(),
+            )])),
+            desired_generation: Generation::new(2),
+            requested_by: Some("u-operator".into()),
+            target_node_id: None,
+            requested_unix_ms: 2_000,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    // A newer agent fragment re-applies with the fragment id as display_name.
+    repo.upsert_vm(&fragment(3), None).await.unwrap();
+    let row: (String, Option<String>, String, i64) = sqlx::query_as(
+        "SELECT v.display_name, v.description, v.labels, vds.desired_generation \
+         FROM vms v JOIN vm_desired_state vds ON vds.vm_id = v.vm_id \
+         WHERE v.vm_id = 'vm-reconcile-meta'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        row.0, "Operator Name",
+        "fragment must not reset display_name"
+    );
+    assert_eq!(row.1.as_deref(), Some("operator description"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&row.2).unwrap(),
+        serde_json::json!({"tier": "web"})
+    );
+    assert_eq!(row.3, 3);
+
+    // A stale fragment rolls back and preserves both metadata and generation.
+    let stale = repo.upsert_vm(&fragment(2), None).await;
+    assert!(matches!(stale, Err(StoreError::StaleGeneration { .. })));
+    let row: (String, Option<String>, String, i64) = sqlx::query_as(
+        "SELECT v.display_name, v.description, v.labels, vds.desired_generation \
+         FROM vms v JOIN vm_desired_state vds ON vds.vm_id = v.vm_id \
+         WHERE v.vm_id = 'vm-reconcile-meta'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0, "Operator Name");
+    assert_eq!(row.1.as_deref(), Some("operator description"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&row.2).unwrap(),
+        serde_json::json!({"tier": "web"})
+    );
+    assert_eq!(row.3, 3);
+}
+
 /// Fail-closed regression for C4: a row with an undecryptable `enc:`-prefixed
 /// credential MUST surface as `None` (with an error log), not as the ciphertext
 /// literal. The previous fail-soft behavior wrote `enc:hex...` back into
@@ -22429,13 +22737,13 @@ async fn migration_0105_clean_populated_upgrade_preserves_rows_and_enforces_uniq
 
     crate::run_migrations(&pool, None)
         .await
-        .expect("clean populated pre-0105 database must upgrade to 0105");
+        .expect("clean populated pre-0105 database must upgrade through 0106");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        105
+        106
     );
     let indexes: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master \

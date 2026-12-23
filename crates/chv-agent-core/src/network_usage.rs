@@ -116,6 +116,10 @@ mod tests {
     fn definition(vm_id: &str, networks: &[&str]) -> cellhv_core_types::VmDefinition {
         cellhv_core_types::VmDefinition {
             id: cellhv_core_types::VmId::new(vm_id.to_owned()).unwrap(),
+
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
             name: vm_id.to_owned(),
             boot: cellhv_core_types::BootSpec {
                 kernel: "kernel".to_owned(),

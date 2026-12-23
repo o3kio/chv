@@ -66,14 +66,54 @@ pub async fn list_vms(
         match raw_key.to_ascii_lowercase().as_str() {
             "query" => {
                 if let Some(query) = normalize_query_filter(raw_value) {
+                    // #1202: inventory search also matches serialized labels,
+                    // so label keys and values are discoverable from the same
+                    // search box/CLI --name query without a false claim.
                     let predicate = push_contains_filter(
-                        &["v.vm_id", "v.display_name", node_expr],
+                        &["v.vm_id", "v.display_name", node_expr, "v.labels"],
                         &query,
                         &mut bindings,
                     );
                     where_sql.push_str(" AND ");
                     where_sql.push_str(&predicate);
                     applied.insert("query".to_string(), query);
+                }
+            }
+            "label" => {
+                let raw = raw_value.trim();
+                if !raw.is_empty() {
+                    let (key, value) = match raw.split_once('=') {
+                        Some((key, value)) => (key.trim(), Some(value.trim())),
+                        None => (raw, None),
+                    };
+                    if key.is_empty() {
+                        return Err(BffError::BadRequest(
+                            "invalid vm label filter: expected key or key=value".into(),
+                        ));
+                    }
+                    // Validate against the shared label vocabulary so an
+                    // unsafe key can never become a JSON path fragment.
+                    let mut probe = BTreeMap::new();
+                    probe.insert(key.to_string(), value.unwrap_or("").to_string());
+                    if let Err(err) = cellhv_core_types::validate_vm_labels(&probe) {
+                        return Err(BffError::BadRequest(format!(
+                            "invalid vm label filter '{raw}': {err}"
+                        )));
+                    }
+                    let json_path = format!("$.\"{key}\"");
+                    if let Some(value) = value {
+                        bindings.push(json_path);
+                        bindings.push(value.to_string());
+                        where_sql.push_str(
+                            " AND json_extract(v.labels, ?) = ?",
+                        );
+                    } else {
+                        bindings.push(json_path);
+                        where_sql.push_str(
+                            " AND json_extract(v.labels, ?) IS NOT NULL",
+                        );
+                    }
+                    applied.insert("label".to_string(), raw.to_string());
                 }
             }
             "powerstate" | "power_state" => {
@@ -127,7 +167,7 @@ pub async fn list_vms(
             }
             _ => {
                 return Err(BffError::BadRequest(format!(
-                    "unsupported vm filter '{raw_key}': supported filters are query, powerState, health, nodeId"
+                    "unsupported vm filter '{raw_key}': supported filters are query, label, powerState, health, nodeId"
                 )))
             }
         }
@@ -181,6 +221,8 @@ pub async fn list_vms(
         SELECT
             v.vm_id,
             v.display_name AS name,
+            v.description AS description,
+            v.labels AS labels,
             {node_expr} AS node_id,
             -- #368 P3: an agent-reported Failed state always wins over the
             -- desired power state — a terminally-failed create (or any
@@ -263,6 +305,8 @@ pub async fn list_vms(
             json!({
                 "vm_id": r.vm_id,
                 "name": r.name,
+                "description": r.description,
+                "labels": parse_vm_labels(r.labels.as_deref()),
                 "node_id": r.node_id,
                 "power_state": r.power_state,
                 "desired_power_state": r.desired_power_state,
@@ -369,6 +413,8 @@ pub async fn get_vm(
         SELECT
             v.vm_id,
             v.display_name AS name,
+            v.description AS description,
+            v.labels AS labels,
             COALESCE(vos.node_id, vds.target_node_id, v.node_id) AS node_id,
             -- Explicit observed power wins over the desired projection;
             -- legacy health observation and #368 P3 Failed-wins retain
@@ -563,6 +609,8 @@ pub async fn get_vm(
                 "summary": {
                     "vm_id": r.vm_id,
                     "name": r.name,
+                    "description": r.description,
+                    "labels": parse_vm_labels(r.labels.as_deref()),
                     "node_id": r.node_id,
                     "power_state": r.power_state,
                     "desired_power_state": r.desired_power_state,
@@ -2162,6 +2210,344 @@ pub async fn resize_vm(
     })))
 }
 
+/// #1202: parse the stored `vms.labels` JSON object for list/detail JSON.
+/// Missing or malformed legacy values project as an empty map rather than
+/// failing the whole read; the mutation boundary validates before storing.
+fn parse_vm_labels(raw: Option<&str>) -> Value {
+    raw.and_then(|value| serde_json::from_str::<BTreeMap<String, String>>(value).ok())
+        .map(|labels| json!(labels))
+        .unwrap_or_else(|| json!({}))
+}
+
+/// #1202: metadata-only VM mutation (display name / description / labels).
+///
+/// Authorized for operators/admins, owner-gated, validated with the same
+/// bounded rules as Core, journaled as `UpdateVmMetadata` in the shared
+/// operation queue, and audited atomically with the projection write. The
+/// operation is dispatched through the desired-state path so Core-managed
+/// nodes derive/execute it as a Core `UpdateVm` (metadata-only, no VMM
+/// touch); legacy nodes keep truthful desired-state semantics.
+pub async fn update_vm_metadata(
+    crate::auth::BearerToken(claims): crate::auth::BearerToken,
+    State(state): State<AppState>,
+    ticket: AuditTicket,
+    Extension(correlation_id): Extension<Option<String>>,
+    axum::Json(payload): axum::Json<Value>,
+) -> Result<Json<Value>, BffError> {
+    crate::auth::require_operator_or_admin(&claims)?;
+    let vm_id = payload
+        .get("vm_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| BffError::BadRequest("missing vm_id".into()))?
+        .to_string();
+    if vm_id.chars().any(|c| c.is_control()) {
+        return Err(BffError::BadRequest("invalid vm_id format".into()));
+    }
+    ticket.set_resource(Some("vm"), Some(&vm_id));
+
+    let name_value = match (payload.get("name"), payload.get("display_name")) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(BffError::BadRequest(
+                "name and display_name must agree when both are provided".into(),
+            ))
+        }
+        (Some(value), _) | (_, Some(value)) => Some(value),
+        (None, None) => None,
+    };
+    let display_name = match name_value {
+        None => None,
+        Some(Value::String(value)) => {
+            cellhv_core_types::validate_vm_display_name(value)
+                .map_err(|e| BffError::BadRequest(e.to_string()))?;
+            Some(value.clone())
+        }
+        Some(_) => return Err(BffError::BadRequest("name must be a string".into())),
+    };
+
+    let description = match payload.get("description") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(value)) if value.is_empty() => Some(None),
+        Some(Value::String(value)) => {
+            cellhv_core_types::validate_vm_description(value)
+                .map_err(|e| BffError::BadRequest(e.to_string()))?;
+            Some(Some(value.clone()))
+        }
+        Some(_) => {
+            return Err(BffError::BadRequest(
+                "description must be a string or null".into(),
+            ))
+        }
+    };
+
+    let labels = match payload.get("labels") {
+        None => None,
+        Some(Value::Null) => Some(BTreeMap::new()),
+        Some(Value::Object(map)) => {
+            let mut parsed = BTreeMap::new();
+            for (key, value) in map {
+                let value = value.as_str().ok_or_else(|| {
+                    BffError::BadRequest(format!("label value for {key:?} must be a string"))
+                })?;
+                parsed.insert(key.clone(), value.to_string());
+            }
+            cellhv_core_types::validate_vm_labels(&parsed)
+                .map_err(|e| BffError::BadRequest(e.to_string()))?;
+            Some(parsed)
+        }
+        Some(_) => {
+            return Err(BffError::BadRequest(
+                "labels must be an object of string values".into(),
+            ))
+        }
+    };
+
+    if display_name.is_none() && description.is_none() && labels.is_none() {
+        return Err(BffError::BadRequest(
+            "at least one of name, description or labels is required".into(),
+        ));
+    }
+
+    let expected_generation = match payload.get("expected_generation") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let generation = value.as_i64().filter(|g| *g > 0).ok_or_else(|| {
+                BffError::BadRequest("expected_generation must be a positive integer".into())
+            })?;
+            Some(generation)
+        }
+    };
+
+    let mut changed_fields = Vec::new();
+    if display_name.is_some() {
+        changed_fields.push("name");
+    }
+    if description.is_some() {
+        changed_fields.push("description");
+    }
+    if labels.is_some() {
+        changed_fields.push("labels");
+    }
+    let summary = format!(
+        "Updating VM '{vm_id}' metadata ({})",
+        changed_fields.join(", ")
+    );
+
+    // Deterministic argument hash: identical retries replay, distinct edits
+    // create distinct operations (same discipline as resize/delete).
+    let mut hash_value = serde_json::Map::new();
+    hash_value.insert("vm_id".into(), json!(vm_id));
+    if let Some(name) = &display_name {
+        hash_value.insert("display_name".into(), json!(name));
+    }
+    if let Some(description) = &description {
+        hash_value.insert("description".into(), json!(description));
+    }
+    if let Some(labels) = &labels {
+        hash_value.insert("labels".into(), json!(labels));
+    }
+    if let Some(expected) = expected_generation {
+        hash_value.insert("expected_generation".into(), json!(expected));
+    }
+    let fingerprint = cellhv_core_types::canonical_request_fingerprint(&Value::Object(hash_value))
+        .map_err(|e| BffError::Internal(format!("failed to fingerprint metadata update: {e}")))?;
+    let idempotency_key = format!("update-vm-metadata-{fingerprint}");
+
+    let requested_by = claims.sub.clone();
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {}", e)))?;
+
+    require_vm_owner(&mut tx, &vm_id, &claims.sub, claims.role == "admin").await?;
+
+    let retried_after = if let Some(recorded) =
+        crate::handlers::operations::find_recorded_operation(&mut tx, &idempotency_key).await?
+    {
+        if !crate::handlers::operations::is_terminal_failure(&recorded.status) {
+            tracing::info!(
+                %vm_id,
+                operation_id = %recorded.operation_id,
+                status = %recorded.status,
+                "update_vm_metadata: idempotent retry of a recorded update; replaying original outcome"
+            );
+            tx.rollback()
+                .await
+                .map_err(|e| BffError::Internal(format!("failed to roll back replay: {e}")))?;
+            return Ok(Json(json!({
+                "accepted": true,
+                "task_id": recorded.operation_id,
+                "vm_id": vm_id,
+                "recorded_status": recorded.status,
+                "summary": summary,
+                "next_refresh_path": format!("/api/v1/tasks/{}", recorded.operation_id),
+            })));
+        }
+
+        // #970: a terminal failure is not a replayable success. Retire the
+        // deterministic key (the failed row stays as history under a derived
+        // key) so this retry records a fresh UpdateVmMetadata and the
+        // operator is not trapped in `accepted: true` forever.
+        sqlx::query(
+            r#"
+            UPDATE operations
+            SET idempotency_key = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+            WHERE operation_id = ? AND idempotency_key = ?
+            "#,
+        )
+        .bind(format!(
+            "{idempotency_key}:superseded:{}",
+            recorded.operation_id
+        ))
+        .bind(&recorded.operation_id)
+        .bind(&idempotency_key)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            BffError::Internal(format!(
+                "failed to retire terminal metadata operation {}: {e}",
+                recorded.operation_id
+            ))
+        })?;
+        tracing::warn!(
+            %vm_id,
+            operation_id = %recorded.operation_id,
+            status = %recorded.status,
+            "update_vm_metadata: recorded update failed terminally; retiring it and retrying with a fresh operation"
+        );
+        Some(recorded.operation_id)
+    } else {
+        None
+    };
+
+    let current: (Option<i64>, Option<String>) = sqlx::query_as(
+        r#"
+        SELECT vds.desired_generation, n.removed_at
+        FROM live_vms v
+        JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+        LEFT JOIN nodes n ON n.node_id = COALESCE(vds.target_node_id, v.node_id)
+        WHERE v.vm_id = ?
+        "#,
+    )
+    .bind(&vm_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to read vm metadata state: {e}")))?
+    .ok_or_else(|| BffError::NotFound(format!("vm {} not found", vm_id)))?;
+    let current_generation = current.0;
+    if let Some(expected) = expected_generation {
+        if current_generation != Some(expected) {
+            return Err(BffError::Conflict(format!(
+                "stale generation for vm {vm_id}: expected {expected}, current {}",
+                current_generation
+                    .map(|g| g.to_string())
+                    .unwrap_or_else(|| "unknown".into())
+            )));
+        }
+    }
+    if current.1.is_some() {
+        return Err(BffError::ClusterApi {
+            status: 404,
+            code: "NODE_NOT_FOUND".into(),
+            message: format!("node for vm {vm_id} was removed"),
+        });
+    }
+
+    let description_present = description.is_some();
+    let description_value = description.clone().flatten();
+    let labels_present = labels.is_some();
+    let labels_json = labels
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| BffError::Internal(format!("failed to serialize labels: {e}")))?;
+    sqlx::query(
+        r#"
+        UPDATE vms
+        SET display_name = COALESCE(?, display_name),
+            description = CASE WHEN ? THEN ? ELSE description END,
+            labels = CASE WHEN ? THEN ? ELSE labels END,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+        WHERE vm_id = ?
+        "#,
+    )
+    .bind(&display_name)
+    .bind(description_present)
+    .bind(&description_value)
+    .bind(labels_present)
+    .bind(&labels_json)
+    .bind(&vm_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to update vm metadata: {e}")))?;
+
+    let new_generation = crate::handlers::operations::reserve_generation(&mut tx).await?;
+    sqlx::query(
+        r#"
+        UPDATE vm_desired_state
+        SET desired_generation = ?, updated_by = ?,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+        WHERE vm_id = ?
+        "#,
+    )
+    .bind(new_generation)
+    .bind(&requested_by)
+    .bind(&vm_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to update vm desired generation: {e}")))?;
+
+    // A terminal-failure retry always mints a fresh operation id. The
+    // retired row keeps its primary key, so reusing a caller-supplied
+    // correlation id across repeated failures would collide (and a caller
+    // may repeat the same header). A first attempt still honors the header.
+    let operation_id = if retried_after.is_some() {
+        chv_common::gen_resource_id()
+    } else {
+        correlation_id.unwrap_or_else(chv_common::gen_resource_id)
+    };
+    let insert_operation = sqlx::query(
+        r#"
+        INSERT INTO operations (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, requested_by, desired_generation, requested_at, created_at, updated_at)
+        VALUES (?, ?, 'vm', ?, 'UpdateVmMetadata', 'Accepted', ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        "#,
+    )
+    .bind(&operation_id)
+    .bind(&idempotency_key)
+    .bind(&vm_id)
+    .bind(&requested_by)
+    .bind(new_generation)
+    .execute(&mut *tx)
+    .await;
+    if let Err(e) = insert_operation {
+        return Err(crate::handlers::operations::map_operation_insert_error(
+            &mut tx,
+            &idempotency_key,
+            e,
+        )
+        .await);
+    }
+
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
+
+    state.cache.invalidate("vms:").await;
+    state.cache.invalidate("overview").await;
+    let mut response = json!({
+        "accepted": true,
+        "task_id": operation_id,
+        "vm_id": vm_id,
+        "summary": summary,
+        "next_refresh_path": format!("/api/v1/tasks/{}", operation_id),
+    });
+    if let Some(previous) = retried_after {
+        response["retried_after"] = json!(previous);
+    }
+    Ok(Json(response))
+}
+
 /// #1001: the resize response's `summary`, naming only the dimensions the
 /// resolved pair actually moves.
 ///
@@ -2527,6 +2913,8 @@ pub async fn get_vm_console_url(
 struct VmRow {
     vm_id: String,
     name: String,
+    description: Option<String>,
+    labels: Option<String>,
     node_id: Option<String>,
     power_state: String,
     desired_power_state: String,
@@ -2548,6 +2936,8 @@ struct VmRow {
 struct VmSummaryRow {
     vm_id: String,
     name: String,
+    description: Option<String>,
+    labels: Option<String>,
     node_id: Option<String>,
     power_state: String,
     desired_power_state: String,

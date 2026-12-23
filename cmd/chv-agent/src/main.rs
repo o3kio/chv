@@ -4763,6 +4763,10 @@ mod tests {
         };
         VmDefinition {
             id: VmId::new(id).unwrap(),
+
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
             name: format!("{id}-guest"),
             boot: BootSpec::new("/kernel").unwrap(),
             compute: ComputeSpec::new(1, 1024).unwrap(),
@@ -5470,6 +5474,10 @@ mod tests {
         let cache = load_core_native_cache(&config).await;
         let definition = VmDefinition {
             id: VmId::new("vm-1").unwrap(),
+
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
             name: "vm-1-guest".to_string(),
             boot: BootSpec::new("/kernel").unwrap(),
             compute: ComputeSpec::new(1, 1024).unwrap(),

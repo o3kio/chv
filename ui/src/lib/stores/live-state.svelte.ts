@@ -113,6 +113,8 @@ class LiveState {
 		RestartVm: 'vms:',
 		DeleteVm: 'vms:',
 		ResizeVm: 'vms:',
+		UpdateVmMetadata: 'vms:',
+		UpdateVm: 'vms:',
 		MigrateVm: 'vms:',
 		SnapshotVm: 'vms:',
 		CreateSnapshot: 'vms:',
@@ -314,6 +316,8 @@ class LiveState {
 			ip_address: '',
 			mac_address: '',
 			console_type: 'serial',
+			description: item.description ?? null,
+			labels: item.labels ? { ...item.labels } : {},
 		};
 	}
 

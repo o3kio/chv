@@ -245,6 +245,7 @@ fn is_execution_acked_operation(row: &AcceptedOperationRow) -> bool {
             | "SnapshotVm"
             | "StopVm"
             | "ResizeVm"
+            | "UpdateVmMetadata"
             | "PauseVm"
             | "ResumeVm"
             | "AttachNetwork"
@@ -402,7 +403,7 @@ fn core_operation_status_identity(
         "RestoreVolume" => CoreOperationKind::RestoreVolume,
         "RestoreSnapshot" => CoreOperationKind::RestoreSnapshot,
         "SnapshotVm" => CoreOperationKind::SnapshotVm,
-        "ResizeVm" => CoreOperationKind::UpdateVm,
+        "ResizeVm" | "UpdateVmMetadata" => CoreOperationKind::UpdateVm,
         _ => return None,
     };
     let generation = row
@@ -4750,7 +4751,7 @@ impl Orchestrator {
             // generation) — the agent's shim routes it through the Core
             // requeue primitive when the journal holds a terminally failed
             // create, and acks idempotently when it has converged.
-            "create" | "CreateVm" | "ResizeVm" | "RecreateVm" => {
+            "create" | "CreateVm" | "ResizeVm" | "UpdateVmMetadata" | "RecreateVm" => {
                 // Desired-state path: build full agent spec and dispatch ApplyVmDesiredState
                 let vm_spec_json = self.build_agent_vm_spec(&row.resource_id).await?;
                 client
@@ -9045,6 +9046,8 @@ impl Orchestrator {
             r#"
             SELECT
                 v.display_name,
+                v.description,
+                v.labels,
                 vds.cpu_count,
                 vds.memory_bytes,
                 vds.image_ref,
@@ -9584,8 +9587,24 @@ impl Orchestrator {
             );
         }
 
+        let labels: std::collections::BTreeMap<String, String> = match vm_row.labels.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                serde_json::from_str(raw).map_err(|e| ChvError::Internal {
+                    reason: format!("failed to parse vm labels for {vm_id}: {e}"),
+                })?
+            }
+            _ => std::collections::BTreeMap::new(),
+        };
         let spec = AgentVmSpec {
-            name: vm_row.display_name.unwrap_or_else(|| vm_id.to_string()),
+            name: vm_row
+                .display_name
+                .clone()
+                .unwrap_or_else(|| vm_id.to_string()),
+            display_name: Some(vm_row.display_name.unwrap_or_else(|| vm_id.to_string())),
+            // Presence of `description` is tri-state: explicit null clears the
+            // stored Core description while an absent key preserves it.
+            description: Some(vm_row.description),
+            labels: Some(labels),
             cpus: vm_row.cpu_count.unwrap_or(1) as u32,
             memory_bytes: vm_row.memory_bytes.unwrap_or(512 * 1024 * 1024) as u64,
             kernel_path,
@@ -9784,6 +9803,8 @@ struct FailedCreateRedriveRow {
 #[derive(sqlx::FromRow)]
 struct VmDesiredStateRow {
     display_name: Option<String>,
+    description: Option<String>,
+    labels: Option<String>,
     cpu_count: Option<i32>,
     memory_bytes: Option<i64>,
     image_ref: Option<String>,
@@ -9870,6 +9891,12 @@ struct NetworkNicConfig {
 #[derive(serde::Serialize)]
 struct AgentVmSpec {
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    labels: Option<std::collections::BTreeMap<String, String>>,
     cpus: u32,
     memory_bytes: u64,
     kernel_path: String,
@@ -11863,6 +11890,75 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #1202: `UpdateVmMetadata` dispatches through the generation >= 2
+    /// desired-state path with the operator metadata in the agent spec,
+    /// waits for the Core `UpdateVm` journal outcome, and (unlike compute
+    /// resize) does not require a schedulable node.
+    #[tokio::test]
+    async fn update_vm_metadata_dispatches_metadata_without_schedulable_node() {
+        let pool = create_test_pool().await;
+        let node = "node-meta-dispatch";
+        let vm = "vm-meta-dispatch";
+        let op = "op-meta-dispatch";
+        seed_node(&pool, node).await;
+        seed_vm(&pool, vm, node).await;
+        sqlx::query(
+            "UPDATE vms SET display_name = 'Web Frontend', description = 'primary node', \
+             labels = '{\"tier\":\"web\"}' WHERE vm_id = ?",
+        )
+        .bind(vm)
+        .execute(&pool)
+        .await
+        .expect("seed metadata projection");
+        sqlx::query("UPDATE vm_desired_state SET desired_generation = 2 WHERE vm_id = ?")
+            .bind(vm)
+            .execute(&pool)
+            .await
+            .expect("seed desired generation");
+        seed_lifecycle_op(&pool, op, "UpdateVmMetadata", vm, 2, "Accepted").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let reconcile = MockReconcileAgent::default();
+        {
+            let socket = pattern.replace("{node_id}", node);
+            let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+            let service =
+                proto::reconcile_service_server::ReconcileServiceServer::new(reconcile.clone());
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(service)
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("metadata dispatch tick");
+
+        let applies = reconcile.vm_applies.lock().unwrap().clone();
+        assert_eq!(applies.len(), 1, "one desired-state dispatch: {applies:?}");
+        assert_eq!(applies[0].vm_id, vm);
+        let spec: serde_json::Value =
+            serde_json::from_slice(&applies[0].fragment.as_ref().unwrap().spec_json)
+                .expect("agent spec JSON");
+        assert_eq!(spec["display_name"], "Web Frontend");
+        assert_eq!(spec["description"], "primary node");
+        assert_eq!(spec["labels"], serde_json::json!({"tier": "web"}));
+
+        let (state, error_code, _, retry_count, _, completed_at) = op_row(&pool, op).await;
+        assert_eq!(state, "Succeeded");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert!(completed_at.is_some());
     }
 
     /// #1079 boundary: only the core-managed, executor-backed StopVm joins
@@ -25188,6 +25284,13 @@ mod tests {
         assert_eq!(kind, proto::CoreOperationKind::UpdateVm);
         assert_eq!(subject, "vm-2");
         assert_eq!(generation, 3);
+
+        let metadata = claimed_lifecycle_row("op-id", "UpdateVmMetadata", "vm-2", 4);
+        let (kind, subject, generation) =
+            core_operation_status_identity(&metadata).expect("vm metadata identity is buildable");
+        assert_eq!(kind, proto::CoreOperationKind::UpdateVm);
+        assert_eq!(subject, "vm-2");
+        assert_eq!(generation, 4);
 
         let restore = claimed_lifecycle_row("op-id", "RestoreVolume", "vol-restore-id", 6);
         let (kind, subject, generation) =

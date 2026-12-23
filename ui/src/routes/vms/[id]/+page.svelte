@@ -172,9 +172,11 @@
 			hint="Return to Instances and refresh the list."
 		/>
 	{:else}
-		<VmDetailHeader
+		<VmDetailHeader vmId={detail.summary.vm_id}
 			title={detail.summary.name || 'Not available'}
 			eyebrow={`Instance ID ${detail.summary.vm_id}`}
+			description={detail.summary.description} labels={detail.summary.labels}
+			desiredGeneration={detail.summary.desired_generation} canEditMetadata={roleResolved && (role === 'operator' || role === 'admin')}
 			statusLabel={powerDisplay.label}
 			statusValue={powerDisplay.value}
 			statusSource={powerDisplay.source}

@@ -1525,17 +1525,26 @@ async fn vm_list_filters_row() {
     assert_eq!(items[0]["vm_id"], "vm-1");
 }
 
-/// `--label` is surfaced as an explicit local usage error rather than an
-/// invented BFF filter key (the BFF VM list contract has no label filter).
+/// `chvctl vm list --label` (#1202) maps to the BFF `filters.label` key now
+/// that VM labels are a supported list/detail field. The filter matches the
+/// persisted label set server-side.
 #[tokio::test]
-async fn vm_list_label_filter_rejected_locally_row() {
+async fn vm_list_label_filter_row() {
     let h = Harness::start().await;
     h.seed_node().await;
     h.seed_vm("vm-1").await;
+    h.seed_vm_desired_state("vm-1").await;
+    h.seed_vm("vm-2").await;
+    h.seed_vm_desired_state("vm-2").await;
+    sqlx::query("UPDATE vms SET labels = ? WHERE vm_id = 'vm-1'")
+        .bind(r#"{"tier":"web","env":"prod"}"#)
+        .execute(&h.pool)
+        .await
+        .expect("seed vm labels");
     let token = h.seed_jwt_as("operator").await;
     let client = h.client(Some(token));
 
-    let err = vm::execute(
+    vm::execute(
         &client,
         vm::VmCommands::List {
             state: None,
@@ -1546,16 +1555,146 @@ async fn vm_list_label_filter_rejected_locally_row() {
         &OutputFormat::Json,
     )
     .await
-    .expect_err("--label must be rejected locally");
+    .expect("chvctl vm list --label against POST /v1/vms");
+
+    let requests = h.vm_list_requests();
+    assert_eq!(requests.len(), 1, "one list request: {requests:?}");
+    assert_eq!(
+        requests[0]["filters"],
+        serde_json::json!({ "label": "tier=web" }),
+        "the CLI sends the BFF label filter key"
+    );
+    let filtered = client
+        .post(
+            "/v1/vms",
+            &serde_json::json!({ "filters": { "label": "tier=web" } }),
+        )
+        .await
+        .expect("label filter query through the harness server");
+    let items = filtered["items"].as_array().expect("vm list items");
+    assert_eq!(items.len(), 1, "only the labeled VM matches: {items:?}");
+    assert_eq!(items[0]["vm_id"], "vm-1");
+    assert_eq!(
+        items[0]["labels"],
+        serde_json::json!({"tier": "web", "env": "prod"})
+    );
+    assert!(items[0].get("description").is_some());
+}
+
+/// `chvctl vm set` (#1202) sends the validated metadata route body, persists
+/// display name/description/labels through the BFF, journaling an
+/// `UpdateVmMetadata` operation with a bumped desired generation and real
+/// expected-generation CAS. Malformed labels are rejected locally with zero
+/// requests.
+#[tokio::test]
+async fn vm_set_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    h.seed_vm_desired_state("vm-1").await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute(
+        &client,
+        vm::VmCommands::Set {
+            vm_id: "vm-1".to_string(),
+            name: Some("Web Frontend".to_string()),
+            description: Some("primary node".to_string()),
+            clear_description: false,
+            labels: vec!["tier=web".to_string(), "env=prod".to_string()],
+            clear_labels: false,
+            expected_generation: Some(1),
+            wait: false,
+            timeout: 900,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm set against POST /v1/vms/metadata");
+
+    let requests = h.recorded_requests();
+    let (_, path, body) = requests
+        .iter()
+        .find(|(method, path, _)| method == "POST" && path == "/v1/vms/metadata")
+        .expect("metadata request recorded");
+    assert_eq!(path, "/v1/vms/metadata");
+    assert_eq!(
+        body,
+        &serde_json::json!({
+            "vm_id": "vm-1",
+            "name": "Web Frontend",
+            "description": "primary node",
+            "labels": { "env": "prod", "tier": "web" },
+            "expected_generation": 1
+        })
+    );
+
+    let row: (String, Option<String>, String) =
+        sqlx::query_as("SELECT display_name, description, labels FROM vms WHERE vm_id = 'vm-1'")
+            .fetch_one(&h.pool)
+            .await
+            .expect("read vm metadata projection");
+    assert_eq!(row.0, "Web Frontend");
+    assert_eq!(row.1.as_deref(), Some("primary node"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&row.2).unwrap(),
+        serde_json::json!({"env": "prod", "tier": "web"})
+    );
+    let generation: i64 =
+        sqlx::query_scalar("SELECT desired_generation FROM vm_desired_state WHERE vm_id = 'vm-1'")
+            .fetch_one(&h.pool)
+            .await
+            .expect("read generation");
+    assert!(
+        generation > 1,
+        "metadata CAS advances the desired generation"
+    );
+    let op: (String, i64) = sqlx::query_as(
+        "SELECT operation_type, desired_generation FROM operations WHERE resource_id = 'vm-1' AND operation_type = 'UpdateVmMetadata'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .expect("metadata operation journaled");
+    assert_eq!(op.0, "UpdateVmMetadata");
+    assert_eq!(op.1, generation);
+
+    // Detail/list reads expose description + labels.
+    let detail = client
+        .post("/v1/vms/get", &serde_json::json!({ "vm_id": "vm-1" }))
+        .await
+        .expect("vm get");
+    assert_eq!(detail["summary"]["name"], "Web Frontend");
+    assert_eq!(detail["summary"]["description"], "primary node");
+    assert_eq!(
+        detail["summary"]["labels"],
+        serde_json::json!({"env": "prod", "tier": "web"})
+    );
+
+    let before = h.request_count();
+    let err = vm::execute(
+        &client,
+        vm::VmCommands::Set {
+            vm_id: "vm-1".to_string(),
+            name: None,
+            description: None,
+            clear_description: false,
+            labels: vec!["malformed".to_string()],
+            clear_labels: false,
+            expected_generation: None,
+            wait: false,
+            timeout: 900,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect_err("malformed label rejected locally");
     assert!(matches!(err, CliError::Usage(_)), "{err:?}");
-    let message = err.to_string();
-    assert!(message.contains("--label"), "{message}");
-    for filter in ["query", "powerState", "health", "nodeId"] {
-        assert!(
-            message.contains(filter),
-            "the rejection must name the accepted BFF filter {filter}: {message}"
-        );
-    }
+    assert_eq!(
+        h.request_count(),
+        before,
+        "local validation must not send a request"
+    );
 }
 
 #[derive(Clone, Copy, Debug)]

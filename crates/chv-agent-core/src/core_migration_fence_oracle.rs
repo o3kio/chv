@@ -124,6 +124,10 @@ mod tests {
             command: MutationCommand::CreateVm {
                 definition: VmDefinition {
                     id,
+
+                    display_name: None,
+                    description: None,
+                    labels: std::collections::BTreeMap::new(),
                     name: vm_id.to_owned(),
                     boot: BootSpec::new("/kernel").unwrap(),
                     compute: ComputeSpec::new(1, 128).unwrap(),

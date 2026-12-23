@@ -205,6 +205,23 @@ describe('unified search index', () => {
 		expect(localStorage.getItem('chv-recent-searches')).toBeNull();
 	});
 
+	it('indexes VM labels for palette search without indexing prose descriptions', () => {
+		buildSearchIndex({
+			nodes,
+			vms: [
+				{
+					...vms[0],
+					labels: { env: 'prod', tier: 'web' },
+					description: 'prose-secret-only'
+				}
+			]
+		});
+		expect(search('env=prod')[0]?.item).toMatchObject({ type: 'vm', id: 'vm-1' });
+		expect(search('prod')[0]?.item).toMatchObject({ type: 'vm', id: 'vm-1' });
+		expect(search('tier')[0]?.item).toMatchObject({ type: 'vm', id: 'vm-1' });
+		expect(search('prose-secret-only')).toEqual([]);
+	});
+
 	it('persists only minimal validated recent metadata and drops sensitive fields', () => {
 		buildSearchIndex({ nodes, vms, includeActions: true });
 		setSearchCoverage({

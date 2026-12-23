@@ -45,6 +45,10 @@ fn version(value: u64) -> ResourceVersion {
 fn migration_definition(vm_id: &str) -> VmDefinition {
     VmDefinition {
         id: VmId::new(vm_id).unwrap(),
+
+        display_name: None,
+        description: None,
+        labels: std::collections::BTreeMap::new(),
         name: format!("{vm_id}-guest"),
         boot: BootSpec::new("/kernel").unwrap(),
         compute: ComputeSpec::new(2, 1024).unwrap(),
@@ -201,6 +205,7 @@ fn entry(
         error: None,
         request_metadata: None,
         recovery_assessment: None,
+        update_vm_effect: None,
     }
 }
 

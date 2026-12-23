@@ -37,7 +37,9 @@ function vmResponse(desired_generation?: number) {
 			recent_tasks: [],
 			attached_volumes: [],
 			attached_nics: [],
-			snapshot_count: 1
+			snapshot_count: 1,
+			description: null as string | null,
+			labels: {} as Record<string, string>
 		}
 	};
 }
@@ -72,6 +74,29 @@ describe('vm detail page load generation exposure', () => {
 		expect(result.detail.configuration).toContainEqual({
 			label: 'Desired generation',
 			value: '7'
+		});
+	});
+
+	it('carries description and labels into the detail model and configuration', async () => {
+		const response = vmResponse(7);
+		response.summary.description = 'Primary web frontend';
+		response.summary.labels = { env: 'prod', tier: 'web' };
+		vi.mocked(getVm).mockResolvedValue(response as any);
+
+		const result = (await load({
+			params: { id: 'vm-1' },
+			url: createUrl('summary')
+		} as Parameters<typeof load>[0])) as any;
+
+		expect(result.detail.summary.description).toBe('Primary web frontend');
+		expect(result.detail.summary.labels).toEqual({ env: 'prod', tier: 'web' });
+		expect(result.detail.configuration).toContainEqual({
+			label: 'Description',
+			value: 'Primary web frontend'
+		});
+		expect(result.detail.configuration).toContainEqual({
+			label: 'Labels',
+			value: 'env=prod, tier=web'
 		});
 	});
 

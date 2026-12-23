@@ -152,6 +152,7 @@ export const ACTION_LABELS = {
 	restartInstance: 'Restart instance',
 	migrateInstance: 'Migrate instance',
 	deleteInstance: 'Delete instance',
+	updateInstanceMetadata: 'Update instance metadata',
 	createVolume: 'Create volume',
 	createNetwork: 'Create network',
 	importImage: 'Import image',

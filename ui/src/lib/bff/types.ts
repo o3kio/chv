@@ -228,6 +228,9 @@ export type VmListItem = {
 	nic_count: number;
 	last_task: string;
 	alerts?: number;
+	/** #1202: operator metadata projected from Core/CP. */
+	description?: string | null;
+	labels?: Record<string, string>;
 };
 
 export type ListVmsResponse = {
@@ -293,6 +296,9 @@ export type VmSummary = {
 	attached_volumes?: AttachedVolume[];
 	attached_nics?: AttachedNic[];
 	snapshot_count?: number;
+	/** #1202: operator metadata projected from Core/CP. */
+	description?: string | null;
+	labels?: Record<string, string>;
 };
 
 export type GetVmResponse = {
@@ -900,6 +906,24 @@ export type ResizeVmResponse = {
 	task_id: string;
 	vm_id: string;
 	summary: string;
+};
+
+export type UpdateVmMetadataRequest = {
+	vm_id: string;
+	name?: string;
+	description?: string | null;
+	labels?: Record<string, string> | null;
+	expected_generation?: number;
+};
+
+export type UpdateVmMetadataResponse = {
+	accepted: boolean;
+	task_id: string;
+	vm_id: string;
+	summary: string;
+	next_refresh_path?: string;
+	recorded_status?: string | null;
+	retried_after?: string;
 };
 
 export type DeleteImageRequest = {

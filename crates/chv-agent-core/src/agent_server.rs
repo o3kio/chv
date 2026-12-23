@@ -2144,8 +2144,8 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
             let vm_id = cellhv_core_types::VmId::new(inner.vm_id.clone())
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
             if generation != 1 {
-                // Generations >= 2 are compute-only definition updates
-                // (resize). They route through the same durable UpdateVm
+                // Generations >= 2 are definition updates (compute resize
+                // and/or operator metadata). They route through the same durable UpdateVm
                 // contract as the native API: immutable legacy fields are
                 // rejected before Core accepts anything, and the ack waits
                 // for the executor's terminal journal state rather than
@@ -3651,6 +3651,7 @@ async fn try_replay_core_update_ack(
         .ok_or_else(|| Status::internal("journaled request is not a canonical envelope"))?;
     let cellhv_core_operations::MutationCommand::UpdateVm {
         definition: journaled,
+        ..
     } = envelope.command
     else {
         return Err(Status::internal(
@@ -21464,7 +21465,7 @@ mod tests {
         // and the P7-4 shared-storage migration/cancel lanes.
         MigrateVm => ("migrate_vm", "5", "grpc-lifecycle", CoreRouted, "core-routed in core-managed for shared-storage memory migration (P7-4); destination ACK waits for durable receiver_ready_at, replays the durable URL, and fails closed on refused/rolled-back/NeedsAttention records; missing authority/unknown mode fail closed, explicit legacy mode retained", "core_managed_migrate_vm_routes_source_and_destination_to_core"),
         CancelMigration => ("cancel_migration", "9", "grpc-migration-control", CoreRouted, "core-routed in core-managed as journaled cancellation control (P7-4); not_tracked for absent/terminal targets, bounded stop-confirmed cancelled only pre-send, UNAVAILABLE post-boundary/timeout without false confirmation; never signals the legacy task registry; missing authority fails closed, explicit legacy mode retained", "core_managed_cancel_migration_journals_control_without_legacy_registry"),
-        ApplyVmDesiredState => ("apply_vm_desired_state", "baseline/7", "grpc-reconcile", CoreRouted, "core-routed in core-managed: generation 1 is baseline VM create, generation ≥ 2 is Row 7 compute-only UpdateVm; legacy implementation retained", CORE_ROUTED_EVIDENCE),
+        ApplyVmDesiredState => ("apply_vm_desired_state", "baseline/7", "grpc-reconcile", CoreRouted, "core-routed in core-managed: generation 1 is baseline VM create, generation ≥ 2 is Row 7 UpdateVm (compute and/or operator metadata); legacy implementation retained", CORE_ROUTED_EVIDENCE),
         CreateVm => ("create_vm", "baseline", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
         CreateVolume => ("create_volume", "1", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
         DeleteVolume => ("delete_volume", "2", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
@@ -22511,6 +22512,10 @@ mod tests {
                 command: cellhv_core_operations::MutationCommand::CreateVm {
                     definition: cellhv_core_types::VmDefinition {
                         id: vm_id.clone(),
+
+                        display_name: None,
+                        description: None,
+                        labels: std::collections::BTreeMap::new(),
                         name: "vm-resolve-subject".to_owned(),
                         boot: cellhv_core_types::BootSpec::new("/kernel").unwrap(),
                         compute: cellhv_core_types::ComputeSpec::new(2, 1024).unwrap(),
@@ -22699,6 +22704,10 @@ mod tests {
                 command: cellhv_core_operations::MutationCommand::CreateVm {
                     definition: cellhv_core_types::VmDefinition {
                         id: vm_id.clone(),
+
+                        display_name: None,
+                        description: None,
+                        labels: std::collections::BTreeMap::new(),
                         name: "vm-e04-snapshot".to_owned(),
                         boot: cellhv_core_types::BootSpec::new("/kernel").unwrap(),
                         compute: cellhv_core_types::ComputeSpec::new(2, 1024).unwrap(),
@@ -22909,6 +22918,10 @@ mod tests {
                 command: cellhv_core_operations::MutationCommand::CreateVm {
                     definition: cellhv_core_types::VmDefinition {
                         id,
+
+                        display_name: None,
+                        description: None,
+                        labels: std::collections::BTreeMap::new(),
                         name: vm_id.to_owned(),
                         boot: cellhv_core_types::BootSpec::new("/kernel").unwrap(),
                         compute: cellhv_core_types::ComputeSpec::new(2, 1024).unwrap(),
@@ -23827,6 +23840,10 @@ mod tests {
                 command: cellhv_core_operations::MutationCommand::CreateVm {
                     definition: cellhv_core_types::VmDefinition {
                         id: vm_id.clone(),
+
+                        display_name: None,
+                        description: None,
+                        labels: std::collections::BTreeMap::new(),
                         name: format!("vm-{vm_id_text}"),
                         boot: cellhv_core_types::BootSpec::new("/kernel").unwrap(),
                         compute: cellhv_core_types::ComputeSpec::new(2, 1024).unwrap(),
@@ -24210,6 +24227,10 @@ mod tests {
                     cellhv_core_operations::MutationCommand::UpdateVm {
                         definition: cellhv_core_types::VmDefinition {
                             id: vm_id,
+
+                            display_name: None,
+                            description: None,
+                            labels: std::collections::BTreeMap::new(),
                             name: "vm-update-status".to_owned(),
                             boot: cellhv_core_types::BootSpec::new("/kernel").unwrap(),
                             compute: cellhv_core_types::ComputeSpec::new(2, 1024).unwrap(),
@@ -26301,6 +26322,7 @@ mod tests {
                 legacy_generation: Some(1),
             }),
             recovery_assessment: None,
+            update_vm_effect: None,
         }
     }
 
@@ -26432,6 +26454,10 @@ mod tests {
         let (_server, authority, _dir, _join) = shim_server().await;
         let definition = |vm_id: &str| cellhv_core_types::VmDefinition {
             id: cellhv_core_types::VmId::new(vm_id).unwrap(),
+
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
             name: vm_id.to_owned(),
             boot: cellhv_core_types::BootSpec::new("/kernel").unwrap(),
             compute: cellhv_core_types::ComputeSpec::new(2, 1024).unwrap(),
@@ -26991,7 +27017,7 @@ mod tests {
     }
 
     /// A generation-2 desired-state dispatch (resize carries the next
-    /// generation) routes through the Core compute-only `UpdateVm` contract:
+    /// generation) routes through the Core `UpdateVm` contract:
     /// the journaled target is accepted, the ack waits for the executor's
     /// terminal state, the retry replays identically, and the status surface
     /// observes the same identity.
@@ -27375,7 +27401,7 @@ mod tests {
     }
 
     /// Direct `resize_vm` in core-managed mode routes through the same
-    /// compute-only `UpdateVm` contract and waits for the executor's terminal
+    /// `UpdateVm` contract and waits for the executor's terminal
     /// journal outcome rather than acking success at accept time.
     #[tokio::test]
     async fn core_managed_direct_resize_routes_through_core_update() {

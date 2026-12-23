@@ -117,10 +117,13 @@ operation, idempotency mapping, and `operation.accepted` event.
 - Create requires expected version 1, definition version 1, and unknown
   observed power state.
 - Update requires definition version `expected + 1`, preserves observed power
-  state, cannot change requested power state, and is compute-only (identity,
+  state, cannot change requested power state, and mutates only `compute` plus
+  optional operator metadata (`display_name`, `description`, `labels`; identity,
   boot, attachment topology, cloud-init, hypervisor tuning, and vsock changes
   are refused; attachment topology changes use the dedicated attach/detach
-  commands).
+  commands). Acceptance journals `metadata_only` for every compute-unchanged
+  update (metadata changed or complete no-op) and `compute_changed` only when
+  compute differs, outside `operation.request`.
 - Start, stop, pause, and resume change only requested power state (start and
   resume set `running`, stop sets `stopped`, pause sets `paused`) and advance
   the resource version. Reboot sets requested state to running while reserving
