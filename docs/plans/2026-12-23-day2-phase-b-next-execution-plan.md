@@ -21,7 +21,7 @@ resize). C1b CLI verbs are deferred until their B1/B3 API dependencies are on
 
 | Track | Work package | Issue | Branch / worktree | Mode |
 |---|---|---|---|---|
-| T0 | B1 step 1 stabilization and review fixes | #1201 (PR #1224) | `feat/day2-b1-network-attachments` / `/root/chv-b1` | Fix existing branch, update PR #1224 |
+| T0 | B1 step 1 stabilization and review corrections | #1201 (PR #1224) | `feat/day2-b1-network-attachments` / `/root/chv-b1` | Correct existing branch, update PR #1224 |
 | T1a | B2 VM metadata (rename, description, labels) | #1202 (#1050 row 7) | `feat/day2-b2-vm-metadata` / `/root/chv-next-b2` | Fresh worktree from `origin/main` |
 | T1b | B3 step 1 offline attached-disk resize | #1203 (#1050 row 16) | `feat/day2-b3-offline-attached-resize` / `/root/chv-next-b3` | Fresh worktree from `origin/main` |
 | T1c | C1b CLI NIC and `vm disk resize` verbs | #1205 | deferred | Only after B1 (#1224) and B3 merge |
@@ -122,19 +122,29 @@ reload through existing A1/task refresh.
   alongside existing compute-only changes, rejecting all other immutable field
   changes. Preserve CAS through `resource_version`/`expected_generation` and
   ensure metadata changes are journaled as `UpdateVm` operations.
-- **Executor/runtime:** metadata changes never call Cloud Hypervisor or change
-  `vm-config.json` runtime topology; if compute is unchanged, converge without
-  a VMM operation. Keep compute resize behavior unchanged for stopped/running
-  VMs and preserve existing UpdateVm tests. Add unit/integration tests proving
-  metadata-only updates do not invoke the VMM/runtime adapter.
+- **Executor/runtime:** add an explicit metadata-only execution path. Compare
+  the journaled definition's compute against the prior/current definition; when
+  compute is unchanged and only metadata changed, converge `UpdateVm` without
+  calling `adapter.update_vm_compute`, without reading Cloud Hypervisor
+  `vm.info`, and without writing/removing `vm-config.json` or tearing down a
+  VMM (`core_runtime.rs` currently calls `update_vm_compute` unconditionally).
+  Keep compute resize behavior unchanged for stopped/running VMs and preserve
+  existing UpdateVm tests. Add unit/integration tests proving metadata-only
+  updates never invoke the VMM/runtime adapter or config write path.
 - **CP:** add an additive CP migration `0106_vm_metadata.sql` adding
   description/labels storage to `vms` and recreating the `live_vms` view per the
   frozen-column-list rule; pin the migration hash. Extend the CP desired-state
   repository/lifecycle mutation path and additive proto contract as needed so
   metadata updates are authorized, journaled and durably reflected in the CP
   projection (`vms.display_name`, description, labels) with audit and retry
-  semantics consistent with existing VM mutations. Do not create a CP-only
-  authority effect on core-managed nodes; keep legacy behavior truthful.
+  semantics consistent with existing VM mutations. Scope the agent fragment
+  reconciliation path (`reconcile.rs` / `UPSERT_VM_SQL` in `desired_state.rs`)
+  so a later `apply_vm_desired_state` fragment does not reset operator
+  `display_name` to the fragment VM ID or clobber description/labels; preserve
+  metadata through the fragment contract or an explicit coalesce, and add a
+  regression test that agent reconciliation after rename keeps metadata. Do not
+  create a CP-only authority effect on core-managed nodes; keep legacy behavior
+  truthful.
 - **BFF:** add the metadata mutation route (consistent with existing
   `/v1/vms/...` POST style) with operator/admin authz, VM ownership check,
   payload validation (name charset matching display-name rules; description and
@@ -175,27 +185,42 @@ grows the volume and the VM sees the new capacity at its next boot. Online
 resize and non-local/raw or detached-only regressions remain unchanged.
 
 **Design contract:**
-- **Core authority:** keep `ResizeVolume` growth-only, positive bounded size,
-  local backend class and raw qualification unchanged. Widen validation and
-  executor admission only to accept an attached volume when durable evidence
-  proves the attached VM is Stopped in both desired and observed state; fail
-  closed with typed refusal when the VM is missing, running, paused, transition-
-  ing, or state is ambiguous/unobserved. Preserve CAS/generation checks,
-  idempotency replay, owner/volume-kind provenance and existing detached tests.
+- **Core authority and serialization:** keep `ResizeVolume` growth-only,
+  positive bounded size, local backend class and raw qualification unchanged.
+  Widen validation and executor admission only to accept an attached volume
+  when durable evidence proves the attached VM is Stopped in both desired and
+  observed state; fail closed with typed refusal when the VM is missing,
+  running, paused, transitioning, or state is ambiguous/unobserved. Preserve
+  CAS/generation checks, idempotency replay, owner/volume-kind provenance and
+  existing detached tests. Serialize stopped-attached resize against `StartVm`:
+  today `ResizeVolume::lock_subjects()` returns only the volume subject while
+  `StartVm` uses the VM subject. Carry the durable `attached_vm_id` explicitly
+  in the resize command/request (optional/additive, validated against durable
+  attachment evidence) and include `OperationSubject::Vm(attached_vm_id)` in
+  `lock_subjects()` for attached resize, so runtime execution cannot race a
+  start; reject mismatched or supplied-without-attachment VM IDs fail-closed.
 - **CP/BFF admission:** relax the exact detached-only refusal in
   `crates/chv-webui-bff/src/handlers/volumes.rs` /
   `crates/chv-controlplane-service/src/bff_mutations.rs` / `lifecycle.rs` /
-  `orchestrator.rs` only for the proven-stopped attached case, with race-safe
-  checks so a VM start cannot interleave silently. Keep legacy behavior
-  unchanged and do not create a second authority path. Preserve truthful typed
-  errors elsewhere. Do not add a CP migration unless evidence requires it; if
-  needed, follow §1 migration reservation and stop to update plan first.
-- **Runtime/stord:** after provider/generation checks, allow stord volume
-  resize when attachment evidence belongs to a stopped VM; still refuse any
-  active attachment handle/session or running VM, never hot-plug or call
-  `vm.resize-disk` in step 1. Ensure retry/recovery after stord success remains
-  idempotent and does not corrupt the VM/volume projection. Add runtime/executor
-  unit tests covering stopped attached success, running/paused refusal, and
+  `orchestrator.rs` only for the proven-stopped attached case, passing durable
+  attachment evidence into the journaled command; retain the Core VM-subject
+  lock as the race fence. Keep legacy behavior unchanged and do not create a
+  second authority path. Preserve truthful typed errors elsewhere. Do not add a
+  CP migration unless evidence requires it; if needed, follow §1 migration
+  reservation and stop to update plan first.
+- **Runtime/stord and oracles:** after provider/generation checks, allow stord
+  volume resize when attachment evidence belongs to a stopped VM. Do not loosen
+  the shared `VolumeInUseOracle::any_attachment` used by delete/snapshot gates
+  (`core_runtime.rs`, `chv-agent-core/src/resources.rs`); add a distinct
+  per-purpose predicate/result that exposes attachment ownership/power-state
+  evidence for resize while `any_attachment` remains fail-closed for
+  destructive gates. The in-memory side-effect check at `core_runtime.rs` must
+  distinguish an active/resident attachment handle from a stopped VM projection
+  and still refuse active handles/sessions or running/paused VMs. Never hot-plug
+  or call `vm.resize-disk` in step 1. Ensure retry/recovery after stord success
+  remains idempotent and does not corrupt the VM/volume projection. Add
+  runtime/executor unit tests covering stopped attached success, running/paused
+  and active-handle refusal, delete/snapshot `any_attachment` regression, and
   failure/retry behavior.
 - **UI:** enable Resize in Hardware → Disks for attached local raw volumes of
   stopped VMs according to backend capability, show the truthful disabled
@@ -234,8 +259,8 @@ For each implementation branch:
      targeted tests, `cargo clippy -p <affected packages> --all-targets -- -D warnings`.
    - UI: `cd ui && npm run check && npm test`, focused Playwright e2e specs,
      `npm run build` (including size guard).
-   - Migrations: `python3 -m pytest tests/test_migrations_immutable.py` (or the
-     repo's Python test invocation) and confirm every new migration hash is
+   - Migrations: `python3 -B -m unittest tests/test_migrations_immutable.py`
+     (the repository CI invocation) and confirm every new migration hash is
      pinned.
    - Proto/docs checks if touched: workspace build regeneration check and
      documentation link checks.
