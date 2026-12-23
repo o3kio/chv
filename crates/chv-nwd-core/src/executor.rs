@@ -4129,8 +4129,13 @@ mod tests {
 
     #[tokio::test]
     async fn delete_topology_continues_local_teardown_when_fabric_removal_fails() {
-        let executor =
-            LinuxExecutor::new(std::env::temp_dir()).with_fabric(Arc::new(FailingFabricHandle));
+        let dir = tempfile::tempdir().unwrap();
+        let executor = LinuxExecutor::new(dir.path().join("runtime"))
+            .with_dhcp_store(DhcpStore::new(
+                dir.path().join("dhcp-state"),
+                dir.path().join("run"),
+            ))
+            .with_fabric(Arc::new(FailingFabricHandle));
         // Local teardown targets objects that do not exist on this host, so
         // every local step is a no-op — the assertion is that the fabric
         // failure does NOT abort the delete (previously it failed forever).
@@ -4149,7 +4154,10 @@ mod tests {
 
     #[tokio::test]
     async fn delete_topology_skips_fabric_removal_when_provider_disabled() {
-        let executor = LinuxExecutor::new(std::env::temp_dir());
+        let dir = tempfile::tempdir().unwrap();
+        let executor = LinuxExecutor::new(dir.path().join("runtime")).with_dhcp_store(
+            DhcpStore::new(dir.path().join("dhcp-state"), dir.path().join("run")),
+        );
         let outcome = executor
             .delete_topology("net-m5", &fabric_backed_state())
             .await

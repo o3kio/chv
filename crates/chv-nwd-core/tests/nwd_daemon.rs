@@ -978,7 +978,10 @@ async fn all_network_handlers_smoke() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("nwd.sock");
 
-    let server = NetworkServer::new(MockExecutor, Metrics::new());
+    let server = NetworkServer::new(MockExecutor, Metrics::new()).with_dhcp_store(DhcpStore::new(
+        dir.path().join("dhcp-state"),
+        dir.path().join("run"),
+    ));
     let socket_clone = socket.clone();
     tokio::spawn(async move {
         server.serve(&socket_clone).await.ok();
@@ -3775,8 +3778,13 @@ async fn attach_nat_refresh_failure_rolls_back_nic_and_keeps_successful_firewall
 async fn detach_validates_encoded_port_network_and_resolved_metadata() {
     use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService;
 
+    let dir = tempfile::tempdir().unwrap();
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let service = recording_service(calls.clone(), false, false);
+    let mut service = recording_service(calls.clone(), false, false);
+    service.set_dhcp_store(DhcpStore::new(
+        dir.path().join("dhcp-state"),
+        dir.path().join("run"),
+    ));
     let ensured = service
         .ensure_network_topology(TonicRequest::new(EnsureNetworkTopologyRequest {
             meta: None,

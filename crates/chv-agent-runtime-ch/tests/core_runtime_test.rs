@@ -32,6 +32,46 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
 
+const FAKE_GENISOIMAGE_SCRIPT: &str = r#"#!/bin/sh
+set -eu
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -output) out="$2"; shift 2 ;;
+    -volid) shift 2 ;;
+    -joliet|-rock) shift ;;
+    *) break ;;
+  esac
+done
+{
+  for f in "$@"; do
+    printf 'CHVTESTISO-FILE:%s\n' "$(basename "$f")"
+    cat "$f"
+    printf '\nCHVTESTISO-END\n'
+  done
+} > "$out"
+"#;
+
+/// Point seed-ISO rebuilds at a deterministic stand-in once per test process
+/// so these integration tests do not require the host `genisoimage` package.
+fn install_fake_genisoimage() {
+    static FAKE_BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let bin = FAKE_BIN.get_or_init(|| {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "chv-core-runtime-test-genisoimage-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("fake genisoimage dir");
+        let bin = dir.join("genisoimage");
+        std::fs::write(&bin, FAKE_GENISOIMAGE_SCRIPT).expect("write fake genisoimage");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake genisoimage");
+        bin
+    });
+    chv_agent_runtime_ch::process::set_genisoimage_binary_for_tests(bin.clone());
+}
+
 fn definition(vm_id: &str, nvols: usize, nnics: usize) -> VmDefinition {
     let storage = (0..nvols)
         .map(|i| StorageAttachmentRef {
@@ -195,6 +235,7 @@ impl chv_agent_runtime_ch::core_runtime::VolumeInUseOracle for StaticAnyAttachme
 }
 
 fn harness(fail_on: Option<&str>) -> Harness {
+    install_fake_genisoimage();
     let dir = tempfile::tempdir().expect("tempdir");
     let runtime_dir = dir.path().join("runtime");
     let adapter =
@@ -236,6 +277,7 @@ fn harness_with_lvm(volume_group: &str) -> Harness {
 fn harness_with(
     configure: impl FnOnce(CloudHypervisorCoreRuntime) -> CloudHypervisorCoreRuntime,
 ) -> Harness {
+    install_fake_genisoimage();
     let dir = tempfile::tempdir().expect("tempdir");
     let runtime_dir = dir.path().join("runtime");
     let adapter =

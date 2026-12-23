@@ -8,7 +8,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::process::Child;
 use tracing::{debug, error, info, warn};
@@ -83,6 +83,16 @@ use crate::ch_api::{parse_http_status, CloudHypervisorApiClient};
 
 const CONSOLE_SCROLLBACK_BYTES: usize = 256 * 1024;
 static NETWORK_SEED_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static GENISOIMAGE_BIN_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Test-only override for the `genisoimage` binary used to build cloud-init
+/// seed ISOs. Integration tests point this at a deterministic stand-in so the
+/// seed-persistence paths stay testable on hosts without `genisoimage`.
+/// Production never calls this.
+#[doc(hidden)]
+pub fn set_genisoimage_binary_for_tests(path: impl Into<PathBuf>) {
+    let _ = GENISOIMAGE_BIN_OVERRIDE.set(path.into());
+}
 
 // Thread-local fault injection for the cloud-init seed persistence tests.
 // Test harnesses run each test on its own OS thread and these tests call the
@@ -6852,7 +6862,7 @@ async fn run_genisoimage(
     seed_iso: &std::path::Path,
     seed_dir: &std::path::Path,
 ) -> Result<std::process::Output, ChvError> {
-    let command = |binary: &str| {
+    let command = |binary: &std::path::Path| {
         let mut command = tokio::process::Command::new(binary);
         command
             .arg("-output")
@@ -6866,10 +6876,18 @@ async fn run_genisoimage(
             .arg(seed_dir.join("network-config"));
         command
     };
-    match command("genisoimage").output().await {
+    if let Some(binary) = GENISOIMAGE_BIN_OVERRIDE.get() {
+        return command(binary)
+            .output()
+            .await
+            .map_err(|error| ChvError::Internal {
+                reason: format!("failed to run genisoimage: {}", error),
+            });
+    }
+    match command(std::path::Path::new("genisoimage")).output().await {
         Ok(output) => Ok(output),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            command("/usr/bin/genisoimage")
+            command(std::path::Path::new("/usr/bin/genisoimage"))
                 .output()
                 .await
                 .map_err(|e| ChvError::Internal {
@@ -13741,6 +13759,43 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
+
+    const FAKE_GENISOIMAGE_SCRIPT: &str = r#"#!/bin/sh
+set -eu
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -output) out="$2"; shift 2 ;;
+    -volid) shift 2 ;;
+    -joliet|-rock) shift ;;
+    *) break ;;
+  esac
+done
+{
+  for f in "$@"; do
+    printf 'CHVTESTISO-FILE:%s\n' "$(basename "$f")"
+    cat "$f"
+    printf '\nCHVTESTISO-END\n'
+  done
+} > "$out"
+"#;
+
+    /// Install a deterministic `genisoimage` stand-in once per test process so
+    /// cloud-init seed persistence tests do not depend on a host package.
+    fn install_fake_genisoimage() {
+        static FAKE_BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let bin = FAKE_BIN.get_or_init(|| {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir()
+                .join(format!("chv-agent-test-genisoimage-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let bin = dir.join("genisoimage");
+            std::fs::write(&bin, FAKE_GENISOIMAGE_SCRIPT).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            bin
+        });
+        super::set_genisoimage_binary_for_tests(bin.clone());
+    }
 
     #[test]
     fn live_add_disk_body_uses_declared_image_type_only() {
@@ -25377,6 +25432,7 @@ mod tests {
 
     #[tokio::test]
     async fn stopped_vm_network_mutation_teardown_failure_preserves_state_and_retry_converges() {
+        install_fake_genisoimage();
         for state in ["Stopped", "Created", "Shutdown"] {
             let dir = tempfile::tempdir_in("/tmp").unwrap();
             let vm_id = format!("vm-net-teardown-fail-{}", state.to_ascii_lowercase());
@@ -25898,6 +25954,7 @@ mod tests {
 
     #[tokio::test]
     async fn network_attachment_persistence_updates_config_metadata_and_seed() {
+        install_fake_genisoimage();
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let vm_dir = dir.path().join("vms").join("vm-net-persist");
         std::fs::create_dir_all(&vm_dir).unwrap();
@@ -26049,6 +26106,7 @@ mod tests {
 
     #[tokio::test]
     async fn network_attachment_updates_are_replayed_by_next_start_payload_and_seed_iso() {
+        install_fake_genisoimage();
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let vm_id = "vm-net-next-start";
         let vm_dir = dir.path().join("vms").join(vm_id);
@@ -26076,25 +26134,17 @@ mod tests {
         .unwrap();
 
         let read_seed_iso_network_config = |vm_dir: &Path| -> String {
-            let iso = vm_dir.join("seed.iso");
-            let run = |binary: &str| {
-                std::process::Command::new(binary)
-                    .args(["-R", "-i", iso.to_str().unwrap(), "-x", "/network-config"])
-                    .output()
-            };
-            let output = match run("isoinfo") {
-                Ok(output) => output,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    run("/usr/bin/isoinfo").expect("isoinfo runs")
-                }
-                Err(error) => panic!("failed to run isoinfo: {error}"),
-            };
-            assert!(
-                output.status.success(),
-                "isoinfo failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8(output.stdout).expect("network-config is UTF-8")
+            let iso = std::fs::read_to_string(vm_dir.join("seed.iso")).expect("read seed.iso");
+            let marker = "CHVTESTISO-FILE:network-config\n";
+            let start = iso
+                .find(marker)
+                .expect("seed.iso must contain staged network-config")
+                + marker.len();
+            let rest = &iso[start..];
+            let end = rest
+                .find("\nCHVTESTISO-END\n")
+                .expect("seed.iso network-config must be terminated");
+            rest[..end].to_string()
         };
         let persisted_payload = || -> serde_json::Value {
             serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap()
@@ -26321,6 +26371,7 @@ mod tests {
 
     #[tokio::test]
     async fn network_attachment_seed_rollback_failure_surfaces_both_causes_and_truthful_state() {
+        install_fake_genisoimage();
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let vm_dir = dir.path().join("vms").join("vm-net-seed-partial");
         std::fs::create_dir_all(vm_dir.join("seed")).unwrap();

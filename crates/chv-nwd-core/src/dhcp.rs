@@ -498,7 +498,10 @@ impl DhcpStore {
     /// re-created under the same id.
     pub async fn remove_hosts(&self, network_id: &str) -> Result<(), ChvError> {
         validate_network_id(network_id)?;
-        self.ensure_state_dir().await?;
+        // Removal is idempotent and must not create the state directory: a
+        // missing directory means no persisted reservations exist, and
+        // teardown must still converge on hosts where the daemon cannot
+        // create that path.
         let _guard = self.acquire_guard(network_id).await?;
         let path = self.hosts_path(network_id);
         // Mirror the topology journal: an unlink that is not durable could
@@ -534,7 +537,9 @@ impl DhcpStore {
         if mac.is_empty() {
             return Ok(false);
         }
-        self.ensure_state_dir().await?;
+        // Do not create the state directory just to remove a reservation:
+        // absent state means there is nothing to clear, and detach must remain
+        // idempotent even when the directory cannot be created.
         let _guard = self.acquire_guard(network_id).await?;
         let path = self.hosts_path(network_id);
         let Some(content) = read_hosts_file(&path).await? else {
@@ -2093,6 +2098,28 @@ mod tests {
         // legacy caller's empty MAC never turns a detach into a failure.
         assert!(!remove_dhcp_host("net-1", "").await.unwrap());
         assert!(!remove_dhcp_host("net-1", "   ").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn remove_operations_do_not_create_a_missing_state_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_state = dir.path().join("missing-state");
+        let store = DhcpStore::new(&missing_state, dir.path().join("run"));
+        store
+            .remove_hosts("net-absent")
+            .await
+            .expect("network teardown must no-op when state dir is absent");
+        assert!(
+            !store
+                .remove_dhcp_host("net-absent", "02:00:00:00:00:01")
+                .await
+                .expect("nic detach must no-op when state dir is absent"),
+            "no reservation exists in a missing state dir"
+        );
+        assert!(
+            !missing_state.exists(),
+            "idempotent removal must not create the DHCP state directory"
+        );
     }
 
     #[tokio::test]
