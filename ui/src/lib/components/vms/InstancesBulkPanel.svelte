@@ -22,6 +22,11 @@
 			role={bulk.roleHint}
 			roleResolved={bulk.roleResolved}
 			submitting={bulk.isSubmitting}
+			migrateNodesLoading={bulk.migrateNodesLoading}
+			migrateNodesError={bulk.migrateNodesError}
+			migrateTargetNodeId={bulk.migrateTargetNodeId}
+			migrateTargetOptions={bulk.migrateTargetOptions}
+			onMigrateTargetChange={bulk.setMigrateTargetNodeId}
 			onAction={bulk.requestAction}
 			onClearSelection={() => bulk.setSelection([])}
 		/>
@@ -39,9 +44,16 @@
 		/>
 	{/if}
 </div>
+
 <BulkInstanceActionDialog
 	open={bulk.dialogAction !== null}
 	preflight={bulk.dialogPreflight}
+	migrateTargetNodeId={bulk.migrateTargetNodeId}
+	migrateTargetLabel={bulk.migrateTargetLabel}
+	snapshotName={bulk.snapshotName}
+	snapshotNameError={bulk.snapshotNameError}
+	submitting={bulk.isSubmitting}
+	onSnapshotNameChange={bulk.setSnapshotName}
 	onConfirm={bulk.confirmAction}
 	onCancel={bulk.cancelAction}
 />

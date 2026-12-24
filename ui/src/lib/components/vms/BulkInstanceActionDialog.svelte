@@ -7,16 +7,41 @@
 	interface Props {
 		open: boolean;
 		preflight: VmBulkPreflight | null;
+		migrateTargetNodeId?: string | null;
+		migrateTargetLabel?: string | null;
+		snapshotName?: string;
+		snapshotNameError?: string | null;
+		submitting?: boolean;
+		onSnapshotNameChange?: (value: string) => void;
 		onConfirm: () => void;
 		onCancel: () => void;
 	}
 
-	let { open, preflight, onConfirm, onCancel }: Props = $props();
+	let {
+		open,
+		preflight,
+		migrateTargetNodeId = null,
+		migrateTargetLabel = null,
+		snapshotName = '',
+		snapshotNameError = null,
+		submitting = false,
+		onSnapshotNameChange = () => {},
+		onConfirm,
+		onCancel
+	}: Props = $props();
 
 	const meta = $derived(preflight ? bulkActionMeta(preflight.action) : null);
 	const eligible = $derived(preflight?.eligible ?? []);
 	const skipped = $derived(preflight?.skipped ?? []);
-	const canSubmit = $derived(eligible.length > 0);
+	const isSnapshot = $derived(preflight?.action === 'snapshot');
+	const isMigrate = $derived(preflight?.action === 'migrate');
+	const snapshotNameInvalid = $derived(
+		isSnapshot && (Boolean(snapshotNameError) || snapshotName.trim().length === 0)
+	);
+	const migrateTargetInvalid = $derived(isMigrate && !migrateTargetNodeId?.trim());
+	const canSubmit = $derived(
+		eligible.length > 0 && !submitting && !snapshotNameInvalid && !migrateTargetInvalid
+	);
 	const title = $derived(
 		preflight && meta
 			? `${meta.actionLabel} for ${instanceCountLabel(preflight.selectedCount)}?`
@@ -27,11 +52,18 @@
 			? `${meta.verb} ${instanceCountLabel(eligible.length)}`
 			: 'Confirm'
 	);
+	const targetLabel = $derived(migrateTargetLabel || migrateTargetNodeId || 'Not selected');
+
+	function handleSnapshotInput(event: Event): void {
+		const target = event.currentTarget as HTMLInputElement | null;
+		onSnapshotNameChange(target?.value ?? '');
+	}
 </script>
 
 <Modal
 	{open}
 	width="wide"
+	closeDisabled={submitting}
 	initialFocus="#bulk-confirm-cancel"
 	onClose={onCancel}
 >
@@ -53,6 +85,55 @@
 				Page scope: only the {instanceCountLabel(preflight.selectedCount)} explicitly selected on this
 				page. Unselected instances, other pages, and all matching instances are not affected.
 			</p>
+
+			{#if isMigrate}
+				<div
+					class="rounded-sm border border-(--shell-line) bg-(--shell-surface-muted) p-3"
+					data-testid="bulk-migrate-target-summary"
+				>
+					<p class="m-0 font-semibold text-(--shell-text)">Target host</p>
+					<p class="m-0 mt-1 break-words">{targetLabel}</p>
+					<p class="m-0 mt-1 text-(length:--chv-text-xs) text-(--shell-text-muted)">
+						The selected target is used for every eligible instance. There is no fallback to another
+						host and no live migration.
+					</p>
+				</div>
+			{/if}
+
+			{#if isSnapshot}
+				<div class="rounded-sm border border-(--shell-line) bg-(--shell-surface-muted) p-3">
+					<label for="bulk-snapshot-name" class="block text-(length:--chv-text-sm) font-medium text-(--shell-text)">
+						Snapshot name (shared by every target)
+					</label>
+					<input
+						id="bulk-snapshot-name"
+						type="text"
+						class="mt-1 w-full rounded-sm border border-(--shell-line) bg-(--shell-surface) px-2 py-1.5 text-(length:--chv-text-sm) text-(--shell-text)"
+						value={snapshotName}
+						disabled={submitting}
+						aria-invalid={Boolean(snapshotNameError)}
+						aria-describedby={snapshotNameError
+							? 'bulk-snapshot-name-hint bulk-snapshot-name-error'
+							: 'bulk-snapshot-name-hint'}
+						oninput={handleSnapshotInput}
+						data-testid="bulk-snapshot-name-input"
+					/>
+					<p id="bulk-snapshot-name-hint" class="m-0 mt-1 text-(length:--chv-text-xs) text-(--shell-text-muted)">
+						The same explicit name is sent to every eligible instance. No per-instance suffix,
+						description, or include-memory option is added.
+					</p>
+					{#if snapshotNameError}
+						<p
+							id="bulk-snapshot-name-error"
+							class="m-0 mt-1 text-(length:--chv-text-xs) text-danger"
+							role="alert"
+							data-testid="bulk-snapshot-name-error"
+						>
+							{snapshotNameError}
+						</p>
+					{/if}
+				</div>
+			{/if}
 
 			<div class="rounded-sm border border-(--shell-line) bg-(--shell-surface-muted) p-3">
 				<p class="m-0 font-semibold text-(--shell-text)">
@@ -108,13 +189,14 @@
 			id="bulk-confirm-cancel"
 			variant="secondary"
 			size="sm"
+			disabled={submitting}
 			onclick={onCancel}
 			data-testid="bulk-confirm-cancel"
 		>
 			Cancel
 		</Button>
 		<Button
-			variant={preflight?.action === 'shutdown' ? 'danger' : 'primary'}
+			variant={preflight?.action === 'shutdown' || preflight?.action === 'delete' ? 'danger' : 'primary'}
 			size="sm"
 			disabled={!canSubmit}
 			onclick={onConfirm}

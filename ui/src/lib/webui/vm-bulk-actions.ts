@@ -1,17 +1,21 @@
 /**
  * Pure preflight, summary, and display helpers for bounded bulk instance
- * actions (#1129). The supported surface is deliberately limited to Start
- * and graceful Shutdown through the existing per-resource mutateVm contract.
+ * actions (#1129, #1211). Supported actions are Start, graceful Shutdown,
+ * Delete, stop-the-world Migrate, and Snapshot through the existing
+ * per-resource BFF contracts. Bulk actions never invent a live-migration,
+ * fallback-host, or per-VM snapshot-suffix behavior.
  */
 import type { InstanceActionCapabilities } from '#lib/api/types.ts';
-import type { VmListItem } from '#lib/bff/types.ts';
+import type { NodeListItem, VmListItem } from '#lib/bff/types.ts';
 import { resolveInstanceActions } from '#lib/shell/instance-actions.ts';
 import { ACTION_LABELS } from '#lib/shell/operator-vocabulary.ts';
 import { actionPowerState } from '#lib/webui/vm-detail-power.ts';
 import { taskDetailHref } from '#lib/webui/tasks.ts';
+import { vmOperationContext } from '#lib/webui/vm-operation-context.ts';
+import type { OperationContext } from '#lib/webui/operation-outcome.ts';
 
-export type BulkVmAction = 'start' | 'shutdown';
-export type BulkVmApiAction = 'start' | 'stop';
+export type BulkVmAction = 'start' | 'shutdown' | 'delete' | 'migrate' | 'snapshot';
+export type BulkVmApiAction = 'start' | 'stop' | 'delete' | 'migrate' | 'snapshot';
 
 export const BULK_VM_CONCURRENCY = 3;
 
@@ -39,6 +43,30 @@ export const BULK_VM_ACTION_META: Record<BulkVmAction, BulkVmActionMeta> = {
 		verb: 'Shutdown',
 		warning:
 			'Requests a graceful guest shutdown for each eligible selected instance. An instance is not stopped until its task completes. This is not a force power-off and does not delete instances or affect unselected instances or other pages.'
+	},
+	delete: {
+		action: 'delete',
+		actionLabel: ACTION_LABELS.deleteInstance,
+		apiAction: 'delete',
+		verb: 'Delete',
+		warning:
+			'Permanently removes each eligible selected instance from active inventory and detaches its disks. Deleting an instance does not delete its volumes or their data. This cannot be undone and does not affect unselected instances, other pages, or all matching instances.'
+	},
+	migrate: {
+		action: 'migrate',
+		actionLabel: ACTION_LABELS.migrateInstance,
+		apiAction: 'migrate',
+		verb: 'Migrate',
+		warning:
+			'Migrates each eligible selected instance to the selected target host. Migration is stop-the-world: the instance is paused first and stays unreachable for the full transfer. Live migration is not available, and there is no fallback to another host. Instances already on the target host are skipped.'
+	},
+	snapshot: {
+		action: 'snapshot',
+		actionLabel: 'Create snapshot',
+		apiAction: 'snapshot',
+		verb: 'Snapshot',
+		warning:
+			'Creates one snapshot per eligible selected instance using the same explicit snapshot name for every target. A snapshot is not available until its task completes. Snapshots of running instances may not be crash-consistent. This does not affect unselected instances or other pages.'
 	}
 };
 
@@ -46,6 +74,10 @@ export interface VmBulkPreflightContext {
 	role?: string | null;
 	roleResolved?: boolean;
 	capabilities?: InstanceActionCapabilities;
+	/** Explicit migration target host selected by the operator. */
+	migrateTargetNodeId?: string | null;
+	/** Non-null when migration must stay disabled (loading, load failure, no target, etc.). */
+	migrateTargetUnavailableReason?: string | null;
 }
 
 export interface VmBulkPreflightItem {
@@ -66,12 +98,82 @@ export interface VmBulkPreflight {
 	skipped: VmBulkPreflightItem[];
 }
 
+export interface BulkVmMigrateTargetOption {
+	nodeId: string;
+	name: string;
+	label: string;
+}
+
 export function bulkActionMeta(action: BulkVmAction): BulkVmActionMeta {
 	return BULK_VM_ACTION_META[action];
 }
 
 export function instanceCountLabel(count: number): string {
 	return `${count} ${count === 1 ? 'instance' : 'instances'}`;
+}
+
+/** Filter node inventory down to schedulable migration targets (host labels). */
+export function bulkMigrateTargetOptions(
+	nodes: readonly NodeListItem[]
+): BulkVmMigrateTargetOption[] {
+	const seen = new Set<string>();
+	const options: BulkVmMigrateTargetOption[] = [];
+	for (const node of nodes) {
+		const nodeId = node?.node_id?.trim();
+		if (!nodeId || seen.has(nodeId) || node.schedulable !== true) continue;
+		seen.add(nodeId);
+		const name = node.name?.trim() || nodeId;
+		options.push({ nodeId, name, label: `${name} (${nodeId})` });
+	}
+	return options;
+}
+
+/** One shared explicit snapshot name is required per bulk run. */
+export function validateBulkSnapshotName(name: string | null | undefined): string | null {
+	if (typeof name !== 'string' || name.trim().length === 0) return 'Snapshot name is required';
+	return null;
+}
+
+export function normalizeBulkSnapshotName(name: string): string {
+	return name.trim();
+}
+
+/** Shared role/manage gate used for actions not present in resolveInstanceActions. */
+function snapshotPermissionReason(context: VmBulkPreflightContext): string | undefined {
+	if (context.roleResolved === false) return 'Checking permissions...';
+	const role = typeof context.role === 'string' ? context.role.trim().toLowerCase() : '';
+	if (role === 'viewer') return 'Requires operator or admin role';
+	if (role !== 'admin' && role !== 'operator') return 'Role not confirmed; sign in again';
+	if (context.capabilities?.manage === false) {
+		return 'Lifecycle actions are unavailable for this session';
+	}
+	return undefined;
+}
+
+function migrateTargetReason(context: VmBulkPreflightContext): string | null {
+	const unavailable = context.migrateTargetUnavailableReason?.trim();
+	if (unavailable) return unavailable;
+	if (!context.migrateTargetNodeId?.trim()) return 'Select a target host to enable migration';
+	return null;
+}
+
+/** Operation context for each bulk action, including the existing CreateSnapshot shape. */
+export function bulkVmOperationContext(
+	action: BulkVmAction,
+	target: { id?: string; name?: string }
+): Partial<OperationContext> {
+	if (action === 'snapshot') {
+		return {
+			action: 'CreateSnapshot',
+			actionLabel: 'Create snapshot',
+			targetKind: 'vm',
+			targetId: target.id,
+			targetLabel: target.name ?? target.id,
+			pendingNote: 'The snapshot is not available until the task completes.',
+			expectOperationReference: true
+		};
+	}
+	return vmOperationContext(action, target);
 }
 
 /** Preflight selected visible rows using the existing single-resource rules. */
@@ -83,27 +185,50 @@ export function preflightBulkVmAction(
 	const meta = bulkActionMeta(action);
 	const seen = new Set<string>();
 	const selected: VmBulkPreflightItem[] = [];
+	const migrateTargetNodeId = context.migrateTargetNodeId?.trim() ?? '';
 
 	for (const item of selectedItems) {
 		if (!item?.vm_id || seen.has(item.vm_id)) continue;
 		seen.add(item.vm_id);
 		const powerState = actionPowerState(item);
-		const definition = resolveInstanceActions({
-			status: powerState,
-			role: context.role,
-			roleResolved: context.roleResolved,
-			capabilities: context.capabilities
-		}).find((candidate) => candidate.id === action);
-		const eligible = definition?.enabled === true;
+		let eligible = false;
+		let reason: string | undefined;
+
+		if (action === 'snapshot') {
+			const gate = snapshotPermissionReason(context);
+			eligible = gate === undefined;
+			reason = gate;
+		} else {
+			const definition = resolveInstanceActions({
+				status: powerState,
+				role: context.role,
+				roleResolved: context.roleResolved,
+				capabilities: context.capabilities
+			}).find((candidate) => candidate.id === action);
+			eligible = definition?.enabled === true;
+			reason = eligible
+				? undefined
+				: (definition?.disabledReason ?? `${meta.actionLabel} is unavailable for this instance`);
+
+			if (eligible && action === 'migrate') {
+				const targetReason = migrateTargetReason(context);
+				if (targetReason) {
+					eligible = false;
+					reason = targetReason;
+				} else if (item.node_id === migrateTargetNodeId) {
+					eligible = false;
+					reason = `Already on target host ${migrateTargetNodeId}`;
+				}
+			}
+		}
+
 		selected.push({
 			vmId: item.vm_id,
 			name: item.name || item.vm_id,
 			action,
 			apiAction: meta.apiAction,
 			eligible,
-			reason: eligible
-				? undefined
-				: (definition?.disabledReason ?? `${meta.actionLabel} is unavailable for this instance`),
+			reason,
 			powerState
 		});
 	}
