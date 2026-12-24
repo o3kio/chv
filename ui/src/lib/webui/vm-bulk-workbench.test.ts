@@ -87,18 +87,19 @@ function mountWorkbench(
 	extra: { urlSearch?: string; capabilities?: InstanceActionCapabilities } = {}
 ) {
 	let bulk!: VmBulkWorkbench;
+	const onReady = (value: VmBulkWorkbench) => {
+		bulk = value;
+	};
 	const view = render(BulkVmWorkbenchHarness, {
 		props: {
 			items,
 			page,
 			urlSearch: extra.urlSearch ?? '',
 			capabilities: extra.capabilities,
-			onReady: (value) => {
-				bulk = value;
-			}
+			onReady
 		}
 	});
-	return { bulk: () => bulk, ...view };
+	return { bulk: () => bulk, onReady, ...view };
 }
 
 function state(): HTMLElement {
@@ -284,6 +285,90 @@ describe('VmBulkWorkbench new bulk actions', () => {
 		bulk.requestAction('delete');
 		bulk.requestAction('migrate');
 		bulk.requestAction('snapshot');
+		expect(bulk.dialogAction).toBeNull();
+	});
+
+	it('exposes reactive capabilities and keeps action bar eligibility aligned with workbench preflight', async () => {
+		vi.mocked(listNodes).mockResolvedValue(
+			nodeResponse([node('node-1', true), node('node-2', true)])
+		);
+		const { bulk: ready, rerender, onReady } = mountWorkbench(vmItems, {
+			capabilities: { manage: true, migrate: true }
+		});
+
+		await waitFor(() => expect(state().dataset.migrateLoading).toBe('false'));
+		const bulk = ready();
+		expect(bulk.capabilities).toEqual({ manage: true, migrate: true });
+		expect(state().dataset.capabilities).toBe('{"manage":true,"migrate":true}');
+
+		bulk.setSelection(['vm-1', 'vm-2']);
+		bulk.setMigrateTargetNodeId('node-2');
+		await waitFor(() => expect(state().dataset.migrateTarget).toBe('node-2'));
+		await waitFor(() => expect(state().dataset.selected).toBe('vm-1,vm-2'));
+		expect(bulk.deletePreflight.eligible).toHaveLength(2);
+		expect(bulk.migratePreflight.eligible).toHaveLength(1);
+		expect((screen.getByTestId('bulk-delete-button') as HTMLButtonElement).disabled).toBe(false);
+		expect((screen.getByTestId('bulk-migrate-button') as HTMLButtonElement).disabled).toBe(false);
+		expect((screen.getByTestId('bulk-snapshot-button') as HTMLButtonElement).disabled).toBe(false);
+
+		await rerender({
+			items: vmItems,
+			page,
+			urlSearch: '',
+			capabilities: { manage: false, migrate: false },
+			onReady
+		});
+		await waitFor(() =>
+			expect(state().dataset.capabilities).toBe('{"manage":false,"migrate":false}')
+		);
+		expect(bulk.deletePreflight.eligible).toHaveLength(0);
+		expect(bulk.migratePreflight.eligible).toHaveLength(0);
+		expect(bulk.snapshotPreflight.eligible).toHaveLength(0);
+		expect(screen.getByTestId('bulk-preflight-delete').dataset.eligible).toBe('0');
+		expect(screen.getByTestId('bulk-preflight-migrate').dataset.eligible).toBe('0');
+		expect(screen.getByTestId('bulk-preflight-snapshot').dataset.eligible).toBe('0');
+		for (const action of ['start', 'shutdown', 'delete', 'migrate', 'snapshot'] as const) {
+			expect((screen.getByTestId(`bulk-${action}-button`) as HTMLButtonElement).disabled).toBe(
+				true
+			);
+		}
+		expect(screen.getAllByTestId('bulk-skipped-delete')[0]?.textContent).toContain(
+			'Lifecycle actions are unavailable for this session'
+		);
+		expect(screen.getAllByTestId('bulk-skipped-snapshot')[0]?.textContent).toContain(
+			'Lifecycle actions are unavailable for this session'
+		);
+	});
+
+	it('reflects migrate:false from workbench capabilities in migrate preflight and action bar', async () => {
+		vi.mocked(listNodes).mockResolvedValue(
+			nodeResponse([node('node-1', true), node('node-2', true)])
+		);
+		const { bulk: ready } = mountWorkbench(vmItems, {
+			capabilities: { migrate: false }
+		});
+
+		await waitFor(() => expect(state().dataset.migrateLoading).toBe('false'));
+		const bulk = ready();
+		expect(bulk.capabilities).toEqual({ migrate: false });
+		bulk.setSelection(['vm-1', 'vm-2']);
+		bulk.setMigrateTargetNodeId('node-2');
+		await waitFor(() => expect(state().dataset.migrateTarget).toBe('node-2'));
+		await waitFor(() => expect(state().dataset.selected).toBe('vm-1,vm-2'));
+
+		expect(bulk.migratePreflight.eligible).toHaveLength(0);
+		expect(bulk.migratePreflight.skipped.map((item) => item.reason)).toEqual([
+			'Migration is unavailable for this instance',
+			'Migration is unavailable for this instance'
+		]);
+		expect(screen.getByTestId('bulk-preflight-migrate').dataset.eligible).toBe('0');
+		expect((screen.getByTestId('bulk-migrate-button') as HTMLButtonElement).disabled).toBe(true);
+		expect(screen.getAllByTestId('bulk-skipped-migrate')[0]?.textContent).toContain(
+			'Migration is unavailable for this instance'
+		);
+		expect((screen.getByTestId('bulk-delete-button') as HTMLButtonElement).disabled).toBe(false);
+		expect((screen.getByTestId('bulk-snapshot-button') as HTMLButtonElement).disabled).toBe(false);
+		bulk.requestAction('migrate');
 		expect(bulk.dialogAction).toBeNull();
 	});
 });

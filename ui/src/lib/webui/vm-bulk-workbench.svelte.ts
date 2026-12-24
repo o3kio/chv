@@ -252,6 +252,9 @@ export function createVmBulkWorkbench(options: CreateVmBulkWorkbenchOptions) {
 		get selectedItems() {
 			return selectedItems;
 		},
+		get capabilities() {
+			return capabilities;
+		},
 		get roleHint() {
 			return roleHint;
 		},

@@ -21,6 +21,7 @@
 			{page}
 			role={bulk.roleHint}
 			roleResolved={bulk.roleResolved}
+			capabilities={bulk.capabilities}
 			submitting={bulk.isSubmitting}
 			migrateNodesLoading={bulk.migrateNodesLoading}
 			migrateNodesError={bulk.migrateNodesError}
