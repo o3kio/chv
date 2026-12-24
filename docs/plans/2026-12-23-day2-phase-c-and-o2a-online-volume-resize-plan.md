@@ -68,7 +68,7 @@ and CP migration `0106_vm_metadata.sql`.
 | Branch | Core migration | CP migration |
 |---|---|---|
 | C1b #1205 | none | none |
-| O2a ADR-053 | Reserve next sequential `0018_*` only if durable step/effect evidence requires a new migration; otherwise reuse existing Core journal/events storage additively. Never edit `0017`. | Reserve next sequential `0107_*` only if the CP projection/observability path requires it; otherwise no CP migration. Never edit `0106`. |
+| O2a ADR-053 | None allocated: online step evidence reuses existing Core `events` storage. Never edit `0017`. | Allocated `0107_node_feature_capabilities.sql` (pinned) for durable owning-node capability reports. Never edit `0106`. |
 | O2b/O2c | If O2a allocates `0018`, later WPs start at `0019` and never reuse `0018`; if O2a allocates none, later WPs use `0018`. Never skip a version. | If O2a allocates `0107`, later WPs start at `0108` and never reuse `0107`; if O2a allocates none, later WPs use `0107`. Never skip a version. |
 
 If implementation evidence requires a migration beyond this table, stop and
@@ -267,5 +267,5 @@ For each implementation branch:
 | Date | Track/WP | Outcome | PR / issue | Notes |
 |---|---|---|---|---|
 | 2026-12-23 | T0 plan | Next bounded execution plan recorded against `origin/main` `eb67a922` | — | Scope: C1b + ADR-053 O2a; O2b/O2c/O3/O4 deferred |
-| 2026-12-23 | T1 C1b | Pending | #1205 | — |
-| 2026-12-23 | T2 O2a | Pending | ADR-053 | — |
+| 2026-12-23 | T1 C1b | Implemented CLI NIC verbs and `vm disk resize`; merged to `main` | PR #1230 (`540ed3be`), `Refs #1205` | Workspace/UI/contract checks passed; merged 2026-12-23T22:31:36Z |
+| 2026-12-23 | T2 O2a | Implemented ADR-053 O2a online volume resize behind default-false gate; review fixes and post-rebase review completed; merged to `main` | PR #1231 (`171400b1`), `Refs #1050` | Commits `33ef6990`, `fce2e51a`, `71157f13`, `51777961`; no Core migration (reused existing `events`); CP `0107_node_feature_capabilities.sql` added and pinned; CI run `51547249488` passed; merged 2026-12-24T08:37:45Z |
