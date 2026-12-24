@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **WebUI Day-2 ergonomics and maintenance actions (post-rc.23, not in `v0.4.0-rc.23`).**
+  The SvelteKit WebUI now restores the `/templates` route (keeping `/storage`
+  as the `/volumes` compatibility redirect), adds bounded bulk delete,
+  pause-first migrate with an explicit target node, and snapshot with one
+  shared explicit name using existing BFF endpoints, adds serial-console
+  clipboard paste and fullscreen toggle (VGA and Ctrl-Alt-Del remain
+  unimplemented), and adds truthful maintenance-window create/cancel
+  coordination records plus host action controls on the maintenance page.
+  Maintenance windows do not automatically enter maintenance, drain, pause
+  scheduling, stop or migrate VMs, or evacuate hosts; BFF/Core remain the
+  authority for lifecycle actions, and no HA, auto-failover, live-migration,
+  or qualification claim is made.
 - **Enterprise WebUI visual system and compact resource workspaces (#1175, #1176–#1186).**
   The SvelteKit UI now uses bundled IBM Plex Sans/Mono fonts, shared compact
   button/input/status/help/control primitives, a resizable/collapsible shell
