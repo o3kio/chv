@@ -4,10 +4,10 @@
     reason = "integration test code"
 )]
 
-//! ADR-053 O2a: BFF HTTP ingress validation for the additive online
-//! volume-resize carrier. Malformed/partial online fields and unknown
-//! resize fields must fail closed before the mutation service, journal,
-//! or audit side effects; offline requests keep the historical shape.
+//! ADR-053 O2a/O2b: BFF HTTP ingress validation for the additive online
+//! volume-resize/attach carriers. Malformed/partial online fields and unknown
+//! fields must fail closed before the mutation service, journal, or audit side
+//! effects; offline requests keep the historical shape.
 //!
 //! These tests boot the real `bff_router` with a recording `MutationService`
 //! so a refusal proves the handler never reached CP admission/journaling.
@@ -474,33 +474,103 @@ async fn resize_ingress_refuses_before_lookup_for_unknown_volume() {
 }
 
 #[tokio::test]
-async fn non_resize_volume_action_refuses_online_fields_before_side_effects() {
+async fn other_volume_actions_refuse_online_fields_before_side_effects() {
     let (state, mutations) = build_state().await;
     seed_owned_volume(&state, "vol-http").await;
     let token = token_for(&state, "u-operator", "operator");
     let baseline = journal_and_audit_counts(&state).await;
     let malformed = [
-        r#"{"volume_id":"vol-http","action":"attach","vm_id":"vm-1","online":true,"attachment_id":"disk-safe-1"}"#,
-        r#"{"volume_id":"vol-http","action":"attach","vm_id":"vm-1","online":false}"#,
-        r#"{"volume_id":"vol-http","action":"attach","vm_id":"vm-1","online":null}"#,
-        r#"{"volume_id":"vol-http","action":"attach","vm_id":"vm-1","attachment_id":"disk-safe-1"}"#,
-        r#"{"volume_id":"vol-http","action":"attach","vm_id":"vm-1","attachment_id":null}"#,
         r#"{"volume_id":"vol-http","action":"detach","attachment_id":"disk-safe-1"}"#,
+        r#"{"volume_id":"vol-http","action":"detach","online":true,"attachment_id":"disk-safe-1"}"#,
         r#"{"volume_id":"vol-http","action":"snapshot","online":true,"attachment_id":"disk-safe-1"}"#,
+        r#"{"volume_id":"vol-http","action":"delete","online":true,"attachment_id":"disk-safe-1"}"#,
     ];
     for body in malformed {
         let (status, response) = post_mutate(&state, &token, body).await;
         assert_eq!(
             status,
             StatusCode::BAD_REQUEST,
-            "online fields on a non-resize action must be a 400: {body} -> {response}"
+            "online fields on a non-resize/non-attach action must be a 400: {body} -> {response}"
         );
         assert!(
             mutations.calls.lock().unwrap().is_empty(),
-            "non-resize online fields must never reach the mutation service: {body}"
+            "unsupported online fields must never reach the mutation service: {body}"
         );
         assert_no_journal_or_audit(&state, baseline).await;
     }
+}
+
+#[tokio::test]
+async fn attach_online_ingress_refuses_malformed_fields_before_side_effects() {
+    let (state, mutations) = build_state().await;
+    seed_owned_volume(&state, "vol-http").await;
+    let token = token_for(&state, "u-operator", "operator");
+    let baseline = journal_and_audit_counts(&state).await;
+    let malformed = [
+        r#"{"volume_id":"vol-http","action":"attach","vm_id":"vm-1","online":true}"#,
+        r#"{"volume_id":"vol-http","action":"attach","vm_id":"vm-1","online":true,"attachment_id":""}"#,
+        r#"{"volume_id":"vol-http","action":"attach","vm_id":"vm-1","online":true,"attachment_id":"../disk"}"#,
+        r#"{"volume_id":"vol-http","action":"attach","vm_id":"vm-1","online":true,"attachment_id":7}"#,
+        r#"{"volume_id":"vol-http","action":"attach","vm_id":"vm-1","online":true,"attachment_id":null}"#,
+        r#"{"volume_id":"vol-http","action":"attach","vm_id":"vm-1","online":null}"#,
+        r#"{"volume_id":"vol-http","action":"attach","vm_id":"vm-1","online":"true","attachment_id":"disk-safe-1"}"#,
+        r#"{"volume_id":"vol-http","action":"attach","vm_id":"vm-1","online":false,"attachment_id":"disk-safe-1"}"#,
+        r#"{"volume_id":"vol-http","action":"attach","vm_id":"vm-1","attachment_id":"disk-safe-1"}"#,
+        r#"{"volume_id":"vol-http","action":"attach","vm_id":"vm-1","attachment_id":null}"#,
+        r#"{"volume_id":"vol-http","action":"attach","online":true,"attachment_id":"disk-safe-1"}"#,
+        r#"{"volume_id":"vol-http","action":"attach","vm_id":"../vm","online":true,"attachment_id":"disk-safe-1"}"#,
+        r#"{"volume_id":"vol-http","action":"attach","vm_id":"vm-1","online":true,"attachment_id":"vol-http"}"#,
+        r#"{"volume_id":"vol-http","action":"attach","vm_id":"vm-1","online":true,"attachment_id":"vm-1"}"#,
+        r#"{"volume_id":"vol-http","action":"attach","vm_id":"vm-1","online":true,"attachment_id":"disk-safe-1","extra":"x"}"#,
+        r#"{"volume_id":"vol-http","action":"attach","vm_id":"vm-1","online":true,"attachment_id":"disk-safe-1","resize_bytes":2048}"#,
+    ];
+    for body in malformed {
+        let (status, response) = post_mutate(&state, &token, body).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "malformed/partial online attach must be a 400: {body} -> {response}"
+        );
+        assert!(
+            mutations.calls.lock().unwrap().is_empty(),
+            "malformed online attach must never reach the mutation service: {body}"
+        );
+        assert_no_journal_or_audit(&state, baseline).await;
+    }
+}
+
+#[tokio::test]
+async fn attach_online_ingress_accepts_explicit_online_and_offline_carriers() {
+    let (state, mutations) = build_state().await;
+    seed_owned_volume(&state, "vol-http").await;
+    let token = token_for(&state, "u-operator", "operator");
+
+    let (status, response) = post_mutate(
+        &state,
+        &token,
+        r#"{"volume_id":"vol-http","action":"attach","vm_id":"vm-1","online":true,"attachment_id":"disk-safe-1"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "explicit online attach: {response}");
+
+    let (status, response) = post_mutate(
+        &state,
+        &token,
+        r#"{"volume_id":"vol-http","action":"attach","vm_id":"vm-1","online":false}"#,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "explicit offline attach: {response}"
+    );
+
+    let calls = mutations.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].online);
+    assert_eq!(calls[0].attachment_id.as_deref(), Some("disk-safe-1"));
+    assert!(!calls[1].online);
+    assert_eq!(calls[1].attachment_id, None);
 }
 
 #[tokio::test]

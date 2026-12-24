@@ -553,6 +553,37 @@ pub trait HostResourceController: Send + Sync + 'static {
         operation_id: Option<&str>,
     ) -> Result<(String, String, String), ChvError>; // (volume_id, attachment_handle, export_path)
 
+    /// Open a volume with an optional explicit, safe attachment identity
+    /// (ADR-053 O2b online attach). The default implementation refuses an
+    /// explicit identity so legacy/mock controllers never silently derive or
+    /// ignore it; `None` preserves the historical behavior exactly.
+    #[allow(clippy::too_many_arguments)]
+    async fn open_volume_with_attachment(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        read_only: bool,
+        options: HashMap<String, String>,
+        operation_id: Option<&str>,
+        attachment_id: Option<&str>,
+    ) -> Result<(String, String, String), ChvError> {
+        if attachment_id.is_some() {
+            return Err(ChvError::Unimplemented {
+                reason: "explicit online attachment identity is not supported by this resource controller".to_string(),
+            });
+        }
+        self.open_volume(
+            volume_id,
+            backend_class,
+            locator,
+            read_only,
+            options,
+            operation_id,
+        )
+        .await
+    }
+
     /// Attach an opened volume to a VM, returning the export kind and the final
     /// export path to present to the hypervisor.
     ///

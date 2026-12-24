@@ -7,6 +7,13 @@ pub struct Session {
     pub volume_id: String,
     pub vm_id: Option<String>,
     pub attachment_handle: String,
+    /// ADR-053 O2b: backend-internal handle returned by `StorageBackend::open`.
+    /// Empty for historical/synthetic sessions (fall back to
+    /// `attachment_handle`). When an online attach supplies an explicit
+    /// `attachment_id`, `attachment_handle` is that exact identity while
+    /// backend attach/detach/close/health use this handle to resolve the
+    /// carrier path.
+    pub backend_handle: String,
     /// E08: owning copy operation id for `export_kind == "volume-copy"`
     /// sessions. `None` for ordinary open/disk sessions. The reaper's
     /// missing-task fallback must remove only the destroyed copy's session,
@@ -19,6 +26,28 @@ pub struct Session {
     /// a restarted stord can repopulate the backend's copy-time class registry
     /// without reopening the volume.
     pub backend_class: String,
+    /// ADR-053 O2b review: canonical resolved backend locator/path requested
+    /// when this session was opened. Every OpenVolume replay shortcut compares
+    /// this plus `open_options`/`device_policy`/export/identity/attachment
+    /// state and fails closed with Conflict on any mismatch. Pre-upgrade rows
+    /// default all three fields to empty and preserve legacy empty/absent
+    /// attachment_id replay only; explicit-id replay stays strict.
+    pub backend_locator: String,
+    /// Canonical serialization of the requested open options map.
+    pub open_options: String,
+    /// Canonical serialization of the requested device policy.
+    pub device_policy: String,
+}
+
+impl Session {
+    /// The handle a storage backend expects for attach/detach/close/health.
+    pub fn backend_handle(&self) -> &str {
+        if self.backend_handle.is_empty() {
+            &self.attachment_handle
+        } else {
+            &self.backend_handle
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -149,6 +178,7 @@ mod tests {
 
     fn dummy_session(volume_id: &str, handle: &str) -> Session {
         Session {
+            backend_handle: String::new(),
             volume_id: volume_id.to_string(),
             vm_id: None,
             attachment_handle: handle.to_string(),
@@ -157,6 +187,9 @@ mod tests {
             export_path: "/dev/null".to_string(),
             runtime_status: "open".to_string(),
             backend_class: "local".to_string(),
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         }
     }
 
@@ -179,6 +212,7 @@ mod tests {
     fn remove_copy_sessions_is_scoped_to_the_exact_copy_id() {
         let table = SessionTable::new();
         let copy_session = |volume_id: &str, copy_id: &str, handle: &str| Session {
+            backend_handle: String::new(),
             volume_id: volume_id.to_string(),
             vm_id: None,
             attachment_handle: handle.to_string(),
@@ -187,6 +221,10 @@ mod tests {
             export_path: "/dev/null".to_string(),
             runtime_status: "copying".to_string(),
             backend_class: "local".to_string(),
+
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         };
         table.upsert(copy_session("vol-1", "copy-old", "h-old"));
         table.upsert(copy_session("vol-1", "copy-new", "h-new"));
@@ -222,6 +260,7 @@ mod tests {
         let table = SessionTable::new();
         table.upsert(dummy_session("vol-1", "h1"));
         table.upsert(Session {
+            backend_handle: String::new(),
             runtime_status: "attached".to_string(),
             ..dummy_session("vol-1", "h1")
         });

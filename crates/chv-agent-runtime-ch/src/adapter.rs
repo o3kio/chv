@@ -5,7 +5,7 @@
 //! so that existing downstream code continues to compile without changes.
 
 pub use chv_hypervisor_api::{
-    AddDiskParams, AddNetParams, BootObservation, ComputeUpdateOutcome,
+    AddDiskParams, AddNetParams, AddedDiskObservation, BootObservation, ComputeUpdateOutcome,
     HypervisorAdapter as CloudHypervisorAdapter, SnapshotResumeGate, SnapshotVmFailure,
     StoppedVmNetworkMutation, StoppedVmNetworkMutationError, VmConfig, VmCounters, VmDiskConfig,
     VmInfo, VmNicConfig, VmVsockConfig,

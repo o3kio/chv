@@ -842,13 +842,23 @@ pub async fn mutate_volume(
         .map(|s| s.to_string());
     let (online, attachment_id) = if action == "resize" {
         parse_resize_online_fields(&payload)?
+    } else if action == "attach" {
+        // ADR-053 O2b: any online carrier on attach is validated strictly.
+        // Offline attach requests without online/attachment_id keep their
+        // historical permissive ingress byte-for-byte.
+        if payload.get("online").is_some() || payload.get("attachment_id").is_some() {
+            parse_attach_online_fields(&payload)?
+        } else {
+            (false, None)
+        }
     } else {
-        // ADR-053 O2a: online resize fields belong only to the resize action.
+        // ADR-053 O2a/O2b: online fields belong only to resize/attach.
         // Reject them at ingress rather than silently ignoring them on other
         // volume verbs.
         if payload.get("online").is_some() || payload.get("attachment_id").is_some() {
             return Err(BffError::BadRequest(
-                "online/attachment_id are only valid for the volume resize action".into(),
+                "online/attachment_id are only valid for the volume resize or attach actions"
+                    .into(),
             ));
         }
         (false, None)
@@ -979,6 +989,118 @@ fn parse_resize_online_fields(payload: &Value) -> Result<(bool, Option<String>),
             ))
         }
         (false, None) => {}
+    }
+    Ok((online, attachment_id))
+}
+
+/// ADR-053 O2b: strict attach-action ingress for the additive online carrier.
+///
+/// Any request carrying `online`/`attachment_id` is parsed strictly: unknown
+/// fields, malformed types, partial online intent, missing/unsafe target
+/// `vm_id`, or an `attachment_id` derived from `volume_id` fail closed before
+/// any journal or host side effect.
+fn parse_attach_online_fields(payload: &Value) -> Result<(bool, Option<String>), BffError> {
+    let object = payload.as_object().ok_or_else(|| {
+        BffError::BadRequest("volume mutate payload must be a JSON object".into())
+    })?;
+    const ALLOWED: &[&str] = &[
+        "volume_id",
+        "action",
+        "force",
+        "vm_id",
+        "online",
+        "attachment_id",
+    ];
+    for key in object.keys() {
+        if !ALLOWED.contains(&key.as_str()) {
+            return Err(BffError::BadRequest(format!(
+                "unknown field '{key}' for volume attach action"
+            )));
+        }
+    }
+    if let Some(force) = object.get("force") {
+        if !force.is_boolean() {
+            return Err(BffError::BadRequest(
+                "force must be a boolean for volume attach".into(),
+            ));
+        }
+    }
+    let volume_id = object
+        .get("volume_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| BffError::BadRequest("missing volume_id for volume attach".into()))?;
+    let online = match object.get("online") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(BffError::BadRequest(
+                "online must be a boolean for volume attach".into(),
+            ))
+        }
+    };
+    let attachment_id = match object.get("attachment_id") {
+        None => None,
+        Some(Value::String(value)) => {
+            if value.is_empty() || !chv_common::is_safe_id(value) {
+                return Err(BffError::BadRequest(
+                    "attachment_id must be a non-empty safe ASCII identifier".into(),
+                ));
+            }
+            Some(value.clone())
+        }
+        Some(_) => {
+            return Err(BffError::BadRequest(
+                "attachment_id must be a string for volume attach".into(),
+            ))
+        }
+    };
+    match (online, attachment_id.as_deref()) {
+        (true, Some(attachment)) => {
+            let vm_id = object
+                .get("vm_id")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty() && chv_common::is_safe_id(value))
+                .ok_or_else(|| {
+                    BffError::BadRequest(
+                        "online volume attach requires an explicit safe vm_id".into(),
+                    )
+                })?;
+            if !chv_common::is_safe_id(volume_id) {
+                return Err(BffError::BadRequest(
+                    "online volume attach requires a safe volume_id".into(),
+                ));
+            }
+            if attachment == volume_id {
+                return Err(BffError::BadRequest(
+                    "online volume attach attachment_id must not be derived from volume_id".into(),
+                ));
+            }
+            if attachment == vm_id {
+                return Err(BffError::BadRequest(
+                    "online volume attach attachment_id must be distinct from vm_id".into(),
+                ));
+            }
+        }
+        (true, None) => {
+            return Err(BffError::BadRequest(
+                "online volume attach requires a non-empty attachment_id".into(),
+            ))
+        }
+        (false, Some(_)) => {
+            return Err(BffError::BadRequest(
+                "attachment_id requires online = true on volume attach".into(),
+            ))
+        }
+        (false, None) => {
+            if let Some(vm_id) = object.get("vm_id") {
+                if !vm_id.is_null() && vm_id.as_str().is_none() {
+                    return Err(BffError::BadRequest(
+                        "vm_id must be a string for volume attach".into(),
+                    ));
+                }
+            }
+        }
     }
     Ok((online, attachment_id))
 }
@@ -2125,6 +2247,71 @@ mod placement_error_tests {
                 assert_eq!(code, "NFS_FACTS_STALE");
             }
             other => panic!("unexpected error for stale facts: {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod attach_online_ingress_parser_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn assert_bad_request(payload: serde_json::Value) {
+        match parse_attach_online_fields(&payload) {
+            Ok(parsed) => panic!("expected BadRequest for {payload}, got {parsed:?}"),
+            Err(BffError::BadRequest(_)) => {}
+            Err(other) => panic!("expected BadRequest for {payload}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn attach_parser_accepts_explicit_online_pair_and_offline_absent() {
+        let offline = json!({
+            "volume_id": "vol-1",
+            "action": "attach",
+            "force": false,
+            "vm_id": "vm-1",
+        });
+        assert_eq!(
+            parse_attach_online_fields(&offline).expect("offline attach"),
+            (false, None)
+        );
+        let online = json!({
+            "volume_id": "vol-1",
+            "action": "attach",
+            "force": false,
+            "vm_id": "vm-1",
+            "online": true,
+            "attachment_id": "disk-safe-1",
+        });
+        assert_eq!(
+            parse_attach_online_fields(&online).expect("online attach"),
+            (true, Some("disk-safe-1".to_string()))
+        );
+    }
+
+    #[test]
+    fn attach_parser_refuses_malformed_partial_unknown_and_derived_fields() {
+        for payload in [
+            json!({"volume_id":"v","action":"attach","online":true}),
+            json!({"volume_id":"v","action":"attach","online":true,"attachment_id":""}),
+            json!({"volume_id":"v","action":"attach","online":true,"attachment_id":"../disk"}),
+            json!({"volume_id":"v","action":"attach","online":true,"attachment_id":"disk 1"}),
+            json!({"volume_id":"v","action":"attach","online":true,"attachment_id":7}),
+            json!({"volume_id":"v","action":"attach","online":true,"attachment_id":null}),
+            json!({"volume_id":"v","action":"attach","online":"true","attachment_id":"disk-1"}),
+            json!({"volume_id":"v","action":"attach","online":null}),
+            json!({"volume_id":"v","action":"attach","attachment_id":"disk-1"}),
+            json!({"volume_id":"v","action":"attach","online":false,"attachment_id":"disk-1"}),
+            json!({"volume_id":"v","action":"attach","onlin":true,"online":true,"attachment_id":"disk-1","vm_id":"vm-1"}),
+            json!({"volume_id":"v","action":"attach","online":true,"attachment_id":"disk-1"}),
+            json!({"volume_id":"v","action":"attach","online":true,"attachment_id":"disk-1","vm_id":"../vm"}),
+            json!({"volume_id":"v","action":"attach","online":true,"attachment_id":"v","vm_id":"vm-1"}),
+            json!({"volume_id":"v","action":"attach","online":true,"attachment_id":"vm-1","vm_id":"vm-1"}),
+            json!({"volume_id":"v","action":"attach","online":true,"attachment_id":"disk-1","vm_id":"vm-1","extra":1}),
+            json!({"volume_id":"v","action":"attach","online":true,"attachment_id":"disk-1","vm_id":"vm-1","resize_bytes":2048}),
+        ] {
+            assert_bad_request(payload);
         }
     }
 }

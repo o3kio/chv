@@ -4969,10 +4969,249 @@ impl Orchestrator {
             }
             "AttachVolume" => {
                 let corr = row.correlation_id.as_deref().unwrap_or("");
-                let vm_id = corr
-                    .strip_prefix("vm=")
-                    .and_then(|s| s.split(':').next())
-                    .unwrap_or(corr);
+                let (vm_id, journaled_online, journaled_attachment_id, journaled_authority) =
+                    match crate::dispatch_payload::attach_dispatch_payload(corr) {
+                        Ok(payload) => (
+                            payload.vm_id,
+                            payload.online,
+                            payload.attachment_id,
+                            payload.authority,
+                        ),
+                        Err(()) => {
+                            // Malformed/partial online markers fail closed.
+                            // Legacy rows with no online marker keep the
+                            // historical permissive `vm=` extraction.
+                            if corr.contains("attach-online=")
+                                || corr.contains("attachment_id=")
+                                || corr.contains("attach-authority=")
+                            {
+                                return Err(ChvError::Precondition {
+                                    code: "ATTACH_ONLINE_FIELDS_INVALID".to_string(),
+                                    reason: format!(
+                                        "AttachVolume operation {} has malformed or partial \
+                                         online attach markers in correlation payload {corr:?}; \
+                                         refusing dispatch without fallback",
+                                        row.operation_id
+                                    ),
+                                });
+                            }
+                            let legacy_vm_id = corr
+                                .strip_prefix("vm=")
+                                .and_then(|s| s.split(':').next())
+                                .unwrap_or(corr);
+                            (legacy_vm_id, false, None, None)
+                        }
+                    };
+                if journaled_online {
+                    if journaled_authority
+                        != Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED)
+                    {
+                        return Err(ChvError::Precondition {
+                            code: "ATTACH_ONLINE_AUTHORITY_REFUSED".to_string(),
+                            reason: format!(
+                                "AttachVolume operation {} carries online intent without a \
+                                 Core-managed authority marker; refusing legacy/stopped fallback",
+                                row.operation_id
+                            ),
+                        });
+                    }
+                    if journaled_attachment_id
+                        .is_none_or(|id| !chv_common::is_safe_id(id) || id == row.resource_id)
+                    {
+                        return Err(ChvError::Precondition {
+                            code: "ATTACH_ONLINE_FIELDS_INVALID".to_string(),
+                            reason: format!(
+                                "AttachVolume operation {} has malformed online attachment_id \
+                                 {journaled_attachment_id:?}; refusing dispatch",
+                                row.operation_id
+                            ),
+                        });
+                    }
+                    let node_domain =
+                        NodeId::new(node_id.to_string()).map_err(|e| ChvError::Internal {
+                            reason: format!("invalid node_id {node_id:?}: {e}"),
+                        })?;
+                    let node_repo = NodeRepository::new(self.pool.clone());
+                    let mode = node_repo
+                        .get_authority_mode(&node_domain)
+                        .await
+                        .map_err(|e| ChvError::Internal {
+                            reason: format!(
+                                "failed to read authority mode for node {node_id}: {e}"
+                            ),
+                        })?;
+                    if mode.as_deref() != Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED)
+                    {
+                        return Err(ChvError::Precondition {
+                            code: "ATTACH_ONLINE_AUTHORITY_REFUSED".to_string(),
+                            reason: format!(
+                                "AttachVolume operation {} carries online intent but node \
+                                 {node_id} authority is {}; online attach requires explicit \
+                                 'core-managed' authority with no legacy fallback",
+                                row.operation_id,
+                                match mode.as_deref() {
+                                    Some(value) => format!("'{value}'"),
+                                    None => "missing/NULL".to_string(),
+                                }
+                            ),
+                        });
+                    }
+                    let advertised = node_repo
+                        .has_feature_capability(
+                            &node_domain,
+                            chv_controlplane_store::ONLINE_VOLUME_ATTACH_CAPABILITY,
+                        )
+                        .await
+                        .map_err(|e| ChvError::Internal {
+                            reason: format!(
+                                "failed to read feature capabilities for node {node_id}: {e}"
+                            ),
+                        })?;
+                    if !advertised {
+                        return Err(ChvError::Precondition {
+                            code: "FEATURE_UNAVAILABLE".to_string(),
+                            reason: format!(
+                                "AttachVolume operation {} carries online intent but node \
+                                 {node_id} does not durably advertise online-volume-attach; \
+                                 refusing online dispatch without legacy/stopped fallback",
+                                row.operation_id
+                            ),
+                        });
+                    }
+                    use chv_hypervisor_api::resources::{
+                        normalize_declared_image_type, normalize_storage_class,
+                    };
+                    if row.volume_kind.as_deref() != Some("data") {
+                        return Err(ChvError::Precondition {
+                            code: "ATTACH_ONLINE_VOLUME_UNQUALIFIED".to_string(),
+                            reason: format!(
+                                "online attach operation {} requires durable volume_kind 'data', \
+                                 found {:?} for volume {}",
+                                row.operation_id, row.volume_kind, row.resource_id
+                            ),
+                        });
+                    }
+                    let backend_class = normalize_storage_class(
+                        row.volume_storage_class.as_deref().unwrap_or("local"),
+                    );
+                    if backend_class != "local" {
+                        return Err(ChvError::Precondition {
+                            code: "ATTACH_ONLINE_VOLUME_UNQUALIFIED".to_string(),
+                            reason: format!(
+                                "online attach operation {} only qualifies local volumes, found \
+                                 '{backend_class}' for volume {}",
+                                row.operation_id, row.resource_id
+                            ),
+                        });
+                    }
+                    if row
+                        .export_ref
+                        .as_deref()
+                        .is_some_and(|value| !value.trim().is_empty())
+                        || row.volume_migratable.unwrap_or(false)
+                    {
+                        return Err(ChvError::Precondition {
+                            code: "ATTACH_ONLINE_VOLUME_UNQUALIFIED".to_string(),
+                            reason: format!(
+                                "online attach operation {} refuses volume {} with export or \
+                                 migration provenance",
+                                row.operation_id, row.resource_id
+                            ),
+                        });
+                    }
+                    let image_type = normalize_declared_image_type(
+                        row.volume_image_type.as_deref().unwrap_or("raw").trim(),
+                    )
+                    .map_err(|reason| ChvError::Precondition {
+                        code: "ATTACH_ONLINE_VOLUME_UNQUALIFIED".to_string(),
+                        reason: format!(
+                            "online attach operation {} has invalid image_type for volume {}: \
+                             {reason}",
+                            row.operation_id, row.resource_id
+                        ),
+                    })?;
+                    if image_type != "raw" {
+                        return Err(ChvError::Precondition {
+                            code: "ATTACH_ONLINE_VOLUME_UNQUALIFIED".to_string(),
+                            reason: format!(
+                                "online attach operation {} only qualifies raw volumes, found \
+                                 '{image_type}' for volume {}",
+                                row.operation_id, row.resource_id
+                            ),
+                        });
+                    }
+                    if row
+                        .volume_owner_id
+                        .as_deref()
+                        .is_none_or(|owner| !chv_common::is_safe_id(owner))
+                    {
+                        return Err(ChvError::Precondition {
+                            code: "ATTACH_ONLINE_VOLUME_UNQUALIFIED".to_string(),
+                            reason: format!(
+                                "online attach operation {} requires safe durable owner \
+                                 provenance for volume {}",
+                                row.operation_id, row.resource_id
+                            ),
+                        });
+                    }
+                    // Exact durable attachment operation identity: the
+                    // accept-time optimistic attachment must belong to this
+                    // operation and target VM, else a replay conflict or
+                    // topology drift must not reach the online RPC.
+                    let vds: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                        "SELECT attached_vm_id, attachment_operation_id \
+                         FROM volume_desired_state WHERE volume_id = ?",
+                    )
+                    .bind(&row.resource_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!(
+                            "failed to read durable attachment identity for volume {}: {e}",
+                            row.resource_id
+                        ),
+                    })?;
+                    let Some((attached_vm, attachment_operation)) = vds else {
+                        return Err(ChvError::Precondition {
+                            code: "ATTACH_ATTACHMENT_CONFLICT".to_string(),
+                            reason: format!(
+                                "online attach operation {} has no durable volume desired \
+                                 attachment row for volume {}",
+                                row.operation_id, row.resource_id
+                            ),
+                        });
+                    };
+                    if attached_vm.as_deref() != Some(vm_id)
+                        || attachment_operation.as_deref() != Some(row.operation_id.as_str())
+                    {
+                        return Err(ChvError::Precondition {
+                            code: "ATTACH_ATTACHMENT_CONFLICT".to_string(),
+                            reason: format!(
+                                "online attach operation {} does not own the durable attachment \
+                                 (attached_vm={attached_vm:?}, attachment_operation={:?})",
+                                row.operation_id, attachment_operation
+                            ),
+                        });
+                    }
+                    let (present, desired_power_state, observed_power_state) =
+                        crate::lifecycle::load_resize_attached_vm_state(&self.pool, vm_id)
+                            .await
+                            .map_err(|e| ChvError::Internal {
+                                reason: format!(
+                                    "failed to read power state for online attach VM {vm_id}: {e}"
+                                ),
+                            })?;
+                    if let Err(refusal) = crate::lifecycle::check_resize_online_vm_state(
+                        present,
+                        desired_power_state.as_deref(),
+                        observed_power_state.as_deref(),
+                    ) {
+                        return Err(ChvError::Precondition {
+                            code: "ATTACH_VM_NOT_RUNNING".to_string(),
+                            reason: refusal.message(vm_id),
+                        });
+                    }
+                }
                 // E07/E09: an `nfs` attach carries the same fresh export
                 // identity the create carrier does, so the agent's open and
                 // lease hint cannot disagree with the dispatch that minted
@@ -5006,34 +5245,53 @@ impl Orchestrator {
                 } else {
                     None
                 };
-                client
-                    .attach_volume(
-                        node_id,
-                        &row.resource_id,
-                        vm_id,
-                        &generation,
-                        &row.operation_id,
-                        None,
-                        // #379 PR 2 (A8): the volume's class rides the
-                        // attach dispatch (resolved in the claim query);
-                        // NULL emits the key-free `{}` (PR 3 correction).
-                        row.volume_storage_class.as_deref(),
-                        // #533: the volume's KIND rides it too (resolved
-                        // in the same claim query), so a standalone
-                        // ('data') volume's attach opens at the #513
-                        // create carrier's `{volume_id}.img` locator
-                        // instead of the A4 bare-id default's second
-                        // file — the #522 delete's DP4 destroy targets
-                        // the carrier locator exactly.
-                        row.volume_kind.as_deref(),
-                        // #984: a non-nfs `volumes.image_type = 'qcow2'`
-                        // row carries its declared format to the agent (the
-                        // nfs block already carries its own). Raw rows omit
-                        // the key, keeping the pre-#984 bytes.
-                        row.volume_image_type.as_deref(),
-                        nfs_spec.as_ref(),
-                    )
-                    .await
+                if journaled_online {
+                    client
+                        .attach_volume_with_online(
+                            node_id,
+                            &row.resource_id,
+                            vm_id,
+                            &generation,
+                            &row.operation_id,
+                            None,
+                            row.volume_storage_class.as_deref(),
+                            row.volume_kind.as_deref(),
+                            row.volume_image_type.as_deref(),
+                            nfs_spec.as_ref(),
+                            true,
+                            journaled_attachment_id,
+                        )
+                        .await
+                } else {
+                    client
+                        .attach_volume(
+                            node_id,
+                            &row.resource_id,
+                            vm_id,
+                            &generation,
+                            &row.operation_id,
+                            None,
+                            // #379 PR 2 (A8): the volume's class rides the
+                            // attach dispatch (resolved in the claim query);
+                            // NULL emits the key-free `{}` (PR 3 correction).
+                            row.volume_storage_class.as_deref(),
+                            // #533: the volume's KIND rides it too (resolved
+                            // in the same claim query), so a standalone
+                            // ('data') volume's attach opens at the #513
+                            // create carrier's `{volume_id}.img` locator
+                            // instead of the A4 bare-id default's second
+                            // file — the #522 delete's DP4 destroy targets
+                            // the carrier locator exactly.
+                            row.volume_kind.as_deref(),
+                            // #984: a non-nfs `volumes.image_type = 'qcow2'`
+                            // row carries its declared format to the agent (the
+                            // nfs block already carries its own). Raw rows omit
+                            // the key, keeping the pre-#984 bytes.
+                            row.volume_image_type.as_deref(),
+                            nfs_spec.as_ref(),
+                        )
+                        .await
+                }
             }
             "DetachVolume" => {
                 let corr = row.correlation_id.as_deref().unwrap_or("");
@@ -29774,6 +30032,8 @@ mod tests {
                 vm_id: "vm-amb".into(),
                 volume_spec_json: vec![],
             }),
+            attachment_id: String::new(),
+            online: false,
         };
         let detach_request = |generation: &str| proto::DetachVolumeRequest {
             meta: Some(meta(generation)),
@@ -30120,6 +30380,8 @@ mod tests {
                 vm_id: "vm-multi-att".into(),
                 volume_spec_json: vec![],
             }),
+            attachment_id: String::new(),
+            online: false,
         };
         let detach = |op: &str, generation: &str| proto::DetachVolumeRequest {
             meta: meta(op, generation),
@@ -30273,6 +30535,8 @@ mod tests {
                 vm_id: vm.into(),
                 volume_spec_json: vec![],
             }),
+            attachment_id: String::new(),
+            online: false,
         };
 
         let a = service
@@ -30617,6 +30881,8 @@ mod tests {
                 vm_id: vm.into(),
                 volume_spec_json: vec![],
             }),
+            attachment_id: String::new(),
+            online: false,
         };
 
         let a = service
@@ -30779,6 +31045,8 @@ mod tests {
                 vm_id: vm.into(),
                 volume_spec_json: vec![],
             }),
+            attachment_id: String::new(),
+            online: false,
         };
 
         let a = service
@@ -31126,6 +31394,8 @@ mod tests {
                 vm_id: vm.into(),
                 volume_spec_json: vec![],
             }),
+            attachment_id: String::new(),
+            online: false,
         };
 
         let a = service
@@ -31336,6 +31606,8 @@ mod tests {
                 vm_id: vm.into(),
                 volume_spec_json: vec![],
             }),
+            attachment_id: String::new(),
+            online: false,
         };
 
         // Generation 1 is the valid, still-undelivered attach.
@@ -31535,6 +31807,8 @@ mod tests {
                         vm_id: "vm-fence-det".into(),
                         volume_spec_json: vec![],
                     }),
+                    attachment_id: String::new(),
+                    online: false,
                 },
                 None,
             )
@@ -31708,6 +31982,8 @@ mod tests {
                 vm_id: "vm-fence-retry".into(),
                 volume_spec_json: vec![],
             }),
+            attachment_id: String::new(),
+            online: false,
         };
 
         sqlx::query(
@@ -32007,6 +32283,8 @@ mod tests {
                         vm_id: "vm-home-a".into(),
                         volume_spec_json: vec![],
                     }),
+                    attachment_id: String::new(),
+                    online: false,
                 },
                 None,
             )
@@ -32376,6 +32654,8 @@ mod tests {
                 vm_id: vm.into(),
                 volume_spec_json: vec![],
             }),
+            attachment_id: String::new(),
+            online: false,
         };
         let detach = |op: &str, generation: &str, vm: &str| proto::DetachVolumeRequest {
             meta: Some(proto::RequestMeta {
@@ -36225,5 +36505,315 @@ mod tests {
         assert_eq!(next_retry_at, None);
         assert!(completed_at.is_some());
         assert_snapshot_intent(&pool, volume, None).await;
+    }
+    // -----------------------------------------------------------------------
+    // ADR-053 O2b: Core-managed online disk attach dispatch
+    // -----------------------------------------------------------------------
+
+    async fn seed_core_orch_online_attach_volume(
+        pool: &StorePool,
+        node_id: &str,
+        volume_id: &str,
+        vm_id: &str,
+    ) {
+        seed_node(pool, node_id).await;
+        set_node_authority(pool, node_id, "core-managed").await;
+        seed_volume(pool, volume_id, node_id).await;
+        sqlx::query(
+            "UPDATE volumes SET capacity_bytes = 1024, volume_kind = 'data', \
+             storage_class = 'local', owner_id = 'owner-core', image_type = 'raw', \
+             migratable = 0, export_ref = NULL WHERE volume_id = ?",
+        )
+        .bind(volume_id)
+        .execute(pool)
+        .await
+        .expect("seed online attach volume shape");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id, read_only) \
+             VALUES (?, 1, 'Active', NULL, 0)",
+        )
+        .bind(volume_id)
+        .execute(pool)
+        .await
+        .expect("seed online attach volume desired state");
+        sqlx::query(
+            "INSERT INTO node_feature_capabilities (node_id, capabilities_json) VALUES (?, ?)",
+        )
+        .bind(node_id)
+        .bind(r#"["online-volume-attach"]"#)
+        .execute(pool)
+        .await
+        .expect("seed online attach capability");
+        sqlx::query("INSERT INTO vms (vm_id, display_name, node_id) VALUES (?, ?, ?)")
+            .bind(vm_id)
+            .bind(vm_id)
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .expect("seed online attach vm");
+        sqlx::query(
+            "INSERT INTO vm_desired_state \
+             (vm_id, desired_generation, desired_power_state, target_node_id) \
+             VALUES (?, 1, 'Running', ?)",
+        )
+        .bind(vm_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .expect("seed online attach vm desired");
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status, health_status, node_id, \
+              observed_power_state) \
+             VALUES (?, 1, 'Running', 'healthy', ?, 'Running')",
+        )
+        .bind(vm_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .expect("seed online attach vm observed");
+    }
+
+    async fn accept_core_orch_online_attach(
+        pool: &StorePool,
+        node_id: &str,
+        volume_id: &str,
+        operation_id: &str,
+        vm_id: &str,
+        attachment_id: &str,
+    ) -> String {
+        use crate::lifecycle::{LifecycleService as _, LifecycleServiceImplementation};
+        use chv_controlplane_store::{DesiredStateRepository, EventRepository, NodeRepository};
+        let lifecycle = LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        )
+        .with_online_volume_attach_enabled(true);
+        let ack = lifecycle
+            .attach_volume(
+                proto::AttachVolumeRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: operation_id.into(),
+                        requested_by: "test".into(),
+                        target_node_id: node_id.into(),
+                        desired_state_version: "1".into(),
+                        request_unix_ms: 1000,
+                    }),
+                    node_id: node_id.into(),
+                    volume: Some(proto::VolumeMutationSpec {
+                        volume_id: volume_id.into(),
+                        vm_id: vm_id.into(),
+                        volume_spec_json: vec![],
+                    }),
+                    attachment_id: attachment_id.into(),
+                    online: true,
+                },
+                None,
+            )
+            .await
+            .expect("qualified online Core attach must be accepted");
+        let result = ack.result.expect("attach ack result");
+        assert_eq!(result.status, "OK");
+        result.operation_id
+    }
+
+    async fn spawn_mock_online_attach_agent(
+        pool: &StorePool,
+        node_id: &str,
+    ) -> (tempfile::TempDir, String, MockLifecycleAgent) {
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        let _ = pool;
+        spawn_mock_lifecycle_agent(&pattern, node_id, agent.clone());
+        (dir, pattern, agent)
+    }
+
+    #[tokio::test]
+    async fn core_online_attach_dispatches_exact_carrier_and_completes() {
+        let pool = create_test_pool().await;
+        seed_core_orch_online_attach_volume(
+            &pool,
+            "node-orch-att-online",
+            "vol-orch-att-online",
+            "vm-orch-att-online",
+        )
+        .await;
+        let operation_id = accept_core_orch_online_attach(
+            &pool,
+            "node-orch-att-online",
+            "vol-orch-att-online",
+            "op-orch-att-online",
+            "vm-orch-att-online",
+            "attachment-online",
+        )
+        .await;
+        let correlation: Option<String> =
+            sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+                .bind(&operation_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            correlation.as_deref(),
+            Some(
+                "vm=vm-orch-att-online:attach-online=true;attachment_id=attachment-online;attach-authority=core-managed:prev="
+            )
+        );
+        let (_dir, pattern, agent) =
+            spawn_mock_online_attach_agent(&pool, "node-orch-att-online").await;
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.attach_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "one online attach dispatch: {calls:?}");
+        let call = &calls[0];
+        assert_eq!(call.node_id, "node-orch-att-online");
+        assert!(call.online, "online intent must reach the agent");
+        assert_eq!(call.attachment_id, "attachment-online");
+        let volume = call.volume.as_ref().expect("volume mutation");
+        assert_eq!(volume.volume_id, "vol-orch-att-online");
+        assert_eq!(volume.vm_id, "vm-orch-att-online");
+        let spec: serde_json::Value =
+            serde_json::from_slice(&volume.volume_spec_json).expect("online carrier JSON");
+        assert_eq!(spec["backend_class"], serde_json::json!("local"));
+        assert_eq!(
+            spec["locator"],
+            serde_json::json!("vol-orch-att-online.img")
+        );
+        assert!(
+            spec.get("image_type").is_none(),
+            "raw defaults must not materialize a non-canonical image_type: {spec}"
+        );
+        let meta = call.meta.as_ref().expect("dispatch meta");
+        assert_eq!(meta.operation_id, operation_id);
+        let (status, error_code, _, _, _, completed_at) = op_row(&pool, &operation_id).await;
+        assert_eq!(status, "Succeeded");
+        assert_eq!(error_code, None);
+        assert!(completed_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn core_online_attach_dispatch_refuses_authority_capability_and_state_without_fallback() {
+        struct Case {
+            name: &'static str,
+            setup: &'static [&'static str],
+            needle: &'static str,
+        }
+        let cases = [
+            Case {
+                name: "legacy authority",
+                setup: &["UPDATE node_inventory SET authority_mode = 'legacy' WHERE node_id = 'node-orch-att-refuse'"],
+                needle: "online attach requires explicit 'core-managed' authority",
+            },
+            Case {
+                name: "NULL authority",
+                setup: &["UPDATE node_inventory SET authority_mode = NULL WHERE node_id = 'node-orch-att-refuse'"],
+                needle: "online attach requires explicit 'core-managed' authority",
+            },
+            Case {
+                name: "withdrawn capability",
+                setup: &["DELETE FROM node_feature_capabilities WHERE node_id = 'node-orch-att-refuse'"],
+                needle: "does not durably advertise online-volume-attach",
+            },
+            Case {
+                name: "malformed capability",
+                setup: &["UPDATE node_feature_capabilities SET capabilities_json = 'not-json' WHERE node_id = 'node-orch-att-refuse'"],
+                needle: "does not durably advertise online-volume-attach",
+            },
+            Case {
+                name: "vm desired stopped",
+                setup: &["UPDATE vm_desired_state SET desired_power_state = 'Stopped' WHERE vm_id = 'vm-orch-att-refuse'"],
+                needle: "must be Running in both desired and observed state",
+            },
+            Case {
+                name: "vm observed paused",
+                setup: &["UPDATE vm_observed_state SET observed_power_state = 'Paused', runtime_status = 'Paused' WHERE vm_id = 'vm-orch-att-refuse'"],
+                needle: "must be Running in both desired and observed state",
+            },
+            Case {
+                name: "attachment operation drift",
+                setup: &["UPDATE volume_desired_state SET attachment_operation_id = 'op-other-attach' WHERE volume_id = 'vol-orch-att-refuse'"],
+                needle: "does not own the durable attachment",
+            },
+            Case {
+                name: "volume migratable",
+                setup: &["UPDATE volumes SET migratable = 1 WHERE volume_id = 'vol-orch-att-refuse'"],
+                needle: "refuses volume",
+            },
+            Case {
+                name: "volume qcow2",
+                setup: &["UPDATE volumes SET image_type = 'qcow2' WHERE volume_id = 'vol-orch-att-refuse'"],
+                needle: "only qualifies raw volumes",
+            },
+            Case {
+                name: "malformed partial marker",
+                setup: &["UPDATE operations SET correlation_id = 'vm=vm-orch-att-refuse:attach-online=true;attachment_id=attachment-online' WHERE operation_type = 'AttachVolume'"],
+                needle: "ATTACH_ONLINE_FIELDS_INVALID",
+            },
+        ];
+        for case in cases {
+            let pool = create_test_pool().await;
+            seed_core_orch_online_attach_volume(
+                &pool,
+                "node-orch-att-refuse",
+                "vol-orch-att-refuse",
+                "vm-orch-att-refuse",
+            )
+            .await;
+            let operation_id = accept_core_orch_online_attach(
+                &pool,
+                "node-orch-att-refuse",
+                "vol-orch-att-refuse",
+                "op-orch-att-refuse",
+                "vm-orch-att-refuse",
+                "attachment-online",
+            )
+            .await;
+            for statement in case.setup {
+                sqlx::query(*statement)
+                    .execute(&pool)
+                    .await
+                    .unwrap_or_else(|e| panic!("{}: {e}", case.name));
+            }
+            let (_dir, pattern, agent) =
+                spawn_mock_online_attach_agent(&pool, "node-orch-att-refuse").await;
+            test_orchestrator(&pool, &pattern)
+                .tick()
+                .await
+                .expect("tick");
+            let calls = agent.attach_calls.lock().unwrap().clone();
+            assert!(
+                calls.is_empty(),
+                "{}: refused online attach must not reach agent or fall back; calls={calls:?}",
+                case.name
+            );
+            let (status, _, error_message, _, _, completed_at) = op_row(&pool, &operation_id).await;
+            assert_eq!(status, "RetryPending", "{}", case.name);
+            assert!(completed_at.is_none(), "{}", case.name);
+            assert!(
+                error_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(case.needle),
+                "{}: expected {:?} in {error_message:?}",
+                case.name,
+                case.needle
+            );
+        }
     }
 }

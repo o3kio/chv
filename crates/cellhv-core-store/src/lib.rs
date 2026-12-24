@@ -6401,6 +6401,238 @@ fn validate_volume_resize_attachment_conn(
     }
 }
 
+struct AttachVolumeRequest {
+    vm_id: String,
+    storage_ref: String,
+    attachment_id: String,
+    online: bool,
+}
+
+/// Parse the raw canonical `AttachVolume` request so forged/direct store calls
+/// fail closed. Offline parsing only extracts the identity/online flag to
+/// preserve every pre-existing stopped/next-boot behavior; online parsing
+/// validates the complete qualified field set and rejects partial/malformed
+/// wire fields before any desired-state or attachment row is written.
+fn attach_volume_request(request: &serde_json::Value) -> Result<AttachVolumeRequest> {
+    let command = request
+        .get("command")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            StoreError::InvalidDomain("attach request has no command object".to_owned())
+        })?;
+    if command.get("command").and_then(serde_json::Value::as_str) != Some("attach_volume") {
+        return Err(StoreError::InvalidDomain(
+            "attach request command tag is not attach_volume".to_owned(),
+        ));
+    }
+    let vm_id = command
+        .get("vm_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| StoreError::InvalidDomain("attach request has no vm_id".to_owned()))?
+        .to_owned();
+    cellhv_core_types::require_safe_id(&vm_id, "vm_id")
+        .map_err(|error| StoreError::InvalidDomain(error.to_string()))?;
+    let attachment = command
+        .get("attachment")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            StoreError::InvalidDomain("attach request has no attachment object".to_owned())
+        })?;
+    let storage_ref = attachment
+        .get("storage_ref")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| StoreError::InvalidDomain("attach request has no storage_ref".to_owned()))?
+        .to_owned();
+    let attachment_id = attachment
+        .get("attachment_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| StoreError::InvalidDomain("attach request has no attachment_id".to_owned()))?
+        .to_owned();
+    cellhv_core_types::require_safe_id(&storage_ref, "storage.storage_ref")
+        .map_err(|error| StoreError::InvalidDomain(error.to_string()))?;
+    cellhv_core_types::require_safe_id(&attachment_id, "storage.attachment_id")
+        .map_err(|error| StoreError::InvalidDomain(error.to_string()))?;
+    let online = match command.get("online") {
+        None => false,
+        Some(serde_json::Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(StoreError::InvalidDomain(
+                "ATTACH_ONLINE_FIELDS_INVALID: attach request online must be a boolean".to_owned(),
+            ))
+        }
+    };
+    if online {
+        if attachment_id == storage_ref {
+            return Err(StoreError::InvalidDomain(
+                "ATTACH_LEGACY_ID_FORBIDDEN: online attach requires an explicit attachment_id \
+                 distinct from volume_id"
+                    .to_owned(),
+            ));
+        }
+        let allowed = [
+            "attachment_id",
+            "storage_ref",
+            "read_only",
+            "size_bytes",
+            "seed_from",
+            "backend_class",
+            "nfs_mount_path",
+            "nfs_fsid",
+            "image_type",
+            "migratable",
+            "direct",
+            "locator",
+        ];
+        if let Some(unknown) = attachment
+            .keys()
+            .find(|key| !allowed.contains(&key.as_str()))
+        {
+            return Err(StoreError::InvalidDomain(format!(
+                "ATTACH_ONLINE_FIELDS_INVALID: online attach attachment has unknown field '{unknown}'"
+            )));
+        }
+        let invalid = |reason: &str| {
+            StoreError::InvalidDomain(format!("ATTACH_ONLINE_FIELDS_INVALID: {reason}"))
+        };
+        match attachment.get("read_only") {
+            Some(serde_json::Value::Bool(false)) => {}
+            Some(serde_json::Value::Bool(true)) => {
+                return Err(invalid("online attach only qualifies writable volumes"))
+            }
+            _ => return Err(invalid("online attach read_only must be boolean false")),
+        }
+        for (key, label) in [
+            ("size_bytes", "size_bytes"),
+            ("seed_from", "seed_from"),
+            ("nfs_mount_path", "nfs_mount_path"),
+            ("nfs_fsid", "nfs_fsid"),
+            ("migratable", "migratable"),
+            ("direct", "direct"),
+        ] {
+            if !matches!(attachment.get(key), None | Some(serde_json::Value::Null)) {
+                return Err(invalid(&format!(
+                    "online attach must not carry {label} provisioning/export/copy fields"
+                )));
+            }
+        }
+        match attachment.get("backend_class") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(value)) if value == "local" => {}
+            _ => return Err(invalid("online attach only qualifies backend_class local")),
+        }
+        match attachment.get("image_type") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(value)) if value == "raw" => {}
+            _ => return Err(invalid("online attach only qualifies raw images")),
+        }
+        let expected_locator = format!("{storage_ref}.img");
+        match attachment.get("locator") {
+            Some(serde_json::Value::String(locator)) if *locator == expected_locator => {}
+            _ => {
+                return Err(invalid(&format!(
+                    "online attach requires the canonical locator '{expected_locator}'"
+                )))
+            }
+        }
+    }
+    Ok(AttachVolumeRequest {
+        vm_id,
+        storage_ref,
+        attachment_id,
+        online,
+    })
+}
+
+/// ADR-053 O2b: validate durable VM state and clean detached volume/attachment
+/// ownership for an online attach inside the acceptance transaction.
+fn validate_online_attach_binding_conn(
+    conn: &Connection,
+    vm_id: &str,
+    attachment_id: &str,
+    storage_ref: &str,
+) -> Result<()> {
+    if attachment_id == storage_ref {
+        return Err(StoreError::InvalidDomain(
+            "ATTACH_LEGACY_ID_FORBIDDEN: online attach requires an explicit attachment_id \
+             distinct from volume_id"
+                .to_owned(),
+        ));
+    }
+    let power: Option<(String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT requested_power_state, observed_power_state, deleted_at FROM vms WHERE vm_id=?1",
+            [vm_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((requested, observed, deleted_at)) = power else {
+        return Err(StoreError::InvalidDomain(format!(
+            "ATTACH_VM_NOT_FOUND: online attach target VM '{vm_id}' does not exist"
+        )));
+    };
+    if deleted_at.is_some() {
+        return Err(StoreError::InvalidDomain(format!(
+            "ATTACH_VM_NOT_FOUND: online attach target VM '{vm_id}' is deleted"
+        )));
+    }
+    if requested != "running" {
+        return Err(StoreError::InvalidDomain(format!(
+            "ATTACH_VM_NOT_RUNNING: online attach target VM '{vm_id}' desired_power_state is '{requested}', not 'running'"
+        )));
+    }
+    if observed == "unknown" {
+        return Err(StoreError::InvalidDomain(format!(
+            "ATTACH_VM_STATE_UNOBSERVED: online attach target VM '{vm_id}' has no observed power state"
+        )));
+    }
+    if observed != "running" {
+        return Err(StoreError::InvalidDomain(format!(
+            "ATTACH_VM_NOT_RUNNING: online attach target VM '{vm_id}' observed_power_state is '{observed}', not 'running'"
+        )));
+    }
+    // A volume may already have exactly this desired attachment row when a
+    // fresh retry converges after a prior accepted attempt; any other owner
+    // (another VM, another attachment id) is a conflict and fails closed.
+    let mut volume_owners = conn.prepare(
+        "SELECT vm_id, attachment_id FROM attachments WHERE kind='storage' AND provider_ref=?1 ORDER BY vm_id, attachment_id",
+    )?;
+    let volume_owners = volume_owners
+        .query_map([storage_ref], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for (owner_vm, owner_attachment) in volume_owners {
+        if owner_vm == vm_id && owner_attachment == attachment_id {
+            continue;
+        }
+        if owner_vm == vm_id {
+            return Err(StoreError::InvalidDomain(format!(
+                "ATTACH_ATTACHMENT_CONFLICT: volume '{storage_ref}' on VM '{vm_id}' already has attachment_id '{owner_attachment}', not '{attachment_id}'"
+            )));
+        }
+        return Err(StoreError::InvalidDomain(format!(
+            "ATTACH_VOLUME_ATTACHED: online attach requires a clean detached volume; volume '{storage_ref}' is already attached to VM '{owner_vm}'"
+        )));
+    }
+    let mut attachment_owners = conn.prepare(
+        "SELECT vm_id, provider_ref FROM attachments WHERE kind='storage' AND attachment_id=?1 ORDER BY vm_id",
+    )?;
+    let attachment_owners = attachment_owners
+        .query_map([attachment_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for (owner_vm, owner_volume) in attachment_owners {
+        if owner_vm == vm_id && owner_volume == storage_ref {
+            continue;
+        }
+        return Err(StoreError::InvalidDomain(format!(
+            "ATTACH_ATTACHMENT_CONFLICT: attachment_id '{attachment_id}' is already owned by VM '{owner_vm}' for volume '{owner_volume}'"
+        )));
+    }
+    Ok(())
+}
+
 struct ResizeVolumeAttachmentRequest {
     volume_id: String,
     attached_vm_id: Option<String>,
@@ -6627,7 +6859,50 @@ fn persist_accepted_desired_state(
         // attachment rows are reconciled to match it (insert on attach,
         // delete on detach). The generic arm below must not be used: it
         // rejects any topology change via `require_same_attachments`.
-        OperationKind::AttachVolume | OperationKind::DetachVolume => {
+        OperationKind::AttachVolume => {
+            let expected = required_expected_vm_version(request)?;
+            let requested_vm_id = required_vm_id(operation)?;
+            let desired = required_desired_vm(request)?;
+            let accepted = expected
+                .next()
+                .map_err(|error| StoreError::InvalidDomain(error.to_string()))?;
+            if desired.resource_version != accepted {
+                return Err(StoreError::InvalidDomain(
+                    "desired VM state must carry expected resource version + 1".to_owned(),
+                ));
+            }
+            let parsed = attach_volume_request(request.request)?;
+            if parsed.vm_id != requested_vm_id.as_str() {
+                return Err(StoreError::InvalidDomain(
+                    "attach command vm_id disagrees with operation subject VM".to_owned(),
+                ));
+            }
+            if !desired.storage.iter().any(|item| {
+                item.attachment_id == parsed.attachment_id && item.storage_ref == parsed.storage_ref
+            }) {
+                return Err(StoreError::InvalidDomain(
+                    "attach desired topology does not carry the requested attachment".to_owned(),
+                ));
+            }
+            if parsed.online {
+                validate_online_attach_binding_conn(
+                    conn,
+                    &parsed.vm_id,
+                    &parsed.attachment_id,
+                    &parsed.storage_ref,
+                )?;
+            }
+            let changed = conn.execute(
+                "UPDATE vms SET definition_json=?1,requested_power_state=?2,observed_power_state=?3,resource_version=?4,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE vm_id=?5 AND resource_version=?6 AND deleted_at IS NULL",
+                params![serde_json::to_string(desired)?, requested_text(desired.requested_power_state), observed_text(desired.observed_power_state), version_i64(accepted)?, desired.id.as_str(), version_i64(expected)?],
+            )?;
+            if changed != 1 {
+                return Err(vm_version_error(conn, requested_vm_id, expected)?);
+            }
+            sync_storage_attachments(conn, desired, accepted)?;
+            Ok(accepted)
+        }
+        OperationKind::DetachVolume => {
             let expected = required_expected_vm_version(request)?;
             let requested_vm_id = required_vm_id(operation)?;
             let desired = required_desired_vm(request)?;
@@ -10297,7 +10572,14 @@ mod tests {
         // Attach: the accepted desired state carries the next topology.
         let mut attached = vm("vm-1", 2);
         attached.storage.push(attachment.clone());
-        let attach_request = serde_json::json!({"command":"attach"});
+        let attach_request = serde_json::json!({
+            "command": {
+                "command": "attach_volume",
+                "vm_id": "vm-1",
+                "attachment": attachment
+            },
+            "expected_vm_version": 1
+        });
         let mut attach = operation(
             "op-attach",
             &canonical_request_fingerprint(&attach_request).unwrap(),
@@ -20874,5 +21156,463 @@ mod tests {
             reopened.operation(&operation.id).unwrap().status,
             OperationStatus::Failed
         );
+    }
+    // ---- ADR-053 O2b online disk attach store contracts ----------------
+
+    fn online_attach_request(
+        vm_id: &str,
+        volume_id: &str,
+        attachment_id: &str,
+        online: bool,
+        expected_vm_version: u64,
+    ) -> serde_json::Value {
+        let mut command = serde_json::json!({
+            "command": "attach_volume",
+            "vm_id": vm_id,
+            "attachment": {
+                "attachment_id": attachment_id,
+                "storage_ref": volume_id,
+                "read_only": false,
+                "size_bytes": null,
+                "seed_from": null,
+                "backend_class": "local",
+                "image_type": "raw",
+                "locator": format!("{volume_id}.img")
+            }
+        });
+        if online {
+            command["online"] = serde_json::json!(true);
+        }
+        serde_json::json!({
+            "command": command,
+            "expected_vm_version": expected_vm_version
+        })
+    }
+
+    fn online_attach_attachment(volume_id: &str, attachment_id: &str) -> StorageAttachmentRef {
+        StorageAttachmentRef {
+            attachment_id: attachment_id.to_owned(),
+            storage_ref: volume_id.to_owned(),
+            read_only: false,
+            size_bytes: None,
+            seed_from: None,
+            backend_class: Some("local".to_owned()),
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: Some("raw".to_owned()),
+            migratable: None,
+            direct: None,
+            locator: Some(format!("{volume_id}.img")),
+        }
+    }
+
+    fn seed_online_attach_vm(store: &mut CoreStore) {
+        let mut definition = vm("vm-online", 1);
+        definition.requested_power_state = RequestedPowerState::Running;
+        definition.observed_power_state = ObservedPowerState::Running;
+        definition.storage.clear();
+        store.create_vm(&definition).unwrap();
+    }
+
+    fn attach_accept_operation(
+        vm_id: &str,
+        operation_id: &str,
+        request: &serde_json::Value,
+    ) -> Operation {
+        let mut op = operation(
+            operation_id,
+            &canonical_request_fingerprint(request).unwrap(),
+        );
+        op.kind = OperationKind::AttachVolume;
+        op.subject = OperationSubject::Vm(VmId::new(vm_id).unwrap());
+        op
+    }
+
+    fn expect_attach_store_code(result: Result<AcceptedOperation>, code: &str) {
+        let error = result.expect_err(code);
+        assert!(
+            matches!(
+                &error,
+                StoreError::InvalidDomain(message) if message.contains(code)
+            ),
+            "expected {code}, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn online_attach_accept_refuses_malformed_partial_and_unqualified_atomically() {
+        let (_directory, _path, mut store) = new_store();
+        seed_online_attach_vm(&mut store);
+        let base = online_attach_request("vm-online", "vol-online", "disk-online", true, 1);
+        let mut cases: Vec<(String, serde_json::Value, &str)> = vec![
+            (
+                "online string".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["online"] = serde_json::json!("true");
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "missing attachment_id".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("attachment_id");
+                    r
+                },
+                "attachment_id",
+            ),
+            (
+                "legacy derived id".to_owned(),
+                online_attach_request("vm-online", "vol-online", "vol-online", true, 1),
+                "ATTACH_LEGACY_ID_FORBIDDEN",
+            ),
+            (
+                "unknown attachment field".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]["extra"] = serde_json::json!(1);
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "read-only".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]["read_only"] = serde_json::json!(true);
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "missing read_only".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("read_only");
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "non-local class".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]["backend_class"] = serde_json::json!("nfs");
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "nfs identity".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]["nfs_mount_path"] = serde_json::json!("/mnt/x");
+                    r["command"]["attachment"]["nfs_fsid"] = serde_json::json!("1");
+                    r["command"]["attachment"]["migratable"] = serde_json::json!(false);
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "qcow2 image".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]["image_type"] = serde_json::json!("qcow2");
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "direct hint".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]["direct"] = serde_json::json!(true);
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "size hint".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]["size_bytes"] = serde_json::json!(1024);
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "seed hint".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]["seed_from"] = serde_json::json!("/seed.raw");
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "wrong locator".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]["locator"] = serde_json::json!("other.img");
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "missing locator".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("locator");
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+        ];
+        // Attachment id owned by another VM/volume is a conflict, checked in a
+        // separate store below; here every case must roll back the journal.
+        let attachment = online_attach_attachment("vol-online", "disk-online");
+        for (index, (label, request, code)) in cases.drain(..).enumerate() {
+            let mut desired = vm("vm-online", 2);
+            desired.requested_power_state = RequestedPowerState::Running;
+            desired.observed_power_state = ObservedPowerState::Running;
+            desired.storage.clear();
+            desired.storage.push(attachment.clone());
+            let op = attach_accept_operation(
+                "vm-online",
+                &format!("op-online-invalid-{index}"),
+                &request,
+            );
+            let result = store.accept_operation(&AcceptOperation {
+                operation: &op,
+                request: &request,
+                desired_vm: Some(&desired),
+                metadata: &test_metadata(),
+                idempotency_scope: "online-attach-tests",
+                idempotency_key: &IdempotencyKey::new(format!("online-invalid-{index}")).unwrap(),
+                expected_vm_version: Some(version(1)),
+            });
+            expect_attach_store_code(result, code);
+            let ops: i64 = store
+                .conn
+                .query_row("SELECT count(*) FROM operations", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(ops, 0, "{label}: refused accept must journal nothing");
+            let current = store.get_vm(&VmId::new("vm-online").unwrap()).unwrap();
+            assert_eq!(
+                current.resource_version,
+                version(1),
+                "{label}: VM unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn online_attach_accept_requires_running_vm_and_clean_attachment_ownership() {
+        // VM state and ownership refusal cases each use a fresh store.
+        type Seed = fn(&mut CoreStore);
+        fn noop(_: &mut CoreStore) {}
+        fn desired_stopped(store: &mut CoreStore) {
+            store
+                .conn
+                .execute(
+                    "UPDATE vms SET requested_power_state='stopped' WHERE vm_id='vm-online'",
+                    [],
+                )
+                .unwrap();
+        }
+        fn observed_unknown(store: &mut CoreStore) {
+            store
+                .conn
+                .execute(
+                    "UPDATE vms SET observed_power_state='unknown' WHERE vm_id='vm-online'",
+                    [],
+                )
+                .unwrap();
+        }
+        fn observed_paused(store: &mut CoreStore) {
+            store
+                .conn
+                .execute(
+                    "UPDATE vms SET observed_power_state='paused' WHERE vm_id='vm-online'",
+                    [],
+                )
+                .unwrap();
+        }
+        fn missing_vm(store: &mut CoreStore) {
+            store
+                .conn
+                .execute("DELETE FROM vms WHERE vm_id='vm-online'", [])
+                .unwrap();
+        }
+        fn already_attached_other_vm(store: &mut CoreStore) {
+            let mut other = vm("vm-other", 1);
+            other.storage = vec![online_attach_attachment("vol-online", "disk-other")];
+            store.create_vm(&other).unwrap();
+        }
+        fn same_vm_other_attachment(store: &mut CoreStore) {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO attachments (attachment_id,vm_id,kind,provider_ref,requested_state,observed_state,resource_version) VALUES ('disk-existing','vm-online','storage','vol-online','attached','unknown',1)",
+                    [],
+                )
+                .unwrap();
+        }
+        fn attachment_id_owned_elsewhere(store: &mut CoreStore) {
+            let mut other = vm("vm-other", 1);
+            other.storage = vec![online_attach_attachment("vol-other", "disk-online")];
+            store.create_vm(&other).unwrap();
+        }
+        let cases: [(&str, Seed, &str); 7] = [
+            ("desired stopped", desired_stopped, "ATTACH_VM_NOT_RUNNING"),
+            (
+                "observed unknown",
+                observed_unknown,
+                "ATTACH_VM_STATE_UNOBSERVED",
+            ),
+            ("observed paused", observed_paused, "ATTACH_VM_NOT_RUNNING"),
+            ("missing vm", missing_vm, "ATTACH_VM_NOT_FOUND"),
+            (
+                "volume attached to other vm",
+                already_attached_other_vm,
+                "ATTACH_VOLUME_ATTACHED",
+            ),
+            (
+                "same vm different attachment id",
+                same_vm_other_attachment,
+                "ATTACH_ATTACHMENT_CONFLICT",
+            ),
+            (
+                "attachment id owned elsewhere",
+                attachment_id_owned_elsewhere,
+                "ATTACH_ATTACHMENT_CONFLICT",
+            ),
+        ];
+        for (index, (label, seed, code)) in cases.into_iter().enumerate() {
+            let (_directory, _path, mut store) = new_store();
+            seed_online_attach_vm(&mut store);
+            seed(&mut store);
+            let request = online_attach_request("vm-online", "vol-online", "disk-online", true, 1);
+            let mut desired = vm("vm-online", 2);
+            desired.requested_power_state = RequestedPowerState::Running;
+            desired.observed_power_state = ObservedPowerState::Running;
+            desired.storage.clear();
+            desired
+                .storage
+                .push(online_attach_attachment("vol-online", "disk-online"));
+            let op =
+                attach_accept_operation("vm-online", &format!("op-online-state-{index}"), &request);
+            let result = store.accept_operation(&AcceptOperation {
+                operation: &op,
+                request: &request,
+                desired_vm: Some(&desired),
+                metadata: &test_metadata(),
+                idempotency_scope: "online-attach-tests",
+                idempotency_key: &IdempotencyKey::new(format!("online-state-{index}")).unwrap(),
+                expected_vm_version: Some(version(1)),
+            });
+            expect_attach_store_code(result, code);
+            let ops: i64 = store
+                .conn
+                .query_row("SELECT count(*) FROM operations", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(ops, 0, "{label}: refused accept must journal nothing");
+        }
+        let _ = noop;
+
+        // Valid qualified case accepts, converges on exact replay, and keeps
+        // offline absent-online byte behavior unchanged.
+        let (_directory, _path, mut store) = new_store();
+        seed_online_attach_vm(&mut store);
+        let request = online_attach_request("vm-online", "vol-online", "disk-online", true, 1);
+        let mut desired = vm("vm-online", 2);
+        desired.requested_power_state = RequestedPowerState::Running;
+        desired.observed_power_state = ObservedPowerState::Running;
+        desired.storage.clear();
+        desired
+            .storage
+            .push(online_attach_attachment("vol-online", "disk-online"));
+        let op = attach_accept_operation("vm-online", "op-online-ok", &request);
+        let key = IdempotencyKey::new("online-ok-key").unwrap();
+        let accepted = store
+            .accept_operation(&AcceptOperation {
+                operation: &op,
+                request: &request,
+                desired_vm: Some(&desired),
+                metadata: &test_metadata(),
+                idempotency_scope: "online-attach-tests",
+                idempotency_key: &key,
+                expected_vm_version: Some(version(1)),
+            })
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        let stored = store.get_vm(&desired.id).unwrap();
+        assert_eq!(stored, desired, "desired attachment reconciled");
+        let replay = store
+            .accept_operation(&AcceptOperation {
+                operation: &op,
+                request: &request,
+                desired_vm: Some(&desired),
+                metadata: &test_metadata(),
+                idempotency_scope: "online-attach-tests",
+                idempotency_key: &key,
+                expected_vm_version: Some(version(1)),
+            })
+            .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        let ops: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM operations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(ops, 1, "exact online replay must not journal a second row");
+
+        // Control-plane/read path sees desired attachment only; observed truth
+        // is not fabricated by acceptance.
+        let observed: String = store
+            .conn
+            .query_row(
+                "SELECT observed_state FROM attachments WHERE attachment_id='disk-online'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(observed, "unknown");
+
+        // Offline attach request without the additive online field still works
+        // on a non-running VM and does not gain online validation.
+        let (_directory, _path, mut store) = new_store();
+        let offline_vm = vm("vm-offline", 1);
+        store.create_vm(&offline_vm).unwrap();
+        let offline = online_attach_request("vm-offline", "vol-offline", "disk-offline", false, 1);
+        assert!(offline["command"].get("online").is_none());
+        let mut offline_desired = vm("vm-offline", 2);
+        offline_desired
+            .storage
+            .push(online_attach_attachment("vol-offline", "disk-offline"));
+        let offline_op = attach_accept_operation("vm-offline", "op-offline-ok", &offline);
+        let accepted = store
+            .accept_operation(&AcceptOperation {
+                operation: &offline_op,
+                request: &offline,
+                desired_vm: Some(&offline_desired),
+                metadata: &test_metadata(),
+                idempotency_scope: "offline-attach-tests",
+                idempotency_key: &IdempotencyKey::new("offline-ok-key").unwrap(),
+                expected_vm_version: Some(version(1)),
+            })
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(store.get_vm(&offline_desired.id).unwrap(), offline_desired);
     }
 }

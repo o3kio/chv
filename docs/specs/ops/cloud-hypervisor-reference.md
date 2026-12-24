@@ -125,7 +125,7 @@ Available as soon as cloud-hypervisor starts, on the Unix socket from `--api-soc
 | VM counters | `/vm.counters` | N/A | `VmCounters` | VM booted |
 | Inject NMI | `/vm.nmi` (the v43.0 OpenAPI file carried a typo listing `/vmm.nmi`, corrected upstream; the real endpoint was always `/vm.nmi` — the pinned v53.0 OpenAPI carries the correct path) | N/A | N/A | VM booted |
 | Add VFIO device | `/vm.add-device` | `VmAddDevice` | `PciDeviceInfo` | VM booted |
-| Add disk (used by the existing dynamic `AttachVolume` runtime hotplug path; ADR-053 design-only online disk-attach contract requires explicit online intent/token and no stopped staging fallback; not live-KVM-qualified as an online capability) | `/vm.add-disk` | `DiskConfig` | `PciDeviceInfo` | VM booted |
+| Add disk (used by the existing dynamic `AttachVolume` runtime hotplug path; ADR-053 O2b implements the explicit online disk-attach path behind a default-false internal gate with exact attachment identity, observed device presence requirement, no stopped staging fallback, proven-not-applied unwind vs ambiguous `InspectRequired`, no UI/CLI, no token advertisement, and no live-KVM qualification) | `/vm.add-disk` | `DiskConfig` | `PciDeviceInfo` | VM booted |
 | Add fs | `/vm.add-fs` | `FsConfig` | `PciDeviceInfo` | VM booted |
 | Add pmem | `/vm.add-pmem` | `PmemConfig` | `PciDeviceInfo` | VM booted |
 | Add net (ADR-053 design-only live NIC attach target for a qualified running-VM Core path after nwd transactional port attach; existing Core `AttachNetwork` remains stopped-only and this endpoint is not wired to Core/live-KVM-qualified yet) | `/vm.add-net` | `NetConfig` | `PciDeviceInfo` | VM booted |

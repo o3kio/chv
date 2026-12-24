@@ -1356,6 +1356,10 @@ pub struct ResizeVolumeReplayRecord {
     pub error_code: Option<String>,
 }
 
+/// ADR-053 O2b: durable replay record for an online `AttachVolume`.
+/// This reuses the existing `operations` columns only; no schema change.
+pub type AttachVolumeReplayRecord = ResizeVolumeReplayRecord;
+
 #[derive(sqlx::FromRow)]
 struct ResizeVolumeReplayRow {
     operation_id: String,
@@ -2381,6 +2385,67 @@ impl OperationRepository {
         .fetch_optional(&self.pool)
         .await?;
         row.map(resize_replay_from_row).transpose()
+    }
+
+    /// ADR-053 O2b: read an `AttachVolume` replay row by idempotency key.
+    pub async fn find_attach_volume_replay_by_key(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<Option<AttachVolumeReplayRecord>, StoreError> {
+        let row: Option<ResizeVolumeReplayRow> = sqlx::query_as(
+            "SELECT operation_id, idempotency_key, status, operation_type, resource_id, \
+                    desired_generation, expected_generation, correlation_id, \
+                    dispatch_node_id, error_code \
+             FROM operations WHERE idempotency_key = $1",
+        )
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(resize_replay_from_row).transpose()
+    }
+
+    /// ADR-053 O2b: read an `AttachVolume` replay row by durable operation id.
+    pub async fn find_attach_volume_replay_by_operation_id(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<Option<AttachVolumeReplayRecord>, StoreError> {
+        let row: Option<ResizeVolumeReplayRow> = sqlx::query_as(
+            "SELECT operation_id, idempotency_key, status, operation_type, resource_id, \
+                    desired_generation, expected_generation, correlation_id, \
+                    dispatch_node_id, error_code \
+             FROM operations WHERE operation_id = $1",
+        )
+        .bind(operation_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(resize_replay_from_row).transpose()
+    }
+
+    /// ADR-053 O2b: find online `AttachVolume` rows for a volume by the exact
+    /// online correlation prefix without an operation id. Bounded by two so
+    /// an ambiguous duplicate observation fails closed.
+    pub async fn find_attach_volume_replays_by_correlation_prefix(
+        &self,
+        volume_id: &ResourceId,
+        correlation_prefix: &str,
+    ) -> Result<Vec<AttachVolumeReplayRecord>, StoreError> {
+        let like = format!("{correlation_prefix}%");
+        let rows: Vec<ResizeVolumeReplayRow> = sqlx::query_as(
+            "SELECT operation_id, idempotency_key, status, operation_type, resource_id, \
+                    desired_generation, expected_generation, correlation_id, \
+                    dispatch_node_id, error_code \
+             FROM operations \
+             WHERE operation_type = 'AttachVolume' \
+               AND resource_id = $1 \
+               AND correlation_id LIKE $2 \
+             ORDER BY requested_at ASC, operation_id ASC \
+             LIMIT 2",
+        )
+        .bind(volume_id.as_str())
+        .bind(like)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(resize_replay_from_row).collect()
     }
 
     /// Core-managed `DeleteVolumeSnapshot` accept with an auto-reserved

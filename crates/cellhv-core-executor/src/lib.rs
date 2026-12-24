@@ -56,6 +56,24 @@ pub enum RuntimeFailure {
     /// ADR-053 O2a: online resize requires the attached VM to be strictly
     /// Running in both desired and observed state and its VMM reachable.
     ResizeVmNotRunning,
+    /// ADR-053 O2b: online disk attach static qualification failed closed.
+    AttachOnlineFieldsInvalid,
+    /// ADR-053 O2b: online disk attach requires an explicit attachment id
+    /// distinct from the legacy volume-id-derived identity.
+    AttachLegacyIdForbidden,
+    /// ADR-053 O2b: the target volume still has an active attachment/session.
+    AttachVolumeAttached,
+    /// ADR-053 O2b: the explicit attachment identity conflicts with an
+    /// existing attachment or resident side effect.
+    AttachAttachmentConflict,
+    /// ADR-053 O2b: the online-attach target VM is missing.
+    AttachVmNotFound,
+    /// ADR-053 O2b: the online-attach target VM is not strictly Running.
+    AttachVmNotRunning,
+    /// ADR-053 O2b: the online-attach target VMM is unreachable.
+    AttachVmUnreachable,
+    /// ADR-053 O2b: the online-attach target VM power state is unobserved.
+    AttachVmStateUnobserved,
     /// ADR-053 O2a: the storage carrier was durably grown but the device
     /// resize was proven not applied. Same-operation retry may retry only the
     /// device step; it must never grow storage again or report success.
@@ -152,6 +170,16 @@ pub enum RuntimeFailure {
         original_detail: String,
         rollback: String,
     },
+    /// ADR-053 O2b review: a volume open/attach failed and the follow-up
+    /// session close also failed, so a stord session/lease may leak. Carries
+    /// both underlying causes and escalates the public code to retryable
+    /// `RUNTIME_UNAVAILABLE` while preserving structured original/cleanup
+    /// evidence in the terminal journal.
+    VolumeSessionCleanupFailed {
+        original: Box<RuntimeFailure>,
+        original_detail: String,
+        cleanup: String,
+    },
 }
 impl RuntimeFailure {
     /// The stable public failure code carried into the Core ack/journal.
@@ -176,6 +204,14 @@ impl RuntimeFailure {
             Self::ResizeVmNotStopped => "RESIZE_VM_NOT_STOPPED",
             Self::ResizeVmStateUnobserved => "RESIZE_VM_STATE_UNOBSERVED",
             Self::ResizeVmNotRunning => "RESIZE_VM_NOT_RUNNING",
+            Self::AttachOnlineFieldsInvalid => "ATTACH_ONLINE_FIELDS_INVALID",
+            Self::AttachLegacyIdForbidden => "ATTACH_LEGACY_ID_FORBIDDEN",
+            Self::AttachVolumeAttached => "ATTACH_VOLUME_ATTACHED",
+            Self::AttachAttachmentConflict => "ATTACH_ATTACHMENT_CONFLICT",
+            Self::AttachVmNotFound => "ATTACH_VM_NOT_FOUND",
+            Self::AttachVmNotRunning => "ATTACH_VM_NOT_RUNNING",
+            Self::AttachVmUnreachable => "ATTACH_VM_UNREACHABLE",
+            Self::AttachVmStateUnobserved => "ATTACH_VM_STATE_UNOBSERVED",
             Self::ResizeStorageGrownDevicePending => "RESIZE_STORAGE_GROWN_DEVICE_PENDING",
             Self::ResourceExhausted => "RESOURCE_EXHAUSTED",
             Self::AttachDiskBufferedIo => "ATTACH_DISK_BUFFERED_IO",
@@ -215,6 +251,7 @@ impl RuntimeFailure {
             Self::RuntimeUnavailable => "RUNTIME_UNAVAILABLE",
             Self::Internal => "INTERNAL",
             Self::NetworkAttachmentRollbackFailed { original, .. } => original.code(),
+            Self::VolumeSessionCleanupFailed { .. } => "RUNTIME_UNAVAILABLE",
         }
     }
 
@@ -252,6 +289,29 @@ impl RuntimeFailure {
                     "rollback_failed": true,
                     "original_error": original_error,
                     "rollback_failures": rollback,
+                })
+            }
+            Self::VolumeSessionCleanupFailed {
+                original,
+                original_detail,
+                cleanup,
+            } => {
+                let original_code = original.code();
+                let original_error = original.into_json();
+                let reason = match original_error.get("reason").and_then(|v| v.as_str()) {
+                    Some(reason) => format!(
+                        "original failure ({original_code}): {original_detail} ({reason}); session close also failed: {cleanup}"
+                    ),
+                    None => format!(
+                        "original failure ({original_code}): {original_detail}; session close also failed: {cleanup}"
+                    ),
+                };
+                serde_json::json!({
+                    "code": "RUNTIME_UNAVAILABLE",
+                    "reason": reason,
+                    "session_cleanup_failed": true,
+                    "original_error": original_error,
+                    "cleanup_failures": cleanup,
                 })
             }
             _ => serde_json::json!({"code": self.code()}),

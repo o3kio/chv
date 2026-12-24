@@ -134,6 +134,8 @@ pub enum LegacyVmMutation {
         vm_id: String,
         volume_id: String,
         spec_json: Vec<u8>,
+        attachment_id: String,
+        online: bool,
     },
     /// E07: dynamic volume detach. `volume_id` is the stord session identity;
     /// the legacy attachment id is the same volume id by convention.
@@ -333,12 +335,19 @@ pub fn adapt_legacy_vm_mutation(
             vm_id,
             volume_id,
             spec_json,
+            attachment_id,
+            online,
         } => {
-            let attachment = convert_attach_spec(&volume_id, &spec_json)?;
+            let attachment =
+                convert_attach_spec_with_intent(&volume_id, &spec_json, &attachment_id, online)?;
             let vm_id = VmId::new(vm_id)?;
             (
                 vm_id.clone(),
-                MutationCommand::AttachVolume { vm_id, attachment },
+                MutationCommand::AttachVolume {
+                    vm_id,
+                    attachment,
+                    online,
+                },
             )
         }
         LegacyVmMutation::DetachVolume { vm_id, volume_id } => {
@@ -1701,11 +1710,49 @@ fn tuning_from_legacy(overrides: chv_common::hypervisor::HypervisorOverrides) ->
 /// emitted empty bytes, and the legacy handler's serde parse rejected them
 /// at the seam. The Core adapter normalizes to the documented "no keys means
 /// defaults" shape rather than refusing an otherwise attachable volume.
+#[cfg(test)]
 fn convert_attach_spec(
     volume_id: &str,
     spec_json: &[u8],
 ) -> Result<StorageAttachmentRef, ChvError> {
+    convert_attach_spec_with_intent(volume_id, spec_json, "", false)
+}
+
+/// ADR-053 O2b: parse the legacy attach carrier with explicit online intent.
+/// Offline/absent online intent keeps the historical derived identity and
+/// permissive carrier byte-for-byte. Online intent requires an explicit safe
+/// `attachment_id` distinct from the volume id and a strict local raw detached
+/// carrier; it never derives an identity or falls back to the stopped path.
+fn convert_attach_spec_with_intent(
+    volume_id: &str,
+    spec_json: &[u8],
+    attachment_id: &str,
+    online: bool,
+) -> Result<StorageAttachmentRef, ChvError> {
     require_non_empty("volume_id", volume_id)?;
+    if !online {
+        if !attachment_id.is_empty() {
+            return Err(ChvError::InvalidArgument {
+                field: "attachment_id".to_owned(),
+                reason: "must be empty unless online attach intent is set".to_owned(),
+            });
+        }
+    } else {
+        if attachment_id.is_empty() {
+            return Err(ChvError::InvalidArgument {
+                field: "attachment_id".to_owned(),
+                reason: "is required for online attach and must not be derived from volume_id"
+                    .to_owned(),
+            });
+        }
+        if attachment_id == volume_id {
+            return Err(ChvError::InvalidArgument {
+                field: "attachment_id".to_owned(),
+                reason: "online attach requires an explicit attachment_id distinct from volume_id"
+                    .to_owned(),
+            });
+        }
+    }
     let spec: serde_json::Value = if spec_json.is_empty() {
         serde_json::json!({})
     } else {
@@ -1795,8 +1842,57 @@ fn convert_attach_spec(
                 }
             }
         };
+    if online {
+        let object = spec.as_object().ok_or_else(|| ChvError::InvalidArgument {
+            field: "volume_spec_json".to_owned(),
+            reason: "online attach requires a JSON object carrier".to_owned(),
+        })?;
+        for key in object.keys() {
+            if !matches!(
+                key.as_str(),
+                "backend_class" | "locator" | "image_type" | "read_only"
+            ) {
+                return Err(ChvError::InvalidArgument {
+                    field: key.clone(),
+                    reason: format!(
+                        "online attach does not accept spec field '{key}' (only backend_class, locator, image_type, read_only)"
+                    ),
+                });
+            }
+        }
+        if read_only {
+            return Err(ChvError::InvalidArgument {
+                field: "read_only".to_owned(),
+                reason: "online attach only qualifies writable data volumes".to_owned(),
+            });
+        }
+        if !matches!(backend_class.as_deref(), None | Some("local")) {
+            return Err(ChvError::InvalidArgument {
+                field: "backend_class".to_owned(),
+                reason: "online attach only qualifies backend class local".to_owned(),
+            });
+        }
+        if !matches!(image_type.as_deref(), None | Some("raw")) {
+            return Err(ChvError::InvalidArgument {
+                field: "image_type".to_owned(),
+                reason: "online attach only qualifies raw image type".to_owned(),
+            });
+        }
+        let canonical_locator = format!("{volume_id}.img");
+        if locator.as_deref() != Some(canonical_locator.as_str()) {
+            return Err(ChvError::InvalidArgument {
+                field: "locator".to_owned(),
+                reason: format!("online attach requires canonical locator '{canonical_locator}'"),
+            });
+        }
+    }
+    let explicit_id = if online {
+        attachment_id.to_owned()
+    } else {
+        cellhv_nodecache_migration::legacy_storage_attachment_id(volume_id)
+    };
     let attachment = StorageAttachmentRef {
-        attachment_id: cellhv_nodecache_migration::legacy_storage_attachment_id(volume_id),
+        attachment_id: explicit_id,
         storage_ref: volume_id.to_owned(),
         read_only,
         size_bytes: None,
@@ -4288,6 +4384,178 @@ mod tests {
         assert!(convert_attach_spec("volume-c", b"{").is_err());
         let partial = serde_json::json!({"nfs": {"mount_path": "/mnt/chv-shared"}}).to_string();
         assert!(convert_attach_spec("volume-d", partial.as_bytes()).is_err());
+    }
+
+    /// ADR-053 O2b: online attach conversion requires an explicit safe
+    /// attachment id distinct from the volume id and a strict local raw
+    /// canonical carrier. Offline conversion keeps the derived id and
+    /// permissive carrier unchanged; online never derives an identity or
+    /// accepts unknown/non-local/read-only/NFS/direct fields.
+    #[test]
+    fn online_attach_spec_requires_explicit_local_raw_canonical_carrier() {
+        let canonical = serde_json::json!({
+            "backend_class": "local",
+            "locator": "vol-online.img",
+        })
+        .to_string();
+        let attachment = convert_attach_spec_with_intent(
+            "vol-online",
+            canonical.as_bytes(),
+            "disk-online",
+            true,
+        )
+        .unwrap();
+        assert_eq!(attachment.attachment_id, "disk-online");
+        assert_eq!(attachment.storage_ref, "vol-online");
+        assert!(!attachment.read_only);
+        assert_eq!(attachment.backend_class.as_deref(), Some("local"));
+        assert_eq!(attachment.image_type, None);
+        assert_eq!(attachment.locator.as_deref(), Some("vol-online.img"));
+        assert_eq!(attachment.size_bytes, None);
+        assert_eq!(attachment.seed_from, None);
+        assert_eq!(attachment.nfs_mount_path, None);
+        assert_eq!(attachment.nfs_fsid, None);
+        assert_eq!(attachment.migratable, None);
+        assert_eq!(attachment.direct, None);
+
+        // An explicit raw declaration and read_only=false are also canonical.
+        let with_raw = serde_json::json!({
+            "backend_class": "local",
+            "locator": "vol-online.img",
+            "image_type": "raw",
+            "read_only": false,
+        })
+        .to_string();
+        let with_raw =
+            convert_attach_spec_with_intent("vol-online", with_raw.as_bytes(), "disk-online", true)
+                .unwrap();
+        assert_eq!(with_raw.image_type.as_deref(), Some("raw"));
+        assert!(!with_raw.read_only);
+
+        let rejected: Vec<(&str, &str, &str)> = vec![
+            (
+                "missing attachment id",
+                "vol-online",
+                r#"{"backend_class":"local","locator":"vol-online.img"}"#,
+            ),
+            (
+                "derived attachment id",
+                "vol-online",
+                r#"{"backend_class":"local","locator":"vol-online.img"}"#,
+            ),
+            (
+                "unsafe attachment id",
+                "vol-online",
+                r#"{"backend_class":"local","locator":"vol-online.img"}"#,
+            ),
+            (
+                "size hint",
+                "vol-online",
+                r#"{"backend_class":"local","locator":"vol-online.img","size_bytes":4096}"#,
+            ),
+            (
+                "seed hint",
+                "vol-online",
+                r#"{"backend_class":"local","locator":"vol-online.img","seed_from":"/seed.img"}"#,
+            ),
+            (
+                "nfs block",
+                "vol-online",
+                r#"{"backend_class":"nfs","locator":"vol-online.img","nfs":{"mount_path":"/mnt/chv-shared","fsid":"fsid-1","image_type":"raw","migratable":false}}"#,
+            ),
+            (
+                "direct hint",
+                "vol-online",
+                r#"{"backend_class":"local","locator":"vol-online.img","direct":true}"#,
+            ),
+            (
+                "unknown field",
+                "vol-online",
+                r#"{"backend_class":"local","locator":"vol-online.img","lease_purpose":"data"}"#,
+            ),
+            (
+                "read-only",
+                "vol-online",
+                r#"{"backend_class":"local","locator":"vol-online.img","read_only":true}"#,
+            ),
+            (
+                "non-local backend",
+                "vol-online",
+                r#"{"backend_class":"lvm","locator":"vol-online.img"}"#,
+            ),
+            (
+                "qcow2 image",
+                "vol-online",
+                r#"{"backend_class":"local","locator":"vol-online.img","image_type":"qcow2"}"#,
+            ),
+            (
+                "non-canonical locator",
+                "vol-online",
+                r#"{"backend_class":"local","locator":"other.img"}"#,
+            ),
+            (
+                "missing locator",
+                "vol-online",
+                r#"{"backend_class":"local"}"#,
+            ),
+            ("non-object carrier", "vol-online", r#"[]"#),
+        ];
+        for (index, (label, volume_id, spec_json)) in rejected.into_iter().enumerate() {
+            let attachment_id = match label {
+                "missing attachment id" => "",
+                "derived attachment id" => volume_id,
+                "unsafe attachment id" => "../disk",
+                _ => "disk-online",
+            };
+            let result = convert_attach_spec_with_intent(
+                volume_id,
+                spec_json.as_bytes(),
+                attachment_id,
+                true,
+            );
+            assert!(
+                result.is_err(),
+                "{index} {label}: must be rejected, got {result:?}"
+            );
+        }
+
+        // Attachment identity is only valid with online intent on the legacy carrier.
+        let offline = convert_attach_spec_with_intent(
+            "vol-online",
+            canonical.as_bytes(),
+            "disk-online",
+            false,
+        );
+        assert!(offline.is_err(), "offline attachment_id must be refused");
+
+        // The adapter carries explicit online intent and the exact identity
+        // into the Core command without deriving it from volume_id.
+        let intent = adapt_legacy_vm_mutation(
+            &meta(),
+            "node-a",
+            LegacyVmMutation::AttachVolume {
+                vm_id: "vm-a".to_owned(),
+                volume_id: "vol-online".to_owned(),
+                spec_json: canonical.into_bytes(),
+                attachment_id: "disk-online".to_owned(),
+                online: true,
+            },
+            version(3),
+        )
+        .unwrap();
+        let MutationCommand::AttachVolume {
+            vm_id,
+            attachment,
+            online,
+        } = intent.submission.command
+        else {
+            panic!("expected AttachVolume command");
+        };
+        assert_eq!(vm_id.as_str(), "vm-a");
+        assert!(online);
+        assert_eq!(attachment.attachment_id, "disk-online");
+        assert_eq!(attachment.storage_ref, "vol-online");
+        assert_eq!(attachment.locator.as_deref(), Some("vol-online.img"));
     }
 
     /// #984: the generic top-level `image_type` reaches the Core definition

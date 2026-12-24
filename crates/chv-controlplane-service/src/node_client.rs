@@ -1188,6 +1188,50 @@ impl NodeClient {
         image_type: Option<&str>,
         nfs: Option<&NfsSpec>,
     ) -> Result<proto::AckResponse, ChvError> {
+        self.attach_volume_with_online(
+            node_id,
+            volume_id,
+            vm_id,
+            generation,
+            operation_id,
+            requested_by,
+            backend_class,
+            volume_kind,
+            image_type,
+            nfs,
+            false,
+            None,
+        )
+        .await
+    }
+
+    /// ADR-053 O2b: `AttachVolume` dispatch carrying explicit online intent
+    /// and the exact safe attachment id. Absent/false/empty preserves the
+    /// historical stopped/offline wire shape byte-for-byte. Online dispatch
+    /// carries the canonical writable local raw data carrier (`backend_class:
+    /// local`, locator `{volume_id}.img`, `image_type: raw`) and never omits
+    /// the explicit attachment id.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn attach_volume_with_online(
+        &mut self,
+        node_id: &str,
+        volume_id: &str,
+        vm_id: &str,
+        generation: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+        backend_class: Option<&str>,
+        volume_kind: Option<&str>,
+        image_type: Option<&str>,
+        nfs: Option<&NfsSpec>,
+        online: bool,
+        attachment_id: Option<&str>,
+    ) -> Result<proto::AckResponse, ChvError> {
+        let volume_spec_json = if online {
+            volume_attach_spec_json(volume_id, Some("local"), Some("data"), Some("raw"), None)
+        } else {
+            volume_attach_spec_json(volume_id, backend_class, volume_kind, image_type, nfs)
+        };
         let req = proto::AttachVolumeRequest {
             meta: Some(proto::RequestMeta {
                 operation_id: operation_id.to_string(),
@@ -1205,14 +1249,10 @@ impl NodeClient {
                 // volume's KIND rides it too, so a standalone volume's
                 // attach opens at the #513 create carrier's locator
                 // instead of the bare-id default's second file.
-                volume_spec_json: volume_attach_spec_json(
-                    volume_id,
-                    backend_class,
-                    volume_kind,
-                    image_type,
-                    nfs,
-                ),
+                volume_spec_json,
             }),
+            attachment_id: attachment_id.unwrap_or("").to_string(),
+            online,
         };
         let method = "attach_volume";
         let span = tracing::info_span!("attach_volume", operation_id);

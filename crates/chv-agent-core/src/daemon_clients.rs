@@ -611,10 +611,35 @@ impl StordClient {
         volume_id: &str,
         backend_class: &str,
         locator: &str,
+        options: std::collections::HashMap<String, String>,
+        lease: Option<VolumeLeaseGrant>,
+        standby: bool,
+        operation_id: Option<&str>,
+    ) -> Result<(String, String, String), ChvError> {
+        self.open_volume_with_options_and_attachment(
+            volume_id,
+            backend_class,
+            locator,
+            options,
+            lease,
+            standby,
+            operation_id,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_volume_with_options_and_attachment(
+        &mut self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
         mut options: std::collections::HashMap<String, String>,
         lease: Option<VolumeLeaseGrant>,
         standby: bool,
         operation_id: Option<&str>,
+        attachment_id: Option<&str>,
     ) -> Result<(String, String, String), ChvError> {
         options
             .entry("volume_id".to_string())
@@ -641,6 +666,9 @@ impl StordClient {
             // and sets this flag so stord never compares/writes the witness
             // epoch (a `E+1` epoch here would fence the live source).
             standby,
+            // ADR-053 O2b: empty preserves the historical backend-derived
+            // attachment handle byte-for-byte.
+            attachment_id: attachment_id.unwrap_or_default().to_string(),
         };
         let span = tracing::info_span!("open_volume", operation_id = operation_id.unwrap_or(""));
         let resp = self

@@ -343,6 +343,18 @@ pub struct VmNicConfig {
     pub gateway: String,
 }
 
+/// ADR-053 O2b: post-add observation of the live VMM's device set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddedDiskObservation {
+    /// The live VMM reports the exact requested disk id/path/open mode/type.
+    Present,
+    /// The live VMM reports no matching disk (proven absent).
+    Absent,
+    /// The live VMM's device set could not be read or the matching entry did
+    /// not prove the requested open mode/type.
+    Uninspectable,
+}
+
 #[derive(Debug, Clone)]
 pub struct AddDiskParams {
     pub path: PathBuf,
@@ -540,6 +552,21 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
         params: &AddDiskParams,
         operation_id: Option<&str>,
     ) -> Result<String, ChvError>;
+
+    /// Observe whether the live VMM currently owns the exact requested disk.
+    /// ADR-053 O2b online attach requires positive `Present` observation
+    /// after `add_disk`; RPC acceptance alone is never success. The default
+    /// fails closed as unsupported so an adapter cannot silently skip proof.
+    async fn observe_added_disk(
+        &self,
+        _vm_id: &str,
+        _params: &AddDiskParams,
+        _operation_id: Option<&str>,
+    ) -> Result<AddedDiskObservation, ChvError> {
+        Err(ChvError::Unimplemented {
+            reason: "added-disk observation is unsupported by this hypervisor adapter".to_string(),
+        })
+    }
 
     async fn remove_device(
         &self,

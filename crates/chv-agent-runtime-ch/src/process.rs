@@ -12063,6 +12063,31 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         Ok(response_body)
     }
 
+    async fn observe_added_disk(
+        &self,
+        vm_id: &str,
+        params: &AddDiskParams,
+        operation_id: Option<&str>,
+    ) -> Result<chv_hypervisor_api::AddedDiskObservation, ChvError> {
+        let api_socket = self.get_vm_socket(vm_id).await?;
+        let live = inspect_live_disk(&api_socket, params).await.map_err(|error| {
+            warn!(vm_id = %vm_id, op = operation_id.unwrap_or("-"), error = %error, "could not observe the hot-added disk");
+            ChvError::AttachDiskLiveStateUnknown {
+                attachment_id: params.id.clone().unwrap_or_else(|| params.path.display().to_string()),
+                reason: format!("live VMM inspection failed after vm.add-disk: {error}"),
+            }
+        })?;
+        Ok(match disk_replay_decision(params, live) {
+            DiskReplayDecision::Accept => chv_hypervisor_api::AddedDiskObservation::Present,
+            DiskReplayDecision::NotPresent => chv_hypervisor_api::AddedDiskObservation::Absent,
+            DiskReplayDecision::RefuseBuffered
+            | DiskReplayDecision::RefuseImageTypeMismatch { .. }
+            | DiskReplayDecision::RefuseUninspectable => {
+                chv_hypervisor_api::AddedDiskObservation::Uninspectable
+            }
+        })
+    }
+
     async fn remove_device(
         &self,
         vm_id: &str,

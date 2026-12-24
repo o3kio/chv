@@ -35,21 +35,24 @@ The existing attach path can hot-plug a reachable VMM and stages
 online-attach claim and is not token-gated. See ADR-053 below for the proposed
 online contract and boundaries.
 
-## Online volume resize / disk attach / NIC attach (ADR-053; O2a volume-resize default-off, disk/NIC design only)
+## Online volume resize / disk attach / NIC attach (ADR-053; O2a volume resize and O2b disk attach default-off, live NIC design-only)
 
 These sequences are the ADR-053 target contract. The O2a online volume-resize
-carrier/stord/runtime path is implemented only behind an internal default-false
-CP/BFF gate; the agent does not advertise `online-volume-resize`, while CP/BFF
-admission requires the owning node's exact durable capability report (additive
-CP migration `0107_node_feature_capabilities.sql`; absent/empty/stale/malformed
-reports fail closed `FEATURE_UNAVAILABLE` before journaling), no UI/CLI control,
-and no live-KVM qualification. Default online requests remain refused. Online disk
-attach and live NIC attach remain **proposed design only (not implemented or
-advertised)**. Production enablement requires the corresponding default-off
-compatibility token (`online-volume-resize`, `online-volume-attach`,
-`online-nic-attach`) and strict desired+observed `Running` admission before
-journaling; absent token or unqualified state fails closed, and no path may
-stop/restart the VM or fall back to stopped/legacy effectors.
+and O2b online disk-attach carrier/stord/runtime paths are implemented only
+behind internal default-false CP/BFF gates; the agent does not advertise
+`online-volume-resize` or `online-volume-attach`, while CP/BFF admission
+requires the owning node's exact durable capability report (reusing additive CP
+migration `0107_node_feature_capabilities.sql`; absent/empty/stale/malformed
+reports fail closed `FEATURE_UNAVAILABLE` before journaling and dispatch
+rechecks withdrawal), no UI/CLI control, and no live-KVM qualification. Default
+online requests remain refused. Live NIC attach remains **proposed design only
+(not implemented or advertised)**. Production enablement requires the
+corresponding default-off compatibility token (`online-volume-resize`,
+`online-volume-attach`, `online-nic-attach`) and strict desired+observed
+`Running` admission before journaling; absent token/authority or unqualified
+state/class/format/ownership fails closed, malformed/partial online fields are
+refused, and no path may stop/restart the VM or fall back to stopped/legacy
+effectors. Stopped/offline canonical requests/digests stay byte-compatible.
 
 1. **Online volume resize.** CP/BFF admits explicit online resize with durable
    `attached_vm_id` + exact `attachment_id`, positive generation, growth-only
@@ -63,14 +66,27 @@ stop/restart the VM or fall back to stopped/legacy effectors.
    storage-grown/device-pending partial state; ambiguous/lost-reply enters
    `InspectRequired`; no truncate/close/restart rollback. Guest must rescan/
    detect capacity and grow filesystems.
-2. **Online disk attach.** CP/BFF classifies `AttachVolume` as online for a
-   strictly Running target and gates the token. Core journals the desired
-   attachment with VM lock. Runtime opens/attaches the stord session with the
-   exact attachment/disk id and calls `adapter.add_disk` on the reachable VMM;
-   VMM `NotFound`/unreachable fails closed under online intent (no
-   `vm-config.json` next-boot staging). Proven `AttachDiskNotApplied` unwinds
-   detach/close; ambiguous failure preserves the session and surfaces typed
-   failure/`InspectRequired`. Guest must enumerate the new disk.
+2. **Online disk attach.** `AttachVolume` carries additive explicit `online`
+   intent plus a safe exact `attachment_id != volume_id`; absent/default fields
+   preserve offline behavior. CP/BFF gate `online-volume-attach` and require
+   exact `core-managed` authority, the owning node's exact durable capability
+   report, local raw `data` volume, clean detached ownership, no lease/copy/
+   migration conflict, and a strictly Running VM before journaling. Core
+   validates and journals the desired attachment with VM lock; the desired
+   attachment remains distinct from observed device/session truth. Runtime
+   proves strict Running under durable authority, opens/attaches stord with
+   `OpenVolumeRequest.attachment_id` (distinct protocol attachment handle vs
+   backend-derived handle), then calls `adapter.add_disk` with the exact disk
+   id/image type on the reachable Running VMM. Success requires observed VMM
+   device presence (`AddedDiskObservation::Present`), not RPC acceptance alone,
+   and records durable step evidence in existing Core events. VMM `NotFound`/
+   unreachable/non-running under online intent is a typed failure with no
+   `vm-config.json` next-boot staging, no stop/restart/recreate, and no legacy
+   `AddDisk`/`add_disk` fallback. Proven `AttachDiskNotApplied` unwinds the new
+   session via detach/close; other/ambiguous outcomes preserve the session and
+   surface typed failure/`InspectRequired` without destructive rollback or
+   blind resend. Guest must enumerate/detect the new disk; no guest filesystem
+   automation is claimed.
 3. **Live NIC attach.** CP/BFF admits `AttachNetworkRequest.online` only for a
    strictly Running target with the token. Core journals a distinct live
    operation with VM lock. nwd transactionally attaches the port/tap/DHCP under

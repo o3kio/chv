@@ -35,8 +35,8 @@
 //! persistence; the fallback narrows that debt to the cache-empty case.
 
 use crate::adapter::{
-    CloudHypervisorAdapter, SnapshotResumeGate, SnapshotVmFailure, StoppedVmNetworkMutation,
-    StoppedVmNetworkMutationError, VmConfig, VmDiskConfig, VmNicConfig,
+    AddedDiskObservation, CloudHypervisorAdapter, SnapshotResumeGate, SnapshotVmFailure,
+    StoppedVmNetworkMutation, StoppedVmNetworkMutationError, VmConfig, VmDiskConfig, VmNicConfig,
 };
 use crate::restore_marker::{
     self, MarkerReadError, RestoreMarker, RestorePhase, SnapshotDestinationError,
@@ -1333,7 +1333,7 @@ impl CloudHypervisorCoreRuntime {
                     op_id,
                 )
                 .await;
-                return Err(Self::map_err(e));
+                return Err(e);
             }
         }
         for network in &definition.networks {
@@ -1526,16 +1526,17 @@ impl CloudHypervisorCoreRuntime {
         op_id: &str,
         disks: &mut Vec<VmDiskConfig>,
         opened: &mut Vec<(String, String, bool)>,
-    ) -> Result<(), ChvError> {
+    ) -> Result<(), RuntimeFailure> {
         // Validate and canonicalize the declared type before any stord side
         // effect, exactly like the live attach path: an NFS volume is always
         // exported as `{volume_id}.img` even when its content is qcow2, and
         // an unknown value must not silently become Raw or autodetect.
-        let image_type = declared_image_type(storage.image_type.as_deref())?;
+        let image_type =
+            declared_image_type(storage.image_type.as_deref()).map_err(Self::map_err)?;
         let mut normalized = storage.clone();
         normalized.image_type = image_type.map(str::to_string);
         let (handle, export_path) = self
-            .open_and_attach_volume_handle(&normalized, vm_dir, vm_id, op_id)
+            .open_and_attach_volume_handle(&normalized, vm_dir, vm_id, op_id, None)
             .await?;
         opened.push((storage.storage_ref.clone(), handle, true));
         disks.push(VmDiskConfig {
@@ -1654,43 +1655,108 @@ impl CloudHypervisorCoreRuntime {
         vm_dir: &Path,
         vm_id: &str,
         op_id: &str,
-    ) -> Result<(String, String), ChvError> {
+        explicit_attachment_id: Option<&str>,
+    ) -> Result<(String, String), RuntimeFailure> {
         let volume_id = storage.storage_ref.as_str();
-        let (backend_class, locator, open_options, _image_type) =
-            self.storage_open_plan(storage, vm_dir)?;
-        let (_volume_id, handle, _export_path) = self
-            .resources
-            .open_volume(
-                volume_id,
-                &backend_class,
-                &locator,
-                storage.read_only,
-                open_options,
-                Some(op_id),
-            )
-            .await?;
+        let (backend_class, locator, open_options, _image_type) = self
+            .storage_open_plan(storage, vm_dir)
+            .map_err(Self::map_err)?;
+        let (_volume_id, handle, _export_path) = match explicit_attachment_id {
+            Some(attachment_id) => {
+                let opened = self
+                    .resources
+                    .open_volume_with_attachment(
+                        volume_id,
+                        &backend_class,
+                        &locator,
+                        storage.read_only,
+                        open_options,
+                        Some(op_id),
+                        Some(attachment_id),
+                    )
+                    .await
+                    .map_err(Self::map_err)?;
+                if opened.1 != attachment_id {
+                    let returned = opened.1.clone();
+                    let original_detail = format!(
+                        "stord opened volume {volume_id} with handle '{returned}', expected explicit attachment_id '{attachment_id}'"
+                    );
+                    match self
+                        .resources
+                        .close_volume(volume_id, &returned, Some(op_id))
+                        .await
+                    {
+                        Ok(()) => {
+                            return Err(RuntimeFailure::Conflict);
+                        }
+                        Err(close_error) => {
+                            let cleanup = format!(
+                                "close_volume volume {volume_id} handle '{returned}': {close_error}"
+                            );
+                            error!(
+                                vm_id,
+                                volume_id,
+                                operation_id = op_id,
+                                original = %original_detail,
+                                error = %close_error,
+                                "stord returned a mismatched explicit attachment handle and the follow-up close also failed; the session may leak its lease"
+                            );
+                            return Err(RuntimeFailure::VolumeSessionCleanupFailed {
+                                original: Box::new(RuntimeFailure::Conflict),
+                                original_detail,
+                                cleanup,
+                            });
+                        }
+                    }
+                }
+                opened
+            }
+            None => self
+                .resources
+                .open_volume(
+                    volume_id,
+                    &backend_class,
+                    &locator,
+                    storage.read_only,
+                    open_options,
+                    Some(op_id),
+                )
+                .await
+                .map_err(Self::map_err)?,
+        };
         match self
             .resources
             .attach_volume_to_vm(volume_id, vm_id, &handle, Some(op_id))
             .await
         {
             Ok((_export_kind, export_path)) => Ok((handle, export_path)),
-            Err(error) => {
-                if let Err(close_error) = self
-                    .resources
-                    .close_volume(volume_id, &handle, Some(op_id))
-                    .await
-                {
+            Err(error) => match self
+                .resources
+                .close_volume(volume_id, &handle, Some(op_id))
+                .await
+            {
+                Ok(()) => Err(Self::map_err(error)),
+                Err(close_error) => {
+                    let original_detail = error.to_string();
+                    let cleanup =
+                        format!("close_volume volume {volume_id} handle '{handle}': {close_error}");
+                    let original = Self::map_err(error);
                     error!(
                         vm_id,
                         volume_id,
                         operation_id = op_id,
+                        original = ?original,
+                        original_detail = %original_detail,
                         error = %close_error,
                         "attach failed and the follow-up volume close also failed; the session may leak its lease"
                     );
+                    Err(RuntimeFailure::VolumeSessionCleanupFailed {
+                        original: Box::new(original),
+                        original_detail,
+                        cleanup,
+                    })
                 }
-                Err(error)
-            }
+            },
         }
     }
 
@@ -1711,6 +1777,7 @@ impl CloudHypervisorCoreRuntime {
         let MutationCommand::AttachVolume {
             vm_id,
             mut attachment,
+            online,
         } = Self::request_command(&operation.request)?
         else {
             return Err(RuntimeFailure::InvalidRequest);
@@ -1734,12 +1801,213 @@ impl CloudHypervisorCoreRuntime {
         // declared identity comparison above is deliberately case-insensitive.
         attachment.image_type = image_type.map(str::to_string);
         let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
+        if online {
+            // ADR-053 O2b defense in depth: online intent must keep its
+            // explicit, non-derived attachment identity and clean local raw
+            // detached qualification, prove the VM strictly Running through
+            // durable authority and the live VMM, then hot-plug only onto that
+            // Running VMM. Any failure before the device step performs no
+            // stopped staging/fallback; after the step an unproven outcome
+            // preserves the session and reports Ambiguous.
+            if attachment.attachment_id == attachment.storage_ref {
+                return Err(RuntimeFailure::AttachLegacyIdForbidden);
+            }
+            let canonical_locator = format!("{}.img", attachment.storage_ref);
+            let online_qualified = !attachment.read_only
+                && attachment.size_bytes.is_none()
+                && attachment.seed_from.is_none()
+                && matches!(attachment.backend_class.as_deref(), None | Some("local"))
+                && attachment.nfs_mount_path.is_none()
+                && attachment.nfs_fsid.is_none()
+                && attachment.migratable.is_none()
+                && attachment.direct.is_none()
+                && attachment
+                    .image_type
+                    .as_deref()
+                    .is_none_or(|image_type| image_type == "raw")
+                && attachment.locator.as_deref() == Some(canonical_locator.as_str());
+            if !online_qualified {
+                return Err(RuntimeFailure::AttachOnlineFieldsInvalid);
+            }
+            let Some(authority) = self.bound_migration_authority() else {
+                return Err(RuntimeFailure::RuntimeUnavailable);
+            };
+            let parsed_vm = VmId::new(vm_id).map_err(|_| RuntimeFailure::InvalidRequest)?;
+            match authority.vm(parsed_vm).await {
+                Ok(definition) => {
+                    if definition.requested_power_state != RequestedPowerState::Running {
+                        return Err(RuntimeFailure::AttachVmNotRunning);
+                    }
+                    match definition.observed_power_state {
+                        ObservedPowerState::Unknown => {
+                            return Err(RuntimeFailure::AttachVmStateUnobserved);
+                        }
+                        ObservedPowerState::Running => {}
+                        _ => return Err(RuntimeFailure::AttachVmNotRunning),
+                    }
+                }
+                Err(AuthorityActorError::Service(error))
+                    if matches!(error, OperationServiceError::Store(_))
+                        && error.class() == cellhv_core_operations::ErrorClass::NotFound =>
+                {
+                    return Err(RuntimeFailure::AttachVmNotFound);
+                }
+                Err(_) => return Err(RuntimeFailure::AttachVmStateUnobserved),
+            }
+            match self.adapter.vm_info(vm_id).await {
+                Ok(info) if info.state.eq_ignore_ascii_case("Running") => {}
+                Ok(_) => return Err(RuntimeFailure::AttachVmNotRunning),
+                Err(ChvError::NotFound { .. }) => return Err(RuntimeFailure::AttachVmNotFound),
+                Err(_) => return Err(RuntimeFailure::AttachVmUnreachable),
+            }
+            if self
+                .volume_in_use
+                .any_attachment(attachment.storage_ref.as_str())
+                .await
+                .is_some()
+            {
+                return Err(RuntimeFailure::AttachVolumeAttached);
+            }
+            match self.side_effects.lock() {
+                Ok(map) => {
+                    if map.values().any(|effects| {
+                        effects.volumes.iter().any(|(volume_id, handle, _)| {
+                            volume_id == attachment.storage_ref.as_str()
+                                || handle == attachment.attachment_id.as_str()
+                        })
+                    }) {
+                        return Err(RuntimeFailure::AttachAttachmentConflict);
+                    }
+                }
+                Err(_) => return Err(RuntimeFailure::AttachAttachmentConflict),
+            }
+            let explicit_attachment_id = attachment.attachment_id.clone();
+            let (handle, export_path) = match self
+                .open_and_attach_volume_handle(
+                    &attachment,
+                    &vm_dir,
+                    vm_id,
+                    op_id,
+                    Some(explicit_attachment_id.as_str()),
+                )
+                .await
+            {
+                Ok(value) => value,
+                Err(failure) => return Err(failure),
+            };
+            let params = AddDiskParams {
+                path: PathBuf::from(&export_path),
+                read_only: false,
+                id: Some(explicit_attachment_id.clone()),
+                image_type: Some("raw".to_string()),
+                direct: false,
+            };
+            let parsed_op = cellhv_core_types::OperationId::new(op_id.to_string())
+                .map_err(|_| RuntimeFailure::InvalidRequest)?;
+            authority
+                .append_operation_event(
+                    parsed_op.clone(),
+                    format!("{op_id}:online-attach:session-opened"),
+                    "attach.session_opened".to_string(),
+                    serde_json::json!({
+                        "volume_id": attachment.storage_ref.as_str(),
+                        "vm_id": vm_id,
+                        "attachment_id": explicit_attachment_id.as_str(),
+                        "export_path": export_path.as_str(),
+                    }),
+                )
+                .await
+                .map_err(|_| RuntimeFailure::Ambiguous)?;
+            match self.adapter.add_disk(vm_id, &params, Some(op_id)).await {
+                Ok(_accepted) => {
+                    let observed = match self
+                        .adapter
+                        .observe_added_disk(vm_id, &params, Some(op_id))
+                        .await
+                    {
+                        Ok(observation) => observation,
+                        Err(error) => {
+                            warn!(
+                                vm_id,
+                                volume_id = attachment.storage_ref.as_str(),
+                                attachment_id = explicit_attachment_id.as_str(),
+                                operation_id = op_id,
+                                error = %error,
+                                "online attach could not observe the live disk after add-disk; preserving the session for inspection"
+                            );
+                            return Err(RuntimeFailure::Ambiguous);
+                        }
+                    };
+                    if observed != AddedDiskObservation::Present {
+                        warn!(
+                            vm_id,
+                            volume_id = attachment.storage_ref.as_str(),
+                            attachment_id = explicit_attachment_id.as_str(),
+                            operation_id = op_id,
+                            observation = ?observed,
+                            "online attach add-disk was accepted but the device was not observed present; preserving the session for inspection"
+                        );
+                        return Err(RuntimeFailure::Ambiguous);
+                    }
+                    authority
+                        .append_operation_event(
+                            parsed_op,
+                            format!("{op_id}:online-attach:device-added"),
+                            "attach.device_added".to_string(),
+                            serde_json::json!({
+                                "volume_id": attachment.storage_ref.as_str(),
+                                "vm_id": vm_id,
+                                "attachment_id": explicit_attachment_id.as_str(),
+                                "export_path": export_path.as_str(),
+                                "observed_device_present": true,
+                            }),
+                        )
+                        .await
+                        .map_err(|_| RuntimeFailure::Ambiguous)?;
+                    if let Ok(mut map) = self.side_effects.lock() {
+                        if let Some(entry) = map.get_mut(vm_id) {
+                            entry
+                                .volumes
+                                .push((attachment.storage_ref.clone(), handle, true));
+                        }
+                    }
+                    return Ok(Some(serde_json::json!({
+                        "volume_id": attachment.storage_ref.as_str(),
+                        "vm_id": vm_id,
+                        "attachment_id": explicit_attachment_id.as_str(),
+                        "observed_device_present": true,
+                        "guest_visibility": false,
+                    })));
+                }
+                Err(error) if matches!(error, ChvError::AttachDiskNotApplied { .. }) => {
+                    let clean = self
+                        .unwind_dynamic_attach(vm_id, &attachment.storage_ref, &handle, op_id)
+                        .await;
+                    return Err(if clean {
+                        Self::map_err(error)
+                    } else {
+                        RuntimeFailure::RuntimeUnavailable
+                    });
+                }
+                Err(error) => {
+                    error!(
+                        vm_id,
+                        volume_id = attachment.storage_ref.as_str(),
+                        attachment_id = explicit_attachment_id.as_str(),
+                        operation_id = op_id,
+                        error = ?error,
+                        "online attach add-disk outcome is not proven-not-applied; preserving the session and reporting ambiguity"
+                    );
+                    return Err(RuntimeFailure::Ambiguous);
+                }
+            }
+        }
         let (handle, export_path) = match self
-            .open_and_attach_volume_handle(&attachment, &vm_dir, vm_id, op_id)
+            .open_and_attach_volume_handle(&attachment, &vm_dir, vm_id, op_id, None)
             .await
         {
             Ok(value) => value,
-            Err(error) => return Err(Self::map_err(error)),
+            Err(failure) => return Err(failure),
         };
         let params = AddDiskParams {
             path: PathBuf::from(&export_path),

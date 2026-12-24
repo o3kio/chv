@@ -34,7 +34,7 @@ attach/open/serve and lifecycle hooks.
 - no control-plane client responsibilities
 - no VM lifecycle management
 
-## Online resize contract (ADR-053; O2a default-off/unqualified)
+## Online resize and disk-attach contract (ADR-053; O2a/O2b default-off/unqualified)
 
 [ADR-053](../adr/053-online-volume-and-network-attachment.md) defines the
 online attached-resize contract. O2a implements the local raw stord path only
@@ -66,6 +66,24 @@ refusal and byte-compatible digests. Runtime storage-then-device ordering,
 partial storage-grown/device-pending retry, and ambiguous/`InspectRequired`
 handling follow ADR-053; see
 [`row-16-volume-resize.md`](../../design/row-16-volume-resize.md).
+
+O2b adds the online disk-attach storage seam on the same default-false internal
+gate (agent does not advertise `online-volume-attach`; CP/BFF require exact
+durable owning-node capability via reused CP migration
+`0107_node_feature_capabilities.sql`; no new Core/CP migration). Additive
+`OpenVolumeRequest.attachment_id` requires a safe explicit id when online intent
+is set and refuses an already-attached/conflicting existing session; stord uses
+that exact id as the protocol `attachment_handle`, keeps the backend-derived
+device handle separately (persisted in the session store's `backend_handle`
+column with local SQLite auto-migration), and routes attach/detach/close/resize/
+snapshot/migration operations through the backend handle. Exact-id replay is
+idempotent for the same volume/VM identity, a different id conflicts, and an
+empty/absent id preserves legacy behavior. Stord does no stopped/next-boot
+staging; runtime proves observed VMM device presence after `adapter.add_disk`
+and records durable step evidence in existing Core events. Proven-not-applied
+device failure unwinds the new session via detach/close; ambiguous outcomes
+preserve the session for `InspectRequired`. No live-KVM qualification or guest
+filesystem automation is claimed.
 
 ## Required properties
 - typed local API over Unix socket

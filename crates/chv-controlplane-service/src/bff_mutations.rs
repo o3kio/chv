@@ -27,6 +27,9 @@ pub struct ControlPlaneMutationService {
     /// ADR-053 O2a internal/default-off online-volume-resize gate. Production
     /// construction leaves this false and advertises no compatibility token.
     online_volume_resize_enabled: bool,
+    /// ADR-053 O2b internal/default-off online-volume-attach gate. Production
+    /// construction leaves this false and advertises no compatibility token.
+    online_volume_attach_enabled: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -89,6 +92,7 @@ impl ControlPlaneMutationService {
             pool,
             lifecycle_service,
             online_volume_resize_enabled: false,
+            online_volume_attach_enabled: false,
         }
     }
 
@@ -96,6 +100,13 @@ impl ControlPlaneMutationService {
     /// Production construction keeps the gate disabled and advertises no token.
     pub fn with_online_volume_resize_enabled(mut self, enabled: bool) -> Self {
         self.online_volume_resize_enabled = enabled;
+        self
+    }
+
+    /// ADR-053 O2b hermetic-test hook for the default-off online-attach gate.
+    /// Production construction keeps the gate disabled and advertises no token.
+    pub fn with_online_volume_attach_enabled(mut self, enabled: bool) -> Self {
+        self.online_volume_attach_enabled = enabled;
         self
     }
 
@@ -131,6 +142,54 @@ impl ControlPlaneMutationService {
             desired_state_version: chv_controlplane_store::DESIRED_GENERATION_AUTO.into(),
             request_unix_ms: Self::now_ms(),
         })
+    }
+
+    /// ADR-053 O2b: recognize an exact durable online-attach replay before
+    /// BFF qualification refuses the now-attached volume or its in-flight
+    /// journal row. The lifecycle service still re-validates authority,
+    /// capability, and the journaled payload; the BFF only avoids a
+    /// pre-dispatch false conflict for an identical retry.
+    async fn has_exact_online_attach_replay(
+        &self,
+        volume_id: &str,
+        vm_id: &str,
+        attachment_id: &str,
+    ) -> Result<bool, BffError> {
+        let volume = chv_controlplane_types::domain::ResourceId::new(volume_id.to_string())
+            .map_err(|e| BffError::BadRequest(format!("invalid volume id for replay: {e}")))?;
+        let prefix = format!(
+            "vm={vm_id}:attach-online=true;attachment_id={attachment_id};attach-authority={}:",
+            chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED
+        );
+        let matches = chv_controlplane_store::OperationRepository::new(self.pool.clone())
+            .find_attach_volume_replays_by_correlation_prefix(&volume, &prefix)
+            .await
+            .map_err(|e| {
+                BffError::Internal(format!(
+                    "failed to look up online attach replay for volume {volume_id}: {e}"
+                ))
+            })?;
+        if matches.len() > 1 {
+            return Err(BffError::Conflict(format!(
+                "multiple online AttachVolume operations for volume {volume_id} to VM {vm_id} \
+                 with attachment_id {attachment_id} were journaled; refusing an ambiguous replay"
+            )));
+        }
+        let Some(record) = matches.into_iter().next() else {
+            return Ok(false);
+        };
+        let Some(correlation) = record.correlation_id.as_deref() else {
+            return Ok(false);
+        };
+        let Ok(payload) = crate::dispatch_payload::attach_dispatch_payload(correlation) else {
+            return Ok(false);
+        };
+        Ok(record.operation_type == "AttachVolume"
+            && record.resource_id.as_ref().map(|id| id.as_str()) == Some(volume_id)
+            && payload.vm_id == vm_id
+            && payload.online
+            && payload.attachment_id == Some(attachment_id)
+            && payload.authority == Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED))
     }
 
     fn map_export_resolve_error(error: chv_controlplane_store::ExportResolveError) -> BffError {
@@ -554,10 +613,11 @@ impl ControlPlaneMutationService {
         requested_by: String,
         audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<MutateVolumeResponse, BffError> {
-        // ADR-053 O2a: enforce explicit online intent and the default-off gate
-        // before any lookup, audit/journal write, or host side effect. Online
-        // fields are legal only on the resize action and only as a complete
-        // safe pair (`online=true` + non-empty safe `attachment_id`).
+        // ADR-053 O2a/O2b: enforce explicit online intent and the default-off
+        // gate before any lookup, audit/journal write, or host side effect.
+        // Online fields are legal only on resize and attach actions and only
+        // as a complete safe pair (`online=true` + non-empty safe
+        // `attachment_id`).
         let online_attachment_id = if action == "resize" {
             if online {
                 match attachment_id.as_deref() {
@@ -577,10 +637,53 @@ impl ControlPlaneMutationService {
             } else {
                 String::new()
             }
+        } else if action == "attach" {
+            if online {
+                if !chv_common::is_safe_id(&volume_id) {
+                    return Err(BffError::BadRequest(format!(
+                        "online volume attach requires a safe volume id, got '{volume_id}'"
+                    )));
+                }
+                let target_vm = vm_id.as_deref().unwrap_or_default();
+                if target_vm.is_empty() || !chv_common::is_safe_id(target_vm) {
+                    return Err(BffError::BadRequest(
+                        "online volume attach requires an explicit safe vm_id".into(),
+                    ));
+                }
+                match attachment_id.as_deref() {
+                    Some(value)
+                        if !value.is_empty()
+                            && chv_common::is_safe_id(value)
+                            && value != volume_id =>
+                    {
+                        value.to_string()
+                    }
+                    Some(value) if !value.is_empty() && chv_common::is_safe_id(value) => {
+                        return Err(BffError::BadRequest(
+                            "online volume attach attachment_id must not be derived from \
+                             volume_id"
+                                .into(),
+                        ))
+                    }
+                    _ => {
+                        return Err(BffError::BadRequest(
+                            "online volume attach requires a non-empty safe attachment_id".into(),
+                        ))
+                    }
+                }
+            } else if attachment_id.is_some() {
+                return Err(BffError::BadRequest(
+                    "attachment_id requires online = true on volume attach".into(),
+                ));
+            } else {
+                String::new()
+            }
         } else {
             if online || attachment_id.is_some() {
                 return Err(BffError::BadRequest(
-                    "online/attachment_id are only valid for the volume resize action".into(),
+                    "online/attachment_id are only valid for the volume resize or attach \
+                     actions"
+                        .into(),
                 ));
             }
             String::new()
@@ -591,6 +694,15 @@ impl ControlPlaneMutationService {
                 code: "FEATURE_UNAVAILABLE".to_string(),
                 message: "online-volume-resize capability is disabled and not advertised on this \
                           control plane; refusing online volume resize before journaling"
+                    .to_string(),
+            });
+        }
+        if action == "attach" && online && !self.online_volume_attach_enabled {
+            return Err(BffError::ClusterApi {
+                status: 501,
+                code: "FEATURE_UNAVAILABLE".to_string(),
+                message: "online-volume-attach capability is disabled and not advertised on this \
+                          control plane; refusing online volume attach before journaling"
                     .to_string(),
             });
         }
@@ -633,7 +745,7 @@ impl ControlPlaneMutationService {
 
         let ack = match action.as_str() {
             "attach" => {
-                let target_vm_id = vm_id.unwrap_or_else(|| row.vm_id.unwrap_or_default());
+                let target_vm_id = vm_id.unwrap_or_else(|| row.vm_id.clone().unwrap_or_default());
                 // #1081: resolve the VM's authoritative node before any
                 // lifecycle write. The BFF precheck gives the operator the
                 // synchronous typed 409; the lifecycle repeats the decision
@@ -651,6 +763,317 @@ impl ControlPlaneMutationService {
                         "failed to resolve the authoritative node for vm {target_vm_id}: {e}"
                     ))
                 })?;
+                let online_attach_replay = if online {
+                    self.has_exact_online_attach_replay(
+                        &volume_id,
+                        &target_vm_id,
+                        &online_attachment_id,
+                    )
+                    .await?
+                } else {
+                    false
+                };
+                if online && !online_attach_replay {
+                    use chv_hypervisor_api::resources::{
+                        normalize_declared_image_type, normalize_storage_class,
+                    };
+                    if !chv_common::is_safe_id(&target_vm_id) {
+                        return Err(BffError::BadRequest(format!(
+                            "online volume attach target vm_id '{target_vm_id}' is not a safe VM id"
+                        )));
+                    }
+                    if vm_node_id.as_deref() != Some(row.node_id.as_str()) {
+                        return Err(BffError::BadRequest(format!(
+                            "online local volume attach requires target VM {target_vm_id} to be \
+                             durably placed on owning node {}, found {:?}",
+                            row.node_id, vm_node_id
+                        )));
+                    }
+                    if row.volume_kind.as_deref() != Some("data") {
+                        return Err(BffError::BadRequest(format!(
+                            "online volume attach requires a standalone volume_kind 'data' \
+                             (volume {volume_id} has {:?})",
+                            row.volume_kind.as_deref().unwrap_or("unknown")
+                        )));
+                    }
+                    let backend_class =
+                        normalize_storage_class(row.storage_class.as_deref().unwrap_or("local"));
+                    if backend_class != "local" {
+                        return Err(BffError::BadRequest(format!(
+                            "online volume attach only qualifies backend class 'local', got \
+                             '{backend_class}' for volume {volume_id}"
+                        )));
+                    }
+                    if row
+                        .export_ref
+                        .as_deref()
+                        .is_some_and(|export| !export.trim().is_empty())
+                    {
+                        return Err(BffError::BadRequest(format!(
+                            "online volume attach refuses volume {volume_id} because it carries \
+                             durable export provenance"
+                        )));
+                    }
+                    if row.migratable != 0 {
+                        return Err(BffError::BadRequest(format!(
+                            "online volume attach refuses migratable volume {volume_id}; local \
+                             raw data volumes must not carry migration/direct-I/O intent"
+                        )));
+                    }
+                    let image_type = normalize_declared_image_type(
+                        row.image_type.as_deref().unwrap_or("raw").trim(),
+                    )
+                    .map_err(|reason| {
+                        BffError::BadRequest(format!(
+                            "volume {volume_id} has invalid durable image_type: {reason}"
+                        ))
+                    })?;
+                    if image_type != "raw" {
+                        return Err(BffError::BadRequest(format!(
+                            "online volume attach only qualifies image_type 'raw', got \
+                             '{image_type}' for volume {volume_id}"
+                        )));
+                    }
+                    row.owner_id
+                        .as_deref()
+                        .filter(|owner| chv_common::is_safe_id(owner))
+                        .ok_or_else(|| {
+                            BffError::BadRequest(format!(
+                                "volume {volume_id} has no safe durable owner provenance"
+                            ))
+                        })?;
+                    if row
+                        .vm_id
+                        .as_deref()
+                        .is_some_and(|attached| !attached.trim().is_empty())
+                    {
+                        return Err(BffError::Conflict(format!(
+                            "online volume attach refuses volume {volume_id} because it is \
+                             already durably attached"
+                        )));
+                    }
+                    type OnlineAttachVdsRow = (
+                        Option<String>,
+                        Option<String>,
+                        Option<String>,
+                        Option<String>,
+                        Option<String>,
+                        Option<String>,
+                    );
+                    let vds: Option<OnlineAttachVdsRow> = sqlx::query_as(
+                        "SELECT desired_status, attached_vm_id, attachment_operation_id, \
+                                snapshot_operation_id, resize_operation_id, \
+                                clone_source_volume_id \
+                         FROM volume_desired_state WHERE volume_id = ?",
+                    )
+                    .bind(&volume_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|e| {
+                        BffError::Internal(format!(
+                            "failed to read attachment state for volume {volume_id}: {e}"
+                        ))
+                    })?;
+                    let Some((
+                        desired_status,
+                        attached_vm_id,
+                        attachment_operation_id,
+                        snapshot_operation_id,
+                        resize_operation_id,
+                        clone_source_volume_id,
+                    )) = vds
+                    else {
+                        return Err(BffError::BadRequest(format!(
+                            "volume {volume_id} has no volume_desired_state row; online attach \
+                             ownership cannot be proven"
+                        )));
+                    };
+                    fn non_empty(value: Option<&str>) -> Option<&str> {
+                        value.map(str::trim).filter(|value| !value.is_empty())
+                    }
+                    if desired_status.as_deref() == Some("Deleting") {
+                        return Err(BffError::BadRequest(format!(
+                            "volume {volume_id} is tombstoned for deletion; online attach is \
+                             refused"
+                        )));
+                    }
+                    if let Some(owner) = non_empty(attached_vm_id.as_deref()) {
+                        return Err(BffError::Conflict(format!(
+                            "online volume attach refuses volume {volume_id} because it is \
+                             already durably attached to VM {owner}"
+                        )));
+                    }
+                    for (label, marker) in [
+                        ("attachment", attachment_operation_id.as_deref()),
+                        ("snapshot", snapshot_operation_id.as_deref()),
+                        ("resize", resize_operation_id.as_deref()),
+                        ("clone", clone_source_volume_id.as_deref()),
+                    ] {
+                        if let Some(owner) = non_empty(marker) {
+                            return Err(BffError::Conflict(format!(
+                                "volume {volume_id} has conflicting {label} provenance '{owner}'; \
+                                 online attach is refused"
+                            )));
+                        }
+                    }
+                    let active_op: Option<(String, String)> = sqlx::query_as(
+                        "SELECT operation_id, operation_type FROM operations \
+                         WHERE resource_kind = 'volume' AND resource_id = ? \
+                           AND status NOT IN ('Succeeded', 'Failed', 'Rejected', 'Cancelled', \
+                                              'Stale', 'Conflict') \
+                         ORDER BY requested_at ASC, operation_id ASC LIMIT 1",
+                    )
+                    .bind(&volume_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|e| {
+                        BffError::Internal(format!(
+                            "failed to read active operations for volume {volume_id}: {e}"
+                        ))
+                    })?;
+                    if let Some((operation_id, operation_type)) = active_op {
+                        return Err(BffError::Conflict(format!(
+                            "volume {volume_id} already has an active {operation_type} operation \
+                             {operation_id}; refusing online attach conflict"
+                        )));
+                    }
+                    crate::volume_migration::ensure_no_active(&self.pool, &volume_id)
+                        .await
+                        .map_err(map_volume_migration_error)?;
+                    let observed_attached: Option<String> = sqlx::query_scalar(
+                        "SELECT attached_vm_id FROM volume_observed_state \
+                         WHERE volume_id = ? AND attached_vm_id IS NOT NULL \
+                           AND attached_vm_id <> '' LIMIT 1",
+                    )
+                    .bind(&volume_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|e| {
+                        BffError::Internal(format!(
+                            "failed to read observed attachment for volume {volume_id}: {e}"
+                        ))
+                    })?;
+                    if let Some(owner) = observed_attached {
+                        return Err(BffError::Conflict(format!(
+                            "online volume attach refuses volume {volume_id} because observed \
+                             state still reports attachment to VM {owner}"
+                        )));
+                    }
+                    let observed_source_attached: Option<String> = sqlx::query_scalar(
+                        "SELECT attached_vm_id FROM volume_attachment_observed_state \
+                         WHERE volume_id = ? AND attached_vm_id IS NOT NULL \
+                           AND attached_vm_id <> '' LIMIT 1",
+                    )
+                    .bind(&volume_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|e| {
+                        BffError::Internal(format!(
+                            "failed to read source observed attachment for volume {volume_id}: \
+                             {e}"
+                        ))
+                    })?;
+                    if let Some(owner) = observed_source_attached {
+                        return Err(BffError::Conflict(format!(
+                            "online volume attach refuses volume {volume_id} because a node \
+                             reports observed attachment to VM {owner}"
+                        )));
+                    }
+                    let node = chv_controlplane_types::domain::NodeId::new(row.node_id.clone())
+                        .map_err(|e| {
+                            BffError::BadRequest(format!(
+                                "volume {volume_id} has an invalid owning node_id: {e}"
+                            ))
+                        })?;
+                    let node_repo = chv_controlplane_store::NodeRepository::new(self.pool.clone());
+                    let mode = node_repo.get_authority_mode(&node).await.map_err(|e| {
+                        BffError::Internal(format!(
+                            "failed to read authority mode for node {}: {e}",
+                            row.node_id
+                        ))
+                    })?;
+                    if mode.as_deref() != Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED)
+                    {
+                        return Err(BffError::BadRequest(format!(
+                            "online volume attach on node {} requires explicit 'core-managed' \
+                             authority with no legacy fallback; found {}",
+                            row.node_id,
+                            match mode.as_deref() {
+                                Some(value) => format!("'{value}'"),
+                                None => "missing/NULL".to_string(),
+                            }
+                        )));
+                    }
+                    let advertised = node_repo
+                        .has_feature_capability(
+                            &node,
+                            chv_controlplane_store::ONLINE_VOLUME_ATTACH_CAPABILITY,
+                        )
+                        .await
+                        .map_err(|e| {
+                            BffError::Internal(format!(
+                                "failed to read feature capabilities for node {}: {e}",
+                                row.node_id
+                            ))
+                        })?;
+                    if !advertised {
+                        return Err(BffError::ClusterApi {
+                            status: 501,
+                            code: "FEATURE_UNAVAILABLE".to_string(),
+                            message: format!(
+                                "online-volume-attach capability is not durably advertised by \
+                                 owning node {}; refusing online volume attach before journaling",
+                                row.node_id
+                            ),
+                        });
+                    }
+                    let own_lease =
+                        chv_controlplane_store::VolumeLeaseRepository::new(self.pool.clone())
+                            .get(
+                                &chv_controlplane_types::domain::ResourceId::new(volume_id.clone())
+                                    .map_err(|e| {
+                                        BffError::Internal(format!("invalid volume id: {e}"))
+                                    })?,
+                            )
+                            .await
+                            .map_err(|e| {
+                                BffError::Internal(format!(
+                                    "failed to read durable lease for volume {volume_id}: {e}"
+                                ))
+                            })?;
+                    if let Some(lease) = own_lease {
+                        if let Err(refusal) = chv_controlplane_store::destroy_lease_gate(
+                            &volume_id,
+                            Some(chv_controlplane_store::DestroyLeaseRow::from(&lease)),
+                            chv_common::now_unix_ms(),
+                        ) {
+                            return Err(BffError::Conflict(format!(
+                                "volume {volume_id} has a live storage lease: {}",
+                                refusal.message
+                            )));
+                        }
+                    }
+                    let (present, desired_power_state, observed_power_state) =
+                        crate::lifecycle::load_resize_attached_vm_state(&self.pool, &target_vm_id)
+                            .await
+                            .map_err(|e| {
+                                BffError::Internal(format!(
+                                    "failed to read power state for target VM {target_vm_id}: {e}"
+                                ))
+                            })?;
+                    if let Err(refusal) = crate::lifecycle::check_resize_online_vm_state(
+                        present,
+                        desired_power_state.as_deref(),
+                        observed_power_state.as_deref(),
+                    ) {
+                        return Err(match refusal {
+                            crate::lifecycle::ResizeOnlineVmRefusal::NotFound => {
+                                BffError::NotFound(refusal.message(&target_vm_id))
+                            }
+                            _ => BffError::BadRequest(refusal.message(&target_vm_id)),
+                        });
+                    }
+                }
                 let dispatch_node_id = crate::attach_placement::resolve_attach_dispatch_node(
                     &volume_id,
                     &target_vm_id,
@@ -741,6 +1164,8 @@ impl ControlPlaneMutationService {
                                     nfs_spec.as_ref(),
                                 ),
                             }),
+                            attachment_id: online_attachment_id.clone(),
+                            online,
                         },
                         coupling.as_ref(),
                     )
@@ -5436,10 +5861,10 @@ mod tests {
                 Some("disk-online".into()),
             ),
             (
-                "online on attach action",
+                "online attach attachment_id derived from volume",
                 "attach".into(),
                 true,
-                Some("disk-online".into()),
+                Some("vol-bff-online-bad".into()),
             ),
             (
                 "attachment_id on snapshot action",
@@ -7578,5 +8003,732 @@ mod tests {
             Err(BffError::NotFound(_)) => {}
             other => panic!("cross-volume operation id must be 404, got {other:?}"),
         }
+    }
+    async fn seed_bff_online_attach_volume(
+        pool: &StorePool,
+        node_id: &str,
+        volume_id: &str,
+        vm_id: &str,
+    ) {
+        seed_volume(pool, node_id, volume_id).await;
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, authority_mode) \
+             VALUES (?, 'x86_64', 1, 1024, 'core-managed')",
+        )
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO node_feature_capabilities (node_id, capabilities_json) VALUES (?, ?)",
+        )
+        .bind(node_id)
+        .bind(r#"["online-volume-attach"]"#)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE volumes SET capacity_bytes = 1024, volume_kind = 'data', \
+             storage_class = 'local', owner_id = 'owner-core', image_type = 'raw', \
+             migratable = 0, export_ref = NULL WHERE volume_id = ?",
+        )
+        .bind(volume_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE volume_desired_state SET desired_status = 'Active', attached_vm_id = NULL \
+             WHERE volume_id = ?",
+        )
+        .bind(volume_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?, ?, ?)")
+            .bind(vm_id)
+            .bind(node_id)
+            .bind(vm_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO vm_desired_state \
+             (vm_id, desired_generation, desired_power_state, target_node_id) \
+             VALUES (?, 1, 'Running', ?)",
+        )
+        .bind(vm_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status, health_status, node_id, \
+              observed_power_state) \
+             VALUES (?, 1, 'Running', 'healthy', ?, 'Running')",
+        )
+        .bind(vm_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn assert_bff_online_attach_no_side_effects(
+        pool: &StorePool,
+        volume_id: &str,
+        label: &str,
+    ) {
+        let ops: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations WHERE operation_type = 'AttachVolume'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(ops, 0, "{label}: refusal must journal nothing");
+        let (attached, owner): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT attached_vm_id, attachment_operation_id \
+             FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(attached, None, "{label}: no attachment intent written");
+        assert_eq!(owner, None, "{label}: no attachment owner written");
+    }
+
+    #[tokio::test]
+    async fn mutate_volume_online_attach_default_off_gate_refuses_before_journal() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_bff_online_attach_volume(
+            &pool,
+            "node-bff-attach-off",
+            "vol-bff-attach-off",
+            "vm-bff-attach-off",
+        )
+        .await;
+        let service = power_service(&pool);
+        let ticket = audit_ticket("volume.attach", "volume", "vol-bff-attach-off");
+        let error = service
+            .mutate_volume_with_online_and_audit(
+                "vol-bff-attach-off".into(),
+                "attach".into(),
+                false,
+                None,
+                None,
+                Some("vm-bff-attach-off".into()),
+                true,
+                Some("disk-online-off".into()),
+                "user-1".into(),
+                Some(&ticket),
+            )
+            .await
+            .expect_err("default-off online attach gate must refuse");
+        match error {
+            BffError::ClusterApi {
+                status,
+                code,
+                message,
+            } => {
+                assert_eq!(status, 501);
+                assert_eq!(code, "FEATURE_UNAVAILABLE");
+                assert!(message.contains("online-volume-attach"));
+            }
+            other => panic!("expected FEATURE_UNAVAILABLE ClusterApi, got {other:?}"),
+        }
+        assert!(!ticket.was_committed());
+        assert_eq!(outbox_rows(&pool).await, 0);
+        assert_bff_online_attach_no_side_effects(&pool, "vol-bff-attach-off", "default-off").await;
+    }
+
+    #[tokio::test]
+    async fn mutate_volume_online_attach_refuses_malformed_and_partial_fields_before_lookup() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_bff_online_attach_volume(
+            &pool,
+            "node-bff-attach-bad",
+            "vol-bff-attach-bad",
+            "vm-bff-attach-bad",
+        )
+        .await;
+        let service = power_service(&pool).with_online_volume_attach_enabled(true);
+        type Case = (
+            &'static str,
+            &'static str,
+            Option<&'static str>,
+            bool,
+            Option<&'static str>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "online missing attachment_id",
+                "attach",
+                Some("vm-bff-attach-bad"),
+                true,
+                None,
+            ),
+            (
+                "online empty attachment_id",
+                "attach",
+                Some("vm-bff-attach-bad"),
+                true,
+                Some(""),
+            ),
+            (
+                "online unsafe attachment_id",
+                "attach",
+                Some("vm-bff-attach-bad"),
+                true,
+                Some("../disk"),
+            ),
+            (
+                "online derived attachment_id",
+                "attach",
+                Some("vm-bff-attach-bad"),
+                true,
+                Some("vol-bff-attach-bad"),
+            ),
+            (
+                "online missing vm_id",
+                "attach",
+                None,
+                true,
+                Some("disk-online"),
+            ),
+            (
+                "attachment_id without online",
+                "attach",
+                Some("vm-bff-attach-bad"),
+                false,
+                Some("disk-online"),
+            ),
+            (
+                "online fields on snapshot action",
+                "snapshot",
+                None,
+                true,
+                Some("disk-online"),
+            ),
+        ];
+        for (label, action, vm_id, online, attachment_id) in cases {
+            let ticket = audit_ticket("volume.attach", "volume", "vol-bff-attach-bad");
+            let error = service
+                .mutate_volume_with_online_and_audit(
+                    "vol-bff-attach-bad".into(),
+                    action.into(),
+                    false,
+                    None,
+                    None,
+                    vm_id.map(str::to_string),
+                    online,
+                    attachment_id.map(str::to_string),
+                    "user-1".into(),
+                    Some(&ticket),
+                )
+                .await
+                .expect_err(label);
+            assert!(
+                matches!(&error, BffError::BadRequest(message) if message.contains("online") || message.contains("attachment_id")),
+                "{label}: expected BadRequest online-field refusal, got {error:?}"
+            );
+            assert!(!ticket.was_committed(), "{label}: no audit commit");
+            assert_eq!(outbox_rows(&pool).await, 0, "{label}: no outbox row");
+        }
+        let missing = service
+            .mutate_volume_with_online_and_audit(
+                "vol-missing".into(),
+                "attach".into(),
+                false,
+                None,
+                None,
+                Some("vm-missing".into()),
+                true,
+                None,
+                "user-1".into(),
+                None,
+            )
+            .await
+            .expect_err("malformed online fields on missing volume");
+        assert!(matches!(missing, BffError::BadRequest(_)));
+        assert_bff_online_attach_no_side_effects(&pool, "vol-bff-attach-bad", "malformed").await;
+    }
+
+    #[tokio::test]
+    async fn mutate_volume_online_attach_refuses_capability_authority_and_qualification() {
+        let cases: [(&str, &str, &str); 16] = [
+            (
+                "missing capability row",
+                "DELETE FROM node_feature_capabilities WHERE node_id = 'node-bff-attach-refuse'",
+                "cap",
+            ),
+            (
+                "empty capability report",
+                "UPDATE node_feature_capabilities SET capabilities_json = '[]' WHERE node_id = 'node-bff-attach-refuse'",
+                "cap",
+            ),
+            (
+                "stale capability",
+                r#"UPDATE node_feature_capabilities SET capabilities_json = '["online-volume-attach-v2"]' WHERE node_id = 'node-bff-attach-refuse'"#,
+                "cap",
+            ),
+            (
+                "case-mismatched capability",
+                r#"UPDATE node_feature_capabilities SET capabilities_json = '["Online-Volume-Attach"]' WHERE node_id = 'node-bff-attach-refuse'"#,
+                "cap",
+            ),
+            (
+                "malformed capability JSON",
+                "UPDATE node_feature_capabilities SET capabilities_json = 'not-json' WHERE node_id = 'node-bff-attach-refuse'",
+                "cap",
+            ),
+            (
+                "legacy authority",
+                "UPDATE node_inventory SET authority_mode = 'legacy' WHERE node_id = 'node-bff-attach-refuse'",
+                "bad",
+            ),
+            (
+                "NULL authority",
+                "UPDATE node_inventory SET authority_mode = NULL WHERE node_id = 'node-bff-attach-refuse'",
+                "bad",
+            ),
+            (
+                "core-native authority",
+                "UPDATE node_inventory SET authority_mode = 'core-native' WHERE node_id = 'node-bff-attach-refuse'",
+                "bad",
+            ),
+            (
+                "unknown authority",
+                "UPDATE node_inventory SET authority_mode = 'bogus' WHERE node_id = 'node-bff-attach-refuse'",
+                "bad",
+            ),
+            (
+                "boot kind",
+                "UPDATE volumes SET volume_kind = 'boot' WHERE volume_id = 'vol-bff-attach-refuse'",
+                "bad",
+            ),
+            (
+                "lvm class",
+                "UPDATE volumes SET storage_class = 'lvm' WHERE volume_id = 'vol-bff-attach-refuse'",
+                "bad",
+            ),
+            (
+                "nfs class",
+                "UPDATE volumes SET storage_class = 'nfs' WHERE volume_id = 'vol-bff-attach-refuse'",
+                "bad",
+            ),
+            (
+                "export provenance",
+                "UPDATE volumes SET export_ref = 'exp-online' WHERE volume_id = 'vol-bff-attach-refuse'",
+                "bad",
+            ),
+            (
+                "migratable volume",
+                "UPDATE volumes SET migratable = 1 WHERE volume_id = 'vol-bff-attach-refuse'",
+                "bad",
+            ),
+            (
+                "qcow2 image",
+                "UPDATE volumes SET image_type = 'qcow2' WHERE volume_id = 'vol-bff-attach-refuse'",
+                "bad",
+            ),
+            (
+                "unsafe owner",
+                "UPDATE volumes SET owner_id = '../owner' WHERE volume_id = 'vol-bff-attach-refuse'",
+                "bad",
+            ),
+        ];
+        for (label, setup, kind) in cases {
+            let pool = chv_controlplane_store::test_util::create_test_pool().await;
+            seed_bff_online_attach_volume(
+                &pool,
+                "node-bff-attach-refuse",
+                "vol-bff-attach-refuse",
+                "vm-bff-attach-refuse",
+            )
+            .await;
+            sqlx::query(setup).execute(&pool).await.unwrap();
+            let service = power_service(&pool).with_online_volume_attach_enabled(true);
+            let ticket = audit_ticket("volume.attach", "volume", "vol-bff-attach-refuse");
+            let error = service
+                .mutate_volume_with_online_and_audit(
+                    "vol-bff-attach-refuse".into(),
+                    "attach".into(),
+                    false,
+                    None,
+                    None,
+                    Some("vm-bff-attach-refuse".into()),
+                    true,
+                    Some("disk-online".into()),
+                    "user-1".into(),
+                    Some(&ticket),
+                )
+                .await
+                .expect_err(label);
+            if kind == "cap" {
+                match &error {
+                    BffError::ClusterApi {
+                        status,
+                        code,
+                        message,
+                    } => {
+                        assert_eq!(*status, 501, "{label}");
+                        assert_eq!(code, "FEATURE_UNAVAILABLE", "{label}");
+                        assert!(
+                            message.contains("online-volume-attach"),
+                            "{label}: unexpected message {message:?}"
+                        );
+                    }
+                    other => panic!("{label}: expected ClusterApi 501, got {other:?}"),
+                }
+            } else {
+                assert!(
+                    matches!(error, BffError::BadRequest(_)),
+                    "{label}: expected BadRequest online volume attach refusal, got {error:?}"
+                );
+            }
+            assert!(!ticket.was_committed(), "{label}: no audit commit");
+            assert_eq!(outbox_rows(&pool).await, 0, "{label}: no outbox");
+            assert_bff_online_attach_no_side_effects(&pool, "vol-bff-attach-refuse", label).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn mutate_volume_online_attach_refuses_unqualified_state_ownership_and_conflicts() {
+        let cases: [(&str, &[&str], &str); 17] = [
+            (
+                "desired attached to another vm",
+                &[
+                    "INSERT INTO vms (vm_id, node_id, display_name) VALUES ('vm-other-attach', 'node-bff-attach-refuse2', 'vm-other-attach')",
+                    "UPDATE volume_desired_state SET attached_vm_id = 'vm-other-attach' WHERE volume_id = 'vol-bff-attach-refuse2'",
+                ],
+                "Conflict",
+            ),
+            (
+                "attachment operation provenance",
+                &["UPDATE volume_desired_state SET attachment_operation_id = 'op-old' WHERE volume_id = 'vol-bff-attach-refuse2'"],
+                "Conflict",
+            ),
+            (
+                "snapshot operation provenance",
+                &["UPDATE volume_desired_state SET snapshot_operation_id = 'op-snap' WHERE volume_id = 'vol-bff-attach-refuse2'"],
+                "Conflict",
+            ),
+            (
+                "resize operation provenance",
+                &["UPDATE volume_desired_state SET resize_operation_id = 'op-resize' WHERE volume_id = 'vol-bff-attach-refuse2'"],
+                "Conflict",
+            ),
+            (
+                "clone provenance",
+                &["UPDATE volume_desired_state SET clone_source_volume_id = 'vol-src' WHERE volume_id = 'vol-bff-attach-refuse2'"],
+                "Conflict",
+            ),
+            (
+                "active operation conflict",
+                &["INSERT INTO operations (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, requested_by, desired_generation, requested_at, created_at, updated_at) VALUES ('op-active-a', 'op-active-a', 'volume', 'vol-bff-attach-refuse2', 'ResizeVolume', 'Running', 'test', 1, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))"],
+                "Conflict",
+            ),
+            (
+                "live lease conflict",
+                &["INSERT INTO volume_lease (volume_id, owner_node_id, epoch, state, operation_id, purpose, acquired_unix_ms, renewed_unix_ms, expires_unix_ms) VALUES ('vol-bff-attach-refuse2', 'node-bff-attach-refuse2', 1, 'held', 'op-lease', 'write', 1, 1, 9999999999999)"],
+                "Conflict",
+            ),
+            (
+                "active migration conflict",
+                &["INSERT INTO volume_migrations (operation_id, volume_id, node_id, source_class, target_class, expected_generation, capacity_bytes, phase, nfs_mount_path, nfs_fsid, export_ref, export_identity) VALUES ('op-mig', 'vol-bff-attach-refuse2', 'node-bff-attach-refuse2', 'local', 'nfs', 1, 1024, 'copying', '/mnt/chv-shared', '00000000000000b2', 'exp-x', 'id-x')"],
+                "Migration",
+            ),
+            (
+                "observed scalar attachment",
+                &[
+                    "INSERT INTO vms (vm_id, node_id, display_name) VALUES ('vm-observed-attach', 'node-bff-attach-refuse2', 'vm-observed-attach')",
+                    "INSERT INTO volume_observed_state (volume_id, observed_generation, runtime_status, attached_vm_id) VALUES ('vol-bff-attach-refuse2', 1, 'Ready', 'vm-observed-attach')",
+                ],
+                "Conflict",
+            ),
+            (
+                "observed source attachment",
+                &[
+                    "INSERT INTO vms (vm_id, node_id, display_name) VALUES ('vm-source-attach', 'node-bff-attach-refuse2', 'vm-source-attach')",
+                    "INSERT INTO volume_attachment_observed_state (volume_id, source_node_id, observed_generation, runtime_status, attached_vm_id) VALUES ('vol-bff-attach-refuse2', 'node-bff-attach-refuse2', 1, 'Ready', 'vm-source-attach')",
+                ],
+                "Conflict",
+            ),
+            (
+                "desired stopped",
+                &["UPDATE vm_desired_state SET desired_power_state = 'Stopped' WHERE vm_id = 'vm-bff-attach-refuse2'"],
+                "Bad",
+            ),
+            (
+                "observed paused",
+                &["UPDATE vm_observed_state SET observed_power_state = 'Paused', runtime_status = 'Paused' WHERE vm_id = 'vm-bff-attach-refuse2'"],
+                "Bad",
+            ),
+            (
+                "observed unknown",
+                &["UPDATE vm_observed_state SET observed_power_state = 'unknown' WHERE vm_id = 'vm-bff-attach-refuse2'"],
+                "Bad",
+            ),
+            (
+                "observed null",
+                &["UPDATE vm_observed_state SET observed_power_state = NULL WHERE vm_id = 'vm-bff-attach-refuse2'"],
+                "Bad",
+            ),
+            (
+                "missing target vm row",
+                &["DELETE FROM vms WHERE vm_id = 'vm-bff-attach-refuse2'"],
+                "Bad",
+            ),
+            (
+                "vm placed on another node",
+                &[
+                    "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-bff-attach-other', 'host', 'host')",
+                    "UPDATE vm_desired_state SET target_node_id = 'node-bff-attach-other' WHERE vm_id = 'vm-bff-attach-refuse2'",
+                ],
+                "Bad",
+            ),
+            (
+                "missing volume desired row",
+                &["DELETE FROM volume_desired_state WHERE volume_id = 'vol-bff-attach-refuse2'"],
+                "NotFound",
+            ),
+        ];
+        for (label, setup, kind) in cases {
+            let pool = chv_controlplane_store::test_util::create_test_pool().await;
+            seed_bff_online_attach_volume(
+                &pool,
+                "node-bff-attach-refuse2",
+                "vol-bff-attach-refuse2",
+                "vm-bff-attach-refuse2",
+            )
+            .await;
+            for statement in setup {
+                sqlx::query(*statement)
+                    .execute(&pool)
+                    .await
+                    .unwrap_or_else(|e| panic!("{label}: {e}"));
+            }
+            let service = power_service(&pool).with_online_volume_attach_enabled(true);
+            let ticket = audit_ticket("volume.attach", "volume", "vol-bff-attach-refuse2");
+            let error = service
+                .mutate_volume_with_online_and_audit(
+                    "vol-bff-attach-refuse2".into(),
+                    "attach".into(),
+                    false,
+                    None,
+                    None,
+                    Some("vm-bff-attach-refuse2".into()),
+                    true,
+                    Some("disk-online".into()),
+                    "user-1".into(),
+                    Some(&ticket),
+                )
+                .await
+                .expect_err(label);
+            match kind {
+                "Conflict" => assert!(
+                    matches!(error, BffError::Conflict(_)),
+                    "{label}: expected Conflict, got {error:?}"
+                ),
+                "NotFound" => assert!(
+                    matches!(error, BffError::NotFound(_)),
+                    "{label}: expected NotFound, got {error:?}"
+                ),
+                "Migration" => assert!(
+                    matches!(&error, BffError::ClusterApi { status: 409, code, .. } if code == "VOLUME_MIGRATION_IN_PROGRESS"),
+                    "{label}: expected ClusterApi VOLUME_MIGRATION_IN_PROGRESS, got {error:?}"
+                ),
+                _ => assert!(
+                    matches!(error, BffError::BadRequest(_)),
+                    "{label}: expected BadRequest, got {error:?}"
+                ),
+            }
+            assert!(!ticket.was_committed(), "{label}: no audit commit");
+            assert_eq!(outbox_rows(&pool).await, 0, "{label}: no outbox");
+        }
+    }
+
+    #[tokio::test]
+    async fn mutate_volume_online_attach_gate_enabled_forwards_exact_fields_and_journals() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_bff_online_attach_volume(
+            &pool,
+            "node-bff-attach-ok",
+            "vol-bff-attach-ok",
+            "vm-bff-attach-ok",
+        )
+        .await;
+        let attach_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recording = ControlPlaneMutationService::new(
+            pool.clone(),
+            std::sync::Arc::new(RecordingLifecycle {
+                attach_calls: attach_calls.clone(),
+                detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                replace_network_attachment_calls: std::sync::Arc::new(std::sync::Mutex::new(
+                    Vec::new(),
+                )),
+                migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_error: None,
+            }),
+        )
+        .with_online_volume_attach_enabled(true);
+        recording
+            .mutate_volume_with_online_and_audit(
+                "vol-bff-attach-ok".into(),
+                "attach".into(),
+                false,
+                None,
+                None,
+                Some("vm-bff-attach-ok".into()),
+                true,
+                Some("disk-online-ok".into()),
+                "user-1".into(),
+                None,
+            )
+            .await
+            .expect("gate-enabled online attach forwards to lifecycle");
+        let calls = attach_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].online);
+        assert_eq!(calls[0].attachment_id, "disk-online-ok");
+        let volume = calls[0].volume.as_ref().expect("volume spec");
+        assert_eq!(volume.volume_id, "vol-bff-attach-ok");
+        assert_eq!(volume.vm_id, "vm-bff-attach-ok");
+        let spec = std::str::from_utf8(&volume.volume_spec_json).unwrap();
+        assert!(spec.contains("\"backend_class\":\"local\""), "{spec}");
+        assert!(
+            spec.contains("\"locator\":\"vol-bff-attach-ok.img\""),
+            "{spec}"
+        );
+
+        // Offline attach remains byte-compatible: no online/attachment_id.
+        recording
+            .mutate_volume_with_online_and_audit(
+                "vol-bff-attach-ok".into(),
+                "attach".into(),
+                false,
+                None,
+                None,
+                Some("vm-bff-attach-ok".into()),
+                false,
+                None,
+                "user-1".into(),
+                None,
+            )
+            .await
+            .expect("offline attach remains admitted without online fields");
+        let calls = attach_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert!(!calls[1].online);
+        assert!(calls[1].attachment_id.is_empty());
+
+        let online_lifecycle = crate::lifecycle::LifecycleServiceImplementation::new(
+            chv_controlplane_store::NodeRepository::new(pool.clone()),
+            chv_controlplane_store::OperationRepository::new(pool.clone()),
+            chv_controlplane_store::EventRepository::new(pool.clone()),
+            chv_controlplane_store::DesiredStateRepository::new(pool.clone()),
+        )
+        .with_online_volume_attach_enabled(true);
+        let service =
+            ControlPlaneMutationService::new(pool.clone(), std::sync::Arc::new(online_lifecycle))
+                .with_online_volume_attach_enabled(true);
+        let ticket = audit_ticket("volume.attach", "volume", "vol-bff-attach-ok");
+        let response = service
+            .mutate_volume_with_online_and_audit(
+                "vol-bff-attach-ok".into(),
+                "attach".into(),
+                false,
+                None,
+                None,
+                Some("vm-bff-attach-ok".into()),
+                true,
+                Some("disk-online-ok".into()),
+                "user-1".into(),
+                Some(&ticket),
+            )
+            .await
+            .expect("gate-enabled online attach journals");
+        assert!(response.accepted);
+        assert!(ticket.was_committed());
+        let (operation_id, correlation): (String, Option<String>) = sqlx::query_as(
+            "SELECT operation_id, correlation_id FROM operations \
+             WHERE operation_type = 'AttachVolume' AND resource_id = 'vol-bff-attach-ok'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            correlation.as_deref(),
+            Some(
+                "vm=vm-bff-attach-ok:attach-online=true;attachment_id=disk-online-ok;attach-authority=core-managed:prev="
+            )
+        );
+        let (attached, owner): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT attached_vm_id, attachment_operation_id \
+             FROM volume_desired_state WHERE volume_id = 'vol-bff-attach-ok'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(attached.as_deref(), Some("vm-bff-attach-ok"));
+        assert_eq!(owner.as_deref(), Some(operation_id.as_str()));
+
+        // Exact retry replays the journal row; changed attachment identity
+        // conflicts without journaling another operation.
+        let replay = service
+            .mutate_volume_with_online_and_audit(
+                "vol-bff-attach-ok".into(),
+                "attach".into(),
+                false,
+                None,
+                None,
+                Some("vm-bff-attach-ok".into()),
+                true,
+                Some("disk-online-ok".into()),
+                "user-1".into(),
+                None,
+            )
+            .await
+            .expect("exact online attach replay must succeed");
+        assert!(replay.accepted);
+        let operations: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations WHERE operation_type = 'AttachVolume'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(operations, 1, "replay must not journal a second operation");
+        let conflict = service
+            .mutate_volume_with_online_and_audit(
+                "vol-bff-attach-ok".into(),
+                "attach".into(),
+                false,
+                None,
+                None,
+                Some("vm-bff-attach-ok".into()),
+                true,
+                Some("disk-online-other".into()),
+                "user-1".into(),
+                None,
+            )
+            .await
+            .expect_err("changed online attachment identity must conflict");
+        assert!(
+            matches!(conflict, BffError::Conflict(_)),
+            "expected Conflict, got {conflict:?}"
+        );
+        let operations: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations WHERE operation_type = 'AttachVolume'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(operations, 1, "conflict must not journal another operation");
     }
 }

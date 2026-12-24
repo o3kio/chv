@@ -83,6 +83,7 @@ async fn open_close_health_list_smoke() {
         policy: None,
         lease: None,
         standby: false,
+        attachment_id: String::new(),
     };
 
     let open_resp = client
@@ -173,6 +174,7 @@ async fn attach_and_detach_volume_smoke() {
             policy: None,
             lease: None,
             standby: false,
+            attachment_id: String::new(),
         })
         .await
         .unwrap()
@@ -268,6 +270,7 @@ async fn close_refuses_a_session_that_is_still_attached() {
             policy: None,
             lease: None,
             standby: false,
+            attachment_id: String::new(),
         })
         .await
         .unwrap()
@@ -373,6 +376,7 @@ async fn allowlist_rejects_unknown_backend() {
             policy: None,
             lease: None,
             standby: false,
+            attachment_id: String::new(),
         })
         .await
         .unwrap()
@@ -406,6 +410,7 @@ async fn resize_volume_smoke() {
             policy: None,
             lease: None,
             standby: false,
+            attachment_id: String::new(),
         })
         .await
         .unwrap()
@@ -462,6 +467,7 @@ async fn set_device_policy_smoke() {
             policy: None,
             lease: None,
             standby: false,
+            attachment_id: String::new(),
         })
         .await
         .unwrap()
@@ -576,6 +582,7 @@ async fn prepare_snapshot_smoke() {
             policy: None,
             lease: None,
             standby: false,
+            attachment_id: String::new(),
         })
         .await
         .unwrap()
@@ -630,6 +637,7 @@ async fn prepare_clone_smoke() {
             policy: None,
             lease: None,
             standby: false,
+            attachment_id: String::new(),
         })
         .await
         .unwrap()
@@ -719,6 +727,7 @@ async fn prepare_snapshot_enospc_is_resource_exhausted_through_agent_checked_sea
             policy: None,
             lease: None,
             standby: false,
+            attachment_id: String::new(),
         })
         .await
         .unwrap()
@@ -803,6 +812,7 @@ async fn prepare_clone_enospc_is_the_clone_capacity_refusal_through_agent_checke
             policy: None,
             lease: None,
             standby: false,
+            attachment_id: String::new(),
         })
         .await
         .unwrap()
@@ -934,6 +944,7 @@ async fn sqlite_persistence_roundtrip() {
             policy: None,
             lease: None,
             standby: false,
+            attachment_id: String::new(),
         })
         .await
         .unwrap()
@@ -991,6 +1002,7 @@ async fn hydrated_nfs_session_class_names_nfs_capacity_on_restore() {
     let seed_store = SessionStore::new(&db_path).unwrap();
     seed_store
         .upsert(&chv_stord_core::session::Session {
+            backend_handle: String::new(),
             volume_id: "vol-1".to_string(),
             vm_id: None,
             attachment_handle: "local-vol-1-vol-1.img".to_string(),
@@ -999,6 +1011,10 @@ async fn hydrated_nfs_session_class_names_nfs_capacity_on_restore() {
             export_path: volume_path.to_string_lossy().to_string(),
             runtime_status: "open".to_string(),
             backend_class: "nfs".to_string(),
+
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         })
         .await
         .unwrap();
@@ -1099,6 +1115,7 @@ async fn create_redrive_residue_is_idempotent_against_the_local_backend() {
         policy: None,
         lease: None,
         standby: false,
+        attachment_id: String::new(),
     };
     let open_resp = client
         .open_volume(open_req.clone())
@@ -1196,6 +1213,7 @@ async fn open_refuses_seed_larger_than_requested_size_without_artifact_or_sessio
             policy: None,
             lease: None,
             standby: false,
+            attachment_id: String::new(),
         })
         .await
         .unwrap()
@@ -1561,6 +1579,7 @@ async fn core_resize_volume_online_local_grows_keeps_session_and_replays() {
             policy: None,
             lease: None,
             standby: false,
+            attachment_id: String::new(),
         })
         .await
         .unwrap()
@@ -1724,6 +1743,7 @@ async fn core_resize_volume_online_refuses_unbound_missing_and_partial_fields() 
             policy: None,
             lease: None,
             standby: false,
+            attachment_id: String::new(),
         })
         .await
         .unwrap()
@@ -1872,6 +1892,7 @@ async fn core_resize_volume_online_recovery_and_conflicting_claim() {
             policy: None,
             lease: None,
             standby: false,
+            attachment_id: String::new(),
         })
         .await
         .unwrap()
@@ -2002,6 +2023,7 @@ async fn core_resize_volume_online_post_growth_commit_failure_is_ambiguous_and_r
             policy: None,
             lease: None,
             standby: false,
+            attachment_id: String::new(),
         })
         .await
         .unwrap()
@@ -2110,6 +2132,7 @@ async fn core_resize_volume_online_pending_recovery_commit_failure_is_ambiguous_
             policy: None,
             lease: None,
             standby: false,
+            attachment_id: String::new(),
         })
         .await
         .unwrap()
@@ -2268,6 +2291,7 @@ async fn core_resize_volume_attached_refuses_active_handle_and_retries_after_fai
             policy: None,
             lease: None,
             standby: false,
+            attachment_id: String::new(),
         })
         .await
         .unwrap()
@@ -2343,6 +2367,7 @@ async fn core_resize_volume_refuses_open_session_but_legacy_path_still_works() {
             policy: None,
             lease: None,
             standby: false,
+            attachment_id: String::new(),
         })
         .await
         .unwrap()
@@ -2869,6 +2894,7 @@ async fn core_resize_volume_part_and_pending_open_session_fail_closed() {
             policy: None,
             lease: None,
             standby: false,
+            attachment_id: String::new(),
         })
         .await
         .unwrap()

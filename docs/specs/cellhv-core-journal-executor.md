@@ -397,7 +397,39 @@ derived from Core execution** — never an independent authority.
   disk attach/live NIC attach remain design-only, and no nested-KVM
   qualification is claimed. Default online resize remains refused; rows 8/16
   remain Open. See
-  [`row-16-volume-resize.md`](../design/row-16-volume-resize.md).)*
+  *(Dated note, 2026-12-24 — ADR-053 O2b online disk-attach default-off
+  implementation: the existing `AttachVolume` carrier is extended additively
+  with explicit `online` intent and exact safe `attachment_id` (omitted/default
+  fields preserve stopped/offline canonical bytes/digests), plus additive stord
+  `OpenVolumeRequest.attachment_id`. Core validates strict desired+observed
+  `Running`, local raw `data`/no NFS/copy/lease conflict, clean detached
+  ownership, safe `attachment_id != volume_id`, malformed/partial online fields
+  fail closed, and binds online classification into the canonical request/digest
+  and desired attachment separate from observed device/session truth; durable
+  step evidence reuses existing Core `events` with no new Core/CP migration. CP/BFF
+  ingress adds a default-false internal gate and requires exact `core-managed`
+  authority plus the owning node's exact durable `online-volume-attach`
+  capability report (reusing CP migration `0107_node_feature_capabilities.sql`;
+  absent/empty/stale/malformed reports, legacy/NULL/unknown/`core-native`
+  authority, unqualified state/class/ownership, duplicate/conflicting
+  attachment, or malformed/partial/unknown fields fail closed
+  `FEATURE_UNAVAILABLE`/typed validation before journaling; dispatch rechecks
+  withdrawal and never advertises the token). Legacy/non-Core attach refuses
+  online intent and attachment_id-without-online as typed in-band refusals
+  before stord/lease fallback. Runtime proves strict Running under durable
+  authority/lock, opens/attaches stord with the exact attachment identity
+  (protocol attachment handle distinct from backend-derived handle), calls
+  `adapter.add_disk` with the exact disk id/declared image type on a reachable
+  Running VMM, and requires observed device presence (`AddedDiskObservation::
+  Present`) rather than RPC acceptance alone; VMM `NotFound`/unreachable/
+  non-running is typed failure with no `vm-config.json` staging, stop/restart/
+  recreate, or legacy `AddDisk`/`add_disk` fallback. Proven
+  `AttachDiskNotApplied` unwinds the new session via detach/close; all other/
+  ambiguous outcomes preserve the session for `InspectRequired`/typed ambiguity
+  with no destructive rollback or blind resend. Stopped/next-boot attach remains
+  only for explicit stopped/offline intent; online disk attach remains
+  default-off/unqualified with no UI/CLI control or live-KVM qualification
+  claim, and rows 8/9/16 remain Open.)*
   *(Dated note, 2026-12-18 — Row 4 narrow stopped-VM artifact qualification:
   `restore_snapshot` is core-routed in core-managed mode as a VM-subject
   journal-only Core operation (`RestoreSnapshot`, additive migration

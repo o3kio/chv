@@ -3940,6 +3940,8 @@ AND released_unix_ms IS NULL",
                 vm_id: "vm-attach-guard".into(),
                 volume_spec_json: vec![],
             }),
+            attachment_id: String::new(),
+            online: false,
         };
         let error = service
             .attach_volume(request, None)
