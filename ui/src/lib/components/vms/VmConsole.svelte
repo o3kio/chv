@@ -27,8 +27,12 @@
 	}: Props = $props();
 
 	let terminalEl: HTMLDivElement;
+	let consoleWrapper: HTMLDivElement;
 	let copied = $state(false);
 	let copyTimer: ReturnType<typeof setTimeout> | undefined;
+	let actionNotice = $state('');
+	let isFullscreen = $state(false);
+	let fullscreenAvailable = $state(true);
 
 	const session = new ConsoleSession({
 		getVmId: () => vmId,
@@ -57,6 +61,67 @@
 		}
 	}
 
+	async function handlePaste() {
+		actionNotice = '';
+		if (!session.connected) {
+			actionNotice = 'Connect to the console before pasting.';
+			return;
+		}
+		const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
+		if (!clipboard || typeof clipboard.readText !== 'function') {
+			actionNotice = 'Paste failed: clipboard is not available in this browser.';
+			return;
+		}
+		try {
+			const text = await clipboard.readText();
+			if (!text) {
+				actionNotice = 'Paste skipped: clipboard is empty.';
+				return;
+			}
+			if (!session.pasteText(text)) {
+				actionNotice = 'Paste failed: console is not connected.';
+			}
+		} catch {
+			actionNotice = 'Paste failed: clipboard access denied or unavailable.';
+		}
+	}
+
+	async function handleToggleFullscreen() {
+		actionNotice = '';
+		if (typeof document === 'undefined' || !consoleWrapper) {
+			actionNotice = 'Fullscreen is not available.';
+			return;
+		}
+		try {
+			if (document.fullscreenElement === consoleWrapper) {
+				if (typeof document.exitFullscreen !== 'function') {
+					actionNotice = 'Fullscreen is not available.';
+					return;
+				}
+				await document.exitFullscreen();
+			} else {
+				if (typeof consoleWrapper.requestFullscreen !== 'function') {
+					actionNotice = 'Fullscreen is not supported in this browser.';
+					return;
+				}
+				await consoleWrapper.requestFullscreen();
+			}
+		} catch {
+			actionNotice = 'Fullscreen request failed. The browser may have blocked it.';
+		}
+	}
+
+	function handleFullscreenChange() {
+		isFullscreen = typeof document !== 'undefined' && document.fullscreenElement === consoleWrapper;
+		session.refit();
+	}
+
+	function handleFullscreenError() {
+		isFullscreen = false;
+		actionNotice = 'Fullscreen request failed. The browser may have blocked it.';
+		session.refit();
+	}
+
 	function handleDownload() {
 		const text = session.readContent();
 		const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -72,23 +137,37 @@
 
 	onMount(() => {
 		session.attach(terminalEl);
+		fullscreenAvailable =
+			typeof consoleWrapper?.requestFullscreen === 'function' &&
+			document.fullscreenEnabled !== false;
+		document.addEventListener('fullscreenchange', handleFullscreenChange);
+		document.addEventListener('fullscreenerror', handleFullscreenError);
 	});
 
 	onDestroy(() => {
 		clearTimeout(copyTimer);
+		if (typeof document !== 'undefined') {
+			document.removeEventListener('fullscreenchange', handleFullscreenChange);
+			document.removeEventListener('fullscreenerror', handleFullscreenError);
+		}
 		session.dispose();
 	});
 </script>
 
-<div class="console-wrapper">
+<div bind:this={consoleWrapper} class="console-wrapper">
 	<VmConsoleToolbar
 		{vmId}
 		statusText={session.statusText}
 		connected={session.connected}
 		{copied}
 		wsError={session.wsError}
+		{actionNotice}
+		fullscreen={isFullscreen}
+		{fullscreenAvailable}
 		onCopy={handleCopy}
+		onPaste={handlePaste}
 		onDownload={handleDownload}
+		onToggleFullscreen={handleToggleFullscreen}
 		onDisconnect={() => session.disconnect()}
 		onReconnect={() => session.reconnect()}
 	/>
@@ -102,6 +181,22 @@
 		border-radius: var(--radius-sm);
 		border: 1px solid var(--shell-line);
 		overflow: hidden;
+	}
+
+	.console-wrapper:fullscreen {
+		display: flex;
+		flex-direction: column;
+		width: 100vw;
+		height: 100vh;
+		background: #000000;
+		border: none;
+		border-radius: 0;
+	}
+
+	.console-wrapper:fullscreen .terminal-container {
+		flex: 1;
+		height: auto;
+		min-height: 0;
 	}
 
 	.terminal-container {

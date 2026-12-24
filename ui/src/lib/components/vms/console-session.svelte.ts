@@ -252,6 +252,24 @@ import { Terminal } from 'xterm';
 			this.terminal?.writeln(line);
 		}
 
+		/**
+		 * Route pasted text through xterm's own paste pipeline so line-ending
+		 * normalization and bracketed-paste mode are preserved, and only when
+		 * the active serial socket is open.
+		 */
+		pasteText(text: string): boolean {
+			if (!text) return false;
+			if (!this.connected || !this.terminal) return false;
+			if (this.socket?.readyState !== WebSocket.OPEN) return false;
+			this.terminal.paste(text);
+			return true;
+		}
+
+		/** Refit xterm after a layout change such as entering/exiting fullscreen. */
+		refit() {
+			this.safeFit();
+		}
+
 		readContent(): string {
 			if (!this.terminal) return '';
 			const buffer = this.terminal.buffer.active;
