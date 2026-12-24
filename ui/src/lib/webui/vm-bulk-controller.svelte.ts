@@ -1,19 +1,25 @@
 /**
- * Bounded-concurrency bulk instance action controller (#1129).
+ * Bounded-concurrency bulk instance action controller (#1129, #1211).
  *
  * Each eligible target gets at most one deliberate request per attempt through
- * the existing mutateWithRefresh + mutateVm contract. Stopping submissions
- * prevents queued work from being sent; it never cancels accepted work.
+ * the existing mutateWithRefresh + per-resource BFF contract (mutateVm for
+ * start/shutdown/migrate, deleteVm for delete, createSnapshot for snapshot).
+ * Stopping submissions prevents queued work from being sent; it never cancels
+ * accepted work. Migration always sends the explicit selected target with
+ * pause_first=true and never falls back to another host.
  */
 import { getStoredToken } from '#lib/api/client.ts';
-import { mutateVm } from '#lib/bff/vms.ts';
+import { createSnapshot } from '#lib/bff/snapshots.ts';
+import { deleteVm, mutateVm } from '#lib/bff/vms.ts';
 import { isMutationOutcomeError, mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
 import { operationOutcomes } from '#lib/stores/operation-outcome.svelte.ts';
 import { formatRejectedMessage, normalizeMutationResponse } from '#lib/webui/operation-outcome.ts';
-import { vmOperationContext } from '#lib/webui/vm-operation-context.ts';
 import {
 	BULK_VM_CONCURRENCY,
 	bulkActionMeta,
+	bulkVmOperationContext,
+	normalizeBulkSnapshotName,
+	validateBulkSnapshotName,
 	type BulkVmAction,
 	type BulkVmTargetPhase,
 	type BulkVmTargetResult,
@@ -28,6 +34,15 @@ export interface BulkVmRunInfo {
 	startedAt: number;
 	stopped: boolean;
 	retryCount: number;
+	/** Explicit target host captured for a migrate run (reused on retry). */
+	targetNodeId?: string;
+	/** Shared explicit name captured for a snapshot run (reused on retry). */
+	snapshotName?: string;
+}
+
+export interface BulkVmStartOptions {
+	targetNodeId?: string;
+	snapshotName?: string;
 }
 
 function errorCodeOf(err: unknown): string | null {
@@ -89,10 +104,24 @@ export class VmBulkController {
 		);
 	}
 
-	start(action: BulkVmAction, preflight: VmBulkPreflight): boolean {
+	start(
+		action: BulkVmAction,
+		preflight: VmBulkPreflight,
+		options: BulkVmStartOptions = {}
+	): boolean {
 		if (this.isSubmitting) return false;
 		if (preflight.action !== action) return false;
 		const meta = bulkActionMeta(action);
+		let targetNodeId: string | undefined;
+		let snapshotName: string | undefined;
+		if (action === 'migrate') {
+			targetNodeId = options.targetNodeId?.trim();
+			if (!targetNodeId) return false;
+		}
+		if (action === 'snapshot') {
+			if (validateBulkSnapshotName(options.snapshotName)) return false;
+			snapshotName = normalizeBulkSnapshotName(options.snapshotName ?? '');
+		}
 		const seen = new Set<string>();
 		const targets = preflight.eligible.filter((item) => {
 			if (!item.eligible || item.action !== action || seen.has(item.vmId)) return false;
@@ -110,7 +139,9 @@ export class VmBulkController {
 			skipped: preflight.skipped.map((item) => ({ ...item })),
 			startedAt: now,
 			stopped: false,
-			retryCount: 0
+			retryCount: 0,
+			...(targetNodeId ? { targetNodeId } : {}),
+			...(snapshotName ? { snapshotName } : {})
 		};
 		this.results = targets.map((item) => ({
 			vmId: item.vmId,
@@ -133,6 +164,8 @@ export class VmBulkController {
 	retryRejected(eligibleItems: VmBulkPreflightItem[]): boolean {
 		if (!this.run || this.isSubmitting) return false;
 		const action = this.run.action;
+		if (action === 'migrate' && !this.run.targetNodeId) return false;
+		if (action === 'snapshot' && !this.run.snapshotName) return false;
 		const allowed = new Map(
 			eligibleItems
 				.filter((item) => item.eligible && item.action === action)
@@ -239,19 +272,49 @@ export class VmBulkController {
 		epoch: number
 	): Promise<void> {
 		const meta = bulkActionMeta(target.action);
+		if (target.action === 'migrate' && !this.run?.targetNodeId) {
+			this.recordFailure(target, new Error('Migration requires an explicit target host'));
+			return;
+		}
+		if (target.action === 'snapshot' && !this.run?.snapshotName) {
+			this.recordFailure(target, new Error('Snapshot name is required'));
+			return;
+		}
 		const token = getStoredToken() ?? undefined;
-		const operation = vmOperationContext(target.action, {
+		const operation = bulkVmOperationContext(target.action, {
 			id: target.vmId,
 			name: target.name
 		});
 		let raw: unknown;
 		try {
 			raw = await mutateWithRefresh(
-				() =>
-					mutateVm(
+				() => {
+					if (target.action === 'delete') {
+						return deleteVm({ vm_id: target.vmId, requested_by: 'webui' }, token);
+					}
+					if (target.action === 'migrate') {
+						return mutateVm(
+							{
+								vm_id: target.vmId,
+								action: 'migrate',
+								force: false,
+								target_node_id: this.run?.targetNodeId,
+								pause_first: true
+							},
+							token
+						);
+					}
+					if (target.action === 'snapshot') {
+						return createSnapshot(
+							{ vm_id: target.vmId, name: this.run?.snapshotName ?? '' },
+							token
+						);
+					}
+					return mutateVm(
 						{ vm_id: target.vmId, action: target.apiAction, force: false },
 						token
-					),
+					);
+				},
 				{
 					patterns: ['vms:'],
 					detailId: target.vmId,
@@ -311,7 +374,7 @@ export class VmBulkController {
 		const errorCode = errorCodeOf(err);
 		const errorMessage = errorMessageOf(err);
 		const message = formatRejectedMessage(
-			vmOperationContext(target.action, { id: target.vmId, name: target.name }),
+			bulkVmOperationContext(target.action, { id: target.vmId, name: target.name }),
 			{ errorCode, errorMessage }
 		);
 		this.patch(target.vmId, target.action, {

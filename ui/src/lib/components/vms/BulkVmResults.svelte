@@ -44,8 +44,16 @@
 	const summary = $derived(summarizeBulkPhases(views.map((view) => view.phase)));
 	const retryableSet = $derived(new Set(retryableIds));
 	const retryableCount = $derived(retryableIds.length);
+	const runDetails = $derived(
+		[
+			run.action === 'migrate' && run.targetNodeId ? `target ${run.targetNodeId}` : '',
+			run.action === 'snapshot' && run.snapshotName ? `snapshot name ${run.snapshotName}` : ''
+		]
+			.filter(Boolean)
+			.join(' · ')
+	);
 	const runScope = $derived(
-		`${meta.actionLabel} · ${instanceCountLabel(run.selectedCount)} selected on this page · ${run.skipped.length} skipped during preflight${run.retryCount > 0 ? ` · retry ${run.retryCount}` : ''}`
+		`${meta.actionLabel} · ${instanceCountLabel(run.selectedCount)} selected on this page · ${run.skipped.length} skipped during preflight${runDetails ? ` · ${runDetails}` : ''}${run.retryCount > 0 ? ` · retry ${run.retryCount}` : ''}`
 	);
 	const toneClasses: Record<string, string> = {
 		success: 'border-(--status-healthy-border)',

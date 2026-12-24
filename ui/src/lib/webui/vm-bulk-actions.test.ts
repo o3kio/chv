@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import type { VmListItem } from '#lib/bff/types.ts';
+import type { NodeListItem, VmListItem } from '#lib/bff/types.ts';
 import {
 	BULK_PHASE_LABELS,
 	bulkActionMeta,
+	bulkMigrateTargetOptions,
 	bulkTaskInvestigationHref,
+	bulkVmOperationContext,
+	normalizeBulkSnapshotName,
 	preflightBulkVmAction,
 	resolveBulkTargetView,
 	summarizeBulkPhases,
+	validateBulkSnapshotName,
 	type BulkVmTargetResult
 } from './vm-bulk-actions.ts';
 
@@ -24,6 +28,26 @@ function vm(vmId: string, observed: string | null, overrides: Partial<VmListItem
 		volume_count: 1,
 		nic_count: 1,
 		last_task: 'created',
+		...overrides
+	};
+}
+
+function node(overrides: Partial<NodeListItem> = {}): NodeListItem {
+	return {
+		node_id: 'node-1',
+		name: 'host-1',
+		cluster: 'cluster-1',
+		state: 'online',
+		health: 'healthy',
+		cpu: '4',
+		memory: '8 GB',
+		storage: '100 GB',
+		network: '10 Gbps',
+		version: '0.4.0',
+		maintenance: false,
+		active_tasks: 0,
+		alerts: 0,
+		schedulable: true,
 		...overrides
 	};
 }
@@ -126,6 +150,218 @@ describe('bulk instance action preflight', () => {
 		const preflight = preflightBulkVmAction('start', items, { role: 'admin', roleResolved: true });
 		expect(preflight.selectedCount).toBe(1);
 		expect(preflight.eligible).toHaveLength(1);
+	});
+});
+
+describe('bulk delete, migrate, and snapshot preflight', () => {
+	it('preflights delete for admins regardless of observed power state and gates viewers/manage=false', () => {
+		const items = [
+			vm('vm-running', 'Running'),
+			vm('vm-stopped', 'Stopped'),
+			vm('vm-unknown', null, {
+				power_state: 'Running',
+				power_state_source: 'desired',
+				observed_power_state: null
+			})
+		];
+		const admin = preflightBulkVmAction('delete', items, { role: 'admin', roleResolved: true });
+		expect(admin.selectedCount).toBe(3);
+		expect(admin.eligible.map((item) => item.vmId)).toEqual([
+			'vm-running',
+			'vm-stopped',
+			'vm-unknown'
+		]);
+		expect(admin.eligible.every((item) => item.apiAction === 'delete')).toBe(true);
+		expect(admin.skipped).toHaveLength(0);
+
+		const viewer = preflightBulkVmAction('delete', items, { role: 'viewer', roleResolved: true });
+		expect(viewer.eligible).toHaveLength(0);
+		expect(viewer.skipped.every((item) => item.reason === 'Requires operator or admin role')).toBe(
+			true
+		);
+
+		const managedOff = preflightBulkVmAction('delete', items, {
+			role: 'admin',
+			roleResolved: true,
+			capabilities: { manage: false }
+		});
+		expect(managedOff.eligible).toHaveLength(0);
+		expect(managedOff.skipped[0]?.reason).toBe(
+			'Lifecycle actions are unavailable for this session'
+		);
+	});
+
+	it('preflights migrate using state/role rules and skips instances already on the selected target', () => {
+		const items = [
+			vm('vm-run-1', 'Running', { node_id: 'node-1' }),
+			vm('vm-paused-1', 'Paused', { node_id: 'node-1' }),
+			vm('vm-run-target', 'Running', { node_id: 'node-2' }),
+			vm('vm-stopped', 'Stopped', { node_id: 'node-1' }),
+			vm('vm-unknown', null, {
+				power_state: 'Running',
+				power_state_source: 'desired',
+				observed_power_state: null,
+				node_id: 'node-1'
+			})
+		];
+		const admin = preflightBulkVmAction('migrate', items, {
+			role: 'admin',
+			roleResolved: true,
+			migrateTargetNodeId: 'node-2'
+		});
+		expect(admin.eligible.map((item) => item.vmId)).toEqual(['vm-run-1', 'vm-paused-1']);
+		expect(admin.eligible.every((item) => item.apiAction === 'migrate')).toBe(true);
+		expect(admin.skipped.find((item) => item.vmId === 'vm-run-target')?.reason).toBe(
+			'Already on target host node-2'
+		);
+		expect(admin.skipped.find((item) => item.vmId === 'vm-stopped')?.reason).toBe(
+			'Instance is stopped'
+		);
+		expect(admin.skipped.find((item) => item.vmId === 'vm-unknown')?.reason).toBe(
+			'Power state not observed'
+		);
+	});
+
+	it('refuses migrate without a selected target or when target loading fails, with role/capability precedence', () => {
+		const items = [vm('vm-run-1', 'Running', { node_id: 'node-1' })];
+		const noTarget = preflightBulkVmAction('migrate', items, { role: 'admin', roleResolved: true });
+		expect(noTarget.eligible).toHaveLength(0);
+		expect(noTarget.skipped[0]?.reason).toBe('Select a target host to enable migration');
+
+		const loadFailed = preflightBulkVmAction('migrate', items, {
+			role: 'admin',
+			roleResolved: true,
+			migrateTargetNodeId: 'node-2',
+			migrateTargetUnavailableReason: 'Target hosts failed to load; migration is disabled'
+		});
+		expect(loadFailed.eligible).toHaveLength(0);
+		expect(loadFailed.skipped[0]?.reason).toBe(
+			'Target hosts failed to load; migration is disabled'
+		);
+
+		const viewer = preflightBulkVmAction('migrate', items, {
+			role: 'viewer',
+			roleResolved: true,
+			migrateTargetNodeId: 'node-2'
+		});
+		expect(viewer.eligible).toHaveLength(0);
+		expect(viewer.skipped[0]?.reason).toBe('Requires operator or admin role');
+
+		const migrateOff = preflightBulkVmAction('migrate', items, {
+			role: 'admin',
+			roleResolved: true,
+			migrateTargetNodeId: 'node-2',
+			capabilities: { migrate: false }
+		});
+		expect(migrateOff.eligible).toHaveLength(0);
+		expect(migrateOff.skipped[0]?.reason).toBe('Migration is unavailable for this instance');
+	});
+
+	it('preflights snapshot for all selected rows with shared role/manage gating', () => {
+		const items = [
+			vm('vm-running', 'Running'),
+			vm('vm-stopped', 'Stopped'),
+			vm('vm-unknown', null, {
+				power_state: 'Running',
+				power_state_source: 'desired',
+				observed_power_state: null
+			})
+		];
+		const admin = preflightBulkVmAction('snapshot', items, { role: 'operator', roleResolved: true });
+		expect(admin.eligible.map((item) => item.vmId)).toEqual([
+			'vm-running',
+			'vm-stopped',
+			'vm-unknown'
+		]);
+		expect(admin.eligible.every((item) => item.apiAction === 'snapshot')).toBe(true);
+
+		const viewer = preflightBulkVmAction('snapshot', items, { role: 'viewer', roleResolved: true });
+		expect(viewer.eligible).toHaveLength(0);
+		expect(viewer.skipped[0]?.reason).toBe('Requires operator or admin role');
+
+		const unresolved = preflightBulkVmAction('snapshot', items, {
+			role: 'admin',
+			roleResolved: false
+		});
+		expect(unresolved.eligible).toHaveLength(0);
+		expect(unresolved.skipped[0]?.reason).toBe('Checking permissions...');
+
+		const unknown = preflightBulkVmAction('snapshot', items, {
+			role: 'guest',
+			roleResolved: true
+		});
+		expect(unknown.eligible).toHaveLength(0);
+		expect(unknown.skipped[0]?.reason).toBe('Role not confirmed; sign in again');
+
+		const managedOff = preflightBulkVmAction('snapshot', items, {
+			role: 'admin',
+			roleResolved: true,
+			capabilities: { manage: false }
+		});
+		expect(managedOff.eligible).toHaveLength(0);
+		expect(managedOff.skipped[0]?.reason).toBe(
+			'Lifecycle actions are unavailable for this session'
+		);
+	});
+
+	it('validates the shared explicit snapshot name and trims only the sent name', () => {
+		expect(validateBulkSnapshotName('')).toBe('Snapshot name is required');
+		expect(validateBulkSnapshotName('   ')).toBe('Snapshot name is required');
+		expect(validateBulkSnapshotName(null)).toBe('Snapshot name is required');
+		expect(validateBulkSnapshotName(undefined)).toBe('Snapshot name is required');
+		expect(validateBulkSnapshotName('nightly-1')).toBeNull();
+		expect(normalizeBulkSnapshotName('  nightly-1  ')).toBe('nightly-1');
+	});
+
+	it('keeps warnings truthful for delete, migrate, and snapshot', () => {
+		const del = bulkActionMeta('delete').warning;
+		expect(del).toMatch(/cannot be undone/i);
+		expect(del).toMatch(/does not delete its volumes or their data/i);
+		expect(del).toMatch(/unselected instances/i);
+
+		const migrate = bulkActionMeta('migrate').warning;
+		expect(migrate).toMatch(/stop-the-world/i);
+		expect(migrate).toMatch(/paused first/i);
+		expect(migrate).toMatch(/live migration is not available/i);
+		expect(migrate).toMatch(/no fallback to another host/i);
+		expect(migrate).toMatch(/already on the target host are skipped/i);
+
+		const snapshot = bulkActionMeta('snapshot').warning;
+		expect(snapshot).toMatch(/same explicit snapshot name/i);
+		expect(snapshot).toMatch(/not available until its task completes/i);
+		expect(snapshot).toMatch(/may not be crash-consistent/i);
+		expect(snapshot).toMatch(/unselected instances/i);
+	});
+
+	it('filters migration target options to schedulable hosts and deduplicates ids', () => {
+		const options = bulkMigrateTargetOptions([
+			node({ node_id: 'node-1', name: 'host-1', schedulable: true }),
+			node({ node_id: 'node-2', name: 'host-2', schedulable: false }),
+			node({ node_id: 'node-3', name: '  ', schedulable: true }),
+			node({ node_id: 'node-1', name: 'host-1 duplicate', schedulable: true }),
+			node({ node_id: 'node-4', name: 'host-4', schedulable: undefined }),
+			node({ node_id: 'node-5', name: 'host-5', schedulable: true })
+		]);
+		expect(options).toEqual([
+			{ nodeId: 'node-1', name: 'host-1', label: 'host-1 (node-1)' },
+			{ nodeId: 'node-3', name: 'node-3', label: 'node-3 (node-3)' },
+			{ nodeId: 'node-5', name: 'host-5', label: 'host-5 (node-5)' }
+		]);
+	});
+
+	it('builds the existing CreateSnapshot operation context without inventing extra fields', () => {
+		const snapshot = bulkVmOperationContext('snapshot', { id: 'vm-1', name: 'web' });
+		expect(snapshot).toMatchObject({
+			action: 'CreateSnapshot',
+			actionLabel: 'Create snapshot',
+			targetKind: 'vm',
+			targetId: 'vm-1',
+			targetLabel: 'web',
+			pendingNote: 'The snapshot is not available until the task completes.',
+			expectOperationReference: true
+		});
+		const del = bulkVmOperationContext('delete', { id: 'vm-1', name: 'web' });
+		expect(del).toMatchObject({ action: 'DeleteVm', actionLabel: 'Delete instance', targetKind: 'vm' });
 	});
 });
 
