@@ -2,6 +2,7 @@
 	import Modal from '#lib/components/primitives/Modal.svelte';
 	import Button from '#lib/components/primitives/Button.svelte';
 	import { AlertTriangle } from 'lucide-svelte';
+	import type { Snippet } from 'svelte';
 	import type { NodeHostedVm } from '#lib/bff/types.ts';
 	import type { NodeLifecycleAction } from './node-lifecycle.ts';
 
@@ -11,6 +12,12 @@
 		nodeId: string;
 		nodeName?: string;
 		workloads?: NodeHostedVm[];
+		/** Whether the affected-instance list is loaded or still unavailable. */
+		workloadsState?: 'ready' | 'loading' | 'unavailable';
+		/** Mutation refusal/error text surfaced inside the open dialog. */
+		error?: string;
+		/** Optional outcome/reconcile notice rendered inside the open dialog. */
+		notice?: Snippet;
 		busy?: boolean;
 		onConfirm: (opts: {
 			allow_workload_stop: boolean;
@@ -26,6 +33,9 @@
 		nodeId,
 		nodeName,
 		workloads = [],
+		workloadsState = 'ready',
+		error = '',
+		notice,
 		busy = false,
 		onConfirm,
 		onCancel
@@ -111,8 +121,18 @@
 <Modal bind:open {title} {description} closeDisabled={busy || submitting} onClose={cancel}>
 	<div class="lifecycle-body">
 		<section class="workloads" aria-label="Affected instances">
-			<p class="workloads-title">Affected instances ({workloads.length})</p>
-			{#if workloads.length === 0}
+			<p class="workloads-title">
+				{#if workloadsState === 'ready'}
+					Affected instances ({workloads.length})
+				{:else}
+					Affected instances
+				{/if}
+			</p>
+			{#if workloadsState === 'loading'}
+				<p class="workloads-empty">Loading affected instances…</p>
+			{:else if workloadsState === 'unavailable'}
+				<p class="workloads-empty">Affected instances could not be loaded for this host.</p>
+			{:else if workloads.length === 0}
 				<p class="workloads-empty">No instances are currently recorded on this host.</p>
 			{:else}
 				<ul class="workloads-list">
@@ -177,11 +197,14 @@
 			</label>
 		{/if}
 
+		{@render notice?.()}
+		{#if error}
+			<p class="confirm-error" role="alert">{error}</p>
+		{/if}
 		{#if disabledReason}
 			<p class="confirm-hint" role="status">{disabledReason}</p>
 		{/if}
 	</div>
-
 	{#snippet footer()}
 		<Button variant="secondary" onclick={cancel} disabled={busy || submitting}>Cancel</Button>
 		<Button
@@ -194,7 +217,6 @@
 		</Button>
 	{/snippet}
 </Modal>
-
 <style>
 	.lifecycle-body {
 		display: flex;
@@ -215,17 +237,8 @@
 		text-transform: uppercase;
 		letter-spacing: 0.05em;
 	}
-	.workloads-empty {
-		margin: 0;
-		font-size: var(--chv-text-sm);
-		color: var(--shell-text-secondary);
-	}
-	.workloads-list {
-		margin: 0;
-		padding-left: 1.1rem;
-		font-size: var(--chv-text-sm);
-		color: var(--shell-text);
-	}
+	.workloads-empty { margin: 0; font-size: var(--chv-text-sm); color: var(--shell-text-secondary); }
+	.workloads-list { margin: 0; padding-left: 1.1rem; font-size: var(--chv-text-sm); color: var(--shell-text); }
 	.danger-note {
 		display: flex;
 		align-items: flex-start;
@@ -240,15 +253,8 @@
 		flex-shrink: 0;
 		margin-top: 1px;
 	}
-	.danger-title {
-		margin: 0 0 0.25rem;
-		font-weight: 600;
-	}
-	.notes-list {
-		margin: 0;
-		padding-left: 1.1rem;
-		line-height: 1.45;
-	}
+	.danger-title { margin: 0 0 0.25rem; font-weight: 600; }
+	.notes-list { margin: 0; padding-left: 1.1rem; line-height: 1.45; }
 	.field {
 		display: flex;
 		flex-direction: column;
@@ -278,7 +284,13 @@
 		font-size: var(--chv-text-xs);
 		color: var(--shell-text-muted);
 	}
-	.confirm-hint {
-		font-weight: 600;
+	.confirm-error {
+		margin: 0;
+		padding: 0.5rem 0.75rem;
+		border: 1px solid var(--chv-color-danger, #b91c1c);
+		border-radius: 0.25rem;
+		color: var(--chv-color-danger, #b91c1c);
+		font-size: var(--chv-text-xs);
 	}
+	.confirm-hint { font-weight: 600; }
 </style>

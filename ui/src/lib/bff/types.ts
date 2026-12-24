@@ -644,12 +644,48 @@ export type ImportImageResponse = {
 
 export type MaintenanceWindow = {
 	window_id: string;
+	/** Legacy compatibility alias for `reason` (the operator-entered label). */
 	name: string;
+	/** Deprecated: empty for 1210-A node-scoped windows; use scope_kind/scope_id. */
 	cluster?: string;
 	status: string;
 	start_time: string;
 	end_time: string;
-	affected_nodes?: number;
+	affected_nodes?: number | null;
+	scope_kind?: string;
+	scope_id?: string;
+	reason?: string;
+	requested_by?: string;
+	updated_by?: string;
+	started_at?: string | null;
+	ended_at?: string | null;
+	created_at?: string;
+	updated_at?: string;
+	affected_nodes_known?: boolean;
+};
+
+export type CreateMaintenanceWindowRequest = {
+	reason: string;
+	scope_kind: 'node';
+	scope_id: string;
+	starts_at: string;
+	ends_at: string;
+};
+
+export type CreateMaintenanceWindowResponse = {
+	accepted: boolean;
+	window: MaintenanceWindow;
+	audit_id?: string | null;
+};
+
+export type CancelMaintenanceWindowRequest = {
+	window_id: string;
+};
+
+export type CancelMaintenanceWindowResponse = {
+	accepted: boolean;
+	window: MaintenanceWindow;
+	audit_id?: string | null;
 };
 
 export type MaintenanceNode = {

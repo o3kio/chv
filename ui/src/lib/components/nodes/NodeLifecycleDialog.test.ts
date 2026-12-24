@@ -172,6 +172,40 @@ describe('NodeLifecycleDialog', () => {
 		expect(optIn.checked).toBe(true);
 	});
 
+
+	it('shows workload loading/unavailable truthfully and surfaces a refusal error', () => {
+		render(NodeLifecycleDialog, {
+			props: {
+				open: true,
+				action: 'drain',
+				nodeId: 'node-1',
+				nodeName: 'hv-01',
+				workloads: [],
+				workloadsState: 'loading',
+				error: 'DRAIN_BLOCKED: node still has workload(s) that may run',
+				onConfirm: vi.fn()
+			}
+		});
+		expect(screen.getByText('Loading affected instances…')).toBeTruthy();
+		expect(screen.queryByText(/No instances are currently recorded on this host/)).toBeNull();
+		expect(screen.getByRole('alert').textContent).toContain('DRAIN_BLOCKED');
+
+		cleanup();
+		render(NodeLifecycleDialog, {
+			props: {
+				open: true,
+				action: 'drain',
+				nodeId: 'node-1',
+				nodeName: 'hv-01',
+				workloads: [],
+				workloadsState: 'unavailable',
+				onConfirm: vi.fn()
+			}
+		});
+		expect(screen.getByText('Affected instances could not be loaded for this host.')).toBeTruthy();
+		expect(screen.queryByText(/No instances are currently recorded on this host/)).toBeNull();
+	});
+
 	it('blocks Escape, close button, and backdrop dismissal while submitting', async () => {
 		let resolveRequest!: () => void;
 		const pending = new Promise<void>((resolve) => {

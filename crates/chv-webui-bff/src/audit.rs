@@ -865,6 +865,8 @@ fn action_and_kind(method: &Method, path: &str) -> (String, &'static str) {
         "/v1/nodes/mutate" => ("node.mutate", "node"),
         "/v1/nodes/enroll" => ("node.enroll", "node"),
         "/v1/nodes/revoke-certificate" => ("node.revoke_certificate", "node"),
+        "/v1/maintenance/windows/create" => ("maintenance_window.create", "maintenance_window"),
+        "/v1/maintenance/windows/cancel" => ("maintenance_window.cancel", "maintenance_window"),
         "/v1/monitoring/alert-rules/create" => ("alert_rule.create", "alert_rule"),
         "/v1/monitoring/alert-rules/update" => ("alert_rule.update", "alert_rule"),
         "/v1/monitoring/alert-rules/delete" => ("alert_rule.delete", "alert_rule"),
@@ -1161,6 +1163,11 @@ fn resource_id_from_path(path: &str) -> Option<String> {
             } else {
                 Some(third.to_string())
             }
+        }
+        "maintenance" => {
+            // Window mutations carry their subject in the body (create mints
+            // the id; cancel sets window_id via ticket.set_resource).
+            None
         }
         _ => {
             if PATH_ACTION_WORDS.contains(&third) {

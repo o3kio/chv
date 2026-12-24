@@ -393,6 +393,14 @@ pub fn bff_router_unaudited(state: AppState) -> Router<AppState> {
             "/v1/nodes/mutate",
             post(crate::handlers::nodes::mutate_node),
         )
+        .route(
+            "/v1/maintenance/windows/create",
+            post(crate::handlers::maintenance::create_maintenance_window),
+        )
+        .route(
+            "/v1/maintenance/windows/cancel",
+            post(crate::handlers::maintenance::cancel_maintenance_window),
+        )
         // Native alerting mutations (query/alerts contract v1, #602
         // PR-6): rule CRUD under revision preconditions, incident
         // acknowledge and time-bound silence. Operator-gated.
