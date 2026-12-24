@@ -1359,6 +1359,12 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
                 return Ok(Response::new(error.to_proto_result()));
             }
             if let Err(error) = store.commit_volume_mutation(&operation_id).await {
+                if req.online {
+                    return Ok(Response::new(
+                        Self::online_resize_commit_outcome_unknown(&operation_id, error)
+                            .to_proto_result(),
+                    ));
+                }
                 return Ok(Response::new(error.to_proto_result()));
             }
             return Ok(Response::new(Self::ok_result()));
@@ -1390,9 +1396,30 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
             // The carrier is already resized and the pending claim remains;
             // replay probes the exact new size and finalizes instead of
             // resizing twice.
+            if req.online {
+                return Ok(Response::new(
+                    Self::online_resize_commit_outcome_unknown(&operation_id, error)
+                        .to_proto_result(),
+                ));
+            }
             return Ok(Response::new(error.to_proto_result()));
         }
         Ok(Response::new(Self::ok_result()))
+    }
+
+    /// ADR-053 O2a: an online resize's carrier was already grown (or proven at
+    /// the exact new size during pending recovery) but recording the committed
+    /// claim failed. The pending claim stays in place; return an ambiguous
+    /// outcome so the agent retains InspectRequired and never terminalizes the
+    /// operation or blindly re-issues a destructive action. Offline callers
+    /// keep the raw error unchanged.
+    fn online_resize_commit_outcome_unknown(operation_id: &str, error: ChvError) -> ChvError {
+        ChvError::OutcomeUnknown {
+            operation: format!("resize volume operation {operation_id}"),
+            reason: format!(
+                "storage carrier resize was applied but recording the committed mutation claim failed; inspect/retry the same operation: {error}"
+            ),
+        }
     }
 
     fn validate_core_resize_provenance(req: &proto::ResizeVolumeRequest) -> Result<(), ChvError> {

@@ -1980,6 +1980,268 @@ async fn core_resize_volume_online_recovery_and_conflicting_claim() {
     );
 }
 
+/// ADR-053 O2a: if recording the committed claim fails after an online
+/// carrier growth, stord must return an ambiguous outcome and retain the
+/// pending claim (not a terminal/raw failure). A same-operation retry proves
+/// the exact carrier size and finalizes without resizing twice.
+#[tokio::test]
+async fn core_resize_volume_online_post_growth_commit_failure_is_ambiguous_and_retryable() {
+    let (dir, _socket, db_path, mut client) = setup_core_server().await;
+    let volume_id = "vol-core-online-commit-grow";
+    let path = dir.path().join(format!("{volume_id}.img"));
+    std::fs::write(&path, vec![0u8; 4096]).unwrap();
+    let open = client
+        .open_volume(OpenVolumeRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            backend: Some(BackendLocator {
+                backend_class: "local".to_string(),
+                locator: format!("{volume_id}.img"),
+                options: Default::default(),
+            }),
+            policy: None,
+            lease: None,
+            standby: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let handle = open.attachment_handle;
+    client
+        .attach_volume_to_vm(AttachVolumeToVmRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            vm_id: "vm-online".to_string(),
+            attachment_handle: handle.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let request = || {
+        let mut request = core_resize_request("op-online-commit-grow", volume_id, 4096, 8192);
+        request.attached_vm_id = "vm-online".to_string();
+        request.attachment_id = handle.clone();
+        request.online = true;
+        request
+    };
+    let digest = core_resize_parameter_digest_with_binding(
+        volume_id,
+        Some("vm-online"),
+        request().backend.as_ref().unwrap(),
+        4096,
+        8192,
+        true,
+        Some(&handle),
+    );
+    let injector = rusqlite::Connection::open(&db_path).unwrap();
+    injector
+        .execute_batch(
+            "CREATE TRIGGER inject_online_commit_failure \
+             BEFORE UPDATE ON volume_mutation_claims \
+             WHEN NEW.state = 'committed' \
+             BEGIN SELECT RAISE(ABORT, 'injected commit failure'); END;",
+        )
+        .unwrap();
+    let failed = client.resize_volume(request()).await.unwrap().into_inner();
+    assert_eq!(failed.status, "error");
+    assert_eq!(
+        failed.error_code, "OUTCOME_UNKNOWN",
+        "post-growth commit failure must be ambiguous, not terminal: {failed:?}"
+    );
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+    let store = SessionStore::new(&db_path).unwrap();
+    let claim = store
+        .probe_volume_mutation(
+            "op-online-commit-grow",
+            volume_id,
+            chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+            &digest,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claim.state,
+        chv_stord_core::store::VolumeMutationBegin::Pending,
+        "failed commit must leave the pending claim for inspection/recovery"
+    );
+
+    injector
+        .execute_batch("DROP TRIGGER inject_online_commit_failure")
+        .unwrap();
+    let recovered = client.resize_volume(request()).await.unwrap().into_inner();
+    assert_eq!(recovered.status, "OK", "{recovered:?}");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+    let claim = store
+        .probe_volume_mutation(
+            "op-online-commit-grow",
+            volume_id,
+            chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+            &digest,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claim.state,
+        chv_stord_core::store::VolumeMutationBegin::Committed
+    );
+}
+
+/// ADR-053 O2a: the pending-recovery commit path (carrier already at the exact
+/// requested new size) has the same ambiguous-on-commit-failure contract for
+/// online resizes: retain the claim, return OUTCOME_UNKNOWN, then finalize on
+/// same-operation retry.
+#[tokio::test]
+async fn core_resize_volume_online_pending_recovery_commit_failure_is_ambiguous_and_retryable() {
+    let (dir, _socket, db_path, mut client) = setup_core_server().await;
+    let volume_id = "vol-core-online-commit-recover";
+    let path = dir.path().join(format!("{volume_id}.img"));
+    std::fs::write(&path, vec![0u8; 4096]).unwrap();
+    let open = client
+        .open_volume(OpenVolumeRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            backend: Some(BackendLocator {
+                backend_class: "local".to_string(),
+                locator: format!("{volume_id}.img"),
+                options: Default::default(),
+            }),
+            policy: None,
+            lease: None,
+            standby: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let handle = open.attachment_handle;
+    client
+        .attach_volume_to_vm(AttachVolumeToVmRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            vm_id: "vm-online".to_string(),
+            attachment_handle: handle.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let request = || {
+        let mut request = core_resize_request("op-online-commit-recover", volume_id, 4096, 8192);
+        request.attached_vm_id = "vm-online".to_string();
+        request.attachment_id = handle.clone();
+        request.online = true;
+        request
+    };
+    let digest = core_resize_parameter_digest_with_binding(
+        volume_id,
+        Some("vm-online"),
+        request().backend.as_ref().unwrap(),
+        4096,
+        8192,
+        true,
+        Some(&handle),
+    );
+    let store = SessionStore::new(&db_path).unwrap();
+    store
+        .begin_volume_mutation(
+            "op-online-commit-recover",
+            volume_id,
+            chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+            &digest,
+            8192,
+        )
+        .await
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(8192)
+        .unwrap();
+    let injector = rusqlite::Connection::open(&db_path).unwrap();
+    injector
+        .execute_batch(
+            "CREATE TRIGGER inject_online_recovery_commit_failure \
+             BEFORE UPDATE ON volume_mutation_claims \
+             WHEN NEW.state = 'committed' \
+             BEGIN SELECT RAISE(ABORT, 'injected commit failure'); END;",
+        )
+        .unwrap();
+    let failed = client.resize_volume(request()).await.unwrap().into_inner();
+    assert_eq!(failed.status, "error");
+    assert_eq!(
+        failed.error_code, "OUTCOME_UNKNOWN",
+        "pending-recovery commit failure must be ambiguous: {failed:?}"
+    );
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+    let claim = store
+        .probe_volume_mutation(
+            "op-online-commit-recover",
+            volume_id,
+            chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+            &digest,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claim.state,
+        chv_stord_core::store::VolumeMutationBegin::Pending
+    );
+
+    injector
+        .execute_batch("DROP TRIGGER inject_online_recovery_commit_failure")
+        .unwrap();
+    let recovered = client.resize_volume(request()).await.unwrap().into_inner();
+    assert_eq!(recovered.status, "OK", "{recovered:?}");
+    let claim = store
+        .probe_volume_mutation(
+            "op-online-commit-recover",
+            volume_id,
+            chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+            &digest,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claim.state,
+        chv_stord_core::store::VolumeMutationBegin::Committed
+    );
+}
+
+/// Offline commit failures keep their historical raw error (no ambiguous
+/// online rewrite) while still retaining the pending claim for recovery.
+#[tokio::test]
+async fn core_resize_volume_offline_commit_failure_keeps_raw_error() {
+    let (dir, _socket, db_path, mut client) = setup_core_server().await;
+    let volume_id = "vol-core-offline-commit";
+    let path = dir.path().join(format!("{volume_id}.img"));
+    std::fs::write(&path, vec![0u8; 4096]).unwrap();
+    let injector = rusqlite::Connection::open(&db_path).unwrap();
+    injector
+        .execute_batch(
+            "CREATE TRIGGER inject_offline_commit_failure \
+             BEFORE UPDATE ON volume_mutation_claims \
+             WHEN NEW.state = 'committed' \
+             BEGIN SELECT RAISE(ABORT, 'injected commit failure'); END;",
+        )
+        .unwrap();
+    let failed = client
+        .resize_volume(core_resize_request(
+            "op-offline-commit",
+            volume_id,
+            4096,
+            8192,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(failed.status, "error");
+    assert_eq!(failed.error_code, "INTERNAL_ERROR");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+}
+
 /// B3: an active stord handle/session still fails closed for an attached
 /// resize request; after close, a backend failure aborts the pending claim
 /// and the same attached operation retries fresh and succeeds.

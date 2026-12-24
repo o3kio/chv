@@ -44,11 +44,13 @@ references describe work not yet done, not a gap in the decision.
 [ADR-053](../adr/053-online-volume-and-network-attachment.md) defines the
 contract for growing an attached volume and attaching a new volume to a
 **running** VM without shutdown or restart. O2a implements the online
-volume-grow provider path behind a default-false internal gate without
-advertising or checking the `online-volume-resize` token and without live-KVM
-qualification; online disk attach remains design-only, no capability token is
-advertised today, and the target requirements below remain the full
-qualification contract.
+volume-grow provider path behind a default-false internal gate; the agent does
+not advertise `online-volume-resize`, while CP/BFF admission requires an exact
+durable owning-node `ServiceVersions.feature_capabilities` report (additive CP
+migration `0107_node_feature_capabilities.sql`; absent/empty/stale/malformed
+reports fail closed) and no live-KVM qualification is claimed. Online disk
+attach remains design-only, no capability token is advertised today, and the
+target requirements below remain the full qualification contract.
 
 - **Explicit online intent.** Online `attach`/`grow` carries an explicit
   online flag/binding. Absent/false preserves the existing stopped/offline
@@ -298,10 +300,11 @@ Increases logical size.
 
 - **Input:** `volume_id`, `new_size_bytes`, `expected_generation`,
   `operation_id`, and, for online grow (ADR-053; O2a implements the local raw
-  provider path behind a default-off internal gate without advertising or
-  checking the token), explicit online intent with the exact
-  `attachment_id`/owning VM identity gated by the compatibility-matrix
-  `online-volume-resize` token when enabled/qualified.
+  provider path behind a default-off internal gate where the agent does not
+  advertise the token and CP/BFF require an exact durable owning-node capability
+  report), explicit online intent with the exact `attachment_id`/owning VM
+  identity gated by the compatibility-matrix `online-volume-resize` token when
+  enabled/qualified.
 - **Precondition:** `new_size_bytes` is strictly greater and aligned to the
   backend's required granularity (512 bytes, and the volume's logical block
   size — 4096 bytes in v1, §11.3).
@@ -443,10 +446,11 @@ Online attach and online grow are modes of `attach` and `grow` gated by the
 compatibility-matrix node feature tokens `online-volume-attach` and
 `online-volume-resize` (ADR-053; both default false and unadvertised until
 qualified; O2a online volume resize is implemented behind a default-off
-internal gate without advertising or checking the token, while online disk
-attach remains design-only); this contract adds no separate backend capability
-token for them. Absence of either node feature token refuses online intent
-with `FEATURE_UNAVAILABLE` before journaling once token admission exists.
+internal gate where the agent does not advertise the token and CP/BFF require
+an exact durable owning-node capability report, while online disk attach remains
+design-only); this contract adds no separate backend capability token for them.
+Absence of either node feature token refuses online intent with
+`FEATURE_UNAVAILABLE` before journaling once token admission exists.
 
 `inspect` is mandatory for every backend and MUST NOT be treated as optional;
 the other tokens may be absent. Absence of a backend token is authoritative:

@@ -342,10 +342,12 @@ remains the shared firewall-policy carrier.
 [ADR-053](../adr/053-online-volume-and-network-attachment.md) defines the
 contract for growing an attached volume, attaching a disk, and attaching a NIC
 to a running VM without shutdown. O2a implements only the online volume-resize
-carrier/stord/runtime path behind a default-false internal gate, with no
-compatibility token advertised or checked, no UI/CLI, and no live-KVM
-qualification; default online resize requests are refused and existing
-stopped/offline behavior and row 8/16 boundaries remain unchanged. Online disk
+carrier/stord/runtime path behind a default-false internal gate; the agent
+does not advertise the compatibility token, while CP/BFF admission requires an
+exact durable owning-node capability report (additive CP migration
+`0107_node_feature_capabilities.sql`), no UI/CLI, and no live-KVM qualification;
+default online resize requests are refused and existing stopped/offline
+behavior and row 8/16 boundaries remain unchanged. Online disk
 attach and live NIC attach remain design-only and unimplemented.
 
 The target agent/Core responsibilities are:

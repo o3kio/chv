@@ -5725,6 +5725,28 @@ impl LifecycleServiceImplementation {
                 }
             )));
         }
+        // ADR-053 O2a: online resize additionally requires durable, exact
+        // capability advertisement from the owning node's last
+        // ServiceVersions report. Missing/empty/stale/old-agent reports fail
+        // closed before journaling with the typed capability refusal and no
+        // legacy fallback.
+        let advertised = self
+            .node_repo
+            .has_feature_capability(
+                &node_id,
+                chv_controlplane_store::ONLINE_VOLUME_RESIZE_CAPABILITY,
+            )
+            .await?;
+        if !advertised {
+            return Err(ControlPlaneServiceError::ClusterApi {
+                status: 501,
+                code: "FEATURE_UNAVAILABLE".to_string(),
+                message: format!(
+                    "online-volume-resize capability is not durably advertised by owning node \
+                     {node_id}; refusing online resize before journaling"
+                ),
+            });
+        }
         Ok((summary, node_id))
     }
 

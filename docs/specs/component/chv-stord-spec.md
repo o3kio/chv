@@ -38,8 +38,10 @@ attach/open/serve and lifecycle hooks.
 
 [ADR-053](../adr/053-online-volume-and-network-attachment.md) defines the
 online attached-resize contract. O2a implements the local raw stord path only
-behind a default-false internal CP/BFF gate; no `online-volume-resize`
-compatibility token is advertised or checked, no UI/CLI control exists, and no
+behind a default-false internal CP/BFF gate; the agent does not advertise the
+`online-volume-resize` compatibility token, CP/BFF admission requires the owning
+node's exact durable capability report (additive CP migration
+`0107_node_feature_capabilities.sql`), no UI/CLI control exists, and no
 live-KVM qualification is claimed. Default online requests are refused before
 reaching stord. Offline Core-managed `ResizeVolume` remains session-free and
 refuses any open/ambiguous session (`ensure_no_session_for_core_resize`); only
@@ -49,7 +51,8 @@ The implemented O2a online path keeps the per-volume `mutation_guard` and
 durable `volume_mutation_claims` kind `resize` while binding the online flag,
 owning `attached_vm_id`, exact `attachment_id`, old/new sizes, and canonical
 options into the claim digest; it reuses the existing Core `events` table for
-runtime step evidence with no new migration.
+runtime step evidence with no new Core migration (additive CP migration
+`0107_node_feature_capabilities.sql` persists durable node capability reports).
 It must accept **only** the single active session keyed by
 `(volume_id, attachment_handle = attachment_id)` whose `vm_id` equals the
 attached VM and whose export path/class/kind match the canonical local raw

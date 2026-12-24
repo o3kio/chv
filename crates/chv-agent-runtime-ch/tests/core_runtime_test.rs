@@ -10435,6 +10435,127 @@ async fn online_resize_partial_retry_revalidates_stord_and_retries_only_device()
 }
 
 #[tokio::test]
+async fn online_resize_repeated_device_failures_replay_deterministic_device_pending_event() {
+    let fixture = OnlineAuthority::running().await;
+    let h = online_harness(online_attached_evidence(
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+        Some("Running"),
+        Some("Running"),
+    ));
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+    h.controller.add_volume_session(
+        ONLINE_RESIZE_VOLUME,
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+    );
+    let command = online_resize_command(
+        ONLINE_RESIZE_VOLUME,
+        Some(ONLINE_RESIZE_VM),
+        Some(ONLINE_RESIZE_ATTACHMENT),
+    );
+
+    h.adapter.fail_next_resize_disk_with(ChvError::Internal {
+        reason: "first device refusal".to_owned(),
+    });
+    let (operation_id, token, entry) = submit_and_claim_online(
+        &fixture.authority,
+        command.clone(),
+        "op-online-device-reason",
+        "online-device-reason-key",
+        "attempt-online-device-reason-1",
+    )
+    .await;
+    let first = h.runtime.execute(entry).await;
+    assert!(
+        matches!(first, Err(RuntimeFailure::ResizeStorageGrownDevicePending)),
+        "first device failure must be typed partial, got {first:?}"
+    );
+    let partial_outcome = TerminalOutcome::Failed(serde_json::json!({
+        "code": "RESIZE_STORAGE_GROWN_DEVICE_PENDING",
+        "reason": "storage grown; device resize pending after device refusal",
+        "partial": true,
+        "storage_grown": true,
+        "device_pending": true,
+    }));
+    fixture
+        .authority
+        .execution_handle()
+        .finish(operation_id.clone(), token, partial_outcome.clone())
+        .await
+        .expect("finish first partial");
+
+    fixture
+        .authority
+        .submit(online_seed_submission(
+            command.clone(),
+            "op-online-device-reason-retry-2",
+            "online-device-reason-key",
+            None,
+        ))
+        .await
+        .expect("rearm after first partial");
+    let second_token = AttemptToken::new("attempt-online-device-reason-2").unwrap();
+    let second_entry = match fixture
+        .authority
+        .execution_handle()
+        .claim_attempt(operation_id.clone(), second_token.clone())
+        .await
+        .unwrap()
+    {
+        ClaimResult::Acquired(entry) => entry,
+        ClaimResult::Replay(_) => panic!("first rearm must acquire"),
+        ClaimResult::Refused(_) => panic!("first rearm must not be refused"),
+    };
+    // A different error reason on retry must not alter the deterministic
+    // event payload; volatile failure text is logged, not journaled.
+    h.adapter.fail_next_resize_disk_with(ChvError::Internal {
+        reason: "second, completely different device refusal text".to_owned(),
+    });
+    let second = h.runtime.execute(second_entry).await;
+    assert!(
+        matches!(second, Err(RuntimeFailure::ResizeStorageGrownDevicePending)),
+        "second device failure must also stay typed partial, got {second:?}"
+    );
+    let events = resize_events(&fixture.authority, &operation_id).await;
+    let kinds: Vec<_> = events.iter().map(|event| event.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec!["resize.storage_grown", "resize.device_pending"],
+        "retry must idempotently replay the single device_pending event"
+    );
+    let pending = events
+        .iter()
+        .find(|event| event.kind == "resize.device_pending")
+        .expect("device_pending event");
+    assert!(
+        pending.payload.get("reason").is_none(),
+        "volatile failure reason must not be stored in the idempotent payload: {}",
+        pending.payload
+    );
+    assert_eq!(
+        pending.payload,
+        serde_json::json!({
+            "volume_id": ONLINE_RESIZE_VOLUME,
+            "vm_id": ONLINE_RESIZE_VM,
+            "attachment_id": ONLINE_RESIZE_ATTACHMENT,
+            "new_size_bytes": 8192,
+            "expected_generation": 3,
+        })
+    );
+    fixture
+        .authority
+        .execution_handle()
+        .finish(operation_id, second_token, partial_outcome)
+        .await
+        .expect("finish second partial");
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn online_resize_ambiguous_outcomes_retain_claim_without_rollback_or_blind_resend() {
     let ambiguous_errors = [
         ChvError::OutcomeUnknown {

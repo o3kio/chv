@@ -1563,9 +1563,13 @@ running VMs, with explicit additive online intent fields and default-off,
 unadvertised compatibility tokens `online-volume-resize`,
 `online-volume-attach`, and `online-nic-attach`. O2a implements the online
 volume-resize carrier/stord/runtime path only behind an internal default-false
-gate: no token is advertised or checked, default online resize refuses
-`FEATURE_UNAVAILABLE` before journaling, no UI/CLI online control exists, and
-no live-KVM qualification is claimed. Default Core resize still refuses active
+gate: the agent does not advertise `online-volume-resize`, and CP/BFF admission
+additionally requires the owning node's exact durable
+`ServiceVersions.feature_capabilities` report to contain that token (persisted
+by additive CP migration `0107_node_feature_capabilities.sql`); absent, empty,
+malformed, stale, or mismatched reports fail closed `FEATURE_UNAVAILABLE` before
+journaling, no UI/CLI online control exists, and no live-KVM qualification is
+claimed. Default Core resize still refuses active
 sessions and never calls `/vm.resize-disk`; when the internal gate is enabled
 it grows storage first and calls `adapter.resize_disk` with the exact disk
 id/size, surfacing partial/ambiguous outcomes for inspection without stopping/

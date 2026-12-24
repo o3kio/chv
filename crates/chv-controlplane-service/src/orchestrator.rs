@@ -5220,6 +5220,33 @@ impl Orchestrator {
                         ),
                     });
                 }
+                if journaled_online {
+                    // ADR-053 O2a: dispatch also fails closed if the node's
+                    // durable capability advertisement was withdrawn after
+                    // acceptance. Never fall back to legacy dispatch.
+                    let advertised = NodeRepository::new(self.pool.clone())
+                        .has_feature_capability(
+                            &node_domain,
+                            chv_controlplane_store::ONLINE_VOLUME_RESIZE_CAPABILITY,
+                        )
+                        .await
+                        .map_err(|e| ChvError::Internal {
+                            reason: format!(
+                                "failed to read feature capabilities for node {node_id}: {e}"
+                            ),
+                        })?;
+                    if !advertised {
+                        return Err(ChvError::Precondition {
+                            code: "FEATURE_UNAVAILABLE".to_string(),
+                            reason: format!(
+                                "ResizeVolume operation {} carries online intent but node {node_id} \
+                                 does not durably advertise online-volume-resize; refusing \
+                                 online dispatch without legacy fallback",
+                                row.operation_id
+                            ),
+                        });
+                    }
+                }
                 // Missing/NULL authority fails OPEN as legacy (pre-#378
                 // compatibility); explicit core-native/unknown fails closed.
                 let authority = match mode.as_deref() {
@@ -33514,6 +33541,14 @@ mod tests {
         vm_id: &str,
     ) {
         seed_core_orch_attached_resize_volume(pool, node_id, volume_id, vm_id).await;
+        sqlx::query(
+            "INSERT INTO node_feature_capabilities (node_id, capabilities_json) VALUES (?, ?)",
+        )
+        .bind(node_id)
+        .bind(r#"["online-volume-resize"]"#)
+        .execute(pool)
+        .await
+        .expect("seed online resize capability");
         sqlx::query("UPDATE vm_desired_state SET desired_power_state = 'Running' WHERE vm_id = ?")
             .bind(vm_id)
             .execute(pool)
@@ -34103,6 +34138,77 @@ mod tests {
                 .contains("online resize requires explicit 'core-managed' authority"),
             "unexpected refusal: {error_message:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn core_online_resize_dispatch_refuses_withdrawn_capability_without_fallback() {
+        let pool = create_test_pool().await;
+        seed_core_orch_online_resize_volume(
+            &pool,
+            "node-orch-online-cap",
+            "vol-orch-online-cap",
+            "vm-orch-online-cap",
+        )
+        .await;
+        let operation_id = accept_core_orch_online_resize(
+            &pool,
+            "node-orch-online-cap",
+            "vol-orch-online-cap",
+            "op-orch-online-cap",
+            1,
+            2048,
+            "vm-orch-online-cap",
+            "attachment-online-cap",
+        )
+        .await;
+        sqlx::query("DELETE FROM node_feature_capabilities WHERE node_id = 'node-orch-online-cap'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_core_resize_services(
+            &pattern,
+            "node-orch-online-cap",
+            agent.clone(),
+            MockReconcileAgent::default(),
+        );
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+        assert!(
+            agent.resize_calls.lock().unwrap().is_empty(),
+            "withdrawn capability must not dispatch or fall back to legacy"
+        );
+        let (status, _, error_message, _, _, completed_at) = op_row(&pool, &operation_id).await;
+        assert_eq!(status, "RetryPending");
+        assert!(completed_at.is_none());
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("does not durably advertise online-volume-resize"),
+            "unexpected refusal: {error_message:?}"
+        );
+        let capacity: i64 = sqlx::query_scalar(
+            "SELECT capacity_bytes FROM volumes WHERE volume_id = 'vol-orch-online-cap'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(capacity, 1024, "refusal must not grow capacity");
     }
 
     #[tokio::test]

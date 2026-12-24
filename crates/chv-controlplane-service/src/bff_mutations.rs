@@ -875,6 +875,31 @@ impl ControlPlaneMutationService {
                         row.node_id, authority
                     )));
                 }
+                if online {
+                    let advertised = chv_controlplane_store::NodeRepository::new(self.pool.clone())
+                        .has_feature_capability(
+                            &node,
+                            chv_controlplane_store::ONLINE_VOLUME_RESIZE_CAPABILITY,
+                        )
+                        .await
+                        .map_err(|e| {
+                            BffError::Internal(format!(
+                                "failed to read feature capabilities for node {}: {e}",
+                                row.node_id
+                            ))
+                        })?;
+                    if !advertised {
+                        return Err(BffError::ClusterApi {
+                            status: 501,
+                            code: "FEATURE_UNAVAILABLE".to_string(),
+                            message: format!(
+                                "online-volume-resize capability is not durably advertised by \
+                                 owning node {}; refusing online volume resize before journaling",
+                                row.node_id
+                            ),
+                        });
+                    }
+                }
                 if authority == chv_controlplane_store::AUTHORITY_MODE_LEGACY {
                     // Legacy resize keeps the pre-Row-16 request shape and
                     // direct-stord behavior. `expected_generation` is
@@ -5193,6 +5218,14 @@ mod tests {
         vm_id: &str,
     ) {
         seed_bff_core_resize_volume(pool, node_id, volume_id).await;
+        sqlx::query(
+            "INSERT INTO node_feature_capabilities (node_id, capabilities_json) VALUES (?, ?)",
+        )
+        .bind(node_id)
+        .bind(r#"["online-volume-resize"]"#)
+        .execute(pool)
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?, ?, ?)")
             .bind(vm_id)
             .bind(node_id)
@@ -5286,6 +5319,89 @@ mod tests {
         .unwrap();
         assert_eq!(marker, None);
         assert_eq!(owner, None);
+    }
+
+    #[tokio::test]
+    async fn mutate_volume_online_resize_refuses_missing_or_stale_capability_before_journal() {
+        let cases: [(&str, &str); 5] = [
+            (
+                "missing capability row",
+                "DELETE FROM node_feature_capabilities WHERE node_id = 'node-bff-online-cap'",
+            ),
+            (
+                "empty capability report",
+                "UPDATE node_feature_capabilities SET capabilities_json = '[]' \
+                 WHERE node_id = 'node-bff-online-cap'",
+            ),
+            (
+                "stale/other capability only",
+                r#"UPDATE node_feature_capabilities SET capabilities_json = '["online-volume-resize-v2"]' WHERE node_id = 'node-bff-online-cap'"#,
+            ),
+            (
+                "case-mismatched capability",
+                r#"UPDATE node_feature_capabilities SET capabilities_json = '["Online-Volume-Resize"]' WHERE node_id = 'node-bff-online-cap'"#,
+            ),
+            (
+                "malformed capability JSON",
+                "UPDATE node_feature_capabilities SET capabilities_json = 'not-json' \
+                 WHERE node_id = 'node-bff-online-cap'",
+            ),
+        ];
+        for (label, setup) in cases {
+            let pool = chv_controlplane_store::test_util::create_test_pool().await;
+            seed_bff_online_running_volume(
+                &pool,
+                "node-bff-online-cap",
+                "vol-bff-online-cap",
+                "vm-bff-online-cap",
+            )
+            .await;
+            sqlx::query(setup).execute(&pool).await.unwrap();
+            let service = power_service(&pool).with_online_volume_resize_enabled(true);
+            let ticket = audit_ticket("volume.resize", "volume", "vol-bff-online-cap");
+            let error = service
+                .mutate_volume_with_online_and_audit(
+                    "vol-bff-online-cap".into(),
+                    "resize".into(),
+                    false,
+                    Some(2048),
+                    Some(1),
+                    None,
+                    true,
+                    Some("disk-online".into()),
+                    "user-1".into(),
+                    Some(&ticket),
+                )
+                .await
+                .expect_err(label);
+            match &error {
+                BffError::ClusterApi {
+                    status,
+                    code,
+                    message,
+                } => {
+                    assert_eq!(*status, 501, "{label}");
+                    assert_eq!(code, "FEATURE_UNAVAILABLE", "{label}");
+                    assert!(
+                        message.contains("online-volume-resize"),
+                        "{label}: unexpected message {message:?}"
+                    );
+                }
+                other => panic!("{label}: expected FEATURE_UNAVAILABLE ClusterApi, got {other:?}"),
+            }
+            assert!(!ticket.was_committed(), "{label}: no audit commit");
+            assert_bff_core_resize_refused_without_side_effects(
+                &pool,
+                "vol-bff-online-cap",
+                BffError::BadRequest(String::new()),
+                false,
+                1024,
+                None,
+                None,
+                label,
+            )
+            .await;
+        }
     }
 
     #[tokio::test]

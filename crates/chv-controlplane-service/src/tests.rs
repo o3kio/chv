@@ -3953,6 +3953,79 @@ async fn report_service_versions_refreshes_the_node_row_agent_version() {
 }
 
 #[tokio::test]
+async fn report_service_versions_persists_and_withdraws_feature_capabilities() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_id = NodeId::new("node-capability-truth").unwrap();
+    let repo = NodeRepository::new(pool.clone());
+    repo.ensure_node_record(&node_id, None, None, 1_000)
+        .await
+        .unwrap();
+    let service = InventoryServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        VtepRepository::new(pool.clone()),
+        NfsMountRepository::new(pool.clone()),
+    );
+    let request = |capabilities: Vec<String>| proto::ReportServiceVersionsRequest {
+        meta: Some(proto::RequestMeta {
+            operation_id: "versions-capabilities".into(),
+            requested_by: "agent".into(),
+            target_node_id: "node-capability-truth".into(),
+            desired_state_version: String::new(),
+            request_unix_ms: 2_000,
+        }),
+        versions: Some(proto::ServiceVersions {
+            node_id: "node-capability-truth".into(),
+            chv_agent_version: "0.4.0".into(),
+            chv_stord_version: "0.4.0".into(),
+            chv_nwd_version: "0.4.0".into(),
+            cloud_hypervisor_version: "53.0".into(),
+            host_bundle_version: "0.4.0".into(),
+            feature_capabilities: capabilities,
+        }),
+    };
+
+    InventoryService::report_service_versions(
+        &service,
+        request(vec![
+            chv_controlplane_store::ONLINE_VOLUME_RESIZE_CAPABILITY.into(),
+        ]),
+    )
+    .await
+    .expect("version report must persist advertised capability");
+    assert!(
+        repo.has_feature_capability(
+            &node_id,
+            chv_controlplane_store::ONLINE_VOLUME_RESIZE_CAPABILITY
+        )
+        .await
+        .unwrap(),
+        "advertised token must be durable"
+    );
+    assert!(
+        !repo
+            .has_feature_capability(&node_id, "online-volume-resize-v2")
+            .await
+            .unwrap(),
+        "capability matching must be exact"
+    );
+
+    InventoryService::report_service_versions(&service, request(Vec::new()))
+        .await
+        .expect("empty version report must withdraw capability");
+    assert!(
+        !repo
+            .has_feature_capability(
+                &node_id,
+                chv_controlplane_store::ONLINE_VOLUME_RESIZE_CAPABILITY
+            )
+            .await
+            .unwrap(),
+        "empty report must clear stale advertisement"
+    );
+}
+
+#[tokio::test]
 async fn test_enrollment_registers_fabric_identity() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let pool = test_db.pool.clone();
@@ -3999,7 +4072,9 @@ async fn test_enrollment_registers_fabric_identity() {
             chv_nwd_version: "1.0.0".into(),
             cloud_hypervisor_version: "40.0.0".into(),
             host_bundle_version: "1.2.3".into(),
-            feature_capabilities: Vec::new(),
+            feature_capabilities: vec![
+                chv_controlplane_store::ONLINE_VOLUME_RESIZE_CAPABILITY.into()
+            ],
         }),
     };
 
@@ -4007,6 +4082,16 @@ async fn test_enrollment_registers_fabric_identity() {
         .enroll_node(request, None, None)
         .await
         .expect("enrollment with fabric identity must succeed");
+    assert!(
+        NodeRepository::new(pool.clone())
+            .has_feature_capability(
+                &NodeId::new("node-fab-1").unwrap(),
+                chv_controlplane_store::ONLINE_VOLUME_RESIZE_CAPABILITY,
+            )
+            .await
+            .unwrap(),
+        "enrollment must durably persist advertised feature capabilities"
+    );
 
     // The identity row exists with the public key, measured MTU, an
     // allocated fabric IP, and the legacy-column sentinel values.
@@ -26825,6 +26910,11 @@ async fn assert_core_resize_refused_without_side_effects(
         }
         "Conflict" => matches!(error, ControlPlaneServiceError::Conflict(_)),
         "NotFound" => matches!(error, ControlPlaneServiceError::NotFound(_)),
+        "ClusterApi" => matches!(
+            &error,
+            ControlPlaneServiceError::ClusterApi { status: 501, code, .. }
+                if code == "FEATURE_UNAVAILABLE"
+        ),
         other => panic!("unknown expected variant {other}"),
     };
     assert!(
@@ -27925,6 +28015,12 @@ async fn seed_core_online_resize_fixture(
     vm_id: &str,
 ) {
     seed_node_with_authority_mode(pool, node_id, mode).await;
+    sqlx::query("INSERT INTO node_feature_capabilities (node_id, capabilities_json) VALUES (?, ?)")
+        .bind(node_id)
+        .bind(r#"["online-volume-resize"]"#)
+        .execute(pool)
+        .await
+        .unwrap();
     seed_volume_on_node(pool, volume_id, node_id).await;
     sqlx::query(
         "UPDATE volumes SET capacity_bytes = 1024, volume_kind = 'data', \
@@ -28254,6 +28350,65 @@ async fn online_resize_gate_enabled_refuses_non_core_managed_authority_without_f
             label,
             "FailedPrecondition",
             &format!("requires explicit 'core-managed' authority with no legacy fallback; found {expected_found}"),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn online_resize_gate_enabled_refuses_missing_or_stale_capability_without_side_effects() {
+    let cases: [(&str, &str); 5] = [
+        (
+            "missing capability row",
+            "DELETE FROM node_feature_capabilities WHERE node_id = 'node-online-cap'",
+        ),
+        (
+            "empty capability report",
+            "UPDATE node_feature_capabilities SET capabilities_json = '[]' \
+             WHERE node_id = 'node-online-cap'",
+        ),
+        (
+            "stale/other capability only",
+            r#"UPDATE node_feature_capabilities SET capabilities_json = '["online-volume-resize-v2"]' WHERE node_id = 'node-online-cap'"#,
+        ),
+        (
+            "case-mismatched capability",
+            r#"UPDATE node_feature_capabilities SET capabilities_json = '["Online-Volume-Resize"]' WHERE node_id = 'node-online-cap'"#,
+        ),
+        (
+            "malformed capability JSON",
+            "UPDATE node_feature_capabilities SET capabilities_json = 'not-json' \
+             WHERE node_id = 'node-online-cap'",
+        ),
+    ];
+    for (label, setup) in cases {
+        let (service, pool) = online_resize_test_service().await;
+        seed_core_online_resize_fixture(
+            &pool,
+            "node-online-cap",
+            Some("core-managed"),
+            "vol-online-cap",
+            "vm-online-cap",
+        )
+        .await;
+        sqlx::query(setup).execute(&pool).await.unwrap();
+        let request = online_core_resize_request(
+            "node-online-cap",
+            "vol-online-cap",
+            "vm-online-cap",
+            "disk-online-cap",
+            "req-online-cap",
+            2048,
+            1,
+        );
+        assert_core_resize_refused_without_side_effects(
+            &service,
+            &pool,
+            request,
+            "vol-online-cap",
+            label,
+            "ClusterApi",
+            "online-volume-resize capability is not durably advertised by owning node",
         )
         .await;
     }

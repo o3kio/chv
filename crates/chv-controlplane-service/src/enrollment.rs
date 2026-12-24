@@ -615,6 +615,7 @@ impl EnrollmentService for EnrollmentServiceImplementation {
             reported_unix_ms: now,
         };
 
+        let feature_capabilities = versions.feature_capabilities;
         let version_input = NodeVersionInput {
             node_id: node_id.clone(),
             component_name: COMPONENT_AGENT.into(),
@@ -641,6 +642,7 @@ impl EnrollmentService for EnrollmentServiceImplementation {
             prepared_credential: prepared_credential.as_ref(),
             inventory: &inventory_input,
             version: &version_input,
+            feature_capabilities: &feature_capabilities,
             vtep_ip: if inventory.vtep_ip.is_empty() {
                 None
             } else {

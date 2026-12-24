@@ -237,11 +237,14 @@ operation and make the node quiescent before reclaiming.
 contract for three running-VM operations without shutdown or restart: growing
 an attached volume, attaching an additional disk, and attaching a new network
 device. O2a implements only the online volume-resize carrier/stord/runtime
-path behind a default-false internal gate, with no advertised/checked
-`online-volume-resize` token, no new native API route, no UI/CLI control, and
-no live-KVM qualification; default online resize is refused and current
-stopped/offline behavior is unchanged. Online disk attach and live NIC attach
-remain design-only.
+path behind a default-false internal gate. The agent does not advertise the
+`online-volume-resize` token; CP/BFF admission requires the owning node's exact
+durable `ServiceVersions.feature_capabilities` report (additive CP migration
+`0107_node_feature_capabilities.sql`; absent/empty/stale/malformed reports fail
+closed `FEATURE_UNAVAILABLE` before journaling), no new native API route, no
+UI/CLI control, and no live-KVM qualification; default online resize is refused
+and current stopped/offline behavior is unchanged. Online disk attach and live
+NIC attach remain design-only.
 
 Target admission and response rules:
 
@@ -252,9 +255,11 @@ Target admission and response rules:
   strict desired+observed `Running` state. Absent/false preserves stopped/
   offline behavior. The CP/BFF refuses an online request before journaling
   when the node lacks the corresponding token (`online-volume-resize`,
-  `online-volume-attach`, `online-nic-attach`) or when the target is not
-  strictly `Running`, or when durable attachment/ownership/class/format/
-  generation evidence is missing or contradictory.
+  `online-volume-attach`, `online-nic-attach`; for online volume resize this
+  means the owning node's exact durable capability report, absent/empty/stale/
+  malformed failing closed) or when the target is not strictly `Running`, or
+  when durable attachment/ownership/class/format/generation evidence is missing
+  or contradictory.
 - **No shutdown or fallback.** An accepted online operation is a Core-journaled
   operation with VM/volume locks and must not stop, restart, recreate, or
   legacy-downgrade the VM. A partial failure (for example storage grown but

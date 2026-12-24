@@ -341,7 +341,18 @@ pub trait MutationService: Send + Sync {
         requested_by: String,
         audit: Option<&crate::audit::AuditOutboxTicket>,
     ) -> Result<MutateVolumeResponse, BffError> {
-        let _ = (online, attachment_id);
+        // ADR-053 O2a: an adapter that does not override the online carrier
+        // must fail closed instead of silently dropping online intent or the
+        // attachment binding. Offline requests remain byte-compatible.
+        if online || attachment_id.is_some() {
+            return Err(BffError::ClusterApi {
+                status: 501,
+                code: "FEATURE_UNAVAILABLE".to_string(),
+                message: "online-volume-resize capability is not available through this adapter; \
+                          refusing online volume request"
+                    .to_string(),
+            });
+        }
         self.mutate_volume_with_audit(
             volume_id,
             action,

@@ -39,9 +39,11 @@ online contract and boundaries.
 
 These sequences are the ADR-053 target contract. The O2a online volume-resize
 carrier/stord/runtime path is implemented only behind an internal default-false
-CP/BFF gate, with no `online-volume-resize` compatibility token advertised or
-checked, no UI/CLI control, and no live-KVM qualification; default online
-requests remain refused `FEATURE_UNAVAILABLE` before journaling. Online disk
+CP/BFF gate; the agent does not advertise `online-volume-resize`, while CP/BFF
+admission requires the owning node's exact durable capability report (additive
+CP migration `0107_node_feature_capabilities.sql`; absent/empty/stale/malformed
+reports fail closed `FEATURE_UNAVAILABLE` before journaling), no UI/CLI control,
+and no live-KVM qualification. Default online requests remain refused. Online disk
 attach and live NIC attach remain **proposed design only (not implemented or
 advertised)**. Production enablement requires the corresponding default-off
 compatibility token (`online-volume-resize`, `online-volume-attach`,

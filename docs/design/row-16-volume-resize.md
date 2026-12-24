@@ -14,8 +14,11 @@ defines the online extension (explicit online intent, matching active-session
 safety, storage-then-device ordering, capability token `online-volume-resize`
 default false/unadvertised, and nested-KVM gates). O2a implements the online
 volume-resize Core/stord/runtime path only behind a default-false internal
-gate; no compatibility token is advertised or checked, no UI/CLI control is
-added, and no live-KVM qualification is claimed.
+gate; the agent does not advertise the compatibility token, while CP/BFF admit
+online intent only when the owning node's durable `ServiceVersions` capability
+report contains the exact `online-volume-resize` token (additive CP migration
+`0107_node_feature_capabilities.sql`); no UI/CLI control is added, and no
+live-KVM qualification is claimed.
 
 ## Problem
 
@@ -200,12 +203,16 @@ that growing the guest filesystem is the operator's job. The existing
 
 [ADR-053](../specs/adr/053-online-volume-and-network-attachment.md) extends the
 contract for online attached resize. O2a implements the additive carrier and
-Core/stord/runtime path behind a default-false internal CP/BFF gate only. No
-`online-volume-resize` compatibility token is advertised, checked, or enabled
-in inventory; default online requests refuse `FEATURE_UNAVAILABLE` before
-journaling; no UI/CLI online control exists; legacy/NULL/`core-native`/unknown
-authority refuses online intent before journaling with no legacy fallback; and
-no nested-KVM/live qualification is claimed. The implemented carrier is
+Core/stord/runtime path behind a default-false internal CP/BFF gate only. The
+agent does not advertise `online-volume-resize`; CP/BFF admission additionally
+requires the owning node's durable `ServiceVersions.feature_capabilities` report
+to contain that exact token (additive CP migration
+`0107_node_feature_capabilities.sql` persists the report; absent, empty,
+malformed, stale, or case/near-mismatched reports fail closed
+`FEATURE_UNAVAILABLE` before journaling); no UI/CLI online control exists;
+legacy/NULL/`core-native`/unknown authority refuses online intent before
+journaling with no legacy fallback; and no nested-KVM/live qualification is
+claimed. The implemented carrier is
 additive:
 
 - `ResizeVolumeRequest` gains `online` (control-plane field 13, stord field
@@ -225,8 +232,11 @@ additive:
 - BFF `POST /v1/volumes/mutate` resize ingress strictly validates resize
   fields (boolean `online`, safe non-empty ASCII `attachment_id`, complete
   pairing, typed `force`/`resize_bytes`/`vm_id`, positive generation, and
-  unknown/misspelled-field refusal) before owner lookup/journaling. CP
-  admission enforces the default-off internal gate and durable
+  unknown/misspelled-field refusal) before owner lookup/journaling; a default
+  adapter that does not override the online carrier fails closed
+  `FEATURE_UNAVAILABLE` without offline delegation. CP admission enforces the
+  default-off internal gate, the owning node's exact durable capability report
+  (withdrawn at dispatch too), and durable
   volume/owner/kind/class/format/attachment-VM/strict-`Running`/generation
   facts. CP schema has no durable storage `attachment_id` evidence, so CP
   carries the caller's explicit safe `attachment_id`; exact equality is
@@ -250,7 +260,9 @@ additive:
   reachable `Running` VMM. It never stops/restarts/pauses/recreates the VMM,
   never uses the legacy CP resize path or legacy fallback, and records durable
   device-resize evidence before reporting success. Durable step events reuse
-  the existing Core `events` table; no new Core or CP migration is added.
+  the existing Core `events` table with no new Core migration; additive CP
+  migration `0107_node_feature_capabilities.sql` persists the durable node
+  capability report used for admission and dispatch recheck.
 - Proven-not-applied device failure records a typed partial
   storage-grown/device-pending outcome (`RESIZE_STORAGE_GROWN_DEVICE_PENDING`).
   Because the existing operation status constraint has no partial status, the

@@ -36,6 +36,9 @@ pub struct EnrollmentCommit<'a> {
     pub prepared_credential: Option<&'a PreparedNodeAgentCredential>,
     pub inventory: &'a NodeInventoryInput,
     pub version: &'a NodeVersionInput,
+    /// ADR-053 O2a: compatibility feature capability tokens advertised in the
+    /// enrollment `ServiceVersions`; empty withdraws any previous report.
+    pub feature_capabilities: &'a [String],
     /// Legacy VTEP IP to register (best-effort in the old flow); committed in
     /// the same transaction when present.
     pub vtep_ip: Option<&'a str>,
@@ -98,6 +101,14 @@ pub async fn commit_enrollment(
     };
     node_repo
         .upsert_inventory_with_endpoint_on(&mut tx, input.inventory)
+        .await?;
+    node_repo
+        .set_feature_capabilities_on(
+            &mut tx,
+            &input.inventory.node_id,
+            input.feature_capabilities,
+            input.inventory.reported_unix_ms,
+        )
         .await?;
     node_repo.append_version_on(&mut tx, input.version).await?;
 

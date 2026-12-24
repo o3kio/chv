@@ -7,9 +7,10 @@ for day-2 online disk and network attachment work. It extends the B3 row 16
 volume-resize track and the B1 row 8 network-attachment track. The original
 O1 design step implemented nothing; **O2a (2026-12-23)** now implements only
 the online volume-resize carrier/stord/runtime path behind a default-false
-internal gate, with no compatibility token advertised or checked, no UI/CLI
-control, and no live-KVM qualification. Online disk attach and live NIC attach
-remain design-only.
+internal gate, with the agent not advertising the compatibility token and
+CP/BFF admission requiring an exact durable owning-node capability report, no
+UI/CLI control, and no live-KVM qualification. Online disk attach and live NIC
+attach remain design-only.
 
 This ADR defines the contract, authority, ordering, failure, and qualification
 boundaries for three operations while a VM keeps running:
@@ -31,8 +32,11 @@ qualified live capability. The current capability truth is:
   gate it grows stord storage then calls `adapter.resize_disk` on the exact
   attachment/disk id with durable step evidence and partial/ambiguous handling
   (see [`row-16-volume-resize.md`](../../design/row-16-volume-resize.md));
-  no compatibility token is advertised, no UI/CLI exists, and no nested-KVM
-  qualification is claimed;
+  the agent does not advertise the compatibility token, CP/BFF require the
+  owning node's exact durable `ServiceVersions` capability report (additive CP
+  migration `0107_node_feature_capabilities.sql`; absent/empty/stale/malformed
+  reports fail closed), no UI/CLI exists, and no nested-KVM qualification is
+  claimed;
 - `AttachVolume` has a dynamic Core/runtime path that opens an attachment
   session and calls Cloud Hypervisor `/vm.add-disk` for a reachable VMM, and
   stages `vm-config.json` when the VMM is absent. That path is unit/fake-VMM
@@ -41,7 +45,9 @@ qualified live capability. The current capability truth is:
   stopped-VM operations only; running-VM live NIC attach remains unimplemented
   (row 8, B1 step 2);
 - no compatibility-matrix token for online volume resize, online volume
-  attach, or live NIC attach is advertised; and
+  attach, or live NIC attach is advertised by agents; online volume resize
+  admission additionally requires an exact durable owning-node capability report
+  that fails closed when absent or withdrawn; and
 - [legacy authority retirement](../ops/legacy-authority-retirement.md) rows 8
   and 16 remain **Open**, and `#1050` remains **OPEN/NO-GO**.
 
@@ -580,7 +586,9 @@ qualification.
   claims and `resize_disk`, explicit online disk attach admission/failure
   separation, and live NIC attach path distinct from the stopped seam; add
   durable step/observation and `InspectRequired` behavior; ensure capability
-  tokens remain unadvertised/disabled and old request semantics are unchanged.
+  tokens remain unadvertised/default-off (with online-volume-resize admission
+  requiring an exact durable owning-node capability report once O2a lands) and
+  old request semantics are unchanged.
   Fake-adapter/unit/integration tests prove no implicit stop/restart, no
   duplicate side effect on replay, correct rollback only on proven-not-applied
   outcomes, session preservation on ambiguity, active-session matching
@@ -589,10 +597,12 @@ qualification.
   internal CP/BFF gate: additive online carrier/canonical binding,
   stord exact matching-session growth/claim/recovery, runtime storage-then-
   device ordering with durable step events in the existing Core `events` table
-  (no new migration), typed storage-grown/device-pending partial with
-  same-operation rearm, ambiguous/outcome-unknown inspection, restart
-  inspection, CP partial non-terminal handling, and strict BFF/CP ingress/
-  admission refusals without legacy fallback. Online disk attach and live NIC
+  (no new Core migration; additive CP migration
+  `0107_node_feature_capabilities.sql` persists durable node capability
+  reports), typed storage-grown/device-pending partial with same-operation
+  rearm, ambiguous/outcome-unknown inspection, restart inspection, CP partial
+  non-terminal handling, and strict BFF/CP ingress/admission capability and
+  state refusals without legacy fallback. Online disk attach and live NIC
   attach remain unimplemented design-only work for later O2 increments.
 - **Phase O3 — bounded nested-KVM lab qualification.** Record evidence against
   pinned Cloud Hypervisor v53.0 with an explicit guest matrix covering:

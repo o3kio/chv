@@ -377,7 +377,9 @@ derived from Core execution** — never an independent authority.
   `attached_vm_id`, exact `attachment_id`; omitted/default fields preserve
   offline canonical bytes/fingerprints), volume+VM lock subjects, durable
   attachment-ownership/strict-running validation, durable operation-scoped
-  step evidence in the existing Core `events` table (no new migration), and
+  step evidence in the existing Core `events` table (no new Core migration;
+  additive CP migration `0107_node_feature_capabilities.sql` persists durable
+  node capability reports), and
   runtime storage-then-device execution (`adapter.resize_disk` only after
   durable stord growth and authority recheck, no VM stop/restart/pause/
   recreate, no legacy fallback) are implemented only behind a default-false
@@ -387,10 +389,12 @@ derived from Core execution** — never an independent authority.
   inspection without rollback/blind resend; restart classifies in-flight
   online resize for inspection; success-ack loss replays via
   `GetOperationStatus`/replay without second growth; success reports capacity
-  exposed, not guest-grown. No compatibility token is advertised or checked,
-  no UI/CLI control exists, online disk attach/live NIC attach remain
-  design-only, and no nested-KVM qualification is claimed. Default online
-  resize remains refused; rows 8/16 remain Open. See
+  exposed, not guest-grown. The agent does not advertise the compatibility
+  token; CP/BFF admission requires the owning node's exact durable capability
+  report (empty/stale/malformed fails closed), no UI/CLI control exists, online
+  disk attach/live NIC attach remain design-only, and no nested-KVM
+  qualification is claimed. Default online resize remains refused; rows 8/16
+  remain Open. See
   [`row-16-volume-resize.md`](../design/row-16-volume-resize.md).)*
   *(Dated note, 2026-12-18 — Row 4 narrow stopped-VM artifact qualification:
   `restore_snapshot` is core-routed in core-managed mode as a VM-subject

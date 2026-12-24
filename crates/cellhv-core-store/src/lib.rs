@@ -4241,9 +4241,71 @@ impl CoreStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut effective_status = status;
+        let mut effective_error = error;
+        if matches!(
+            status,
+            OperationStatus::Failed | OperationStatus::Unsupported
+        ) {
+            let entry = read_operation_entry(&tx, id.as_str())?;
+            let online_resize = entry.operation.kind == OperationKind::ResizeVolume
+                && resize_volume_attachment_request(&entry.request)
+                    .map(|parsed| parsed.online)
+                    .unwrap_or(false);
+            if online_resize {
+                let storage_grown: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE operation_id=?1 AND kind='resize.storage_grown')",
+                    [id.as_str()],
+                    |row| row.get(0),
+                )?;
+                let device_resized: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE operation_id=?1 AND kind='resize.device_resized')",
+                    [id.as_str()],
+                    |row| row.get(0),
+                )?;
+                if storage_grown && !device_resized {
+                    let original_error = effective_error
+                        .as_deref()
+                        .map(|raw| {
+                            serde_json::from_str::<serde_json::Value>(raw)
+                                .unwrap_or_else(|_| serde_json::Value::String(raw.to_owned()))
+                        })
+                        .unwrap_or(serde_json::Value::Null);
+                    let cause_code = original_error
+                        .get("code")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned);
+                    if cause_code.as_deref() != Some("RESIZE_STORAGE_GROWN_DEVICE_PENDING") {
+                        let reason = match cause_code.as_deref() {
+                            Some(code) => format!(
+                                "storage carrier was grown to the requested size but the live device resize is pending after {code}; retry the same operation to retry only the device step"
+                            ),
+                            None => "storage carrier was grown to the requested size but the live device resize is pending; retry the same operation to retry only the device step".to_owned(),
+                        };
+                        let mut rewritten = serde_json::json!({
+                            "code": "RESIZE_STORAGE_GROWN_DEVICE_PENDING",
+                            "reason": reason,
+                            "partial": true,
+                            "storage_grown": true,
+                            "device_pending": true,
+                            "cause": original_error,
+                        });
+                        if let Some(code) = cause_code {
+                            rewritten["cause_code"] = serde_json::Value::String(code);
+                        }
+                        effective_status = OperationStatus::Failed;
+                        effective_error = Some(canonical_json(&rewritten)?);
+                    } else {
+                        // Partial resize is terminal `Failed` by contract even
+                        // if the caller reported it as Unsupported.
+                        effective_status = OperationStatus::Failed;
+                    }
+                }
+            }
+        }
         let changed = tx.execute(
             "UPDATE operations SET status=?1,result_json=?2,error_json=?3,completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),active_attempt_token=NULL,completed_attempt_token=?5 WHERE operation_id=?4 AND status='running' AND active_attempt_token=?5 AND completed_attempt_token IS NULL",
-            params![operation_status_text(status), result, error, id.as_str(), attempt_token],
+            params![operation_status_text(effective_status), result, effective_error, id.as_str(), attempt_token],
         )?;
         if changed != 1 {
             let existing = read_operation_entry(&tx, id.as_str())?;
@@ -4253,9 +4315,9 @@ impl CoreStore {
                 |row| row.get(0),
             )?;
             let exact_replay = completed_token.as_deref() == Some(attempt_token)
-                && existing.operation.status == status
+                && existing.operation.status == effective_status
                 && existing.result.as_ref().map(canonical_json).transpose()? == result
-                && existing.error.as_ref().map(canonical_json).transpose()? == error;
+                && existing.error.as_ref().map(canonical_json).transpose()? == effective_error;
             if exact_replay {
                 tx.commit()?;
                 return Ok(CompletedOperation {
@@ -4272,7 +4334,7 @@ impl CoreStore {
         let terminal_event_id = next_terminal_event_id(&tx, id.as_str())?;
         tx.execute(
             "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,?4,?5)",
-            params![terminal_event_id, id.as_str(), operation.vm_id().map(VmId::as_str), format!("operation.{}", operation_status_text(status)), canonical_json(&serde_json::json!({"status":operation_status_text(status)}))?],
+            params![terminal_event_id, id.as_str(), operation.vm_id().map(VmId::as_str), format!("operation.{}", operation_status_text(effective_status)), canonical_json(&serde_json::json!({"status":operation_status_text(effective_status)}))?],
         )?;
         let entry = read_operation_entry(&tx, id.as_str())?;
         tx.commit()?;
@@ -20281,6 +20343,347 @@ mod tests {
             })
             .unwrap();
         assert_eq!(accepted.disposition, Acceptance::Accepted);
+    }
+
+    #[test]
+    fn online_resize_terminal_failure_after_storage_growth_rewrites_to_typed_partial() {
+        let (_directory, _path, mut store) = new_store();
+        seed_online_resize_vm(&mut store);
+        let request =
+            online_resize_request("vol-online", true, Some("vm-online"), Some("disk-online"));
+        let operation = volume_operation(
+            "op-online-rewrite",
+            OperationKind::ResizeVolume,
+            "vol-online",
+            &request,
+        );
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &operation,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "resize-online-tests",
+                idempotency_key: &IdempotencyKey::new("rewrite-key").unwrap(),
+                expected_vm_version: None,
+            })
+            .unwrap();
+        store
+            .claim_operation(&operation.id, "attempt-rewrite")
+            .unwrap();
+        store
+            .append_operation_event(
+                &operation.id,
+                "op-online-rewrite:online-resize:storage-grown",
+                "resize.storage_grown",
+                serde_json::json!({"new_size_bytes": 8192}),
+            )
+            .unwrap();
+        let generic_error = serde_json::json!({
+            "code": "DEVICE_RESIZE_BACKEND_FAILED",
+            "message": "hypervisor device resize failed",
+            "detail": {"retryable": true}
+        });
+        let completed = store
+            .persist_terminal_operation(
+                &operation.id,
+                "attempt-rewrite",
+                OperationStatus::Failed,
+                None,
+                Some(&generic_error),
+            )
+            .unwrap();
+        assert_eq!(completed.disposition, CompletionDisposition::Applied);
+        let entry = store.operation_entry(&operation.id).unwrap();
+        assert_eq!(entry.operation.status, OperationStatus::Failed);
+        let error = entry.error.as_ref().expect("typed partial error");
+        assert_eq!(error["code"], "RESIZE_STORAGE_GROWN_DEVICE_PENDING");
+        assert_eq!(error["partial"], true);
+        assert_eq!(error["storage_grown"], true);
+        assert_eq!(error["device_pending"], true);
+        assert_eq!(error["cause_code"], "DEVICE_RESIZE_BACKEND_FAILED");
+        assert_eq!(error["cause"], generic_error);
+        assert!(
+            error["reason"]
+                .as_str()
+                .unwrap()
+                .contains("DEVICE_RESIZE_BACKEND_FAILED"),
+            "reason must retain the original failure code: {error}"
+        );
+        let events = store.list_operation_events(&operation.id).unwrap();
+        let terminals: Vec<&str> = events
+            .iter()
+            .filter(|event| event.kind.starts_with("operation."))
+            .map(|event| event.kind.as_str())
+            .collect();
+        assert_eq!(
+            terminals,
+            vec![
+                "operation.accepted",
+                "operation.running",
+                "operation.failed"
+            ],
+            "rewrite must keep a single deterministic Failed terminal event"
+        );
+        // Exact replay of the same attempt is deterministic and idempotent.
+        let replay = store
+            .persist_terminal_operation(
+                &operation.id,
+                "attempt-rewrite",
+                OperationStatus::Failed,
+                None,
+                Some(&generic_error),
+            )
+            .unwrap();
+        assert_eq!(replay.disposition, CompletionDisposition::Replay);
+        assert_eq!(replay.entry.error.as_ref(), Some(error));
+        assert_eq!(
+            store.list_operation_events(&operation.id).unwrap().len(),
+            events.len()
+        );
+        // The derived partial claim can be re-armed for same-operation retry.
+        let fingerprint = canonical_request_fingerprint(&request).unwrap();
+        assert!(store
+            .rearm_partial_resize_operation(
+                &operation.id,
+                "resize-online-tests",
+                &IdempotencyKey::new("rewrite-key").unwrap(),
+                &fingerprint,
+            )
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn online_resize_terminal_rewrite_skips_typed_partial_resolved_and_non_online() {
+        // Unsupported generic failure after storage growth becomes Failed
+        // typed partial as well.
+        let (_directory, _path, mut store) = new_store();
+        seed_online_resize_vm(&mut store);
+        let request =
+            online_resize_request("vol-online", true, Some("vm-online"), Some("disk-online"));
+        let unsupported_op = volume_operation(
+            "op-online-rewrite-unsupported",
+            OperationKind::ResizeVolume,
+            "vol-online",
+            &request,
+        );
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &unsupported_op,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "resize-online-tests",
+                idempotency_key: &IdempotencyKey::new("unsupported-key").unwrap(),
+                expected_vm_version: None,
+            })
+            .unwrap();
+        store
+            .claim_operation(&unsupported_op.id, "attempt-unsupported")
+            .unwrap();
+        store
+            .append_operation_event(
+                &unsupported_op.id,
+                "op-online-rewrite-unsupported:online-resize:storage-grown",
+                "resize.storage_grown",
+                serde_json::json!({"new_size_bytes": 8192}),
+            )
+            .unwrap();
+        store
+            .persist_terminal_operation(
+                &unsupported_op.id,
+                "attempt-unsupported",
+                OperationStatus::Unsupported,
+                None,
+                Some(&serde_json::json!({"code": "UNSUPPORTED_DEVICE"})),
+            )
+            .unwrap();
+        let unsupported_entry = store.operation_entry(&unsupported_op.id).unwrap();
+        assert_eq!(unsupported_entry.operation.status, OperationStatus::Failed);
+        assert_eq!(
+            unsupported_entry.error.as_ref().unwrap()["code"],
+            "RESIZE_STORAGE_GROWN_DEVICE_PENDING"
+        );
+        let events = store.list_operation_events(&unsupported_op.id).unwrap();
+        assert_eq!(
+            events.last().map(|event| event.kind.as_str()),
+            Some("operation.failed")
+        );
+
+        // Already typed partial stays byte-for-byte as supplied (including
+        // both Failed and Unsupported status normalization) and is not
+        // rewritten again.
+        for (suffix, status) in [
+            ("failed", OperationStatus::Failed),
+            ("unsupported", OperationStatus::Unsupported),
+        ] {
+            let (_directory, _path, mut store) = new_store();
+            seed_online_resize_vm(&mut store);
+            let request =
+                online_resize_request("vol-online", true, Some("vm-online"), Some("disk-online"));
+            let op_id = format!("op-online-already-partial-{suffix}");
+            let op = volume_operation(&op_id, OperationKind::ResizeVolume, "vol-online", &request);
+            store
+                .accept_operation(&AcceptOperation {
+                    operation: &op,
+                    request: &request,
+                    desired_vm: None,
+                    metadata: &test_metadata(),
+                    idempotency_scope: "resize-online-tests",
+                    idempotency_key: &IdempotencyKey::new(format!("already-{suffix}")).unwrap(),
+                    expected_vm_version: None,
+                })
+                .unwrap();
+            store
+                .claim_operation(&op.id, &format!("attempt-{suffix}"))
+                .unwrap();
+            store
+                .append_operation_event(
+                    &op.id,
+                    &format!("{op_id}:online-resize:storage-grown"),
+                    "resize.storage_grown",
+                    serde_json::json!({"new_size_bytes": 8192}),
+                )
+                .unwrap();
+            let typed = serde_json::json!({
+                "code": "RESIZE_STORAGE_GROWN_DEVICE_PENDING",
+                "reason": "already typed",
+                "partial": true,
+                "storage_grown": true,
+                "device_pending": true
+            });
+            store
+                .persist_terminal_operation(
+                    &op.id,
+                    &format!("attempt-{suffix}"),
+                    status,
+                    None,
+                    Some(&typed),
+                )
+                .unwrap();
+            let entry = store.operation_entry(&op.id).unwrap();
+            assert_eq!(entry.operation.status, OperationStatus::Failed);
+            assert_eq!(entry.error.as_ref(), Some(&typed));
+        }
+
+        // A completed device step prevents partial rewrite even when the
+        // operation later fails.
+        let (_directory, _path, mut store) = new_store();
+        seed_online_resize_vm(&mut store);
+        let request =
+            online_resize_request("vol-online", true, Some("vm-online"), Some("disk-online"));
+        let resolved_op = volume_operation(
+            "op-online-rewrite-resolved",
+            OperationKind::ResizeVolume,
+            "vol-online",
+            &request,
+        );
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &resolved_op,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "resize-online-tests",
+                idempotency_key: &IdempotencyKey::new("resolved-key").unwrap(),
+                expected_vm_version: None,
+            })
+            .unwrap();
+        store
+            .claim_operation(&resolved_op.id, "attempt-resolved")
+            .unwrap();
+        store
+            .append_operation_event(
+                &resolved_op.id,
+                "op-online-rewrite-resolved:online-resize:storage-grown",
+                "resize.storage_grown",
+                serde_json::json!({"new_size_bytes": 8192}),
+            )
+            .unwrap();
+        store
+            .append_operation_event(
+                &resolved_op.id,
+                "op-online-rewrite-resolved:online-resize:device-resized",
+                "resize.device_resized",
+                serde_json::json!({"new_size_bytes": 8192}),
+            )
+            .unwrap();
+        let late_error = serde_json::json!({"code": "LATE_BOOKKEEPING_FAILURE"});
+        store
+            .persist_terminal_operation(
+                &resolved_op.id,
+                "attempt-resolved",
+                OperationStatus::Failed,
+                None,
+                Some(&late_error),
+            )
+            .unwrap();
+        let resolved_entry = store.operation_entry(&resolved_op.id).unwrap();
+        assert_eq!(
+            resolved_entry.error.as_ref(),
+            Some(&late_error),
+            "a completed device step must not be rewritten as device-pending"
+        );
+
+        // Offline resize terminal failure is never rewritten even if a stray
+        // storage-growth event exists.
+        let (_directory, _path, mut store) = new_store();
+        seed_online_resize_vm(&mut store);
+        store
+            .conn
+            .execute(
+                "UPDATE vms SET requested_power_state='stopped', observed_power_state='stopped' WHERE vm_id='vm-online'",
+                [],
+            )
+            .unwrap();
+        let offline_request = online_resize_request("vol-online", false, Some("vm-online"), None);
+        let offline_op = volume_operation(
+            "op-offline-no-rewrite",
+            OperationKind::ResizeVolume,
+            "vol-online",
+            &offline_request,
+        );
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &offline_op,
+                request: &offline_request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "resize-online-tests",
+                idempotency_key: &IdempotencyKey::new("offline-key").unwrap(),
+                expected_vm_version: None,
+            })
+            .unwrap();
+        store
+            .claim_operation(&offline_op.id, "attempt-offline")
+            .unwrap();
+        store
+            .append_operation_event(
+                &offline_op.id,
+                "op-offline-no-rewrite:online-resize:storage-grown",
+                "resize.storage_grown",
+                serde_json::json!({"new_size_bytes": 8192}),
+            )
+            .unwrap();
+        let offline_error = serde_json::json!({"code": "OFFLINE_RESIZE_FAILED"});
+        store
+            .persist_terminal_operation(
+                &offline_op.id,
+                "attempt-offline",
+                OperationStatus::Failed,
+                None,
+                Some(&offline_error),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .operation_entry(&offline_op.id)
+                .unwrap()
+                .error
+                .as_ref(),
+            Some(&offline_error)
+        );
     }
 
     #[test]

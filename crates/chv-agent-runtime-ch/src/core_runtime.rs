@@ -4871,7 +4871,6 @@ impl CloudHypervisorCoreRuntime {
                                 "attachment_id": online_attachment_id.as_str(),
                                 "new_size_bytes": size_bytes,
                                 "expected_generation": expected,
-                                "reason": error.to_string(),
                             }),
                         )
                         .await

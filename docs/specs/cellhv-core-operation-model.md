@@ -143,15 +143,19 @@ execution path behind an internal default-false gate: when online, the
 canonical request binds `online`, `attached_vm_id`, and exact `attachment_id`
 (absent/default offline requests stay byte-compatible), volume+VM lock
 subjects apply, and durable step evidence reuses the existing operation-scoped
-`events` table (no new migration). Same-operation retry of typed
+`events` table (no new Core migration; additive CP migration
+`0107_node_feature_capabilities.sql` persists durable node capability reports).
+Same-operation retry of typed
 storage-grown/device-pending (`RESIZE_STORAGE_GROWN_DEVICE_PENDING`) revalidates
 the exact carrier size/claim and retries only the device step; ambiguous/
 outcome-unknown claims remain inspect-required; new different-size operations
 are refused until resolved; restart classifies in-flight online resize for
-inspection with no automatic retry loop. No compatibility token is advertised
-or checked and no nested-KVM qualification is claimed; default online requests
-remain refused, and online disk attach/live NIC attach are still design-only.
-The target contract for all three operations is:
+inspection with no automatic retry loop. The agent does not advertise the
+compatibility token; CP/BFF admission requires the owning node's exact durable
+capability report (empty/stale/malformed fails closed), and no nested-KVM
+qualification is claimed; default online requests remain refused, and online
+disk attach/live NIC attach are still design-only. The target contract for all
+three operations is:
 
 - online intent is explicit (`ResizeVolumeRequest.online`/`attachment_id`,
   `AttachNetworkRequest.online`; `AttachVolume` is classified online when the

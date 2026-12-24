@@ -475,6 +475,12 @@ impl InventoryService for InventoryServiceImplementation {
         self.node_repo
             .ensure_node_record(&node_id, None, None, now)
             .await?;
+        // ADR-053 O2a: durably replace the node's compatibility feature
+        // capability report. Empty/absent tokens withdraw any stale
+        // advertisement so capability-gated admission fails closed.
+        self.node_repo
+            .set_feature_capabilities(&node_id, &versions.feature_capabilities, now)
+            .await?;
 
         let components = [
             (COMPONENT_AGENT, versions.chv_agent_version),
