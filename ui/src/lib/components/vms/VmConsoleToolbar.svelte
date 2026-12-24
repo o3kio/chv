@@ -1,5 +1,14 @@
 <script lang="ts">
-	import { PlugZap, Unplug, Copy, Check, Download } from 'lucide-svelte';
+	import {
+		PlugZap,
+		Unplug,
+		Copy,
+		Check,
+		Download,
+		ClipboardPaste,
+		Maximize,
+		Minimize
+	} from 'lucide-svelte';
 
 	interface Props {
 		vmId: string;
@@ -7,8 +16,13 @@
 		connected: boolean;
 		copied: boolean;
 		wsError: string;
+		actionNotice?: string;
+		fullscreen?: boolean;
+		fullscreenAvailable?: boolean;
 		onCopy: () => void;
 		onDownload: () => void;
+		onPaste?: () => void;
+		onToggleFullscreen?: () => void;
 		onDisconnect: () => void;
 		onReconnect: () => void;
 	}
@@ -19,8 +33,13 @@
 		connected,
 		copied,
 		wsError,
+		actionNotice = '',
+		fullscreen = false,
+		fullscreenAvailable = true,
 		onCopy,
 		onDownload,
+		onPaste,
+		onToggleFullscreen,
 		onDisconnect,
 		onReconnect
 	}: Props = $props();
@@ -28,6 +47,11 @@
 
 {#if wsError}
 	<div class="console-error">{wsError}</div>
+{/if}
+{#if actionNotice}
+	<div class="console-notice" role="status" aria-live="polite" data-testid="console-action-notice">
+		{actionNotice}
+	</div>
 {/if}
 <div class="console-toolbar">
 	<div class="toolbar-left">
@@ -54,11 +78,39 @@
 		<button
 			type="button"
 			class="toolbar-btn"
+			title={connected ? 'Paste from clipboard' : 'Connect to paste from clipboard'}
+			aria-label="Paste from clipboard"
+			disabled={!connected}
+			onclick={onPaste}
+		>
+			<ClipboardPaste size={14} />
+		</button>
+		<button
+			type="button"
+			class="toolbar-btn"
 			title="Download terminal contents"
 			aria-label="Download terminal contents"
 			onclick={onDownload}
 		>
 			<Download size={14} />
+		</button>
+		<button
+			type="button"
+			class="toolbar-btn"
+			title={!fullscreenAvailable
+				? 'Fullscreen is not supported in this browser'
+				: fullscreen
+					? 'Exit fullscreen'
+					: 'Enter fullscreen'}
+			aria-label={fullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+			disabled={!fullscreenAvailable}
+			onclick={onToggleFullscreen}
+		>
+			{#if fullscreen}
+				<Minimize size={14} />
+			{:else}
+				<Maximize size={14} />
+			{/if}
 		</button>
 		{#if statusText !== 'Refreshing token...'}
 			{#if connected}
@@ -150,10 +202,15 @@
 			color 120ms ease;
 	}
 
-	.toolbar-btn:hover {
+	.toolbar-btn:hover:not(:disabled) {
 		background: var(--shell-accent-soft);
 		border-color: var(--shell-accent);
 		color: var(--shell-text);
+	}
+
+	.toolbar-btn:disabled {
+		opacity: 0.45;
+		cursor: not-allowed;
 	}
 
 	.console-error {
@@ -161,6 +218,14 @@
 		background: var(--color-danger-light);
 		border-bottom: 1px solid var(--color-danger);
 		color: var(--color-danger-dark);
+		font-size: var(--chv-text-xs);
+	}
+
+	.console-notice {
+		padding: 0.5rem 0.75rem;
+		background: var(--shell-surface-muted);
+		border-bottom: 1px solid var(--shell-line);
+		color: var(--shell-text-secondary);
 		font-size: var(--chv-text-xs);
 	}
 </style>
