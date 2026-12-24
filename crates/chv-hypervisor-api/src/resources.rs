@@ -485,6 +485,12 @@ pub struct VolumeResizeRequest {
     pub image_type: Option<String>,
     pub operation_id: String,
     pub attached_vm_id: Option<String>,
+    /// ADR-053 O2a: explicit online growth intent. False preserves the
+    /// existing detached/offline-attached behavior.
+    pub online: bool,
+    /// ADR-053 O2a: Cloud Hypervisor disk / stord attachment handle. Required
+    /// safe non-empty id only when `online` is true.
+    pub attachment_id: Option<String>,
 }
 
 #[async_trait]

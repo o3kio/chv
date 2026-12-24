@@ -20,20 +20,35 @@ pub(crate) fn resize_size_discriminator(bytes: u64) -> String {
     format!("{RESIZE_SIZE_PREFIX}{bytes}")
 }
 
-/// Row 16 / B3: decode a `ResizeVolume` dispatch payload, tolerating the
-/// optional `;volume-resize-authority=<legacy|core-managed>` marker appended
-/// after the historical `size=<bytes>` token and, for a Core-managed offline
-/// attached resize, an optional `;attached_vm_id=<vm_id>` marker. Legacy and
-/// detached payloads stay byte-identical to their pre-B3 shapes.
-pub(crate) fn resize_payload_size_and_authority_and_attached(
-    value: &str,
-) -> Option<(u64, Option<&str>, Option<&str>)> {
+/// Row 16 / B3 / ADR-053 O2a: decoded `ResizeVolume` dispatch payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResizeDispatchPayload<'a> {
+    pub size: u64,
+    pub authority: Option<&'a str>,
+    pub attached_vm_id: Option<&'a str>,
+    pub online: bool,
+    pub attachment_id: Option<&'a str>,
+}
+
+/// Row 16 / B3 / ADR-053 O2a: decode a `ResizeVolume` dispatch payload.
+///
+/// Legacy payloads stay exactly `size=<bytes>`. Core payloads append
+/// `;volume-resize-authority=<authority>`, then optionally the B3
+/// `;attached_vm_id=<vm_id>` marker. An online payload appends the strict
+/// pair `;online=true;attachment_id=<safe_id>` after the attached marker.
+/// Malformed or partial online markers fail closed (return `None`).
+pub(crate) fn resize_dispatch_payload(value: &str) -> Option<ResizeDispatchPayload<'_>> {
     const ATTACHED_PREFIX: &str = "attached_vm_id=";
+    const ONLINE_MARKER: &str = "online=true";
+    const ATTACHMENT_PREFIX: &str = "attachment_id=";
     let rest = value.strip_prefix(RESIZE_SIZE_PREFIX)?;
     let mut parts = rest.split(';');
     let size = parts.next()?;
+    let bytes = size.parse::<u64>().ok()?;
     let mut authority = None;
     let mut attached = None;
+    let mut online = false;
+    let mut attachment = None;
     if let Some(marker) = parts.next() {
         let parsed = marker.strip_prefix(chv_controlplane_store::VOLUME_RESIZE_AUTHORITY_PREFIX)?;
         if parsed.is_empty() {
@@ -46,20 +61,40 @@ pub(crate) fn resize_payload_size_and_authority_and_attached(
                 return None;
             }
             attached = Some(parsed);
+            if let Some(marker) = parts.next() {
+                if marker != ONLINE_MARKER {
+                    return None;
+                }
+                online = true;
+                let marker = parts.next()?;
+                let parsed = marker.strip_prefix(ATTACHMENT_PREFIX)?;
+                if parsed.is_empty() || !chv_common::is_safe_id(parsed) {
+                    return None;
+                }
+                attachment = Some(parsed);
+            }
         }
     }
     if parts.next().is_some() {
         return None;
     }
-    let bytes = size.parse::<u64>().ok()?;
-    Some((bytes, authority, attached))
+    if online != attachment.is_some() {
+        return None;
+    }
+    Some(ResizeDispatchPayload {
+        size: bytes,
+        authority,
+        attached_vm_id: attached,
+        online,
+        attachment_id: attachment,
+    })
 }
 
 /// Row 16: decode the size and optional authority marker, ignoring the B3
 /// attached marker for callers that only classify authority.
 pub(crate) fn resize_payload_size_and_authority(value: &str) -> Option<(u64, Option<&str>)> {
-    let (bytes, authority, _attached) = resize_payload_size_and_authority_and_attached(value)?;
-    Some((bytes, authority))
+    let payload = resize_dispatch_payload(value)?;
+    Some((payload.size, payload.authority))
 }
 
 /// The accept discriminator for a `RebootVm` request.
@@ -109,4 +144,92 @@ pub(crate) fn coredump_destination_from_key<'a>(
 /// builds `file://{destination}` from it, so a relative path is invalid.
 pub(crate) fn is_absolute_coredump_destination(destination: &str) -> bool {
     std::path::Path::new(destination).is_absolute()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resize_dispatch_payload_preserves_legacy_offline_and_online_shapes() {
+        let legacy = resize_dispatch_payload("size=2048").expect("legacy payload");
+        assert_eq!(legacy.size, 2048);
+        assert_eq!(legacy.authority, None);
+        assert_eq!(legacy.attached_vm_id, None);
+        assert!(!legacy.online);
+        assert_eq!(legacy.attachment_id, None);
+        assert_eq!(
+            resize_payload_size_and_authority("size=2048"),
+            Some((2048, None))
+        );
+
+        let core_detached =
+            resize_dispatch_payload("size=2048;volume-resize-authority=core-managed")
+                .expect("core detached payload");
+        assert_eq!(core_detached.size, 2048);
+        assert_eq!(core_detached.authority, Some("core-managed"));
+        assert_eq!(core_detached.attached_vm_id, None);
+        assert!(!core_detached.online);
+        assert_eq!(core_detached.attachment_id, None);
+
+        let attached_offline = resize_dispatch_payload(
+            "size=4096;volume-resize-authority=core-managed;attached_vm_id=vm-a",
+        )
+        .expect("attached offline payload");
+        assert_eq!(attached_offline.size, 4096);
+        assert_eq!(attached_offline.authority, Some("core-managed"));
+        assert_eq!(attached_offline.attached_vm_id, Some("vm-a"));
+        assert!(!attached_offline.online);
+        assert_eq!(attached_offline.attachment_id, None);
+
+        let online = resize_dispatch_payload(
+            "size=8192;volume-resize-authority=core-managed;attached_vm_id=vm-a;online=true;attachment_id=disk-a",
+        )
+        .expect("online payload");
+        assert_eq!(online.size, 8192);
+        assert_eq!(online.authority, Some("core-managed"));
+        assert_eq!(online.attached_vm_id, Some("vm-a"));
+        assert!(online.online);
+        assert_eq!(online.attachment_id, Some("disk-a"));
+        assert_eq!(
+            resize_payload_size_and_authority(
+                "size=8192;volume-resize-authority=core-managed;attached_vm_id=vm-a;online=true;attachment_id=disk-a"
+            ),
+            Some((8192, Some("core-managed")))
+        );
+    }
+
+    #[test]
+    fn resize_dispatch_payload_rejects_malformed_and_partial_online_markers() {
+        let malformed = [
+            "",
+            "2048",
+            "size=",
+            "size=abc",
+            "size=2048;unknown=marker",
+            "size=2048;volume-resize-authority=",
+            "size=2048;volume-resize-authority=core-managed;",
+            "size=2048;volume-resize-authority=core-managed;attached_vm_id=",
+            "size=2048;volume-resize-authority=core-managed;attached_vm_id=../vm",
+            "size=2048;volume-resize-authority=core-managed;attached_vm_id=vm-a;foo=bar",
+            "size=2048;volume-resize-authority=core-managed;onlin=true;attachment_id=disk-a",
+            "size=2048;volume-resize-authority=core-managed;online=true;attachment_id=disk-a",
+            "size=2048;volume-resize-authority=core-managed;attached_vm_id=vm-a;online=true",
+            "size=2048;volume-resize-authority=core-managed;attached_vm_id=vm-a;online=true;attachment_id=",
+            "size=2048;volume-resize-authority=core-managed;attached_vm_id=vm-a;online=true;attachment_id=../disk",
+            "size=2048;volume-resize-authority=core-managed;attached_vm_id=vm-a;online=false;attachment_id=disk-a",
+            "size=2048;volume-resize-authority=core-managed;attached_vm_id=vm-a;online=true;attachment_id=disk-a;extra=1",
+            "size=2048;volume-resize-authority=core-managed;attached_vm_id=vm-a;attachment_id=disk-a",
+        ];
+        for value in malformed {
+            assert!(
+                resize_dispatch_payload(value).is_none(),
+                "malformed/partial payload must fail closed: {value:?}"
+            );
+            assert!(
+                resize_payload_size_and_authority(value).is_none(),
+                "authority classifier must fail closed: {value:?}"
+            );
+        }
+    }
 }

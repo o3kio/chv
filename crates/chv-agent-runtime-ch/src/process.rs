@@ -1983,6 +1983,29 @@ impl Drop for RemovedVmmTeardown {
     }
 }
 
+/// Bound and sanitize a Cloud Hypervisor HTTP response body for inclusion in
+/// an operator-visible error diagnostic. Control characters are replaced and
+/// the rendered text is capped so a hostile/large reply cannot bloat errors.
+fn bounded_ch_api_response_body(body: &str) -> String {
+    const MAX_CHARS: usize = 512;
+    let mut rendered = String::new();
+    let mut truncated = false;
+    for (index, ch) in body.chars().enumerate() {
+        if index >= MAX_CHARS {
+            truncated = true;
+            break;
+        }
+        rendered.push(if ch.is_control() { ' ' } else { ch });
+    }
+    if body.is_empty() {
+        return "<empty>".to_string();
+    }
+    if truncated {
+        rendered.push_str("...<truncated>");
+    }
+    rendered
+}
+
 pub struct ProcessCloudHypervisorAdapter {
     chv_binary: std::path::PathBuf,
     vms: Arc<tokio::sync::RwLock<HashMap<String, VmProcess>>>,
@@ -12103,9 +12126,34 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         new_size_bytes: u64,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        // ADR-053 O2a: serialize the whole device step (Running recheck + HTTP
+        // request) under the per-VM lifecycle lock so pause/stop cannot race
+        // between observing Running and sending `/vm.resize-disk`. `vm_info`
+        // itself does not take this lock, so the direct call cannot
+        // self-deadlock.
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
         let api_socket = self.get_vm_socket(vm_id).await?;
 
         info!(vm_id = %vm_id, disk_id = %disk_id, new_size = new_size_bytes, op = operation_id.unwrap_or("-"), "resizing disk via ch api");
+
+        match self.vm_info(vm_id).await {
+            Ok(info) if info.state.eq_ignore_ascii_case("Running") => {}
+            Ok(info) => {
+                return Err(ChvError::Conflict {
+                    resource: "vm".to_string(),
+                    id: format!(
+                        "vm {vm_id} is in state '{}', not Running; refusing vm.resize-disk",
+                        info.state
+                    ),
+                });
+            }
+            Err(error) => {
+                // Unreachable/malformed `vm.info` is a non-ambiguous local
+                // precondition failure: no `/vm.resize-disk` is sent, and the
+                // original error class (e.g. pre-send Io) is preserved.
+                return Err(error);
+            }
+        }
 
         // Pinned Cloud Hypervisor v53.0 OpenAPI `VmResizeDisk`:
         // {"id": "<disk id>", "desired_size": <bytes>}.
@@ -12114,9 +12162,31 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             "desired_size": new_size_bytes,
         })
         .to_string();
-        let status =
-            Self::ch_api_request(&api_socket, "PUT", "/api/v1/vm.resize-disk", Some(&body)).await?;
-        Self::expect_status(status, "vm.resize-disk")?;
+        // ADR-053 O2a: a connection failure before delivery stays a pre-send
+        // error, while any write/read/timeout/malformed reply after delivery
+        // maps to `OutcomeUnknown` so the runtime enters InspectRequired and
+        // never blindly resends or truncates storage. A delivered non-2xx
+        // response is also ambiguous: the VMM may have partially applied the
+        // device resize before replying, so preserve status plus a
+        // bounded/sanitized diagnostic instead of collapsing it to a generic
+        // non-ambiguous failure.
+        let (status, response_body) = Self::ch_api_request_with_body_post_send_unknown(
+            &api_socket,
+            "PUT",
+            "/api/v1/vm.resize-disk",
+            Some(&body),
+            "vm.resize-disk",
+        )
+        .await?;
+        if status != 200 && status != 204 {
+            let diagnostic = bounded_ch_api_response_body(&response_body);
+            return Err(ChvError::OutcomeUnknown {
+                operation: "vm.resize-disk".to_string(),
+                reason: format!(
+                    "vm.resize-disk for vm {vm_id} disk {disk_id} returned status {status}: {diagnostic}"
+                ),
+            });
+        }
         Ok(())
     }
 
@@ -21821,6 +21891,7 @@ done
         vm_add_disk_applies: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
         vm_add_disk_drop: Arc<std::sync::Mutex<bool>>,
         vm_remove_device: Arc<std::sync::Mutex<(u16, String)>>,
+        vm_resize_disk: Arc<std::sync::Mutex<(u16, String)>>,
         vm_remove_device_applies: Arc<std::sync::Mutex<bool>>,
         vm_remove_device_config_only: Arc<std::sync::Mutex<bool>>,
         vm_info_fail_call: Arc<std::sync::Mutex<Option<usize>>>,
@@ -21858,6 +21929,7 @@ done
                 vm_add_disk_applies: Arc::new(std::sync::Mutex::new(None)),
                 vm_add_disk_drop: Arc::new(std::sync::Mutex::new(false)),
                 vm_remove_device: Arc::new(std::sync::Mutex::new((204, String::new()))),
+                vm_resize_disk: Arc::new(std::sync::Mutex::new((204, String::new()))),
                 vm_remove_device_applies: Arc::new(std::sync::Mutex::new(false)),
                 vm_remove_device_config_only: Arc::new(std::sync::Mutex::new(false)),
                 vm_info_fail_call: Arc::new(std::sync::Mutex::new(None)),
@@ -21886,6 +21958,7 @@ done
             let vm_add_disk_applies = handle.vm_add_disk_applies.clone();
             let vm_add_disk_drop = handle.vm_add_disk_drop.clone();
             let vm_remove_device = handle.vm_remove_device.clone();
+            let vm_resize_disk = handle.vm_resize_disk.clone();
             let vm_remove_device_applies = handle.vm_remove_device_applies.clone();
             let vm_remove_device_config_only = handle.vm_remove_device_config_only.clone();
             let vm_info_fail_call = handle.vm_info_fail_call.clone();
@@ -21991,6 +22064,24 @@ done
                         let reason = match status {
                             200 => "OK",
                             204 => "No Content",
+                            500 => "Internal Server Error",
+                            _ => "Response",
+                        };
+                        let _ = conn.write_all(
+                            format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                            .as_bytes(),
+                        );
+                    } else if request_line.starts_with("PUT /api/v1/vm.resize-disk") {
+                        let (status, body) = vm_resize_disk.lock().unwrap().clone();
+                        let reason = match status {
+                            200 => "OK",
+                            204 => "No Content",
+                            400 => "Bad Request",
+                            409 => "Conflict",
                             500 => "Internal Server Error",
                             _ => "Response",
                         };
@@ -22235,6 +22326,10 @@ done
 
         fn set_remove_device_response(&self, status: u16, body: &str) {
             *self.vm_remove_device.lock().unwrap() = (status, body.to_string());
+        }
+
+        fn set_resize_disk_response(&self, status: u16, body: &str) {
+            *self.vm_resize_disk.lock().unwrap() = (status, body.to_string());
         }
 
         /// Apply the remove-device effect to `vm.info` on the next call even
@@ -27436,9 +27531,35 @@ done
         insert_entry(&adapter, vm_id, &vm_dir, false).await;
 
         let server = std::thread::spawn(move || {
+            // First request: the under-lock Running recheck (`vm.info`).
+            let (mut info_conn, _) = listener.accept().unwrap();
+            let mut info_request = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = info_conn.read(&mut buf).unwrap();
+                assert!(n > 0, "vm.info request ended early");
+                info_request.extend_from_slice(&buf[..n]);
+                if info_request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let info_head = String::from_utf8_lossy(&info_request).into_owned();
+            let info_body = r#"{"state":"Running"}"#;
+            info_conn
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        info_body.len(),
+                        info_body
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            drop(info_conn);
+
+            // Second request: the actual `vm.resize-disk` PUT.
             let (mut conn, _) = listener.accept().unwrap();
             let mut request = Vec::new();
-            let mut buf = [0u8; 1024];
             let (header_end, content_length) = loop {
                 let n = conn.read(&mut buf).unwrap();
                 assert!(n > 0, "request ended before headers and body completed");
@@ -27464,7 +27585,7 @@ done
                     .into_owned();
             conn.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
                 .unwrap();
-            (head, body)
+            (info_head, head, body)
         });
 
         adapter
@@ -27476,7 +27597,12 @@ done
             )
             .await
             .expect("legacy disk resize must succeed against the fake VMM");
-        let (head, body) = server.join().unwrap();
+        let (info_head, head, body) = server.join().unwrap();
+        assert_eq!(
+            info_head.lines().next().unwrap(),
+            "GET /api/v1/vm.info HTTP/1.1",
+            "resize-disk must recheck VMM Running state before sending the device request"
+        );
         assert_eq!(
             head.lines().next().unwrap(),
             "PUT /api/v1/vm.resize-disk HTTP/1.1",
@@ -27493,6 +27619,176 @@ done
             serde_json::json!({"id": "vol-resize", "desired_size": 4294967296u64}),
             "legacy disk resize must send the v53.0 VmResizeDisk schema"
         );
+    }
+
+    /// ADR-053 O2a: any delivered non-2xx from `vm.resize-disk` is ambiguous
+    /// (`OutcomeUnknown`) with status plus a bounded/sanitized diagnostic
+    /// body, and is never retried automatically.
+    #[tokio::test]
+    async fn resize_disk_non_2xx_is_outcome_unknown_with_bounded_diagnostic() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-resize-disk-non2xx";
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 32).await;
+        mock.set_vm_info_state("Running");
+        for (status, body) in [
+            (400u16, "bad request body"),
+            (409, "disk busy"),
+            (500, "internal error"),
+        ] {
+            mock.set_resize_disk_response(status, body);
+            let error = adapter
+                .resize_disk(vm_id, "disk-1", 8192, Some("op-resize-non2xx"))
+                .await
+                .expect_err("non-2xx after delivery must be ambiguous");
+            match error {
+                ChvError::OutcomeUnknown {
+                    ref operation,
+                    ref reason,
+                } => {
+                    assert_eq!(operation, "vm.resize-disk");
+                    assert!(
+                        reason.contains(&format!("status {status}")),
+                        "diagnostic must include status: {reason}"
+                    );
+                    assert!(
+                        reason.contains(body),
+                        "diagnostic must include response body: {reason}"
+                    );
+                }
+                other => panic!("expected OutcomeUnknown, got {other:?}"),
+            }
+        }
+        let mut oversized = String::from("prefix\u{0007}");
+        oversized.push_str(&"x".repeat(4096));
+        mock.set_resize_disk_response(500, &oversized);
+        let error = adapter
+            .resize_disk(vm_id, "disk-1", 8192, Some("op-resize-oversized"))
+            .await
+            .expect_err("large non-2xx body must stay ambiguous");
+        match error {
+            ChvError::OutcomeUnknown { ref reason, .. } => {
+                assert!(reason.contains("status 500"));
+                assert!(
+                    reason.contains("prefix "),
+                    "control char must be sanitized: {reason}"
+                );
+                assert!(!reason.contains('\u{0007}'));
+                assert!(
+                    reason.contains("<truncated>"),
+                    "body must be bounded: {reason}"
+                );
+                assert!(
+                    reason.len() < 1024,
+                    "diagnostic must stay bounded: {}",
+                    reason.len()
+                );
+            }
+            other => panic!("expected OutcomeUnknown, got {other:?}"),
+        }
+        let requests = mock.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|line| line.starts_with("PUT /api/v1/vm.resize-disk"))
+                .count(),
+            4,
+            "each delivered non-2xx must produce exactly one device request: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|line| line.starts_with("GET /api/v1/vm.info")
+                    || line.starts_with("PUT /api/v1/vm.resize-disk")),
+            "unexpected requests: {requests:?}"
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// ADR-053 O2a: a pre-send connection failure (the under-lock `vm.info`
+    /// cannot even connect) remains a plain `Io` proven-not-applied error, not
+    /// `OutcomeUnknown`, and sends no device request.
+    #[tokio::test]
+    async fn resize_disk_pre_send_connect_failure_stays_io() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-resize-disk-pre-send";
+        let vm_dir = dir.path().join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        insert_entry(&adapter, vm_id, &vm_dir, false).await;
+        let error = adapter
+            .resize_disk(vm_id, "disk-1", 8192, Some("op-resize-pre-send"))
+            .await
+            .expect_err("missing VMM socket must fail before send");
+        assert!(
+            matches!(error, ChvError::Io { .. }),
+            "pre-send connection failure must stay plain Io, got {error:?}"
+        );
+    }
+
+    /// ADR-053 O2a: a non-Running VMM state is refused under the lifecycle
+    /// lock and no `/vm.resize-disk` request is sent.
+    #[tokio::test]
+    async fn resize_disk_non_running_refuses_without_device_request() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-resize-disk-paused";
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        mock.set_vm_info_state("Paused");
+        let error = adapter
+            .resize_disk(vm_id, "disk-1", 8192, Some("op-resize-paused"))
+            .await
+            .expect_err("paused VMM must refuse disk resize");
+        assert!(
+            matches!(error, ChvError::Conflict { .. }),
+            "non-Running must be a non-ambiguous local error, got {error:?}"
+        );
+        assert_eq!(
+            mock.requests(),
+            vec!["GET /api/v1/vm.info HTTP/1.1".to_string()],
+            "no device request may be sent when VMM is not Running"
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// ADR-053 O2a: resize_disk waits for the per-VM lifecycle lock and
+    /// rechecks Running after acquiring it, so a pause/stop that completed
+    /// while the resize was waiting prevents the device request.
+    #[tokio::test]
+    async fn resize_disk_waits_for_lifecycle_lock_and_rechecks_running() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-resize-disk-race";
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        mock.set_vm_info_state("Running");
+        let adapter = Arc::new(adapter);
+        let held = adapter.vm_op_lock(vm_id).lock_owned().await;
+        let resize = tokio::spawn({
+            let adapter = adapter.clone();
+            async move {
+                adapter
+                    .resize_disk(vm_id, "disk-1", 8192, Some("op-resize-race"))
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            mock.requests().is_empty(),
+            "resize_disk must not inspect or mutate the VMM while the lifecycle lock is held"
+        );
+        mock.set_vm_info_state("Paused");
+        drop(held);
+        let error = resize
+            .await
+            .expect("task must not panic")
+            .expect_err("pause that won the lock must prevent the device resize");
+        assert!(matches!(error, ChvError::Conflict { .. }), "got {error:?}");
+        assert_eq!(
+            mock.requests(),
+            vec!["GET /api/v1/vm.info HTTP/1.1".to_string()],
+            "only the under-lock state recheck may run; no PUT /vm.resize-disk"
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
     }
 
     /// E07.2d: `respawn_vmm` replays `vm-config.json` verbatim as the

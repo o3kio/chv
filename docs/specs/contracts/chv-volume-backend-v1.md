@@ -39,13 +39,18 @@ never fall back to `local` or `local-file`. The class is `legacy-stord`-owned;
 The normative content below is ratified as written; the "pin pending P3"
 references describe work not yet done, not a gap in the decision.
 
-## Amendment 2026-12-23 — online attach and grow (ADR-053, design-only)
+## Amendment 2026-12-23 — online attach and grow (ADR-053; O2a online volume resize default-off/unqualified, online disk attach design-only)
 
 [ADR-053](../adr/053-online-volume-and-network-attachment.md) defines the
-proposed contract for growing an attached volume and attaching a new volume to
-a **running** VM without shutdown or restart. This amendment adds target
-requirements only; implementation and qualification are pending and no
-capability token is advertised today.
+contract for growing an attached volume and attaching a new volume to a
+**running** VM without shutdown or restart. O2a implements the online
+volume-grow provider path behind a default-false internal gate; the agent does
+not advertise `online-volume-resize`, while CP/BFF admission requires an exact
+durable owning-node `ServiceVersions.feature_capabilities` report (additive CP
+migration `0107_node_feature_capabilities.sql`; absent/empty/stale/malformed
+reports fail closed) and no live-KVM qualification is claimed. Online disk
+attach remains design-only, no capability token is advertised today, and the
+target requirements below remain the full qualification contract.
 
 - **Explicit online intent.** Online `attach`/`grow` carries an explicit
   online flag/binding. Absent/false preserves the existing stopped/offline
@@ -294,9 +299,12 @@ Releases host-side resources for an attachment that ended without a VM detach
 Increases logical size.
 
 - **Input:** `volume_id`, `new_size_bytes`, `expected_generation`,
-  `operation_id`, and, for online grow (ADR-053, design-only), explicit online
-  intent with the exact `attachment_id`/owning VM identity gated by the
-  compatibility-matrix `online-volume-resize` token.
+  `operation_id`, and, for online grow (ADR-053; O2a implements the local raw
+  provider path behind a default-off internal gate where the agent does not
+  advertise the token and CP/BFF require an exact durable owning-node capability
+  report), explicit online intent with the exact `attachment_id`/owning VM
+  identity gated by the compatibility-matrix `online-volume-resize` token when
+  enabled/qualified.
 - **Precondition:** `new_size_bytes` is strictly greater and aligned to the
   backend's required granularity (512 bytes, and the volume's logical block
   size — 4096 bytes in v1, §11.3).
@@ -312,7 +320,8 @@ Increases logical size.
   unbound/mismatched/copy sessions fail closed. Storage growth is not guest
   device resize; the caller must separately present/observe the live device,
   record partial/ambiguous outcomes for inspection, and never truncate as
-  rollback. See the 2026-12-23 ADR-053 amendment.
+  rollback. See the 2026-12-23 ADR-053 amendment and
+  [`row-16-volume-resize.md`](../../design/row-16-volume-resize.md).
 
 Volvisor's grow response carries `effective_size_bytes` but **not** a
 generation; the agent MUST inspect after a grow to record the new volume
@@ -435,10 +444,13 @@ A backend MUST advertise a set of CHV capability tokens:
 
 Online attach and online grow are modes of `attach` and `grow` gated by the
 compatibility-matrix node feature tokens `online-volume-attach` and
-`online-volume-resize` (ADR-053, design-only, default false and unadvertised
-until qualified); this contract adds no separate backend capability token for
-them. Absence of either node feature token refuses online intent with
-`FEATURE_UNAVAILABLE` before journaling.
+`online-volume-resize` (ADR-053; both default false and unadvertised until
+qualified; O2a online volume resize is implemented behind a default-off
+internal gate where the agent does not advertise the token and CP/BFF require
+an exact durable owning-node capability report, while online disk attach remains
+design-only); this contract adds no separate backend capability token for them.
+Absence of either node feature token refuses online intent with
+`FEATURE_UNAVAILABLE` before journaling once token admission exists.
 
 `inspect` is mandatory for every backend and MUST NOT be treated as optional;
 the other tokens may be absent. Absence of a backend token is authoritative:

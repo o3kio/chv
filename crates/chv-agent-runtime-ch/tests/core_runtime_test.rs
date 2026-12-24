@@ -1,5 +1,6 @@
 #![allow(
     clippy::expect_used,
+    clippy::panic,
     clippy::unwrap_used,
     reason = "integration test code"
 )]
@@ -13,11 +14,15 @@
 //! cross-crate use.
 
 use cellhv_core_executor::{CoreVmRuntime, RuntimeFailure};
-use cellhv_core_operations::{MutationCommand, OperationJournalEntry};
+use cellhv_core_operations::{
+    Acceptance, AttemptToken, AuthorityActor, AuthorityActorJoin, AuthorityHandle, ClaimResult,
+    MutationCommand, OperationJournalEntry, OperationService, SubmitMutation, TerminalOutcome,
+};
 use cellhv_core_types::{
-    BootSpec, ComputeSpec, NetworkAttachmentRef, ObservedPowerState, Operation, OperationId,
-    OperationKind, OperationRequestMetadata, OperationStatus, OperationSubject,
-    RequestedPowerState, ResourceVersion, StorageAttachmentRef, VmDefinition, VmId, VolumeId,
+    BootSpec, ComputeSpec, HostId, HostIdentity, IdempotencyKey, NetworkAttachmentRef,
+    ObservedPowerState, Operation, OperationId, OperationKind, OperationRequestMetadata,
+    OperationStatus, OperationSubject, RequestedPowerState, ResourceVersion, StorageAttachmentRef,
+    VmDefinition, VmId, VolumeId,
 };
 use chv_agent_runtime_ch::core_runtime::CloudHypervisorCoreRuntime;
 use chv_agent_runtime_ch::mock::{MockCloudHypervisorAdapter, MockHostResourceController};
@@ -275,6 +280,14 @@ impl chv_agent_runtime_ch::core_runtime::VolumeInUseOracle for StaticResizeEvide
     async fn resize_attachment(
         &self,
         _volume_id: &str,
+    ) -> chv_agent_runtime_ch::core_runtime::ResizeAttachmentEvidence {
+        self.0.clone()
+    }
+
+    async fn resize_online_attachment(
+        &self,
+        _volume_id: &str,
+        _attachment_id: &str,
     ) -> chv_agent_runtime_ch::core_runtime::ResizeAttachmentEvidence {
         self.0.clone()
     }
@@ -9408,6 +9421,8 @@ fn resize_volume_command_attached(
         owner_id: "u-operator".to_string(),
         volume_kind: "data".to_string(),
         attached_vm_id: attached_vm_id.map(|vm| VmId::new(vm).expect("vm id")),
+        online: false,
+        attachment_id: None,
     }
 }
 
@@ -9913,6 +9928,1275 @@ async fn resize_volume_maps_backend_failure_without_projection() {
         calls(&h.controller).is_empty(),
         "the failed resize records no successful side effect"
     );
+}
+
+// -------------------------------------------------------------------------
+// ADR-053 O2a: Core-managed ONLINE volume resize runtime
+// -------------------------------------------------------------------------
+
+const ONLINE_RESIZE_VOLUME: &str = "vol-online";
+const ONLINE_RESIZE_ATTACHMENT: &str = "disk-online";
+const ONLINE_RESIZE_VM: &str = "vm-online";
+
+struct OnlineAuthority {
+    _dir: TempDir,
+    authority: AuthorityHandle,
+    join: Option<AuthorityActorJoin>,
+}
+
+impl OnlineAuthority {
+    async fn running() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core_dir = dir.path().join("core");
+        std::fs::create_dir_all(&core_dir).expect("core dir");
+        std::fs::set_permissions(&core_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("core dir mode");
+        let host = HostIdentity {
+            id: HostId::new("node-1").unwrap(),
+            resource_version: ResourceVersion::ONE,
+        };
+        let mut service =
+            OperationService::create_new(&core_dir.join("core.db"), &host).expect("core service");
+        seed_online_running_service(&mut service);
+        let (authority, join) = AuthorityActor::spawn(service, 16).expect("authority actor");
+        Self {
+            _dir: dir,
+            authority,
+            join: Some(join),
+        }
+    }
+
+    async fn finish(mut self) {
+        let _ = self.authority.shutdown().await;
+        if let Some(join) = self.join.take() {
+            join.join().await.unwrap();
+        }
+    }
+}
+
+fn online_seed_submission(
+    command: MutationCommand,
+    operation: &str,
+    key: &str,
+    expected_vm_version: Option<ResourceVersion>,
+) -> SubmitMutation {
+    SubmitMutation {
+        operation_id: OperationId::new(operation).unwrap(),
+        idempotency_scope: "online-runtime-tests".to_owned(),
+        idempotency_key: IdempotencyKey::new(key).unwrap(),
+        expected_vm_version,
+        metadata: OperationRequestMetadata {
+            requested_by: "test-requester".to_owned(),
+            external_operation_id: format!("external-{operation}"),
+            request_unix_ms: 1_700_000_000_000,
+            legacy_generation: None,
+        },
+        command,
+    }
+}
+
+fn seed_online_running_service(service: &mut OperationService) {
+    let vm_id = VmId::new(ONLINE_RESIZE_VM).unwrap();
+    service
+        .submit(online_seed_submission(
+            MutationCommand::CreateVm {
+                definition: definition(ONLINE_RESIZE_VM, 0, 0),
+            },
+            "seed-create-online-vm",
+            "seed-create-online-vm-key",
+            Some(ResourceVersion::ONE),
+        ))
+        .expect("create online VM");
+    service
+        .persist_observed_vm_state(&vm_id, ObservedPowerState::Stopped)
+        .expect("observed stopped");
+    let version_now = service.vm(&vm_id).unwrap().resource_version;
+    service
+        .submit(online_seed_submission(
+            MutationCommand::AttachVolume {
+                vm_id: vm_id.clone(),
+                attachment: StorageAttachmentRef {
+                    attachment_id: ONLINE_RESIZE_ATTACHMENT.to_owned(),
+                    storage_ref: ONLINE_RESIZE_VOLUME.to_owned(),
+                    read_only: false,
+                    size_bytes: None,
+                    seed_from: None,
+                    backend_class: None,
+                    nfs_mount_path: None,
+                    nfs_fsid: None,
+                    image_type: None,
+                    migratable: None,
+                    direct: None,
+                    locator: None,
+                },
+            },
+            "seed-attach-online-volume",
+            "seed-attach-online-volume-key",
+            Some(version_now),
+        ))
+        .expect("attach online volume");
+    let after_attach = service.vm(&vm_id).unwrap().resource_version;
+    service
+        .submit(online_seed_submission(
+            MutationCommand::StartVm {
+                vm_id: vm_id.clone(),
+            },
+            "seed-start-online-vm",
+            "seed-start-online-vm-key",
+            Some(after_attach),
+        ))
+        .expect("start online VM");
+    service
+        .persist_observed_vm_state(&vm_id, ObservedPowerState::Running)
+        .expect("observed running");
+}
+
+fn online_resize_command(
+    volume_id: &str,
+    attached_vm_id: Option<&str>,
+    attachment_id: Option<&str>,
+) -> MutationCommand {
+    MutationCommand::ResizeVolume {
+        volume_id: VolumeId::new(volume_id).unwrap(),
+        source_generation: ResourceVersion::new(3).unwrap(),
+        expected_generation: ResourceVersion::new(3).unwrap(),
+        backend_class: "local".to_owned(),
+        size_bytes: 8192,
+        current_size_bytes: 4096,
+        image_type: Some("raw".to_owned()),
+        migratable: Some(true),
+        nfs_mount_path: None,
+        nfs_fsid: None,
+        owner_id: "u-operator".to_owned(),
+        volume_kind: "data".to_owned(),
+        attached_vm_id: attached_vm_id.map(|vm| VmId::new(vm).unwrap()),
+        online: true,
+        attachment_id: attachment_id.map(str::to_owned),
+    }
+}
+
+fn online_attached_evidence(
+    vm_id: &str,
+    attachment_id: &str,
+    desired: Option<&str>,
+    observed: Option<&str>,
+) -> chv_agent_runtime_ch::core_runtime::ResizeAttachmentEvidence {
+    chv_agent_runtime_ch::core_runtime::ResizeAttachmentEvidence::OnlineAttached {
+        vm_id: vm_id.to_owned(),
+        attachment_id: attachment_id.to_owned(),
+        desired_power_state: desired.map(str::to_owned),
+        observed_power_state: observed.map(str::to_owned),
+    }
+}
+
+fn online_harness(
+    evidence: chv_agent_runtime_ch::core_runtime::ResizeAttachmentEvidence,
+) -> Harness {
+    harness_with(|rt| rt.with_volume_in_use(Arc::new(StaticResizeEvidence(evidence))))
+}
+
+async fn submit_and_claim_online(
+    authority: &AuthorityHandle,
+    command: MutationCommand,
+    operation_id: &str,
+    key: &str,
+    attempt_token: &str,
+) -> (OperationId, AttemptToken, OperationJournalEntry) {
+    let accepted = authority
+        .submit(online_seed_submission(command, operation_id, key, None))
+        .await
+        .expect("online resize accepted");
+    assert_eq!(accepted.disposition, Acceptance::Accepted);
+    let token = AttemptToken::new(attempt_token).unwrap();
+    let entry = match authority
+        .execution_handle()
+        .claim_attempt(accepted.operation.id.clone(), token.clone())
+        .await
+        .expect("claim online resize")
+    {
+        ClaimResult::Acquired(entry) => entry,
+        ClaimResult::Replay(_) => panic!("fresh online resize must be acquired, not replayed"),
+        ClaimResult::Refused(_) => panic!("fresh online resize must not be claim-refused"),
+    };
+    (accepted.operation.id, token, entry)
+}
+
+async fn resize_events(
+    authority: &AuthorityHandle,
+    operation_id: &OperationId,
+) -> Vec<cellhv_core_types::OperationEvent> {
+    authority
+        .list_operation_events(operation_id.clone())
+        .await
+        .expect("list operation events")
+        .into_iter()
+        .filter(|event| event.kind.starts_with("resize."))
+        .collect()
+}
+
+#[tokio::test]
+async fn online_resize_orders_stord_before_device_and_records_durable_evidence() {
+    let fixture = OnlineAuthority::running().await;
+    let h = online_harness(online_attached_evidence(
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+        Some("Running"),
+        Some("Running"),
+    ));
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+    h.controller.add_volume_session(
+        ONLINE_RESIZE_VOLUME,
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+    );
+
+    let command = online_resize_command(
+        ONLINE_RESIZE_VOLUME,
+        Some(ONLINE_RESIZE_VM),
+        Some(ONLINE_RESIZE_ATTACHMENT),
+    );
+    let (operation_id, token, entry) = submit_and_claim_online(
+        &fixture.authority,
+        command.clone(),
+        "op-online-success",
+        "online-success-key",
+        "attempt-online-success",
+    )
+    .await;
+    let result = h
+        .runtime
+        .execute(entry)
+        .await
+        .expect("online resize succeeds");
+    let result = result.expect("online resize returns result metadata");
+    assert_eq!(result["capacity_bytes"], serde_json::json!(8192));
+    assert_eq!(result["capacity_exposed"], serde_json::json!(true));
+    assert_eq!(result["guest_grown"], serde_json::json!(false));
+    assert_eq!(result["volume_id"], serde_json::json!(ONLINE_RESIZE_VOLUME));
+    assert_eq!(
+        result["attached_vm_id"],
+        serde_json::json!(ONLINE_RESIZE_VM)
+    );
+    assert_eq!(
+        result["attachment_id"],
+        serde_json::json!(ONLINE_RESIZE_ATTACHMENT)
+    );
+
+    let resize_calls = h.controller.resize_calls.lock().unwrap().clone();
+    assert_eq!(resize_calls.len(), 1, "stord growth called exactly once");
+    let stord = &resize_calls[0];
+    assert!(stord.online);
+    assert_eq!(stord.volume_id, ONLINE_RESIZE_VOLUME);
+    assert_eq!(stord.backend_class, "local");
+    assert_eq!(stord.locator, format!("{ONLINE_RESIZE_VOLUME}.img"));
+    assert_eq!(stord.attached_vm_id.as_deref(), Some(ONLINE_RESIZE_VM));
+    assert_eq!(
+        stord.attachment_id.as_deref(),
+        Some(ONLINE_RESIZE_ATTACHMENT)
+    );
+    assert_eq!(stord.expected_old_size_bytes, 4096);
+    assert_eq!(stord.new_size_bytes, 8192);
+    assert_eq!(stord.expected_generation, 3);
+    assert_eq!(stord.operation_id, operation_id.as_str());
+    assert_eq!(stord.image_type.as_deref(), Some("raw"));
+    assert_eq!(
+        stord.options.get("image_type").map(String::as_str),
+        Some("raw")
+    );
+    assert_eq!(
+        stord.options.get("migratable").map(String::as_str),
+        Some("true")
+    );
+
+    assert_eq!(
+        h.adapter.resize_disk_calls.lock().unwrap().clone(),
+        vec![(
+            ONLINE_RESIZE_VM.to_owned(),
+            ONLINE_RESIZE_ATTACHMENT.to_owned(),
+            8192,
+            Some(operation_id.as_str().to_owned()),
+        )],
+        "device resize targets the exact VM, disk/attachment id, and new size"
+    );
+    assert_eq!(
+        calls(&h.controller),
+        vec![format!("resize:{ONLINE_RESIZE_VOLUME}")]
+    );
+    assert!(
+        h.adapter.lifecycle_calls.lock().unwrap().is_empty(),
+        "online resize must never create/stop/restart/recreate the VMM"
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.pause_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(ONLINE_RESIZE_VM)
+            .map(String::as_str),
+        Some("Running"),
+        "the VMM stays Running throughout"
+    );
+
+    let events = resize_events(&fixture.authority, &operation_id).await;
+    let kinds: Vec<_> = events.iter().map(|event| event.kind.as_str()).collect();
+    assert_eq!(kinds, vec!["resize.storage_grown", "resize.device_resized"]);
+    assert_eq!(
+        events[0].payload["volume_id"],
+        serde_json::json!(ONLINE_RESIZE_VOLUME)
+    );
+    assert_eq!(
+        events[0].payload["vm_id"],
+        serde_json::json!(ONLINE_RESIZE_VM)
+    );
+    assert_eq!(
+        events[0].payload["attachment_id"],
+        serde_json::json!(ONLINE_RESIZE_ATTACHMENT)
+    );
+    assert_eq!(
+        events[0].payload["expected_old_size_bytes"],
+        serde_json::json!(4096)
+    );
+    assert_eq!(events[0].payload["new_size_bytes"], serde_json::json!(8192));
+    assert_eq!(events[1].payload["new_size_bytes"], serde_json::json!(8192));
+    assert_eq!(
+        events[1].payload["attachment_id"],
+        serde_json::json!(ONLINE_RESIZE_ATTACHMENT)
+    );
+
+    fixture
+        .authority
+        .execution_handle()
+        .finish(
+            operation_id,
+            token,
+            TerminalOutcome::Succeeded(Some(result)),
+        )
+        .await
+        .expect("finish online resize");
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn online_resize_partial_retry_revalidates_stord_and_retries_only_device() {
+    let fixture = OnlineAuthority::running().await;
+    let h = online_harness(online_attached_evidence(
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+        Some("Running"),
+        Some("Running"),
+    ));
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+    h.controller.add_volume_session(
+        ONLINE_RESIZE_VOLUME,
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+    );
+    h.adapter.fail_next_resize_disk_with(ChvError::Internal {
+        reason: "device resize refused before applying".to_owned(),
+    });
+
+    let command = online_resize_command(
+        ONLINE_RESIZE_VOLUME,
+        Some(ONLINE_RESIZE_VM),
+        Some(ONLINE_RESIZE_ATTACHMENT),
+    );
+    let (operation_id, token, entry) = submit_and_claim_online(
+        &fixture.authority,
+        command.clone(),
+        "op-online-partial",
+        "online-partial-key",
+        "attempt-online-partial",
+    )
+    .await;
+    let result = h.runtime.execute(entry).await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::ResizeStorageGrownDevicePending)),
+        "a proven-not-applied device failure after storage growth is the typed partial, got {result:?}"
+    );
+    assert_eq!(h.controller.resize_calls.lock().unwrap().len(), 1);
+    assert_eq!(h.adapter.resize_disk_calls.lock().unwrap().len(), 1);
+    let events = resize_events(&fixture.authority, &operation_id).await;
+    let kinds: Vec<_> = events.iter().map(|event| event.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec!["resize.storage_grown", "resize.device_pending"],
+        "partial must prove storage grown and device pending, never device resized"
+    );
+
+    fixture
+        .authority
+        .execution_handle()
+        .finish(
+            operation_id.clone(),
+            token,
+            TerminalOutcome::Failed(serde_json::json!({
+                "code": "RESIZE_STORAGE_GROWN_DEVICE_PENDING",
+                "reason": "storage grown; device resize pending",
+                "partial": true,
+                "storage_grown": true,
+                "device_pending": true,
+            })),
+        )
+        .await
+        .expect("finish partial");
+    assert_eq!(
+        fixture
+            .authority
+            .operation(operation_id.clone())
+            .await
+            .unwrap()
+            .operation
+            .status,
+        OperationStatus::Failed
+    );
+
+    // Same operation id/key re-arms the partial row preserving events.
+    let rearmed = fixture
+        .authority
+        .submit(online_seed_submission(
+            command.clone(),
+            "op-online-partial-retry",
+            "online-partial-key",
+            None,
+        ))
+        .await
+        .expect("same-operation partial retry re-arms");
+    assert_eq!(rearmed.disposition, Acceptance::Replay);
+    assert_eq!(rearmed.operation.id, operation_id);
+    assert_eq!(rearmed.operation.status, OperationStatus::Accepted);
+
+    let retry_token = AttemptToken::new("attempt-online-partial-retry").unwrap();
+    let retry_entry = match fixture
+        .authority
+        .execution_handle()
+        .claim_attempt(operation_id.clone(), retry_token.clone())
+        .await
+        .unwrap()
+    {
+        ClaimResult::Acquired(entry) => entry,
+        ClaimResult::Replay(_) => panic!("rearmed partial must be acquired"),
+        ClaimResult::Refused(_) => panic!("rearmed partial must not be refused"),
+    };
+    let retry_result = h
+        .runtime
+        .execute(retry_entry)
+        .await
+        .expect("same-op retry succeeds after device resize");
+    assert_eq!(
+        retry_result.as_ref().unwrap()["capacity_exposed"],
+        serde_json::json!(true)
+    );
+
+    let stord_retry_calls = h.controller.resize_calls.lock().unwrap().clone();
+    assert_eq!(
+        stord_retry_calls.len(),
+        2,
+        "same-op retry re-calls stord to revalidate the committed claim/size/session"
+    );
+    assert_eq!(
+        stord_retry_calls[0], stord_retry_calls[1],
+        "the revalidation carrier is identical and never a second growth target"
+    );
+    let device_calls = h.adapter.resize_disk_calls.lock().unwrap().clone();
+    assert_eq!(device_calls.len(), 2, "device step retried exactly once");
+    assert_eq!(device_calls[0], device_calls[1]);
+
+    let events = resize_events(&fixture.authority, &operation_id).await;
+    let kinds: Vec<_> = events.iter().map(|event| event.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "resize.storage_grown",
+            "resize.device_pending",
+            "resize.device_resized",
+        ],
+        "storage-grown evidence is idempotent; the retry completes only the device step"
+    );
+    fixture
+        .authority
+        .execution_handle()
+        .finish(
+            operation_id,
+            retry_token,
+            TerminalOutcome::Succeeded(retry_result),
+        )
+        .await
+        .expect("finish retried online resize");
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn online_resize_repeated_device_failures_replay_deterministic_device_pending_event() {
+    let fixture = OnlineAuthority::running().await;
+    let h = online_harness(online_attached_evidence(
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+        Some("Running"),
+        Some("Running"),
+    ));
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+    h.controller.add_volume_session(
+        ONLINE_RESIZE_VOLUME,
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+    );
+    let command = online_resize_command(
+        ONLINE_RESIZE_VOLUME,
+        Some(ONLINE_RESIZE_VM),
+        Some(ONLINE_RESIZE_ATTACHMENT),
+    );
+
+    h.adapter.fail_next_resize_disk_with(ChvError::Internal {
+        reason: "first device refusal".to_owned(),
+    });
+    let (operation_id, token, entry) = submit_and_claim_online(
+        &fixture.authority,
+        command.clone(),
+        "op-online-device-reason",
+        "online-device-reason-key",
+        "attempt-online-device-reason-1",
+    )
+    .await;
+    let first = h.runtime.execute(entry).await;
+    assert!(
+        matches!(first, Err(RuntimeFailure::ResizeStorageGrownDevicePending)),
+        "first device failure must be typed partial, got {first:?}"
+    );
+    let partial_outcome = TerminalOutcome::Failed(serde_json::json!({
+        "code": "RESIZE_STORAGE_GROWN_DEVICE_PENDING",
+        "reason": "storage grown; device resize pending after device refusal",
+        "partial": true,
+        "storage_grown": true,
+        "device_pending": true,
+    }));
+    fixture
+        .authority
+        .execution_handle()
+        .finish(operation_id.clone(), token, partial_outcome.clone())
+        .await
+        .expect("finish first partial");
+
+    fixture
+        .authority
+        .submit(online_seed_submission(
+            command.clone(),
+            "op-online-device-reason-retry-2",
+            "online-device-reason-key",
+            None,
+        ))
+        .await
+        .expect("rearm after first partial");
+    let second_token = AttemptToken::new("attempt-online-device-reason-2").unwrap();
+    let second_entry = match fixture
+        .authority
+        .execution_handle()
+        .claim_attempt(operation_id.clone(), second_token.clone())
+        .await
+        .unwrap()
+    {
+        ClaimResult::Acquired(entry) => entry,
+        ClaimResult::Replay(_) => panic!("first rearm must acquire"),
+        ClaimResult::Refused(_) => panic!("first rearm must not be refused"),
+    };
+    // A different error reason on retry must not alter the deterministic
+    // event payload; volatile failure text is logged, not journaled.
+    h.adapter.fail_next_resize_disk_with(ChvError::Internal {
+        reason: "second, completely different device refusal text".to_owned(),
+    });
+    let second = h.runtime.execute(second_entry).await;
+    assert!(
+        matches!(second, Err(RuntimeFailure::ResizeStorageGrownDevicePending)),
+        "second device failure must also stay typed partial, got {second:?}"
+    );
+    let events = resize_events(&fixture.authority, &operation_id).await;
+    let kinds: Vec<_> = events.iter().map(|event| event.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec!["resize.storage_grown", "resize.device_pending"],
+        "retry must idempotently replay the single device_pending event"
+    );
+    let pending = events
+        .iter()
+        .find(|event| event.kind == "resize.device_pending")
+        .expect("device_pending event");
+    assert!(
+        pending.payload.get("reason").is_none(),
+        "volatile failure reason must not be stored in the idempotent payload: {}",
+        pending.payload
+    );
+    assert_eq!(
+        pending.payload,
+        serde_json::json!({
+            "volume_id": ONLINE_RESIZE_VOLUME,
+            "vm_id": ONLINE_RESIZE_VM,
+            "attachment_id": ONLINE_RESIZE_ATTACHMENT,
+            "new_size_bytes": 8192,
+            "expected_generation": 3,
+        })
+    );
+    fixture
+        .authority
+        .execution_handle()
+        .finish(operation_id, second_token, partial_outcome)
+        .await
+        .expect("finish second partial");
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn online_resize_ambiguous_outcomes_retain_claim_without_rollback_or_blind_resend() {
+    let ambiguous_errors = [
+        ChvError::OutcomeUnknown {
+            operation: "vm.resize_disk".to_owned(),
+            reason: "reply lost after send".to_owned(),
+        },
+        ChvError::Timeout {
+            operation: "vm.resize_disk".to_owned(),
+            secs: 5,
+        },
+        ChvError::BackendUnavailable {
+            backend: "ch".to_owned(),
+            reason: "connection closed".to_owned(),
+        },
+    ];
+    for (index, error) in ambiguous_errors.into_iter().enumerate() {
+        let fixture = OnlineAuthority::running().await;
+        let h = online_harness(online_attached_evidence(
+            ONLINE_RESIZE_VM,
+            ONLINE_RESIZE_ATTACHMENT,
+            Some("Running"),
+            Some("Running"),
+        ));
+        h.runtime
+            .bind_migration_authority(fixture.authority.clone())
+            .await;
+        h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+        h.controller.add_volume_session(
+            ONLINE_RESIZE_VOLUME,
+            ONLINE_RESIZE_VM,
+            ONLINE_RESIZE_ATTACHMENT,
+        );
+        h.adapter.fail_next_resize_disk_with(error);
+
+        let command = online_resize_command(
+            ONLINE_RESIZE_VOLUME,
+            Some(ONLINE_RESIZE_VM),
+            Some(ONLINE_RESIZE_ATTACHMENT),
+        );
+        let (operation_id, _token, entry) = submit_and_claim_online(
+            &fixture.authority,
+            command,
+            &format!("op-online-ambiguous-{index}"),
+            &format!("online-ambiguous-key-{index}"),
+            &format!("attempt-online-ambiguous-{index}"),
+        )
+        .await;
+        let result = h.runtime.execute(entry).await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::Ambiguous)),
+            "ambiguous device outcome #{index} must retain claim for inspection, got {result:?}"
+        );
+        assert_eq!(
+            fixture
+                .authority
+                .operation(operation_id.clone())
+                .await
+                .unwrap()
+                .operation
+                .status,
+            OperationStatus::Running,
+            "ambiguous outcome leaves the operation non-terminal"
+        );
+        assert_eq!(
+            h.adapter.resize_disk_calls.lock().unwrap().len(),
+            1,
+            "no blind resend after ambiguous device reply"
+        );
+        assert!(
+            h.adapter.lifecycle_calls.lock().unwrap().is_empty(),
+            "no rollback/stop/restart of the VMM on ambiguous outcome"
+        );
+        let events = resize_events(&fixture.authority, &operation_id).await;
+        let kinds: Vec<_> = events.iter().map(|event| event.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["resize.storage_grown"]);
+        assert!(
+            !h.controller
+                .destroy_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call.0 == ONLINE_RESIZE_VOLUME),
+            "no destructive truncate/close rollback on ambiguous outcome"
+        );
+        fixture.finish().await;
+    }
+
+    // Storage-step ambiguous reply: never call the device step or fabricate
+    // storage-grown evidence; the claim stays for inspection.
+    let fixture = OnlineAuthority::running().await;
+    let h = online_harness(online_attached_evidence(
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+        Some("Running"),
+        Some("Running"),
+    ));
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+    h.controller.add_volume_session(
+        ONLINE_RESIZE_VOLUME,
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+    );
+    h.controller
+        .fail_next_resize_with(ChvError::OutcomeUnknown {
+            operation: "stord.resize_volume".to_owned(),
+            reason: "reply lost after send".to_owned(),
+        });
+    let command = online_resize_command(
+        ONLINE_RESIZE_VOLUME,
+        Some(ONLINE_RESIZE_VM),
+        Some(ONLINE_RESIZE_ATTACHMENT),
+    );
+    let (operation_id, _token, entry) = submit_and_claim_online(
+        &fixture.authority,
+        command,
+        "op-online-storage-ambiguous",
+        "online-storage-ambiguous-key",
+        "attempt-online-storage-ambiguous",
+    )
+    .await;
+    let result = h.runtime.execute(entry).await;
+    assert!(matches!(result, Err(RuntimeFailure::Ambiguous)));
+    assert!(
+        h.adapter.resize_disk_calls.lock().unwrap().is_empty(),
+        "device step must not run when storage growth outcome is unknown"
+    );
+    assert!(
+        resize_events(&fixture.authority, &operation_id)
+            .await
+            .is_empty(),
+        "no storage-grown evidence may be fabricated from an unknown reply"
+    );
+    assert_eq!(
+        fixture
+            .authority
+            .operation(operation_id)
+            .await
+            .unwrap()
+            .operation
+            .status,
+        OperationStatus::Running
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn online_resize_refuses_evidence_and_malformed_fields_before_side_effects() {
+    use chv_agent_runtime_ch::core_runtime::ResizeAttachmentEvidence;
+    let evidence_cases: Vec<(&str, ResizeAttachmentEvidence, Option<&str>, RuntimeFailure)> = vec![
+        (
+            "generic Attached evidence",
+            ResizeAttachmentEvidence::Attached {
+                vm_id: ONLINE_RESIZE_VM.to_owned(),
+                desired_power_state: Some("Running".to_owned()),
+                observed_power_state: Some("Running".to_owned()),
+            },
+            Some(ONLINE_RESIZE_VM),
+            RuntimeFailure::ResizeAttachmentMismatch,
+        ),
+        (
+            "wrong attachment id",
+            online_attached_evidence(
+                ONLINE_RESIZE_VM,
+                "disk-other",
+                Some("Running"),
+                Some("Running"),
+            ),
+            Some(ONLINE_RESIZE_VM),
+            RuntimeFailure::ResizeAttachmentMismatch,
+        ),
+        (
+            "detached volume",
+            ResizeAttachmentEvidence::Detached,
+            Some(ONLINE_RESIZE_VM),
+            RuntimeFailure::ResizeAttachmentRequired,
+        ),
+        (
+            "active resident handle",
+            ResizeAttachmentEvidence::ActiveHandle {
+                owner: ONLINE_RESIZE_VM.to_owned(),
+            },
+            Some(ONLINE_RESIZE_VM),
+            RuntimeFailure::VolumeInUse,
+        ),
+        (
+            "ambiguous ownership",
+            ResizeAttachmentEvidence::Ambiguous {
+                reason: "two owners".to_owned(),
+            },
+            Some(ONLINE_RESIZE_VM),
+            RuntimeFailure::ResizeAttachmentAmbiguous,
+        ),
+        (
+            "oracle refused",
+            ResizeAttachmentEvidence::Refused {
+                reason: "unresolved".to_owned(),
+            },
+            Some(ONLINE_RESIZE_VM),
+            RuntimeFailure::VolumeInUse,
+        ),
+        (
+            "requested owner disagrees with durable owner",
+            online_attached_evidence(
+                ONLINE_RESIZE_VM,
+                ONLINE_RESIZE_ATTACHMENT,
+                Some("Running"),
+                Some("Running"),
+            ),
+            Some("vm-other"),
+            RuntimeFailure::ResizeAttachmentMismatch,
+        ),
+        (
+            "desired paused",
+            online_attached_evidence(
+                ONLINE_RESIZE_VM,
+                ONLINE_RESIZE_ATTACHMENT,
+                Some("Paused"),
+                Some("Running"),
+            ),
+            Some(ONLINE_RESIZE_VM),
+            RuntimeFailure::ResizeVmNotRunning,
+        ),
+        (
+            "observed paused",
+            online_attached_evidence(
+                ONLINE_RESIZE_VM,
+                ONLINE_RESIZE_ATTACHMENT,
+                Some("Running"),
+                Some("Paused"),
+            ),
+            Some(ONLINE_RESIZE_VM),
+            RuntimeFailure::ResizeVmNotRunning,
+        ),
+        (
+            "desired stopped",
+            online_attached_evidence(
+                ONLINE_RESIZE_VM,
+                ONLINE_RESIZE_ATTACHMENT,
+                Some("Stopped"),
+                Some("Running"),
+            ),
+            Some(ONLINE_RESIZE_VM),
+            RuntimeFailure::ResizeVmNotRunning,
+        ),
+        (
+            "observed unknown",
+            online_attached_evidence(
+                ONLINE_RESIZE_VM,
+                ONLINE_RESIZE_ATTACHMENT,
+                Some("Running"),
+                Some("Unknown"),
+            ),
+            Some(ONLINE_RESIZE_VM),
+            RuntimeFailure::ResizeVmStateUnobserved,
+        ),
+        (
+            "missing desired state",
+            online_attached_evidence(
+                ONLINE_RESIZE_VM,
+                ONLINE_RESIZE_ATTACHMENT,
+                None,
+                Some("Running"),
+            ),
+            Some(ONLINE_RESIZE_VM),
+            RuntimeFailure::ResizeVmStateUnobserved,
+        ),
+        (
+            "missing observed state",
+            online_attached_evidence(
+                ONLINE_RESIZE_VM,
+                ONLINE_RESIZE_ATTACHMENT,
+                Some("Running"),
+                None,
+            ),
+            Some(ONLINE_RESIZE_VM),
+            RuntimeFailure::ResizeVmStateUnobserved,
+        ),
+    ];
+    for (label, evidence, requested_vm, expected) in evidence_cases {
+        let h = online_harness(evidence);
+        h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+        h.controller.add_volume_session(
+            ONLINE_RESIZE_VOLUME,
+            ONLINE_RESIZE_VM,
+            ONLINE_RESIZE_ATTACHMENT,
+        );
+        let result = execute_resize(
+            &h,
+            ONLINE_RESIZE_VOLUME,
+            online_resize_command(
+                ONLINE_RESIZE_VOLUME,
+                requested_vm,
+                Some(ONLINE_RESIZE_ATTACHMENT),
+            ),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ref failure) if std::mem::discriminant(failure) == std::mem::discriminant(&expected)),
+            "{label}: expected {expected:?}, got {result:?}"
+        );
+        assert!(
+            h.controller.resize_calls.lock().unwrap().is_empty(),
+            "{label}: must refuse before stord"
+        );
+        assert!(
+            h.adapter.resize_disk_calls.lock().unwrap().is_empty(),
+            "{label}: must never reach device resize"
+        );
+        assert!(
+            h.adapter.lifecycle_calls.lock().unwrap().is_empty(),
+            "{label}: must not touch VMM lifecycle"
+        );
+    }
+
+    let valid_evidence = online_attached_evidence(
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+        Some("Running"),
+        Some("Running"),
+    );
+    let malformed: Vec<(&str, MutationCommand)> = vec![
+        (
+            "online missing attachment_id",
+            online_resize_command(ONLINE_RESIZE_VOLUME, Some(ONLINE_RESIZE_VM), None),
+        ),
+        (
+            "online empty attachment_id",
+            online_resize_command(ONLINE_RESIZE_VOLUME, Some(ONLINE_RESIZE_VM), Some("")),
+        ),
+        (
+            "online unsafe attachment_id",
+            online_resize_command(
+                ONLINE_RESIZE_VOLUME,
+                Some(ONLINE_RESIZE_VM),
+                Some("../disk"),
+            ),
+        ),
+        (
+            "online missing attached_vm_id",
+            online_resize_command(ONLINE_RESIZE_VOLUME, None, Some(ONLINE_RESIZE_ATTACHMENT)),
+        ),
+        (
+            "offline with attachment_id",
+            MutationCommand::ResizeVolume {
+                volume_id: VolumeId::new(ONLINE_RESIZE_VOLUME).unwrap(),
+                source_generation: ResourceVersion::new(3).unwrap(),
+                expected_generation: ResourceVersion::new(3).unwrap(),
+                backend_class: "local".to_owned(),
+                size_bytes: 8192,
+                current_size_bytes: 4096,
+                image_type: Some("raw".to_owned()),
+                migratable: Some(true),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                owner_id: "u-operator".to_owned(),
+                volume_kind: "data".to_owned(),
+                attached_vm_id: Some(VmId::new(ONLINE_RESIZE_VM).unwrap()),
+                online: false,
+                attachment_id: Some(ONLINE_RESIZE_ATTACHMENT.to_owned()),
+            },
+        ),
+        ("online shrink", {
+            let mut command = online_resize_command(
+                ONLINE_RESIZE_VOLUME,
+                Some(ONLINE_RESIZE_VM),
+                Some(ONLINE_RESIZE_ATTACHMENT),
+            );
+            if let MutationCommand::ResizeVolume { size_bytes, .. } = &mut command {
+                *size_bytes = 4096;
+            }
+            command
+        }),
+        ("online qcow2", {
+            let mut command = online_resize_command(
+                ONLINE_RESIZE_VOLUME,
+                Some(ONLINE_RESIZE_VM),
+                Some(ONLINE_RESIZE_ATTACHMENT),
+            );
+            if let MutationCommand::ResizeVolume { image_type, .. } = &mut command {
+                *image_type = Some("qcow2".to_owned());
+            }
+            command
+        }),
+        ("online with nfs fields", {
+            let mut command = online_resize_command(
+                ONLINE_RESIZE_VOLUME,
+                Some(ONLINE_RESIZE_VM),
+                Some(ONLINE_RESIZE_ATTACHMENT),
+            );
+            if let MutationCommand::ResizeVolume { nfs_mount_path, .. } = &mut command {
+                *nfs_mount_path = Some("/mnt/chv-shared".to_owned());
+            }
+            command
+        }),
+    ];
+    for (label, command) in malformed {
+        let h = online_harness(valid_evidence.clone());
+        h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+        h.controller.add_volume_session(
+            ONLINE_RESIZE_VOLUME,
+            ONLINE_RESIZE_VM,
+            ONLINE_RESIZE_ATTACHMENT,
+        );
+        let result = execute_resize(&h, ONLINE_RESIZE_VOLUME, command).await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::InvalidRequest)),
+            "{label}: expected InvalidRequest, got {result:?}"
+        );
+        assert!(h.controller.resize_calls.lock().unwrap().is_empty());
+        assert!(h.adapter.resize_disk_calls.lock().unwrap().is_empty());
+    }
+
+    // Online non-local class remains Unsupported before stord.
+    let mut non_local = online_resize_command(
+        ONLINE_RESIZE_VOLUME,
+        Some(ONLINE_RESIZE_VM),
+        Some(ONLINE_RESIZE_ATTACHMENT),
+    );
+    if let MutationCommand::ResizeVolume { backend_class, .. } = &mut non_local {
+        *backend_class = "lvm".to_owned();
+    }
+    let h = online_harness(valid_evidence.clone());
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+    let result = execute_resize(&h, ONLINE_RESIZE_VOLUME, non_local).await;
+    assert!(matches!(result, Err(RuntimeFailure::Unsupported)));
+    assert!(h.controller.resize_calls.lock().unwrap().is_empty());
+
+    // Generation mismatch refuses before any side effect.
+    let h = harness_with(|rt| {
+        rt.with_volume_in_use(Arc::new(StaticResizeEvidence(valid_evidence.clone())))
+            .with_volume_generation(Arc::new(StaticVolumeGeneration(Some(4))))
+    });
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+    let result = execute_resize(
+        &h,
+        ONLINE_RESIZE_VOLUME,
+        online_resize_command(
+            ONLINE_RESIZE_VOLUME,
+            Some(ONLINE_RESIZE_VM),
+            Some(ONLINE_RESIZE_ATTACHMENT),
+        ),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(RuntimeFailure::VolumeGenerationMismatch)
+    ));
+    assert!(h.controller.resize_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resize_disk_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn online_resize_validates_authority_and_vmm_reachability_before_side_effects() {
+    let command = || {
+        online_resize_command(
+            ONLINE_RESIZE_VOLUME,
+            Some(ONLINE_RESIZE_VM),
+            Some(ONLINE_RESIZE_ATTACHMENT),
+        )
+    };
+    let evidence = online_attached_evidence(
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+        Some("Running"),
+        Some("Running"),
+    );
+
+    // Missing bound Core authority: durable step evidence cannot be written.
+    let h = online_harness(evidence.clone());
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+    h.controller.add_volume_session(
+        ONLINE_RESIZE_VOLUME,
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+    );
+    let result = execute_resize(&h, ONLINE_RESIZE_VOLUME, command()).await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::RuntimeUnavailable)),
+        "missing Core authority must fail closed before stord, got {result:?}"
+    );
+    assert!(h.controller.resize_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resize_disk_calls.lock().unwrap().is_empty());
+
+    // Authority VM observed state must be strictly Running.
+    let fixture = OnlineAuthority::running().await;
+    let h = online_harness(evidence.clone());
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+    h.controller.add_volume_session(
+        ONLINE_RESIZE_VOLUME,
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+    );
+    fixture
+        .authority
+        .persist_observed_vm_state(
+            VmId::new(ONLINE_RESIZE_VM).unwrap(),
+            ObservedPowerState::Paused,
+        )
+        .await
+        .unwrap();
+    let result = execute_resize(&h, ONLINE_RESIZE_VOLUME, command()).await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::ResizeVmNotRunning)),
+        "authority observed Paused must refuse, got {result:?}"
+    );
+    assert!(h.controller.resize_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resize_disk_calls.lock().unwrap().is_empty());
+    fixture
+        .authority
+        .persist_observed_vm_state(
+            VmId::new(ONLINE_RESIZE_VM).unwrap(),
+            ObservedPowerState::Unknown,
+        )
+        .await
+        .unwrap();
+    let result = execute_resize(&h, ONLINE_RESIZE_VOLUME, command()).await;
+    assert!(matches!(
+        result,
+        Err(RuntimeFailure::ResizeVmStateUnobserved)
+    ));
+    assert!(h.controller.resize_calls.lock().unwrap().is_empty());
+    fixture.finish().await;
+
+    // Authority VM desired Paused while observed Running must refuse.
+    let fixture = OnlineAuthority::running().await;
+    let h = online_harness(evidence.clone());
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+    h.controller.add_volume_session(
+        ONLINE_RESIZE_VOLUME,
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+    );
+    let vm_id = VmId::new(ONLINE_RESIZE_VM).unwrap();
+    let vm_version = fixture
+        .authority
+        .vm(vm_id.clone())
+        .await
+        .unwrap()
+        .resource_version;
+    fixture
+        .authority
+        .submit(online_seed_submission(
+            MutationCommand::PauseVm { vm_id },
+            "online-pause-vm",
+            "online-pause-vm-key",
+            Some(vm_version),
+        ))
+        .await
+        .unwrap();
+    let result = execute_resize(&h, ONLINE_RESIZE_VOLUME, command()).await;
+    assert!(matches!(result, Err(RuntimeFailure::ResizeVmNotRunning)));
+    assert!(h.controller.resize_calls.lock().unwrap().is_empty());
+    fixture.finish().await;
+
+    // Authority VM missing.
+    let fixture = OnlineAuthority::running().await;
+    let h = harness_with(|rt| {
+        rt.with_volume_in_use(Arc::new(StaticResizeEvidence(online_attached_evidence(
+            "vm-ghost",
+            ONLINE_RESIZE_ATTACHMENT,
+            Some("Running"),
+            Some("Running"),
+        ))))
+    });
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    let result = execute_resize(
+        &h,
+        ONLINE_RESIZE_VOLUME,
+        online_resize_command(
+            ONLINE_RESIZE_VOLUME,
+            Some("vm-ghost"),
+            Some(ONLINE_RESIZE_ATTACHMENT),
+        ),
+    )
+    .await;
+    assert!(matches!(result, Err(RuntimeFailure::ResizeVmNotFound)));
+    assert!(h.controller.resize_calls.lock().unwrap().is_empty());
+    fixture.finish().await;
+
+    // VMM not Running / missing / unreachable.
+    for (label, seed, arm_error, expected) in [
+        ("vmm paused", true, None, RuntimeFailure::ResizeVmNotRunning),
+        ("vmm missing", false, None, RuntimeFailure::ResizeVmNotFound),
+        (
+            "vmm unreachable",
+            true,
+            Some(ChvError::Internal {
+                reason: "vmm socket unavailable".to_owned(),
+            }),
+            RuntimeFailure::ResizeVmNotRunning,
+        ),
+    ] {
+        let fixture = OnlineAuthority::running().await;
+        let h = online_harness(evidence.clone());
+        h.runtime
+            .bind_migration_authority(fixture.authority.clone())
+            .await;
+        if seed {
+            h.adapter.seed_vm(
+                ONLINE_RESIZE_VM,
+                if label == "vmm paused" {
+                    "Paused"
+                } else {
+                    "Running"
+                },
+            );
+        }
+        if let Some(error) = arm_error {
+            h.adapter.fail_next_vm_info_with(error);
+        }
+        h.controller.add_volume_session(
+            ONLINE_RESIZE_VOLUME,
+            ONLINE_RESIZE_VM,
+            ONLINE_RESIZE_ATTACHMENT,
+        );
+        let result = execute_resize(&h, ONLINE_RESIZE_VOLUME, command()).await;
+        assert!(
+            matches!(result, Err(ref failure) if std::mem::discriminant(failure) == std::mem::discriminant(&expected)),
+            "{label}: expected {expected:?}, got {result:?}"
+        );
+        assert!(
+            h.controller.resize_calls.lock().unwrap().is_empty(),
+            "{label}: must refuse before stord"
+        );
+        assert!(
+            h.adapter.resize_disk_calls.lock().unwrap().is_empty(),
+            "{label}: must refuse before device resize"
+        );
+        fixture.finish().await;
+    }
 }
 
 // -------------------------------------------------------------------------

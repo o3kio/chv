@@ -4,15 +4,23 @@
 (growth-only), both detached and attached to a VM proven `Stopped` in durable
 desired and observed power state (B3 step 1, #1203). Legacy-authority parity
 row 16 remains **Open — local raw detached and offline-attached growth-only
-qualification**; non-local classes (`lvm`, `ceph`, `iscsi`, `nfs`),
-qcow2/unknown images, online/running/paused/transitioning/unobserved attached
-volumes remain refused on core-managed nodes and legacy-only. No all-class,
-online, or all-case retirement claim is made. `chvctl vm disk resize` remains
-deferred to C1b. [ADR-053](../specs/adr/053-online-volume-and-network-attachment.md)
-defines the proposed design-only online extension (explicit online intent,
-matching active-session safety, storage-then-device ordering, capability token
-`online-volume-resize` default false/unadvertised, and nested-KVM gates); it
-implements nothing and changes no current qualification.
+qualification; O2a online default-off/unqualified**; non-local classes (`lvm`,
+`ceph`, `iscsi`, `nfs`), qcow2/unknown images, and default
+online/running/paused/transitioning/unobserved attached volumes remain refused
+on core-managed nodes and legacy-only. No all-class, online, or all-case
+retirement claim is made. The merged C1b stopped/offline-only
+`chvctl vm disk resize` CLI exists for the B3 path but sends no online intent
+and exposes no online resize capability; online remains default-off/unqualified.
+[ADR-053](../specs/adr/053-online-volume-and-network-attachment.md) also
+defines the online extension (explicit online intent, matching active-session
+safety, storage-then-device ordering, capability token `online-volume-resize`
+default false/unadvertised, and nested-KVM gates). O2a implements the online
+volume-resize Core/stord/runtime path only behind a default-false internal
+gate; the agent does not advertise the compatibility token, while CP/BFF admit
+online intent only when the owning node's durable `ServiceVersions` capability
+report contains the exact `online-volume-resize` token (additive CP migration
+`0107_node_feature_capabilities.sql`); no UI/CLI control is added, and no
+live-KVM qualification is claimed.
 
 ## Problem
 
@@ -48,10 +56,12 @@ The qualified Core path is deliberately narrow:
 Anything else is refused on core-managed nodes before journaling or side
 effects and remains on the unchanged legacy path. A caller cannot lower a
 class, supply provenance or attachment ownership, bypass growth checks, or
-convert an attached resize into a detached Core operation. Online resize is
-not implemented: step 1 never hot-plugs a disk or calls Cloud Hypervisor
-`vm.resize-disk`; the guest sees the new capacity only at its next boot, and
-growing the guest filesystem remains the operator's responsibility.
+convert an attached resize into a detached Core operation. The default B3
+step 1 path never hot-plugs a disk or calls Cloud Hypervisor `vm.resize-disk`;
+for that offline path the guest sees the new capacity only at its next boot,
+and growing the guest filesystem remains the operator's responsibility. The
+separate O2a online path below is available only behind its default-off
+internal gate and is likewise not qualified or advertised.
 
 ## Control plane and BFF
 
@@ -191,60 +201,129 @@ per-volume reason. The resize dialog uses `mutateWithRefresh()` only, sends
 that growing the guest filesystem is the operator's job. The existing
 `/volumes/[id]` resize path and payload behavior are preserved.
 
-## Online extension (ADR-053, proposed design-only)
+## Online extension (ADR-053 O2a default-off implementation, unqualified)
 
 [ADR-053](../specs/adr/053-online-volume-and-network-attachment.md) extends the
-contract for a future qualified online attached resize without changing the
-implemented stopped-only slices. The target design is additive:
+contract for online attached resize. O2a implements the additive carrier and
+Core/stord/runtime path behind a default-false internal CP/BFF gate only. The
+agent does not advertise `online-volume-resize`; CP/BFF admission additionally
+requires the owning node's durable `ServiceVersions.feature_capabilities` report
+to contain that exact token (additive CP migration
+`0107_node_feature_capabilities.sql` persists the report; absent, empty,
+malformed, stale, or case/near-mismatched reports fail closed
+`FEATURE_UNAVAILABLE` before journaling); no UI/CLI online control exists;
+legacy/NULL/`core-native`/unknown authority refuses online intent before
+journaling with no legacy fallback; and no nested-KVM/live qualification is
+claimed. The implemented carrier is
+additive:
 
 - `ResizeVolumeRequest` gains `online` (control-plane field 13, stord field
   12) and `attachment_id` (control-plane field 12, stord field 11). Absent/
-  false preserves the existing detached and offline-attached behavior; when
-  online is true, `attached_vm_id` and `attachment_id` are required and the
-  attachment/disk id is never derived from `volume_id`.
-- CP/BFF admission requires strict desired+observed `Running`, the
-  `online-volume-resize` capability token, positive `expected_generation`, and
-  growth-only local raw `data` bounds; refusal happens before journaling. No
-  token is advertised today.
+  false preserves the existing detached and offline-attached behavior
+  byte-for-byte, including canonical requests, fingerprints, dispatch
+  payloads, and stord digests. When online is true, `attached_vm_id` and
+  `attachment_id` are required, safe, and non-empty, and the attachment/disk
+  id is never derived from `volume_id`. Malformed or partial online fields
+  fail closed before journaling or side effects.
+- Core `MutationCommand::ResizeVolume` binds online intent, `attached_vm_id`,
+  and exact `attachment_id` only when online, includes both volume and VM lock
+  subjects, and validates durable attachment ownership/identity plus strict
+  desired+observed `Running`, positive bounded sizes/generations, local raw
+  `data`, and growth-only bounds with typed `RESIZE_*` refusals. Idempotent
+  replay preserves offline canonical bytes.
+- BFF `POST /v1/volumes/mutate` resize ingress strictly validates resize
+  fields (boolean `online`, safe non-empty ASCII `attachment_id`, complete
+  pairing, typed `force`/`resize_bytes`/`vm_id`, positive generation, and
+  unknown/misspelled-field refusal) before owner lookup/journaling; a default
+  adapter that does not override the online carrier fails closed
+  `FEATURE_UNAVAILABLE` without offline delegation. CP admission enforces the
+  default-off internal gate, the owning node's exact durable capability report
+  (withdrawn at dispatch too), and durable
+  volume/owner/kind/class/format/attachment-VM/strict-`Running`/generation
+  facts. CP schema has no durable storage `attachment_id` evidence, so CP
+  carries the caller's explicit safe `attachment_id`; exact equality is
+  enforced by Core durable attachment evidence, stord exact matching-session
+  validation, and runtime evidence. It is never inferred from `volume_id`.
 - Stord keeps its per-volume gate and durable resize claim, but the online
-  path allows exactly the matching active session `(volume_id,
+  path allows only exactly one active session keyed `(volume_id,
   attachment_handle = attachment_id)` bound to `attached_vm_id` with matching
-  local export path/class/kind; it rejects missing/extra/unbound/mismatched/
-  copy sessions, grows the carrier to exact new size with file+parent sync,
-  keeps the matching session open, and binds online/attachment identity into
-  the claim digest. The offline path's session-free refusal is unchanged.
-- Only after durable storage growth does the Core runtime call
-  `adapter.resize_disk` with the exact disk id and desired size against the
-  reachable running VMM. Proven-not-applied VMM failure records a typed
-  storage-grown/device-pending partial state; ambiguous/lost-reply outcomes
-  enter `InspectRequired`; no automatic truncate/close/restart/legacy fallback
-  is allowed. Success is claimed only after both steps are observed; the guest
-  still must rescan/detect the device and grow its filesystem.
-- Implementation, tests, nested-KVM qualification, token enablement, and UI/
-  CLI updates are deferred to ADR-053 Phases O2–O4. Row 16 remains **Open —
-  local raw detached and offline-attached growth-only qualification**.
+  local raw/canonical path/class; missing/extra/unbound/wrong-owner/path/
+  class/copy/volume-copy/ambiguous sessions and conflicting resize claims fail
+  closed. It grows only to the exact requested new size with file and
+  parent-directory sync, keeps the matching session open, commits the durable
+  claim binding online flag/VM/attachment/old+new sizes/options, and recovers
+  pending claims only on exact new size with no `.part` sibling while never
+  closing a live session. The offline path's session-free refusal is
+  unchanged.
+- Only after durable storage growth does the Core runtime append durable
+  storage-grown evidence, verify VM/attachment authority under the VM lock,
+  and call the owning VMM adapter `resize_disk(vm_id,
+  disk_id=attachment_id, desired_size=new_size_bytes, operation_id)` against a
+  reachable `Running` VMM. It never stops/restarts/pauses/recreates the VMM,
+  never uses the legacy CP resize path or legacy fallback, and records durable
+  device-resize evidence before reporting success. Durable step events reuse
+  the existing Core `events` table with no new Core migration; additive CP
+  migration `0107_node_feature_capabilities.sql` persists the durable node
+  capability report used for admission and dispatch recheck.
+- Proven-not-applied device failure records a typed partial
+  storage-grown/device-pending outcome (`RESIZE_STORAGE_GROWN_DEVICE_PENDING`).
+  Because the existing operation status constraint has no partial status, the
+  row is terminal `Failed` with that typed error and same-operation rearm
+  revalidates the exact carrier size/claim and retries only the device step;
+  the CP orchestrator treats the code as non-terminal partial pending and
+  keeps the retry/marker path pending rather than terminalizing. Ambiguous/
+  lost-reply outcomes retain the claim in `InspectRequired`/outcome-unknown
+  with no destructive rollback, truncate, session close, or blind resend; new
+  different-size operations are refused until the existing operation is
+  resolved/inspected; success-ack loss replays via `GetOperationStatus`/replay
+  without second growth; restart classifies in-flight online resize for
+  inspection with no automatic retry loop. Success reports capacity exposed,
+  not guest-grown.
+- Hermetic/fake tests cover canonical byte compatibility and malformed/partial
+  fields, shared locks, online admission/refusals/no side effects, stord exact
+  grow/fsync/claim/recovery/session retention/offline byte compatibility/
+  digest, runtime ordering/exact disk id/size/no lifecycle/partial retry/
+  ambiguous/ack loss/new-size conflict, delete/snapshot `any_attachment`
+  regression, agent_server Core/partial/rearm/restart inspection/legacy
+  refusal, and CP/BFF gate/admission/ingress refusal/no-journal/no-fallback/
+  partial non-terminal behavior.
+
+Nested-KVM qualification, token enablement, and online UI/CLI updates remain
+scoped to ADR-053 Phases O3–O4; the merged C1b stopped/offline-only CLI is not
+an online control. Row 16 remains **Open — local
+raw detached and offline-attached growth-only qualification; O2a online
+default-off/unqualified**.
 
 ## Tests and residual risk
 
 Coverage spans Core operation validation/store (attached stopped acceptance,
 replay, VM subject lock, typed refusals for missing/mismatched/ambiguous/
-unobserved/non-stopped VMs), BFF/CP qualification/refusal/expected-generation/
-operation/outbox/marker/stale-ack guards, CP lifecycle/orchestrator accepted
-stopped-attached resize, replay, changed-attachment conflict, dispatch owner
-forwarding/capacity convergence/marker clearing, and dispatch revalidation
-refusals, agent adapter/handler/status/projection/runtime/mock (stopped
-attached success, running/paused and active-handle refusal, `any_attachment`
-delete/snapshot regression, failure/retry, no session/hot-plug), stord
-claims/digest/concurrency/open-session/`.part`/pending-recovery/backend-failure,
-legacy preservation, BFF VM-detail capability evidence, Web UI Vitest and
-Hardware → Disks e2e coverage, route boundary parsing, chvctl contract
-compilation, and immutable migration checksums.
+unobserved/non-stopped VMs, plus O2a online canonical byte compatibility,
+partial/malformed refusal, durable attachment binding, strict running state,
+and partial rearm), BFF/CP qualification/refusal/expected-generation/operation/
+outbox/marker/stale-ack guards, O2a online ingress/gate/default-off/
+no-journal/no-fallback/partial non-terminal coverage, CP lifecycle/orchestrator
+accepted stopped-attached and online dispatch, replay, changed-attachment
+conflict, dispatch owner forwarding/capacity convergence/marker clearing, and
+dispatch revalidation refusals, agent adapter/handler/status/projection/
+runtime/mock (stopped attached success, running/paused and active-handle
+refusal, `any_attachment` delete/snapshot regression, failure/retry, no
+session/hot-plug, plus O2a ordered storage-then-device evidence, exact disk
+id/size, ambiguous/ack-loss behavior, restart inspection, and legacy online
+refusal), stord claims/digest/concurrency/open-session/`.part`/pending-
+recovery/backend-failure plus O2a matching-session/online claim/recovery/offline
+compatibility coverage, legacy preservation, BFF VM-detail capability evidence,
+Web UI Vitest and Hardware → Disks e2e coverage, route boundary parsing,
+chvctl contract compilation, and immutable migration checksums.
 
 Residual and explicitly non-scope: resize for `lvm`/`ceph`/`iscsi`/`nfs`,
 qcow2/unknown images, online/running/paused/transitioning/unobserved attached
-volumes, disk hot-plug, guest filesystem growth automation, and
-`vm.resize-disk` remain unsupported/legacy-only or design-only per ADR-053;
-`chvctl vm disk resize` remains deferred to C1b. Row 16 stays **Open — local
-raw detached and offline-attached growth-only qualification** until those
-classes/cases are implemented/qualified or explicitly dispositioned and the
-legacy handler is removed.
+volumes in production (O2a online remains default-off and unqualified), disk
+hot-plug, guest filesystem growth automation, live-KVM qualification, and
+UI/CLI online controls remain unsupported/legacy-only or design-only per
+ADR-053; the merged C1b stopped/offline-only `chvctl vm disk resize` CLI
+exists but exposes no online intent or capability, so online remains
+default-off/unqualified. Row 16 stays **Open —
+local raw detached and offline-attached growth-only qualification; O2a online
+default-off/unqualified** until classes/cases are implemented/qualified or
+explicitly dispositioned and the legacy handler is removed.

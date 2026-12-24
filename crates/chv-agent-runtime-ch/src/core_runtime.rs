@@ -191,6 +191,22 @@ pub trait VolumeInUseOracle: Send + Sync {
             reason: "<unknown>".to_string(),
         }
     }
+
+    /// ADR-053 O2a online resize gate: distinct evidence binding an exact
+    /// durable attachment id to its owning VM and power-state labels. Kept
+    /// separate from offline `resize_attachment` so offline behavior and
+    /// destructive delete/snapshot `any_attachment` gates are unchanged.
+    /// Defaults fail closed; implementations that cannot prove the exact
+    /// attachment id must never authorize online growth.
+    async fn resize_online_attachment(
+        &self,
+        _volume_id: &str,
+        _attachment_id: &str,
+    ) -> ResizeAttachmentEvidence {
+        ResizeAttachmentEvidence::Refused {
+            reason: "online attachment identity evidence is unavailable".to_string(),
+        }
+    }
 }
 
 /// B3 durable attachment/power-state evidence for one volume resize.
@@ -203,6 +219,14 @@ pub enum ResizeAttachmentEvidence {
     /// closed as unobserved).
     Attached {
         vm_id: String,
+        desired_power_state: Option<String>,
+        observed_power_state: Option<String>,
+    },
+    /// ADR-053 O2a: a single durable owner plus the exact projected
+    /// attachment id. Used only by the online gate.
+    OnlineAttached {
+        vm_id: String,
+        attachment_id: String,
         desired_power_state: Option<String>,
         observed_power_state: Option<String>,
     },
@@ -4463,6 +4487,8 @@ impl CloudHypervisorCoreRuntime {
             owner_id,
             volume_kind,
             attached_vm_id,
+            online,
+            attachment_id,
         } = Self::request_command(&operation.request)?
         else {
             return Err(RuntimeFailure::InvalidRequest);
@@ -4481,6 +4507,16 @@ impl CloudHypervisorCoreRuntime {
         if let Some(vm_id) = &attached_vm_id {
             cellhv_core_types::require_safe_id(vm_id.as_str(), "attached_vm_id")
                 .map_err(|_| RuntimeFailure::InvalidRequest)?;
+        }
+        if online {
+            let Some(attachment) = attachment_id.as_deref() else {
+                return Err(RuntimeFailure::InvalidRequest);
+            };
+            if attached_vm_id.is_none() || !is_safe_resource_id(attachment) {
+                return Err(RuntimeFailure::InvalidRequest);
+            }
+        } else if attachment_id.is_some() {
+            return Err(RuntimeFailure::InvalidRequest);
         }
         if volume_kind != "data" || source_generation.get() == 0 || expected_generation.get() == 0 {
             return Err(RuntimeFailure::InvalidRequest);
@@ -4550,6 +4586,322 @@ impl CloudHypervisorCoreRuntime {
                 return Err(RuntimeFailure::VolumeGenerationMismatch);
             }
         }
+        if online {
+            use chv_hypervisor_api::resources::VolumeResizeRequest;
+            let online_attachment_id = attachment_id
+                .clone()
+                .ok_or(RuntimeFailure::InvalidRequest)?;
+            let requested_vm_id = attached_vm_id
+                .as_ref()
+                .ok_or(RuntimeFailure::InvalidRequest)?;
+            let evidence = self
+                .volume_in_use
+                .resize_online_attachment(volume_id.as_str(), &online_attachment_id)
+                .await;
+            let (owner_vm_id, desired_power_state, observed_power_state) = match evidence {
+                ResizeAttachmentEvidence::OnlineAttached {
+                    vm_id,
+                    attachment_id: evidence_attachment_id,
+                    desired_power_state,
+                    observed_power_state,
+                } if evidence_attachment_id == online_attachment_id => {
+                    (vm_id, desired_power_state, observed_power_state)
+                }
+                ResizeAttachmentEvidence::OnlineAttached { .. } => {
+                    return Err(RuntimeFailure::ResizeAttachmentMismatch);
+                }
+                ResizeAttachmentEvidence::Attached { .. } => {
+                    // Online intent requires the exact attachment-id-bound
+                    // evidence; generic offline evidence must fail closed.
+                    return Err(RuntimeFailure::ResizeAttachmentMismatch);
+                }
+                ResizeAttachmentEvidence::Detached => {
+                    return Err(RuntimeFailure::ResizeAttachmentRequired);
+                }
+                ResizeAttachmentEvidence::ActiveHandle { owner } => {
+                    warn!(
+                        volume_id = volume_id.as_str(),
+                        owner = %owner,
+                        operation_id = op_id,
+                        "refusing online volume resize: a cached/resident handle or session conflicts with the requested attachment"
+                    );
+                    return Err(RuntimeFailure::VolumeInUse);
+                }
+                ResizeAttachmentEvidence::Ambiguous { reason } => {
+                    warn!(
+                        volume_id = volume_id.as_str(),
+                        reason = %reason,
+                        operation_id = op_id,
+                        "refusing online volume resize: attachment ownership is ambiguous"
+                    );
+                    return Err(RuntimeFailure::ResizeAttachmentAmbiguous);
+                }
+                ResizeAttachmentEvidence::Refused { reason } => {
+                    warn!(
+                        volume_id = volume_id.as_str(),
+                        reason = %reason,
+                        operation_id = op_id,
+                        "refusing online volume resize: attachment evidence could not be proven"
+                    );
+                    return Err(RuntimeFailure::VolumeInUse);
+                }
+            };
+            if requested_vm_id.as_str() != owner_vm_id {
+                return Err(RuntimeFailure::ResizeAttachmentMismatch);
+            }
+            let normalize = |value: Option<String>| {
+                value
+                    .map(|state| state.trim().to_ascii_lowercase())
+                    .filter(|state| !state.is_empty())
+            };
+            let desired = normalize(desired_power_state);
+            let observed = normalize(observed_power_state);
+            let Some(desired) = desired else {
+                return Err(RuntimeFailure::ResizeVmStateUnobserved);
+            };
+            let Some(observed) = observed else {
+                return Err(RuntimeFailure::ResizeVmStateUnobserved);
+            };
+            if observed == "unknown" {
+                return Err(RuntimeFailure::ResizeVmStateUnobserved);
+            }
+            if desired != "running" || observed != "running" {
+                warn!(
+                    volume_id = volume_id.as_str(),
+                    vm_id = owner_vm_id,
+                    desired_power_state = %desired,
+                    observed_power_state = %observed,
+                    operation_id = op_id,
+                    "refusing online volume resize: attached VM must be strictly Running in both desired and observed state"
+                );
+                return Err(RuntimeFailure::ResizeVmNotRunning);
+            }
+            // Defense in depth under the VM lock: the durable Core authority
+            // must also say strictly Running, and the VMM must be reachable
+            // in Running state. Never stop, restart, pause, or recreate it.
+            if let Some(authority) = self.bound_migration_authority() {
+                let parsed =
+                    VmId::new(owner_vm_id.as_str()).map_err(|_| RuntimeFailure::InvalidRequest)?;
+                match authority.vm(parsed).await {
+                    Ok(definition) => {
+                        if definition.requested_power_state != RequestedPowerState::Running {
+                            return Err(RuntimeFailure::ResizeVmNotRunning);
+                        }
+                        match definition.observed_power_state {
+                            ObservedPowerState::Unknown => {
+                                return Err(RuntimeFailure::ResizeVmStateUnobserved);
+                            }
+                            ObservedPowerState::Running => {}
+                            _ => return Err(RuntimeFailure::ResizeVmNotRunning),
+                        }
+                    }
+                    Err(AuthorityActorError::Service(error))
+                        if matches!(error, OperationServiceError::Store(_))
+                            && error.class() == cellhv_core_operations::ErrorClass::NotFound =>
+                    {
+                        return Err(RuntimeFailure::ResizeVmNotFound);
+                    }
+                    Err(error) => {
+                        warn!(
+                            volume_id = volume_id.as_str(),
+                            vm_id = owner_vm_id,
+                            operation_id = op_id,
+                            error = %error,
+                            "refusing online volume resize: authoritative VM state could not be queried"
+                        );
+                        return Err(RuntimeFailure::ResizeVmStateUnobserved);
+                    }
+                }
+            }
+            match self.adapter.vm_info(owner_vm_id.as_str()).await {
+                Ok(info) if info.state.eq_ignore_ascii_case("Running") => {}
+                Ok(info) => {
+                    warn!(
+                        volume_id = volume_id.as_str(),
+                        vm_id = owner_vm_id,
+                        operation_id = op_id,
+                        state = %info.state,
+                        "refusing online volume resize: VMM is not Running"
+                    );
+                    return Err(RuntimeFailure::ResizeVmNotRunning);
+                }
+                Err(ChvError::NotFound { .. }) => return Err(RuntimeFailure::ResizeVmNotFound),
+                Err(error) => {
+                    warn!(
+                        volume_id = volume_id.as_str(),
+                        vm_id = owner_vm_id,
+                        operation_id = op_id,
+                        error = %error,
+                        "refusing online volume resize: VMM is unreachable"
+                    );
+                    return Err(RuntimeFailure::ResizeVmNotRunning);
+                }
+            }
+            // In-memory side-effect entries for the same owner represent the
+            // live attachment; a conflicting owner still fails closed.
+            match self.side_effects.lock() {
+                Ok(map) => {
+                    for (owner, effects) in map.iter() {
+                        if effects
+                            .volumes
+                            .iter()
+                            .any(|(id, _, _)| id == volume_id.as_str())
+                            && owner != owner_vm_id.as_str()
+                        {
+                            return Err(RuntimeFailure::VolumeInUse);
+                        }
+                    }
+                }
+                Err(_) => return Err(RuntimeFailure::VolumeInUse),
+            }
+            let locator = format!("{}.img", volume_id.as_str());
+            let request = VolumeResizeRequest {
+                volume_id: volume_id.as_str().to_string(),
+                backend_class,
+                locator,
+                options,
+                expected_old_size_bytes: current_size_bytes,
+                new_size_bytes: size_bytes,
+                expected_generation: expected,
+                owner_id,
+                volume_kind,
+                image_type,
+                operation_id: op_id.to_string(),
+                attached_vm_id: Some(owner_vm_id.clone()),
+                online: true,
+                attachment_id: Some(online_attachment_id.clone()),
+            };
+            let parsed_op = cellhv_core_types::OperationId::new(op_id.to_string())
+                .map_err(|_| RuntimeFailure::InvalidRequest)?;
+            let Some(authority) = self.bound_migration_authority() else {
+                warn!(
+                    volume_id = volume_id.as_str(),
+                    operation_id = op_id,
+                    "refusing online volume resize: durable Core authority is unavailable for step evidence"
+                );
+                return Err(RuntimeFailure::RuntimeUnavailable);
+            };
+            // Always revalidate/execute the storage step first. For a
+            // same-operation retry after a typed partial, stord's committed
+            // claim replay revalidates the exact new carrier size and active
+            // matching session without mutating storage again, so the retry
+            // revalidates the claim and proceeds to only the device step.
+            match self.resources.resize_volume(request.clone()).await {
+                Ok(()) => {}
+                Err(error)
+                    if matches!(
+                        error,
+                        ChvError::OutcomeUnknown { .. }
+                            | ChvError::Timeout { .. }
+                            | ChvError::BackendUnavailable { .. }
+                    ) =>
+                {
+                    warn!(
+                        volume_id = volume_id.as_str(),
+                        operation_id = op_id,
+                        error = %error,
+                        "online resize storage growth outcome is unknown; retaining claim for inspection"
+                    );
+                    return Err(RuntimeFailure::Ambiguous);
+                }
+                Err(error) => return Err(Self::map_err(error)),
+            }
+            authority
+                .append_operation_event(
+                    parsed_op.clone(),
+                    format!("{op_id}:online-resize:storage-grown"),
+                    "resize.storage_grown".to_string(),
+                    serde_json::json!({
+                        "volume_id": volume_id.as_str(),
+                        "vm_id": owner_vm_id.as_str(),
+                        "attachment_id": online_attachment_id.as_str(),
+                        "expected_old_size_bytes": current_size_bytes,
+                        "new_size_bytes": size_bytes,
+                        "expected_generation": expected,
+                    }),
+                )
+                .await
+                .map_err(|_| RuntimeFailure::Ambiguous)?;
+            match self
+                .adapter
+                .resize_disk(
+                    owner_vm_id.as_str(),
+                    online_attachment_id.as_str(),
+                    size_bytes,
+                    Some(op_id),
+                )
+                .await
+            {
+                Ok(()) => {}
+                Err(error)
+                    if matches!(
+                        error,
+                        ChvError::OutcomeUnknown { .. }
+                            | ChvError::Timeout { .. }
+                            | ChvError::BackendUnavailable { .. }
+                    ) =>
+                {
+                    warn!(
+                        volume_id = volume_id.as_str(),
+                        vm_id = owner_vm_id.as_str(),
+                        attachment_id = online_attachment_id.as_str(),
+                        operation_id = op_id,
+                        error = %error,
+                        "online resize device resize outcome is unknown; retaining claim for inspection"
+                    );
+                    return Err(RuntimeFailure::Ambiguous);
+                }
+                Err(error) => {
+                    warn!(
+                        volume_id = volume_id.as_str(),
+                        vm_id = owner_vm_id.as_str(),
+                        attachment_id = online_attachment_id.as_str(),
+                        operation_id = op_id,
+                        error = %error,
+                        "online resize device resize was proven not applied; storage remains grown and device is pending"
+                    );
+                    authority
+                        .append_operation_event(
+                            parsed_op.clone(),
+                            format!("{op_id}:online-resize:device-pending"),
+                            "resize.device_pending".to_string(),
+                            serde_json::json!({
+                                "volume_id": volume_id.as_str(),
+                                "vm_id": owner_vm_id.as_str(),
+                                "attachment_id": online_attachment_id.as_str(),
+                                "new_size_bytes": size_bytes,
+                                "expected_generation": expected,
+                            }),
+                        )
+                        .await
+                        .map_err(|_| RuntimeFailure::Ambiguous)?;
+                    return Err(RuntimeFailure::ResizeStorageGrownDevicePending);
+                }
+            }
+            authority
+                .append_operation_event(
+                    parsed_op,
+                    format!("{op_id}:online-resize:device-resized"),
+                    "resize.device_resized".to_string(),
+                    serde_json::json!({
+                        "volume_id": volume_id.as_str(),
+                        "vm_id": owner_vm_id.as_str(),
+                        "attachment_id": online_attachment_id.as_str(),
+                        "new_size_bytes": size_bytes,
+                        "expected_generation": expected,
+                    }),
+                )
+                .await
+                .map_err(|_| RuntimeFailure::Ambiguous)?;
+            return Ok(Some(serde_json::json!({
+                "capacity_bytes": size_bytes,
+                "capacity_exposed": true,
+                "guest_grown": false,
+                "volume_id": volume_id.as_str(),
+                "attached_vm_id": owner_vm_id.as_str(),
+                "attachment_id": online_attachment_id.as_str(),
+            })));
+        }
         let attachment = self
             .volume_in_use
             .resize_attachment(volume_id.as_str())
@@ -4598,6 +4950,12 @@ impl CloudHypervisorCoreRuntime {
                 vm_id: owner_vm_id,
                 desired_power_state,
                 observed_power_state,
+            }
+            | ResizeAttachmentEvidence::OnlineAttached {
+                vm_id: owner_vm_id,
+                desired_power_state,
+                observed_power_state,
+                ..
             } => {
                 let Some(requested_vm_id) = attached_vm_id.as_ref() else {
                     warn!(
@@ -4751,6 +5109,8 @@ impl CloudHypervisorCoreRuntime {
                 image_type,
                 operation_id: op_id.to_string(),
                 attached_vm_id: effective_attached_vm_id,
+                online: online && attachment_id.is_some(),
+                attachment_id,
             })
             .await
             .map_err(Self::map_err)?;

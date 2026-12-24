@@ -355,7 +355,9 @@ derived from Core execution** — never an independent authority.
   hot-plug or `vm.resize-disk` occurs. Stord remains session-free with durable
   claims. Status remains **Open — local raw detached and offline-attached
   growth-only qualification**; non-local classes and online attached resize
-  remain legacy-only, and `chvctl vm disk resize` remains deferred to C1b. See
+  remain legacy-only, and the merged C1b stopped/offline-only
+  `chvctl vm disk resize` CLI exists for the B3 path but sends no online intent
+  and exposes no online capability. See
   [`row-16-volume-resize.md`](../design/row-16-volume-resize.md).)*
   *(Dated note, 2026-12-23 — ADR-053 design-only online disk/NIC extension:
   [`ADR-053`](adr/053-online-volume-and-network-attachment.md) defines the
@@ -368,10 +370,34 @@ derived from Core execution** — never an independent authority.
   convergence, partial/ambiguous handling). Additive proto fields
   (`online`/`attachment_id`) and default-off/unadvertised compatibility tokens
   (`online-volume-resize`, `online-volume-attach`, `online-nic-attach`) are
-  specified. Nothing is implemented by this note: Core still refuses online
-  attached resize, `AttachNetwork` remains stopped-only, executor/projection
-  capability claims are unchanged, and rows 8/16 remain Open. See ADR-053
-  Phases O1–O4.)*
+  specified. At the time of that design note nothing was implemented: Core
+  still refused online attached resize, `AttachNetwork` remained stopped-only,
+  executor/projection capability claims were unchanged, and rows 8/16 remain
+  Open. See ADR-053 Phases O1–O4.)*
+  *(Dated note, 2026-12-23 — ADR-053 O2a online volume-resize default-off
+  implementation: the additive online `ResizeVolume` carrier (online intent,
+  `attached_vm_id`, exact `attachment_id`; omitted/default fields preserve
+  offline canonical bytes/fingerprints), volume+VM lock subjects, durable
+  attachment-ownership/strict-running validation, durable operation-scoped
+  step evidence in the existing Core `events` table (no new Core migration;
+  additive CP migration `0107_node_feature_capabilities.sql` persists durable
+  node capability reports), and
+  runtime storage-then-device execution (`adapter.resize_disk` only after
+  durable stord growth and authority recheck, no VM stop/restart/pause/
+  recreate, no legacy fallback) are implemented only behind a default-false
+  internal CP/BFF gate. Proven-not-applied device failure surfaces typed
+  partial storage-grown/device-pending with same-operation rearm retrying only
+  the device step; ambiguous/lost replies retain the claim/outcome-unknown for
+  inspection without rollback/blind resend; restart classifies in-flight
+  online resize for inspection; success-ack loss replays via
+  `GetOperationStatus`/replay without second growth; success reports capacity
+  exposed, not guest-grown. The agent does not advertise the compatibility
+  token; CP/BFF admission requires the owning node's exact durable capability
+  report (empty/stale/malformed fails closed), no online UI/CLI control exists, online
+  disk attach/live NIC attach remain design-only, and no nested-KVM
+  qualification is claimed. Default online resize remains refused; rows 8/16
+  remain Open. See
+  [`row-16-volume-resize.md`](../design/row-16-volume-resize.md).)*
   *(Dated note, 2026-12-18 — Row 4 narrow stopped-VM artifact qualification:
   `restore_snapshot` is core-routed in core-managed mode as a VM-subject
   journal-only Core operation (`RestoreSnapshot`, additive migration

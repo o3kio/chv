@@ -34,18 +34,25 @@ attach/open/serve and lifecycle hooks.
 - no control-plane client responsibilities
 - no VM lifecycle management
 
-## Online resize contract (ADR-053, design-only)
+## Online resize contract (ADR-053; O2a default-off/unqualified)
 
 [ADR-053](../adr/053-online-volume-and-network-attachment.md) defines the
-proposed online attached-resize extension; it is not implemented and no online
-capability is advertised. Current Core-managed `ResizeVolume` remains
-session-free and refuses any open/ambiguous session
-(`ensure_no_session_for_core_resize`); only explicit legacy session-first
-requests use a session.
+online attached-resize contract. O2a implements the local raw stord path only
+behind a default-false internal CP/BFF gate; the agent does not advertise the
+`online-volume-resize` compatibility token, CP/BFF admission requires the owning
+node's exact durable capability report (additive CP migration
+`0107_node_feature_capabilities.sql`), no UI/CLI control exists, and no
+live-KVM qualification is claimed. Default online requests are refused before
+reaching stord. Offline Core-managed `ResizeVolume` remains session-free and
+refuses any open/ambiguous session (`ensure_no_session_for_core_resize`); only
+explicit legacy session-first requests use a session.
 
-When implemented, the online path must keep the per-volume `mutation_guard`
-and durable `volume_mutation_claims` kind `resize` but bind the online intent,
-owning `attached_vm_id`, and exact `attachment_id` into the claim digest.
+The implemented O2a online path keeps the per-volume `mutation_guard` and
+durable `volume_mutation_claims` kind `resize` while binding the online flag,
+owning `attached_vm_id`, exact `attachment_id`, old/new sizes, and canonical
+options into the claim digest; it reuses the existing Core `events` table for
+runtime step evidence with no new Core migration (additive CP migration
+`0107_node_feature_capabilities.sql` persists durable node capability reports).
 It must accept **only** the single active session keyed by
 `(volume_id, attachment_handle = attachment_id)` whose `vm_id` equals the
 attached VM and whose export path/class/kind match the canonical local raw
@@ -53,9 +60,12 @@ attached VM and whose export path/class/kind match the canonical local raw
 copy/volume-copy sessions fail closed. It grows the backing artifact to exact
 new size with file+parent sync while keeping that session open, never closes/
 detaches/reports the device resize, and its pending recovery commits only on
-exact new-size/no-`.part` evidence. Old/offline callers (absent/false online)
-retain the session-free refusal and byte-compatible digests. See the ADR-053
-ordering and partial/ambiguous-outcome rules.
+exact new-size/no-`.part` evidence and never closes a live session on
+ambiguity. Old/offline callers (absent/false online) retain the session-free
+refusal and byte-compatible digests. Runtime storage-then-device ordering,
+partial storage-grown/device-pending retry, and ambiguous/`InspectRequired`
+handling follow ADR-053; see
+[`row-16-volume-resize.md`](../../design/row-16-volume-resize.md).
 
 ## Required properties
 - typed local API over Unix socket

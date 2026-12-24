@@ -35,14 +35,21 @@ The existing attach path can hot-plug a reachable VMM and stages
 online-attach claim and is not token-gated. See ADR-053 below for the proposed
 online contract and boundaries.
 
-## Online volume resize / disk attach / NIC attach (ADR-053, target only)
+## Online volume resize / disk attach / NIC attach (ADR-053; O2a volume-resize default-off, disk/NIC design only)
 
-These sequences are **proposed design (not implemented or advertised)**. They
-require the corresponding default-off compatibility token
-(`online-volume-resize`, `online-volume-attach`, `online-nic-attach`) and
-strict desired+observed `Running` admission before journaling; absent token or
-unqualified state fails closed, and no path may stop/restart the VM or fall
-back to stopped/legacy effectors.
+These sequences are the ADR-053 target contract. The O2a online volume-resize
+carrier/stord/runtime path is implemented only behind an internal default-false
+CP/BFF gate; the agent does not advertise `online-volume-resize`, while CP/BFF
+admission requires the owning node's exact durable capability report (additive
+CP migration `0107_node_feature_capabilities.sql`; absent/empty/stale/malformed
+reports fail closed `FEATURE_UNAVAILABLE` before journaling), no UI/CLI control,
+and no live-KVM qualification. Default online requests remain refused. Online disk
+attach and live NIC attach remain **proposed design only (not implemented or
+advertised)**. Production enablement requires the corresponding default-off
+compatibility token (`online-volume-resize`, `online-volume-attach`,
+`online-nic-attach`) and strict desired+observed `Running` admission before
+journaling; absent token or unqualified state fails closed, and no path may
+stop/restart the VM or fall back to stopped/legacy effectors.
 
 1. **Online volume resize.** CP/BFF admits explicit online resize with durable
    `attached_vm_id` + exact `attachment_id`, positive generation, growth-only

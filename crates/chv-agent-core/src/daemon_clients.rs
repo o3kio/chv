@@ -80,6 +80,14 @@ fn check_stord_result(
 /// (spawn/read/write failures, including transient `EAGAIN`/`ENOMEM`), so
 /// treating it as a caller error would terminalise a healthy retry.
 ///
+/// `OUTCOME_UNKNOWN` is the explicit post-side-effect ambiguous class: stord
+/// delivered the request and may already have applied storage/device effects
+/// (for example an online resize whose carrier grew before its commit-claim
+/// write failed). It maps to [`ChvError::OutcomeUnknown`] so the Core runtime
+/// keeps the operation/claim for inspection instead of terminalising it as a
+/// deterministic `INVALID_ARGUMENT`. Because the human summary can originate
+/// from a backend failure, it is sanitized and bounded before inclusion.
+///
 /// Every other unrecognised code fails closed toward a terminal outcome: it
 /// maps to [`ChvError::InvalidArgument`], which the handler acks in-band
 /// `Failed/INVALID_ARGUMENT`. Those codes are deterministic caller errors
@@ -151,6 +159,17 @@ fn map_prepare_result(
         // resolution (multiple matching sessions or a non-regular artifact).
         // Preserve the class so the Core runtime refuses before deleting.
         ErrorCode::CONFLICT => Err(stord_conflict_error(&result.human_summary, volume_id)),
+        // ADR-053 O2a: post-side-effect ambiguous outcome (for example an
+        // online resize whose storage carrier grew before commit-claim
+        // recording failed). Never classify as a terminal caller error; the
+        // runtime must retain the claim for inspection.
+        ErrorCode::OUTCOME_UNKNOWN => Err(ChvError::OutcomeUnknown {
+            operation: format!("stord {operation}"),
+            reason: format!(
+                "stord {operation} for volume {volume_id} returned OUTCOME_UNKNOWN; side effects may have been applied: {}",
+                bounded_stord_diagnostic(&result.human_summary)
+            ),
+        }),
         // stord validates the artifact name (single safe path component)
         // before any backend effect; surface that as a caller error rather
         // than a transport/backend outage.
@@ -176,6 +195,29 @@ fn map_prepare_result(
             reason: format!("unmapped stord code {unmapped}: {}", result.human_summary),
         }),
     }
+}
+
+/// Sanitize and bound a stord in-band human summary for an operator-visible
+/// ambiguous-outcome diagnostic. Control characters cannot corrupt logs/status
+/// metadata and a hostile/large summary cannot grow the error without bound.
+fn bounded_stord_diagnostic(summary: &str) -> String {
+    const MAX_CHARS: usize = 512;
+    let mut rendered = String::new();
+    let mut truncated = false;
+    for (index, ch) in summary.trim().chars().enumerate() {
+        if index >= MAX_CHARS {
+            truncated = true;
+            break;
+        }
+        rendered.push(if ch.is_control() { ' ' } else { ch });
+    }
+    if rendered.trim().is_empty() {
+        return "<empty>".to_string();
+    }
+    if truncated {
+        rendered.push_str("...<truncated>");
+    }
+    rendered
 }
 
 /// Rebuild stord's in-band `NOT_FOUND` as a typed [`ChvError::NotFound`].
@@ -1228,8 +1270,8 @@ impl StordClient {
             volume_kind: request.volume_kind.clone(),
             image_type: request.image_type.clone().unwrap_or_default(),
             attached_vm_id: request.attached_vm_id.clone().unwrap_or_default(),
-            attachment_id: String::new(),
-            online: false,
+            attachment_id: request.attachment_id.clone().unwrap_or_default(),
+            online: request.online,
         };
         let span = tracing::info_span!(
             "resize_volume_scoped",
@@ -2774,6 +2816,7 @@ mod tests {
             (ErrorCode::RESOURCE_EXHAUSTED, "ResourceExhausted"),
             (ErrorCode::INVALID_ARGUMENT, "InvalidArgument"),
             (ErrorCode::NOT_FOUND, "NotFound"),
+            (ErrorCode::OUTCOME_UNKNOWN, "OutcomeUnknown"),
             (ErrorCode::BACKEND_UNAVAILABLE, "BackendUnavailable"),
             (ErrorCode::IO, "BackendUnavailable"),
         ] {
@@ -2787,6 +2830,7 @@ mod tests {
                 ChvError::ResourceExhausted { .. } => "ResourceExhausted",
                 ChvError::InvalidArgument { .. } => "InvalidArgument",
                 ChvError::NotFound { .. } => "NotFound",
+                ChvError::OutcomeUnknown { .. } => "OutcomeUnknown",
                 ChvError::BackendUnavailable { .. } => "BackendUnavailable",
                 other => panic!("stord code {code} mapped to an unexpected variant: {other:?}"),
             };
@@ -2872,6 +2916,59 @@ mod tests {
                 .error_code(),
             ErrorCode::INVALID_ARGUMENT
         );
+    }
+
+    #[test]
+    fn map_prepare_result_outcome_unknown_is_ambiguous_and_bounded() {
+        let summary = format!(
+            "outcome unknown for resize volume operation op-online:{} storage carrier resize was applied\n\u{0007}but recording the committed mutation claim failed: {}",
+            "\u{0000}",
+            "detail ".repeat(400)
+        );
+        let result = chv_stord_api::chv_stord_api::Result {
+            status: "error".to_string(),
+            error_code: ErrorCode::OUTCOME_UNKNOWN.to_string(),
+            human_summary: summary,
+        };
+        let mapped = map_prepare_result(&result, "resize_volume", "vol-online-1")
+            .expect_err("OUTCOME_UNKNOWN is never a success");
+        assert_ne!(
+            mapped.error_code(),
+            ErrorCode::INVALID_ARGUMENT,
+            "post-side-effect ambiguous outcome must not terminalize as INVALID_ARGUMENT"
+        );
+        assert_eq!(mapped.error_code(), ErrorCode::OUTCOME_UNKNOWN);
+        match &mapped {
+            ChvError::OutcomeUnknown { operation, reason } => {
+                assert_eq!(operation, "stord resize_volume");
+                assert!(
+                    reason.contains("vol-online-1"),
+                    "reason must name the affected volume: {reason:?}"
+                );
+                assert!(
+                    reason.contains("OUTCOME_UNKNOWN"),
+                    "reason must preserve the truthful stord code: {reason:?}"
+                );
+                assert!(
+                    reason.contains("...<truncated>"),
+                    "oversized summary must be bounded: {} chars",
+                    reason.chars().count()
+                );
+                assert!(
+                    !reason.chars().any(char::is_control),
+                    "control characters must be sanitized: {reason:?}"
+                );
+                assert!(
+                    reason.chars().count() < 700,
+                    "bounded diagnostic must not grow without bound: {} chars",
+                    reason.chars().count()
+                );
+            }
+            ChvError::InvalidArgument { .. } => {
+                panic!("OUTCOME_UNKNOWN must not map to InvalidArgument: {mapped:?}")
+            }
+            other => panic!("expected OutcomeUnknown, got {other:?}"),
+        }
     }
 
     /// #980 review: `stord_not_found_error` only trusts the summary shape

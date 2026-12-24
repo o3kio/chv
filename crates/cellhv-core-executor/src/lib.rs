@@ -53,6 +53,13 @@ pub enum RuntimeFailure {
     ResizeVmNotStopped,
     /// B3: the attached VM has no explicit observed power-state evidence.
     ResizeVmStateUnobserved,
+    /// ADR-053 O2a: online resize requires the attached VM to be strictly
+    /// Running in both desired and observed state and its VMM reachable.
+    ResizeVmNotRunning,
+    /// ADR-053 O2a: the storage carrier was durably grown but the device
+    /// resize was proven not applied. Same-operation retry may retry only the
+    /// device step; it must never grow storage again or report success.
+    ResizeStorageGrownDevicePending,
     /// E04/#939 snapshot or clone copy capacity exhaustion: the destination
     /// lacks space for the copy (pre-check or a copy-time `ENOSPC`/`EDQUOT`).
     ResourceExhausted,
@@ -168,6 +175,8 @@ impl RuntimeFailure {
             Self::ResizeVmNotFound => "RESIZE_VM_NOT_FOUND",
             Self::ResizeVmNotStopped => "RESIZE_VM_NOT_STOPPED",
             Self::ResizeVmStateUnobserved => "RESIZE_VM_STATE_UNOBSERVED",
+            Self::ResizeVmNotRunning => "RESIZE_VM_NOT_RUNNING",
+            Self::ResizeStorageGrownDevicePending => "RESIZE_STORAGE_GROWN_DEVICE_PENDING",
             Self::ResourceExhausted => "RESOURCE_EXHAUSTED",
             Self::AttachDiskBufferedIo => "ATTACH_DISK_BUFFERED_IO",
             Self::AttachDiskLiveSpecUnresolved => "ATTACH_DISK_LIVE_SPEC_UNRESOLVED",
@@ -214,6 +223,13 @@ impl RuntimeFailure {
             Self::NetworkAttachmentRequiresStoppedVm => serde_json::json!({
                 "code": self.code(),
                 "reason": "stop the VM or wait for live NIC hot-plug",
+            }),
+            Self::ResizeStorageGrownDevicePending => serde_json::json!({
+                "code": self.code(),
+                "reason": "storage carrier was grown to the requested size but the live device resize was proven not applied; retry the same operation to retry only the device step",
+                "partial": true,
+                "storage_grown": true,
+                "device_pending": true,
             }),
             Self::NetworkAttachmentRollbackFailed {
                 original,

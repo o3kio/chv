@@ -322,6 +322,50 @@ pub trait MutationService: Send + Sync {
         .await
     }
 
+    /// `mutate_volume_with_audit` plus the ADR-053 online-resize carrier.
+    ///
+    /// `online`/`attachment_id` are additive and default to `false`/`None`
+    /// for every existing caller. Adapters that do not model online intent
+    /// keep the historical behavior through this default and the control
+    /// plane performs the fail-closed capability/admission checks.
+    async fn mutate_volume_with_online_and_audit(
+        &self,
+        volume_id: String,
+        action: String,
+        force: bool,
+        resize_bytes: Option<u64>,
+        expected_generation: Option<u64>,
+        vm_id: Option<String>,
+        online: bool,
+        attachment_id: Option<String>,
+        requested_by: String,
+        audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVolumeResponse, BffError> {
+        // ADR-053 O2a: an adapter that does not override the online carrier
+        // must fail closed instead of silently dropping online intent or the
+        // attachment binding. Offline requests remain byte-compatible.
+        if online || attachment_id.is_some() {
+            return Err(BffError::ClusterApi {
+                status: 501,
+                code: "FEATURE_UNAVAILABLE".to_string(),
+                message: "online-volume-resize capability is not available through this adapter; \
+                          refusing online volume request"
+                    .to_string(),
+            });
+        }
+        self.mutate_volume_with_audit(
+            volume_id,
+            action,
+            force,
+            resize_bytes,
+            expected_generation,
+            vm_id,
+            requested_by,
+            audit,
+        )
+        .await
+    }
+
     async fn snapshot_volume(
         &self,
         volume_id: String,

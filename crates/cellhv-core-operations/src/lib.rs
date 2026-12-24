@@ -236,6 +236,16 @@ pub enum MutationCommand {
         /// replays stay byte-compatible.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attached_vm_id: Option<VmId>,
+        /// Additive (ADR-053 O2a): explicit online resize intent. Absent/false
+        /// preserves the existing detached/offline-attached canonical request
+        /// and idempotency fingerprint byte-for-byte.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        online: bool,
+        /// Additive (ADR-053 O2a): Cloud Hypervisor disk / stord attachment
+        /// handle for online attached resize. Required non-empty safe id only
+        /// when `online` is true and omitted when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachment_id: Option<String>,
     },
     /// Restore one named snapshot onto a detached standalone volume.
     ///
@@ -723,7 +733,12 @@ const STORE_MIGRATION_REFUSAL_CODES: &[&str] = &[
     "RESIZE_ATTACHMENT_AMBIGUOUS",
     "RESIZE_VM_NOT_FOUND",
     "RESIZE_VM_NOT_STOPPED",
+    "RESIZE_VM_NOT_RUNNING",
+    "RESIZE_ATTACHMENT_ID_REQUIRED",
+    "RESIZE_ATTACHMENT_ID_MISMATCH",
+    "RESIZE_ONLINE_FIELDS_INVALID",
     "RESIZE_VM_STATE_UNOBSERVED",
+    "RESIZE_OPERATION_CONFLICT",
 ];
 
 fn map_migration_store_error(error: cellhv_core_store::StoreError) -> OperationServiceError {
@@ -839,6 +854,20 @@ impl OperationService {
             &fingerprint,
             &request,
         )? {
+            // ADR-053 O2a: a typed partial online resize is retried by the
+            // same operation id only after the carrier/claim are revalidated.
+            // Re-arm it to `accepted` so the executor runs the same journal
+            // row again (the runtime retries just the device step).
+            if replay.operation.kind == cellhv_core_types::OperationKind::ResizeVolume {
+                if let Some(rearmed) = self.store.rearm_partial_resize_operation(
+                    &replay.operation.id,
+                    &submission.idempotency_scope,
+                    &submission.idempotency_key,
+                    &fingerprint,
+                )? {
+                    return Ok(rearmed);
+                }
+            }
             return Ok(replay);
         }
         validate_submission_subject(&submission)?;
@@ -1369,6 +1398,24 @@ impl OperationService {
         Ok(self.store.list_events_after(sequence, limit)?)
     }
 
+    /// Durably append one operation-scoped event (idempotent by event id).
+    pub fn append_operation_event(
+        &mut self,
+        operation_id: &OperationId,
+        event_id: &str,
+        kind: &str,
+        payload: serde_json::Value,
+    ) -> Result<OperationEvent> {
+        Ok(self
+            .store
+            .append_operation_event(operation_id, event_id, kind, payload)?)
+    }
+
+    /// List durable events for one operation in sequence order.
+    pub fn list_operation_events(&self, operation_id: &OperationId) -> Result<Vec<OperationEvent>> {
+        Ok(self.store.list_operation_events(operation_id)?)
+    }
+
     /// Durably claims the next bounded attempt before any external side effect.
     pub(crate) fn claim_attempt(
         &mut self,
@@ -1576,13 +1623,17 @@ impl OperationService {
             if let MutationCommand::ResizeVolume {
                 volume_id,
                 attached_vm_id,
+                attachment_id,
+                online,
                 ..
             } = &submission.command
             {
                 self.store
-                    .validate_volume_resize_attachment(
+                    .validate_volume_resize_attachment_binding(
                         volume_id.as_str(),
                         attached_vm_id.as_ref().map(VmId::as_str),
+                        attachment_id.as_deref(),
+                        *online,
                     )
                     .map_err(map_migration_store_error)?;
             }
@@ -2587,6 +2638,8 @@ fn validate_volume_command(command: &MutationCommand) -> Result<()> {
             owner_id,
             volume_kind,
             attached_vm_id,
+            online,
+            attachment_id,
         } => {
             cellhv_core_types::require_safe_id(volume_id.as_str(), "volume_id")
                 .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
@@ -2653,6 +2706,29 @@ fn validate_volume_command(command: &MutationCommand) -> Result<()> {
             if let Some(vm_id) = attached_vm_id {
                 cellhv_core_types::require_safe_id(vm_id.as_str(), "attached_vm_id")
                     .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+            }
+            match (*online, attachment_id.as_deref()) {
+                (true, Some(attachment_id)) => {
+                    if attached_vm_id.is_none() {
+                        return Err(OperationServiceError::Invalid(
+                            "online resize_volume requires attached_vm_id".to_owned(),
+                        ));
+                    }
+                    cellhv_core_types::require_safe_id(attachment_id, "attachment_id")
+                        .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                }
+                (true, None) => {
+                    return Err(OperationServiceError::Invalid(
+                        "online resize_volume requires a non-empty safe attachment_id".to_owned(),
+                    ));
+                }
+                (false, Some(_)) => {
+                    return Err(OperationServiceError::Invalid(
+                        "attachment_id is only valid with explicit online=true resize intent"
+                            .to_owned(),
+                    ));
+                }
+                (false, None) => {}
             }
             let _ = migratable;
             Ok(())
@@ -6293,6 +6369,8 @@ mod tests {
             owner_id: owner_id.to_owned(),
             volume_kind: volume_kind.to_owned(),
             attached_vm_id: None,
+            online: false,
+            attachment_id: None,
         }
     }
 
@@ -8773,5 +8851,488 @@ mod tests {
 
         authority.shutdown().await.unwrap();
         join.join().await.unwrap();
+    }
+
+    // ---- ADR-053 O2a online resize carrier and acceptance contracts ----
+
+    fn online_resize_command(
+        volume_id: &str,
+        attached_vm_id: Option<&str>,
+        attachment_id: Option<&str>,
+    ) -> MutationCommand {
+        MutationCommand::ResizeVolume {
+            volume_id: VolumeId::new(volume_id).unwrap(),
+            source_generation: version(3),
+            expected_generation: version(3),
+            backend_class: "local".to_owned(),
+            size_bytes: 8192,
+            current_size_bytes: 4096,
+            image_type: Some("raw".to_owned()),
+            migratable: Some(true),
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            owner_id: "u-operator".to_owned(),
+            volume_kind: "data".to_owned(),
+            attached_vm_id: attached_vm_id.map(|vm| VmId::new(vm).unwrap()),
+            online: true,
+            attachment_id: attachment_id.map(str::to_owned),
+        }
+    }
+
+    fn attach_storage_with_id(
+        service: &mut OperationService,
+        vm_id: &VmId,
+        volume_id: &str,
+        attachment_id: &str,
+    ) -> u64 {
+        let expected = service.vm(vm_id).unwrap().resource_version.get();
+        service
+            .submit(submission(
+                MutationCommand::AttachVolume {
+                    vm_id: vm_id.clone(),
+                    attachment: cellhv_core_types::StorageAttachmentRef {
+                        attachment_id: attachment_id.to_owned(),
+                        storage_ref: volume_id.to_owned(),
+                        read_only: false,
+                        size_bytes: None,
+                        seed_from: None,
+                        backend_class: None,
+                        nfs_mount_path: None,
+                        nfs_fsid: None,
+                        image_type: None,
+                        migratable: None,
+                        direct: None,
+                        locator: None,
+                    },
+                },
+                &format!("attach-online-{volume_id}-{attachment_id}"),
+                &format!("attach-online-{volume_id}-{attachment_id}-key"),
+                expected,
+            ))
+            .unwrap();
+        expected + 1
+    }
+
+    /// Create a VM attached to `volume_id` with `attachment_id` and bring it
+    /// to strict desired+observed Running.
+    fn running_online_service(
+        volume_id: &str,
+        attachment_id: &str,
+    ) -> (TempDir, std::path::PathBuf, OperationService, VmId) {
+        let (dir, path, mut service) = service();
+        let vm_id = VmId::new("vm-online").unwrap();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("vm-online"),
+                },
+                "create-online",
+                "create-online-key",
+                1,
+            ))
+            .unwrap();
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Stopped)
+            .unwrap();
+        let after_attach = attach_storage_with_id(&mut service, &vm_id, volume_id, attachment_id);
+        service
+            .submit(submission(
+                MutationCommand::StartVm {
+                    vm_id: vm_id.clone(),
+                },
+                "start-online",
+                "start-online-key",
+                after_attach,
+            ))
+            .unwrap();
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Running)
+            .unwrap();
+        (dir, path, service, vm_id)
+    }
+
+    #[test]
+    fn online_resize_canonical_serialization_byte_compat_and_malformed_fields() {
+        // Offline detached canonical JSON omits both additive online fields
+        // (and attached_vm_id), preserving pre-B3/O2a fingerprints.
+        let offline = resize_volume_command(
+            "vol-bytes",
+            "u-operator",
+            "data",
+            "local",
+            3,
+            2,
+            4096,
+            8192,
+            Some("raw"),
+            Some(true),
+        );
+        let json = serde_json::to_value(&offline).unwrap();
+        assert!(json.get("attached_vm_id").is_none());
+        assert!(json.get("online").is_none());
+        assert!(json.get("attachment_id").is_none());
+        let historical = serde_json::json!({
+            "command": "resize_volume",
+            "volume_id": "vol-bytes",
+            "source_generation": 3,
+            "expected_generation": 2,
+            "backend_class": "local",
+            "size_bytes": 8192,
+            "current_size_bytes": 4096,
+            "image_type": "raw",
+            "migratable": true,
+            "nfs_mount_path": null,
+            "nfs_fsid": null,
+            "owner_id": "u-operator",
+            "volume_kind": "data"
+        });
+        assert_eq!(json, historical, "offline canonical bytes must not drift");
+        let offline_fp = canonical_request_fingerprint(&serde_json::json!({
+            "command": offline,
+            "expected_vm_version": null,
+        }))
+        .unwrap();
+        let historical_fp = canonical_request_fingerprint(&serde_json::json!({
+            "command": historical,
+            "expected_vm_version": null,
+        }))
+        .unwrap();
+        assert_eq!(offline_fp, historical_fp);
+
+        // Online binds online + attached_vm_id + attachment_id in the
+        // canonical request/fingerprint.
+        let online = online_resize_command("vol-bytes", Some("vm-online"), Some("disk-online"));
+        let online_json = serde_json::to_value(&online).unwrap();
+        assert_eq!(online_json["online"], serde_json::json!(true));
+        assert_eq!(
+            online_json["attachment_id"],
+            serde_json::json!("disk-online")
+        );
+        assert_eq!(
+            online_json["attached_vm_id"],
+            serde_json::json!("vm-online")
+        );
+        let online_fp = canonical_request_fingerprint(&serde_json::json!({
+            "command": online,
+            "expected_vm_version": null,
+        }))
+        .unwrap();
+        assert_ne!(online_fp, offline_fp);
+        let different_attachment =
+            online_resize_command("vol-bytes", Some("vm-online"), Some("disk-other"));
+        let different_fp = canonical_request_fingerprint(&serde_json::json!({
+            "command": different_attachment,
+            "expected_vm_version": null,
+        }))
+        .unwrap();
+        assert_ne!(
+            online_fp, different_fp,
+            "attachment identity must bind into the fingerprint"
+        );
+
+        // Malformed types and unknown fields fail strict deserialization.
+        let mut wrong_bool = serde_json::to_value(&online).unwrap();
+        wrong_bool["online"] = serde_json::json!("true");
+        assert!(serde_json::from_value::<MutationCommand>(wrong_bool).is_err());
+        let mut wrong_attachment = serde_json::to_value(&online).unwrap();
+        wrong_attachment["attachment_id"] = serde_json::json!(7);
+        assert!(serde_json::from_value::<MutationCommand>(wrong_attachment).is_err());
+        let mut unknown = serde_json::to_value(&online).unwrap();
+        unknown["online_resize"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<MutationCommand>(unknown).is_err());
+    }
+
+    #[test]
+    fn online_resize_validates_partial_fields_and_locks_volume_and_vm() {
+        let (_dir, _path, mut service, vm_id) = running_online_service("vol-online", "disk-online");
+        let volume_lock = OperationSubject::Volume(VolumeId::new("vol-online").unwrap());
+        let vm_lock = OperationSubject::Vm(vm_id.clone());
+
+        let invalid = [
+            (
+                "missing attachment id",
+                online_resize_command("vol-online", Some("vm-online"), None),
+            ),
+            (
+                "empty attachment id",
+                online_resize_command("vol-online", Some("vm-online"), Some("")),
+            ),
+            (
+                "unsafe attachment id",
+                online_resize_command("vol-online", Some("vm-online"), Some("../disk")),
+            ),
+            (
+                "missing attached vm",
+                online_resize_command("vol-online", None, Some("disk-online")),
+            ),
+            (
+                "offline with attachment id",
+                MutationCommand::ResizeVolume {
+                    volume_id: VolumeId::new("vol-online").unwrap(),
+                    source_generation: version(3),
+                    expected_generation: version(3),
+                    backend_class: "local".to_owned(),
+                    size_bytes: 8192,
+                    current_size_bytes: 4096,
+                    image_type: Some("raw".to_owned()),
+                    migratable: Some(true),
+                    nfs_mount_path: None,
+                    nfs_fsid: None,
+                    owner_id: "u-operator".to_owned(),
+                    volume_kind: "data".to_owned(),
+                    attached_vm_id: Some(vm_id.clone()),
+                    online: false,
+                    attachment_id: Some("disk-online".to_owned()),
+                },
+            ),
+            (
+                "qcow2 online",
+                MutationCommand::ResizeVolume {
+                    volume_id: VolumeId::new("vol-online").unwrap(),
+                    source_generation: version(3),
+                    expected_generation: version(3),
+                    backend_class: "local".to_owned(),
+                    size_bytes: 8192,
+                    current_size_bytes: 4096,
+                    image_type: Some("qcow2".to_owned()),
+                    migratable: Some(true),
+                    nfs_mount_path: None,
+                    nfs_fsid: None,
+                    owner_id: "u-operator".to_owned(),
+                    volume_kind: "data".to_owned(),
+                    attached_vm_id: Some(vm_id.clone()),
+                    online: true,
+                    attachment_id: Some("disk-online".to_owned()),
+                },
+            ),
+            (
+                "shrink online",
+                MutationCommand::ResizeVolume {
+                    volume_id: VolumeId::new("vol-online").unwrap(),
+                    source_generation: version(3),
+                    expected_generation: version(3),
+                    backend_class: "local".to_owned(),
+                    size_bytes: 4096,
+                    current_size_bytes: 4096,
+                    image_type: Some("raw".to_owned()),
+                    migratable: Some(true),
+                    nfs_mount_path: None,
+                    nfs_fsid: None,
+                    owner_id: "u-operator".to_owned(),
+                    volume_kind: "data".to_owned(),
+                    attached_vm_id: Some(vm_id.clone()),
+                    online: true,
+                    attachment_id: Some("disk-online".to_owned()),
+                },
+            ),
+        ];
+        for (index, (label, command)) in invalid.into_iter().enumerate() {
+            let error = service
+                .submit(volume_submission(
+                    command,
+                    &format!("online-invalid-{index}"),
+                    &format!("online-invalid-key-{index}"),
+                ))
+                .expect_err(label);
+            assert!(
+                matches!(error, OperationServiceError::Invalid(_)),
+                "{label}: expected Invalid, got {error:?}"
+            );
+        }
+        assert_eq!(
+            service.vm(&vm_id).unwrap().resource_version,
+            version(3),
+            "refused online submissions must not mutate VM state"
+        );
+
+        let command = online_resize_command("vol-online", Some("vm-online"), Some("disk-online"));
+        assert_eq!(
+            command.lock_subjects(),
+            vec![vm_lock.clone(), volume_lock.clone()],
+            "online resize must lock both the volume and its VM"
+        );
+        let accepted = service
+            .submit(volume_submission(
+                command.clone(),
+                "online-ok",
+                "online-ok-key",
+            ))
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(accepted.operation.subject, volume_lock);
+        let replay = service
+            .submit(volume_submission(
+                command.clone(),
+                "online-ok-replay",
+                "online-ok-key",
+            ))
+            .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(replay.operation.id.as_str(), "online-ok");
+        let entry = service
+            .operation(&OperationId::new("online-ok").unwrap())
+            .unwrap();
+        let envelope = CanonicalRequest::try_from_value(&entry.request)
+            .unwrap()
+            .expect("online resize envelope");
+        assert_eq!(envelope.command, command);
+    }
+
+    #[test]
+    fn online_resize_accept_enforces_durable_attachment_binding_and_running_vm() {
+        let (_dir, _path, mut service, vm_id) = running_online_service("vol-online", "disk-online");
+        let expect_refused = |service: &mut OperationService,
+                              label: &str,
+                              command: MutationCommand,
+                              code: &str| {
+            let error = service
+                .submit(volume_submission(
+                    command,
+                    &format!("online-refuse-{label}"),
+                    &format!("online-refuse-key-{label}"),
+                ))
+                .expect_err(label);
+            assert!(
+                matches!(&error, OperationServiceError::Refused { code: actual, .. } if actual == code),
+                "{label}: expected refused {code}, got {error:?}"
+            );
+        };
+
+        expect_refused(
+            &mut service,
+            "attachment-mismatch",
+            online_resize_command("vol-online", Some("vm-online"), Some("disk-other")),
+            "RESIZE_ATTACHMENT_ID_MISMATCH",
+        );
+        expect_refused(
+            &mut service,
+            "owner-mismatch",
+            online_resize_command("vol-online", Some("vm-other"), Some("disk-online")),
+            "RESIZE_ATTACHED_VM_MISMATCH",
+        );
+        expect_refused(
+            &mut service,
+            "detached",
+            online_resize_command("vol-detached", Some("vm-online"), Some("disk-online")),
+            "RESIZE_ATTACHED_VM_MISMATCH",
+        );
+
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Unknown)
+            .unwrap();
+        expect_refused(
+            &mut service,
+            "unobserved",
+            online_resize_command("vol-online", Some("vm-online"), Some("disk-online")),
+            "RESIZE_VM_STATE_UNOBSERVED",
+        );
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Paused)
+            .unwrap();
+        expect_refused(
+            &mut service,
+            "not-running-observed",
+            online_resize_command("vol-online", Some("vm-online"), Some("disk-online")),
+            "RESIZE_VM_NOT_RUNNING",
+        );
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Running)
+            .unwrap();
+        let version_now = service.vm(&vm_id).unwrap().resource_version.get();
+        service
+            .submit(submission(
+                MutationCommand::PauseVm {
+                    vm_id: vm_id.clone(),
+                },
+                "pause-online",
+                "pause-online-key",
+                version_now,
+            ))
+            .unwrap();
+        expect_refused(
+            &mut service,
+            "not-running-desired",
+            online_resize_command("vol-online", Some("vm-online"), Some("disk-online")),
+            "RESIZE_VM_NOT_RUNNING",
+        );
+    }
+
+    #[test]
+    fn partial_online_resize_submit_rearms_and_refuses_competing_size() {
+        let (_dir, _path, mut service, _vm_id) =
+            running_online_service("vol-online", "disk-online");
+        let command = online_resize_command("vol-online", Some("vm-online"), Some("disk-online"));
+        let accepted = service
+            .submit(volume_submission(
+                command.clone(),
+                "online-partial",
+                "online-partial-key",
+            ))
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        let token = AttemptToken::new("attempt-online-partial").unwrap();
+        service
+            .claim_attempt(&accepted.operation.id, &token)
+            .unwrap();
+        service
+            .finish(
+                &accepted.operation.id,
+                &token,
+                TerminalOutcome::Failed(serde_json::json!({
+                    "code": "RESIZE_STORAGE_GROWN_DEVICE_PENDING",
+                    "message": "storage grown; device resize pending"
+                })),
+            )
+            .unwrap();
+        // Competing different size (whether same-key or new-key) is refused
+        // while the typed partial claim remains unresolved.
+        let mut different = command.clone();
+        if let MutationCommand::ResizeVolume { size_bytes, .. } = &mut different {
+            *size_bytes = 16384;
+        }
+        let same_key_error = service
+            .submit(volume_submission(
+                different.clone(),
+                "online-partial",
+                "online-partial-key",
+            ))
+            .expect_err("same key different size is an idempotency conflict");
+        assert!(matches!(
+            same_key_error,
+            OperationServiceError::Store(StoreError::IdempotencyConflict { .. })
+        ));
+        let new_key_error = service
+            .submit(volume_submission(
+                different,
+                "online-partial-new",
+                "online-partial-new-key",
+            ))
+            .expect_err("new different-size op must be refused");
+        assert!(
+            matches!(
+                &new_key_error,
+                OperationServiceError::Refused { code, .. } if code == "RESIZE_OPERATION_CONFLICT"
+            ),
+            "unexpected conflict error: {new_key_error:?}"
+        );
+
+        // Exact same-operation replay re-arms the existing row preserving
+        // its identity, fingerprint, and durable step events.
+        let rearmed = service
+            .submit(volume_submission(
+                command.clone(),
+                "online-partial-retry",
+                "online-partial-key",
+            ))
+            .unwrap();
+        assert_eq!(rearmed.disposition, Acceptance::Replay);
+        assert_eq!(rearmed.operation.id, accepted.operation.id);
+        assert_eq!(rearmed.operation.status, OperationStatus::Accepted);
+        let entry = service.operation(&accepted.operation.id).unwrap();
+        assert!(entry.error.is_none());
+        let events = service
+            .list_operation_events(&accepted.operation.id)
+            .unwrap();
+        assert!(events.iter().any(|event| event.kind == "operation.rearmed"));
     }
 }

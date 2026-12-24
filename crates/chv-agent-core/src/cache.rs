@@ -2408,6 +2408,9 @@ fn storage_disk_json(storage: &cellhv_core_types::StorageAttachmentRef) -> serde
         "read_only": storage.read_only,
         "size_bytes": storage.size_bytes,
     });
+    // O2a: preserve the durable Core attachment id so online-resize evidence
+    // can prove exact attachment/session identity after projection/rebuild.
+    disk["attachment_id"] = serde_json::Value::String(storage.attachment_id.clone());
     // #379 PR 2 (A7): the per-disk backend class projects back onto the
     // legacy axis — keyed only when present, the same absent-means-local
     // shape the CP's AgentDiskSpec emits — so a core-managed node's

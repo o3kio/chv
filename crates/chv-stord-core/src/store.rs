@@ -1098,6 +1098,41 @@ impl SessionStore {
         })?
     }
 
+    /// Row 16 / ADR-053 O2a: refuse a resize operation while a different
+    /// operation has an uncommitted resize claim for the same volume. A
+    /// pending claim is crash evidence and must be inspected/resolved rather
+    /// than shadowed by a second operation.
+    pub async fn has_other_pending_volume_mutation(
+        &self,
+        operation_id: &str,
+        volume_id: &str,
+        mutation_kind: &str,
+    ) -> Result<bool, ChvError> {
+        let conn = self.conn.clone();
+        let operation_id = operation_id.to_string();
+        let volume_id = volume_id.to_string();
+        let mutation_kind = mutation_kind.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.blocking_lock();
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM volume_mutation_claims \
+                     WHERE volume_id = ?1 AND mutation_kind = ?2 AND state = 'pending' \
+                       AND operation_id != ?3",
+                    params![volume_id, mutation_kind, operation_id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite pending volume mutation lookup failed: {e}"),
+                })?;
+            Ok(count > 0)
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("spawn_blocking panicked: {e}"),
+        })?
+    }
+
     /// Atomically begin an operation-scoped volume mutation.
     ///
     /// A committed row for the same operation/parameters is idempotent success;

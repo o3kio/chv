@@ -37,6 +37,11 @@ pub const VOLUME_RESIZE_AUTHORITY_PREFIX: &str = "volume-resize-authority=";
 pub const VOLUME_COPY_AUTHORITY_PREFIX: &str = "volume-copy-authority=";
 pub const AUTHORITY_MODE_CORE_NATIVE: &str = "core-native";
 
+/// ADR-053 O2a compatibility feature capability token for online volume
+/// resize. Absence from a node's durable capability report is a refusal for
+/// online resize requests; it never permits a legacy fallback.
+pub const ONLINE_VOLUME_RESIZE_CAPABILITY: &str = "online-volume-resize";
+
 /// Parse the copy authority marker from an operation idempotency key.
 /// Returns `None` when the key is unmarked or the marker is malformed.
 pub fn volume_copy_authority_from_key(key: &str) -> Option<&str> {
@@ -1352,6 +1357,97 @@ impl NodeRepository {
         .fetch_optional(&self.pool)
         .await?;
         Ok(reported.flatten().unwrap_or(0) != 0)
+    }
+
+    /// Replace the node's durable compatibility feature capability report.
+    ///
+    /// ADR-053 O2a: `ServiceVersions.feature_capabilities` is persisted
+    /// separately from periodic inventory so a version report can update it
+    /// without touching the inventory row. An empty report deletes any prior
+    /// row, withdrawing stale advertisements; callers must match tokens
+    /// exactly and fail closed when the row/JSON is absent or malformed.
+    pub async fn set_feature_capabilities(
+        &self,
+        node_id: &NodeId,
+        capabilities: &[String],
+        reported_unix_ms: i64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.pool.acquire().await?;
+        self.set_feature_capabilities_on(&mut conn, node_id, capabilities, reported_unix_ms)
+            .await
+    }
+
+    pub(crate) async fn set_feature_capabilities_on(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        node_id: &NodeId,
+        capabilities: &[String],
+        reported_unix_ms: i64,
+    ) -> Result<(), StoreError> {
+        if capabilities.is_empty() {
+            sqlx::query("DELETE FROM node_feature_capabilities WHERE node_id = ?")
+                .bind(node_id.as_str())
+                .execute(&mut *conn)
+                .await?;
+            return Ok(());
+        }
+        let encoded = serde_json::to_string(capabilities).map_err(|error| {
+            StoreError::InvalidConfiguration {
+                reason: format!(
+                    "failed to serialize feature capabilities for node {node_id}: {error}"
+                ),
+            }
+        })?;
+        sqlx::query(
+            r#"
+            INSERT INTO node_feature_capabilities (node_id, capabilities_json, updated_at)
+            VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%SZ', ?3 / 1000.0, 'unixepoch'))
+            ON CONFLICT (node_id) DO UPDATE SET
+                capabilities_json = EXCLUDED.capabilities_json,
+                updated_at = EXCLUDED.updated_at
+            "#,
+        )
+        .bind(node_id.as_str())
+        .bind(encoded)
+        .bind(reported_unix_ms)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Read the node's durable compatibility feature capability report.
+    ///
+    /// Missing rows and malformed/absent stored JSON return an empty list so
+    /// every capability-gated admission fails closed. A node with no
+    /// inventory row or an older agent that never reported capabilities also
+    /// returns empty.
+    pub async fn get_feature_capabilities(
+        &self,
+        node_id: &NodeId,
+    ) -> Result<Vec<String>, StoreError> {
+        let blob = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT capabilities_json FROM node_feature_capabilities WHERE node_id = ?",
+        )
+        .bind(node_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(blob
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default())
+    }
+
+    /// Exact-token membership check over the durable capability report.
+    pub async fn has_feature_capability(
+        &self,
+        node_id: &NodeId,
+        capability: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .get_feature_capabilities(node_id)
+            .await?
+            .iter()
+            .any(|advertised| advertised == capability))
     }
 
     /// The node's last reported storage classes (#379 DP4): parsed from

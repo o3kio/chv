@@ -3878,13 +3878,20 @@ fn stord_session_already_gone(error: &ChvError) -> bool {
 /// hardcoding `ok`, or the control plane ends the operation `Succeeded` while
 /// the copy never happened. The non-ok status is the agent-ack contract's
 /// [`chv_common::ACK_STATUS_FAILED`]; `"error"` is the generic `ChvError`
-/// status and is not part of that vocabulary. `BackendUnavailable` and
-/// `Internal` return `None` and keep today's gRPC status: they are
-/// transport/RPC failures where retrying on the dispatch curve is right and
-/// there is no trustworthy typed refusal to report. Since #981 the only
-/// retryable stord in-band codes (`BACKEND_UNAVAILABLE`/`IO_ERROR`) map to
-/// `BackendUnavailable`; every other unknown in-band code is a terminal
-/// `InvalidArgument` here, not a retry-transport error.
+/// status and is not part of that vocabulary. `BackendUnavailable`,
+/// `OutcomeUnknown`, and `Internal` return `None` and keep a gRPC status:
+/// they are transport/RPC failures or post-side-effect ambiguity where
+/// retrying on the dispatch curve is right and there is no trustworthy typed
+/// refusal to report. Since #981 the only retryable stord in-band codes
+/// (`BACKEND_UNAVAILABLE`/`IO_ERROR`) map to `BackendUnavailable`. The
+/// post-side-effect ambiguous class `OUTCOME_UNKNOWN` maps to
+/// `ChvError::OutcomeUnknown` (current stord emits it for an online resize
+/// Core path that consumes it as `RuntimeFailure::Ambiguous`/
+/// InspectRequired); if shared wrappers such as snapshot/clone receive it
+/// through `map_prepare_result`, returning `None` keeps ambiguity
+/// non-terminal instead of recording a terminal caller refusal. Every other
+/// unknown in-band code maps to a terminal `InvalidArgument` here, not a
+/// retry-transport error.
 fn typed_refusal_meta(
     operation_id: &str,
     observed_generation: String,
@@ -3892,7 +3899,9 @@ fn typed_refusal_meta(
 ) -> Option<proto::ResultMeta> {
     if matches!(
         error,
-        ChvError::BackendUnavailable { .. } | ChvError::Internal { .. }
+        ChvError::BackendUnavailable { .. }
+            | ChvError::OutcomeUnknown { .. }
+            | ChvError::Internal { .. }
     ) {
         return None;
     }
@@ -5089,6 +5098,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             direct: None,
             // A standalone volume create/attach is never a handoff carrier.
             lease_purpose: None,
+            attachment_id: None,
         };
         let open_options_from_spec = disk.locator_options().map_err(Status::invalid_argument)?;
         // #379 DP5: class-dependent locator shaping — an LVM-class open
@@ -5485,6 +5495,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             direct: None,
             // A destroy carrier is never a handoff carrier.
             lease_purpose: None,
+            attachment_id: None,
         };
         let destroy_options = disk.locator_options().map_err(Status::invalid_argument)?;
         // #379 DP5 class-dependent locator shaping, byte-identical to
@@ -6765,6 +6776,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     current_size_bytes: inner.current_size_bytes,
                     new_size_bytes: inner.new_size_bytes,
                     attached_vm_id: inner.attached_vm_id.clone(),
+                    online: inner.online,
+                    attachment_id: inner.attachment_id.clone(),
                 },
             )
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -6784,6 +6797,15 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     receiver_url: String::new(),
                 }),
             }));
+        }
+        // ADR-053 O2a: explicit online intent is Core-managed authority only.
+        // A legacy/absent/NULL authority must fail closed here before touching
+        // the session-first stord resize or legacy `resize_disk` fallback.
+        if inner.online || !inner.attachment_id.is_empty() {
+            return Err(Status::failed_precondition(
+                "online volume resize requires Core-managed authority; refusing to fall back to \
+                 the legacy session-first resize path",
+            ));
         }
         {
             let cache = self.cache.lock().await;
@@ -15586,6 +15608,59 @@ mod tests {
         );
     }
 
+    /// ADR-053 O2a: a post-side-effect `OUTCOME_UNKNOWN` on a shared legacy
+    /// copy wrapper is ambiguous, not a terminal refusal. The handler keeps a
+    /// gRPC status, drops its replay guard so a retry can start, and the
+    /// retry succeeds once stord answers normally (no cached terminal ack).
+    #[tokio::test]
+    async fn legacy_snapshot_outcome_unknown_stays_non_terminal_and_retryable() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+        *opens.prepare_snapshot_refusal.lock().unwrap() = Some((
+            chv_errors::ErrorCode::OUTCOME_UNKNOWN.to_string(),
+            "carrier grew before claim commit".to_string(),
+        ));
+
+        let error = proto::lifecycle_service_server::LifecycleService::snapshot_volume(
+            &server,
+            copy_request(snapshot_request(), true),
+        )
+        .await
+        .expect_err("ambiguous OUTCOME_UNKNOWN must not become a terminal ack");
+        assert_eq!(error.code(), tonic::Code::Internal);
+        assert!(
+            error.message().contains("OUTCOME_UNKNOWN"),
+            "the gRPC status must preserve the ambiguous stord cause: {}",
+            error.message()
+        );
+        assert_eq!(
+            server.legacy_copy_replay.live_len(),
+            0,
+            "the ambiguous attempt must release its live guard for retry"
+        );
+        assert_eq!(
+            server.legacy_copy_replay.completed_len(),
+            0,
+            "ambiguity must not be cached as a terminal refusal"
+        );
+        assert_eq!(snapshot_calls(&opens), 1);
+
+        let retry = proto::lifecycle_service_server::LifecycleService::snapshot_volume(
+            &server,
+            copy_request(snapshot_request(), true),
+        )
+        .await
+        .expect("the retry after ambiguity must be an ack")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(retry.status, chv_common::ACK_STATUS_OK);
+        assert_eq!(
+            snapshot_calls(&opens),
+            2,
+            "the retry must reach stord instead of replaying a terminal refusal"
+        );
+    }
+
     /// #980: the legacy restore/delete handlers must not ack `ok` when stord
     /// refused in-band (same defect class #978 fixed for snapshot/clone). The
     /// mock answers RPC-OK with a typed refusal, so this pins the handler's
@@ -15699,6 +15774,18 @@ mod tests {
         assert!(
             typed_refusal_meta("op-1", "7".to_string(), &transport).is_none(),
             "a transport failure must stay a gRPC status"
+        );
+
+        // OUTCOME_UNKNOWN is post-side-effect ambiguity, not a terminal
+        // caller refusal: keep it a gRPC status so the dispatch remains
+        // non-terminal instead of acking Failed with a definitive code.
+        let ambiguous = ChvError::OutcomeUnknown {
+            operation: "stord prepare_snapshot".to_string(),
+            reason: "side effects may have been applied".to_string(),
+        };
+        assert!(
+            typed_refusal_meta("op-1", "7".to_string(), &ambiguous).is_none(),
+            "post-side-effect ambiguity must not become a terminal ack"
         );
 
         // #981: an unmapped stord code is mapped to a typed InvalidArgument
@@ -16338,11 +16425,15 @@ mod tests {
             owner_id,
             volume_kind,
             attached_vm_id,
+            online,
+            attachment_id,
         } = command
         else {
             panic!("expected ResizeVolume command");
         };
         assert!(attached_vm_id.is_none());
+        assert!(!online);
+        assert!(attachment_id.is_none());
         assert_eq!(volume_id.as_str(), "vol-core-resize-local");
         assert_eq!(source_generation, cellhv_core_types::ResourceVersion::ONE);
         assert_eq!(expected_generation, cellhv_core_types::ResourceVersion::ONE);
@@ -16530,6 +16621,656 @@ mod tests {
         );
         authority.shutdown().await.unwrap();
         join.join().await.unwrap();
+    }
+
+    async fn seed_core_online_resize_authority(
+        authority: &cellhv_core_operations::AuthorityHandle,
+        vm_id_text: &str,
+        volume_id_text: &str,
+        attachment_id: &str,
+    ) {
+        let vm_id = cellhv_core_types::VmId::new(vm_id_text).unwrap();
+        let mut create = cellhv_core_operations::SubmitMutation {
+            operation_id: cellhv_core_types::OperationId::new(format!(
+                "online-seed-create-{vm_id_text}"
+            ))
+            .unwrap(),
+            idempotency_scope: "online-resize-agent-tests".to_owned(),
+            idempotency_key: cellhv_core_types::IdempotencyKey::new(format!(
+                "online-seed-create-{vm_id_text}"
+            ))
+            .unwrap(),
+            expected_vm_version: Some(cellhv_core_types::ResourceVersion::ONE),
+            metadata: cellhv_core_types::OperationRequestMetadata {
+                requested_by: "test-requester".to_owned(),
+                external_operation_id: format!("online-seed-create-ext-{vm_id_text}"),
+                request_unix_ms: 1,
+                legacy_generation: None,
+            },
+            command: cellhv_core_operations::MutationCommand::CreateVm {
+                definition: cellhv_core_types::VmDefinition {
+                    id: vm_id.clone(),
+                    display_name: None,
+                    description: None,
+                    labels: std::collections::BTreeMap::new(),
+                    name: format!("vm-{vm_id_text}"),
+                    boot: cellhv_core_types::BootSpec::new("/kernel").unwrap(),
+                    compute: cellhv_core_types::ComputeSpec::new(2, 1024).unwrap(),
+                    storage: vec![],
+                    networks: vec![],
+                    requested_power_state: cellhv_core_types::RequestedPowerState::Stopped,
+                    observed_power_state: cellhv_core_types::ObservedPowerState::Unknown,
+                    resource_version: cellhv_core_types::ResourceVersion::ONE,
+                    cloud_init_userdata: None,
+                    hypervisor_tuning: None,
+                    vsock: None,
+                },
+            },
+        };
+        create.metadata.legacy_generation = None;
+        assert_eq!(
+            authority.submit(create).await.unwrap().disposition,
+            cellhv_core_operations::Acceptance::Accepted
+        );
+        authority
+            .persist_observed_vm_state(
+                vm_id.clone(),
+                cellhv_core_types::ObservedPowerState::Stopped,
+            )
+            .await
+            .unwrap();
+        let version_now = authority.vm(vm_id.clone()).await.unwrap().resource_version;
+        assert_eq!(
+            authority
+                .submit(cellhv_core_operations::SubmitMutation {
+                    operation_id: cellhv_core_types::OperationId::new(format!(
+                        "online-seed-attach-{vm_id_text}"
+                    ))
+                    .unwrap(),
+                    idempotency_scope: "online-resize-agent-tests".to_owned(),
+                    idempotency_key: cellhv_core_types::IdempotencyKey::new(format!(
+                        "online-seed-attach-{vm_id_text}"
+                    ))
+                    .unwrap(),
+                    expected_vm_version: Some(version_now),
+                    metadata: cellhv_core_types::OperationRequestMetadata {
+                        requested_by: "test-requester".to_owned(),
+                        external_operation_id: format!("online-seed-attach-ext-{vm_id_text}"),
+                        request_unix_ms: 1,
+                        legacy_generation: None,
+                    },
+                    command: cellhv_core_operations::MutationCommand::AttachVolume {
+                        vm_id: vm_id.clone(),
+                        attachment: cellhv_core_types::StorageAttachmentRef {
+                            attachment_id: attachment_id.to_owned(),
+                            storage_ref: volume_id_text.to_owned(),
+                            read_only: false,
+                            size_bytes: None,
+                            seed_from: None,
+                            backend_class: None,
+                            nfs_mount_path: None,
+                            nfs_fsid: None,
+                            image_type: None,
+                            migratable: None,
+                            direct: None,
+                            locator: None,
+                        },
+                    },
+                })
+                .await
+                .unwrap()
+                .disposition,
+            cellhv_core_operations::Acceptance::Accepted
+        );
+        let after_attach = authority.vm(vm_id.clone()).await.unwrap().resource_version;
+        assert_eq!(
+            authority
+                .submit(cellhv_core_operations::SubmitMutation {
+                    operation_id: cellhv_core_types::OperationId::new(format!(
+                        "online-seed-start-{vm_id_text}"
+                    ))
+                    .unwrap(),
+                    idempotency_scope: "online-resize-agent-tests".to_owned(),
+                    idempotency_key: cellhv_core_types::IdempotencyKey::new(format!(
+                        "online-seed-start-{vm_id_text}"
+                    ))
+                    .unwrap(),
+                    expected_vm_version: Some(after_attach),
+                    metadata: cellhv_core_types::OperationRequestMetadata {
+                        requested_by: "test-requester".to_owned(),
+                        external_operation_id: format!("online-seed-start-ext-{vm_id_text}"),
+                        request_unix_ms: 1,
+                        legacy_generation: None,
+                    },
+                    command: cellhv_core_operations::MutationCommand::StartVm {
+                        vm_id: vm_id.clone(),
+                    },
+                })
+                .await
+                .unwrap()
+                .disposition,
+            cellhv_core_operations::Acceptance::Accepted
+        );
+        authority
+            .persist_observed_vm_state(vm_id, cellhv_core_types::ObservedPowerState::Running)
+            .await
+            .unwrap();
+    }
+
+    fn core_online_resize_volume_request(
+        operation_id: &str,
+        volume_id: &str,
+        attached_vm_id: &str,
+        attachment_id: &str,
+    ) -> proto::ResizeVolumeRequest {
+        let mut request = core_resize_volume_request(
+            operation_id,
+            volume_id,
+            8192,
+            4096,
+            1,
+            "local",
+            br#"{"image_type":"raw","migratable":true}"#,
+            "u-operator",
+            "data",
+        );
+        request.attached_vm_id = attached_vm_id.to_string();
+        request.attachment_id = attachment_id.to_string();
+        request.online = true;
+        request
+    }
+
+    #[tokio::test]
+    async fn core_managed_online_resize_accepts_exact_attachment_and_replays() {
+        let (server, authority, _dir, join) = shim_server().await;
+        seed_core_online_resize_authority(&authority, "vm-online", "vol-online", "disk-online")
+            .await;
+        let request = || {
+            core_online_resize_volume_request(
+                "op-online-resize",
+                "vol-online",
+                "vm-online",
+                "disk-online",
+            )
+        };
+        let resp = proto::lifecycle_service_server::LifecycleService::resize_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("qualified online resize must be accepted");
+        let ack = resp.into_inner().result.expect("ack result");
+        assert_eq!(ack.status, chv_common::ACK_STATUS_IN_PROGRESS);
+
+        let operations = authority.operations().await.unwrap();
+        let entries: Vec<_> = operations
+            .iter()
+            .filter(|entry| entry.operation.kind == cellhv_core_types::OperationKind::ResizeVolume)
+            .collect();
+        assert_eq!(entries.len(), 1, "exactly one online resize row journaled");
+        let entry = entries[0];
+        let command: cellhv_core_operations::MutationCommand =
+            serde_json::from_value(entry.request["command"].clone()).expect("command decodes");
+        let cellhv_core_operations::MutationCommand::ResizeVolume {
+            volume_id,
+            attached_vm_id,
+            online,
+            attachment_id,
+            size_bytes,
+            current_size_bytes,
+            ..
+        } = command
+        else {
+            panic!("expected ResizeVolume command");
+        };
+        assert_eq!(volume_id.as_str(), "vol-online");
+        assert_eq!(
+            attached_vm_id.as_ref().map(|vm| vm.as_str()),
+            Some("vm-online")
+        );
+        assert!(online);
+        assert_eq!(attachment_id.as_deref(), Some("disk-online"));
+        assert_eq!(size_bytes, 8192);
+        assert_eq!(current_size_bytes, 4096);
+
+        let observation = observed_operation(
+            observe_core_status(
+                &server,
+                core_status_request(
+                    "op-online-resize",
+                    proto::CoreOperationKind::ResizeVolume,
+                    "vol-online",
+                    1,
+                ),
+            )
+            .await
+            .expect("online resize status readable"),
+        );
+        assert_eq!(
+            observation.state,
+            proto::CoreOperationState::Accepted as i32
+        );
+
+        let replay = proto::lifecycle_service_server::LifecycleService::resize_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("in-progress online replay ack");
+        assert_eq!(
+            replay.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS
+        );
+        let operation_id = entry.operation.id.clone();
+        let token = cellhv_core_operations::AttemptToken::new("online-resize-attempt").unwrap();
+        assert!(matches!(
+            authority
+                .execution_handle()
+                .claim_attempt(operation_id.clone(), token.clone())
+                .await
+                .unwrap(),
+            cellhv_core_operations::ClaimResult::Acquired(_)
+        ));
+        authority
+            .execution_handle()
+            .finish(
+                operation_id.clone(),
+                token,
+                cellhv_core_operations::TerminalOutcome::Succeeded(Some(serde_json::json!({
+                    "capacity_exposed": true,
+                    "guest_grown": false,
+                }))),
+            )
+            .await
+            .unwrap();
+        let replay = proto::lifecycle_service_server::LifecycleService::resize_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("terminal online replay ack");
+        let ack = replay.into_inner().result.unwrap();
+        assert_eq!(ack.status, chv_common::ACK_STATUS_OK);
+
+        let observation = observed_operation(
+            observe_core_status(
+                &server,
+                core_status_request(
+                    "op-online-resize",
+                    proto::CoreOperationKind::ResizeVolume,
+                    "vol-online",
+                    1,
+                ),
+            )
+            .await
+            .expect("succeeded online status readable"),
+        );
+        assert_eq!(
+            observation.state,
+            proto::CoreOperationState::Succeeded as i32
+        );
+
+        let conflict = proto::lifecycle_service_server::LifecycleService::resize_volume(
+            &server,
+            Request::new(core_online_resize_volume_request(
+                "op-online-resize",
+                "vol-online",
+                "vm-online",
+                "disk-other",
+            )),
+        )
+        .await
+        .expect_err("online attachment drift must not replay as success");
+        assert!(matches!(
+            conflict.code(),
+            tonic::Code::AlreadyExists | tonic::Code::InvalidArgument
+        ));
+        assert_eq!(
+            authority
+                .operations()
+                .await
+                .unwrap()
+                .iter()
+                .filter(
+                    |entry| entry.operation.kind == cellhv_core_types::OperationKind::ResizeVolume
+                )
+                .count(),
+            1
+        );
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_managed_online_resize_refuses_malformed_and_unqualified_before_journal() {
+        let (server, authority, _dir, join) = shim_server().await;
+        seed_core_online_resize_authority(&authority, "vm-online", "vol-online", "disk-online")
+            .await;
+        let base = || {
+            core_online_resize_volume_request(
+                "op-online-bad",
+                "vol-online",
+                "vm-online",
+                "disk-online",
+            )
+        };
+        let mut cases: Vec<(&'static str, proto::ResizeVolumeRequest)> = Vec::new();
+        let mut push = |label: &'static str, mutate: fn(&mut proto::ResizeVolumeRequest)| {
+            let mut request = base();
+            mutate(&mut request);
+            cases.push((label, request));
+        };
+        push("online missing attachment_id", |r| r.attachment_id.clear());
+        push("online unsafe attachment_id", |r| {
+            r.attachment_id = "../disk".to_string()
+        });
+        push("online missing attached_vm_id", |r| {
+            r.attached_vm_id.clear()
+        });
+        push("online wrong attachment_id", |r| {
+            r.attachment_id = "disk-other".to_string()
+        });
+        push("online wrong attached_vm_id", |r| {
+            r.attached_vm_id = "vm-other".to_string()
+        });
+        push("offline with attachment_id", |r| {
+            r.online = false;
+        });
+        push("online missing attachment field but offline false", |r| {
+            r.online = false;
+            r.attachment_id.clear();
+            r.attached_vm_id.clear();
+        });
+        push("online declared qcow2", |r| {
+            r.volume_spec_json = br#"{"image_type":"qcow2"}"#.to_vec()
+        });
+        push("online nfs spec", |r| {
+            r.volume_spec_json =
+                br#"{"nfs":{"mount_path":"/mnt/x","fsid":"0x1","image_type":"raw","migratable":true}}"#
+                    .to_vec()
+        });
+
+        for (label, request) in cases {
+            let error = proto::lifecycle_service_server::LifecycleService::resize_volume(
+                &server,
+                Request::new(request),
+            )
+            .await
+            .expect_err(label);
+            assert!(
+                matches!(
+                    error.code(),
+                    tonic::Code::InvalidArgument | tonic::Code::FailedPrecondition
+                ),
+                "{label} must fail closed: {error}"
+            );
+            if label == "online wrong attachment_id" {
+                assert!(
+                    error.message().contains("RESIZE_ATTACHMENT_ID_MISMATCH"),
+                    "{label}: {}",
+                    error.message()
+                );
+            }
+        }
+        assert!(
+            authority
+                .operations()
+                .await
+                .unwrap()
+                .iter()
+                .all(|entry| entry.operation.kind
+                    != cellhv_core_types::OperationKind::ResizeVolume),
+            "refused online requests must journal nothing"
+        );
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_managed_online_resize_partial_rearms_status_and_restart_requires_inspection() {
+        let (server, authority, _dir, join) = shim_server().await;
+        seed_core_online_resize_authority(&authority, "vm-online", "vol-online", "disk-online")
+            .await;
+        let request = || {
+            core_online_resize_volume_request(
+                "op-online-partial",
+                "vol-online",
+                "vm-online",
+                "disk-online",
+            )
+        };
+        proto::lifecycle_service_server::LifecycleService::resize_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("online resize accepted");
+        let operation_id = authority
+            .operations()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.operation.kind == cellhv_core_types::OperationKind::ResizeVolume)
+            .expect("online resize row")
+            .operation
+            .id;
+        let token = cellhv_core_operations::AttemptToken::new("online-partial-attempt").unwrap();
+        assert!(matches!(
+            authority
+                .execution_handle()
+                .claim_attempt(operation_id.clone(), token.clone())
+                .await
+                .unwrap(),
+            cellhv_core_operations::ClaimResult::Acquired(_)
+        ));
+        authority
+            .execution_handle()
+            .finish(
+                operation_id.clone(),
+                token,
+                cellhv_core_operations::TerminalOutcome::Failed(serde_json::json!({
+                    "code": "RESIZE_STORAGE_GROWN_DEVICE_PENDING",
+                    "reason": "storage grown; device resize pending",
+                    "partial": true,
+                    "storage_grown": true,
+                    "device_pending": true,
+                })),
+            )
+            .await
+            .unwrap();
+
+        let partial = observed_operation(
+            observe_core_status(
+                &server,
+                core_status_request(
+                    "op-online-partial",
+                    proto::CoreOperationKind::ResizeVolume,
+                    "vol-online",
+                    1,
+                ),
+            )
+            .await
+            .expect("partial online status readable"),
+        );
+        assert_eq!(partial.state, proto::CoreOperationState::Failed as i32);
+        assert_eq!(partial.error_code, "RESIZE_STORAGE_GROWN_DEVICE_PENDING");
+        assert!(partial.error_message.contains("device resize pending"));
+
+        // Retrying the same operation id re-arms the partial row and preserves
+        // the durable journal identity; it is never a plain success or a new row.
+        let rearmed = proto::lifecycle_service_server::LifecycleService::resize_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("same-op partial retry must rearm");
+        assert_eq!(
+            rearmed.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS
+        );
+        let rows: Vec<_> = authority
+            .operations()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.operation.kind == cellhv_core_types::OperationKind::ResizeVolume)
+            .collect();
+        assert_eq!(rows.len(), 1, "rearm preserves the single resize row");
+        assert_eq!(rows[0].operation.id, operation_id);
+        assert_eq!(
+            rows[0].operation.status,
+            cellhv_core_types::OperationStatus::Accepted
+        );
+        let retry_token =
+            cellhv_core_operations::AttemptToken::new("online-partial-retry-attempt").unwrap();
+        assert!(matches!(
+            authority
+                .execution_handle()
+                .claim_attempt(operation_id.clone(), retry_token.clone())
+                .await
+                .unwrap(),
+            cellhv_core_operations::ClaimResult::Acquired(_)
+        ));
+        authority
+            .execution_handle()
+            .finish(
+                operation_id.clone(),
+                retry_token,
+                cellhv_core_operations::TerminalOutcome::Succeeded(Some(serde_json::json!({
+                    "capacity_exposed": true,
+                    "guest_grown": false,
+                }))),
+            )
+            .await
+            .unwrap();
+        let replay = proto::lifecycle_service_server::LifecycleService::resize_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("retried online replay ack");
+        assert_eq!(
+            replay.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_OK
+        );
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+
+        // Restart classifies an in-flight online resize as InspectRequired and
+        // never schedules an automatic retry.
+        let (server, authority, _dir, join) = shim_server().await;
+        seed_core_online_resize_authority(
+            &authority,
+            "vm-online-restart",
+            "vol-online-restart",
+            "disk-online",
+        )
+        .await;
+        let request = || {
+            core_online_resize_volume_request(
+                "op-online-restart",
+                "vol-online-restart",
+                "vm-online-restart",
+                "disk-online",
+            )
+        };
+        proto::lifecycle_service_server::LifecycleService::resize_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("online resize accepted before restart");
+        let operation_id = authority
+            .operations()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.operation.kind == cellhv_core_types::OperationKind::ResizeVolume)
+            .expect("online resize row before restart")
+            .operation
+            .id;
+        let token = cellhv_core_operations::AttemptToken::new("online-restart-attempt").unwrap();
+        assert!(matches!(
+            authority
+                .execution_handle()
+                .claim_attempt(operation_id.clone(), token.clone())
+                .await
+                .unwrap(),
+            cellhv_core_operations::ClaimResult::Acquired(_)
+        ));
+        authority
+            .execution_handle()
+            .mark_operation_abandoned(operation_id.clone(), "AMBIGUOUS".to_string())
+            .await
+            .unwrap();
+        let interrupted = observed_operation(
+            observe_core_status(
+                &server,
+                core_status_request(
+                    "op-online-restart",
+                    proto::CoreOperationKind::ResizeVolume,
+                    "vol-online-restart",
+                    1,
+                ),
+            )
+            .await
+            .expect("interrupted online status readable"),
+        );
+        assert_eq!(
+            interrupted.state,
+            proto::CoreOperationState::InspectRequired as i32,
+            "restart-interrupted in-flight online resize must require inspection"
+        );
+        assert!(interrupted.recovery_assessment.contains("classification="));
+        let after = authority
+            .operations()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.operation.id == operation_id)
+            .expect("interrupted row retained");
+        assert_eq!(
+            after.operation.status,
+            cellhv_core_types::OperationStatus::Running
+        );
+        assert!(
+            after.recovery_assessment.is_some(),
+            "status read retains the restart interruption marker"
+        );
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_resize_volume_refuses_online_intent_without_core_authority() {
+        let server = test_server();
+        let mut online = core_online_resize_volume_request(
+            "op-legacy-online-refused",
+            "vol-online",
+            "vm-online",
+            "disk-online",
+        );
+        let error = proto::lifecycle_service_server::LifecycleService::resize_volume(
+            &server,
+            Request::new(online.clone()),
+        )
+        .await
+        .expect_err("legacy authority must refuse online resize");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            error.message().contains("Core-managed authority"),
+            "refusal must name the missing Core authority: {}",
+            error.message()
+        );
+
+        online.online = false;
+        let error = proto::lifecycle_service_server::LifecycleService::resize_volume(
+            &server,
+            Request::new(online),
+        )
+        .await
+        .expect_err("legacy authority must refuse attachment_id without online");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
     }
 
     #[allow(clippy::too_many_arguments)] // mirrors the proto restore request fields
@@ -24123,6 +24864,8 @@ mod tests {
                         owner_id: "u-operator".to_owned(),
                         volume_kind: "data".to_owned(),
                         attached_vm_id: None,
+                        online: false,
+                        attachment_id: None,
                     },
                 )
             }

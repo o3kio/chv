@@ -122,7 +122,7 @@ used in the support matrix as a shipped capability.
 | `control-plane-replication` | Node supports the additive passive artifact receiver/ack RPC (ADR-051). | Node cannot be selected as passive peer; status reports `local_only` or refuses configured peer. |
 | `backup` | Backup engine (ADR-036). | Backup routes stay fenced (501). |
 | `backup.nfs`, `backup.s3` | Backup target kinds. | Target refused. |
-| `online-volume-resize` | Core-managed online growth of an attached volume on a running VM (ADR-053, design-only). | Online resize refused (`FEATURE_UNAVAILABLE`); stopped/offline resize behavior unchanged. **Default false; not advertised today.** |
+| `online-volume-resize` | Core-managed online growth of an attached volume on a running VM (ADR-053; O2a carrier/stord/runtime path implemented behind a default-off internal gate, unqualified). | Online resize refused (`FEATURE_UNAVAILABLE`) by default. The agent does not advertise the token; CP/BFF admit online intent only when the internal gate is enabled and the owning node's durable `ServiceVersions.feature_capabilities` report contains the exact token (additive CP migration `0107_node_feature_capabilities.sql`); absent/empty/stale/malformed report fails closed before journaling. No UI/CLI online control exists; stopped/offline resize behavior unchanged. **Default false; not advertised today.** |
 | `online-volume-attach` | Core-managed attachment of an additional disk to a running VM (ADR-053, design-only). | Online disk attach refused; stopped/next-boot attach behavior unchanged. **Default false; not advertised today.** |
 | `online-nic-attach` | Core-managed addition of a NIC to a running VM (ADR-053, design-only). | Live NIC attach refused; stopped-VM attach/detach/replace behavior unchanged. **Default false; not advertised today.** |
 
@@ -303,10 +303,12 @@ Supported matrix row as rendered in docs:
 | 0.5.0 | 0.5.0 | yes | yes | yes | yes | yes | yes |
 | 0.5.0 | 0.4.x | yes | no | no | yes | no | no |
 
-The design-only online tokens `online-volume-resize`,
-`online-volume-attach`, and `online-nic-attach` are **no** in every current
-pair until qualified and advertised; a support table must not render them as
-supported from this design record.
+The online tokens `online-volume-resize`, `online-volume-attach`, and
+`online-nic-attach` are **no** in every current pair until qualified and
+advertised; O2a's default-off internal online volume-resize implementation is
+not advertised by agents and requires an exact durable owning-node capability
+report that fails closed when absent; it changes no support entry, and a
+support table must not render any of them as supported from this design record.
 
 ## 11. Open questions
 

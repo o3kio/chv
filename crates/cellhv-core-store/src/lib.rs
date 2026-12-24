@@ -1088,7 +1088,24 @@ impl CoreStore {
         volume_id: &str,
         attached_vm_id: Option<&str>,
     ) -> Result<()> {
-        validate_volume_resize_attachment_conn(&self.conn, volume_id, attached_vm_id)
+        validate_volume_resize_attachment_conn(&self.conn, volume_id, attached_vm_id, None, false)
+    }
+
+    /// Validate an offline or explicit online resize attachment binding.
+    pub fn validate_volume_resize_attachment_binding(
+        &self,
+        volume_id: &str,
+        attached_vm_id: Option<&str>,
+        attachment_id: Option<&str>,
+        online: bool,
+    ) -> Result<()> {
+        validate_volume_resize_attachment_conn(
+            &self.conn,
+            volume_id,
+            attached_vm_id,
+            attachment_id,
+            online,
+        )
     }
 
     pub fn get_vm(&self, vm_id: &VmId) -> Result<VmDefinition> {
@@ -3048,6 +3065,115 @@ impl CoreStore {
         }))
     }
 
+    /// ADR-053 O2a: same-operation retry for an online `ResizeVolume` that
+    /// terminally recorded the typed partial state
+    /// (`RESIZE_STORAGE_GROWN_DEVICE_PENDING`). Re-arms the exact existing
+    /// operation to `accepted` while preserving its request/fingerprint,
+    /// idempotency mapping, and durable step events. The next claim retries
+    /// the execution; the runtime revalidates the exact stord claim/carrier
+    /// size and retries only the device step.
+    ///
+    /// Returns `Ok(None)` when the operation is not a terminal partial online
+    /// resize (so callers keep ordinary replay semantics); fails closed on
+    /// mapping/fingerprint drift or a competing resize operation.
+    pub fn rearm_partial_resize_operation(
+        &mut self,
+        id: &OperationId,
+        scope: &str,
+        key: &IdempotencyKey,
+        fingerprint: &str,
+    ) -> Result<Option<AcceptedOperation>> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let entry = read_operation_entry(&tx, id.as_str())?;
+        if entry.operation.kind != OperationKind::ResizeVolume
+            || entry.operation.status != OperationStatus::Failed
+            || entry
+                .error
+                .as_ref()
+                .and_then(|error| error.get("code"))
+                .and_then(|code| code.as_str())
+                != Some("RESIZE_STORAGE_GROWN_DEVICE_PENDING")
+        {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let parsed = resize_volume_attachment_request(&entry.request)?;
+        if !parsed.online {
+            return Err(StoreError::InvalidDomain(
+                "RESIZE_ONLINE_FIELDS_INVALID: partial resize rearm requires online=true"
+                    .to_owned(),
+            ));
+        }
+        if entry.operation.volume_id().map(|value| value.as_str())
+            != Some(parsed.volume_id.as_str())
+        {
+            return Err(StoreError::InvalidDomain(
+                "partial resize operation volume subject disagrees with request".to_owned(),
+            ));
+        }
+        let mapping: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT request_fingerprint,operation_id,accepted_resource_version FROM idempotency_keys WHERE scope=?1 AND idempotency_key=?2",
+                params![scope, key.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((stored_fingerprint, mapped_id, accepted_version)) = mapping else {
+            return Err(StoreError::Integrity(format!(
+                "partial resize operation {id} has no idempotency mapping"
+            )));
+        };
+        if mapped_id != id.as_str()
+            || stored_fingerprint != fingerprint
+            || entry.operation.request_fingerprint != fingerprint
+            || canonical_request_fingerprint(&entry.request)? != fingerprint
+        {
+            return Err(StoreError::Integrity(format!(
+                "partial resize operation {id} idempotency mapping/fingerprint disagrees"
+            )));
+        }
+        if has_competing_resize_conflict(&tx, &parsed.volume_id, id.as_str())? {
+            return Err(StoreError::InvalidDomain(format!(
+                "RESIZE_OPERATION_CONFLICT: volume {} already has another active or device-pending resize operation",
+                parsed.volume_id
+            )));
+        }
+        let changed = tx.execute(
+            "UPDATE operations SET status='accepted',result_json=NULL,error_json=NULL,retry_count=0,active_attempt_token=NULL,completed_attempt_token=NULL,completed_at=NULL WHERE operation_id=?1 AND status='failed' AND error_json IS NOT NULL AND completed_at IS NOT NULL",
+            [id.as_str()],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Conflict {
+                kind: "operation",
+                id: id.to_string(),
+            });
+        }
+        let rearm_event_id =
+            next_labeled_event_id(&tx, id.as_str(), "operation.rearmed", "rearmed")?;
+        tx.execute(
+            "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,'operation.rearmed',?4)",
+            params![
+                rearm_event_id,
+                id.as_str(),
+                entry.operation.vm_id().map(VmId::as_str),
+                canonical_json(&serde_json::json!({
+                    "code": "RESIZE_STORAGE_GROWN_DEVICE_PENDING",
+                    "operation_id": id.as_str(),
+                }))?,
+            ],
+        )?;
+        let operation = read_operation(&tx, id.as_str())?;
+        let accepted_resource_version = resource_version(accepted_version)?;
+        tx.commit()?;
+        Ok(Some(AcceptedOperation {
+            disposition: Acceptance::Replay,
+            operation,
+            accepted_resource_version,
+        }))
+    }
+
     pub fn operation(&self, id: &OperationId) -> Result<Operation> {
         read_operation(&self.conn, id.as_str())
     }
@@ -3711,9 +3837,10 @@ impl CoreStore {
                 id: id.to_string(),
             });
         }
+        let terminal_event_id = next_terminal_event_id(&tx, id.as_str())?;
         tx.execute(
             "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,?4,?5)",
-            params![format!("{}:terminal", id.as_str()), id.as_str(), operation.vm_id().map(VmId::as_str), format!("operation.{}", operation_status_text(status)), canonical_json(&serde_json::json!({"status":operation_status_text(status)}))?],
+            params![terminal_event_id, id.as_str(), operation.vm_id().map(VmId::as_str), format!("operation.{}", operation_status_text(status)), canonical_json(&serde_json::json!({"status":operation_status_text(status)}))?],
         )?;
         let entry = read_operation_entry(&tx, id.as_str())?;
         tx.commit()?;
@@ -3754,6 +3881,173 @@ impl CoreStore {
             |row| row.get(0),
         )?;
         Ok(exists)
+    }
+
+    /// Append one operation-scoped durable event using the existing `events`
+    /// table. `event_id` is a deterministic idempotency key: replaying the
+    /// same `(operation, event_id, kind, payload)` returns the existing
+    /// event, while conflicting reuse fails closed with `Integrity`.
+    pub fn append_operation_event(
+        &mut self,
+        operation_id: &OperationId,
+        event_id: &str,
+        kind: &str,
+        payload: serde_json::Value,
+    ) -> Result<OperationEvent> {
+        let event_id = cellhv_core_types::EventId::new(event_id)
+            .map_err(|error| StoreError::InvalidDomain(error.to_string()))?;
+        if event_id.as_str().len() > 256
+            || !event_id
+                .as_str()
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'/' | b'\\'))
+        {
+            return Err(StoreError::InvalidDomain(
+                "event_id must be bounded printable ASCII without path separators".to_owned(),
+            ));
+        }
+        if kind.trim().is_empty() {
+            return Err(StoreError::InvalidDomain(
+                "event kind must not be empty".to_owned(),
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let vm_id: Option<String> = tx
+            .query_row(
+                "SELECT vm_id FROM operations WHERE operation_id=?1",
+                [operation_id.as_str()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound {
+                kind: "operation",
+                id: operation_id.to_string(),
+            })?;
+        if let Some((existing_seq, existing_operation, existing_vm, existing_kind, existing_payload)) =
+            tx.query_row(
+                "SELECT sequence,operation_id,vm_id,kind,payload_json FROM events WHERE event_id=?1",
+                [event_id.as_str()],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()?
+        {
+            let existing_payload: serde_json::Value = serde_json::from_str(&existing_payload)?;
+            if existing_operation.as_deref() != Some(operation_id.as_str())
+                || existing_vm != vm_id
+                || existing_kind != kind
+                || existing_payload != payload
+            {
+                return Err(StoreError::Integrity(format!(
+                    "event {event_id} already exists with different operation/kind/payload"
+                )));
+            }
+            let event = OperationEvent {
+                id: event_id,
+                sequence: u64::try_from(existing_seq).map_err(|_| {
+                    StoreError::Integrity(format!("invalid event sequence {existing_seq}"))
+                })?,
+                operation_id: Some(operation_id.clone()),
+                vm_id: vm_id
+                    .map(VmId::new)
+                    .transpose()
+                    .map_err(|error| StoreError::InvalidDomain(error.to_string()))?,
+                kind: existing_kind,
+                payload: existing_payload,
+            };
+            event
+                .validate()
+                .map_err(|error| StoreError::InvalidDomain(error.to_string()))?;
+            tx.commit()?;
+            return Ok(event);
+        }
+        let sequence: i64 = tx.query_row(
+            "SELECT coalesce(max(sequence),0)+1 FROM events",
+            [],
+            |row| row.get(0),
+        )?;
+        let payload_json = serde_json::to_string(&payload)?;
+        let event = OperationEvent {
+            id: event_id,
+            sequence: u64::try_from(sequence)
+                .map_err(|_| StoreError::Integrity(format!("invalid event sequence {sequence}")))?,
+            operation_id: Some(operation_id.clone()),
+            vm_id: vm_id
+                .clone()
+                .map(VmId::new)
+                .transpose()
+                .map_err(|error| StoreError::InvalidDomain(error.to_string()))?,
+            kind: kind.to_owned(),
+            payload,
+        };
+        event
+            .validate()
+            .map_err(|error| StoreError::InvalidDomain(error.to_string()))?;
+        tx.execute(
+            "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![
+                event.id.as_str(),
+                sequence,
+                operation_id.as_str(),
+                vm_id,
+                kind,
+                payload_json,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(event)
+    }
+
+    /// List durable events for one operation in sequence order.
+    pub fn list_operation_events(&self, operation_id: &OperationId) -> Result<Vec<OperationEvent>> {
+        let mut statement = self.conn.prepare(
+            "SELECT event_id,sequence,operation_id,vm_id,kind,payload_json FROM events WHERE operation_id=?1 ORDER BY sequence",
+        )?;
+        let rows = statement.query_map([operation_id.as_str()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut events = Vec::new();
+        for row in rows {
+            let (id, sequence, operation_id, vm_id, kind, payload) = row?;
+            let event = OperationEvent {
+                id: cellhv_core_types::EventId::new(id)
+                    .map_err(|error| StoreError::InvalidDomain(error.to_string()))?,
+                sequence: u64::try_from(sequence).map_err(|_| {
+                    StoreError::Integrity(format!("invalid event sequence {sequence}"))
+                })?,
+                operation_id: operation_id
+                    .map(OperationId::new)
+                    .transpose()
+                    .map_err(|error| StoreError::InvalidDomain(error.to_string()))?,
+                vm_id: vm_id
+                    .map(VmId::new)
+                    .transpose()
+                    .map_err(|error| StoreError::InvalidDomain(error.to_string()))?,
+                kind,
+                payload: serde_json::from_str(&payload)?,
+            };
+            event
+                .validate()
+                .map_err(|error| StoreError::InvalidDomain(error.to_string()))?;
+            events.push(event);
+        }
+        Ok(events)
     }
 
     pub fn list_events_after(
@@ -3853,9 +4147,10 @@ impl CoreStore {
                 id: id.to_string(),
             });
         }
+        let running_event_id = next_running_event_id(&tx, id.as_str())?;
         tx.execute(
             "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,'operation.running',?4)",
-            params![format!("{}:running:{attempt}", id.as_str()), id.as_str(), current.vm_id().map(VmId::as_str), canonical_json(&serde_json::json!({"attempt":attempt}))?],
+            params![running_event_id, id.as_str(), current.vm_id().map(VmId::as_str), canonical_json(&serde_json::json!({"attempt":attempt}))?],
         )?;
         // #368 C1 claim-time fence: a CreateVm operation must never execute
         // against a tombstoned (or missing) VM row. A concurrent DeleteVm
@@ -3894,9 +4189,10 @@ impl CoreStore {
                             id: id.to_string(),
                         });
                     }
+                    let terminal_event_id = next_terminal_event_id(&tx, id.as_str())?;
                     tx.execute(
                         "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,?4,?5)",
-                        params![format!("{}:terminal", id.as_str()), id.as_str(), current.vm_id().map(VmId::as_str), "operation.failed", canonical_json(&serde_json::json!({"status":"failed"}))?],
+                        params![terminal_event_id, id.as_str(), current.vm_id().map(VmId::as_str), "operation.failed", canonical_json(&serde_json::json!({"status":"failed"}))?],
                     )?;
                     let entry = read_operation_entry(&tx, id.as_str())?;
                     tx.commit()?;
@@ -3945,9 +4241,71 @@ impl CoreStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut effective_status = status;
+        let mut effective_error = error;
+        if matches!(
+            status,
+            OperationStatus::Failed | OperationStatus::Unsupported
+        ) {
+            let entry = read_operation_entry(&tx, id.as_str())?;
+            let online_resize = entry.operation.kind == OperationKind::ResizeVolume
+                && resize_volume_attachment_request(&entry.request)
+                    .map(|parsed| parsed.online)
+                    .unwrap_or(false);
+            if online_resize {
+                let storage_grown: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE operation_id=?1 AND kind='resize.storage_grown')",
+                    [id.as_str()],
+                    |row| row.get(0),
+                )?;
+                let device_resized: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE operation_id=?1 AND kind='resize.device_resized')",
+                    [id.as_str()],
+                    |row| row.get(0),
+                )?;
+                if storage_grown && !device_resized {
+                    let original_error = effective_error
+                        .as_deref()
+                        .map(|raw| {
+                            serde_json::from_str::<serde_json::Value>(raw)
+                                .unwrap_or_else(|_| serde_json::Value::String(raw.to_owned()))
+                        })
+                        .unwrap_or(serde_json::Value::Null);
+                    let cause_code = original_error
+                        .get("code")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned);
+                    if cause_code.as_deref() != Some("RESIZE_STORAGE_GROWN_DEVICE_PENDING") {
+                        let reason = match cause_code.as_deref() {
+                            Some(code) => format!(
+                                "storage carrier was grown to the requested size but the live device resize is pending after {code}; retry the same operation to retry only the device step"
+                            ),
+                            None => "storage carrier was grown to the requested size but the live device resize is pending; retry the same operation to retry only the device step".to_owned(),
+                        };
+                        let mut rewritten = serde_json::json!({
+                            "code": "RESIZE_STORAGE_GROWN_DEVICE_PENDING",
+                            "reason": reason,
+                            "partial": true,
+                            "storage_grown": true,
+                            "device_pending": true,
+                            "cause": original_error,
+                        });
+                        if let Some(code) = cause_code {
+                            rewritten["cause_code"] = serde_json::Value::String(code);
+                        }
+                        effective_status = OperationStatus::Failed;
+                        effective_error = Some(canonical_json(&rewritten)?);
+                    } else {
+                        // Partial resize is terminal `Failed` by contract even
+                        // if the caller reported it as Unsupported.
+                        effective_status = OperationStatus::Failed;
+                    }
+                }
+            }
+        }
         let changed = tx.execute(
             "UPDATE operations SET status=?1,result_json=?2,error_json=?3,completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),active_attempt_token=NULL,completed_attempt_token=?5 WHERE operation_id=?4 AND status='running' AND active_attempt_token=?5 AND completed_attempt_token IS NULL",
-            params![operation_status_text(status), result, error, id.as_str(), attempt_token],
+            params![operation_status_text(effective_status), result, effective_error, id.as_str(), attempt_token],
         )?;
         if changed != 1 {
             let existing = read_operation_entry(&tx, id.as_str())?;
@@ -3957,9 +4315,9 @@ impl CoreStore {
                 |row| row.get(0),
             )?;
             let exact_replay = completed_token.as_deref() == Some(attempt_token)
-                && existing.operation.status == status
+                && existing.operation.status == effective_status
                 && existing.result.as_ref().map(canonical_json).transpose()? == result
-                && existing.error.as_ref().map(canonical_json).transpose()? == error;
+                && existing.error.as_ref().map(canonical_json).transpose()? == effective_error;
             if exact_replay {
                 tx.commit()?;
                 return Ok(CompletedOperation {
@@ -3973,9 +4331,10 @@ impl CoreStore {
             });
         }
         let operation = read_operation(&tx, id.as_str())?;
+        let terminal_event_id = next_terminal_event_id(&tx, id.as_str())?;
         tx.execute(
             "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,?4,?5)",
-            params![format!("{}:terminal", id.as_str()), id.as_str(), operation.vm_id().map(VmId::as_str), format!("operation.{}", operation_status_text(status)), canonical_json(&serde_json::json!({"status":operation_status_text(status)}))?],
+            params![terminal_event_id, id.as_str(), operation.vm_id().map(VmId::as_str), format!("operation.{}", operation_status_text(effective_status)), canonical_json(&serde_json::json!({"status":operation_status_text(effective_status)}))?],
         )?;
         let entry = read_operation_entry(&tx, id.as_str())?;
         tx.commit()?;
@@ -5806,36 +6165,186 @@ fn read_update_vm_effect(
     Ok(Some(effect))
 }
 
+/// ADR-053 O2a: refuse a new resize while any other resize operation for the
+/// same volume is non-terminal or is a terminal typed partial waiting for
+/// same-operation retry/operator resolution. This applies to offline and
+/// online resize requests alike so a different-size operation cannot shadow
+/// an unresolved or device-pending online resize.
+fn has_competing_resize_conflict(
+    conn: &Connection,
+    volume_id: &str,
+    exclude_operation_id: &str,
+) -> Result<bool> {
+    let mut statement = conn.prepare(
+        "SELECT operation_id,status,error_json FROM operations WHERE volume_id=?1 AND kind='resize_volume' AND operation_id<>?2 ORDER BY operation_id",
+    )?;
+    let rows = statement.query_map(params![volume_id, exclude_operation_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (_id, status, error_json) = row?;
+        if status == "accepted" || status == "running" {
+            return Ok(true);
+        }
+        if status == "failed" {
+            if let Some(error_json) = error_json {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&error_json) {
+                    if value.get("code").and_then(|code| code.as_str())
+                        == Some("RESIZE_STORAGE_GROWN_DEVICE_PENDING")
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Count-based unique event-id helper for per-attempt running events. A
+/// same-operation retry (ADR-053 O2a partial retry) re-arms the operation to
+/// `accepted` and claims it again, so attempt ordinal alone can collide.
+fn next_running_event_id(conn: &Connection, operation_id: &str) -> Result<String> {
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM events WHERE operation_id=?1 AND kind='operation.running'",
+        [operation_id],
+        |row| row.get(0),
+    )?;
+    Ok(format!(
+        "{operation_id}:running:{}",
+        count.saturating_add(1)
+    ))
+}
+
+/// Count-based unique terminal event id. Pre-existing rows used
+/// `{operation_id}:terminal`; the first terminal event keeps that exact id
+/// and subsequent terminal events after a same-operation re-arm are suffixed
+/// with `:2`, `:3`, ...
+fn next_terminal_event_id(conn: &Connection, operation_id: &str) -> Result<String> {
+    let legacy = format!("{operation_id}:terminal");
+    let prefix = format!("{legacy}:");
+    let legacy_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE event_id=?1)",
+        [&legacy],
+        |row| row.get(0),
+    )?;
+    let prefixed: i64 = conn.query_row(
+        "SELECT count(*) FROM events WHERE operation_id=?1 AND substr(event_id,1,?2)=?3",
+        params![
+            operation_id,
+            i64::try_from(prefix.len()).unwrap_or(i64::MAX),
+            prefix
+        ],
+        |row| row.get(0),
+    )?;
+    let count = i64::from(legacy_exists).saturating_add(prefixed);
+    if count == 0 {
+        Ok(legacy)
+    } else {
+        Ok(format!("{legacy}:{}", count.saturating_add(1)))
+    }
+}
+
+fn next_labeled_event_id(
+    conn: &Connection,
+    operation_id: &str,
+    kind: &str,
+    label: &str,
+) -> Result<String> {
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM events WHERE operation_id=?1 AND kind=?2",
+        params![operation_id, kind],
+        |row| row.get(0),
+    )?;
+    Ok(format!(
+        "{operation_id}:{label}:{}",
+        count.saturating_add(1)
+    ))
+}
+
 fn validate_volume_resize_attachment_conn(
     conn: &Connection,
     volume_id: &str,
     attached_vm_id: Option<&str>,
+    attachment_id: Option<&str>,
+    online: bool,
 ) -> Result<()> {
+    if !online {
+        if attachment_id.is_some() {
+            return Err(StoreError::InvalidDomain(
+                "RESIZE_ONLINE_FIELDS_INVALID: attachment_id is only valid with online=true"
+                    .to_owned(),
+            ));
+        }
+    } else {
+        if attached_vm_id.is_none() {
+            return Err(StoreError::InvalidDomain(
+                "RESIZE_ATTACHED_VM_REQUIRED: online resize requires attached_vm_id".to_owned(),
+            ));
+        }
+        match attachment_id {
+            None | Some("") => {
+                return Err(StoreError::InvalidDomain(
+                    "RESIZE_ATTACHMENT_ID_REQUIRED: online resize requires a non-empty attachment_id"
+                        .to_owned(),
+                ));
+            }
+            Some(value) => {
+                cellhv_core_types::require_safe_id(value, "attachment_id")
+                    .map_err(|error| StoreError::InvalidDomain(error.to_string()))?;
+            }
+        }
+    }
     let mut statement = conn.prepare(
-        "SELECT vm_id FROM attachments WHERE kind='storage' AND provider_ref=?1 ORDER BY vm_id",
+        "SELECT vm_id, attachment_id FROM attachments WHERE kind='storage' AND provider_ref=?1 ORDER BY vm_id, attachment_id",
     )?;
     let owners = statement
-        .query_map([volume_id], |row| row.get::<_, String>(0))?
+        .query_map([volume_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     if owners.len() > 1 {
         return Err(StoreError::InvalidDomain(format!(
             "RESIZE_ATTACHMENT_AMBIGUOUS: volume {volume_id} has multiple durable storage attachment owners: {}",
-            owners.join(", ")
+            owners
+                .iter()
+                .map(|(vm, _)| vm.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         )));
     }
     match (owners.first(), attached_vm_id) {
-        (None, None) => Ok(()),
+        (None, None) => {
+            if online {
+                return Err(StoreError::InvalidDomain(format!(
+                    "RESIZE_ATTACHED_VM_MISMATCH: online resize requires volume {volume_id} to be attached"
+                )));
+            }
+            Ok(())
+        }
         (None, Some(vm_id)) => Err(StoreError::InvalidDomain(format!(
             "RESIZE_ATTACHED_VM_MISMATCH: volume {volume_id} has no durable storage attachment but resize supplied attached_vm_id '{vm_id}'"
         ))),
         (Some(_), None) => Err(StoreError::InvalidDomain(format!(
             "RESIZE_ATTACHED_VM_REQUIRED: volume {volume_id} is durably attached; an attached resize must carry the durable attached_vm_id"
         ))),
-        (Some(owner), Some(vm_id)) => {
+        (Some((owner, durable_attachment_id)), Some(vm_id)) => {
             if owner != vm_id {
                 return Err(StoreError::InvalidDomain(format!(
                     "RESIZE_ATTACHED_VM_MISMATCH: volume {volume_id} is attached to VM '{owner}', not supplied VM '{vm_id}'"
                 )));
+            }
+            if online {
+                let supplied = attachment_id.unwrap_or_default();
+                if durable_attachment_id != supplied {
+                    return Err(StoreError::InvalidDomain(format!(
+                        "RESIZE_ATTACHMENT_ID_MISMATCH: volume {volume_id} on VM '{vm_id}' is attached with attachment_id '{durable_attachment_id}', not supplied '{supplied}'"
+                    )));
+                }
             }
             let power: Option<(String, String, Option<String>)> = conn
                 .query_row(
@@ -5853,6 +6362,24 @@ fn validate_volume_resize_attachment_conn(
                 return Err(StoreError::InvalidDomain(format!(
                     "RESIZE_VM_NOT_FOUND: volume {volume_id} is attached to deleted VM '{vm_id}'"
                 )));
+            }
+            if online {
+                if requested != "running" {
+                    return Err(StoreError::InvalidDomain(format!(
+                        "RESIZE_VM_NOT_RUNNING: volume {volume_id} attached VM '{vm_id}' desired_power_state is '{requested}', not 'running'"
+                    )));
+                }
+                if observed == "unknown" {
+                    return Err(StoreError::InvalidDomain(format!(
+                        "RESIZE_VM_STATE_UNOBSERVED: volume {volume_id} attached VM '{vm_id}' has no observed power state"
+                    )));
+                }
+                if observed != "running" {
+                    return Err(StoreError::InvalidDomain(format!(
+                        "RESIZE_VM_NOT_RUNNING: volume {volume_id} attached VM '{vm_id}' observed_power_state is '{observed}', not 'running'"
+                    )));
+                }
+                return Ok(());
             }
             if requested != "stopped" {
                 return Err(StoreError::InvalidDomain(format!(
@@ -5874,9 +6401,16 @@ fn validate_volume_resize_attachment_conn(
     }
 }
 
+struct ResizeVolumeAttachmentRequest {
+    volume_id: String,
+    attached_vm_id: Option<String>,
+    attachment_id: Option<String>,
+    online: bool,
+}
+
 fn resize_volume_attachment_request(
     request: &serde_json::Value,
-) -> Result<(String, Option<String>)> {
+) -> Result<ResizeVolumeAttachmentRequest> {
     let command = request
         .get("command")
         .and_then(serde_json::Value::as_object)
@@ -5906,7 +6440,54 @@ fn resize_volume_attachment_request(
         cellhv_core_types::require_safe_id(vm_id, "attached_vm_id")
             .map_err(|error| StoreError::InvalidDomain(error.to_string()))?;
     }
-    Ok((volume_id, attached_vm_id))
+    let online = match command.get("online") {
+        None => false,
+        Some(serde_json::Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(StoreError::InvalidDomain(
+                "RESIZE_ONLINE_FIELDS_INVALID: resize request online must be a boolean".to_owned(),
+            ))
+        }
+    };
+    let attachment_id = match command.get("attachment_id") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(value)) => Some(value.clone()),
+        Some(_) => {
+            return Err(StoreError::InvalidDomain(
+                "RESIZE_ONLINE_FIELDS_INVALID: resize request attachment_id must be a string"
+                    .to_owned(),
+            ))
+        }
+    };
+    match (online, attachment_id.as_deref()) {
+        (true, None) | (true, Some("")) => {
+            return Err(StoreError::InvalidDomain(
+                "RESIZE_ATTACHMENT_ID_REQUIRED: online resize requires a non-empty attachment_id"
+                    .to_owned(),
+            ))
+        }
+        (true, Some(value)) => {
+            cellhv_core_types::require_safe_id(value, "attachment_id")
+                .map_err(|error| StoreError::InvalidDomain(error.to_string()))?;
+            if attached_vm_id.is_none() {
+                return Err(StoreError::InvalidDomain(
+                    "RESIZE_ATTACHED_VM_REQUIRED: online resize requires attached_vm_id".to_owned(),
+                ));
+            }
+        }
+        (false, Some(_)) => {
+            return Err(StoreError::InvalidDomain(
+                "RESIZE_ONLINE_FIELDS_INVALID: attachment_id requires online=true".to_owned(),
+            ))
+        }
+        (false, None) => {}
+    }
+    Ok(ResizeVolumeAttachmentRequest {
+        volume_id,
+        attached_vm_id,
+        attachment_id,
+        online,
+    })
 }
 
 fn persist_accepted_desired_state(
@@ -6003,18 +6584,32 @@ fn persist_accepted_desired_state(
                         ));
                     }
                     if operation.kind == OperationKind::ResizeVolume {
-                        let (volume_id, attached_vm_id) =
-                            resize_volume_attachment_request(request.request)?;
-                        if operation.volume_id().map(|id| id.as_str()) != Some(volume_id.as_str()) {
+                        let parsed = resize_volume_attachment_request(request.request)?;
+                        if operation.volume_id().map(|id| id.as_str())
+                            != Some(parsed.volume_id.as_str())
+                        {
                             return Err(StoreError::InvalidDomain(format!(
-                                "resize command volume_id '{volume_id}' disagrees with operation subject volume"
+                                "resize command volume_id '{}' disagrees with operation subject volume",
+                                parsed.volume_id
                             )));
                         }
                         validate_volume_resize_attachment_conn(
                             conn,
-                            &volume_id,
-                            attached_vm_id.as_deref(),
+                            &parsed.volume_id,
+                            parsed.attached_vm_id.as_deref(),
+                            parsed.attachment_id.as_deref(),
+                            parsed.online,
                         )?;
+                        if has_competing_resize_conflict(
+                            conn,
+                            &parsed.volume_id,
+                            operation.id.as_str(),
+                        )? {
+                            return Err(StoreError::InvalidDomain(format!(
+                                "RESIZE_OPERATION_CONFLICT: volume {} already has a non-terminal or device-pending resize operation",
+                                parsed.volume_id
+                            )));
+                        }
                     }
                     // The idempotency ledger requires a positive version on
                     // replay. Volume operations carry their generation inside
@@ -19120,6 +19715,1164 @@ mod tests {
         assert_eq!(
             unchanged.refusal_code.as_deref(),
             Some("MIGRATION_CUTOVER_UNKNOWN")
+        );
+    }
+
+    // ---- ADR-053 O2a online volume resize store contracts ---------------
+
+    fn online_resize_request(
+        volume_id: &str,
+        online: bool,
+        attached_vm_id: Option<&str>,
+        attachment_id: Option<&str>,
+    ) -> serde_json::Value {
+        let mut command = serde_json::json!({
+            "command": "resize_volume",
+            "volume_id": volume_id,
+            "source_generation": 3,
+            "expected_generation": 3,
+            "backend_class": "local",
+            "size_bytes": 8192,
+            "current_size_bytes": 4096,
+            "image_type": "raw",
+            "migratable": true,
+            "nfs_mount_path": null,
+            "nfs_fsid": null,
+            "owner_id": "u-operator",
+            "volume_kind": "data"
+        });
+        if let Some(vm_id) = attached_vm_id {
+            command["attached_vm_id"] = serde_json::json!(vm_id);
+        }
+        if online {
+            command["online"] = serde_json::json!(true);
+        }
+        if let Some(attachment_id) = attachment_id {
+            command["attachment_id"] = serde_json::json!(attachment_id);
+        }
+        serde_json::json!({"command": command, "expected_vm_version": null})
+    }
+
+    fn seed_online_resize_vm(store: &mut CoreStore) {
+        let mut definition = vm("vm-online", 1);
+        definition.requested_power_state = RequestedPowerState::Running;
+        definition.observed_power_state = ObservedPowerState::Running;
+        definition.storage = vec![StorageAttachmentRef {
+            attachment_id: "disk-online".to_owned(),
+            storage_ref: "vol-online".to_owned(),
+            read_only: false,
+            size_bytes: None,
+            seed_from: None,
+            backend_class: None,
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: None,
+            migratable: None,
+            direct: None,
+            locator: None,
+        }];
+        definition.networks.clear();
+        store.create_vm(&definition).unwrap();
+    }
+
+    fn expect_resize_code(result: Result<()>, code: &str) {
+        let error = result.expect_err(code);
+        assert!(
+            matches!(
+                &error,
+                StoreError::InvalidDomain(message) if message.starts_with(&format!("{code}:"))
+            ),
+            "expected {code}, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn online_resize_validation_requires_exact_durable_attachment_and_running_vm() {
+        let (_directory, _path, mut store) = new_store();
+        seed_online_resize_vm(&mut store);
+
+        store
+            .validate_volume_resize_attachment_binding(
+                "vol-online",
+                Some("vm-online"),
+                Some("disk-online"),
+                true,
+            )
+            .expect("exact online binding");
+        // Offline B3 behavior is unchanged on the same volume: it still
+        // requires strict desired+observed Stopped.
+        expect_resize_code(
+            store.validate_volume_resize_attachment("vol-online", Some("vm-online")),
+            "RESIZE_VM_NOT_STOPPED",
+        );
+        expect_resize_code(
+            store.validate_volume_resize_attachment_binding(
+                "vol-online",
+                Some("vm-online"),
+                None,
+                false,
+            ),
+            "RESIZE_VM_NOT_STOPPED",
+        );
+
+        expect_resize_code(
+            store.validate_volume_resize_attachment_binding(
+                "vol-online",
+                Some("vm-online"),
+                Some("disk-online"),
+                false,
+            ),
+            "RESIZE_ONLINE_FIELDS_INVALID",
+        );
+        expect_resize_code(
+            store.validate_volume_resize_attachment_binding("vol-online", None, Some("a"), true),
+            "RESIZE_ATTACHED_VM_REQUIRED",
+        );
+        expect_resize_code(
+            store.validate_volume_resize_attachment_binding(
+                "vol-online",
+                Some("vm-online"),
+                None,
+                true,
+            ),
+            "RESIZE_ATTACHMENT_ID_REQUIRED",
+        );
+        expect_resize_code(
+            store.validate_volume_resize_attachment_binding(
+                "vol-online",
+                Some("vm-online"),
+                Some(""),
+                true,
+            ),
+            "RESIZE_ATTACHMENT_ID_REQUIRED",
+        );
+        let unsafe_error = store
+            .validate_volume_resize_attachment_binding(
+                "vol-online",
+                Some("vm-online"),
+                Some("../bad"),
+                true,
+            )
+            .expect_err("unsafe attachment id must be refused");
+        assert!(
+            matches!(&unsafe_error, StoreError::InvalidDomain(message) if message.contains("attachment_id")),
+            "unexpected unsafe attachment error: {unsafe_error:?}"
+        );
+        expect_resize_code(
+            store.validate_volume_resize_attachment_binding(
+                "vol-online",
+                Some("vm-other"),
+                Some("disk-online"),
+                true,
+            ),
+            "RESIZE_ATTACHED_VM_MISMATCH",
+        );
+        expect_resize_code(
+            store.validate_volume_resize_attachment_binding(
+                "vol-online",
+                Some("vm-online"),
+                Some("disk-other"),
+                true,
+            ),
+            "RESIZE_ATTACHMENT_ID_MISMATCH",
+        );
+        expect_resize_code(
+            store.validate_volume_resize_attachment_binding(
+                "vol-detached",
+                Some("vm-online"),
+                Some("disk-online"),
+                true,
+            ),
+            "RESIZE_ATTACHED_VM_MISMATCH",
+        );
+
+        store
+            .conn
+            .execute(
+                "UPDATE vms SET requested_power_state='stopped' WHERE vm_id='vm-online'",
+                [],
+            )
+            .unwrap();
+        expect_resize_code(
+            store.validate_volume_resize_attachment_binding(
+                "vol-online",
+                Some("vm-online"),
+                Some("disk-online"),
+                true,
+            ),
+            "RESIZE_VM_NOT_RUNNING",
+        );
+        store
+            .conn
+            .execute(
+                "UPDATE vms SET requested_power_state='running', observed_power_state='unknown' \
+                 WHERE vm_id='vm-online'",
+                [],
+            )
+            .unwrap();
+        expect_resize_code(
+            store.validate_volume_resize_attachment_binding(
+                "vol-online",
+                Some("vm-online"),
+                Some("disk-online"),
+                true,
+            ),
+            "RESIZE_VM_STATE_UNOBSERVED",
+        );
+        store
+            .conn
+            .execute(
+                "UPDATE vms SET observed_power_state='paused' WHERE vm_id='vm-online'",
+                [],
+            )
+            .unwrap();
+        expect_resize_code(
+            store.validate_volume_resize_attachment_binding(
+                "vol-online",
+                Some("vm-online"),
+                Some("disk-online"),
+                true,
+            ),
+            "RESIZE_VM_NOT_RUNNING",
+        );
+    }
+
+    #[test]
+    fn online_resize_accept_refuses_partial_and_malformed_requests_atomically() {
+        let (_directory, _path, mut store) = new_store();
+        seed_online_resize_vm(&mut store);
+        let cases = [
+            (
+                "online string",
+                serde_json::json!({
+                    "command": {
+                        "command": "resize_volume",
+                        "volume_id": "vol-online",
+                        "source_generation": 3,
+                        "expected_generation": 3,
+                        "backend_class": "local",
+                        "size_bytes": 8192,
+                        "current_size_bytes": 4096,
+                        "image_type": "raw",
+                        "migratable": true,
+                        "nfs_mount_path": null,
+                        "nfs_fsid": null,
+                        "owner_id": "u-operator",
+                        "volume_kind": "data",
+                        "attached_vm_id": "vm-online",
+                        "online": "true",
+                        "attachment_id": "disk-online"
+                    },
+                    "expected_vm_version": null
+                }),
+                "RESIZE_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "attachment id number",
+                serde_json::json!({
+                    "command": {
+                        "command": "resize_volume",
+                        "volume_id": "vol-online",
+                        "source_generation": 3,
+                        "expected_generation": 3,
+                        "backend_class": "local",
+                        "size_bytes": 8192,
+                        "current_size_bytes": 4096,
+                        "image_type": "raw",
+                        "migratable": true,
+                        "nfs_mount_path": null,
+                        "nfs_fsid": null,
+                        "owner_id": "u-operator",
+                        "volume_kind": "data",
+                        "attached_vm_id": "vm-online",
+                        "online": true,
+                        "attachment_id": 7
+                    },
+                    "expected_vm_version": null
+                }),
+                "RESIZE_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "online missing attachment",
+                online_resize_request("vol-online", true, Some("vm-online"), None),
+                "RESIZE_ATTACHMENT_ID_REQUIRED",
+            ),
+            (
+                "online empty attachment",
+                online_resize_request("vol-online", true, Some("vm-online"), Some("")),
+                "RESIZE_ATTACHMENT_ID_REQUIRED",
+            ),
+            (
+                "online missing attached vm",
+                online_resize_request("vol-online", true, None, Some("disk-online")),
+                "RESIZE_ATTACHED_VM_REQUIRED",
+            ),
+            (
+                "offline with attachment id",
+                online_resize_request("vol-online", false, Some("vm-online"), Some("disk-online")),
+                "RESIZE_ONLINE_FIELDS_INVALID",
+            ),
+        ];
+        for (index, (label, request, code)) in cases.into_iter().enumerate() {
+            let operation = volume_operation(
+                &format!("op-online-invalid-{index}"),
+                OperationKind::ResizeVolume,
+                "vol-online",
+                &request,
+            );
+            let result = store.accept_operation(&AcceptOperation {
+                operation: &operation,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "resize-online-tests",
+                idempotency_key: &IdempotencyKey::new(format!("invalid-{index}")).unwrap(),
+                expected_vm_version: None,
+            });
+            let error = result.expect_err(label);
+            assert!(
+                matches!(
+                    &error,
+                    StoreError::InvalidDomain(message) if message.contains(code)
+                ),
+                "{label}: expected {code}, got {error:?}"
+            );
+            let count: i64 = store
+                .conn
+                .query_row(
+                    "SELECT count(*) FROM operations WHERE operation_id=?1",
+                    [operation.id.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0, "{label}: refused accept must roll back journal");
+        }
+    }
+
+    #[test]
+    fn operation_events_are_idempotent_ordered_and_conflict_fail_closed() {
+        let (_directory, _path, mut store) = new_store();
+        seed_online_resize_vm(&mut store);
+        let request =
+            online_resize_request("vol-online", true, Some("vm-online"), Some("disk-online"));
+        let operation = volume_operation(
+            "op-online-events",
+            OperationKind::ResizeVolume,
+            "vol-online",
+            &request,
+        );
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &operation,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "resize-online-tests",
+                idempotency_key: &IdempotencyKey::new("events-key").unwrap(),
+                expected_vm_version: None,
+            })
+            .unwrap();
+        store
+            .claim_operation(&operation.id, "attempt-events")
+            .unwrap();
+
+        let grown_payload =
+            serde_json::json!({"new_size_bytes": 8192, "attachment_id": "disk-online"});
+        let first = store
+            .append_operation_event(
+                &operation.id,
+                "op-online-events:online-resize:storage-grown",
+                "resize.storage_grown",
+                grown_payload.clone(),
+            )
+            .unwrap();
+        let replay = store
+            .append_operation_event(
+                &operation.id,
+                "op-online-events:online-resize:storage-grown",
+                "resize.storage_grown",
+                grown_payload.clone(),
+            )
+            .unwrap();
+        assert_eq!(first.id.as_str(), replay.id.as_str());
+        assert_eq!(first.sequence, replay.sequence);
+        assert!(matches!(
+            store.append_operation_event(
+                &operation.id,
+                "op-online-events:online-resize:storage-grown",
+                "resize.storage_grown",
+                serde_json::json!({"new_size_bytes": 16384}),
+            ),
+            Err(StoreError::Integrity(_))
+        ));
+        assert!(matches!(
+            store.append_operation_event(
+                &operation.id,
+                "op-online-events:online-resize:storage-grown",
+                "resize.other",
+                grown_payload.clone(),
+            ),
+            Err(StoreError::Integrity(_))
+        ));
+        assert!(matches!(
+            store.append_operation_event(
+                &OperationId::new("missing-op").unwrap(),
+                "missing:event",
+                "resize.storage_grown",
+                grown_payload,
+            ),
+            Err(StoreError::NotFound { .. })
+        ));
+        assert!(matches!(
+            store.append_operation_event(
+                &operation.id,
+                "bad event id",
+                "resize.storage_grown",
+                serde_json::json!({}),
+            ),
+            Err(StoreError::InvalidDomain(_))
+        ));
+        assert!(matches!(
+            store.append_operation_event(
+                &operation.id,
+                "op-online-events:empty-kind",
+                " ",
+                serde_json::json!({}),
+            ),
+            Err(StoreError::InvalidDomain(_))
+        ));
+        store
+            .append_operation_event(
+                &operation.id,
+                "op-online-events:online-resize:device-resized",
+                "resize.device_resized",
+                serde_json::json!({"new_size_bytes": 8192}),
+            )
+            .unwrap();
+        let events = store.list_operation_events(&operation.id).unwrap();
+        let kinds: Vec<&str> = events.iter().map(|event| event.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "operation.accepted",
+                "operation.running",
+                "resize.storage_grown",
+                "resize.device_resized",
+            ]
+        );
+        assert!(events
+            .windows(2)
+            .all(|pair| pair[0].sequence < pair[1].sequence));
+        let payload = store
+            .persist_terminal_operation(
+                &operation.id,
+                "attempt-events",
+                OperationStatus::Succeeded,
+                Some(&serde_json::json!({"capacity_exposed": true, "guest_grown": false})),
+                None,
+            )
+            .unwrap();
+        assert_eq!(payload.disposition, CompletionDisposition::Applied);
+        let events = store.list_operation_events(&operation.id).unwrap();
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[4].kind, "operation.succeeded");
+        assert_eq!(
+            events[4].id.as_str(),
+            "op-online-events:terminal",
+            "first terminal event id stays byte-compatible"
+        );
+    }
+
+    #[test]
+    fn partial_online_resize_rearms_same_operation_and_blocks_competing_resize() {
+        let (_directory, _path, mut store) = new_store();
+        seed_online_resize_vm(&mut store);
+        let request =
+            online_resize_request("vol-online", true, Some("vm-online"), Some("disk-online"));
+        let operation = volume_operation(
+            "op-online-partial",
+            OperationKind::ResizeVolume,
+            "vol-online",
+            &request,
+        );
+        let accept = AcceptOperation {
+            operation: &operation,
+            request: &request,
+            desired_vm: None,
+            metadata: &test_metadata(),
+            idempotency_scope: "resize-online-tests",
+            idempotency_key: &IdempotencyKey::new("partial-key").unwrap(),
+            expected_vm_version: None,
+        };
+        store.accept_operation(&accept).unwrap();
+        store.claim_operation(&operation.id, "attempt-1").unwrap();
+        store
+            .append_operation_event(
+                &operation.id,
+                "op-online-partial:online-resize:storage-grown",
+                "resize.storage_grown",
+                serde_json::json!({"new_size_bytes": 8192}),
+            )
+            .unwrap();
+        let partial_error = serde_json::json!({
+            "code": "RESIZE_STORAGE_GROWN_DEVICE_PENDING",
+            "message": "storage grown; device resize pending"
+        });
+        store
+            .persist_terminal_operation(
+                &operation.id,
+                "attempt-1",
+                OperationStatus::Failed,
+                None,
+                Some(&partial_error),
+            )
+            .unwrap();
+
+        // A new different-size online operation for the same volume is
+        // refused while the partial claim waits for same-op retry/inspection.
+        let different =
+            online_resize_request("vol-online", true, Some("vm-online"), Some("disk-online"));
+        let mut different = different;
+        different["command"]["size_bytes"] = serde_json::json!(16384);
+        let different_op = volume_operation(
+            "op-online-different",
+            OperationKind::ResizeVolume,
+            "vol-online",
+            &different,
+        );
+        let error = store
+            .accept_operation(&AcceptOperation {
+                operation: &different_op,
+                request: &different,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "resize-online-tests",
+                idempotency_key: &IdempotencyKey::new("different-key").unwrap(),
+                expected_vm_version: None,
+            })
+            .expect_err("partial claim must block competing resize");
+        assert!(
+            matches!(&error, StoreError::InvalidDomain(message) if message.starts_with("RESIZE_OPERATION_CONFLICT:")),
+            "unexpected error: {error:?}"
+        );
+
+        let fingerprint = canonical_request_fingerprint(&request).unwrap();
+        // Wrong key / wrong fingerprint fail closed without mutating.
+        assert!(matches!(
+            store.rearm_partial_resize_operation(
+                &operation.id,
+                "resize-online-tests",
+                &IdempotencyKey::new("wrong-key").unwrap(),
+                &fingerprint,
+            ),
+            Err(StoreError::Integrity(_))
+        ));
+        assert!(matches!(
+            store.rearm_partial_resize_operation(
+                &operation.id,
+                "resize-online-tests",
+                &IdempotencyKey::new("partial-key").unwrap(),
+                "wrong-fingerprint",
+            ),
+            Err(StoreError::Integrity(_))
+        ));
+        assert_eq!(
+            store.operation(&operation.id).unwrap().status,
+            OperationStatus::Failed
+        );
+
+        let rearmed = store
+            .rearm_partial_resize_operation(
+                &operation.id,
+                "resize-online-tests",
+                &IdempotencyKey::new("partial-key").unwrap(),
+                &fingerprint,
+            )
+            .unwrap()
+            .expect("partial operation rearmed");
+        assert_eq!(rearmed.disposition, Acceptance::Replay);
+        assert_eq!(rearmed.operation.id, operation.id);
+        assert_eq!(rearmed.operation.status, OperationStatus::Accepted);
+        assert_eq!(rearmed.operation.attempt_count, 0);
+        let events = store.list_operation_events(&operation.id).unwrap();
+        assert_eq!(
+            events.last().map(|event| event.kind.as_str()),
+            Some("operation.rearmed")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == "resize.storage_grown"),
+            "rearm must preserve durable step evidence"
+        );
+        let entry = store.operation_entry(&operation.id).unwrap();
+        assert_eq!(entry.operation.status, OperationStatus::Accepted);
+        assert!(entry.error.is_none());
+        assert!(entry.result.is_none());
+
+        // Re-arming a non-partial operation is a no-op None.
+        store.claim_operation(&operation.id, "attempt-2").unwrap();
+        store
+            .persist_terminal_operation(
+                &operation.id,
+                "attempt-2",
+                OperationStatus::Succeeded,
+                Some(&serde_json::json!({"capacity_exposed": true})),
+                None,
+            )
+            .unwrap();
+        assert!(store
+            .rearm_partial_resize_operation(
+                &operation.id,
+                "resize-online-tests",
+                &IdempotencyKey::new("partial-key").unwrap(),
+                &fingerprint,
+            )
+            .unwrap()
+            .is_none());
+        // Once resolved, a new resize may be accepted.
+        let accepted = store
+            .accept_operation(&AcceptOperation {
+                operation: &different_op,
+                request: &different,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "resize-online-tests",
+                idempotency_key: &IdempotencyKey::new("different-key").unwrap(),
+                expected_vm_version: None,
+            })
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+    }
+
+    #[test]
+    fn online_resize_terminal_failure_after_storage_growth_rewrites_to_typed_partial() {
+        let (_directory, _path, mut store) = new_store();
+        seed_online_resize_vm(&mut store);
+        let request =
+            online_resize_request("vol-online", true, Some("vm-online"), Some("disk-online"));
+        let operation = volume_operation(
+            "op-online-rewrite",
+            OperationKind::ResizeVolume,
+            "vol-online",
+            &request,
+        );
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &operation,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "resize-online-tests",
+                idempotency_key: &IdempotencyKey::new("rewrite-key").unwrap(),
+                expected_vm_version: None,
+            })
+            .unwrap();
+        store
+            .claim_operation(&operation.id, "attempt-rewrite")
+            .unwrap();
+        store
+            .append_operation_event(
+                &operation.id,
+                "op-online-rewrite:online-resize:storage-grown",
+                "resize.storage_grown",
+                serde_json::json!({"new_size_bytes": 8192}),
+            )
+            .unwrap();
+        let generic_error = serde_json::json!({
+            "code": "DEVICE_RESIZE_BACKEND_FAILED",
+            "message": "hypervisor device resize failed",
+            "detail": {"retryable": true}
+        });
+        let completed = store
+            .persist_terminal_operation(
+                &operation.id,
+                "attempt-rewrite",
+                OperationStatus::Failed,
+                None,
+                Some(&generic_error),
+            )
+            .unwrap();
+        assert_eq!(completed.disposition, CompletionDisposition::Applied);
+        let entry = store.operation_entry(&operation.id).unwrap();
+        assert_eq!(entry.operation.status, OperationStatus::Failed);
+        let error = entry.error.as_ref().expect("typed partial error");
+        assert_eq!(error["code"], "RESIZE_STORAGE_GROWN_DEVICE_PENDING");
+        assert_eq!(error["partial"], true);
+        assert_eq!(error["storage_grown"], true);
+        assert_eq!(error["device_pending"], true);
+        assert_eq!(error["cause_code"], "DEVICE_RESIZE_BACKEND_FAILED");
+        assert_eq!(error["cause"], generic_error);
+        assert!(
+            error["reason"]
+                .as_str()
+                .unwrap()
+                .contains("DEVICE_RESIZE_BACKEND_FAILED"),
+            "reason must retain the original failure code: {error}"
+        );
+        let events = store.list_operation_events(&operation.id).unwrap();
+        let terminals: Vec<&str> = events
+            .iter()
+            .filter(|event| event.kind.starts_with("operation."))
+            .map(|event| event.kind.as_str())
+            .collect();
+        assert_eq!(
+            terminals,
+            vec![
+                "operation.accepted",
+                "operation.running",
+                "operation.failed"
+            ],
+            "rewrite must keep a single deterministic Failed terminal event"
+        );
+        // Exact replay of the same attempt is deterministic and idempotent.
+        let replay = store
+            .persist_terminal_operation(
+                &operation.id,
+                "attempt-rewrite",
+                OperationStatus::Failed,
+                None,
+                Some(&generic_error),
+            )
+            .unwrap();
+        assert_eq!(replay.disposition, CompletionDisposition::Replay);
+        assert_eq!(replay.entry.error.as_ref(), Some(error));
+        assert_eq!(
+            store.list_operation_events(&operation.id).unwrap().len(),
+            events.len()
+        );
+        // The derived partial claim can be re-armed for same-operation retry.
+        let fingerprint = canonical_request_fingerprint(&request).unwrap();
+        assert!(store
+            .rearm_partial_resize_operation(
+                &operation.id,
+                "resize-online-tests",
+                &IdempotencyKey::new("rewrite-key").unwrap(),
+                &fingerprint,
+            )
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn online_resize_terminal_rewrite_skips_typed_partial_resolved_and_non_online() {
+        // Unsupported generic failure after storage growth becomes Failed
+        // typed partial as well.
+        let (_directory, _path, mut store) = new_store();
+        seed_online_resize_vm(&mut store);
+        let request =
+            online_resize_request("vol-online", true, Some("vm-online"), Some("disk-online"));
+        let unsupported_op = volume_operation(
+            "op-online-rewrite-unsupported",
+            OperationKind::ResizeVolume,
+            "vol-online",
+            &request,
+        );
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &unsupported_op,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "resize-online-tests",
+                idempotency_key: &IdempotencyKey::new("unsupported-key").unwrap(),
+                expected_vm_version: None,
+            })
+            .unwrap();
+        store
+            .claim_operation(&unsupported_op.id, "attempt-unsupported")
+            .unwrap();
+        store
+            .append_operation_event(
+                &unsupported_op.id,
+                "op-online-rewrite-unsupported:online-resize:storage-grown",
+                "resize.storage_grown",
+                serde_json::json!({"new_size_bytes": 8192}),
+            )
+            .unwrap();
+        store
+            .persist_terminal_operation(
+                &unsupported_op.id,
+                "attempt-unsupported",
+                OperationStatus::Unsupported,
+                None,
+                Some(&serde_json::json!({"code": "UNSUPPORTED_DEVICE"})),
+            )
+            .unwrap();
+        let unsupported_entry = store.operation_entry(&unsupported_op.id).unwrap();
+        assert_eq!(unsupported_entry.operation.status, OperationStatus::Failed);
+        assert_eq!(
+            unsupported_entry.error.as_ref().unwrap()["code"],
+            "RESIZE_STORAGE_GROWN_DEVICE_PENDING"
+        );
+        let events = store.list_operation_events(&unsupported_op.id).unwrap();
+        assert_eq!(
+            events.last().map(|event| event.kind.as_str()),
+            Some("operation.failed")
+        );
+
+        // Already typed partial stays byte-for-byte as supplied (including
+        // both Failed and Unsupported status normalization) and is not
+        // rewritten again.
+        for (suffix, status) in [
+            ("failed", OperationStatus::Failed),
+            ("unsupported", OperationStatus::Unsupported),
+        ] {
+            let (_directory, _path, mut store) = new_store();
+            seed_online_resize_vm(&mut store);
+            let request =
+                online_resize_request("vol-online", true, Some("vm-online"), Some("disk-online"));
+            let op_id = format!("op-online-already-partial-{suffix}");
+            let op = volume_operation(&op_id, OperationKind::ResizeVolume, "vol-online", &request);
+            store
+                .accept_operation(&AcceptOperation {
+                    operation: &op,
+                    request: &request,
+                    desired_vm: None,
+                    metadata: &test_metadata(),
+                    idempotency_scope: "resize-online-tests",
+                    idempotency_key: &IdempotencyKey::new(format!("already-{suffix}")).unwrap(),
+                    expected_vm_version: None,
+                })
+                .unwrap();
+            store
+                .claim_operation(&op.id, &format!("attempt-{suffix}"))
+                .unwrap();
+            store
+                .append_operation_event(
+                    &op.id,
+                    &format!("{op_id}:online-resize:storage-grown"),
+                    "resize.storage_grown",
+                    serde_json::json!({"new_size_bytes": 8192}),
+                )
+                .unwrap();
+            let typed = serde_json::json!({
+                "code": "RESIZE_STORAGE_GROWN_DEVICE_PENDING",
+                "reason": "already typed",
+                "partial": true,
+                "storage_grown": true,
+                "device_pending": true
+            });
+            store
+                .persist_terminal_operation(
+                    &op.id,
+                    &format!("attempt-{suffix}"),
+                    status,
+                    None,
+                    Some(&typed),
+                )
+                .unwrap();
+            let entry = store.operation_entry(&op.id).unwrap();
+            assert_eq!(entry.operation.status, OperationStatus::Failed);
+            assert_eq!(entry.error.as_ref(), Some(&typed));
+        }
+
+        // A completed device step prevents partial rewrite even when the
+        // operation later fails.
+        let (_directory, _path, mut store) = new_store();
+        seed_online_resize_vm(&mut store);
+        let request =
+            online_resize_request("vol-online", true, Some("vm-online"), Some("disk-online"));
+        let resolved_op = volume_operation(
+            "op-online-rewrite-resolved",
+            OperationKind::ResizeVolume,
+            "vol-online",
+            &request,
+        );
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &resolved_op,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "resize-online-tests",
+                idempotency_key: &IdempotencyKey::new("resolved-key").unwrap(),
+                expected_vm_version: None,
+            })
+            .unwrap();
+        store
+            .claim_operation(&resolved_op.id, "attempt-resolved")
+            .unwrap();
+        store
+            .append_operation_event(
+                &resolved_op.id,
+                "op-online-rewrite-resolved:online-resize:storage-grown",
+                "resize.storage_grown",
+                serde_json::json!({"new_size_bytes": 8192}),
+            )
+            .unwrap();
+        store
+            .append_operation_event(
+                &resolved_op.id,
+                "op-online-rewrite-resolved:online-resize:device-resized",
+                "resize.device_resized",
+                serde_json::json!({"new_size_bytes": 8192}),
+            )
+            .unwrap();
+        let late_error = serde_json::json!({"code": "LATE_BOOKKEEPING_FAILURE"});
+        store
+            .persist_terminal_operation(
+                &resolved_op.id,
+                "attempt-resolved",
+                OperationStatus::Failed,
+                None,
+                Some(&late_error),
+            )
+            .unwrap();
+        let resolved_entry = store.operation_entry(&resolved_op.id).unwrap();
+        assert_eq!(
+            resolved_entry.error.as_ref(),
+            Some(&late_error),
+            "a completed device step must not be rewritten as device-pending"
+        );
+
+        // Offline resize terminal failure is never rewritten even if a stray
+        // storage-growth event exists.
+        let (_directory, _path, mut store) = new_store();
+        seed_online_resize_vm(&mut store);
+        store
+            .conn
+            .execute(
+                "UPDATE vms SET requested_power_state='stopped', observed_power_state='stopped' WHERE vm_id='vm-online'",
+                [],
+            )
+            .unwrap();
+        let offline_request = online_resize_request("vol-online", false, Some("vm-online"), None);
+        let offline_op = volume_operation(
+            "op-offline-no-rewrite",
+            OperationKind::ResizeVolume,
+            "vol-online",
+            &offline_request,
+        );
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &offline_op,
+                request: &offline_request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "resize-online-tests",
+                idempotency_key: &IdempotencyKey::new("offline-key").unwrap(),
+                expected_vm_version: None,
+            })
+            .unwrap();
+        store
+            .claim_operation(&offline_op.id, "attempt-offline")
+            .unwrap();
+        store
+            .append_operation_event(
+                &offline_op.id,
+                "op-offline-no-rewrite:online-resize:storage-grown",
+                "resize.storage_grown",
+                serde_json::json!({"new_size_bytes": 8192}),
+            )
+            .unwrap();
+        let offline_error = serde_json::json!({"code": "OFFLINE_RESIZE_FAILED"});
+        store
+            .persist_terminal_operation(
+                &offline_op.id,
+                "attempt-offline",
+                OperationStatus::Failed,
+                None,
+                Some(&offline_error),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .operation_entry(&offline_op.id)
+                .unwrap()
+                .error
+                .as_ref(),
+            Some(&offline_error)
+        );
+    }
+
+    #[test]
+    fn offline_resize_is_refused_while_online_resize_is_active_or_partial() {
+        let (_directory, _path, mut store) = new_store();
+        seed_online_resize_vm(&mut store);
+        let online_request =
+            online_resize_request("vol-online", true, Some("vm-online"), Some("disk-online"));
+        let online_op = volume_operation(
+            "op-online-active",
+            OperationKind::ResizeVolume,
+            "vol-online",
+            &online_request,
+        );
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &online_op,
+                request: &online_request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "resize-online-tests",
+                idempotency_key: &IdempotencyKey::new("online-active-key").unwrap(),
+                expected_vm_version: None,
+            })
+            .unwrap();
+        // Make the offline B3 validation pass so the conflict gate itself is
+        // what refuses the competing offline operation.
+        store
+            .conn
+            .execute(
+                "UPDATE vms SET requested_power_state='stopped', observed_power_state='stopped' WHERE vm_id='vm-online'",
+                [],
+            )
+            .unwrap();
+        let offline_request = online_resize_request("vol-online", false, Some("vm-online"), None);
+        let offline_op = volume_operation(
+            "op-offline-competing-active",
+            OperationKind::ResizeVolume,
+            "vol-online",
+            &offline_request,
+        );
+        let error = store
+            .accept_operation(&AcceptOperation {
+                operation: &offline_op,
+                request: &offline_request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "resize-online-tests",
+                idempotency_key: &IdempotencyKey::new("offline-active-key").unwrap(),
+                expected_vm_version: None,
+            })
+            .expect_err("active online resize must block a competing offline resize");
+        assert!(
+            matches!(&error, StoreError::InvalidDomain(message) if message.starts_with("RESIZE_OPERATION_CONFLICT:")),
+            "unexpected error: {error:?}"
+        );
+
+        // Also prove the terminal typed partial blocks a new offline
+        // operation until the existing operation is resolved/inspected.
+        store.claim_operation(&online_op.id, "attempt-1").unwrap();
+        store
+            .persist_terminal_operation(
+                &online_op.id,
+                "attempt-1",
+                OperationStatus::Failed,
+                None,
+                Some(&serde_json::json!({
+                    "code": "RESIZE_STORAGE_GROWN_DEVICE_PENDING",
+                    "message": "storage grown; device resize pending"
+                })),
+            )
+            .unwrap();
+        let offline_op_partial = volume_operation(
+            "op-offline-competing-partial",
+            OperationKind::ResizeVolume,
+            "vol-online",
+            &offline_request,
+        );
+        let error = store
+            .accept_operation(&AcceptOperation {
+                operation: &offline_op_partial,
+                request: &offline_request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "resize-online-tests",
+                idempotency_key: &IdempotencyKey::new("offline-partial-key").unwrap(),
+                expected_vm_version: None,
+            })
+            .expect_err("partial online resize must block a competing offline resize");
+        assert!(
+            matches!(&error, StoreError::InvalidDomain(message) if message.starts_with("RESIZE_OPERATION_CONFLICT:")),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn rearmed_operation_attempt_events_avoid_id_collisions() {
+        let (_directory, _path, mut store) = new_store();
+        seed_online_resize_vm(&mut store);
+        let request =
+            online_resize_request("vol-online", true, Some("vm-online"), Some("disk-online"));
+        let operation = volume_operation(
+            "op-online-rearm-events",
+            OperationKind::ResizeVolume,
+            "vol-online",
+            &request,
+        );
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &operation,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "resize-online-tests",
+                idempotency_key: &IdempotencyKey::new("rearm-events-key").unwrap(),
+                expected_vm_version: None,
+            })
+            .unwrap();
+        store.claim_operation(&operation.id, "attempt-a").unwrap();
+        store
+            .persist_terminal_operation(
+                &operation.id,
+                "attempt-a",
+                OperationStatus::Failed,
+                None,
+                Some(&serde_json::json!({
+                    "code": "RESIZE_STORAGE_GROWN_DEVICE_PENDING",
+                    "message": "pending"
+                })),
+            )
+            .unwrap();
+        let fingerprint = canonical_request_fingerprint(&request).unwrap();
+        store
+            .rearm_partial_resize_operation(
+                &operation.id,
+                "resize-online-tests",
+                &IdempotencyKey::new("rearm-events-key").unwrap(),
+                &fingerprint,
+            )
+            .unwrap()
+            .expect("rearmed");
+        store.claim_operation(&operation.id, "attempt-b").unwrap();
+        let events = store.list_operation_events(&operation.id).unwrap();
+        let running_ids: Vec<&str> = events
+            .iter()
+            .filter(|event| event.kind == "operation.running")
+            .map(|event| event.id.as_str())
+            .collect();
+        assert_eq!(
+            running_ids,
+            vec![
+                "op-online-rearm-events:running:1",
+                "op-online-rearm-events:running:2"
+            ],
+            "second claim after rearm must not collide with first running event"
+        );
+        store
+            .persist_terminal_operation(
+                &operation.id,
+                "attempt-b",
+                OperationStatus::Failed,
+                None,
+                Some(&serde_json::json!({
+                    "code": "RESIZE_STORAGE_GROWN_DEVICE_PENDING",
+                    "message": "still pending"
+                })),
+            )
+            .unwrap();
+        let events = store.list_operation_events(&operation.id).unwrap();
+        let terminal_ids: Vec<&str> = events
+            .iter()
+            .filter(|event| event.kind == "operation.failed")
+            .map(|event| event.id.as_str())
+            .collect();
+        assert_eq!(
+            terminal_ids,
+            vec![
+                "op-online-rearm-events:terminal",
+                "op-online-rearm-events:terminal:2"
+            ],
+            "terminal event after rearm must use a non-colliding id"
+        );
+        // Reopen validates all persisted event rows and reassessments.
+        let path = _path;
+        drop(store);
+        let reopened = CoreStore::open_existing(&path).unwrap();
+        assert_eq!(
+            reopened.operation(&operation.id).unwrap().status,
+            OperationStatus::Failed
         );
     }
 }
