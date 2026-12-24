@@ -76,8 +76,8 @@ impl Drop for VmOpGuard {
 
 use crate::adapter::{
     AddDiskParams, AddNetParams, BootObservation, CloudHypervisorAdapter, ComputeUpdateOutcome,
-    StoppedVmNetworkMutation, StoppedVmNetworkMutationError, VmConfig, VmCounters, VmDiskConfig,
-    VmInfo,
+    LiveVmNetworkAttachMutation, LiveVmNetworkAttachMutationError, StoppedVmNetworkMutation,
+    StoppedVmNetworkMutationError, VmConfig, VmCounters, VmDiskConfig, VmInfo,
 };
 use crate::ch_api::{parse_http_status, CloudHypervisorApiClient};
 
@@ -11612,6 +11612,16 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             .await
     }
 
+    async fn apply_live_vm_network_attach(
+        &self,
+        vm_id: &str,
+        operation_id: Option<&str>,
+        mutation: &dyn LiveVmNetworkAttachMutation,
+    ) -> Result<(), LiveVmNetworkAttachMutationError> {
+        self.apply_live_vm_network_attach_locked(vm_id, operation_id, mutation)
+            .await
+    }
+
     async fn update_vm_compute(
         &self,
         vm_id: &str,
@@ -12809,6 +12819,55 @@ impl AdoptedVmHandle {
 }
 
 impl ProcessCloudHypervisorAdapter {
+    /// ADR-053 O2c: serialize a live NIC attach under the per-VM lifecycle
+    /// lock. The lock is held across the Running-state proof, nwd port
+    /// attach/rollback, `vm.add-net`, live observation, and persisted config
+    /// convergence, so a pause/stop that wins the lock before the attach
+    /// prevents every side effect.
+    ///
+    /// Lock order: this per-VM lifecycle lock is acquired before the
+    /// callback runs. The runtime callback calls nwd, whose ordering is
+    /// `network_op_lock -> fabric_ops -> executor/nft locks`; nwd never calls
+    /// back into the agent adapter, so the strict order is
+    /// `agent per-VM lifecycle lock -> nwd per-network lock -> fabric_ops ->
+    /// executor/nft locks` and cannot deadlock.
+    async fn apply_live_vm_network_attach_locked(
+        &self,
+        vm_id: &str,
+        operation_id: Option<&str>,
+        mutation: &dyn LiveVmNetworkAttachMutation,
+    ) -> Result<(), LiveVmNetworkAttachMutationError> {
+        let mut __guard = VmOpGuard::new("network_attach");
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        if !is_safe_resource_id(vm_id) {
+            return Err(LiveVmNetworkAttachMutationError::Failed(
+                ChvError::NotFound {
+                    resource: "vm".to_string(),
+                    id: vm_id.to_string(),
+                },
+            ));
+        }
+        match self.vm_info(vm_id).await {
+            Ok(info) if info.state.eq_ignore_ascii_case("Running") => {}
+            Ok(info) => {
+                return Err(LiveVmNetworkAttachMutationError::RequiresRunningVm {
+                    reason: format!(
+                        "vm {vm_id} is in state {:?}, not Running; refusing live NIC attach (op {})",
+                        info.state,
+                        operation_id.unwrap_or("-")
+                    ),
+                });
+            }
+            Err(error) => return Err(LiveVmNetworkAttachMutationError::Failed(error)),
+        }
+        mutation
+            .apply()
+            .await
+            .map_err(LiveVmNetworkAttachMutationError::Failed)?;
+        __guard.succeeded = true;
+        Ok(())
+    }
+
     /// B1 (#1201): prove the VM stopped and run a network attachment mutation
     /// under the per-VM lifecycle lock. Every tracked VMM that reports the
     /// stopped vocabulary (`Stopped`/`Created`/`Shutdown`) is retired BEFORE
@@ -14131,9 +14190,9 @@ mod tests {
     use super::VmmChild;
     use super::BROADCASTER_START_TIMEOUT;
     use crate::adapter::{
-        CloudHypervisorAdapter, ComputeUpdateOutcome, SnapshotResumeGate, SnapshotVmFailure,
-        StoppedVmNetworkMutation, StoppedVmNetworkMutationError, VmConfig, VmDiskConfig,
-        VmNicConfig, VmVsockConfig,
+        CloudHypervisorAdapter, ComputeUpdateOutcome, LiveVmNetworkAttachMutationError,
+        SnapshotResumeGate, SnapshotVmFailure, StoppedVmNetworkMutation,
+        StoppedVmNetworkMutationError, VmConfig, VmDiskConfig, VmNicConfig, VmVsockConfig,
     };
     use crate::core_runtime::CloudHypervisorCoreRuntime;
     use crate::mock::MockHostResourceController;
@@ -14148,7 +14207,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::os::fd::{AsRawFd, OwnedFd};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
 
     const FAKE_GENISOIMAGE_SCRIPT: &str = r#"#!/bin/sh
@@ -28472,6 +28531,100 @@ done
             mock.requests(),
             vec!["GET /api/v1/vm.info HTTP/1.1".to_string()],
             "only the under-lock state recheck may run; no PUT /vm.resize-disk"
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// ADR-053 O2c: the live NIC attach serializes its Running recheck and the
+    /// whole mutation callback under the per-VM lifecycle lock. A pause/stop
+    /// that wins the lock while the attach waits must prevent every side
+    /// effect (no callback, no `/vm.add-net`); when Running, the lock is held
+    /// across the callback.
+    #[tokio::test]
+    async fn live_vm_network_attach_waits_for_lifecycle_lock_and_rechecks_running() {
+        struct LiveProbe {
+            adapter: Arc<ProcessCloudHypervisorAdapter>,
+            vm_id: String,
+            calls: Arc<AtomicUsize>,
+            lock_was_held: Arc<AtomicBool>,
+        }
+        #[async_trait::async_trait]
+        impl crate::adapter::LiveVmNetworkAttachMutation for LiveProbe {
+            async fn apply(&self) -> Result<(), ChvError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let lock = self.adapter.vm_op_lock(&self.vm_id);
+                self.lock_was_held
+                    .store(lock.try_lock().is_err(), Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-live-net-attach-race";
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        mock.set_vm_info_state("Running");
+        let adapter = Arc::new(adapter);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let lock_was_held = Arc::new(AtomicBool::new(false));
+        let probe = Arc::new(LiveProbe {
+            adapter: adapter.clone(),
+            vm_id: vm_id.to_string(),
+            calls: calls.clone(),
+            lock_was_held: lock_was_held.clone(),
+        });
+
+        let held = adapter.vm_op_lock(vm_id).lock_owned().await;
+        let attach = tokio::spawn({
+            let adapter = adapter.clone();
+            let probe = probe.clone();
+            async move {
+                adapter
+                    .apply_live_vm_network_attach(vm_id, Some("op-live-net-race"), &*probe)
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            mock.requests().is_empty(),
+            "live NIC attach must not inspect or mutate the VMM while the lifecycle lock is held"
+        );
+        mock.set_vm_info_state("Paused");
+        drop(held);
+        let error = attach
+            .await
+            .expect("task must not panic")
+            .expect_err("pause that won the lock must prevent live NIC attach");
+        assert!(
+            matches!(
+                error,
+                LiveVmNetworkAttachMutationError::RequiresRunningVm { .. }
+            ),
+            "got {error:?}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "the mutation callback (which owns nwd port attach and add-net) must not run"
+        );
+        assert_eq!(
+            mock.requests(),
+            vec!["GET /api/v1/vm.info HTTP/1.1".to_string()],
+            "only the under-lock state recheck may run; no PUT /api/v1/vm.add-net"
+        );
+
+        // When Running, the adapter holds the lifecycle lock across the whole
+        // callback, and no add-net is issued if the callback itself refuses or
+        // returns (the probe only records invocation).
+        mock.set_vm_info_state("Running");
+        adapter
+            .apply_live_vm_network_attach(vm_id, Some("op-live-net-ok"), &*probe)
+            .await
+            .expect("Running mutation must invoke the callback under lock");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            lock_was_held.load(Ordering::SeqCst),
+            "per-VM lifecycle lock must be held across the mutation callback"
         );
         teardown_watchdog_vm(&adapter, vm_id).await;
     }

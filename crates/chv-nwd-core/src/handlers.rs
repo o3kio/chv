@@ -1998,32 +1998,36 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             // ADR-053 O2c rollback of a just-attached port whose tap was
             // reused: never delete the pre-existing tap. Restore its prior
             // state and revert the DHCP transaction when this process retained
-            // the attach outcome; otherwise release only the DHCP reservation.
-            if let Some(outcome) = metadata
+            // the attach outcome. Without transactional rollback evidence
+            // (for example after an nwd restart) fail closed: the prior tap
+            // state and DHCP undo are unknown, so neither a blind DHCP
+            // reservation removal nor deleting this attachment metadata is
+            // safe.
+            let Some(outcome) = metadata
                 .as_ref()
                 .and_then(|entry| entry.rollback_outcome.as_ref())
-            {
-                return match self
-                    .executor
-                    .rollback_attach_vm_nic(&req.nic_id, outcome, ownership)
-                    .await
-                {
-                    Ok(()) => {
-                        self.attachment_metadata.remove(&metadata_key);
-                        Ok(Response::new(Self::ok_result()))
-                    }
-                    Err(e) => Ok(Response::new(Self::err_result(&e))),
-                };
-            }
-            if let Err(e) = self
-                .dhcp
-                .remove_dhcp_host(&req.network_id, &req.vm_mac)
+            else {
+                return Ok(Response::new(Self::err_result(&ChvError::Precondition {
+                    code: "NETWORK_ATTACHMENT_ROLLBACK_UNAVAILABLE".to_string(),
+                    reason: format!(
+                        "no retained transactional attach outcome for port {} on network {}; \
+                         preserving the reused tap, DHCP reservation, and attachment metadata \
+                         for inspection",
+                        req.nic_id, req.network_id
+                    ),
+                })));
+            };
+            return match self
+                .executor
+                .rollback_attach_vm_nic(&req.nic_id, outcome, ownership)
                 .await
             {
-                return Ok(Response::new(Self::err_result(&e)));
-            }
-            self.attachment_metadata.remove(&metadata_key);
-            return Ok(Response::new(Self::ok_result()));
+                Ok(()) => {
+                    self.attachment_metadata.remove(&metadata_key);
+                    Ok(Response::new(Self::ok_result()))
+                }
+                Err(e) => Ok(Response::new(Self::err_result(&e))),
+            };
         }
         match self.executor.detach_vm_nic(&req.nic_id, ownership).await {
             Ok(()) => {

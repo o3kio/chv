@@ -14881,6 +14881,184 @@ async fn online_network_attach_ambiguous_and_post_device_failures_preserve_live_
 }
 
 #[tokio::test]
+async fn online_network_attach_waits_for_lifecycle_lock_and_rechecks_running_under_lock() {
+    for state in ["Paused", "Stopped"] {
+        let fixture = OnlineAuthority::running().await;
+        let h = harness(None);
+        h.runtime
+            .bind_migration_authority(fixture.authority.clone())
+            .await;
+        online_network_seed(&h);
+        let attachment =
+            online_network_attachment("nic-online-a", "net-online", "02:00:00:00:00:25");
+        let (_operation_id, _token, entry) = submit_and_claim_online_attach(
+            &fixture.authority,
+            online_network_attach_command(attachment),
+            &format!("op-online-net-lock-{state}"),
+            &format!("online-net-lock-{state}-key"),
+            &format!("attempt-online-net-lock-{state}"),
+        )
+        .await;
+
+        let held = h.adapter.vm_op_lock(ONLINE_NIC_VM).lock_owned().await;
+        let runtime = h.runtime.clone();
+        let task = tokio::spawn(async move { runtime.execute(entry).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            h.adapter.add_net_calls.lock().unwrap().is_empty(),
+            "{state}: live attach must wait for the per-VM lifecycle lock before any add-net"
+        );
+        assert!(
+            calls(&h.controller).is_empty(),
+            "{state}: live attach must wait for the per-VM lifecycle lock before any nwd side effect"
+        );
+        // Model a pause/stop that wins the lifecycle lock while the attach is
+        // queued: the under-lock Running recheck must observe it and skip the
+        // entire mutation callback (no nwd port attach, no vm.add-net).
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .insert(ONLINE_NIC_VM.to_string(), state.to_string());
+        drop(held);
+        let result = task.await.expect("task must not panic");
+        assert!(
+            matches!(result, Err(RuntimeFailure::AttachVmNotRunning)),
+            "{state}: pause/stop that wins the lock must refuse before side effects, got {result:?}"
+        );
+        assert!(
+            h.adapter.add_net_calls.lock().unwrap().is_empty(),
+            "{state}: no add-net after pause/stop won the lifecycle lock"
+        );
+        assert!(
+            h.adapter.added_net_params.lock().unwrap().is_empty(),
+            "{state}: no live NIC record after pause/stop won the lifecycle lock"
+        );
+        assert!(
+            calls(&h.controller).is_empty(),
+            "{state}: no nwd port attach/rollback after pause/stop won the lifecycle lock"
+        );
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn online_network_attach_live_spec_unresolved_preserves_port_and_requires_inspection() {
+    // AttachNetLiveSpecUnresolved (malformed or conflicting live config.net)
+    // does NOT prove the add-net was not applied and may coexist with an
+    // already-live matching NIC. It must preserve the nwd port/device state
+    // without any rollback and surface non-terminal Ambiguous so the executor
+    // classifies the operation InspectRequired.
+    for (mode, reused_tap) in [("malformed", false), ("conflicting", true)] {
+        let fixture = OnlineAuthority::running().await;
+        let h = harness(None);
+        h.runtime
+            .bind_migration_authority(fixture.authority.clone())
+            .await;
+        online_network_seed(&h);
+        let attachment =
+            online_network_attachment("nic-online-a", "net-online", "02:00:00:00:00:26");
+        match mode {
+            "malformed" => {
+                h.adapter
+                    .fail_next_add_net_with(ChvError::AttachNetLiveSpecUnresolved {
+                        attachment_id: "nic-online-a::net-online".to_string(),
+                        reason: "malformed config.net entry".to_string(),
+                    })
+            }
+            "conflicting" => {
+                h.controller
+                    .mark_existing_tap_nic("nic-online-a::net-online");
+                // Seed a conflicting live NIC with the same explicit id but a
+                // different tap/MAC; the mock add_net refuses it with the same
+                // typed unresolved-live-spec error the process adapter emits.
+                h.adapter.added_nets.lock().unwrap().push((
+                    ONLINE_NIC_VM.to_string(),
+                    chv_hypervisor_api::AddNetParams {
+                        tap_name: "tap-conflicting".to_string(),
+                        mac_address: "02:00:00:00:00:99".to_string(),
+                        id: Some("nic-online-a::net-online".to_string()),
+                    },
+                ));
+            }
+            _ => unreachable!(),
+        }
+        let (operation_id, _token, entry) = submit_and_claim_online_attach(
+            &fixture.authority,
+            online_network_attach_command(attachment),
+            &format!("op-online-net-unresolved-{mode}"),
+            &format!("online-net-unresolved-{mode}-key"),
+            &format!("attempt-online-net-unresolved-{mode}"),
+        )
+        .await;
+        let result = h.runtime.execute(entry).await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::Ambiguous)),
+            "{mode}: unresolved live spec must preserve for inspection, got {result:?}"
+        );
+        let log = calls(&h.controller);
+        assert!(
+            log.iter()
+                .any(|call| call == "attach_nic:nic-online-a::net-online"),
+            "{mode}: port was attached before add-net: {log:?}"
+        );
+        assert!(
+            !log.iter().any(|call| call.starts_with("detach_nic:")),
+            "{mode}: unresolved live spec must never detach/remove the port: {log:?}"
+        );
+        assert!(
+            !log.iter()
+                .any(|call| call.starts_with("rollback_nic_preserve_tap:")),
+            "{mode}: unresolved live spec must never roll back a reused-tap port: {log:?}"
+        );
+        if reused_tap {
+            assert!(
+                !h.controller.existing_tap_nic_ids.lock().unwrap().is_empty(),
+                "conflicting mode exercises the reused-tap rollback branch"
+            );
+        }
+        assert!(
+            h.adapter.lifecycle_calls.lock().unwrap().is_empty(),
+            "{mode}: no stop/restart/recreate"
+        );
+        let execution = fixture.authority.execution_handle();
+        let operation = execution
+            .operation(operation_id.clone())
+            .await
+            .expect("operation record");
+        assert_eq!(
+            operation.operation.status,
+            OperationStatus::Running,
+            "{mode}: unresolved live spec must stay non-terminal"
+        );
+        // Mirror the executor's abandonment path: an Ambiguous runtime
+        // failure abandons the Running operation and classifies it
+        // InspectRequired (never terminal Failed/retry).
+        let marked = execution
+            .mark_operation_abandoned(
+                operation_id.clone(),
+                RuntimeFailure::Ambiguous.code().to_string(),
+            )
+            .await
+            .expect("mark abandoned");
+        assert!(marked, "{mode}: Running operation must be marked abandoned");
+        let restarts = execution
+            .restart_operations()
+            .await
+            .expect("classify restart operations");
+        assert!(
+            restarts.iter().any(|restart| {
+                restart.entry.operation.id == operation_id
+                    && restart.disposition
+                        == cellhv_core_operations::RestartDisposition::InspectRequired
+            }),
+            "{mode}: abandoned Ambiguous operation must classify InspectRequired, got {restarts:?}"
+        );
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn online_network_attach_refuses_unqualified_fields_without_side_effects() {
     let h = harness(None);
     let vm_id = ONLINE_NIC_VM;

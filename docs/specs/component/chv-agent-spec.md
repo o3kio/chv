@@ -405,6 +405,13 @@ The agent/Core responsibilities are:
   with the exact NIC id/tap/MAC on the reachable Running VMM, observes the
   device, and atomically upserts `vm-config.json` (temp write, fsync, rename,
   directory sync, readback verify) plus metadata sidecar/seed convergence.
+  The entire live mutation — under-lock Running proof, nwd port
+  attach/rollback, `vm.add-net`, device observation, and persisted config
+  convergence — runs under the adapter's per-VM lifecycle lock, so a
+  pause/stop that wins the lock prevents every side effect. Lock order is
+  `agent per-VM lifecycle lock -> nwd per-network network_op_lock ->
+  fabric_ops -> policy_persist/executor/DHCP/nft locks`; nwd never calls back
+  into the agent adapter, so the order cannot invert.
   Online admission requires explicit safe `attachment_id` distinct from the
   network ref/VM id and not derived from `<vm_id>-<network_ref>`, a canonical
   MAC, complete explicit IPv4 addressing, access-mode network, strict
@@ -412,10 +419,12 @@ The agent/Core responsibilities are:
   pre-device failure rolls back only newly created port/tap/DHCP state with
   typed `NetworkAttachmentRollbackFailed` propagation; proven `add-net`
   not-applied rolls back the new port while preserving any reused tap via nwd
-  `DetachVmNicRequest.preserve_tap`; ambiguous/lost-reply preserves the port
-  and enters `InspectRequired`; post-device/config-write failure preserves the
-  live NIC/port and surfaces partial/inspect-required for idempotent config
-  convergence. It never removes a live NIC, retries a duplicate `add_net`,
+  `DetachVmNicRequest.preserve_tap`; `AttachNetLiveSpecUnresolved` (malformed
+  or conflicting live `config.net`) preserves the port/device state without
+  rollback and enters `InspectRequired`; other ambiguous/lost-reply outcomes
+  preserve the port and enter `InspectRequired`; post-device/config-write
+  failure preserves the live NIC/port and surfaces partial/inspect-required
+  for idempotent config convergence. It never removes a live NIC, retries a duplicate `add_net`,
   stops/restarts the VM, or falls back to the stopped seam/legacy `add_net`.
   Legacy/non-Core attach refuses `online=true` with a typed in-band
   `InvalidArgument` before side effects. Existing stopped-only

@@ -34808,3 +34808,94 @@ async fn offline_stopped_network_attach_correlation_stays_byte_compatible() {
         .collect();
     assert!(!keys.contains(&"online"), "{keys:?}");
 }
+
+#[tokio::test]
+async fn online_nic_attach_journaled_row_cannot_be_replayed_on_offline_path_after_stop() {
+    let (service, pool) = online_nic_test_service().await;
+    seed_core_online_nic_fixture(
+        &pool,
+        "node-nic-replay",
+        Some("core-managed"),
+        "net-nic-replay",
+        "vm-nic-replay",
+        true,
+    )
+    .await;
+    let request = online_nic_attach_request(
+        "node-nic-replay",
+        "vm-nic-replay",
+        "req-nic-replay",
+        online_nic_attachment_spec(
+            "nic-replay",
+            "net-nic-replay",
+            "02:00:00:00:01:61",
+            "10.200.0.81",
+        ),
+    );
+    let ack = service
+        .attach_network(request.clone(), None)
+        .await
+        .expect("online NIC attach must accept");
+    let operation_id = ack.result.expect("ack result").operation_id;
+    let correlation_before: Option<String> =
+        sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+            .bind(&operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let desired_before = vm_nic_row_for_test(&pool, "nic-replay").await;
+    assert!(
+        desired_before.is_some(),
+        "online admission must journal the optimistic desired NIC"
+    );
+
+    // Stop the VM so the same operation id/attachment would qualify for the
+    // offline/stopped path if the online/offline classification were ignored.
+    sqlx::query(
+        "UPDATE vm_desired_state SET desired_power_state = 'Stopped' \
+         WHERE vm_id = 'vm-nic-replay'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE vm_observed_state SET observed_power_state = 'Stopped', runtime_status = 'Stopped' \
+         WHERE vm_id = 'vm-nic-replay'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut offline = request;
+    offline.online = false;
+    let error = service
+        .attach_network(offline, None)
+        .await
+        .expect_err("online-journaled attach must not replay on the offline path");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Conflict(_)),
+        "expected Conflict, got {error:?}"
+    );
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("online network attachment classification")
+            || rendered.contains("online network attachment"),
+        "refusal must name the online/offline mismatch: {rendered}"
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+    let correlation_after: Option<String> =
+        sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+            .bind(&operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        correlation_after, correlation_before,
+        "refused offline replay must not rewrite the journal correlation"
+    );
+    assert_eq!(
+        vm_nic_row_for_test(&pool, "nic-replay").await,
+        desired_before,
+        "refused offline replay must not mutate desired NIC state"
+    );
+}

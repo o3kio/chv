@@ -3851,8 +3851,10 @@ async fn preserve_tap_detach_rolls_back_reused_tap_without_legacy_detach() {
         ["rollback:nic-o2c::net-o2c:tap_created=false:dhcp_undo=true"]
     );
 
-    // A retry after the retained outcome was consumed falls back to releasing
-    // only this NIC's DHCP reservation, still without deleting the tap.
+    // A retry after the retained outcome was consumed (or after an nwd
+    // restart) has no transactional rollback evidence. Fail closed with a
+    // typed error: the prior tap state and DHCP undo are unknown, so neither
+    // a blind DHCP removal nor deleting attachment metadata is safe.
     let fallback = service
         .detach_vm_nic(TonicRequest::new(DetachVmNicRequest {
             meta: None,
@@ -3865,14 +3867,22 @@ async fn preserve_tap_detach_rolls_back_reused_tap_without_legacy_detach() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(fallback.status, "OK", "{fallback:?}");
+    assert_eq!(fallback.status, "error", "{fallback:?}");
+    assert_eq!(fallback.error_code, "FAILED_PRECONDITION", "{fallback:?}");
+    assert!(
+        fallback
+            .human_summary
+            .contains("NETWORK_ATTACHMENT_ROLLBACK_UNAVAILABLE"),
+        "missing rollback evidence must be a typed refusal: {fallback:?}"
+    );
     assert_eq!(calls.lock().unwrap().len(), 1);
     let hosts_after_fallback = tokio::fs::read_to_string(&hosts_path)
         .await
         .unwrap_or_default();
     assert!(
-        !hosts_after_fallback.contains(mac),
-        "fallback preserve_tap detach must release DHCP reservation: {hosts_after_fallback}"
+        hosts_after_fallback.contains(mac),
+        "failed-closed preserve_tap fallback must not blind-remove the DHCP reservation: \
+         {hosts_after_fallback}"
     );
 
     // Legacy preserve_tap=false still invokes normal detach_vm_nic.

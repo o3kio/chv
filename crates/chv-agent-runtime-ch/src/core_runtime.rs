@@ -545,6 +545,38 @@ impl StoppedVmNetworkMutation for RuntimeStoppedNetworkMutation<'_> {
     }
 }
 
+type LiveNetworkAttachOutcome = Result<Option<serde_json::Value>, RuntimeFailure>;
+
+struct RuntimeLiveNetworkAttachMutation<'a> {
+    runtime: &'a CloudHypervisorCoreRuntime,
+    vm_id: String,
+    op_id: String,
+    attachment: cellhv_core_types::NetworkAttachmentRef,
+    outcome: Arc<Mutex<Option<LiveNetworkAttachOutcome>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::adapter::LiveVmNetworkAttachMutation for RuntimeLiveNetworkAttachMutation<'_> {
+    async fn apply(&self) -> Result<(), ChvError> {
+        let result = self
+            .runtime
+            .apply_live_network_attach_locked(&self.vm_id, &self.op_id, &self.attachment)
+            .await;
+        let failed = result.is_err();
+        *self
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
+        if failed {
+            Err(ChvError::Internal {
+                reason: "live-VM network attachment mutation failed".to_string(),
+            })
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// Test-only one-shot pause point after durable destination receiver
 /// readiness commits and before the post-boundary cancellation check /
 /// `receive_started_at` commit. Never armed in production.
@@ -3584,6 +3616,12 @@ impl CloudHypervisorCoreRuntime {
 
     /// ADR-053 O2c: attach one new NIC to a strictly Running VM without
     /// stopping, restarting, or staging a next-boot mutation.
+    ///
+    /// The entire live mutation (Running recheck, nwd port attach/rollback,
+    /// `vm.add-net`, observation, and config convergence) runs inside the
+    /// adapter's per-VM lifecycle lock via
+    /// `apply_live_vm_network_attach`, mirroring the stopped network mutation
+    /// seam.
     async fn attach_network_online(
         &self,
         vm_id: &str,
@@ -3620,6 +3658,68 @@ impl CloudHypervisorCoreRuntime {
             return Err(RuntimeFailure::AttachOnlineFieldsInvalid);
         }
         self.ensure_side_effects_unpoisoned().await?;
+        let outcome = Arc::new(Mutex::new(None));
+        let mutation = RuntimeLiveNetworkAttachMutation {
+            runtime: self,
+            vm_id: vm_id.to_string(),
+            op_id: op_id.to_string(),
+            attachment: attachment.clone(),
+            outcome: Arc::clone(&outcome),
+        };
+        match self
+            .adapter
+            .apply_live_vm_network_attach(vm_id, Some(op_id), &mutation)
+            .await
+        {
+            Ok(()) => {
+                let result = outcome
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                match result {
+                    Some(Ok(result)) => Ok(result),
+                    Some(Err(failure)) => Err(failure),
+                    None => Err(RuntimeFailure::Internal),
+                }
+            }
+            Err(crate::adapter::LiveVmNetworkAttachMutationError::RequiresRunningVm { reason }) => {
+                warn!(
+                    vm_id,
+                    operation_id = op_id,
+                    reason = %reason,
+                    "online NIC attach refused: VM is not proven Running under the lifecycle lock"
+                );
+                Err(RuntimeFailure::AttachVmNotRunning)
+            }
+            Err(crate::adapter::LiveVmNetworkAttachMutationError::Failed(error)) => {
+                let captured = outcome
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                match captured {
+                    Some(Ok(result)) => Ok(result),
+                    Some(Err(failure)) => Err(failure),
+                    None => {
+                        // Adapter failed before invoking the mutation callback
+                        // (under-lock `vm_info` inspection or refusal).
+                        match error {
+                            ChvError::NotFound { .. } => Err(RuntimeFailure::AttachVmNotFound),
+                            _ => Err(RuntimeFailure::AttachVmUnreachable),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Body of the live NIC attach mutation, executed by the adapter while the
+    /// per-VM lifecycle lock is held and the VMM has been proven Running.
+    async fn apply_live_network_attach_locked(
+        &self,
+        vm_id: &str,
+        op_id: &str,
+        attachment: &cellhv_core_types::NetworkAttachmentRef,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
         let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
         let Some(authority) = self.bound_migration_authority() else {
             return Err(RuntimeFailure::RuntimeUnavailable);
@@ -3645,12 +3745,6 @@ impl CloudHypervisorCoreRuntime {
                 return Err(RuntimeFailure::AttachVmNotFound);
             }
             Err(_) => return Err(RuntimeFailure::AttachVmStateUnobserved),
-        }
-        match self.adapter.vm_info(vm_id).await {
-            Ok(info) if info.state.eq_ignore_ascii_case("Running") => {}
-            Ok(_) => return Err(RuntimeFailure::AttachVmNotRunning),
-            Err(ChvError::NotFound { .. }) => return Err(RuntimeFailure::AttachVmNotFound),
-            Err(_) => return Err(RuntimeFailure::AttachVmUnreachable),
         }
         Self::reject_ambiguous_persisted_network_port_ids(vm_id, &vm_dir, op_id)?;
         let port_id =
@@ -3738,11 +3832,7 @@ impl CloudHypervisorCoreRuntime {
         match self.adapter.add_net(vm_id, &params, Some(op_id)).await {
             Ok(_accepted) => {}
             Err(error) => {
-                if matches!(
-                    error,
-                    ChvError::AttachNetNotApplied { .. }
-                        | ChvError::AttachNetLiveSpecUnresolved { .. }
-                ) {
+                if matches!(error, ChvError::AttachNetNotApplied { .. }) {
                     let original_detail = error.to_string();
                     let rollback = self
                         .rollback_online_network_port(
@@ -3772,6 +3862,18 @@ impl CloudHypervisorCoreRuntime {
                         error,
                         rollback,
                     ));
+                }
+                if matches!(error, ChvError::AttachNetLiveSpecUnresolved { .. }) {
+                    error!(
+                        vm_id,
+                        attachment_id = %attachment.attachment_id,
+                        port_id = %port_id,
+                        operation_id = op_id,
+                        error = %error,
+                        marker = "ATTACH_NET_LIVE_SPEC_UNRESOLVED",
+                        "online NIC add-net live spec is unresolved; preserving the nwd port/device state without rollback for inspection"
+                    );
+                    return Err(RuntimeFailure::Ambiguous);
                 }
                 error!(
                     vm_id,

@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::adapter::{
     AddDiskParams, AddNetParams, BootObservation, CloudHypervisorAdapter, ComputeUpdateOutcome,
-    StoppedVmNetworkMutation, StoppedVmNetworkMutationError, VmConfig, VmCounters, VmInfo,
+    LiveVmNetworkAttachMutation, LiveVmNetworkAttachMutationError, StoppedVmNetworkMutation,
+    StoppedVmNetworkMutationError, VmConfig, VmCounters, VmInfo,
 };
 use crate::restore_marker::{self, RestoreMarker, RestorePhase};
 
@@ -1820,6 +1821,31 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
                 reason: format!("vm {vm_id} is in state {state:?}, not a proven stopped state"),
             }),
         }
+    }
+
+    async fn apply_live_vm_network_attach(
+        &self,
+        vm_id: &str,
+        _operation_id: Option<&str>,
+        mutation: &dyn LiveVmNetworkAttachMutation,
+    ) -> Result<(), LiveVmNetworkAttachMutationError> {
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        match self.vm_info(vm_id).await {
+            Ok(info) if info.state.eq_ignore_ascii_case("Running") => {}
+            Ok(info) => {
+                return Err(LiveVmNetworkAttachMutationError::RequiresRunningVm {
+                    reason: format!(
+                        "vm {vm_id} is in state {:?}, not Running; refusing live NIC attach",
+                        info.state
+                    ),
+                });
+            }
+            Err(error) => return Err(LiveVmNetworkAttachMutationError::Failed(error)),
+        }
+        mutation
+            .apply()
+            .await
+            .map_err(LiveVmNetworkAttachMutationError::Failed)
     }
 
     async fn update_vm_compute(

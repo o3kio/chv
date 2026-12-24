@@ -3568,8 +3568,27 @@ impl LifecycleServiceImplementation {
                  {error}"
             ))
         })?;
+        // ADR-053 O2c: an offline/stopped replay must bind the complete
+        // correlation classification. Otherwise an online-journaled attach
+        // could be replayed as an offline mutation (or vice versa), allowing a
+        // stopped mutation seam to target a row/authority it was not admitted
+        // for. Compare the stable revert binding (vm/nic/expected), not
+        // `prior`, because offline replays legitimately recompute `prior`
+        // from the current desired row as that state evolves.
+        if recorded.online != correlation.online
+            || recorded.online_authority != correlation.online_authority
+            || recorded.online_node_id != correlation.online_node_id
+        {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {operation_id} already exists with a different online network attachment \
+                 classification"
+            )));
+        }
         if recorded.attachment_id != correlation.attachment_id
             || recorded.attachment != correlation.attachment
+            || recorded.revert.vm_id != correlation.revert.vm_id
+            || recorded.revert.nic_id != correlation.revert.nic_id
+            || recorded.revert.expected != correlation.revert.expected
         {
             return Err(ControlPlaneServiceError::Conflict(format!(
                 "operation {operation_id} already exists with a different network attachment request"

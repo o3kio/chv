@@ -106,9 +106,14 @@
   additive nwd `DetachVmNicRequest.preserve_tap = 6` field lets runtime
   rollback of a proven-not-applied `add_net` restore rolled-back reused-tap
   state and revert the DHCP reservation without deleting a pre-existing tap;
-  legacy detach (`preserve_tap = false`) is unchanged. Live detach/replace
-  remain stopped-only; old agents that ignore `AttachNetworkRequest.online`
-  must fail closed on their stopped-only path for a running VM, and legacy
+  legacy detach (`preserve_tap = false`) is unchanged. If transactional
+  rollback evidence (the per-process retained attach outcome) is unavailable,
+  `preserve_tap = true` fails closed with a typed `FAILED_PRECONDITION` error
+  naming `NETWORK_ATTACHMENT_ROLLBACK_UNAVAILABLE`; it never deletes the
+  pre-existing tap, blind-removes the DHCP reservation, or removes attachment
+  metadata. Live detach/replace remain stopped-only; old agents that ignore
+  `AttachNetworkRequest.online` must fail closed on their stopped-only path
+  for a running VM, and legacy
   non-Core attach refuses `online=true` in-band before side effects. After nwd
   succeeds, the Core runtime owns the live VMM `add_net` presentation, device
   observation, atomic `vm-config.json` convergence, and partial/ambiguous
