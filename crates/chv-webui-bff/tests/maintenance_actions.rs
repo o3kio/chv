@@ -17,9 +17,9 @@ use axum::http::{header, Request, StatusCode};
 use chv_common::ManualClock;
 use chv_controlplane_store::{
     AlertRepository, AlertRuleRepository, ApplyRunRepository, AuditLogRow, AuditOutboxRepository,
-    BackupRepository, DesiredStateRepository, DriftReportRepository, EventRepository, ImageRepository,
-    NetworkRepository, NodeRepository, NotificationOutboxRepository, ObservedStateRepository,
-    OperationRepository, TopologyRepository,
+    BackupRepository, DesiredStateRepository, DriftReportRepository, EventRepository,
+    ImageRepository, NetworkRepository, NodeRepository, NotificationOutboxRepository,
+    ObservedStateRepository, OperationRepository, TopologyRepository,
 };
 use chv_webui_bff::audit::AuditOutboxTicket;
 use chv_webui_bff::auth::Claims;
@@ -55,10 +55,7 @@ impl RecordingMutations {
         self.calls.lock().unwrap().clone()
     }
 
-    async fn commit_ticket(
-        &self,
-        audit: Option<&AuditOutboxTicket>,
-    ) -> Result<(), BffError> {
+    async fn commit_ticket(&self, audit: Option<&AuditOutboxTicket>) -> Result<(), BffError> {
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE;")
@@ -444,11 +441,10 @@ async fn dispatch_outbox(state: &AppState) {
         .await
         .expect("claim due outbox rows");
     for row in claimed {
-        assert!(
-            repo.complete(&row.outbox_id, now_ms + 1)
-                .await
-                .expect("complete outbox row")
-        );
+        assert!(repo
+            .complete(&row.outbox_id, now_ms + 1)
+            .await
+            .expect("complete outbox row"));
     }
 }
 
@@ -461,14 +457,12 @@ async fn scalar_count(state: &AppState, sql: &'static str) -> i64 {
 }
 
 async fn seed_node(state: &AppState, node_id: &str, display_name: &str) {
-    sqlx::query(
-        "INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', ?)",
-    )
-    .bind(node_id)
-    .bind(display_name)
-    .execute(&state.pool)
-    .await
-    .expect("seed node");
+    sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', ?)")
+        .bind(node_id)
+        .bind(display_name)
+        .execute(&state.pool)
+        .await
+        .expect("seed node");
 }
 
 async fn seed_removed_node(state: &AppState, node_id: &str) {
@@ -495,7 +489,13 @@ struct WindowSeed<'a> {
 }
 
 impl<'a> WindowSeed<'a> {
-    fn basic(id: &'a str, scope_id: &'a str, status: &'a str, starts_at: &'a str, ends_at: &'a str) -> Self {
+    fn basic(
+        id: &'a str,
+        scope_id: &'a str,
+        status: &'a str,
+        starts_at: &'a str,
+        ends_at: &'a str,
+    ) -> Self {
         Self {
             id,
             scope_kind: "node",
@@ -635,7 +635,11 @@ async fn read_projection_reports_stored_fields_derived_status_and_known_counts()
 
     let viewer = token(state, "u-viewer", "viewer", "viewer");
     let (status, body) = body_json(
-        send(state, post_json("/v1/maintenance", Some(&viewer), json!({}))).await,
+        send(
+            state,
+            post_json("/v1/maintenance", Some(&viewer), json!({})),
+        )
+        .await,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -702,11 +706,13 @@ async fn read_projection_reports_stored_fields_derived_status_and_known_counts()
 
     // Advancing the clock changes only the derived projection; terminal rows
     // stay terminal and stored rows are never rewritten by reads.
-    fixture
-        .clock
-        .set(datetime!(2026-12-25 00:00:00 UTC));
+    fixture.clock.set(datetime!(2026-12-25 00:00:00 UTC));
     let (status, body) = body_json(
-        send(state, post_json("/v1/maintenance", Some(&viewer), json!({}))).await,
+        send(
+            state,
+            post_json("/v1/maintenance", Some(&viewer), json!({})),
+        )
+        .await,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -763,7 +769,11 @@ async fn create_window_validates_authorizes_audits_and_only_inserts_window() {
     let (status, _) = body_json(
         send(
             state,
-            post_json("/v1/maintenance/windows/create", Some(&viewer), valid.clone()),
+            post_json(
+                "/v1/maintenance/windows/create",
+                Some(&viewer),
+                valid.clone(),
+            ),
         )
         .await,
     )
@@ -772,7 +782,10 @@ async fn create_window_validates_authorizes_audits_and_only_inserts_window() {
     let denied = audit_rows_for_path(state, "/v1/maintenance/windows/create").await;
     assert_eq!(denied.len(), 1);
     assert_eq!(denied[0].action, "maintenance_window.create");
-    assert_eq!(denied[0].resource_kind.as_deref(), Some("maintenance_window"));
+    assert_eq!(
+        denied[0].resource_kind.as_deref(),
+        Some("maintenance_window")
+    );
     assert_eq!(denied[0].actor_username, "viewer");
     assert_eq!(denied[0].outcome, "denied");
     assert_eq!(denied[0].status_code, 403);
@@ -812,16 +825,24 @@ async fn create_window_validates_authorizes_audits_and_only_inserts_window() {
     assert_eq!(window["affected_nodes_known"], true);
     assert!(created["audit_id"].is_string());
 
-    let row: (String, String, String, String, String, String, Option<String>, Option<String>) =
-        sqlx::query_as(
-            r#"SELECT scope_kind, scope_id, window_status, requested_by, updated_by, reason,
+    let row: (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        r#"SELECT scope_kind, scope_id, window_status, requested_by, updated_by, reason,
                       started_at, ended_at
                FROM maintenance_windows WHERE maintenance_window_id = ?"#,
-        )
-        .bind(&window_id)
-        .fetch_one(&state.pool)
-        .await
-        .expect("stored window");
+    )
+    .bind(&window_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("stored window");
     assert_eq!(row.0, "node");
     assert_eq!(row.1, "node-a");
     assert_eq!(row.2, "scheduled");
@@ -833,7 +854,11 @@ async fn create_window_validates_authorizes_audits_and_only_inserts_window() {
 
     // Adopted mutation wrote one pending outbox row, no direct row yet.
     assert_eq!(
-        scalar_count(state, "SELECT COUNT(*) FROM audit_outbox WHERE status = 'pending'").await,
+        scalar_count(
+            state,
+            "SELECT COUNT(*) FROM audit_outbox WHERE status = 'pending'"
+        )
+        .await,
         1
     );
     let direct = audit_rows_for_path(state, "/v1/maintenance/windows/create").await;
@@ -845,10 +870,7 @@ async fn create_window_validates_authorizes_audits_and_only_inserts_window() {
         .find(|row| row.outcome == "success")
         .expect("success audit row");
     assert_eq!(success.action, "maintenance_window.create");
-    assert_eq!(
-        success.resource_kind.as_deref(),
-        Some("maintenance_window")
-    );
+    assert_eq!(success.resource_kind.as_deref(), Some("maintenance_window"));
     assert_eq!(success.resource_id.as_deref(), Some(window_id.as_str()));
     assert_eq!(success.actor_username, "ops");
     assert_eq!(success.actor_role, "operator");
@@ -896,7 +918,11 @@ async fn create_window_validates_authorizes_audits_and_only_inserts_window() {
     let (status, response) = body_json(
         send(
             state,
-            post_json("/v1/maintenance/windows/create", Some(&operator), offset_body),
+            post_json(
+                "/v1/maintenance/windows/create",
+                Some(&operator),
+                offset_body,
+            ),
         )
         .await,
     )
@@ -974,7 +1000,11 @@ async fn create_window_validates_authorizes_audits_and_only_inserts_window() {
         let (status, response) = body_json(
             send(
                 state,
-                post_json("/v1/maintenance/windows/create", Some(&operator), body.clone()),
+                post_json(
+                    "/v1/maintenance/windows/create",
+                    Some(&operator),
+                    body.clone(),
+                ),
             )
             .await,
         )
@@ -1089,7 +1119,10 @@ async fn cancel_window_only_transitions_non_terminal_rows_and_audits() {
     let denied = audit_rows_for_path(state, "/v1/maintenance/windows/cancel").await;
     assert_eq!(denied.len(), 1);
     assert_eq!(denied[0].action, "maintenance_window.cancel");
-    assert_eq!(denied[0].resource_kind.as_deref(), Some("maintenance_window"));
+    assert_eq!(
+        denied[0].resource_kind.as_deref(),
+        Some("maintenance_window")
+    );
     assert_eq!(denied[0].outcome, "denied");
     assert_eq!(
         sqlx::query_scalar::<_, String>(
@@ -1121,7 +1154,13 @@ async fn cancel_window_only_transitions_non_terminal_rows_and_audits() {
         assert_eq!(response["window"]["status"], "cancelled");
         assert_eq!(response["window"]["ended_at"], "2026-12-24T10:00:00Z");
         assert_eq!(response["window"]["updated_at"], "2026-12-24T10:00:00Z");
-        let stored: (String, Option<String>, String, Option<String>, Option<String>) = sqlx::query_as(
+        let stored: (
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+        ) = sqlx::query_as(
             "SELECT window_status, updated_by, reason, ended_at, requested_by \
              FROM maintenance_windows WHERE maintenance_window_id = ?",
         )
@@ -1130,7 +1169,10 @@ async fn cancel_window_only_transitions_non_terminal_rows_and_audits() {
         .await
         .expect("stored cancelled window");
         assert_eq!(stored.0, "cancelled");
-        assert!(matches!(stored.1.as_deref(), Some("u-ops") | Some("u-admin")));
+        assert!(matches!(
+            stored.1.as_deref(),
+            Some("u-ops") | Some("u-admin")
+        ));
         assert_eq!(stored.2, "kernel upgrade");
         assert_eq!(stored.3.as_deref(), Some("2026-12-24T10:00:00Z"));
         assert_eq!(stored.4.as_deref(), Some("u-operator"));
@@ -1189,7 +1231,10 @@ async fn cancel_window_only_transitions_non_terminal_rows_and_audits() {
     .expect("desired state unchanged");
     assert_eq!(desired.0, "Maintenance");
     assert_eq!(desired.1, 1);
-    assert_eq!(scalar_count(state, "SELECT COUNT(*) FROM operations").await, 1);
+    assert_eq!(
+        scalar_count(state, "SELECT COUNT(*) FROM operations").await,
+        1
+    );
     assert_eq!(scalar_count(state, "SELECT COUNT(*) FROM vms").await, 1);
 
     // Successful cancellations adopted the audit ticket; dispatch proves rows.
@@ -1342,40 +1387,55 @@ async fn host_action_passthrough_routes_carry_dialog_options_and_audit() {
     assert_eq!(not_ready["code"], "NODE_NOT_SCHEDULABLE");
 
     let calls = fixture.mutations.calls();
-    assert_eq!(calls[0], json!({
-        "kind": "enter_maintenance",
-        "node_id": "node-a",
-        "reason": "kernel upgrade",
-        "force": true,
-        "requested_by": "u-op"
-    }));
-    assert_eq!(calls[1], json!({
-        "kind": "drain_node",
-        "node_id": "node-a",
-        "allow_workload_stop": true,
-        "requested_by": "u-op"
-    }));
-    assert_eq!(calls[2], json!({
-        "kind": "drain_node",
-        "node_id": "node-a",
-        "allow_workload_stop": false,
-        "requested_by": "u-op"
-    }));
-    assert_eq!(calls[3], json!({
-        "kind": "mutate_node",
-        "node_id": "node-a",
-        "action": "exit_maintenance",
-        "requested_by": "u-op"
-    }));
+    assert_eq!(
+        calls[0],
+        json!({
+            "kind": "enter_maintenance",
+            "node_id": "node-a",
+            "reason": "kernel upgrade",
+            "force": true,
+            "requested_by": "u-op"
+        })
+    );
+    assert_eq!(
+        calls[1],
+        json!({
+            "kind": "drain_node",
+            "node_id": "node-a",
+            "allow_workload_stop": true,
+            "requested_by": "u-op"
+        })
+    );
+    assert_eq!(
+        calls[2],
+        json!({
+            "kind": "drain_node",
+            "node_id": "node-a",
+            "allow_workload_stop": false,
+            "requested_by": "u-op"
+        })
+    );
+    assert_eq!(
+        calls[3],
+        json!({
+            "kind": "mutate_node",
+            "node_id": "node-a",
+            "action": "exit_maintenance",
+            "requested_by": "u-op"
+        })
+    );
     assert_eq!(calls[4]["action"], "pause_scheduling");
     assert_eq!(calls[5]["action"], "resume_scheduling");
-    assert_eq!(calls[6], json!({
-        "kind": "remove_node",
-        "node_id": "node-a",
-        "allow_workload_stop": true,
-        "reason": "retired",
-        "requested_by": "u-admin"
-    }));
+    assert_eq!(
+        calls[6],
+        json!({
+            "kind": "remove_node",
+            "node_id": "node-a",
+            "allow_workload_stop": true,
+            "reason": "retired",
+            "requested_by": "u-admin"
+        })
+    );
     assert_eq!(calls[7]["kind"], "drain_node");
     assert_eq!(calls[8]["kind"], "mutate_node");
     assert_eq!(calls.len(), 9, "operator removal must not dispatch");
@@ -1391,6 +1451,12 @@ async fn host_action_passthrough_routes_carry_dialog_options_and_audit() {
         assert_eq!(row.resource_id.as_deref(), Some("node-a"));
         assert_eq!(row.status_code, 200);
     }
-    assert!(rows.iter().any(|row| row.outcome == "failed" && row.resource_id.as_deref() == Some("node-blocked")));
-    assert!(rows.iter().any(|row| row.outcome == "failed" && row.resource_id.as_deref() == Some("node-not-ready")));
+    assert!(rows
+        .iter()
+        .any(|row| row.outcome == "failed" && row.resource_id.as_deref() == Some("node-blocked")));
+    assert!(
+        rows.iter()
+            .any(|row| row.outcome == "failed"
+                && row.resource_id.as_deref() == Some("node-not-ready"))
+    );
 }

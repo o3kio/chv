@@ -74,15 +74,12 @@ pub async fn get_maintenance(
     .await
     .map_err(|e| BffError::Internal(format!("failed to get maintenance nodes: {}", e)))?;
 
-    let window_sql = format!(
-        "{WINDOW_SELECT} ORDER BY mw.starts_at DESC, mw.maintenance_window_id ASC"
-    );
+    let window_sql =
+        format!("{WINDOW_SELECT} ORDER BY mw.starts_at DESC, mw.maintenance_window_id ASC");
     let windows = sqlx::query_as::<_, MaintenanceWindowRow>(sqlx::AssertSqlSafe(window_sql))
         .fetch_all(&state.pool)
         .await
-        .map_err(|e| {
-            BffError::Internal(format!("failed to get maintenance windows: {}", e))
-        })?;
+        .map_err(|e| BffError::Internal(format!("failed to get maintenance windows: {}", e)))?;
 
     let pending_actions = nodes
         .iter()
@@ -150,9 +147,7 @@ pub async fn create_maintenance_window(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            BffError::BadRequest("scope_kind is required (supported: node)".into())
-        })?;
+        .ok_or_else(|| BffError::BadRequest("scope_kind is required (supported: node)".into()))?;
     if scope_kind != "node" {
         return Err(BffError::BadRequest(format!(
             "unsupported scope_kind '{scope_kind}': only 'node' is supported"
@@ -220,13 +215,12 @@ pub async fn create_maintenance_window(
         .await
         .map_err(|e| BffError::Internal(format!("failed to begin maintenance window tx: {e}")))?;
 
-    let node_exists: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM nodes WHERE node_id = ? AND removed_at IS NULL",
-    )
-    .bind(scope_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|e| BffError::Internal(format!("failed to check scope node: {e}")))?;
+    let node_exists: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM nodes WHERE node_id = ? AND removed_at IS NULL")
+            .bind(scope_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| BffError::Internal(format!("failed to check scope node: {e}")))?;
     if node_exists.is_none() {
         return Err(BffError::NotFound(format!(
             "node {scope_id} not found or removed"
@@ -313,9 +307,7 @@ pub async fn cancel_maintenance_window(
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| BffError::Internal(format!("failed to load maintenance window: {e}")))?
-        .ok_or_else(|| {
-            BffError::NotFound(format!("maintenance window {window_id} not found"))
-        })?;
+        .ok_or_else(|| BffError::NotFound(format!("maintenance window {window_id} not found")))?;
 
     let stored_status = row.window_status.trim().to_ascii_lowercase();
     if stored_status == "cancelled" || stored_status == "completed" {
