@@ -1091,6 +1091,7 @@ async fn destination_capacity_rejection_is_synchronous_and_same_token_retry_succ
 
     let handle = open_source_volume(&backend, "vol-cap", "vol-cap.img", BLOCK).await;
     svc.sessions().upsert(chv_stord_core::session::Session {
+        backend_handle: String::new(),
         volume_id: "vol-cap".to_string(),
         vm_id: None,
         attachment_handle: handle.clone(),
@@ -1265,6 +1266,7 @@ async fn pause_signal_latches_for_senders_not_yet_at_their_gate() {
 
     let handle = open_source_volume(&backend, "vol-latch", "vol-latch.img", 2 * BLOCK).await;
     svc.sessions().upsert(chv_stord_core::session::Session {
+        backend_handle: String::new(),
         volume_id: "vol-latch".to_string(),
         vm_id: None,
         attachment_handle: handle.clone(),
@@ -1394,6 +1396,7 @@ async fn resume_after_completion_is_a_benign_noop() {
 
     let handle = open_source_volume(&backend, "vol-resume", "vol-resume.img", 2 * BLOCK).await;
     svc.sessions().upsert(chv_stord_core::session::Session {
+        backend_handle: String::new(),
         volume_id: "vol-resume".to_string(),
         vm_id: None,
         attachment_handle: handle.clone(),
@@ -1737,6 +1740,7 @@ async fn source_stord_kill_mid_transfer_fails_fast_and_destination_cleans_partia
             );
             let handle = open_source_volume(&backend, "vol-restart", "vol-restart.img", BLOCK).await;
             svc.sessions().upsert(chv_stord_core::session::Session {
+                backend_handle: String::new(),
                 volume_id: "vol-restart".to_string(),
                 vm_id: None,
                 attachment_handle: handle.clone(),
@@ -2008,6 +2012,7 @@ async fn source_stord_kill_mid_transfer_fails_fast_and_destination_cleans_partia
     // volume/journal are gone, so a fresh trigger succeeds end-to-end.
     let handle = open_source_volume(&second_backend, "vol-restart", "vol-restart.img", BLOCK).await;
     second.sessions().upsert(chv_stord_core::session::Session {
+        backend_handle: String::new(),
         volume_id: "vol-restart".to_string(),
         vm_id: None,
         attachment_handle: handle.clone(),

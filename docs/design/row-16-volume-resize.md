@@ -318,12 +318,14 @@ chvctl contract compilation, and immutable migration checksums.
 
 Residual and explicitly non-scope: resize for `lvm`/`ceph`/`iscsi`/`nfs`,
 qcow2/unknown images, online/running/paused/transitioning/unobserved attached
-volumes in production (O2a online remains default-off and unqualified), disk
-hot-plug, guest filesystem growth automation, live-KVM qualification, and
-UI/CLI online controls remain unsupported/legacy-only or design-only per
-ADR-053; the merged C1b stopped/offline-only `chvctl vm disk resize` CLI
-exists but exposes no online intent or capability, so online remains
-default-off/unqualified. Row 16 stays **Open —
-local raw detached and offline-attached growth-only qualification; O2a online
-default-off/unqualified** until classes/cases are implemented/qualified or
-explicitly dispositioned and the legacy handler is removed.
+volumes in production (O2a online remains default-off and unqualified), guest
+filesystem growth automation, live-KVM qualification, and UI/CLI online
+controls remain unsupported/legacy-only or default-off/unqualified per
+ADR-053; online disk attach (O2b) is implemented separately behind a
+default-off/unqualified internal gate with no UI/CLI control or advertised
+token; the merged C1b stopped/offline-only `chvctl vm disk resize` CLI exists
+but exposes no online intent or capability, so online remains default-off/
+unqualified. Row 16 stays **Open — local raw detached and offline-attached
+growth-only qualification; O2a online default-off/unqualified** until
+classes/cases are implemented/qualified or explicitly dispositioned and the
+legacy handler is removed.

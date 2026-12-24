@@ -6478,6 +6478,18 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .volume
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing volume"))?;
+        if !inner.online && !inner.attachment_id.is_empty() {
+            return Ok(Response::new(proto::AckResponse {
+                result: typed_refusal_meta(
+                    &meta.operation_id,
+                    self.cache.lock().await.observed_generation.clone(),
+                    &ChvError::InvalidArgument {
+                        field: "attachment_id".to_owned(),
+                        reason: "must be empty unless online attach intent is set".to_owned(),
+                    },
+                ),
+            }));
+        }
         if let Some(ref authority) = self.core_authority {
             // E07: core-managed authority owns the topology change. Translate
             // the legacy carrier into a durable Core AttachVolume through the
@@ -6507,6 +6519,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     vm_id: vol.vm_id.clone(),
                     volume_id: vol.volume_id.clone(),
                     spec_json: vol.volume_spec_json.clone(),
+                    attachment_id: inner.attachment_id.clone(),
+                    online: inner.online,
                 },
                 expected_version,
             )
@@ -6530,6 +6544,22 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     human_summary: outcome.human_summary,
                     receiver_url: String::new(),
                 }),
+            }));
+        }
+        if inner.online {
+            // ADR-053 O2b fail-closed: the legacy non-Core inline path cannot
+            // prove strict Running/durable observe semantics, so it must never
+            // silently attach online intent through the stopped/next-boot path.
+            let observed_generation = self.cache.lock().await.observed_generation.clone();
+            return Ok(Response::new(proto::AckResponse {
+                result: typed_refusal_meta(
+                    &meta.operation_id,
+                    observed_generation,
+                    &ChvError::InvalidArgument {
+                        field: "online".to_owned(),
+                        reason: "online attach requires durable Core authority and is unavailable on the legacy path".to_owned(),
+                    },
+                ),
             }));
         }
         {
@@ -14449,6 +14479,9 @@ mod tests {
                 vm_id: "vm-1".to_string(),
                 volume_spec_json: spec_json.to_vec(),
             }),
+
+            attachment_id: String::new(),
+            online: false,
         };
 
         // The CP producer's exact bytes for a class-carrying volume.
@@ -14681,6 +14714,9 @@ mod tests {
                 vm_id: "vm-1".to_string(),
                 volume_spec_json: spec_json.to_vec(),
             }),
+
+            attachment_id: String::new(),
+            online: false,
         };
 
         for (label, volume_id, spec_json, expected) in [
@@ -14786,6 +14822,8 @@ mod tests {
                     vm_id: "vm-1".to_string(),
                     volume_spec_json: br#"{"backend_class":"nfs","locator":"vol-nfs-fail.img","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}"#.to_vec(),
                 }),
+                attachment_id: String::new(),
+                online: false,
             }),
         )
         .await;
@@ -14841,6 +14879,9 @@ mod tests {
                     vm_id: "vm-1".to_string(),
                     volume_spec_json: br#"{}"#.to_vec(),
                 }),
+
+                attachment_id: String::new(),
+                online: false,
             }),
         )
         .await;
@@ -16715,6 +16756,7 @@ mod tests {
                             direct: None,
                             locator: None,
                         },
+                        online: false,
                     },
                 })
                 .await
@@ -18102,6 +18144,9 @@ mod tests {
                     vm_id: "vm-1".to_string(),
                     volume_spec_json: spec.to_vec(),
                 }),
+
+                attachment_id: String::new(),
+                online: false,
             }),
         )
         .await
@@ -19150,6 +19195,9 @@ mod tests {
                     vm_id: "vm-e2e".to_string(),
                     volume_spec_json: br#"{"locator":"vol-e2e.img"}"#.to_vec(),
                 }),
+
+                attachment_id: String::new(),
+                online: false,
             }),
         )
         .await;
@@ -19254,6 +19302,9 @@ mod tests {
                     vm_id: "vm-detach".to_string(),
                     volume_spec_json: br#"{"locator":"vol-detach.img"}"#.to_vec(),
                 }),
+
+                attachment_id: String::new(),
+                online: false,
             }),
         )
         .await;
@@ -19379,6 +19430,9 @@ mod tests {
                     vm_id: "vm-cl".to_string(),
                     volume_spec_json: br#"{"locator":"vol-cl-tgt.img"}"#.to_vec(),
                 }),
+
+                attachment_id: String::new(),
+                online: false,
             }),
         )
         .await;
@@ -26727,6 +26781,9 @@ mod tests {
                             vm_id: "vm-attach".to_string(),
                             volume_spec_json: br#"{"backend_class":"local"}"#.to_vec(),
                         }),
+
+                        attachment_id: String::new(),
+                        online: false,
                     }),
                 )
                 .await
@@ -26966,6 +27023,9 @@ mod tests {
                 vm_id: "vm-replay".to_string(),
                 volume_spec_json: br#"{"backend_class":"local"}"#.to_vec(),
             }),
+
+            attachment_id: String::new(),
+            online: false,
         };
 
         // First dispatch: accepted, executed, acked ok.
@@ -29066,6 +29126,9 @@ mod tests {
                     vm_id: "vm-standby".to_string(),
                     volume_spec_json: spec_json.to_vec(),
                 }),
+
+                attachment_id: String::new(),
+                online: false,
             }),
         )
         .await;
@@ -31035,6 +31098,212 @@ mod tests {
             assert_eq!(err.code(), tonic::Code::InvalidArgument, "{label}");
         }
 
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+    /// ADR-053 O2b: on a legacy/non-Core node the attach RPC refuses online
+    /// intent (and an attachment_id without online intent) as an in-band
+    /// typed terminal refusal before any stord open or lease fallback.
+    #[tokio::test]
+    async fn legacy_attach_volume_refuses_online_and_partial_attachment_intent() {
+        let (server, opens, _dir) =
+            create_volume_test_server_with_leases(MockLeaseAuthority::granting(3)).await;
+        let request =
+            |operation_id: &str, attachment_id: &str, online: bool| proto::AttachVolumeRequest {
+                meta: Some(proto::RequestMeta {
+                    operation_id: operation_id.to_string(),
+                    ..test_meta("1")
+                }),
+                node_id: "node-1".to_string(),
+                volume: Some(proto::VolumeMutationSpec {
+                    volume_id: "vol-legacy-online".to_string(),
+                    vm_id: "vm-legacy-online".to_string(),
+                    volume_spec_json:
+                        br#"{"backend_class":"local","locator":"vol-legacy-online.img"}"#.to_vec(),
+                }),
+                attachment_id: attachment_id.to_string(),
+                online,
+            };
+        for (operation_id, attachment_id, online, expected_needle) in [
+            (
+                "op-legacy-online-attach",
+                "disk-legacy-online",
+                true,
+                "Core authority",
+            ),
+            (
+                "op-legacy-partial-attachment",
+                "disk-legacy-online",
+                false,
+                "unless online",
+            ),
+        ] {
+            let resp = proto::lifecycle_service_server::LifecycleService::attach_volume(
+                &server,
+                Request::new(request(operation_id, attachment_id, online)),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{operation_id} must be an in-band refusal, got transport error: {error}")
+            });
+            let meta = resp
+                .into_inner()
+                .result
+                .expect("in-band refusal must carry result meta");
+            assert_eq!(meta.status, chv_common::ACK_STATUS_FAILED, "{operation_id}");
+            assert_eq!(meta.error_code, "INVALID_ARGUMENT", "{operation_id}");
+            assert!(
+                meta.human_summary.contains(expected_needle),
+                "{operation_id} must name the refusal ({expected_needle}): {}",
+                meta.human_summary
+            );
+        }
+        assert!(
+            opens.opens.lock().unwrap().is_empty(),
+            "refused online/partial attach must never open stord"
+        );
+        assert!(
+            opens.lease_releases.lock().unwrap().is_empty(),
+            "refused online/partial attach must never acquire or release a lease"
+        );
+    }
+
+    /// ADR-053 O2b: the Core-managed attach RPC forwards explicit online
+    /// intent and attachment identity to the durable adapter. A stopped VM
+    /// therefore fails Core's strict Running qualification before journaling
+    /// (an offline attach would have been accepted), and malformed/partial
+    /// online fields fail conversion without journaling anything.
+    #[tokio::test]
+    async fn core_managed_attach_forwards_online_intent_and_refuses_unqualified_before_journal() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let spec = r#"{"name":"vm-online-attach","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[],"nics":[]}"#;
+        proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(desired_state_request(
+                submit_meta("1"),
+                "vm-online-attach",
+                "vm-online-attach",
+                spec,
+            )),
+        )
+        .await
+        .expect("generation-1 create must be accepted");
+
+        let attach = |operation_id: &str,
+                      volume_id: &str,
+                      attachment_id: &str,
+                      spec_json: &[u8],
+                      online: bool| {
+            proto::AttachVolumeRequest {
+                meta: Some(lifecycle_meta(operation_id, "2")),
+                node_id: "node-1".to_string(),
+                volume: Some(proto::VolumeMutationSpec {
+                    volume_id: volume_id.to_string(),
+                    vm_id: "vm-online-attach".to_string(),
+                    volume_spec_json: spec_json.to_vec(),
+                }),
+                attachment_id: attachment_id.to_string(),
+                online,
+            }
+        };
+        let canonical = br#"{"backend_class":"local","locator":"vol-online-attach.img"}"#;
+
+        // A stopped VM fails Core's strict online Running qualification. This
+        // proves the handler forwarded online=true + exact attachment identity.
+        let stopped = proto::lifecycle_service_server::LifecycleService::attach_volume(
+            &server,
+            Request::new(attach(
+                "op-online-attach-stopped",
+                "vol-online-attach",
+                "disk-online-attach",
+                canonical,
+                true,
+            )),
+        )
+        .await
+        .expect_err("stopped VM must not accept online attach");
+        assert_eq!(stopped.code(), tonic::Code::InvalidArgument);
+        assert!(
+            stopped.message().contains("desired+observed Running"),
+            "the refusal must be Core's online Running gate: {}",
+            stopped.message()
+        );
+
+        // Offline intent with an attachment_id is refused in-band before
+        // adaptation/submission.
+        let offline = proto::lifecycle_service_server::LifecycleService::attach_volume(
+            &server,
+            Request::new(attach(
+                "op-offline-with-attachment-id",
+                "vol-offline-id",
+                "disk-offline-id",
+                br#"{"backend_class":"local"}"#,
+                false,
+            )),
+        )
+        .await
+        .expect("partial offline attachment id is an in-band terminal refusal");
+        let offline_meta = offline
+            .into_inner()
+            .result
+            .expect("partial offline refusal meta");
+        assert_eq!(offline_meta.status, chv_common::ACK_STATUS_FAILED);
+        assert_eq!(offline_meta.error_code, "INVALID_ARGUMENT");
+        assert!(
+            offline_meta.human_summary.contains("unless online"),
+            "partial offline refusal must name the cause: {}",
+            offline_meta.human_summary
+        );
+
+        // Online intent without an id or with unknown fields fails adapter
+        // conversion before submission.
+        for (operation_id, request, expected_needle) in [
+            (
+                "op-online-missing-attachment-id",
+                attach(
+                    "op-online-missing-attachment-id",
+                    "vol-online-missing-id",
+                    "",
+                    canonical,
+                    true,
+                ),
+                "attachment_id",
+            ),
+            (
+                "op-online-unknown-field",
+                attach(
+                    "op-online-unknown-field",
+                    "vol-online-unknown",
+                    "disk-online-unknown",
+                    br#"{"backend_class":"local","locator":"vol-online-unknown.img","size_bytes":4096}"#,
+                    true,
+                ),
+                "size_bytes",
+            ),
+        ] {
+            let error = proto::lifecycle_service_server::LifecycleService::attach_volume(
+                &server,
+                Request::new(request),
+            )
+            .await
+            .expect_err(operation_id);
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{operation_id}");
+            assert!(
+                error.message().contains(expected_needle),
+                "{operation_id} must name the cause ({expected_needle}): {}",
+                error.message()
+            );
+        }
+        assert!(
+            authority
+                .operations()
+                .await
+                .unwrap()
+                .iter()
+                .all(|entry| entry.operation.kind
+                    != cellhv_core_types::OperationKind::AttachVolume),
+            "refused online/partial/malformed attach must journal nothing"
+        );
         authority.shutdown().await.unwrap();
         join.join().await.unwrap();
     }

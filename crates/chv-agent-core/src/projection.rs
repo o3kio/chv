@@ -300,7 +300,9 @@ impl ProjectingCoreRuntime {
             // fragment and attachment axis — never leave the cache claiming
             // the old disk set (a stale fragment would fail-open the
             // buffered-I/O migration check for a just-attached nfs disk).
-            MutationCommand::AttachVolume { vm_id, attachment } => {
+            MutationCommand::AttachVolume {
+                vm_id, attachment, ..
+            } => {
                 let mut cache = self.cache.lock().await;
                 cache.project_attach_disk(vm_id.as_str(), attachment)
             }
@@ -1254,6 +1256,7 @@ mod tests {
                 envelope(MutationCommand::AttachVolume {
                     vm_id: VmId::new("vm-a").unwrap(),
                     attachment: attachment.clone(),
+                    online: false,
                 }),
             ))
             .await

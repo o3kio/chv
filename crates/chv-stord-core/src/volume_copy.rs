@@ -554,6 +554,7 @@ pub(crate) async fn start_copy<B: StorageBackend>(
     // live after COMPLETED until the CP closes it post-commit (D-E08-6); a
     // failed/cancelled copy releases it so the source is usable again.
     sessions.upsert(Session {
+        backend_handle: String::new(),
         volume_id: volume_id.clone(),
         vm_id: None,
         attachment_handle: source.attachment_handle.clone(),
@@ -1708,6 +1709,7 @@ mod tests {
 
         let svc = service(root.path());
         svc.sessions().upsert(Session {
+            backend_handle: String::new(),
             volume_id: "vol-1".to_string(),
             vm_id: None,
             attachment_handle: "local-vol-1-stale-copy".to_string(),
@@ -1718,6 +1720,7 @@ mod tests {
             backend_class: "local".to_string(),
         });
         svc.sessions().upsert(Session {
+            backend_handle: String::new(),
             volume_id: "vol-1".to_string(),
             vm_id: None,
             attachment_handle: "local-vol-1-open".to_string(),
@@ -1750,6 +1753,7 @@ mod tests {
         std::fs::write(&source, pattern(1024, 1)).unwrap();
         let svc = service(root.path());
         svc.sessions().upsert(Session {
+            backend_handle: String::new(),
             volume_id: "vol-1".to_string(),
             vm_id: None,
             attachment_handle: "local-vol-1-open".to_string(),
@@ -1760,6 +1764,7 @@ mod tests {
             backend_class: "local".to_string(),
         });
         svc.sessions().upsert(Session {
+            backend_handle: String::new(),
             volume_id: "vol-1".to_string(),
             vm_id: None,
             attachment_handle: "local-vol-1-copy".to_string(),
@@ -1786,6 +1791,7 @@ mod tests {
                 policy: None,
                 lease: None,
                 standby: false,
+                attachment_id: String::new(),
             }),
         )
         .await
@@ -2041,6 +2047,7 @@ mod tests {
         let sessions = Arc::new(SessionTable::new());
         let source_handle = handle_for("vol-1", &source);
         sessions.upsert(Session {
+            backend_handle: String::new(),
             volume_id: "vol-1".to_string(),
             vm_id: None,
             attachment_handle: source_handle.clone(),
@@ -2447,6 +2454,7 @@ mod tests {
         let attached = root.path().join("vol-1.img");
         std::fs::write(&attached, &bytes).unwrap();
         svc.sessions().upsert(Session {
+            backend_handle: String::new(),
             volume_id: "vol-1".to_string(),
             vm_id: Some("vm-1".to_string()),
             attachment_handle: handle_for("vol-1", &attached),
@@ -2490,6 +2498,7 @@ mod tests {
         ));
         copies.admit(task.clone()).await.unwrap();
         sessions.upsert(Session {
+            backend_handle: String::new(),
             volume_id: "vol-1".to_string(),
             vm_id: None,
             attachment_handle: "handle-1".to_string(),

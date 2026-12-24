@@ -337,29 +337,37 @@ persist the terminal Core outcome; explicit `legacy` returns typed
 through the explicit Core network operations instead. `apply_network_policy`
 remains the shared firewall-policy carrier.
 
-## Online volume resize, disk attach, and NIC attach (ADR-053; O2a volume resize default-off, disk/NIC design-only)
+## Online volume resize, disk attach, and NIC attach (ADR-053; O2a volume resize and O2b disk attach default-off, live NIC design-only)
 
 [ADR-053](../adr/053-online-volume-and-network-attachment.md) defines the
 contract for growing an attached volume, attaching a disk, and attaching a NIC
-to a running VM without shutdown. O2a implements only the online volume-resize
-carrier/stord/runtime path behind a default-false internal gate; the agent
-does not advertise the compatibility token, while CP/BFF admission requires an
-exact durable owning-node capability report (additive CP migration
-`0107_node_feature_capabilities.sql`), no UI/CLI, and no live-KVM qualification;
-default online resize requests are refused and existing stopped/offline
-behavior and row 8/16 boundaries remain unchanged. Online disk
-attach and live NIC attach remain design-only and unimplemented.
+to a running VM without shutdown. O2a implements the online volume-resize
+carrier/stord/runtime path and O2b implements the online disk-attach
+carrier/stord/runtime path, each behind a default-false internal gate; the
+agent does not advertise `online-volume-resize` or `online-volume-attach`,
+while CP/BFF admission requires exact `core-managed` authority and an exact
+durable owning-node capability report (reusing additive CP migration
+`0107_node_feature_capabilities.sql`; absent/empty/stale/malformed reports and
+malformed/partial online fields fail closed before journaling and dispatch
+rechecks withdrawal), no UI/CLI online control, and no live-KVM qualification;
+default online requests are refused and existing stopped/offline behavior and
+row 8/16 boundaries remain unchanged. Live NIC attach remains design-only and
+unimplemented.
 
-The target agent/Core responsibilities are:
+The agent/Core responsibilities are:
 
-- **Explicit online intent and capability gate.** Running-VM resize/NIC attach
-  uses additive online intent (`ResizeVolumeRequest.online`/`attachment_id`,
-  `AttachNetworkRequest.online`); running-VM disk attach uses dedicated
-  `AttachVolume` classified as online. The agent/runtime must require the
-  corresponding default-off token (`online-volume-resize`,
-  `online-volume-attach`, `online-nic-attach`) before journaling or side
-  effects and must fail closed rather than downgrade to stopped staging,
-  legacy `add_disk`/`resize_disk`/`add_net`, or stopped network mutation.
+- **Explicit online intent and capability gate.** Running-VM resize/disk attach/
+  NIC attach uses additive online intent (`ResizeVolumeRequest.online`/
+  `attachment_id`, `AttachVolumeRequest.online`/`attachment_id`, stord
+  `OpenVolumeRequest.attachment_id`, `AttachNetworkRequest.online`). The
+  agent/runtime must require the corresponding default-off token
+  (`online-volume-resize`, `online-volume-attach`, `online-nic-attach`) before
+  journaling or side effects and must fail closed rather than downgrade to
+  stopped staging, legacy `add_disk`/`resize_disk`/`add_net`, or stopped
+  network mutation. Legacy/non-Core attach refuses online intent and
+  attachment_id-without-online as a typed in-band refusal before stord open or
+  lease fallback. Offline/absent-default canonical requests/digests stay
+  byte-compatible.
 - **Serialization and durable evidence.** Each online operation is a
   Core-journaled operation with VM/volume lock subjects and durable step
   evidence. It must not stop/restart/recreate the VMM. Replay must not repeat a
@@ -372,10 +380,23 @@ The target agent/Core responsibilities are:
   against the reachable running VMM. The runtime never derives the disk id
   from `volume_id`, never closes the live session on ambiguity, and never
   calls legacy `vm.resize-disk` paths.
-- **Disk attach path.** Existing `AttachVolume` hotplug (`adapter.add_disk`) is
-  the substrate, but online intent must reject VMM `NotFound`/unreachable
-  instead of staging `vm-config.json`, unwind only on proven
-  `AttachDiskNotApplied`, and preserve the stord session on ambiguous failure.
+- **Disk attach path.** Online `AttachVolume` requires local raw `data`, clean
+  detached ownership, strict desired+observed `Running` under durable
+  authority/lock, and a safe exact `attachment_id != volume_id` (never derived
+  from `volume_id`). Core validates malformed/partial online fields and binds
+  online classification into canonical requests/digests. Runtime opens/attaches
+  the stord session with the exact attachment identity (stord keeps the
+  protocol attachment handle distinct from the backend-derived handle), then
+  calls `adapter.add_disk` with the exact disk id/declared image type on the
+  reachable Running VMM. Success requires observed VMM device presence, not RPC
+  acceptance alone, and durable step evidence is stored in the existing Core
+  events table (no new Core migration). Online intent rejects VMM `NotFound`/
+  unreachable/non-running as a typed failure instead of staging
+  `vm-config.json`, never stops/restarts/recreates the VM or falls back to
+  legacy `add_disk`, unwinds only the new session on proven
+  `AttachDiskNotApplied`, and preserves it for `InspectRequired` on other/
+  ambiguous outcomes. Stopped/next-boot behavior remains only for explicit
+  stopped/offline intent. No guest filesystem automation is claimed.
 - **NIC attach path.** Live NIC attach needs a distinct Core/runtime path that
   keeps nwd's transactional port attach and serialization, presents the new
   NIC through `adapter.add_net`/Cloud Hypervisor `/vm.add-net` on the running

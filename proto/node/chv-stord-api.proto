@@ -63,6 +63,14 @@ message OpenVolumeRequest {
   // node; stord has no control-plane access and the witness stays forensic,
   // not authority. Refused for every non-`nfs` class.
   bool standby = 6;
+  // Additive (ADR-053 O2b, default-off/unqualified): explicit safe attachment
+  // handle for the opened session. When non-empty and safe, stord stores and
+  // returns this exact handle as the session identity (used by online disk
+  // attach so the Cloud Hypervisor disk id, runtime attachment id, and stord
+  // session handle agree without deriving the id from `volume_id`). The
+  // backend-derived handle remains internal for backend attach/detach/close.
+  // Absent/empty preserves the historical backend-derived handle byte-for-byte.
+  string attachment_id = 7;
 }
 
 // E07.3: best-effort witness release. Closing a volume handle never releases

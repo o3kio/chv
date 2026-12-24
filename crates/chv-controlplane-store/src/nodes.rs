@@ -42,6 +42,12 @@ pub const AUTHORITY_MODE_CORE_NATIVE: &str = "core-native";
 /// online resize requests; it never permits a legacy fallback.
 pub const ONLINE_VOLUME_RESIZE_CAPABILITY: &str = "online-volume-resize";
 
+/// ADR-053 O2b compatibility feature capability token for online disk attach.
+/// Default off and unadvertised: absence from a node's durable capability
+/// report is a refusal for online attach requests; it never permits a stopped
+/// or legacy fallback.
+pub const ONLINE_VOLUME_ATTACH_CAPABILITY: &str = "online-volume-attach";
+
 /// Parse the copy authority marker from an operation idempotency key.
 /// Returns `None` when the key is unmarked or the marker is malformed.
 pub fn volume_copy_authority_from_key(key: &str) -> Option<&str> {

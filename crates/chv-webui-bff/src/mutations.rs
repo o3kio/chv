@@ -345,12 +345,18 @@ pub trait MutationService: Send + Sync {
         // must fail closed instead of silently dropping online intent or the
         // attachment binding. Offline requests remain byte-compatible.
         if online || attachment_id.is_some() {
+            let capability = if action == "attach" {
+                "online-volume-attach"
+            } else {
+                "online-volume-resize"
+            };
             return Err(BffError::ClusterApi {
                 status: 501,
                 code: "FEATURE_UNAVAILABLE".to_string(),
-                message: "online-volume-resize capability is not available through this adapter; \
-                          refusing online volume request"
-                    .to_string(),
+                message: format!(
+                    "{capability} capability is not available through this adapter; refusing \
+                     online volume request"
+                ),
             });
         }
         self.mutate_volume_with_audit(

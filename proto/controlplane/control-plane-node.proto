@@ -611,12 +611,21 @@ message AttachVolumeRequest {
   RequestMeta meta = 1;
   string node_id = 2;
   VolumeMutationSpec volume = 3;
-  // ADR-053 (design-only): dynamic disk attach carrier. When the target VM is
-  // running, admission requires the `online-volume-attach` capability token
-  // and the runtime must present the disk via the running VMM without shutdown
-  // (no stopped/next-boot staging fallback). No new wire field is required;
-  // absent token refuses online intent with FEATURE_UNAVAILABLE before
-  // journaling. The existing stopped/next-boot attach behavior is unchanged.
+  // Additive (ADR-053 O2b, default-off/unqualified): explicit safe Cloud
+  // Hypervisor disk / stord attachment handle for an online attach. Required
+  // non-empty when `online` is true and must not be derived from `volume_id`.
+  // Absent/empty preserves the historical stopped/next-boot attach behavior.
+  string attachment_id = 4;
+  // Additive (ADR-053 O2b, default-off/unqualified): explicit online attach
+  // intent for a strictly Running VM. Absent/false preserves the existing
+  // stopped/next-boot attach behavior byte-for-byte. When true admission
+  // requires non-empty safe `attachment_id`, strict desired+observed Running,
+  // local raw detached `data` qualification, and the owning node's exact
+  // durable `online-volume-attach` capability report (default false, not
+  // advertised). Old peers ignore unknown fields and must fail closed rather
+  // than stage stopped config; online intent never falls back to legacy
+  // AddDisk/add_disk.
+  bool online = 5;
 }
 
 message DetachVolumeRequest {

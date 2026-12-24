@@ -8940,6 +8940,8 @@ async fn test_attach_volume_persists_attached_vm_id() {
             vm_id: "vm-attach".into(),
             volume_spec_json: vec![],
         }),
+        attachment_id: String::new(),
+        online: false,
     };
 
     service.attach_volume(req, None).await.unwrap();
@@ -9012,6 +9014,8 @@ async fn test_attach_volume_rejects_succeeded_delete_tombstone() {
             vm_id: "vm-tomb".into(),
             volume_spec_json: vec![],
         }),
+        attachment_id: String::new(),
+        online: false,
     };
 
     let err = service
@@ -12785,6 +12789,8 @@ async fn cross_rpc_replay_from_a_snapshot_to_attach_is_refused() {
             vm_id: "vm-cross".into(),
             volume_spec_json: vec![],
         }),
+        attachment_id: String::new(),
+        online: false,
     };
     assert_replay_conflict(
         service.attach_volume(attach, None).await,
@@ -17096,6 +17102,8 @@ fn dp4_attach_request(node: &str, volume_id: &str, vm_id: &str) -> proto::Attach
             vm_id: vm_id.into(),
             volume_spec_json: vec![],
         }),
+        attachment_id: String::new(),
+        online: false,
     }
 }
 
@@ -26915,6 +26923,11 @@ async fn assert_core_resize_refused_without_side_effects(
             ControlPlaneServiceError::ClusterApi { status: 501, code, .. }
                 if code == "FEATURE_UNAVAILABLE"
         ),
+        "ClusterApiNode" => matches!(
+            &error,
+            ControlPlaneServiceError::ClusterApi { status: 409, code, .. }
+                if code == "VOLUME_NODE_MISMATCH"
+        ),
         other => panic!("unknown expected variant {other}"),
     };
     assert!(
@@ -33343,4 +33356,624 @@ async fn core_managed_network_attachment_mac_normalization_covers_attach_and_rep
         vm_nic_row_for_test(&pool, "nic-1").await.map(|row| row.2),
         Some(Some("02:00:00:00:00:bb".into()))
     );
+}
+
+// ── ADR-053 O2b online disk attach (default-off internal gate) ──────────
+
+async fn online_attach_test_service(
+) -> (crate::lifecycle::LifecycleServiceImplementation, StorePool) {
+    let (service, pool) = snapshot_family_test_service().await;
+    (service.with_online_volume_attach_enabled(true), pool)
+}
+
+async fn seed_core_online_attach_fixture(
+    pool: &StorePool,
+    node_id: &str,
+    mode: Option<&str>,
+    volume_id: &str,
+    vm_id: &str,
+) {
+    seed_node_with_authority_mode(pool, node_id, mode).await;
+    if node_id == "node-attach-refuse" {
+        seed_node_with_authority_mode(pool, "node-attach-other", Some("core-managed")).await;
+    }
+    sqlx::query("INSERT INTO node_feature_capabilities (node_id, capabilities_json) VALUES (?, ?)")
+        .bind(node_id)
+        .bind(r#"["online-volume-attach"]"#)
+        .execute(pool)
+        .await
+        .unwrap();
+    seed_volume_on_node(pool, volume_id, node_id).await;
+    sqlx::query(
+        "UPDATE volumes SET capacity_bytes = 1024, volume_kind = 'data', \
+         storage_class = 'local', owner_id = 'owner-core', image_type = 'raw', \
+         migratable = 0, export_ref = NULL WHERE volume_id = ?",
+    )
+    .bind(volume_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    seed_resize_attached_vm(
+        pool,
+        vm_id,
+        node_id,
+        Some("Running"),
+        Some("Running"),
+        "Running",
+    )
+    .await;
+}
+
+fn online_core_attach_request(
+    node_id: &str,
+    volume_id: &str,
+    vm_id: &str,
+    attachment_id: &str,
+    operation_id: &str,
+) -> proto::AttachVolumeRequest {
+    proto::AttachVolumeRequest {
+        meta: Some(proto::RequestMeta {
+            operation_id: operation_id.into(),
+            requested_by: "test-user".into(),
+            target_node_id: node_id.into(),
+            desired_state_version: "1".into(),
+            request_unix_ms: 1000,
+        }),
+        node_id: node_id.into(),
+        volume: Some(proto::VolumeMutationSpec {
+            volume_id: volume_id.into(),
+            vm_id: vm_id.into(),
+            volume_spec_json: vec![],
+        }),
+        attachment_id: attachment_id.into(),
+        online: true,
+    }
+}
+
+async fn assert_core_attach_refused_without_side_effects(
+    service: &crate::lifecycle::LifecycleServiceImplementation,
+    pool: &StorePool,
+    request: proto::AttachVolumeRequest,
+    volume_id: &str,
+    context: &str,
+    expected_variant: &str,
+    expected_needle: &str,
+) {
+    let before: (Option<String>, Option<String>, i64) = sqlx::query_as(
+        "SELECT attached_vm_id, attachment_operation_id, desired_generation \
+         FROM volume_desired_state WHERE volume_id = ?",
+    )
+    .bind(volume_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let ops_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let error = service
+        .attach_volume(request, None)
+        .await
+        .expect_err(context);
+    let rendered = error.to_string();
+    let variant_matches = match expected_variant {
+        "InvalidArgument" => matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+        "FailedPrecondition" => {
+            matches!(error, ControlPlaneServiceError::FailedPrecondition(_))
+        }
+        "Conflict" => matches!(error, ControlPlaneServiceError::Conflict(_)),
+        "NotFound" => matches!(error, ControlPlaneServiceError::NotFound(_)),
+        "ClusterApi" => matches!(
+            &error,
+            ControlPlaneServiceError::ClusterApi { status: 501, code, .. }
+                if code == "FEATURE_UNAVAILABLE"
+        ),
+        "ClusterApiNode" => matches!(
+            &error,
+            ControlPlaneServiceError::ClusterApi { status: 409, code, .. }
+                if code == "VOLUME_NODE_MISMATCH"
+        ),
+        other => panic!("unknown expected variant {other}"),
+    };
+    assert!(
+        variant_matches,
+        "{context}: expected {expected_variant}, got {error:?}"
+    );
+    assert!(
+        rendered.contains(expected_needle),
+        "{context}: expected message to contain {expected_needle:?}, got {rendered:?}"
+    );
+    let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        ops, ops_before,
+        "{context}: refusal must journal no operation"
+    );
+    let after: (Option<String>, Option<String>, i64) = sqlx::query_as(
+        "SELECT attached_vm_id, attachment_operation_id, desired_generation \
+         FROM volume_desired_state WHERE volume_id = ?",
+    )
+    .bind(volume_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(before, after, "{context}: refusal must not write intent");
+}
+
+#[tokio::test]
+async fn online_attach_default_off_gate_refuses_before_journal() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_core_online_attach_fixture(
+        &pool,
+        "node-attach-off",
+        Some("core-managed"),
+        "vol-attach-off",
+        "vm-attach-off",
+    )
+    .await;
+    let request = online_core_attach_request(
+        "node-attach-off",
+        "vol-attach-off",
+        "vm-attach-off",
+        "disk-attach-off",
+        "req-attach-off",
+    );
+    let error = service
+        .attach_volume(request, None)
+        .await
+        .expect_err("default-off online attach gate must refuse");
+    match error {
+        ControlPlaneServiceError::ClusterApi {
+            status,
+            code,
+            message,
+        } => {
+            assert_eq!(status, 501);
+            assert_eq!(code, "FEATURE_UNAVAILABLE");
+            assert!(message.contains("online-volume-attach"));
+        }
+        other => panic!("expected FEATURE_UNAVAILABLE ClusterApi, got {other:?}"),
+    }
+    let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ops, 0, "gate refusal must journal nothing");
+    let attached: Option<String> = sqlx::query_scalar(
+        "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-attach-off'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(attached, None);
+}
+
+#[tokio::test]
+async fn online_attach_refuses_malformed_partial_fields_and_offline_attachment_id() {
+    type AttachCase = (
+        &'static str,
+        fn(&mut proto::AttachVolumeRequest),
+        &'static str,
+    );
+    let cases: Vec<AttachCase> = vec![
+        (
+            "empty attachment_id",
+            |r| r.attachment_id.clear(),
+            "non-empty safe attachment_id",
+        ),
+        (
+            "unsafe attachment_id",
+            |r| r.attachment_id = "../disk".into(),
+            "non-empty safe attachment_id",
+        ),
+        (
+            "derived attachment_id",
+            |r| r.attachment_id = "vol-attach-bad".into(),
+            "must not be derived from volume_id",
+        ),
+        (
+            "attachment_id without online",
+            |r| r.online = false,
+            "attachment_id requires online = true",
+        ),
+        ("missing volume spec", |r| r.volume = None, "missing volume"),
+    ];
+    for (label, mutate, needle) in cases {
+        let (service, pool) = online_attach_test_service().await;
+        seed_core_online_attach_fixture(
+            &pool,
+            "node-attach-bad",
+            Some("core-managed"),
+            "vol-attach-bad",
+            "vm-attach-bad",
+        )
+        .await;
+        let mut request = online_core_attach_request(
+            "node-attach-bad",
+            "vol-attach-bad",
+            "vm-attach-bad",
+            "disk-attach-bad",
+            "req-attach-bad",
+        );
+        mutate(&mut request);
+        assert_core_attach_refused_without_side_effects(
+            &service,
+            &pool,
+            request,
+            "vol-attach-bad",
+            label,
+            "InvalidArgument",
+            needle,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn online_attach_refuses_non_core_authority_and_capability_report() {
+    for (label, mode, expected_found) in [
+        ("legacy", Some("legacy"), "'legacy'"),
+        ("NULL", None, "missing/NULL"),
+        ("core-native", Some("core-native"), "'core-native'"),
+        ("unknown", Some("bogus"), "'bogus'"),
+    ] {
+        let (service, pool) = online_attach_test_service().await;
+        seed_core_online_attach_fixture(
+            &pool,
+            "node-attach-auth",
+            mode,
+            "vol-attach-auth",
+            "vm-attach-auth",
+        )
+        .await;
+        let request = online_core_attach_request(
+            "node-attach-auth",
+            "vol-attach-auth",
+            "vm-attach-auth",
+            "disk-attach-auth",
+            "req-attach-auth",
+        );
+        assert_core_attach_refused_without_side_effects(
+            &service,
+            &pool,
+            request,
+            "vol-attach-auth",
+            label,
+            "FailedPrecondition",
+            &format!(
+                "requires explicit 'core-managed' authority with no legacy fallback; found {expected_found}"
+            ),
+        )
+        .await;
+    }
+    let cases: [(&str, &str); 5] = [
+        (
+            "missing capability row",
+            "DELETE FROM node_feature_capabilities WHERE node_id = 'node-attach-cap'",
+        ),
+        (
+            "empty capability report",
+            "UPDATE node_feature_capabilities SET capabilities_json = '[]' \
+             WHERE node_id = 'node-attach-cap'",
+        ),
+        (
+            "stale/other capability only",
+            r#"UPDATE node_feature_capabilities SET capabilities_json = '["online-volume-attach-v2"]' WHERE node_id = 'node-attach-cap'"#,
+        ),
+        (
+            "case-mismatched capability",
+            r#"UPDATE node_feature_capabilities SET capabilities_json = '["Online-Volume-Attach"]' WHERE node_id = 'node-attach-cap'"#,
+        ),
+        (
+            "malformed capability JSON",
+            "UPDATE node_feature_capabilities SET capabilities_json = 'not-json' \
+             WHERE node_id = 'node-attach-cap'",
+        ),
+    ];
+    for (label, setup) in cases {
+        let (service, pool) = online_attach_test_service().await;
+        seed_core_online_attach_fixture(
+            &pool,
+            "node-attach-cap",
+            Some("core-managed"),
+            "vol-attach-cap",
+            "vm-attach-cap",
+        )
+        .await;
+        sqlx::query(setup).execute(&pool).await.unwrap();
+        let request = online_core_attach_request(
+            "node-attach-cap",
+            "vol-attach-cap",
+            "vm-attach-cap",
+            "disk-attach-cap",
+            "req-attach-cap",
+        );
+        assert_core_attach_refused_without_side_effects(
+            &service,
+            &pool,
+            request,
+            "vol-attach-cap",
+            label,
+            "ClusterApi",
+            "online-volume-attach capability is not durably advertised by owning node",
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn online_attach_refuses_unqualified_volume_ownership_and_vm_state() {
+    struct Case {
+        name: &'static str,
+        setup: &'static [&'static str],
+        variant: &'static str,
+        needle: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "boot kind",
+            setup: &["UPDATE volumes SET volume_kind = 'boot' WHERE volume_id = 'vol-attach-refuse'"],
+            variant: "InvalidArgument",
+            needle: "requires a standalone volume_kind 'data'",
+        },
+        Case {
+            name: "non-local class",
+            setup: &["UPDATE volumes SET storage_class = 'lvm' WHERE volume_id = 'vol-attach-refuse'"],
+            variant: "InvalidArgument",
+            needle: "only qualifies backend class 'local'",
+        },
+        Case {
+            name: "export provenance",
+            setup: &["UPDATE volumes SET export_ref = 'exp-attach' WHERE volume_id = 'vol-attach-refuse'"],
+            variant: "InvalidArgument",
+            needle: "carries durable export provenance",
+        },
+        Case {
+            name: "migratable",
+            setup: &["UPDATE volumes SET migratable = 1 WHERE volume_id = 'vol-attach-refuse'"],
+            variant: "InvalidArgument",
+            needle: "refuses migratable volume",
+        },
+        Case {
+            name: "qcow2 image",
+            setup: &["UPDATE volumes SET image_type = 'qcow2' WHERE volume_id = 'vol-attach-refuse'"],
+            variant: "InvalidArgument",
+            needle: "only qualifies image_type 'raw'",
+        },
+        Case {
+            name: "unsafe owner",
+            setup: &["UPDATE volumes SET owner_id = '../owner' WHERE volume_id = 'vol-attach-refuse'"],
+            variant: "FailedPrecondition",
+            needle: "no safe durable owner provenance",
+        },
+        Case {
+            name: "already attached in desired state",
+            setup: &[
+                "INSERT INTO vms (vm_id, display_name, node_id) VALUES ('vm-other', 'vm-other', 'node-attach-refuse')",
+                "UPDATE volume_desired_state SET attached_vm_id = 'vm-other' WHERE volume_id = 'vol-attach-refuse'",
+            ],
+            variant: "Conflict",
+            needle: "already durably attached to VM vm-other",
+        },
+        Case {
+            name: "attachment operation provenance",
+            setup: &["UPDATE volume_desired_state SET attachment_operation_id = 'op-old' WHERE volume_id = 'vol-attach-refuse'"],
+            variant: "Conflict",
+            needle: "in-flight attachment operation op-old",
+        },
+        Case {
+            name: "snapshot conflict",
+            setup: &["UPDATE volume_desired_state SET snapshot_operation_id = 'op-snap' WHERE volume_id = 'vol-attach-refuse'"],
+            variant: "Conflict",
+            needle: "in-flight snapshot operation op-snap",
+        },
+        Case {
+            name: "clone provenance",
+            setup: &["UPDATE volume_desired_state SET clone_source_volume_id = 'vol-src' WHERE volume_id = 'vol-attach-refuse'"],
+            variant: "Conflict",
+            needle: "clone provenance 'vol-src'",
+        },
+        Case {
+            name: "active operation conflict",
+            setup: &["INSERT INTO operations (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, requested_by, desired_generation, requested_at, created_at, updated_at) VALUES ('op-active', 'op-active', 'volume', 'vol-attach-refuse', 'ResizeVolume', 'Running', 'test', 1, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))"],
+            variant: "Conflict",
+            needle: "already has an active ResizeVolume operation op-active",
+        },
+        Case {
+            name: "desired stopped",
+            setup: &["UPDATE vm_desired_state SET desired_power_state = 'Stopped' WHERE vm_id = 'vm-attach-refuse'"],
+            variant: "FailedPrecondition",
+            needle: "must be Running in both desired and observed state",
+        },
+        Case {
+            name: "observed paused",
+            setup: &["UPDATE vm_observed_state SET observed_power_state = 'Paused', runtime_status = 'Paused' WHERE vm_id = 'vm-attach-refuse'"],
+            variant: "FailedPrecondition",
+            needle: "must be Running in both desired and observed state",
+        },
+        Case {
+            name: "observed unknown",
+            setup: &["UPDATE vm_observed_state SET observed_power_state = NULL WHERE vm_id = 'vm-attach-refuse'"],
+            variant: "FailedPrecondition",
+            needle: "unobserved; online resize requires explicit desired and observed power state Running",
+        },
+        Case {
+            name: "vm placed on another node",
+            setup: &["UPDATE vm_desired_state SET target_node_id = 'node-attach-other' WHERE vm_id = 'vm-attach-refuse'"],
+            variant: "ClusterApiNode",
+            needle: "is not shareable across nodes",
+        },
+    ];
+    for case in cases {
+        let (service, pool) = online_attach_test_service().await;
+        seed_core_online_attach_fixture(
+            &pool,
+            "node-attach-refuse",
+            Some("core-managed"),
+            "vol-attach-refuse",
+            "vm-attach-refuse",
+        )
+        .await;
+        for statement in case.setup {
+            sqlx::query(*statement)
+                .execute(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", case.name));
+        }
+        let request = online_core_attach_request(
+            "node-attach-refuse",
+            "vol-attach-refuse",
+            "vm-attach-refuse",
+            "disk-attach-refuse",
+            "req-attach-refuse",
+        );
+        assert_core_attach_refused_without_side_effects(
+            &service,
+            &pool,
+            request,
+            "vol-attach-refuse",
+            case.name,
+            case.variant,
+            case.needle,
+        )
+        .await;
+    }
+    // Missing/tombstoned VM is a NotFound refusal before journaling.
+    let (service, pool) = online_attach_test_service().await;
+    seed_core_online_attach_fixture(
+        &pool,
+        "node-attach-refuse",
+        Some("core-managed"),
+        "vol-attach-refuse",
+        "vm-attach-refuse",
+    )
+    .await;
+    sqlx::query("DELETE FROM vms WHERE vm_id = 'vm-attach-refuse'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let request = online_core_attach_request(
+        "node-attach-refuse",
+        "vol-attach-refuse",
+        "vm-attach-refuse",
+        "disk-attach-refuse",
+        "req-attach-refuse",
+    );
+    assert_core_attach_refused_without_side_effects(
+        &service,
+        &pool,
+        request,
+        "vol-attach-refuse",
+        "missing target VM",
+        "NotFound",
+        "not found: vm vm-attach-refuse not found",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn online_attach_gate_enabled_accepts_binds_online_replay_and_preserves_desired_separation() {
+    let (service, pool) = online_attach_test_service().await;
+    seed_core_online_attach_fixture(
+        &pool,
+        "node-attach-ok",
+        Some("core-managed"),
+        "vol-attach-ok",
+        "vm-attach-ok",
+    )
+    .await;
+    let request = online_core_attach_request(
+        "node-attach-ok",
+        "vol-attach-ok",
+        "vm-attach-ok",
+        "disk-attach-ok",
+        "req-attach-ok",
+    );
+    let ack = service
+        .attach_volume(request.clone(), None)
+        .await
+        .expect("qualified online attach must accept");
+    let operation_id = ack.result.expect("ack result").operation_id;
+    let (operation_type, correlation, status, key, dispatch_node): (
+        String,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT operation_type, correlation_id, status, idempotency_key, dispatch_node_id \
+         FROM operations WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(operation_type, "AttachVolume");
+    assert_eq!(
+        correlation.as_deref(),
+        Some(
+            "vm=vm-attach-ok:attach-online=true;attachment_id=disk-attach-ok;attach-authority=core-managed:prev="
+        )
+    );
+    assert_eq!(status, "Accepted");
+    assert_eq!(key, "request:req-attach-ok");
+    assert_eq!(dispatch_node.as_deref(), Some("node-attach-ok"));
+    // Desired attachment intent is journaled; no observed/device success is
+    // claimed by acceptance alone.
+    let (attached, owner): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT attached_vm_id, attachment_operation_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-attach-ok'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(attached.as_deref(), Some("vm-attach-ok"));
+    assert_eq!(owner.as_deref(), Some(operation_id.as_str()));
+    let events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operation_events WHERE operation_id = ? \
+         AND event_type IN ('attach.device_added', 'attach.session_opened')",
+    )
+    .bind(&operation_id)
+    .fetch_optional(&pool)
+    .await
+    .unwrap_or(Some(0))
+    .unwrap_or(0);
+    assert_eq!(
+        events, 0,
+        "journal acceptance must not fabricate device evidence"
+    );
+
+    // Exact online replay reuses the journal row; changed attachment identity
+    // under the same operation id conflicts.
+    let replay = service
+        .attach_volume(request.clone(), None)
+        .await
+        .expect("exact online replay must accept");
+    assert_eq!(
+        replay.result.expect("ack result").operation_id,
+        operation_id
+    );
+    let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ops, 1, "replay must not journal a second operation");
+
+    let mut changed = request;
+    changed.attachment_id = "disk-attach-other".into();
+    let error = service
+        .attach_volume(changed, None)
+        .await
+        .expect_err("changed online attachment identity must conflict");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Conflict(_)),
+        "expected Conflict, got {error:?}"
+    );
+    let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ops, 1, "refused replay must journal nothing");
 }

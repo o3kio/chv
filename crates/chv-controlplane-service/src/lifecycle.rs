@@ -823,6 +823,13 @@ pub struct LifecycleServiceImplementation {
     /// independently prove attachment-id equality, so Core/stord/runtime
     /// enforce the exact durable binding before growth or device resize.
     online_volume_resize_enabled: bool,
+    /// ADR-053 O2b internal/default-off online-volume-attach gate.
+    ///
+    /// Production leaves this `false` and advertises no `online-volume-attach`
+    /// compatibility token. Hermetic tests may enable it to exercise the
+    /// fail-closed admission ordering. Online attach never falls back to
+    /// stopped/next-boot staging or legacy `AddDisk`/`add_disk`.
+    online_volume_attach_enabled: bool,
 }
 
 /// Process-wide serialization for the five synchronous control-plane-only node
@@ -898,6 +905,16 @@ struct CoreResizeReplay {
     status: OperationStatus,
     dispatch_node_id: NodeId,
     expected_generation: Generation,
+    desired_generation: Generation,
+    error_code: Option<String>,
+}
+
+/// ADR-053 O2b: validated durable replay record for an online `AttachVolume`.
+struct CoreAttachReplay {
+    operation_id: OperationId,
+    idempotency_key: String,
+    status: OperationStatus,
+    dispatch_node_id: NodeId,
     desired_generation: Generation,
     error_code: Option<String>,
 }
@@ -1086,6 +1103,47 @@ pub(crate) fn validate_resize_online_fields(
     )))
 }
 
+/// ADR-053 O2b: strict control-plane online-attach request field validation.
+/// Online intent requires a complete safe `(vm_id, attachment_id)` pair and an
+/// explicit attachment id distinct from `volume_id`. Offline requests must
+/// carry no `attachment_id`. Malformed/partial online fields fail closed.
+pub(crate) fn validate_attach_online_fields(
+    online: bool,
+    vm_id: &str,
+    volume_id: &str,
+    attachment_id: &str,
+) -> Result<Option<String>, ControlPlaneServiceError> {
+    if !online {
+        if !attachment_id.is_empty() {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "attachment_id requires online = true on volume attach".into(),
+            ));
+        }
+        return Ok(None);
+    }
+    if vm_id.is_empty() || !chv_common::is_safe_id(vm_id) {
+        return Err(ControlPlaneServiceError::InvalidArgument(
+            "online volume attach requires a non-empty safe target vm_id".into(),
+        ));
+    }
+    if volume_id.is_empty() || !chv_common::is_safe_id(volume_id) {
+        return Err(ControlPlaneServiceError::InvalidArgument(
+            "online volume attach requires a non-empty safe volume_id".into(),
+        ));
+    }
+    if attachment_id.is_empty() || !chv_common::is_safe_id(attachment_id) {
+        return Err(ControlPlaneServiceError::InvalidArgument(
+            "online volume attach requires a non-empty safe attachment_id".into(),
+        ));
+    }
+    if attachment_id == volume_id {
+        return Err(ControlPlaneServiceError::InvalidArgument(
+            "online volume attach attachment_id must not be derived from volume_id".into(),
+        ));
+    }
+    Ok(Some(attachment_id.to_string()))
+}
+
 /// B3: load durable VM presence plus desired/observed power-state evidence.
 /// Observed evidence is the explicit `vm_observed_state.observed_power_state`
 /// column; NULL/unknown is never inferred from desired state or runtime_status.
@@ -1142,6 +1200,7 @@ impl LifecycleServiceImplementation {
             removal_graceful_timeout: Duration::from_secs(30),
             migration_network_cidr: None,
             online_volume_resize_enabled: false,
+            online_volume_attach_enabled: false,
         }
     }
 
@@ -1149,6 +1208,13 @@ impl LifecycleServiceImplementation {
     /// Production constructors leave the gate disabled and advertise no token.
     pub fn with_online_volume_resize_enabled(mut self, enabled: bool) -> Self {
         self.online_volume_resize_enabled = enabled;
+        self
+    }
+
+    /// ADR-053 O2b hermetic-test hook for the default-off online-attach gate.
+    /// Production constructors leave the gate disabled and advertise no token.
+    pub fn with_online_volume_attach_enabled(mut self, enabled: bool) -> Self {
+        self.online_volume_attach_enabled = enabled;
         self
     }
 
@@ -5750,6 +5816,68 @@ impl LifecycleServiceImplementation {
         Ok((summary, node_id))
     }
 
+    /// ADR-053 O2b: resolve authority for an explicit online attach.
+    ///
+    /// Online attach requires an explicit durable `core-managed` authority
+    /// (missing/NULL/legacy/unknown/core-native all fail closed) and the
+    /// owning node's exact durable `online-volume-attach` capability report.
+    /// No fallback to stopped staging or legacy `AddDisk`/`add_disk`.
+    async fn resolve_online_volume_attach_authority(
+        &self,
+        volume_id: &ResourceId,
+    ) -> Result<(chv_controlplane_store::VolumeSummaryRow, NodeId), ControlPlaneServiceError> {
+        let summary = self
+            .desired_state_repo
+            .get_volume_summary(volume_id)
+            .await?
+            .ok_or_else(|| {
+                ControlPlaneServiceError::NotFound(format!("volume {} not found", volume_id))
+            })?;
+        let node_id = summary
+            .node_id
+            .as_deref()
+            .filter(|node| !node.trim().is_empty())
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "volume {volume_id} has no owning node; online attach authority cannot be proven"
+                ))
+            })
+            .and_then(|node| {
+                NodeId::new(node).map_err(|_| {
+                    ControlPlaneServiceError::FailedPrecondition(format!(
+                        "volume {volume_id} has an invalid owning node id '{node}'"
+                    ))
+                })
+            })?;
+        let mode = self.node_repo.get_authority_mode(&node_id).await?;
+        if mode.as_deref() != Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED) {
+            return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                "online volume attach on node {node_id} requires explicit 'core-managed' authority with no legacy fallback; found {}",
+                match mode.as_deref() {
+                    Some(value) => format!("'{value}'"),
+                    None => "missing/NULL".to_string(),
+                }
+            )));
+        }
+        let advertised = self
+            .node_repo
+            .has_feature_capability(
+                &node_id,
+                chv_controlplane_store::ONLINE_VOLUME_ATTACH_CAPABILITY,
+            )
+            .await?;
+        if !advertised {
+            return Err(ControlPlaneServiceError::ClusterApi {
+                status: 501,
+                code: "FEATURE_UNAVAILABLE".to_string(),
+                message: format!(
+                    "online-volume-attach capability is not durably advertised by owning node {node_id}; refusing online attach before journaling"
+                ),
+            });
+        }
+        Ok((summary, node_id))
+    }
+
     /// Whether a durable resize operation record was journaled under the
     /// Core-managed authority marker (as opposed to a legacy row, which may
     /// still carry `expected_generation` from the shared operation journal).
@@ -6060,6 +6188,478 @@ impl LifecycleServiceImplementation {
                 )
             })
             .transpose()
+    }
+
+    /// ADR-053 O2b: canonical online-attach idempotency discriminator. Online
+    /// intent binds the target VM and exact safe attachment id plus the
+    /// Core-managed authority marker; offline attach keeps its historical
+    /// `vm=<id>` discriminator untouched.
+    fn core_attach_online_discriminator(vm_id: &str, attachment_id: &str) -> String {
+        format!(
+            "vm={vm_id};online=true;attachment_id={attachment_id};{}{}",
+            chv_controlplane_store::VOLUME_COPY_AUTHORITY_PREFIX,
+            chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED
+        )
+    }
+
+    /// ADR-053 O2b: online-attach correlation payload. The marker occupies its
+    /// own `:` segment so the existing `prev=` topology-revert parser keeps
+    /// working byte-for-byte; the legacy offline shape is unchanged.
+    fn core_attach_online_correlation(
+        vm_id: &str,
+        attachment_id: &str,
+        prior_attached: Option<&str>,
+    ) -> String {
+        format!(
+            "vm={vm_id}:attach-online=true;attachment_id={attachment_id};attach-authority={}:prev={}",
+            chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED,
+            prior_attached.unwrap_or("")
+        )
+    }
+
+    /// Validate a durable online-attach replay row against the retried request.
+    #[allow(clippy::too_many_arguments)]
+    fn validate_core_attach_replay(
+        &self,
+        record: chv_controlplane_store::AttachVolumeReplayRecord,
+        meta: &proto::RequestMeta,
+        volume_id: &ResourceId,
+        volume_node_id: &NodeId,
+        vm_id: &str,
+        attachment_id: &str,
+    ) -> Result<CoreAttachReplay, ControlPlaneServiceError> {
+        if record.operation_type != "AttachVolume" || record.resource_id.as_ref() != Some(volume_id)
+        {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} already exists for {} on resource {}, not this AttachVolume on \
+                 volume {}",
+                record.operation_id,
+                record.operation_type,
+                record
+                    .resource_id
+                    .as_ref()
+                    .map(ResourceId::as_str)
+                    .unwrap_or("<none>"),
+                volume_id
+            )));
+        }
+        let recorded_correlation = record.correlation_id.as_deref().ok_or_else(|| {
+            ControlPlaneServiceError::Conflict(format!(
+                "operation {} has no recorded attach payload; it cannot be replayed as an \
+                 online attach",
+                record.operation_id
+            ))
+        })?;
+        let recorded = crate::dispatch_payload::attach_dispatch_payload(recorded_correlation)
+            .map_err(|_| {
+                ControlPlaneServiceError::Conflict(format!(
+                    "operation {} has a malformed attach dispatch payload",
+                    record.operation_id
+                ))
+            })?;
+        if recorded.vm_id != vm_id {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} was journaled for VM {}, not {vm_id}; a replay must repeat the \
+                 original online attach target",
+                record.operation_id, recorded.vm_id
+            )));
+        }
+        if !recorded.online || recorded.attachment_id != Some(attachment_id) {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} was journaled with online={} and attachment_id {:?}, not online \
+                 attachment_id {attachment_id:?}; refusing a changed replay",
+                record.operation_id, recorded.online, recorded.attachment_id
+            )));
+        }
+        if recorded.authority != Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED) {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} does not carry a Core-managed online-attach authority marker; it \
+                 cannot be replayed as an online attach",
+                record.operation_id
+            )));
+        }
+        if attachment_id == volume_id.as_str() {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "online volume attach attachment_id must not be derived from volume_id".into(),
+            ));
+        }
+        let recorded_desired = record
+            .desired_generation
+            .filter(|generation| generation.get() > 0)
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "online attach operation {} has no positive durable desired_generation; \
+                     replay authority cannot be proven",
+                    record.operation_id
+                ))
+            })?;
+        if meta.desired_state_version != DESIRED_GENERATION_AUTO {
+            let requested_desired = Self::desired_generation_from_meta(meta)?;
+            if requested_desired != recorded_desired {
+                return Err(ControlPlaneServiceError::Conflict(format!(
+                    "operation {} was journaled with desired_generation {}, not {}; a replay \
+                     must repeat the original dispatch generation",
+                    record.operation_id, recorded_desired, requested_desired
+                )));
+            }
+        }
+        let dispatch_node = record
+            .dispatch_node_id
+            .as_deref()
+            .filter(|node| !node.trim().is_empty())
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "online attach operation {} has no durable dispatch node; replay authority \
+                     cannot be proven",
+                    record.operation_id
+                ))
+            })
+            .and_then(|node| {
+                NodeId::new(node).map_err(|_| {
+                    ControlPlaneServiceError::FailedPrecondition(format!(
+                        "online attach operation {} has an invalid durable dispatch node id \
+                         '{node}'",
+                        record.operation_id
+                    ))
+                })
+            })?;
+        if dispatch_node != *volume_node_id {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} was journaled to dispatch to node {dispatch_node}, not the durable \
+                 volume node {volume_node_id}; refusing an online-attach replay",
+                record.operation_id
+            )));
+        }
+        Ok(CoreAttachReplay {
+            operation_id: record.operation_id,
+            idempotency_key: record.idempotency_key,
+            status: record.status,
+            dispatch_node_id: dispatch_node,
+            desired_generation: recorded_desired,
+            error_code: record.error_code,
+        })
+    }
+
+    /// ADR-053 O2b: look up a durable online-attach replay row for the retried
+    /// request. Returns `None` when no operation was journaled for this
+    /// identity; a conflicting/ambiguous row is a typed conflict.
+    #[allow(clippy::too_many_arguments)]
+    async fn lookup_core_attach_replay(
+        &self,
+        meta: &proto::RequestMeta,
+        volume_node_id: &NodeId,
+        volume_id: &ResourceId,
+        vm_id: &str,
+        attachment_id: &str,
+    ) -> Result<Option<CoreAttachReplay>, ControlPlaneServiceError> {
+        let record = if !meta.operation_id.trim().is_empty() {
+            let key = format!("request:{}", meta.operation_id.trim());
+            self.operation_repo
+                .find_attach_volume_replay_by_key(&key)
+                .await?
+        } else if meta.desired_state_version == DESIRED_GENERATION_AUTO {
+            let prefix = format!(
+                "vm={vm_id}:attach-online=true;attachment_id={attachment_id};attach-authority={}:",
+                chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED
+            );
+            let mut matches = self
+                .operation_repo
+                .find_attach_volume_replays_by_correlation_prefix(volume_id, &prefix)
+                .await?;
+            if matches.len() > 1 {
+                return Err(ControlPlaneServiceError::Conflict(format!(
+                    "multiple online AttachVolume operations for volume {volume_id} to VM \
+                     {vm_id} with attachment_id {attachment_id} were journaled; refusing an \
+                     ambiguous replay"
+                )));
+            }
+            matches.pop()
+        } else {
+            let dispatch_generation = Self::desired_generation_from_meta(meta)?;
+            let discriminator = Self::core_attach_online_discriminator(vm_id, attachment_id);
+            let key = format!(
+                "AttachVolume:{}:{}:{}:{}",
+                volume_node_id, volume_id, dispatch_generation, discriminator
+            );
+            self.operation_repo
+                .find_attach_volume_replay_by_key(&key)
+                .await?
+        };
+        record
+            .map(|record| {
+                self.validate_core_attach_replay(
+                    record,
+                    meta,
+                    volume_id,
+                    volume_node_id,
+                    vm_id,
+                    attachment_id,
+                )
+            })
+            .transpose()
+    }
+
+    /// ADR-053 O2b: prove durable online-attach admission fences before any
+    /// journal write. Requires local raw detached `data` ownership, a strictly
+    /// Running target VM on the owning node, no active volume operation,
+    /// snapshot/copy/lease conflict, and no observed active attachment.
+    async fn validate_online_attach_qualification(
+        &self,
+        volume_id: &ResourceId,
+        vm_id: &str,
+        volume_node_id: &NodeId,
+        summary: &chv_controlplane_store::VolumeSummaryRow,
+        attachment_id: &str,
+    ) -> Result<(), ControlPlaneServiceError> {
+        use chv_hypervisor_api::resources::{
+            normalize_declared_image_type, normalize_storage_class,
+        };
+        if attachment_id == volume_id.as_str() {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "online volume attach attachment_id must not be derived from volume_id".into(),
+            ));
+        }
+        if summary.volume_kind.as_deref() != Some("data") {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "online volume attach requires a standalone volume_kind 'data' (volume \
+                 {volume_id} has {:?})",
+                summary.volume_kind.as_deref().unwrap_or("unknown")
+            )));
+        }
+        let backend_class =
+            normalize_storage_class(summary.storage_class.as_deref().unwrap_or("local"));
+        if backend_class != "local" {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "online volume attach only qualifies backend class 'local', got \
+                 '{backend_class}' for volume {volume_id}"
+            )));
+        }
+        if summary
+            .export_ref
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "online volume attach refuses volume {volume_id} because it carries durable \
+                 export provenance"
+            )));
+        }
+        if summary.migratable {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "online volume attach refuses migratable volume {volume_id}; local raw data \
+                 volumes must not carry migration/direct-I/O intent"
+            )));
+        }
+        let image_type =
+            normalize_declared_image_type(summary.image_type.trim()).map_err(|reason| {
+                ControlPlaneServiceError::InvalidArgument(format!(
+                    "volume {volume_id} has invalid durable image_type: {reason}"
+                ))
+            })?;
+        if image_type != "raw" {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "online volume attach only qualifies image_type 'raw', got '{image_type}' for \
+                 volume {volume_id}"
+            )));
+        }
+        summary
+            .owner_id
+            .as_deref()
+            .filter(|owner| chv_common::is_safe_id(owner))
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "volume {volume_id} has no safe durable owner provenance"
+                ))
+            })?;
+
+        type AttachStateRow = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let vds: Option<AttachStateRow> = sqlx::query_as(
+            "SELECT desired_status, attached_vm_id, attachment_operation_id, \
+                    snapshot_operation_id, resize_operation_id, clone_source_volume_id \
+             FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume_id.as_str())
+        .fetch_optional(self.desired_state_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to read attachment state for volume {volume_id}: {e}"
+            ))
+        })?;
+        let Some((
+            desired_status,
+            attached_vm_id,
+            attachment_operation_id,
+            snapshot_operation_id,
+            resize_operation_id,
+            clone_source_volume_id,
+        )) = vds
+        else {
+            return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                "volume {volume_id} has no volume_desired_state row; online attach ownership \
+                 cannot be proven"
+            )));
+        };
+        fn non_empty(value: Option<&str>) -> Option<&str> {
+            value.map(str::trim).filter(|value| !value.is_empty())
+        }
+        if desired_status.as_deref() == Some("Deleting") {
+            return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                "volume {volume_id} is tombstoned for deletion; online attach is refused"
+            )));
+        }
+        if let Some(owner) = non_empty(attached_vm_id.as_deref()) {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "online volume attach refuses volume {volume_id} because it is already durably \
+                 attached to VM {owner}"
+            )));
+        }
+        if let Some(owner) = non_empty(attachment_operation_id.as_deref()) {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "volume {volume_id} already has an in-flight attachment operation {owner}"
+            )));
+        }
+        if let Some(owner) = non_empty(snapshot_operation_id.as_deref()) {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "volume {volume_id} already has an in-flight snapshot operation {owner}"
+            )));
+        }
+        if let Some(owner) = non_empty(resize_operation_id.as_deref()) {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "volume {volume_id} already has an in-flight resize operation {owner}"
+            )));
+        }
+        if let Some(owner) = non_empty(clone_source_volume_id.as_deref()) {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "volume {volume_id} has clone provenance '{owner}'; online attach is refused"
+            )));
+        }
+        let observed_attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_observed_state \
+             WHERE volume_id = ? AND attached_vm_id IS NOT NULL AND attached_vm_id <> '' \
+             LIMIT 1",
+        )
+        .bind(volume_id.as_str())
+        .fetch_optional(self.desired_state_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to read observed attachment for volume {volume_id}: {e}"
+            ))
+        })?;
+        if let Some(owner) = observed_attached {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "online volume attach refuses volume {volume_id} because observed state still \
+                 reports attachment to VM {owner}"
+            )));
+        }
+        let observed_source_attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_attachment_observed_state \
+             WHERE volume_id = ? AND attached_vm_id IS NOT NULL AND attached_vm_id <> '' \
+             LIMIT 1",
+        )
+        .bind(volume_id.as_str())
+        .fetch_optional(self.desired_state_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to read source observed attachment for volume {volume_id}: {e}"
+            ))
+        })?;
+        if let Some(owner) = observed_source_attached {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "online volume attach refuses volume {volume_id} because a node reports \
+                 observed attachment to VM {owner}"
+            )));
+        }
+        type ActiveOpRow = (String, String);
+        let active_op: Option<ActiveOpRow> = sqlx::query_as(
+            "SELECT operation_id, operation_type FROM operations \
+             WHERE resource_kind = 'volume' AND resource_id = ? \
+               AND status NOT IN ('Succeeded', 'Failed', 'Rejected', 'Cancelled', 'Stale', \
+                                  'Conflict') \
+             ORDER BY requested_at ASC, operation_id ASC LIMIT 1",
+        )
+        .bind(volume_id.as_str())
+        .fetch_optional(self.desired_state_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to read active operations for volume {volume_id}: {e}"
+            ))
+        })?;
+        if let Some((operation_id, operation_type)) = active_op {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "volume {volume_id} already has an active {operation_type} operation \
+                 {operation_id}; refusing online attach conflict"
+            )));
+        }
+        let lease = VolumeLeaseRepository::new(self.desired_state_repo.pool().clone())
+            .get(volume_id)
+            .await
+            .map_err(|e| {
+                ControlPlaneServiceError::Internal(format!(
+                    "failed to read durable lease for volume {volume_id}: {e}"
+                ))
+            })?;
+        if let Some(lease) = lease {
+            if let Err(refusal) = destroy_lease_gate(
+                volume_id.as_str(),
+                Some(DestroyLeaseRow::from(&lease)),
+                chv_common::now_unix_ms(),
+            ) {
+                return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                    "volume {volume_id} has a live storage lease: {}",
+                    refusal.message
+                )));
+            }
+        }
+
+        let vm_node_id = crate::attach_placement::resolve_vm_authoritative_node(
+            self.desired_state_repo.pool(),
+            vm_id,
+        )
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to resolve the authoritative node for vm {vm_id}: {e}"
+            ))
+        })?;
+        if vm_node_id.as_deref() != Some(volume_node_id.as_str()) {
+            return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                "online local volume attach requires target VM {vm_id} to be durably placed on \
+                 owning node {volume_node_id}, found {:?}",
+                vm_node_id
+            )));
+        }
+        let (present, desired_power_state, observed_power_state) =
+            load_resize_attached_vm_state(self.desired_state_repo.pool(), vm_id)
+                .await
+                .map_err(|e| {
+                    ControlPlaneServiceError::Internal(format!(
+                        "failed to read power state for target VM {vm_id}: {e}"
+                    ))
+                })?;
+        if let Err(refusal) = check_resize_online_vm_state(
+            present,
+            desired_power_state.as_deref(),
+            observed_power_state.as_deref(),
+        ) {
+            return Err(match refusal {
+                ResizeOnlineVmRefusal::NotFound => {
+                    ControlPlaneServiceError::NotFound(refusal.message(vm_id))
+                }
+                _ => ControlPlaneServiceError::FailedPrecondition(refusal.message(vm_id)),
+            });
+        }
+        Ok(())
     }
 
     /// Validate every Core-only accept-time fence from durable rows and return
@@ -7392,16 +7992,112 @@ impl LifecycleService for LifecycleServiceImplementation {
         let volume_id = Self::parse_volume_id(volume.volume_id)?;
         let vm_id = Self::parse_vm_id(volume.vm_id)?;
 
+        // ADR-053 O2b: validate explicit online intent/attachment fields
+        // before any durable lookup, gate, or journal write. Offline requests
+        // must stay empty/false byte-compatible.
+        let online_attachment_id = validate_attach_online_fields(
+            request.online,
+            vm_id.as_str(),
+            volume_id.as_str(),
+            &request.attachment_id,
+        )?;
+        if request.online && !self.online_volume_attach_enabled {
+            return Err(ControlPlaneServiceError::ClusterApi {
+                status: 501,
+                code: "FEATURE_UNAVAILABLE".to_string(),
+                message: "online-volume-attach capability is disabled and not advertised on this \
+                          control plane; refusing online attach before journaling"
+                    .to_string(),
+            });
+        }
+
         // #379 DP4: the class checked is the VOLUMES row's storage_class
         // (the A8 dispatch producer's source), not the request's spec_json.
         // The node checked is resolved below, after the #1081 placement
         // decision: a cross-node nfs attach must be offered by the VM's
         // (dispatch) node, while a same-node/unknown-placement attach keeps
         // the volume node check.
-        let volume_summary = self
-            .desired_state_repo
-            .get_volume_summary(&volume_id)
-            .await?;
+        let (volume_summary, online_volume_node) = if request.online {
+            let (summary, node) = self
+                .resolve_online_volume_attach_authority(&volume_id)
+                .await?;
+            (Some(summary), Some(node))
+        } else {
+            (
+                self.desired_state_repo
+                    .get_volume_summary(&volume_id)
+                    .await?,
+                None,
+            )
+        };
+
+        // ADR-053 O2b: recognize an exact durable online replay before any
+        // state qualification write or journal change. Online intent is
+        // idempotent for the same exact VM/attachment pair; a changed pair is
+        // a typed conflict, never a second attach or a stopped fallback.
+        let mut replay_idempotency_key = None;
+        let mut replay_generation = None;
+        let expected_generation = None;
+        let mut replay_dispatch_node: Option<String> = None;
+        if request.online {
+            let volume_node = online_volume_node.as_ref().ok_or_else(|| {
+                ControlPlaneServiceError::Internal(
+                    "online attach authority resolved without a volume node".into(),
+                )
+            })?;
+            let attachment_id = online_attachment_id.as_deref().unwrap_or_default();
+            if let Some(replay) = self
+                .lookup_core_attach_replay(
+                    &meta,
+                    volume_node,
+                    &volume_id,
+                    vm_id.as_str(),
+                    attachment_id,
+                )
+                .await?
+            {
+                match replay.status {
+                    OperationStatus::Succeeded => {
+                        tracing::debug!(
+                            operation_id = %replay.operation_id,
+                            volume_id = %volume_id,
+                            "idempotently replaying a succeeded online volume attach without \
+                             qualification writes"
+                        );
+                        return Ok(Self::ok_ack(&replay.operation_id, "attach volume accepted"));
+                    }
+                    OperationStatus::Failed
+                        if replay.error_code.as_deref() == Some("NODE_REMOVED") =>
+                    {
+                        return Err(Self::node_removed_during_admission());
+                    }
+                    OperationStatus::Pending
+                    | OperationStatus::Accepted
+                    | OperationStatus::Running
+                    | OperationStatus::RetryPending
+                    | OperationStatus::AwaitingOperatorInput
+                    | OperationStatus::Failed => {
+                        tracing::debug!(
+                            operation_id = %replay.operation_id,
+                            volume_id = %volume_id,
+                            status = replay.status.as_str(),
+                            "reusing the journaled online volume-attach operation"
+                        );
+                        replay_idempotency_key = Some(replay.idempotency_key.clone());
+                        replay_generation = Some(replay.desired_generation);
+                        replay_dispatch_node = Some(replay.dispatch_node_id.to_string());
+                    }
+                    status => {
+                        return Err(ControlPlaneServiceError::Conflict(format!(
+                            "operation {} is already terminal with status {}; a new volume \
+                             attach requires a new operation id and observation",
+                            replay.operation_id,
+                            status.as_str()
+                        )));
+                    }
+                }
+            }
+        }
 
         // #1081: resolve the VM's authoritative node and the volume's
         // node/class BEFORE any operation or desired-state write. A
@@ -7420,7 +8116,8 @@ impl LifecycleService for LifecycleServiceImplementation {
         // the agent's open remains the enforcement boundary. The BFF
         // already refuses a missing volume at its own lookup; a direct
         // lifecycle caller must not gain a new synchronous NotFound here.
-        let (dispatch_node_id, capability_node, placement_guard) = match volume_summary.as_ref() {
+        let (mut dispatch_node_id, capability_node, placement_guard) = match volume_summary.as_ref()
+        {
             Some(summary) => {
                 let vm_node_id = crate::attach_placement::resolve_vm_authoritative_node(
                     self.operation_repo.pool(),
@@ -7514,6 +8211,27 @@ impl LifecycleService for LifecycleServiceImplementation {
             )));
         }
 
+        if request.online && replay_idempotency_key.is_none() {
+            let volume_node = online_volume_node.as_ref().ok_or_else(|| {
+                ControlPlaneServiceError::Internal(
+                    "online attach authority resolved without a volume node".into(),
+                )
+            })?;
+            let summary = volume_summary.as_ref().ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "volume {volume_id} has no durable summary; online attach cannot be proven"
+                ))
+            })?;
+            self.validate_online_attach_qualification(
+                &volume_id,
+                vm_id.as_str(),
+                volume_node,
+                summary,
+                online_attachment_id.as_deref().unwrap_or_default(),
+            )
+            .await?;
+        }
+
         // E08 D-E08-6: refuse an attach synchronously at accept time while
         // the volume has a non-terminal offline migration. The dispatch arm
         // repeats this as defense in depth, but an accepted operation the
@@ -7544,29 +8262,111 @@ impl LifecycleService for LifecycleServiceImplementation {
             ))
         })?
         .flatten();
-        let correlation_id = format!(
-            "vm={}:prev={}",
-            vm_id.as_str(),
-            prior_attached.as_deref().unwrap_or("")
-        );
+        let correlation_id = if request.online {
+            let attachment_id = online_attachment_id.as_deref().unwrap_or_default();
+            Self::core_attach_online_correlation(
+                vm_id.as_str(),
+                attachment_id,
+                prior_attached.as_deref(),
+            )
+        } else {
+            format!(
+                "vm={}:prev={}",
+                vm_id.as_str(),
+                prior_attached.as_deref().unwrap_or("")
+            )
+        };
+        let idempotency_discriminator = if request.online {
+            Self::core_attach_online_discriminator(
+                vm_id.as_str(),
+                online_attachment_id.as_deref().unwrap_or_default(),
+            )
+        } else {
+            format!("vm={}", vm_id)
+        };
+        if let Some(replay_node) = replay_dispatch_node.as_ref() {
+            dispatch_node_id = Some(replay_node.clone());
+        } else if request.online {
+            // Online replay authority is proven from the durable dispatch
+            // node, so always journal the owning volume node even for a
+            // same-node local attach where legacy attach stores NULL.
+            dispatch_node_id = online_volume_node
+                .as_ref()
+                .map(|node| node.as_str().to_string());
+        }
 
-        let (operation_id, desired_generation, _operation_created) = self
+        let pre_create_replay = replay_idempotency_key.is_some();
+        let (operation_id, mut desired_generation, operation_created) = self
             .create_operation_and_emit_with_correlation_and_dispatch(
                 "AttachVolume",
                 node_id.clone(),
                 ResourceKind::Volume,
                 Some(volume_id.clone()),
                 &meta,
-                Some(format!("vm={}", vm_id)),
-                Some(correlation_id),
+                Some(idempotency_discriminator),
+                Some(correlation_id.clone()),
                 dispatch_node_id.as_deref(),
                 placement_guard.as_ref(),
-                None,
-                None,
-                None,
+                expected_generation,
+                replay_idempotency_key,
+                replay_generation,
                 None,
             )
             .await?;
+        if request.online && !operation_created && !pre_create_replay {
+            let volume_node = online_volume_node.as_ref().ok_or_else(|| {
+                ControlPlaneServiceError::Internal(
+                    "online attach authority resolved without a volume node".into(),
+                )
+            })?;
+            let record = self
+                .operation_repo
+                .find_attach_volume_replay_by_operation_id(&operation_id)
+                .await?
+                .ok_or_else(|| {
+                    ControlPlaneServiceError::Internal(format!(
+                        "store reported replay of online attach operation {operation_id} but \
+                         the journal row is missing"
+                    ))
+                })?;
+            let replay = self.validate_core_attach_replay(
+                record,
+                &meta,
+                &volume_id,
+                volume_node,
+                vm_id.as_str(),
+                online_attachment_id.as_deref().unwrap_or_default(),
+            )?;
+            desired_generation = replay.desired_generation;
+            match replay.status {
+                OperationStatus::Succeeded => {
+                    tracing::debug!(
+                        operation_id = %replay.operation_id,
+                        volume_id = %volume_id,
+                        "idempotently replaying a concurrently journaled succeeded online \
+                         volume attach"
+                    );
+                    return Ok(Self::ok_ack(&replay.operation_id, "attach volume accepted"));
+                }
+                OperationStatus::Failed if replay.error_code.as_deref() == Some("NODE_REMOVED") => {
+                    return Err(Self::node_removed_during_admission());
+                }
+                OperationStatus::Pending
+                | OperationStatus::Accepted
+                | OperationStatus::Running
+                | OperationStatus::RetryPending
+                | OperationStatus::AwaitingOperatorInput
+                | OperationStatus::Failed => {}
+                status => {
+                    return Err(ControlPlaneServiceError::Conflict(format!(
+                        "operation {} is already terminal with status {}; a new volume attach \
+                         requires a new operation id and observation",
+                        replay.operation_id,
+                        status.as_str()
+                    )));
+                }
+            }
+        }
 
         self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
             self.desired_state_repo

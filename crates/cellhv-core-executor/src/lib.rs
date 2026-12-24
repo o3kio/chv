@@ -56,6 +56,24 @@ pub enum RuntimeFailure {
     /// ADR-053 O2a: online resize requires the attached VM to be strictly
     /// Running in both desired and observed state and its VMM reachable.
     ResizeVmNotRunning,
+    /// ADR-053 O2b: online disk attach static qualification failed closed.
+    AttachOnlineFieldsInvalid,
+    /// ADR-053 O2b: online disk attach requires an explicit attachment id
+    /// distinct from the legacy volume-id-derived identity.
+    AttachLegacyIdForbidden,
+    /// ADR-053 O2b: the target volume still has an active attachment/session.
+    AttachVolumeAttached,
+    /// ADR-053 O2b: the explicit attachment identity conflicts with an
+    /// existing attachment or resident side effect.
+    AttachAttachmentConflict,
+    /// ADR-053 O2b: the online-attach target VM is missing.
+    AttachVmNotFound,
+    /// ADR-053 O2b: the online-attach target VM is not strictly Running.
+    AttachVmNotRunning,
+    /// ADR-053 O2b: the online-attach target VMM is unreachable.
+    AttachVmUnreachable,
+    /// ADR-053 O2b: the online-attach target VM power state is unobserved.
+    AttachVmStateUnobserved,
     /// ADR-053 O2a: the storage carrier was durably grown but the device
     /// resize was proven not applied. Same-operation retry may retry only the
     /// device step; it must never grow storage again or report success.
@@ -176,6 +194,14 @@ impl RuntimeFailure {
             Self::ResizeVmNotStopped => "RESIZE_VM_NOT_STOPPED",
             Self::ResizeVmStateUnobserved => "RESIZE_VM_STATE_UNOBSERVED",
             Self::ResizeVmNotRunning => "RESIZE_VM_NOT_RUNNING",
+            Self::AttachOnlineFieldsInvalid => "ATTACH_ONLINE_FIELDS_INVALID",
+            Self::AttachLegacyIdForbidden => "ATTACH_LEGACY_ID_FORBIDDEN",
+            Self::AttachVolumeAttached => "ATTACH_VOLUME_ATTACHED",
+            Self::AttachAttachmentConflict => "ATTACH_ATTACHMENT_CONFLICT",
+            Self::AttachVmNotFound => "ATTACH_VM_NOT_FOUND",
+            Self::AttachVmNotRunning => "ATTACH_VM_NOT_RUNNING",
+            Self::AttachVmUnreachable => "ATTACH_VM_UNREACHABLE",
+            Self::AttachVmStateUnobserved => "ATTACH_VM_STATE_UNOBSERVED",
             Self::ResizeStorageGrownDevicePending => "RESIZE_STORAGE_GROWN_DEVICE_PENDING",
             Self::ResourceExhausted => "RESOURCE_EXHAUSTED",
             Self::AttachDiskBufferedIo => "ATTACH_DISK_BUFFERED_IO",

@@ -231,41 +231,53 @@ into the freed id. `confirm` records the operator's consent; it is not proof
 that no copy is in flight. The operator must stop or remove any replayable
 operation and make the node quiescent before reclaiming.
 
-### 3.5.4 Online disk and NIC operations (ADR-053; O2a volume resize default-off, disk/NIC design-only)
+### 3.5.4 Online disk and NIC operations (ADR-053; O2a volume resize and O2b disk attach default-off, live NIC design-only)
 
 [ADR-053](../adr/053-online-volume-and-network-attachment.md) defines the
 contract for three running-VM operations without shutdown or restart: growing
 an attached volume, attaching an additional disk, and attaching a new network
-device. O2a implements only the online volume-resize carrier/stord/runtime
-path behind a default-false internal gate. The agent does not advertise the
-`online-volume-resize` token; CP/BFF admission requires the owning node's exact
-durable `ServiceVersions.feature_capabilities` report (additive CP migration
-`0107_node_feature_capabilities.sql`; absent/empty/stale/malformed reports fail
-closed `FEATURE_UNAVAILABLE` before journaling), no new native API route, no
-UI/CLI control, and no live-KVM qualification; default online resize is refused
-and current stopped/offline behavior is unchanged. Online disk attach and live
-NIC attach remain design-only.
+device. O2a implements the online volume-resize carrier/stord/runtime path and
+O2b implements the online disk-attach carrier/stord/runtime path, each behind a
+default-false internal gate. The agent does not advertise the
+`online-volume-resize` or `online-volume-attach` tokens; CP/BFF admission
+requires exact `core-managed` authority and the owning node's exact durable
+`ServiceVersions.feature_capabilities` report (reusing additive CP migration
+`0107_node_feature_capabilities.sql`; absent/empty/stale/malformed reports and
+legacy/NULL/unknown/`core-native` authority fail closed
+`FEATURE_UNAVAILABLE`/typed validation before journaling, and dispatch rechecks
+withdrawal), no new native API route, no UI/CLI control, and no live-KVM
+qualification; default online requests are refused and current stopped/offline
+behavior and canonical requests/digests are unchanged. Live NIC attach remains
+design-only.
 
 Target admission and response rules:
 
-- **Explicit online intent.** Running-VM resize/NIC attach requires explicit
-  additive online intent (`ResizeVolumeRequest.online` + `attachment_id`,
-  `AttachNetworkRequest.online`); running-VM disk attach uses the existing
-  dedicated `AttachVolume` operation classified as online by the target's
-  strict desired+observed `Running` state. Absent/false preserves stopped/
-  offline behavior. The CP/BFF refuses an online request before journaling
-  when the node lacks the corresponding token (`online-volume-resize`,
-  `online-volume-attach`, `online-nic-attach`; for online volume resize this
-  means the owning node's exact durable capability report, absent/empty/stale/
-  malformed failing closed) or when the target is not strictly `Running`, or
-  when durable attachment/ownership/class/format/generation evidence is missing
-  or contradictory.
+- **Explicit online intent.** Running-VM resize/disk attach/NIC attach requires
+  explicit additive online intent (`ResizeVolumeRequest.online` +
+  `attachment_id`, `AttachVolumeRequest.online` + `attachment_id`, stord
+  `OpenVolumeRequest.attachment_id`, `AttachNetworkRequest.online`); stopped/
+  offline requests with absent/default fields keep their existing canonical
+  bytes and behavior, and malformed/partial/unknown online fields fail closed.
+  The CP/BFF refuses an online request before journaling when the node lacks
+  the corresponding token (`online-volume-resize`, `online-volume-attach`,
+  `online-nic-attach`; for O2a/O2b this means the owning node's exact durable
+  capability report, absent/empty/stale/malformed failing closed) or when
+  authority is legacy/NULL/unknown/`core-native`, or when the target is not
+  strictly `Running`, or when durable attachment/ownership/class/format/
+  generation evidence is missing or contradictory. Online disk attach also
+  requires local raw `data`, clean detached ownership, no active lease/copy/
+  migration conflict, and a safe exact `attachment_id` never derived from
+  `volume_id`.
 - **No shutdown or fallback.** An accepted online operation is a Core-journaled
   operation with VM/volume locks and must not stop, restart, recreate, or
-  legacy-downgrade the VM. A partial failure (for example storage grown but
-  device resize not applied) is reported as a distinct partial/pending state;
-  an ambiguous/lost-reply outcome is `InspectRequired`/outcome-unknown and is
-  resolved by operator inspection, not blind resend or destructive rollback.
+  legacy-downgrade the VM. Online disk attach must prove observed VMM device
+  presence after `adapter.add_disk`; RPC acceptance alone is ambiguous, and a
+  missing/unreachable/non-running VMM under online intent is a typed failure
+  with no `vm-config.json` next-boot staging. Proven `AttachDiskNotApplied` may
+  unwind the new stord session; any other/ambiguous outcome preserves the
+  session for `InspectRequired`, never destructive rollback or blind resend. A
+  partial failure (for example storage grown but device resize not applied) is
+  reported as a distinct partial/pending state.
 - **Truthful success wording.** Success means the host exposed the resource
   and observed the device/attachment; the guest must still rescan/detect the
   disk or NIC, grow filesystems, or configure addressing. API/UI/CLI responses

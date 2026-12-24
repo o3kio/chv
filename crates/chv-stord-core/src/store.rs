@@ -106,6 +106,7 @@ impl SessionStore {
                 export_path TEXT NOT NULL,
                 runtime_status TEXT NOT NULL,
                 backend_class TEXT NOT NULL DEFAULT 'local',
+                backend_handle TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (volume_id, attachment_handle)
             )",
             [],
@@ -305,6 +306,34 @@ impl SessionStore {
                 reason: format!("sqlite schema upgrade failed: {detail}"),
             });
         }
+        // ADR-053 O2b: explicit session attachment identity may differ from
+        // the backend-internal handle. Existing/new rows default to empty,
+        // which the Session helper treats as "same as attachment_handle".
+        let alter_backend_handle = conn
+            .execute(
+                "ALTER TABLE sessions ADD COLUMN backend_handle TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .err();
+        let has_backend_handle = conn
+            .prepare("PRAGMA table_info(sessions)")
+            .and_then(|mut stmt| {
+                let names = stmt
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(names.iter().any(|name| name == "backend_handle"))
+            })
+            .map_err(|e| ChvError::Internal {
+                reason: format!("sqlite schema introspection failed: {}", e),
+            })?;
+        if !has_backend_handle {
+            let detail = alter_backend_handle
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "column still absent after ALTER".to_string());
+            return Err(ChvError::Internal {
+                reason: format!("sqlite schema upgrade failed: {detail}"),
+            });
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -316,14 +345,15 @@ impl SessionStore {
         tokio::task::spawn_blocking(move || {
             let conn = conn.blocking_lock();
             conn.execute(
-                "INSERT INTO sessions (volume_id, attachment_handle, vm_id, export_kind, export_path, runtime_status, backend_class)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "INSERT INTO sessions (volume_id, attachment_handle, vm_id, export_kind, export_path, runtime_status, backend_class, backend_handle)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(volume_id, attachment_handle) DO UPDATE SET
                    vm_id = excluded.vm_id,
                    export_kind = excluded.export_kind,
                    export_path = excluded.export_path,
                    runtime_status = excluded.runtime_status,
-                   backend_class = excluded.backend_class",
+                   backend_class = excluded.backend_class,
+                   backend_handle = excluded.backend_handle",
                 params![
                     session.volume_id,
                     session.attachment_handle,
@@ -332,6 +362,7 @@ impl SessionStore {
                     session.export_path,
                     session.runtime_status,
                     session.backend_class,
+                    session.backend_handle,
                 ],
             ).map_err(|e| ChvError::Internal { reason: format!("sqlite upsert failed: {}", e) })?;
             Ok(())
@@ -368,7 +399,7 @@ impl SessionStore {
         tokio::task::spawn_blocking(move || {
             let conn = conn.blocking_lock();
             let mut stmt = conn.prepare(
-                "SELECT volume_id, attachment_handle, vm_id, export_kind, export_path, runtime_status, backend_class FROM sessions"
+                "SELECT volume_id, attachment_handle, vm_id, export_kind, export_path, runtime_status, backend_class, backend_handle FROM sessions"
             ).map_err(|e| ChvError::Internal { reason: format!("sqlite prepare failed: {}", e) })?;
             let rows = stmt
                 .query_map([], |row| {
@@ -377,6 +408,7 @@ impl SessionStore {
                     Ok(Session {
                         volume_id: row.get(0)?,
                         attachment_handle: row.get(1)?,
+                        backend_handle: row.get(7)?,
                         vm_id: if vm_id.is_empty() { None } else { Some(vm_id) },
                         copy_id: None,
                         export_kind: row.get(3)?,
@@ -1339,6 +1371,7 @@ mod tests {
 
     fn dummy_session(volume_id: &str, handle: &str) -> Session {
         Session {
+            backend_handle: String::new(),
             volume_id: volume_id.to_string(),
             attachment_handle: handle.to_string(),
             vm_id: Some("vm-1".to_string()),

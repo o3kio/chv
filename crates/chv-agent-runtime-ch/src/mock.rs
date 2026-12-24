@@ -490,6 +490,49 @@ impl HostResourceController for MockHostResourceController {
         ))
     }
 
+    async fn open_volume_with_attachment(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        read_only: bool,
+        options: HashMap<String, String>,
+        operation_id: Option<&str>,
+        attachment_id: Option<&str>,
+    ) -> Result<(String, String, String), ChvError> {
+        if let Some(handle) = attachment_id {
+            self.begin_step("open")?;
+            self.record("open", volume_id);
+            self.open_options.lock().unwrap().push((
+                volume_id.to_string(),
+                backend_class.to_string(),
+                options,
+            ));
+            self.open_locators
+                .lock()
+                .unwrap()
+                .push((volume_id.to_string(), locator.to_string()));
+            self.open_read_only
+                .lock()
+                .unwrap()
+                .push((volume_id.to_string(), read_only));
+            return Ok((
+                volume_id.to_string(),
+                handle.to_string(),
+                format!("/dev/mock/{volume_id}"),
+            ));
+        }
+        self.open_volume(
+            volume_id,
+            backend_class,
+            locator,
+            read_only,
+            options,
+            operation_id,
+        )
+        .await
+    }
+
     async fn open_volume_standby(
         &self,
         volume_id: &str,
@@ -1186,6 +1229,13 @@ pub struct MockCloudHypervisorAdapter {
     /// classification for an already-live (buffered/unresolved) or
     /// indeterminate add-disk failure versus a proven-not-applied one.
     pub next_add_disk_error: Arc<Mutex<Option<ChvError>>>,
+    /// ADR-053 O2b: overrides the post-add live observation. `None` reports
+    /// `Present` only when the requested disk was actually recorded as added;
+    /// `Some(observation)` lets tests model RPC acceptance without an applied
+    /// device or an uninspectable VMM.
+    pub next_add_disk_observation: Arc<Mutex<Option<chv_hypervisor_api::AddedDiskObservation>>>,
+    /// One-shot typed error from `observe_added_disk`.
+    pub next_observe_added_disk_error: Arc<Mutex<Option<ChvError>>>,
     /// E07: hot-removed device ids in call order: `(vm_id, device_id)`.
     pub removed_devices: Arc<Mutex<Vec<(String, String)>>>,
     /// A typed one-shot `remove_device` failure. Lets the detach path's
@@ -1278,6 +1328,20 @@ impl MockCloudHypervisorAdapter {
     /// classification the real adapter produces.
     pub fn fail_next_add_disk_with(&self, error: ChvError) {
         *self.next_add_disk_error.lock().unwrap() = Some(error);
+    }
+
+    /// ADR-053 O2b: model `add_disk` accepting the RPC without a live device
+    /// (or an uninspectable VMM) on the next post-add observation.
+    pub fn set_next_add_disk_observation(
+        &self,
+        observation: chv_hypervisor_api::AddedDiskObservation,
+    ) {
+        *self.next_add_disk_observation.lock().unwrap() = Some(observation);
+    }
+
+    /// ADR-053 O2b: arm a one-shot typed error from post-add observation.
+    pub fn fail_next_observe_added_disk_with(&self, error: ChvError) {
+        *self.next_observe_added_disk_error.lock().unwrap() = Some(error);
     }
 
     /// Arm a one-shot typed `create_vm` failure, so a deterministic adapter
@@ -1733,6 +1797,33 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         ));
         self.added_disk_params.lock().unwrap().push(params.clone());
         Ok("mock-disk-id".to_string())
+    }
+
+    async fn observe_added_disk(
+        &self,
+        vm_id: &str,
+        params: &AddDiskParams,
+        _operation_id: Option<&str>,
+    ) -> Result<chv_hypervisor_api::AddedDiskObservation, ChvError> {
+        if let Some(error) = self.next_observe_added_disk_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        if let Some(observation) = self.next_add_disk_observation.lock().unwrap().take() {
+            return Ok(observation);
+        }
+        let present =
+            self.added_disks
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(recorded_vm, path, read_only)| {
+                    recorded_vm == vm_id && path == &params.path && *read_only == params.read_only
+                });
+        Ok(if present {
+            chv_hypervisor_api::AddedDiskObservation::Present
+        } else {
+            chv_hypervisor_api::AddedDiskObservation::Absent
+        })
     }
 
     async fn remove_device(

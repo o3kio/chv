@@ -1711,6 +1711,25 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             }));
         }
 
+        // ADR-053 O2b: an explicit attachment id (used by online disk attach)
+        // must be a safe, non-empty id. Empty preserves the historical
+        // backend-derived handle path byte-for-byte.
+        if !req.attachment_id.is_empty() && !chv_common::is_safe_id(&req.attachment_id) {
+            return Ok(Response::new(proto::OpenVolumeResponse {
+                result: Some(
+                    ChvError::InvalidArgument {
+                        field: "attachment_id".to_string(),
+                        reason: format!("'{}' is not a safe attachment id", req.attachment_id),
+                    }
+                    .to_proto_result(),
+                ),
+                volume_id: req.volume_id,
+                attachment_handle: String::new(),
+                export_kind: String::new(),
+                export_path: String::new(),
+            }));
+        }
+
         // D-E08-6: the copy session stays live from admission through the
         // control plane's rename, so a racing attach/OpenVolume must fail
         // closed in the window between "temp verified" and "locator
@@ -1824,7 +1843,9 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
                 .sessions
                 .find_by_volume_and_path(&req.volume_id, &precompute_path)
             {
-                if !s.export_path.is_empty() {
+                let explicit_handle_matches =
+                    req.attachment_id.is_empty() || req.attachment_id == s.attachment_handle;
+                if explicit_handle_matches && !s.export_path.is_empty() {
                     // #946: this shortcut returns before `backend.open`, so
                     // repopulate the class registry here too.
                     self.note_hydrated_volume_class(&s.volume_id, &s.backend_class)
@@ -1837,6 +1858,45 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
                         export_path: s.export_path,
                     }));
                 }
+            }
+        }
+
+        if !req.attachment_id.is_empty() {
+            if let Some(existing) = self.sessions.get(&req.volume_id, &req.attachment_id) {
+                if !existing.export_path.is_empty() {
+                    self.note_hydrated_volume_class(&existing.volume_id, &existing.backend_class)
+                        .await;
+                    return Ok(Response::new(proto::OpenVolumeResponse {
+                        result: Some(Self::ok_result()),
+                        volume_id: existing.volume_id,
+                        attachment_handle: existing.attachment_handle,
+                        export_kind: existing.export_kind,
+                        export_path: existing.export_path,
+                    }));
+                }
+            }
+            if self
+                .sessions
+                .list()
+                .iter()
+                .any(|session| session.volume_id == req.volume_id)
+            {
+                return Ok(Response::new(proto::OpenVolumeResponse {
+                    result: Some(
+                        ChvError::Conflict {
+                            resource: "volume open".to_string(),
+                            id: format!(
+                                "volume {} already has an active session; explicit attachment_id '{}' requires a detached volume",
+                                req.volume_id, req.attachment_id
+                            ),
+                        }
+                        .to_proto_result(),
+                    ),
+                    volume_id: req.volume_id,
+                    attachment_handle: String::new(),
+                    export_kind: String::new(),
+                    export_path: String::new(),
+                }));
             }
         }
 
@@ -1853,8 +1913,17 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             }
         };
 
-        // Post-open idempotency: same handle may already exist
-        if let Some(s) = self.sessions.get(&req.volume_id, &export.attachment_handle) {
+        // Post-open idempotency: same effective handle may already exist.
+        let (session_attachment_handle, session_backend_handle) =
+            if !req.attachment_id.is_empty() && req.attachment_id != export.attachment_handle {
+                (req.attachment_id.clone(), export.attachment_handle.clone())
+            } else {
+                (export.attachment_handle.clone(), String::new())
+            };
+        if let Some(s) = self
+            .sessions
+            .get(&req.volume_id, &session_attachment_handle)
+        {
             if !s.export_path.is_empty() {
                 return Ok(Response::new(proto::OpenVolumeResponse {
                     result: Some(Self::ok_result()),
@@ -1908,9 +1977,10 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         }
 
         let session = Session {
+            backend_handle: session_backend_handle,
             volume_id: req.volume_id.clone(),
             vm_id: None,
-            attachment_handle: export.attachment_handle.clone(),
+            attachment_handle: session_attachment_handle.clone(),
             copy_id: None,
             export_kind: export.export_kind.clone(),
             export_path: export.export_path.clone(),
@@ -1923,7 +1993,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         Ok(Response::new(proto::OpenVolumeResponse {
             result: Some(Self::ok_result()),
             volume_id: req.volume_id,
-            attachment_handle: export.attachment_handle,
+            attachment_handle: session_attachment_handle,
             export_kind: export.export_kind,
             export_path: export.export_path,
         }))
@@ -2313,7 +2383,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
                     .to_proto_result(),
                 ));
             }
-            if let Err(e) = self.backend.close(&s.volume_id, &s.attachment_handle).await {
+            if let Err(e) = self.backend.close(&s.volume_id, s.backend_handle()).await {
                 return Ok(Response::new(e.to_proto_result()));
             }
             self.sessions.remove(&req.volume_id, &req.attachment_handle);
@@ -2411,11 +2481,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         let session = sessions.into_iter().find(|s| s.volume_id == req.volume_id);
 
         let (status, backend_state, last_error) = if let Some(s) = session {
-            match self
-                .backend
-                .health(&s.volume_id, &s.attachment_handle)
-                .await
-            {
+            match self.backend.health(&s.volume_id, s.backend_handle()).await {
                 Ok(h) => (h.status, h.backend_state, h.last_error),
                 Err(e) => ("unhealthy".to_string(), "error".to_string(), e.to_string()),
             }
@@ -2477,11 +2543,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         // and operation-scoped create/provision for this volume only.
         let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
 
-        if self
-            .sessions
-            .get(&req.volume_id, &req.attachment_handle)
-            .is_none()
-        {
+        let Some(session) = self.sessions.get(&req.volume_id, &req.attachment_handle) else {
             let e = ChvError::NotFound {
                 resource: "session".to_string(),
                 id: format!("{}/{}", req.volume_id, req.attachment_handle),
@@ -2493,11 +2555,12 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
                 export_kind: String::new(),
                 export_path: String::new(),
             }));
-        }
+        };
+        let backend_handle = session.backend_handle().to_string();
 
         let export = match self
             .backend
-            .attach(&req.volume_id, &req.attachment_handle, &req.vm_id)
+            .attach(&req.volume_id, &backend_handle, &req.vm_id)
             .await
         {
             Ok(e) => e,
@@ -2524,7 +2587,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
                 .backend
                 .detach(
                     &req.volume_id,
-                    &req.attachment_handle,
+                    &backend_handle,
                     chv_common::AttachmentOwnership {
                         vm_id: req.vm_id.clone(),
                         operation_id: req.meta.as_ref().map(|m| m.operation_id.clone()),
@@ -2595,7 +2658,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
                 .backend
                 .detach(
                     &req.volume_id,
-                    &s.attachment_handle,
+                    s.backend_handle(),
                     chv_common::AttachmentOwnership {
                         vm_id: req.vm_id.clone(),
                         operation_id: req.meta.as_ref().map(|m| m.operation_id.clone()),
@@ -2685,7 +2748,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
 
         if let Err(e) = self
             .backend
-            .resize(&s.volume_id, &s.attachment_handle, req.new_size_bytes)
+            .resize(&s.volume_id, s.backend_handle(), req.new_size_bytes)
             .await
         {
             return Ok(Response::new(e.to_proto_result()));
@@ -2714,11 +2777,10 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         let sessions = self.sessions.list();
         let session = sessions.into_iter().find(|s| s.volume_id == req.volume_id);
         let (source_volume_id, source_handle, source_vm_id) = match session {
-            Some(s) => (
-                s.volume_id,
-                s.attachment_handle,
-                s.vm_id.unwrap_or_default(),
-            ),
+            Some(s) => {
+                let handle = s.backend_handle().to_string();
+                (s.volume_id, handle, s.vm_id.unwrap_or_default())
+            }
             None => match self.detached_local_volume_handle(&req.volume_id).await {
                 Some(handle) => (req.volume_id.clone(), handle, String::new()),
                 None => {
@@ -2773,11 +2835,10 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         let sessions = self.sessions.list();
         let session = sessions.into_iter().find(|s| s.volume_id == req.volume_id);
         let (source_volume_id, source_handle, source_vm_id) = match session {
-            Some(s) => (
-                s.volume_id,
-                s.attachment_handle,
-                s.vm_id.unwrap_or_default(),
-            ),
+            Some(s) => {
+                let handle = s.backend_handle().to_string();
+                (s.volume_id, handle, s.vm_id.unwrap_or_default())
+            }
             None => match self.detached_local_volume_handle(&req.volume_id).await {
                 Some(handle) => (req.volume_id.clone(), handle, String::new()),
                 None => {
@@ -2842,7 +2903,10 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         let session = sessions.into_iter().find(|s| s.volume_id == req.volume_id);
 
         let (volume_id, handle) = match session {
-            Some(s) => (s.volume_id, s.attachment_handle),
+            Some(s) => {
+                let handle = s.backend_handle().to_string();
+                (s.volume_id, handle)
+            }
             None => match self.detached_local_volume_handle(&req.volume_id).await {
                 Some(handle) => (req.volume_id.clone(), handle),
                 None => {
@@ -2902,7 +2966,10 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             let sessions = self.sessions.list();
             let session = sessions.into_iter().find(|s| s.volume_id == req.volume_id);
             let (volume_id, handle) = match session {
-                Some(s) => (s.volume_id, s.attachment_handle),
+                Some(s) => {
+                    let handle = s.backend_handle().to_string();
+                    (s.volume_id, handle)
+                }
                 None => match self.detached_local_volume_handle(&req.volume_id).await {
                     Some(handle) => (req.volume_id.clone(), handle),
                     None => {
@@ -3190,7 +3257,10 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         }
 
         let (volume_id, handle) = match sessions.into_iter().next() {
-            Some(s) => (s.volume_id, s.attachment_handle),
+            Some(s) => {
+                let handle = s.backend_handle().to_string();
+                (s.volume_id, handle)
+            }
             None => match self.detached_local_volume_handle(&req.volume_id).await {
                 Some(handle) => (req.volume_id.clone(), handle),
                 None => {
@@ -3441,7 +3511,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
 
         if let Err(e) = self
             .backend
-            .set_device_policy(&s.volume_id, &s.attachment_handle, &policy)
+            .set_device_policy(&s.volume_id, s.backend_handle(), &policy)
             .await
         {
             return Ok(Response::new(e.to_proto_result()));
@@ -3504,10 +3574,11 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             }));
         };
 
+        let backend_handle = session.backend_handle().to_string();
         // Verify volume health before starting migration
         match self
             .backend
-            .health(&session.volume_id, &session.attachment_handle)
+            .health(&session.volume_id, &backend_handle)
             .await
         {
             Ok(h) if h.status == "error" => {
@@ -3569,7 +3640,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         // a terminal task as a benign no-op (#582).
         let (task, pause_rx) = MigrationTask::new_with_journal(
             req.volume_id.clone(),
-            req.attachment_handle.clone(),
+            backend_handle.clone(),
             req.dest_endpoint.clone(),
             migration_id.clone(),
             req.pause_first,
@@ -3579,7 +3650,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         // Update initial total_bytes from volume size
         let volume_size = match self
             .backend
-            .volume_size(&req.volume_id, &req.attachment_handle)
+            .volume_size(&req.volume_id, &backend_handle)
             .await
         {
             Ok(size) => size,
@@ -3679,7 +3750,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         // after a stord restart (their trackers are not recreated by open).
         if let Err(e) = self
             .backend
-            .enable_dirty_tracking(&req.volume_id, &req.attachment_handle, volume_size)
+            .enable_dirty_tracking(&req.volume_id, &backend_handle, volume_size)
             .await
         {
             tracing::warn!(
@@ -3697,7 +3768,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         let tls_config = self.migration_tls.clone();
         let endpoint = req.dest_endpoint.clone();
         let volume_id = req.volume_id.clone();
-        let handle = req.attachment_handle.clone();
+        let handle = backend_handle.clone();
         let migration_authorization = req.migration_authorization.clone();
         let tasks = self.migration_tasks.clone();
         let mig_id = migration_id.clone();
@@ -5265,6 +5336,7 @@ mod tests {
         // authority for this same-operation replay.
         std::fs::remove_file(&carrier).unwrap();
         svc.sessions().upsert(Session {
+            backend_handle: String::new(),
             volume_id: "vol-core".to_string(),
             vm_id: Some("vm-after-delete".to_string()),
             attachment_handle: "local-vol-core-vol-core.img".to_string(),
@@ -5674,6 +5746,7 @@ mod tests {
         std::fs::write(&carrier, b"live").unwrap();
         write_snapshot_artifact(&snap, b"snapshot");
         svc.sessions().upsert(Session {
+            backend_handle: String::new(),
             volume_id: "vol-core-attached".to_string(),
             vm_id: None,
             attachment_handle: "local-vol-core-attached-vol-core-attached.img".to_string(),
@@ -5744,6 +5817,7 @@ mod tests {
             .await
             .unwrap();
         svc.sessions().upsert(Session {
+            backend_handle: String::new(),
             volume_id: "vol-core-pending-attached".to_string(),
             vm_id: Some("vm-1".to_string()),
             attachment_handle: "local-vol-core-pending-attached-vol-core-pending-attached.img"
@@ -5944,6 +6018,7 @@ mod tests {
         // attach/carrier state, is authoritative for the replay.
         std::fs::write(&carrier, b"mutated-after-restore").unwrap();
         svc.sessions().upsert(Session {
+            backend_handle: String::new(),
             volume_id: "vol-core".to_string(),
             vm_id: Some("vm-after-restore".to_string()),
             attachment_handle: "local-vol-core-vol-core.img".to_string(),
@@ -6039,6 +6114,7 @@ mod tests {
         // An open session means attached: Core restore refuses before writing
         // any claim or copying bytes.
         svc.sessions().upsert(Session {
+            backend_handle: String::new(),
             volume_id: "vol-core".to_string(),
             vm_id: Some("vm-1".to_string()),
             attachment_handle: "local-vol-core-vol-core.img".to_string(),
@@ -6526,6 +6602,7 @@ mod tests {
             crate::store::SnapshotRestoreBegin::Started
         );
         svc.sessions().upsert(Session {
+            backend_handle: String::new(),
             volume_id: "vol-session-race".to_string(),
             vm_id: Some("vm-race".to_string()),
             attachment_handle: "local-vol-session-race-vol-session-race.img".to_string(),
@@ -6799,6 +6876,7 @@ mod tests {
         let img = dir.path().join("vol-open.img");
         std::fs::write(&img, b"payload").unwrap();
         svc.sessions().upsert(Session {
+            backend_handle: String::new(),
             volume_id: "vol-open".to_string(),
             vm_id: None,
             attachment_handle: "local-vol-open-vol-open.img".to_string(),
@@ -7572,6 +7650,7 @@ mod tests {
 
         // Any open session for the volume blocks create before claim/write.
         svc.sessions().upsert(Session {
+            backend_handle: String::new(),
             volume_id: "vol-open".to_string(),
             vm_id: None,
             attachment_handle: "local-vol-open-vol-open.img".to_string(),
@@ -7811,6 +7890,7 @@ mod tests {
 
         // An open session while reconciling is ambiguous/in-use.
         svc.sessions().upsert(Session {
+            backend_handle: String::new(),
             volume_id: "vol-pending".to_string(),
             vm_id: None,
             attachment_handle: "local-vol-pending-vol-pending.img".to_string(),
@@ -7988,6 +8068,7 @@ mod tests {
             policy: None,
             lease,
             standby: false,
+            attachment_id: String::new(),
         }
     }
 
@@ -8172,6 +8253,7 @@ mod tests {
 
         let standby = proto::OpenVolumeRequest {
             standby: true,
+            attachment_id: String::new(),
             ..nfs_open_request(dir.path(), None)
         };
         let response =
@@ -8194,6 +8276,7 @@ mod tests {
         let (svc, _backend) = make_witness_service(dir.path());
         let standby = proto::OpenVolumeRequest {
             standby: true,
+            attachment_id: String::new(),
             ..nfs_open_request(dir.path(), Some(lease_grant(2, "node-dst", "op-dst")))
         };
 
@@ -8220,6 +8303,7 @@ mod tests {
         let (svc, _backend) = make_witness_service(dir.path());
         let standby = proto::OpenVolumeRequest {
             standby: true,
+            attachment_id: String::new(),
             ..nfs_open_request(dir.path(), None)
         };
 
@@ -8296,6 +8380,7 @@ mod tests {
                 policy: None,
                 lease: None,
                 standby: false,
+                attachment_id: String::new(),
             }),
         )
         .await
@@ -8570,6 +8655,7 @@ mod tests {
         std::fs::write(&carrier, vec![0u8; 4096]).unwrap();
         let handle = "handle-online";
         let base_session = || Session {
+            backend_handle: String::new(),
             volume_id: volume_id.to_string(),
             vm_id: Some("vm-1".to_string()),
             attachment_handle: handle.to_string(),
@@ -8587,6 +8673,7 @@ mod tests {
             (
                 "unbound vm",
                 vec![Session {
+                    backend_handle: String::new(),
                     vm_id: None,
                     ..base_session()
                 }],
@@ -8594,6 +8681,7 @@ mod tests {
             (
                 "wrong owner",
                 vec![Session {
+                    backend_handle: String::new(),
                     vm_id: Some("vm-2".to_string()),
                     ..base_session()
                 }],
@@ -8601,6 +8689,7 @@ mod tests {
             (
                 "qcow2 export kind",
                 vec![Session {
+                    backend_handle: String::new(),
                     export_kind: "qcow2".to_string(),
                     ..base_session()
                 }],
@@ -8608,6 +8697,7 @@ mod tests {
             (
                 "volume-copy export kind",
                 vec![Session {
+                    backend_handle: String::new(),
                     export_kind: "volume-copy".to_string(),
                     ..base_session()
                 }],
@@ -8615,6 +8705,7 @@ mod tests {
             (
                 "copy owner",
                 vec![Session {
+                    backend_handle: String::new(),
                     copy_id: Some("copy-1".to_string()),
                     ..base_session()
                 }],
@@ -8622,6 +8713,7 @@ mod tests {
             (
                 "wrong path",
                 vec![Session {
+                    backend_handle: String::new(),
                     export_path: dir.path().join("other.img").to_string_lossy().to_string(),
                     ..base_session()
                 }],
@@ -8629,6 +8721,7 @@ mod tests {
             (
                 "wrong class",
                 vec![Session {
+                    backend_handle: String::new(),
                     backend_class: "nfs".to_string(),
                     ..base_session()
                 }],
@@ -8636,6 +8729,7 @@ mod tests {
             (
                 "detached status",
                 vec![Session {
+                    backend_handle: String::new(),
                     runtime_status: "detached".to_string(),
                     ..base_session()
                 }],
@@ -8643,6 +8737,7 @@ mod tests {
             (
                 "closed status",
                 vec![Session {
+                    backend_handle: String::new(),
                     runtime_status: "closed".to_string(),
                     ..base_session()
                 }],
@@ -8652,6 +8747,7 @@ mod tests {
                 vec![
                     base_session(),
                     Session {
+                        backend_handle: String::new(),
                         attachment_handle: "extra-handle".to_string(),
                         ..base_session()
                     },
@@ -8706,5 +8802,187 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].attachment_handle, handle);
         assert_eq!(sessions[0].runtime_status, "attached");
+    }
+
+    /// ADR-053 O2b: an explicit `attachment_id` becomes the exact protocol
+    /// session identity (`attachment_handle`) while the backend keeps using
+    /// its own derived handle for open/attach/detach/close. Empty keeps the
+    /// historical backend-derived handle byte-for-byte; unsafe ids and
+    /// competing sessions on an explicitly attached volume fail closed.
+    #[tokio::test]
+    async fn open_volume_explicit_attachment_id_separates_protocol_and_backend_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, store) = stored_core_service(dir.path());
+        let volume_id = "vol-explicit";
+        let locator = format!("{volume_id}.img");
+        let open_request = |attachment_id: &str| proto::OpenVolumeRequest {
+            meta: Some(proto::Meta {
+                operation_id: "op-explicit-open".to_string(),
+                request_unix_ms: 0,
+            }),
+            volume_id: volume_id.to_string(),
+            backend: Some(proto::BackendLocator {
+                backend_class: "local".to_string(),
+                locator: locator.clone(),
+                options: Default::default(),
+            }),
+            policy: None,
+            lease: None,
+            standby: false,
+            attachment_id: attachment_id.to_string(),
+        };
+        let open = |request: proto::OpenVolumeRequest| {
+            let svc = &svc;
+            async move {
+                proto::storage_service_server::StorageService::open_volume(
+                    svc,
+                    Request::new(request),
+                )
+                .await
+                .unwrap()
+                .into_inner()
+            }
+        };
+
+        // Unsafe explicit ids are refused before the backend observes them.
+        let bad = open(open_request("../disk")).await;
+        assert_eq!(bad.result.as_ref().unwrap().error_code, "INVALID_ARGUMENT");
+        assert!(bad.attachment_handle.is_empty());
+        assert!(!dir.path().join(&locator).exists());
+        assert!(svc.sessions().list().is_empty());
+
+        // The explicit id is the session/protocol handle; the backend-derived
+        // handle is retained separately and durably.
+        let opened = open(open_request("disk-online-exact")).await;
+        assert_eq!(opened.result.as_ref().unwrap().status, "OK");
+        assert_eq!(opened.attachment_handle, "disk-online-exact");
+        let sessions = svc.sessions().list();
+        assert_eq!(sessions.len(), 1);
+        let session = &sessions[0];
+        assert_eq!(session.attachment_handle, "disk-online-exact");
+        assert!(
+            session.backend_handle.starts_with("local-vol-explicit-"),
+            "backend handle must stay backend-derived: {:?}",
+            session.backend_handle
+        );
+        assert_ne!(session.backend_handle, session.attachment_handle);
+        assert_eq!(session.backend_handle(), session.backend_handle.as_str());
+        let persisted = store.list().await.unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].attachment_handle, "disk-online-exact");
+        assert_eq!(persisted[0].backend_handle, session.backend_handle);
+
+        // Exact-id replay returns the same session and handle.
+        let replay = open(open_request("disk-online-exact")).await;
+        assert_eq!(replay.result.as_ref().unwrap().status, "OK");
+        assert_eq!(replay.attachment_handle, "disk-online-exact");
+        assert_eq!(svc.sessions().list().len(), 1);
+
+        // A different explicit id on a volume with an active session conflicts.
+        let conflict = open(open_request("disk-online-other")).await;
+        assert_eq!(conflict.result.as_ref().unwrap().error_code, "CONFLICT");
+        assert!(conflict.attachment_handle.is_empty());
+        assert_eq!(svc.sessions().list().len(), 1);
+
+        // Attach/detach/close address the session by exact id while the
+        // backend receives its own handle (a wrong handle would be refused).
+        let attached = proto::storage_service_server::StorageService::attach_volume_to_vm(
+            &svc,
+            Request::new(proto::AttachVolumeToVmRequest {
+                meta: Some(proto::Meta {
+                    operation_id: "op-explicit-attach".to_string(),
+                    request_unix_ms: 0,
+                }),
+                volume_id: volume_id.to_string(),
+                vm_id: "vm-online".to_string(),
+                attachment_handle: "disk-online-exact".to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            attached.result.as_ref().unwrap().status,
+            "OK",
+            "{}",
+            attached.result.as_ref().unwrap().human_summary
+        );
+        assert!(attached.export_path.ends_with(&locator));
+        assert_eq!(svc.sessions().list()[0].runtime_status, "attached");
+
+        let detached = proto::storage_service_server::StorageService::detach_volume_from_vm(
+            &svc,
+            Request::new(proto::DetachVolumeFromVmRequest {
+                meta: Some(proto::Meta {
+                    operation_id: "op-explicit-detach".to_string(),
+                    request_unix_ms: 0,
+                }),
+                volume_id: volume_id.to_string(),
+                vm_id: "vm-online".to_string(),
+                force: false,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(detached.status, "OK", "{}", detached.human_summary);
+        assert_eq!(svc.sessions().list()[0].runtime_status, "detached");
+
+        let closed = proto::storage_service_server::StorageService::close_volume(
+            &svc,
+            Request::new(proto::CloseVolumeRequest {
+                meta: Some(proto::Meta {
+                    operation_id: "op-explicit-close".to_string(),
+                    request_unix_ms: 0,
+                }),
+                volume_id: volume_id.to_string(),
+                attachment_handle: "disk-online-exact".to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(closed.status, "OK", "{}", closed.human_summary);
+        assert!(svc.sessions().list().is_empty());
+
+        // Empty attachment_id keeps the historical derived handle path.
+        let legacy_volume = "vol-legacy-empty";
+        let legacy_locator = format!("{legacy_volume}.img");
+        let legacy = open(proto::OpenVolumeRequest {
+            meta: Some(proto::Meta {
+                operation_id: "op-legacy-empty".to_string(),
+                request_unix_ms: 0,
+            }),
+            volume_id: legacy_volume.to_string(),
+            backend: Some(proto::BackendLocator {
+                backend_class: "local".to_string(),
+                locator: legacy_locator.clone(),
+                options: Default::default(),
+            }),
+            policy: None,
+            lease: None,
+            standby: false,
+            attachment_id: String::new(),
+        })
+        .await;
+        assert_eq!(legacy.result.as_ref().unwrap().status, "OK");
+        assert_eq!(
+            legacy.attachment_handle,
+            format!("local-{legacy_volume}-{legacy_locator}")
+        );
+        let legacy_session = svc
+            .sessions()
+            .list()
+            .into_iter()
+            .find(|session| session.volume_id == legacy_volume)
+            .expect("legacy session");
+        assert!(
+            legacy_session.backend_handle.is_empty(),
+            "absent online identity must not change the historical session shape"
+        );
+        assert_eq!(
+            legacy_session.backend_handle(),
+            legacy_session.attachment_handle
+        );
     }
 }

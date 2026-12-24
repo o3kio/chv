@@ -90,6 +90,80 @@ pub(crate) fn resize_dispatch_payload(value: &str) -> Option<ResizeDispatchPaylo
     })
 }
 
+/// ADR-053 O2b: decoded `AttachVolume` dispatch correlation payload.
+///
+/// Legacy stopped/next-boot rows keep exactly `vm=<vm_id>:prev=<prev_vm_id>`.
+/// Online rows insert a strict marker segment between the VM and `prev`
+/// segments:
+/// `vm=<vm_id>:attach-online=true;attachment_id=<id>;attach-authority=core-managed:prev=<prev>`.
+/// Keeping the marker in its own `:` segment preserves the existing `prev=`
+/// topology-revert parser byte-for-byte.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttachDispatchPayload<'a> {
+    pub vm_id: &'a str,
+    pub online: bool,
+    pub attachment_id: Option<&'a str>,
+    pub authority: Option<&'a str>,
+}
+
+/// ADR-053 O2b: decode an `AttachVolume` correlation payload.
+///
+/// Absent online markers return the legacy offline shape (`Ok` with
+/// `online=false`). A present marker must be the exact online triplet with
+/// safe ids and a non-empty authority; malformed/partial markers return
+/// `Err(())` so dispatch fails closed rather than falling back to the stopped
+/// path.
+pub(crate) fn attach_dispatch_payload(value: &str) -> Result<AttachDispatchPayload<'_>, ()> {
+    const MARKER_PREFIX: &str = "attach-online=";
+    const ATTACHMENT_PREFIX: &str = "attachment_id=";
+    const AUTHORITY_PREFIX: &str = "attach-authority=";
+    let rest = value.strip_prefix("vm=").ok_or(())?;
+    let mut parts = rest.split(':');
+    let vm_id = parts.next().filter(|vm| !vm.is_empty()).ok_or(())?;
+    let mut online: Option<(&str, &str)> = None;
+    for segment in parts {
+        if segment.starts_with(MARKER_PREFIX) {
+            if online.is_some() {
+                return Err(());
+            }
+            let mut fields = segment.split(';');
+            if fields.next() != Some("attach-online=true") {
+                return Err(());
+            }
+            let attachment = fields
+                .next()
+                .and_then(|field| field.strip_prefix(ATTACHMENT_PREFIX))
+                .filter(|value| !value.is_empty() && chv_common::is_safe_id(value))
+                .ok_or(())?;
+            let authority = fields
+                .next()
+                .and_then(|field| field.strip_prefix(AUTHORITY_PREFIX))
+                .filter(|value| !value.is_empty())
+                .ok_or(())?;
+            if fields.next().is_some() {
+                return Err(());
+            }
+            online = Some((attachment, authority));
+        } else if segment.starts_with(ATTACHMENT_PREFIX) || segment.starts_with(AUTHORITY_PREFIX) {
+            return Err(());
+        }
+    }
+    match online {
+        None => Ok(AttachDispatchPayload {
+            vm_id,
+            online: false,
+            attachment_id: None,
+            authority: None,
+        }),
+        Some((attachment_id, authority)) => Ok(AttachDispatchPayload {
+            vm_id,
+            online: true,
+            attachment_id: Some(attachment_id),
+            authority: Some(authority),
+        }),
+    }
+}
+
 /// Row 16: decode the size and optional authority marker, ignoring the B3
 /// attached marker for callers that only classify authority.
 pub(crate) fn resize_payload_size_and_authority(value: &str) -> Option<(u64, Option<&str>)> {
@@ -149,6 +223,56 @@ pub(crate) fn is_absolute_coredump_destination(destination: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attach_dispatch_payload_preserves_offline_and_parses_strict_online_shape() {
+        for offline in ["vm=vm-a", "vm=vm-a:prev=", "vm=vm-a:prev=vm-b"] {
+            let parsed = attach_dispatch_payload(offline).expect("legacy offline attach payload");
+            assert_eq!(parsed.vm_id, "vm-a");
+            assert!(!parsed.online);
+            assert_eq!(parsed.attachment_id, None);
+            assert_eq!(parsed.authority, None);
+        }
+        let online = attach_dispatch_payload(
+            "vm=vm-a:attach-online=true;attachment_id=disk-a;attach-authority=core-managed:prev=vm-b",
+        )
+        .expect("online attach payload");
+        assert_eq!(online.vm_id, "vm-a");
+        assert!(online.online);
+        assert_eq!(online.attachment_id, Some("disk-a"));
+        assert_eq!(online.authority, Some("core-managed"));
+        let online_no_prev = attach_dispatch_payload(
+            "vm=vm-a:attach-online=true;attachment_id=disk-a;attach-authority=core-managed:prev=",
+        )
+        .expect("online attach payload with empty prev");
+        assert_eq!(online_no_prev.vm_id, "vm-a");
+        assert!(online_no_prev.online);
+    }
+
+    #[test]
+    fn attach_dispatch_payload_rejects_malformed_and_partial_online_markers() {
+        let malformed = [
+            "",
+            "vm=",
+            "other=vm-a",
+            "vm=vm-a:attach-online=true",
+            "vm=vm-a:attach-online=false;attachment_id=disk-a;attach-authority=core-managed:prev=",
+            "vm=vm-a:attach-online=true;attachment_id=;attach-authority=core-managed:prev=",
+            "vm=vm-a:attach-online=true;attachment_id=../disk;attach-authority=core-managed:prev=",
+            "vm=vm-a:attach-online=true;attachment_id=disk-a;attach-authority=:prev=",
+            "vm=vm-a:attach-online=true;attachment_id=disk-a:prev=",
+            "vm=vm-a:attachment_id=disk-a:prev=",
+            "vm=vm-a:attach-authority=core-managed:prev=",
+            "vm=vm-a:attach-online=true;attachment_id=disk-a;attach-authority=core-managed;extra=1:prev=",
+            "vm=vm-a:attach-online=true;attachment_id=disk-a;attach-authority=core-managed:attach-online=true;attachment_id=disk-b;attach-authority=core-managed",
+        ];
+        for value in malformed {
+            assert!(
+                attach_dispatch_payload(value).is_err(),
+                "malformed/partial attach payload must fail closed: {value:?}"
+            );
+        }
+    }
 
     #[test]
     fn resize_dispatch_payload_preserves_legacy_offline_and_online_shapes() {

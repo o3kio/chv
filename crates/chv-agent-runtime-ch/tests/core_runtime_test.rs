@@ -6189,6 +6189,7 @@ async fn attach_and_detach_volume_hotplug_through_the_runtime() {
             envelope(MutationCommand::AttachVolume {
                 vm_id: vm.clone(),
                 attachment: attachment.clone(),
+                online: false,
             }),
         ))
         .await;
@@ -6317,6 +6318,7 @@ async fn migratable_attach_carries_direct_to_the_adapter() {
             envelope(MutationCommand::AttachVolume {
                 vm_id: VmId::new(vm_id).unwrap(),
                 attachment,
+                online: false,
             }),
         ))
         .await;
@@ -6376,6 +6378,7 @@ async fn attach_carries_declared_qcow2_type_for_an_img_path() {
             envelope(MutationCommand::AttachVolume {
                 vm_id: VmId::new(vm_id).unwrap(),
                 attachment,
+                online: false,
             }),
         ))
         .await;
@@ -6430,6 +6433,7 @@ async fn attach_rejects_an_unknown_declared_image_type() {
             envelope(MutationCommand::AttachVolume {
                 vm_id: VmId::new(vm_id).unwrap(),
                 attachment,
+                online: false,
             }),
         ))
         .await;
@@ -6489,6 +6493,7 @@ async fn add_disk_not_applied_unwinds_the_attach_session() {
             envelope(MutationCommand::AttachVolume {
                 vm_id: VmId::new(vm_id).unwrap(),
                 attachment,
+                online: false,
             }),
         ))
         .await;
@@ -6562,6 +6567,7 @@ async fn already_live_add_disk_failure_does_not_unwind_the_session() {
             envelope(MutationCommand::AttachVolume {
                 vm_id: VmId::new(vm_id).unwrap(),
                 attachment,
+                online: false,
             }),
         ))
         .await;
@@ -6626,6 +6632,7 @@ async fn unknown_live_add_disk_failure_does_not_unwind_the_session() {
             envelope(MutationCommand::AttachVolume {
                 vm_id: VmId::new(vm_id).unwrap(),
                 attachment,
+                online: false,
             }),
         ))
         .await;
@@ -6687,6 +6694,7 @@ async fn detach_close_failure_escalates_after_device_removal() {
             envelope(MutationCommand::AttachVolume {
                 vm_id: vm.clone(),
                 attachment: attachment.clone(),
+                online: false,
             }),
         ))
         .await
@@ -6769,6 +6777,7 @@ async fn indeterminate_vm_probe_fails_closed_without_unwinding_the_attach() {
             envelope(MutationCommand::AttachVolume {
                 vm_id: VmId::new(vm_id).unwrap(),
                 attachment,
+                online: false,
             }),
         ))
         .await;
@@ -6849,6 +6858,7 @@ async fn persist_for_next_boot_failure_fails_without_unwinding_the_attach() {
             envelope(MutationCommand::AttachVolume {
                 vm_id: VmId::new(vm_id).unwrap(),
                 attachment,
+                online: false,
             }),
         ))
         .await;
@@ -7812,6 +7822,7 @@ async fn stopped_vm_attach_persists_the_disk_for_the_next_boot() {
             envelope(MutationCommand::AttachVolume {
                 vm_id: VmId::new(vm_id).unwrap(),
                 attachment,
+                online: false,
             }),
         ))
         .await;
@@ -7901,6 +7912,7 @@ async fn stopped_vm_attach_reaches_the_live_vmms_device_manager() {
             envelope(MutationCommand::AttachVolume {
                 vm_id: VmId::new(vm_id).unwrap(),
                 attachment,
+                online: false,
             }),
         ))
         .await;
@@ -10029,6 +10041,7 @@ fn seed_online_running_service(service: &mut OperationService) {
                     direct: None,
                     locator: None,
                 },
+                online: false,
             },
             "seed-attach-online-volume",
             "seed-attach-online-volume-key",
@@ -13396,4 +13409,794 @@ async fn stopped_vm_network_detach_rollback_failure_reports_combined_error() {
         std::fs::read_to_string(vm_dir.join("vm-config.json")).unwrap(),
         before_config
     );
+}
+
+// -------------------------------------------------------------------------
+// ADR-053 O2b: Core-managed ONLINE disk attach runtime
+// -------------------------------------------------------------------------
+
+const ONLINE_ATTACH_VOLUME: &str = "vol-online-attach";
+const ONLINE_ATTACH_ATTACHMENT: &str = "disk-online-attach";
+
+fn online_attach_attachment(volume_id: &str, attachment_id: &str) -> StorageAttachmentRef {
+    StorageAttachmentRef {
+        attachment_id: attachment_id.to_owned(),
+        storage_ref: volume_id.to_owned(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: Some("local".to_owned()),
+        nfs_mount_path: None,
+        nfs_fsid: None,
+        image_type: Some("raw".to_owned()),
+        migratable: None,
+        direct: None,
+        locator: Some(format!("{volume_id}.img")),
+    }
+}
+
+fn online_attach_command(volume_id: &str, attachment_id: &str) -> MutationCommand {
+    MutationCommand::AttachVolume {
+        vm_id: VmId::new(ONLINE_RESIZE_VM).unwrap(),
+        attachment: online_attach_attachment(volume_id, attachment_id),
+        online: true,
+    }
+}
+
+fn online_attach_entry(command: MutationCommand, op_id: &str) -> OperationJournalEntry {
+    entry(
+        OperationKind::AttachVolume,
+        ONLINE_RESIZE_VM,
+        op_id,
+        envelope(command),
+    )
+}
+
+async fn submit_and_claim_online_attach(
+    authority: &AuthorityHandle,
+    command: MutationCommand,
+    operation_id: &str,
+    key: &str,
+    attempt_token: &str,
+) -> (OperationId, AttemptToken, OperationJournalEntry) {
+    let version = authority
+        .vm(VmId::new(ONLINE_RESIZE_VM).unwrap())
+        .await
+        .expect("online attach target VM")
+        .resource_version;
+    let accepted = authority
+        .submit(online_seed_submission(
+            command,
+            operation_id,
+            key,
+            Some(version),
+        ))
+        .await
+        .expect("online attach accepted");
+    assert_eq!(accepted.disposition, Acceptance::Accepted);
+    let token = AttemptToken::new(attempt_token).unwrap();
+    let entry = match authority
+        .execution_handle()
+        .claim_attempt(accepted.operation.id.clone(), token.clone())
+        .await
+        .expect("claim online attach")
+    {
+        ClaimResult::Acquired(entry) => entry,
+        ClaimResult::Replay(_) => panic!("fresh online attach must be acquired, not replayed"),
+        ClaimResult::Refused(_) => panic!("fresh online attach must not be claim-refused"),
+    };
+    (accepted.operation.id, token, entry)
+}
+
+async fn attach_events(
+    authority: &AuthorityHandle,
+    operation_id: &OperationId,
+) -> Vec<cellhv_core_types::OperationEvent> {
+    authority
+        .list_operation_events(operation_id.clone())
+        .await
+        .expect("list operation events")
+        .into_iter()
+        .filter(|event| event.kind.starts_with("attach."))
+        .collect()
+}
+
+#[tokio::test]
+async fn online_attach_requires_observed_device_presence_and_records_durable_evidence() {
+    let fixture = OnlineAuthority::running().await;
+    let h = harness(None);
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+
+    let command = online_attach_command(ONLINE_ATTACH_VOLUME, ONLINE_ATTACH_ATTACHMENT);
+    let (operation_id, token, entry) = submit_and_claim_online_attach(
+        &fixture.authority,
+        command.clone(),
+        "op-online-attach-success",
+        "online-attach-success-key",
+        "attempt-online-attach-success",
+    )
+    .await;
+    let result = h
+        .runtime
+        .execute(entry)
+        .await
+        .expect("online attach succeeds")
+        .expect("online attach returns metadata");
+    assert_eq!(result["volume_id"], serde_json::json!(ONLINE_ATTACH_VOLUME));
+    assert_eq!(result["vm_id"], serde_json::json!(ONLINE_RESIZE_VM));
+    assert_eq!(
+        result["attachment_id"],
+        serde_json::json!(ONLINE_ATTACH_ATTACHMENT)
+    );
+    assert_eq!(result["observed_device_present"], serde_json::json!(true));
+    assert_eq!(result["guest_visibility"], serde_json::json!(false));
+
+    let params = h.adapter.added_disk_params.lock().unwrap().clone();
+    assert_eq!(params.len(), 1, "exactly one hot-plug");
+    assert_eq!(
+        params[0].id.as_deref(),
+        Some(ONLINE_ATTACH_ATTACHMENT),
+        "the explicit attachment id must be the device id, never derived from volume id"
+    );
+    assert_eq!(
+        params[0].path,
+        PathBuf::from(format!("/dev/mock/{ONLINE_ATTACH_VOLUME}"))
+    );
+    assert_eq!(params[0].image_type.as_deref(), Some("raw"));
+    assert!(!params[0].read_only);
+    assert!(!params[0].direct);
+
+    let log = calls(&h.controller);
+    assert!(
+        is_subsequence(
+            &log,
+            &[
+                &format!("open:{ONLINE_ATTACH_VOLUME}"),
+                &format!("attach:{ONLINE_ATTACH_VOLUME}"),
+            ]
+        ),
+        "online attach must open the explicit session then attach: {log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|call| call.starts_with("detach:") || call.starts_with("close:")),
+        "successful online attach keeps the session: {log:?}"
+    );
+    assert!(
+        h.adapter.lifecycle_calls.lock().unwrap().is_empty(),
+        "online attach must never stop/restart/recreate or stage the VM"
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.pause_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(ONLINE_RESIZE_VM)
+            .map(String::as_str),
+        Some("Running"),
+        "the VMM stays Running"
+    );
+    assert!(
+        !vm_dir_path(&h, ONLINE_RESIZE_VM)
+            .join("vm-config.json")
+            .exists(),
+        "online attach must not stage a next-boot vm-config.json"
+    );
+
+    let events = attach_events(&fixture.authority, &operation_id).await;
+    let kinds: Vec<_> = events.iter().map(|event| event.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec!["attach.session_opened", "attach.device_added"],
+        "online attach records durable step evidence, separate from observed device truth"
+    );
+    assert_eq!(
+        events[0].payload["attachment_id"],
+        serde_json::json!(ONLINE_ATTACH_ATTACHMENT)
+    );
+    assert_eq!(
+        events[0].payload["volume_id"],
+        serde_json::json!(ONLINE_ATTACH_VOLUME)
+    );
+    assert_eq!(
+        events[0].payload["vm_id"],
+        serde_json::json!(ONLINE_RESIZE_VM)
+    );
+    assert_eq!(
+        events[1].payload["observed_device_present"],
+        serde_json::json!(true)
+    );
+
+    fixture
+        .authority
+        .execution_handle()
+        .finish(
+            operation_id,
+            token,
+            TerminalOutcome::Succeeded(Some(result)),
+        )
+        .await
+        .expect("finish online attach");
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn online_attach_unobserved_or_ambiguous_add_disk_preserves_session_for_inspection() {
+    enum Arm {
+        Observation(chv_hypervisor_api::AddedDiskObservation),
+        ObserveError(ChvError),
+        AddDiskError(ChvError),
+    }
+    let cases = vec![
+        (
+            "absent device",
+            Arm::Observation(chv_hypervisor_api::AddedDiskObservation::Absent),
+        ),
+        (
+            "uninspectable device",
+            Arm::Observation(chv_hypervisor_api::AddedDiskObservation::Uninspectable),
+        ),
+        (
+            "observe error",
+            Arm::ObserveError(ChvError::OutcomeUnknown {
+                operation: "vm.info".to_owned(),
+                reason: "lost inspection reply".to_owned(),
+            }),
+        ),
+        (
+            "ambiguous add_disk",
+            Arm::AddDiskError(ChvError::OutcomeUnknown {
+                operation: "vm.add-disk".to_owned(),
+                reason: "reply lost after send".to_owned(),
+            }),
+        ),
+    ];
+    for (index, (label, arm)) in cases.into_iter().enumerate() {
+        let fixture = OnlineAuthority::running().await;
+        let h = harness(None);
+        h.runtime
+            .bind_migration_authority(fixture.authority.clone())
+            .await;
+        h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+        match arm {
+            Arm::Observation(observation) => {
+                h.adapter.set_next_add_disk_observation(observation);
+            }
+            Arm::ObserveError(error) => {
+                h.adapter.fail_next_observe_added_disk_with(error);
+            }
+            Arm::AddDiskError(error) => {
+                h.adapter.fail_next_add_disk_with(error);
+            }
+        }
+        let command = online_attach_command(ONLINE_ATTACH_VOLUME, ONLINE_ATTACH_ATTACHMENT);
+        let (operation_id, _token, entry) = submit_and_claim_online_attach(
+            &fixture.authority,
+            command,
+            &format!("op-online-attach-ambiguous-{index}"),
+            &format!("online-attach-ambiguous-key-{index}"),
+            &format!("attempt-online-attach-ambiguous-{index}"),
+        )
+        .await;
+        let result = h.runtime.execute(entry).await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::Ambiguous)),
+            "{label}: unproven device outcome must be Ambiguous, got {result:?}"
+        );
+        let log = calls(&h.controller);
+        assert!(
+            !log.iter()
+                .any(|call| call.starts_with("detach:") || call.starts_with("close:")),
+            "{label}: ambiguous outcome must preserve the session: {log:?}"
+        );
+        assert!(
+            h.adapter.lifecycle_calls.lock().unwrap().is_empty(),
+            "{label}: no stop/restart/recreate/rollback"
+        );
+        assert!(
+            !vm_dir_path(&h, ONLINE_RESIZE_VM)
+                .join("vm-config.json")
+                .exists(),
+            "{label}: online attach never stages vm-config.json"
+        );
+        let events = attach_events(&fixture.authority, &operation_id).await;
+        let kinds: Vec<_> = events.iter().map(|event| event.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec!["attach.session_opened"],
+            "{label}: no device_added evidence without positive observation"
+        );
+        assert_eq!(
+            fixture
+                .authority
+                .operation(operation_id)
+                .await
+                .unwrap()
+                .operation
+                .status,
+            OperationStatus::Running,
+            "{label}: operation remains non-terminal for inspection"
+        );
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn online_attach_proven_not_applied_add_disk_unwinds_session() {
+    let fixture = OnlineAuthority::running().await;
+    let h = harness(None);
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+    h.adapter
+        .fail_next_add_disk_with(ChvError::AttachDiskNotApplied {
+            reason: "vm.add-disk was proven absent on re-inspection".to_owned(),
+        });
+    let command = online_attach_command(ONLINE_ATTACH_VOLUME, ONLINE_ATTACH_ATTACHMENT);
+    let (operation_id, _token, entry) = submit_and_claim_online_attach(
+        &fixture.authority,
+        command,
+        "op-online-attach-not-applied",
+        "online-attach-not-applied-key",
+        "attempt-online-attach-not-applied",
+    )
+    .await;
+    let result = h.runtime.execute(entry).await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::AttachDiskNotApplied)),
+        "proven-not-applied add_disk keeps its typed code, got {result:?}"
+    );
+    assert!(
+        h.adapter.added_disks.lock().unwrap().is_empty(),
+        "the failed hot-plug is never recorded as applied"
+    );
+    let log = calls(&h.controller);
+    assert!(
+        is_subsequence(
+            &log,
+            &[
+                &format!("open:{ONLINE_ATTACH_VOLUME}"),
+                &format!("attach:{ONLINE_ATTACH_VOLUME}"),
+                &format!("detach:{ONLINE_ATTACH_VOLUME}"),
+                &format!("close:{ONLINE_ATTACH_VOLUME}"),
+            ]
+        ),
+        "proven-not-applied must unwind detach+close: {log:?}"
+    );
+    assert!(
+        h.adapter.lifecycle_calls.lock().unwrap().is_empty(),
+        "unwind must not touch VMM lifecycle"
+    );
+    assert!(
+        !vm_dir_path(&h, ONLINE_RESIZE_VM)
+            .join("vm-config.json")
+            .exists(),
+        "online attach must not stage the failed disk for next boot"
+    );
+    let events = attach_events(&fixture.authority, &operation_id).await;
+    let kinds: Vec<_> = events.iter().map(|event| event.kind.as_str()).collect();
+    assert_eq!(kinds, vec!["attach.session_opened"]);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn online_attach_refuses_unqualified_fields_and_legacy_identity_before_side_effects() {
+    let canonical = online_attach_attachment(ONLINE_ATTACH_VOLUME, ONLINE_ATTACH_ATTACHMENT);
+    struct Case {
+        label: &'static str,
+        attachment: StorageAttachmentRef,
+        expected: RuntimeFailure,
+    }
+    let cases = vec![
+        Case {
+            label: "legacy derived id",
+            attachment: StorageAttachmentRef {
+                attachment_id: ONLINE_ATTACH_VOLUME.to_owned(),
+                ..canonical.clone()
+            },
+            expected: RuntimeFailure::AttachLegacyIdForbidden,
+        },
+        Case {
+            label: "read-only",
+            attachment: StorageAttachmentRef {
+                read_only: true,
+                ..canonical.clone()
+            },
+            expected: RuntimeFailure::AttachOnlineFieldsInvalid,
+        },
+        Case {
+            label: "size provisioning hint",
+            attachment: StorageAttachmentRef {
+                size_bytes: Some(4096),
+                ..canonical.clone()
+            },
+            expected: RuntimeFailure::AttachOnlineFieldsInvalid,
+        },
+        Case {
+            label: "seed copy hint",
+            attachment: StorageAttachmentRef {
+                seed_from: Some("vol-seed".to_owned()),
+                ..canonical.clone()
+            },
+            expected: RuntimeFailure::AttachOnlineFieldsInvalid,
+        },
+        Case {
+            label: "non-local backend",
+            attachment: StorageAttachmentRef {
+                backend_class: Some("nfs".to_owned()),
+                ..canonical.clone()
+            },
+            expected: RuntimeFailure::AttachOnlineFieldsInvalid,
+        },
+        Case {
+            label: "nfs export identity",
+            attachment: StorageAttachmentRef {
+                nfs_mount_path: Some("/mnt/chv-shared".to_owned()),
+                nfs_fsid: Some("0x5f3a1c2b0000000a".to_owned()),
+                migratable: Some(false),
+                ..canonical.clone()
+            },
+            expected: RuntimeFailure::AttachOnlineFieldsInvalid,
+        },
+        Case {
+            label: "qcow2 image",
+            attachment: StorageAttachmentRef {
+                image_type: Some("qcow2".to_owned()),
+                ..canonical.clone()
+            },
+            expected: RuntimeFailure::AttachOnlineFieldsInvalid,
+        },
+        Case {
+            label: "direct hint",
+            attachment: StorageAttachmentRef {
+                direct: Some(true),
+                ..canonical.clone()
+            },
+            expected: RuntimeFailure::AttachOnlineFieldsInvalid,
+        },
+        Case {
+            label: "non-canonical locator",
+            attachment: StorageAttachmentRef {
+                locator: Some("other.img".to_owned()),
+                ..canonical.clone()
+            },
+            expected: RuntimeFailure::AttachOnlineFieldsInvalid,
+        },
+        Case {
+            label: "missing locator",
+            attachment: StorageAttachmentRef {
+                locator: None,
+                ..canonical.clone()
+            },
+            expected: RuntimeFailure::AttachOnlineFieldsInvalid,
+        },
+    ];
+    for case in cases {
+        let h = harness(None);
+        let command = MutationCommand::AttachVolume {
+            vm_id: VmId::new(ONLINE_RESIZE_VM).unwrap(),
+            attachment: case.attachment,
+            online: true,
+        };
+        let result = h
+            .runtime
+            .execute(online_attach_entry(command, "op-online-attach-fields"))
+            .await;
+        assert!(
+            matches!(result, Err(ref failure) if std::mem::discriminant(failure) == std::mem::discriminant(&case.expected)),
+            "{}: expected {:?}, got {result:?}",
+            case.label,
+            case.expected
+        );
+        assert!(
+            calls(&h.controller).is_empty(),
+            "{}: must refuse before any stord side effect",
+            case.label
+        );
+        assert!(
+            h.adapter.added_disk_params.lock().unwrap().is_empty(),
+            "{}: must refuse before add-disk",
+            case.label
+        );
+    }
+}
+
+#[tokio::test]
+async fn online_attach_refuses_authority_vmm_state_and_attachment_conflicts_without_fallback() {
+    // Missing bound Core authority.
+    let h = harness(None);
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+    let result = h
+        .runtime
+        .execute(online_attach_entry(
+            online_attach_command(ONLINE_ATTACH_VOLUME, ONLINE_ATTACH_ATTACHMENT),
+            "op-online-attach-no-authority",
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::RuntimeUnavailable)),
+        "missing Core authority must fail closed before stord, got {result:?}"
+    );
+    assert!(calls(&h.controller).is_empty());
+    assert!(h.adapter.added_disk_params.lock().unwrap().is_empty());
+
+    // Authority VM missing (manual entry bypasses submission-time validation;
+    // the runtime must still fail closed).
+    let fixture = OnlineAuthority::running().await;
+    let h = harness(None);
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::AttachVolume,
+            "vm-ghost",
+            "op-online-attach-ghost",
+            envelope(MutationCommand::AttachVolume {
+                vm_id: VmId::new("vm-ghost").unwrap(),
+                attachment: online_attach_attachment(
+                    ONLINE_ATTACH_VOLUME,
+                    ONLINE_ATTACH_ATTACHMENT,
+                ),
+                online: true,
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::AttachVmNotFound)),
+        "missing authority VM must be typed, got {result:?}"
+    );
+    assert!(calls(&h.controller).is_empty());
+    assert!(h.adapter.added_disk_params.lock().unwrap().is_empty());
+    fixture.finish().await;
+
+    // Authority observed Paused / Unknown.
+    for (observed, expected) in [
+        (
+            ObservedPowerState::Paused,
+            RuntimeFailure::AttachVmNotRunning,
+        ),
+        (
+            ObservedPowerState::Unknown,
+            RuntimeFailure::AttachVmStateUnobserved,
+        ),
+    ] {
+        let fixture = OnlineAuthority::running().await;
+        let h = harness(None);
+        h.runtime
+            .bind_migration_authority(fixture.authority.clone())
+            .await;
+        h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+        let command = online_attach_command(ONLINE_ATTACH_VOLUME, ONLINE_ATTACH_ATTACHMENT);
+        let (_op, _token, claimed) = submit_and_claim_online_attach(
+            &fixture.authority,
+            command,
+            "op-online-attach-observed",
+            "online-attach-observed-key",
+            "attempt-online-attach-observed",
+        )
+        .await;
+        fixture
+            .authority
+            .persist_observed_vm_state(VmId::new(ONLINE_RESIZE_VM).unwrap(), observed)
+            .await
+            .unwrap();
+        let result = h.runtime.execute(claimed).await;
+        assert!(
+            matches!(result, Err(ref failure) if std::mem::discriminant(failure) == std::mem::discriminant(&expected)),
+            "authority observed {observed:?}: expected {expected:?}, got {result:?}"
+        );
+        assert!(calls(&h.controller).is_empty());
+        assert!(h.adapter.added_disk_params.lock().unwrap().is_empty());
+        assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
+        fixture.finish().await;
+    }
+
+    // Authority desired Paused while observed Running.
+    let fixture = OnlineAuthority::running().await;
+    let h = harness(None);
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+    let command = online_attach_command(ONLINE_ATTACH_VOLUME, ONLINE_ATTACH_ATTACHMENT);
+    let (_op, _token, claimed) = submit_and_claim_online_attach(
+        &fixture.authority,
+        command,
+        "op-online-attach-desired",
+        "online-attach-desired-key",
+        "attempt-online-attach-desired",
+    )
+    .await;
+    let vm_id = VmId::new(ONLINE_RESIZE_VM).unwrap();
+    let version = fixture
+        .authority
+        .vm(vm_id.clone())
+        .await
+        .unwrap()
+        .resource_version;
+    fixture
+        .authority
+        .submit(online_seed_submission(
+            MutationCommand::PauseVm { vm_id },
+            "op-online-attach-pause",
+            "online-attach-pause-key",
+            Some(version),
+        ))
+        .await
+        .unwrap();
+    let result = h.runtime.execute(claimed).await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::AttachVmNotRunning)),
+        "authority desired Paused must refuse, got {result:?}"
+    );
+    assert!(calls(&h.controller).is_empty());
+    assert!(h.adapter.added_disk_params.lock().unwrap().is_empty());
+    fixture.finish().await;
+
+    // Live VMM not Running / missing / unreachable.
+    for (label, seed_state, vm_info_error, expected) in [
+        (
+            "vmm paused",
+            Some("Paused"),
+            None,
+            RuntimeFailure::AttachVmNotRunning,
+        ),
+        ("vmm missing", None, None, RuntimeFailure::AttachVmNotFound),
+        (
+            "vmm unreachable",
+            Some("Running"),
+            Some(ChvError::Internal {
+                reason: "vmm socket unavailable".to_owned(),
+            }),
+            RuntimeFailure::AttachVmUnreachable,
+        ),
+    ] {
+        let fixture = OnlineAuthority::running().await;
+        let h = harness(None);
+        h.runtime
+            .bind_migration_authority(fixture.authority.clone())
+            .await;
+        if let Some(state) = seed_state {
+            h.adapter.seed_vm(ONLINE_RESIZE_VM, state);
+        }
+        if let Some(error) = vm_info_error {
+            h.adapter.fail_next_vm_info_with(error);
+        }
+        let command = online_attach_command(ONLINE_ATTACH_VOLUME, ONLINE_ATTACH_ATTACHMENT);
+        let (_op, _token, claimed) = submit_and_claim_online_attach(
+            &fixture.authority,
+            command,
+            &format!("op-online-attach-vmm-{}", label.replace(' ', "-")),
+            &format!("online-attach-vmm-key-{}", label.replace(' ', "-")),
+            &format!("attempt-online-attach-vmm-{}", label.replace(' ', "-")),
+        )
+        .await;
+        let result = h.runtime.execute(claimed).await;
+        assert!(
+            matches!(result, Err(ref failure) if std::mem::discriminant(failure) == std::mem::discriminant(&expected)),
+            "{label}: expected {expected:?}, got {result:?}"
+        );
+        assert!(calls(&h.controller).is_empty(), "{label}: no stord open");
+        assert!(
+            h.adapter.added_disk_params.lock().unwrap().is_empty(),
+            "{label}: no add-disk"
+        );
+        assert!(
+            h.adapter.lifecycle_calls.lock().unwrap().is_empty(),
+            "{label}: never stop/restart/recreate"
+        );
+        assert!(
+            !vm_dir_path(&h, ONLINE_RESIZE_VM)
+                .join("vm-config.json")
+                .exists(),
+            "{label}: never stage next-boot config"
+        );
+        fixture.finish().await;
+    }
+
+    // Active attachment oracle conflict.
+    let fixture = OnlineAuthority::running().await;
+    let h = harness_with(|rt| {
+        rt.with_volume_in_use(Arc::new(StaticAnyAttachment(ONLINE_RESIZE_VM.to_owned())))
+    });
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+    let command = online_attach_command(ONLINE_ATTACH_VOLUME, ONLINE_ATTACH_ATTACHMENT);
+    let (_op, _token, claimed) = submit_and_claim_online_attach(
+        &fixture.authority,
+        command,
+        "op-online-attach-active",
+        "online-attach-active-key",
+        "attempt-online-attach-active",
+    )
+    .await;
+    let result = h.runtime.execute(claimed).await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::AttachVolumeAttached)),
+        "active attachment must refuse, got {result:?}"
+    );
+    assert!(calls(&h.controller).is_empty());
+    assert!(h.adapter.added_disk_params.lock().unwrap().is_empty());
+    fixture.finish().await;
+
+    // Resident side-effect conflict: an existing in-memory attachment for the
+    // same volume must refuse before a second stord open/hot-plug.
+    let fixture = OnlineAuthority::running().await;
+    let h = harness(None);
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            ONLINE_RESIZE_VM,
+            "op-online-attach-create",
+            envelope(MutationCommand::CreateVm {
+                definition: definition(ONLINE_RESIZE_VM, 0, 0),
+            }),
+        ))
+        .await
+        .expect("create VM for side-effect entry");
+    h.runtime
+        .execute(entry(
+            OperationKind::AttachVolume,
+            ONLINE_RESIZE_VM,
+            "op-online-attach-offline-seed",
+            envelope(MutationCommand::AttachVolume {
+                vm_id: VmId::new(ONLINE_RESIZE_VM).unwrap(),
+                attachment: StorageAttachmentRef {
+                    attachment_id: "offline-seed".to_owned(),
+                    storage_ref: ONLINE_ATTACH_VOLUME.to_owned(),
+                    read_only: false,
+                    size_bytes: None,
+                    seed_from: None,
+                    backend_class: None,
+                    nfs_mount_path: None,
+                    nfs_fsid: None,
+                    image_type: None,
+                    migratable: None,
+                    direct: None,
+                    locator: None,
+                },
+                online: false,
+            }),
+        ))
+        .await
+        .expect("seed offline side effect");
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    let calls_before = calls(&h.controller);
+    let command = online_attach_command(ONLINE_ATTACH_VOLUME, ONLINE_ATTACH_ATTACHMENT);
+    let (_op, _token, claimed) = submit_and_claim_online_attach(
+        &fixture.authority,
+        command,
+        "op-online-attach-side-effect",
+        "online-attach-side-effect-key",
+        "attempt-online-attach-side-effect",
+    )
+    .await;
+    let result = h.runtime.execute(claimed).await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::AttachAttachmentConflict)),
+        "resident side-effect conflict must refuse, got {result:?}"
+    );
+    assert_eq!(
+        calls(&h.controller),
+        calls_before,
+        "conflict refusal must not open/attach stord again"
+    );
+    assert!(
+        h.adapter.lifecycle_calls.lock().unwrap().is_empty(),
+        "conflict refusal must not touch VMM lifecycle"
+    );
+    fixture.finish().await;
 }

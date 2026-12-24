@@ -207,6 +207,76 @@ impl HostResourceController for AgentResourceController {
         }
     }
 
+    async fn open_volume_with_attachment(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        read_only: bool,
+        options: HashMap<String, String>,
+        operation_id: Option<&str>,
+        attachment_id: Option<&str>,
+    ) -> Result<(String, String, String), ChvError> {
+        let lease = match &self.volume_leases {
+            Some(manager) => {
+                manager
+                    .grant_for_open_with_options(
+                        volume_id,
+                        backend_class,
+                        locator,
+                        &options,
+                        operation_id.unwrap_or(""),
+                        read_only,
+                    )
+                    .await?
+            }
+            None if backend_class == "nfs" => {
+                return Err(chv_errors::ChvError::ControlPlaneUnavailable {
+                    reason:
+                        "class nfs open requires a volume lease authority, and none is configured"
+                            .to_string(),
+                });
+            }
+            None => None,
+        };
+        let mut client = match StordClient::connect(&self.stord_socket).await {
+            Ok(client) => client,
+            Err(error) => {
+                if let Some(manager) = &self.volume_leases {
+                    let _ = manager.release(volume_id, REASON_VM_DELETE).await;
+                }
+                return Err(error);
+            }
+        };
+        match client
+            .open_volume_with_options_and_attachment(
+                volume_id,
+                backend_class,
+                locator,
+                options,
+                lease,
+                false,
+                operation_id,
+                attachment_id,
+            )
+            .await
+        {
+            Ok(opened) => Ok(opened),
+            Err(error) => {
+                if let Some(manager) = &self.volume_leases {
+                    if let Err(release_error) = manager.release(volume_id, REASON_VM_DELETE).await {
+                        tracing::warn!(
+                            volume_id,
+                            error = %release_error,
+                            "volume lease release after a failed open also failed"
+                        );
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
     async fn open_volume_standby(
         &self,
         volume_id: &str,
@@ -4425,6 +4495,7 @@ mod tests {
                         direct: None,
                         locator: None,
                     },
+                    online: false,
                 },
                 "seed-attach-online-outcome-unknown-volume",
                 "seed-attach-online-outcome-unknown-volume-key",

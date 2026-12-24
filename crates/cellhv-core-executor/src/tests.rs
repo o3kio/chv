@@ -2790,6 +2790,7 @@ fn submit_attach_volume(vm: &str, disk: &str, volume: &str, op: &str) -> SubmitM
                 direct: None,
                 locator: None,
             },
+            online: false,
         },
     }
 }

@@ -94,6 +94,15 @@ pub enum MutationCommand {
     AttachVolume {
         vm_id: VmId,
         attachment: cellhv_core_types::StorageAttachmentRef,
+        /// ADR-053 O2b: explicit online attach intent. Absent/false preserves
+        /// the historical stopped/next-boot attach canonical request and
+        /// fingerprint byte-for-byte. When true admission requires strict
+        /// desired+observed Running, a qualified local raw detached `data`
+        /// volume, and an explicit safe `attachment_id` distinct from the
+        /// legacy volume-id-derived id; execution never stages stopped config
+        /// or falls back to a stopped/legacy path.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        online: bool,
     },
     DetachVolume {
         vm_id: VmId,
@@ -458,7 +467,9 @@ impl MutationCommand {
                 }
                 subjects
             }
-            Self::AttachVolume { vm_id, attachment } => {
+            Self::AttachVolume {
+                vm_id, attachment, ..
+            } => {
                 let mut subjects = vec![OperationSubject::Vm(vm_id.clone())];
                 if let Ok(volume_id) = VolumeId::new(attachment.storage_ref.clone()) {
                     subjects.push(OperationSubject::Volume(volume_id));
@@ -739,6 +750,13 @@ const STORE_MIGRATION_REFUSAL_CODES: &[&str] = &[
     "RESIZE_ONLINE_FIELDS_INVALID",
     "RESIZE_VM_STATE_UNOBSERVED",
     "RESIZE_OPERATION_CONFLICT",
+    "ATTACH_ONLINE_FIELDS_INVALID",
+    "ATTACH_VOLUME_ATTACHED",
+    "ATTACH_VM_NOT_FOUND",
+    "ATTACH_VM_NOT_RUNNING",
+    "ATTACH_VM_STATE_UNOBSERVED",
+    "ATTACH_ATTACHMENT_CONFLICT",
+    "ATTACH_LEGACY_ID_FORBIDDEN",
 ];
 
 fn map_migration_store_error(error: cellhv_core_store::StoreError) -> OperationServiceError {
@@ -1770,7 +1788,11 @@ impl OperationService {
                 expected,
                 RequestedPowerState::Running,
             )?)),
-            MutationCommand::AttachVolume { vm_id, attachment } => {
+            MutationCommand::AttachVolume {
+                vm_id,
+                attachment,
+                online,
+            } => {
                 // E07: dynamic attach is a dedicated attachment operation.
                 // The command carries the validated storage attachment; the
                 // authority builds the next VM definition by appending it so
@@ -1780,6 +1802,17 @@ impl OperationService {
                     .validate()
                     .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
                 let mut current = self.store.get_vm(vm_id)?;
+                if *online {
+                    validate_online_attach_attachment(vm_id, attachment)?;
+                    if current.requested_power_state != RequestedPowerState::Running
+                        || current.observed_power_state != ObservedPowerState::Running
+                    {
+                        return Err(OperationServiceError::Invalid(
+                            "online AttachVolume requires the target VM to be desired+observed Running"
+                                .to_owned(),
+                        ));
+                    }
+                }
                 if let Some(existing) = current
                     .storage
                     .iter()
@@ -2841,6 +2874,85 @@ fn validate_volume_command(command: &MutationCommand) -> Result<()> {
     }
 }
 
+/// ADR-053 O2b: static qualification for an explicit online disk attach.
+///
+/// Online attach is limited to a clean detached local raw `data` volume with
+/// an explicit safe `attachment_id` that is never derived from the volume id.
+/// NFS/copy/lease/recovery hints, qcow2/unknown formats, non-local classes,
+/// read-only attaches and malformed partial fields fail closed before
+/// journaling. Durable VM/volume state (strict desired+observed Running and
+/// clean detached ownership) is enforced by the store at acceptance time.
+fn validate_online_attach_attachment(
+    vm_id: &VmId,
+    attachment: &cellhv_core_types::StorageAttachmentRef,
+) -> Result<()> {
+    cellhv_core_types::require_safe_id(vm_id.as_str(), "vm_id")
+        .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+    cellhv_core_types::require_safe_id(&attachment.attachment_id, "storage.attachment_id")
+        .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+    cellhv_core_types::require_safe_id(&attachment.storage_ref, "storage.storage_ref")
+        .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+    if attachment.attachment_id == attachment.storage_ref {
+        return Err(OperationServiceError::Invalid(
+            "online AttachVolume requires an explicit attachment_id distinct from volume_id; \
+             the legacy volume-id-derived attachment id is forbidden"
+                .to_owned(),
+        ));
+    }
+    if attachment.read_only {
+        return Err(OperationServiceError::Invalid(
+            "online AttachVolume only qualifies writable local raw data volumes".to_owned(),
+        ));
+    }
+    if attachment.size_bytes.is_some() || attachment.seed_from.is_some() {
+        return Err(OperationServiceError::Invalid(
+            "online AttachVolume requires a clean existing volume; size_bytes/seed_from \
+             provisioning and copy hints are not qualified"
+                .to_owned(),
+        ));
+    }
+    if !matches!(attachment.backend_class.as_deref(), None | Some("local")) {
+        return Err(OperationServiceError::Invalid(
+            "online AttachVolume only qualifies backend_class local".to_owned(),
+        ));
+    }
+    if attachment.nfs_mount_path.is_some()
+        || attachment.nfs_fsid.is_some()
+        || attachment.migratable.is_some()
+    {
+        return Err(OperationServiceError::Invalid(
+            "online AttachVolume must not carry an nfs/export/migration identity".to_owned(),
+        ));
+    }
+    if let Some(image_type) = &attachment.image_type {
+        if image_type != "raw" {
+            return Err(OperationServiceError::Invalid(format!(
+                "online AttachVolume only qualifies raw images, got image_type '{image_type}'"
+            )));
+        }
+    }
+    if attachment.direct.is_some() {
+        return Err(OperationServiceError::Invalid(
+            "online AttachVolume does not qualify direct/O_DIRECT attached hints".to_owned(),
+        ));
+    }
+    let expected_locator = format!("{}.img", attachment.storage_ref);
+    match attachment.locator.as_deref() {
+        Some(locator) if locator == expected_locator => {}
+        Some(locator) => {
+            return Err(OperationServiceError::Invalid(format!(
+                "online AttachVolume locator must be the canonical '{expected_locator}', got '{locator}'"
+            )));
+        }
+        None => {
+            return Err(OperationServiceError::Invalid(format!(
+                "online AttachVolume requires the canonical locator '{expected_locator}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 const DELETE_VOLUME_BACKEND_CLASSES: &[&str] = &["local", "iscsi", "ceph", "lvm", "nfs"];
 /// Core-managed detached snapshot deletion is qualified only for the local
 /// carrier family. Non-local deletion remains available only through the
@@ -2901,6 +3013,18 @@ fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
                 ));
             }
             match &submission.command {
+                MutationCommand::AttachVolume {
+                    vm_id,
+                    attachment,
+                    online,
+                } => {
+                    attachment
+                        .validate()
+                        .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                    if *online {
+                        validate_online_attach_attachment(vm_id, attachment)?;
+                    }
+                }
                 MutationCommand::MigrateVm {
                     migration_id,
                     vm_id,
@@ -4828,6 +4952,7 @@ mod tests {
                 MutationCommand::AttachVolume {
                     vm_id: vm_id.clone(),
                     attachment: attachment.clone(),
+                    online: false,
                 },
                 "op-2",
                 "attach",
@@ -4846,6 +4971,7 @@ mod tests {
                 MutationCommand::AttachVolume {
                     vm_id: vm_id.clone(),
                     attachment: attachment.clone(),
+                    online: false,
                 },
                 "op-3",
                 "attach-again",
@@ -4865,6 +4991,7 @@ mod tests {
                         read_only: true,
                         ..attachment.clone()
                     },
+                    online: false,
                 },
                 "op-3b",
                 "attach-conflicting-spec",
@@ -4883,6 +5010,7 @@ mod tests {
                         attachment_id: "disk-2".to_owned(),
                         ..attachment.clone()
                     },
+                    online: false,
                 },
                 "op-3c",
                 "attach-second-id",
@@ -4969,6 +5097,7 @@ mod tests {
                 MutationCommand::AttachVolume {
                     vm_id: vm_id.clone(),
                     attachment: attachment.clone(),
+                    online: false,
                 },
                 "op-attach-fail",
                 "attach-fail",
@@ -4994,6 +5123,7 @@ mod tests {
                 MutationCommand::AttachVolume {
                     vm_id: vm_id.clone(),
                     attachment: attachment.clone(),
+                    online: false,
                 },
                 "op-attach-retry",
                 "attach-retry",
@@ -5884,6 +6014,7 @@ mod tests {
         let attach = MutationCommand::AttachVolume {
             vm_id: vm_b.clone(),
             attachment,
+            online: false,
         };
         assert_eq!(
             attach.lock_subjects(),
@@ -5911,6 +6042,7 @@ mod tests {
                 }))
                 .unwrap()
             },
+            online: false,
         };
         assert_eq!(
             malformed_attach.lock_subjects(),
@@ -6686,6 +6818,7 @@ mod tests {
                         direct: None,
                         locator: None,
                     },
+                    online: false,
                 },
                 &format!("attach-b3-{volume_id}"),
                 &format!("attach-b3-{volume_id}-key"),
@@ -8904,6 +9037,7 @@ mod tests {
                         direct: None,
                         locator: None,
                     },
+                    online: false,
                 },
                 &format!("attach-online-{volume_id}-{attachment_id}"),
                 &format!("attach-online-{volume_id}-{attachment_id}-key"),
@@ -9334,5 +9468,323 @@ mod tests {
             .list_operation_events(&accepted.operation.id)
             .unwrap();
         assert!(events.iter().any(|event| event.kind == "operation.rearmed"));
+    }
+    // ---- ADR-053 O2b online disk attach carrier and acceptance ----
+
+    fn online_attach_attachment(
+        volume_id: &str,
+        attachment_id: &str,
+    ) -> cellhv_core_types::StorageAttachmentRef {
+        cellhv_core_types::StorageAttachmentRef {
+            attachment_id: attachment_id.to_owned(),
+            storage_ref: volume_id.to_owned(),
+            read_only: false,
+            size_bytes: None,
+            seed_from: None,
+            backend_class: Some("local".to_owned()),
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: Some("raw".to_owned()),
+            migratable: None,
+            direct: None,
+            locator: Some(format!("{volume_id}.img")),
+        }
+    }
+
+    fn online_attach_command(vm_id: &str, volume_id: &str, attachment_id: &str) -> MutationCommand {
+        MutationCommand::AttachVolume {
+            vm_id: VmId::new(vm_id).unwrap(),
+            attachment: online_attach_attachment(volume_id, attachment_id),
+            online: true,
+        }
+    }
+
+    #[test]
+    fn attach_online_canonical_serialization_preserves_offline_bytes() {
+        let offline = MutationCommand::AttachVolume {
+            vm_id: VmId::new("vm-bytes").unwrap(),
+            attachment: cellhv_core_types::StorageAttachmentRef {
+                attachment_id: "disk-offline".to_owned(),
+                storage_ref: "vol-bytes".to_owned(),
+                read_only: false,
+                size_bytes: None,
+                seed_from: None,
+                backend_class: Some("local".to_owned()),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                image_type: Some("raw".to_owned()),
+                migratable: None,
+                direct: None,
+                locator: Some("vol-bytes.img".to_owned()),
+            },
+            online: false,
+        };
+        let json = serde_json::to_value(&offline).unwrap();
+        assert!(
+            json.get("online").is_none(),
+            "absent/default online must not materialize in offline canonical bytes: {json}"
+        );
+        let historical = serde_json::json!({
+            "command": "attach_volume",
+            "vm_id": "vm-bytes",
+            "attachment": {
+                "attachment_id": "disk-offline",
+                "storage_ref": "vol-bytes",
+                "read_only": false,
+                "size_bytes": null,
+                "seed_from": null,
+                "backend_class": "local",
+                "image_type": "raw",
+                "locator": "vol-bytes.img"
+            }
+        });
+        assert_eq!(
+            json, historical,
+            "offline attach canonical bytes must not drift"
+        );
+        let offline_fp = canonical_request_fingerprint(&serde_json::json!({
+            "command": offline,
+            "expected_vm_version": 1,
+        }))
+        .unwrap();
+        let historical_fp = canonical_request_fingerprint(&serde_json::json!({
+            "command": historical,
+            "expected_vm_version": 1,
+        }))
+        .unwrap();
+        assert_eq!(offline_fp, historical_fp);
+
+        let online = online_attach_command("vm-bytes", "vol-bytes", "disk-online");
+        let online_json = serde_json::to_value(&online).unwrap();
+        assert_eq!(online_json["online"], serde_json::json!(true));
+        let online_fp = canonical_request_fingerprint(&serde_json::json!({
+            "command": online,
+            "expected_vm_version": 1,
+        }))
+        .unwrap();
+        assert_ne!(online_fp, offline_fp);
+        let other = online_attach_command("vm-bytes", "vol-bytes", "disk-other");
+        let other_fp = canonical_request_fingerprint(&serde_json::json!({
+            "command": other,
+            "expected_vm_version": 1,
+        }))
+        .unwrap();
+        assert_ne!(
+            online_fp, other_fp,
+            "explicit attachment identity must bind into the online fingerprint"
+        );
+
+        // Malformed/unknown online fields fail strict deserialization.
+        let mut wrong_bool = serde_json::to_value(&online).unwrap();
+        wrong_bool["online"] = serde_json::json!("true");
+        assert!(serde_json::from_value::<MutationCommand>(wrong_bool).is_err());
+        let mut unknown = serde_json::to_value(&online).unwrap();
+        unknown["online_attach"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<MutationCommand>(unknown).is_err());
+    }
+
+    #[test]
+    fn attach_online_validates_qualified_fields_identity_and_running_state() {
+        let (_dir, _path, mut service, _vm_id) = running_online_service("vol-seed", "disk-seed");
+        let vm_lock = OperationSubject::Vm(VmId::new("vm-online").unwrap());
+        let volume_lock = OperationSubject::Volume(VolumeId::new("vol-online").unwrap());
+        let online = online_attach_command("vm-online", "vol-online", "disk-online");
+        let subjects = online.lock_subjects();
+        assert!(
+            subjects.contains(&vm_lock) && subjects.contains(&volume_lock),
+            "online attach must lock both the target VM and volume: {subjects:?}"
+        );
+
+        let version_now = service
+            .vm(&VmId::new("vm-online").unwrap())
+            .unwrap()
+            .resource_version
+            .get();
+        let mut cases: Vec<(&str, MutationCommand)> = Vec::new();
+        macro_rules! case {
+            ($name:literal, $mutate:expr) => {{
+                let mut cmd = online_attach_command("vm-online", "vol-online", "disk-online");
+                if let MutationCommand::AttachVolume { attachment, .. } = &mut cmd {
+                    ($mutate)(attachment);
+                }
+                cases.push(($name, cmd));
+            }};
+        }
+        case!(
+            "read-only",
+            |a: &mut cellhv_core_types::StorageAttachmentRef| {
+                a.read_only = true;
+            }
+        );
+        case!(
+            "non-local",
+            |a: &mut cellhv_core_types::StorageAttachmentRef| {
+                a.backend_class = Some("nfs".to_owned());
+            }
+        );
+        case!(
+            "nfs-identity",
+            |a: &mut cellhv_core_types::StorageAttachmentRef| {
+                a.nfs_mount_path = Some("/mnt/x".to_owned());
+                a.nfs_fsid = Some("1".to_owned());
+                a.migratable = Some(false);
+            }
+        );
+        case!(
+            "qcow2",
+            |a: &mut cellhv_core_types::StorageAttachmentRef| {
+                a.image_type = Some("qcow2".to_owned());
+            }
+        );
+        case!(
+            "direct",
+            |a: &mut cellhv_core_types::StorageAttachmentRef| {
+                a.direct = Some(true);
+            }
+        );
+        case!(
+            "size-hint",
+            |a: &mut cellhv_core_types::StorageAttachmentRef| {
+                a.size_bytes = Some(1024);
+            }
+        );
+        case!(
+            "seed-hint",
+            |a: &mut cellhv_core_types::StorageAttachmentRef| {
+                a.seed_from = Some("/seed.raw".to_owned());
+            }
+        );
+        case!(
+            "missing-locator",
+            |a: &mut cellhv_core_types::StorageAttachmentRef| {
+                a.locator = None;
+            }
+        );
+        case!(
+            "wrong-locator",
+            |a: &mut cellhv_core_types::StorageAttachmentRef| {
+                a.locator = Some("other.img".to_owned());
+            }
+        );
+        case!(
+            "legacy-derived-id",
+            |a: &mut cellhv_core_types::StorageAttachmentRef| {
+                a.attachment_id = "vol-online".to_owned();
+            }
+        );
+        case!(
+            "unsafe-id",
+            |a: &mut cellhv_core_types::StorageAttachmentRef| {
+                a.attachment_id = "../disk".to_owned();
+            }
+        );
+
+        for (index, (label, command)) in cases.into_iter().enumerate() {
+            let error = service
+                .submit(submission(
+                    command,
+                    &format!("online-attach-invalid-{index}"),
+                    &format!("online-attach-invalid-key-{index}"),
+                    version_now,
+                ))
+                .expect_err(label);
+            assert!(
+                matches!(error, OperationServiceError::Invalid(_)),
+                "{label}: expected Invalid, got {error:?}"
+            );
+        }
+        // Strict desired+observed Running is required before journaling.
+        let vm_id = VmId::new("vm-online").unwrap();
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Paused)
+            .unwrap();
+        let error = service
+            .submit(submission(
+                online_attach_command("vm-online", "vol-online", "disk-online"),
+                "online-attach-not-running",
+                "online-attach-not-running-key",
+                version_now,
+            ))
+            .expect_err("paused observed VM must refuse online attach");
+        assert!(
+            matches!(error, OperationServiceError::Invalid(ref message) if message.contains("Running")),
+            "unexpected non-running refusal: {error:?}"
+        );
+    }
+
+    #[test]
+    fn attach_online_accepts_qualified_running_vm_and_replays_idempotently() {
+        let (_dir, _path, mut service, vm_id) = running_online_service("vol-seed", "disk-seed");
+        let version_now = service.vm(&vm_id).unwrap().resource_version.get();
+        let command = online_attach_command("vm-online", "vol-online", "disk-online");
+        let accepted = service
+            .submit(submission(
+                command.clone(),
+                "online-attach-accept",
+                "online-attach-key",
+                version_now,
+            ))
+            .expect("qualified online attach must accept");
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(accepted.operation.kind, OperationKind::AttachVolume);
+        // Journal acceptance records desired topology only; no device/observed
+        // success is claimed before runtime evidence.
+        let desired = service.vm(&vm_id).unwrap();
+        assert!(desired.storage.iter().any(|item| {
+            item.attachment_id == "disk-online" && item.storage_ref == "vol-online"
+        }));
+        let events = service
+            .list_operation_events(&accepted.operation.id)
+            .unwrap();
+        assert!(!events
+            .iter()
+            .any(|event| event.kind == "attach.device_added"));
+        let entry = service.operation(&accepted.operation.id).unwrap();
+        assert_eq!(entry.operation.status, OperationStatus::Accepted);
+
+        // Exact replay converges on the same canonical request/fingerprint.
+        let replay = service
+            .submit(submission(
+                command.clone(),
+                "online-attach-accept",
+                "online-attach-key",
+                version_now,
+            ))
+            .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(replay.operation.id, accepted.operation.id);
+        assert_eq!(
+            replay.operation.request_fingerprint,
+            accepted.operation.request_fingerprint
+        );
+
+        // Changed online identity under the same key is an idempotency
+        // conflict, and a new operation against the now-attached volume fails.
+        let changed = online_attach_command("vm-online", "vol-online", "disk-other");
+        let conflict = service
+            .submit(submission(
+                changed.clone(),
+                "online-attach-accept",
+                "online-attach-key",
+                version_now,
+            ))
+            .expect_err("changed online attach identity on same key must conflict");
+        assert!(matches!(
+            conflict,
+            OperationServiceError::Store(StoreError::IdempotencyConflict { .. })
+        ));
+        let current_version = service.vm(&vm_id).unwrap().resource_version.get();
+        let duplicate = service
+            .submit(submission(
+                changed,
+                "online-attach-dup",
+                "online-attach-dup-key",
+                current_version,
+            ))
+            .expect_err("second conflicting attach for same volume must fail");
+        assert!(
+            matches!(duplicate, OperationServiceError::Invalid(ref message) if message.contains("already attached")),
+            "unexpected duplicate refusal: {duplicate:?}"
+        );
     }
 }
