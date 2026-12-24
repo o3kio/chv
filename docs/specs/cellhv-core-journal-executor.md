@@ -355,7 +355,9 @@ derived from Core execution** — never an independent authority.
   hot-plug or `vm.resize-disk` occurs. Stord remains session-free with durable
   claims. Status remains **Open — local raw detached and offline-attached
   growth-only qualification**; non-local classes and online attached resize
-  remain legacy-only, and `chvctl vm disk resize` remains deferred to C1b. See
+  remain legacy-only, and the merged C1b stopped/offline-only
+  `chvctl vm disk resize` CLI exists for the B3 path but sends no online intent
+  and exposes no online capability. See
   [`row-16-volume-resize.md`](../design/row-16-volume-resize.md).)*
   *(Dated note, 2026-12-23 — ADR-053 design-only online disk/NIC extension:
   [`ADR-053`](adr/053-online-volume-and-network-attachment.md) defines the
@@ -391,7 +393,7 @@ derived from Core execution** — never an independent authority.
   `GetOperationStatus`/replay without second growth; success reports capacity
   exposed, not guest-grown. The agent does not advertise the compatibility
   token; CP/BFF admission requires the owning node's exact durable capability
-  report (empty/stale/malformed fails closed), no UI/CLI control exists, online
+  report (empty/stale/malformed fails closed), no online UI/CLI control exists, online
   disk attach/live NIC attach remain design-only, and no nested-KVM
   qualification is claimed. Default online resize remains refused; rows 8/16
   remain Open. See
