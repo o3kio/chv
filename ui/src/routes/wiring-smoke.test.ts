@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { load as observabilityRedirect } from './observability/+page';
 import { load as storageRedirect } from './storage/+page';
-import { load as templatesRedirect } from './templates/+page';
+import { load as templatesLoad } from './templates/+page';
 
 async function expectRedirect(
 	invoke: () => unknown,
@@ -63,7 +63,10 @@ describe('frontend-backend wiring smoke checks', () => {
 
 	it('redirects legacy top-level routes that still alias BFF-backed pages', async () => {
 		await expectRedirect(() => storageRedirect({} as never), '/volumes');
-		await expectRedirect(() => templatesRedirect({} as never), '/images');
 		await expectRedirect(() => observabilityRedirect({} as never), '/');
+	});
+
+	it('loads the restored /templates route without redirecting', async () => {
+		await expect(templatesLoad({} as never)).resolves.toEqual({});
 	});
 });
