@@ -3599,6 +3599,34 @@ async fn migration_role_lock_serializes_same_vm_start() {
 }
 
 #[test]
+fn volume_session_cleanup_failed_failure_retains_original_and_cleanup_evidence() {
+    let failure = RuntimeFailure::VolumeSessionCleanupFailed {
+        original: Box::new(RuntimeFailure::Conflict),
+        original_detail: "stord returned a mismatched explicit handle".to_string(),
+        cleanup: "close_volume volume vol-1 handle 'h': backend unavailable".to_string(),
+    };
+    assert_eq!(failure.code(), "RUNTIME_UNAVAILABLE");
+    let json = failure.into_json();
+    assert_eq!(json["code"], "RUNTIME_UNAVAILABLE");
+    assert_eq!(json["session_cleanup_failed"], true);
+    let reason = json["reason"].as_str().expect("reason");
+    assert!(
+        reason.contains("stord returned a mismatched explicit handle"),
+        "{reason}"
+    );
+    assert!(reason.contains("session close also failed"), "{reason}");
+    assert!(
+        reason.contains("close_volume volume vol-1 handle 'h': backend unavailable"),
+        "{reason}"
+    );
+    assert_eq!(json["original_error"]["code"], "CONFLICT");
+    assert_eq!(
+        json["cleanup_failures"],
+        "close_volume volume vol-1 handle 'h': backend unavailable"
+    );
+}
+
+#[test]
 fn network_rollback_failed_failure_retains_original_code_and_both_causes() {
     let failure = RuntimeFailure::NetworkAttachmentRollbackFailed {
         original: Box::new(RuntimeFailure::Internal),

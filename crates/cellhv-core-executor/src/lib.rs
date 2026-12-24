@@ -170,6 +170,16 @@ pub enum RuntimeFailure {
         original_detail: String,
         rollback: String,
     },
+    /// ADR-053 O2b review: a volume open/attach failed and the follow-up
+    /// session close also failed, so a stord session/lease may leak. Carries
+    /// both underlying causes and escalates the public code to retryable
+    /// `RUNTIME_UNAVAILABLE` while preserving structured original/cleanup
+    /// evidence in the terminal journal.
+    VolumeSessionCleanupFailed {
+        original: Box<RuntimeFailure>,
+        original_detail: String,
+        cleanup: String,
+    },
 }
 impl RuntimeFailure {
     /// The stable public failure code carried into the Core ack/journal.
@@ -241,6 +251,7 @@ impl RuntimeFailure {
             Self::RuntimeUnavailable => "RUNTIME_UNAVAILABLE",
             Self::Internal => "INTERNAL",
             Self::NetworkAttachmentRollbackFailed { original, .. } => original.code(),
+            Self::VolumeSessionCleanupFailed { .. } => "RUNTIME_UNAVAILABLE",
         }
     }
 
@@ -278,6 +289,29 @@ impl RuntimeFailure {
                     "rollback_failed": true,
                     "original_error": original_error,
                     "rollback_failures": rollback,
+                })
+            }
+            Self::VolumeSessionCleanupFailed {
+                original,
+                original_detail,
+                cleanup,
+            } => {
+                let original_code = original.code();
+                let original_error = original.into_json();
+                let reason = match original_error.get("reason").and_then(|v| v.as_str()) {
+                    Some(reason) => format!(
+                        "original failure ({original_code}): {original_detail} ({reason}); session close also failed: {cleanup}"
+                    ),
+                    None => format!(
+                        "original failure ({original_code}): {original_detail}; session close also failed: {cleanup}"
+                    ),
+                };
+                serde_json::json!({
+                    "code": "RUNTIME_UNAVAILABLE",
+                    "reason": reason,
+                    "session_cleanup_failed": true,
+                    "original_error": original_error,
+                    "cleanup_failures": cleanup,
                 })
             }
             _ => serde_json::json!({"code": self.code()}),

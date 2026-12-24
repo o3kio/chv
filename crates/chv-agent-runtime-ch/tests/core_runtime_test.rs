@@ -14200,3 +14200,192 @@ async fn online_attach_refuses_authority_vmm_state_and_attachment_conflicts_with
     );
     fixture.finish().await;
 }
+
+#[tokio::test]
+async fn online_attach_explicit_handle_mismatch_close_failure_escalates_with_both_causes() {
+    let fixture = OnlineAuthority::running().await;
+    let h = harness(None);
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+    h.controller
+        .return_next_open_attachment_handle("stord-returned-wrong-handle");
+    h.controller.fail_step_once("close:1");
+
+    let command = online_attach_command(ONLINE_ATTACH_VOLUME, ONLINE_ATTACH_ATTACHMENT);
+    let (operation_id, _token, entry) = submit_and_claim_online_attach(
+        &fixture.authority,
+        command,
+        "op-online-attach-handle-mismatch-close-fail",
+        "online-attach-handle-mismatch-close-fail-key",
+        "attempt-online-attach-handle-mismatch-close-fail",
+    )
+    .await;
+    let result = h.runtime.execute(entry).await;
+    let Err(failure) = result else {
+        panic!("mismatched explicit handle with failed close must escalate: {result:?}");
+    };
+    let RuntimeFailure::VolumeSessionCleanupFailed {
+        ref original,
+        ref original_detail,
+        ref cleanup,
+    } = failure
+    else {
+        panic!("expected VolumeSessionCleanupFailed, got {failure:?}");
+    };
+    assert_eq!(original.as_ref(), &RuntimeFailure::Conflict);
+    assert_eq!(failure.code(), "RUNTIME_UNAVAILABLE");
+    assert!(
+        original_detail.contains("stord-returned-wrong-handle")
+            && original_detail.contains(ONLINE_ATTACH_ATTACHMENT),
+        "must retain the handle mismatch identity: {original_detail}"
+    );
+    assert!(
+        cleanup.contains("mock injected failure at close:1"),
+        "must retain the failed close cause: {cleanup}"
+    );
+
+    let log = calls(&h.controller);
+    assert!(
+        log.iter()
+            .any(|call| call == &format!("open:{ONLINE_ATTACH_VOLUME}")),
+        "open must precede the mismatch close: {log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|call| call.starts_with("attach:") || call.starts_with("close:")),
+        "neither the refused attach nor the failed close may be recorded as success: {log:?}"
+    );
+    assert!(
+        h.adapter.added_disk_params.lock().unwrap().is_empty(),
+        "mismatched explicit handle must never reach add-disk"
+    );
+    assert!(
+        attach_events(&fixture.authority, &operation_id)
+            .await
+            .is_empty(),
+        "mismatch happens before attach.session_opened evidence"
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn online_attach_explicit_handle_mismatch_unwinds_and_returns_conflict_when_close_succeeds() {
+    let fixture = OnlineAuthority::running().await;
+    let h = harness(None);
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+    h.controller
+        .return_next_open_attachment_handle("stord-returned-wrong-handle");
+
+    let command = online_attach_command(ONLINE_ATTACH_VOLUME, ONLINE_ATTACH_ATTACHMENT);
+    let (_operation_id, _token, entry) = submit_and_claim_online_attach(
+        &fixture.authority,
+        command,
+        "op-online-attach-handle-mismatch-close-ok",
+        "online-attach-handle-mismatch-close-ok-key",
+        "attempt-online-attach-handle-mismatch-close-ok",
+    )
+    .await;
+    let result = h.runtime.execute(entry).await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Conflict)),
+        "mismatched explicit handle without close failure stays typed Conflict: {result:?}"
+    );
+    let log = calls(&h.controller);
+    assert!(
+        is_subsequence(
+            &log,
+            &[
+                &format!("open:{ONLINE_ATTACH_VOLUME}"),
+                &format!("close:{ONLINE_ATTACH_VOLUME}"),
+            ]
+        ),
+        "mismatch must close the returned handle: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|call| call.starts_with("attach:")),
+        "mismatch must never attach: {log:?}"
+    );
+    assert!(h.adapter.added_disk_params.lock().unwrap().is_empty());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn attach_failure_followed_by_close_failure_escalates_with_both_causes() {
+    let h = harness(None);
+    let vm_id = "vm-attach-cleanup-fail";
+    let volume_id = "vol-attach-cleanup-fail";
+    h.controller.fail_step_once("attach:1");
+    h.controller.fail_step_once("close:1");
+    let attachment = StorageAttachmentRef {
+        attachment_id: "disk-attach-cleanup-fail".to_string(),
+        storage_ref: volume_id.to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: None,
+        nfs_mount_path: None,
+        nfs_fsid: None,
+        image_type: None,
+        migratable: None,
+        direct: None,
+        locator: None,
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::AttachVolume,
+            vm_id,
+            "op-attach-cleanup-fail",
+            envelope(MutationCommand::AttachVolume {
+                vm_id: VmId::new(vm_id).unwrap(),
+                attachment,
+                online: false,
+            }),
+        ))
+        .await;
+    let Err(failure) = result else {
+        panic!("attach + close failure must escalate: {result:?}");
+    };
+    let RuntimeFailure::VolumeSessionCleanupFailed {
+        ref original,
+        ref original_detail,
+        ref cleanup,
+    } = failure
+    else {
+        panic!("expected VolumeSessionCleanupFailed, got {failure:?}");
+    };
+    assert_eq!(original.as_ref(), &RuntimeFailure::Internal);
+    assert_eq!(failure.code(), "RUNTIME_UNAVAILABLE");
+    assert!(
+        original_detail.contains("mock injected failure at attach:1"),
+        "must retain the attach cause: {original_detail}"
+    );
+    assert!(
+        cleanup.contains("mock injected failure at close:1"),
+        "must retain the close cause: {cleanup}"
+    );
+
+    let log = calls(&h.controller);
+    assert!(
+        log.iter().any(|call| call == &format!("open:{volume_id}")),
+        "open must precede the failed attach: {log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|call| call.starts_with("attach:") || call.starts_with("close:")),
+        "injected attach/close failures must not be recorded as success: {log:?}"
+    );
+    assert!(
+        h.adapter.added_disk_params.lock().unwrap().is_empty(),
+        "failed stord attach must never reach add-disk"
+    );
+    assert!(
+        h.adapter.lifecycle_calls.lock().unwrap().is_empty(),
+        "cleanup failure must not touch VMM lifecycle"
+    );
+}

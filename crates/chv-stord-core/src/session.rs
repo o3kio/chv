@@ -26,6 +26,16 @@ pub struct Session {
     /// a restarted stord can repopulate the backend's copy-time class registry
     /// without reopening the volume.
     pub backend_class: String,
+    /// ADR-053 O2b review: canonical resolved backend locator/path requested
+    /// when this session was opened. Every OpenVolume replay shortcut compares
+    /// this plus `open_options`/`device_policy`/export/identity/attachment
+    /// state and fails closed with Conflict on any mismatch. Legacy rows
+    /// default to empty and therefore never pass a replay identity check.
+    pub backend_locator: String,
+    /// Canonical serialization of the requested open options map.
+    pub open_options: String,
+    /// Canonical serialization of the requested device policy.
+    pub device_policy: String,
 }
 
 impl Session {
@@ -176,6 +186,9 @@ mod tests {
             export_path: "/dev/null".to_string(),
             runtime_status: "open".to_string(),
             backend_class: "local".to_string(),
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         }
     }
 
@@ -207,6 +220,10 @@ mod tests {
             export_path: "/dev/null".to_string(),
             runtime_status: "copying".to_string(),
             backend_class: "local".to_string(),
+
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         };
         table.upsert(copy_session("vol-1", "copy-old", "h-old"));
         table.upsert(copy_session("vol-1", "copy-new", "h-new"));

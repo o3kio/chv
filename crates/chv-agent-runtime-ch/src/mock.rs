@@ -122,6 +122,12 @@ pub struct MockHostResourceController {
     pub calls: Arc<Mutex<Vec<String>>>,
     /// `Some("step:ordinal")` fails exactly one upcoming step then clears.
     pub fail_next: Arc<Mutex<Option<String>>>,
+    /// Additional one-shot `step:ordinal` failures (consumed from the set), so
+    /// a test can inject a primary failure and a cleanup failure together.
+    pub fail_steps: Arc<Mutex<HashSet<String>>>,
+    /// One-shot handle override returned by `open_volume_with_attachment` so
+    /// tests can model stord returning a different handle than requested.
+    pub next_open_attachment_handle: Arc<Mutex<Option<String>>>,
     /// Options passed to each `open_volume` call, in call order, so tests
     /// can assert provisioning hints (size/seed) and the threaded backend
     /// class reached the storage layer.
@@ -210,6 +216,8 @@ impl Default for MockHostResourceController {
         Self {
             calls: Arc::new(Mutex::new(Vec::new())),
             fail_next: Arc::new(Mutex::new(None)),
+            fail_steps: Arc::new(Mutex::new(HashSet::new())),
+            next_open_attachment_handle: Arc::new(Mutex::new(None)),
             open_options: Arc::new(Mutex::new(Vec::new())),
             open_locators: Arc::new(Mutex::new(Vec::new())),
             open_read_only: Arc::new(Mutex::new(Vec::new())),
@@ -256,6 +264,18 @@ impl MockHostResourceController {
         let controller = Self::default();
         *controller.fail_next.lock().unwrap() = Some(fail_on.to_string());
         controller
+    }
+
+    /// Inject an additional one-shot failure at a named step, combinable with
+    /// another injected failure (e.g. `attach:1` plus cleanup `close:1`).
+    pub fn fail_step_once(&self, fail_on: &str) {
+        self.fail_steps.lock().unwrap().insert(fail_on.to_string());
+    }
+
+    /// Make the next `open_volume_with_attachment` return this handle instead
+    /// of the requested attachment id (models a stord handle mismatch).
+    pub fn return_next_open_attachment_handle(&self, handle: &str) {
+        *self.next_open_attachment_handle.lock().unwrap() = Some(handle.to_string());
     }
 
     /// Model the control plane having committed destination activation.
@@ -352,11 +372,19 @@ impl MockHostResourceController {
             let calls = self.calls.lock().unwrap();
             calls.iter().filter(|c| c.starts_with(&prefix)).count() + 1
         };
-        let mut fail = self.fail_next.lock().unwrap();
-        if fail.as_deref() == Some(&format!("{name}:{ordinal}")) {
-            *fail = None;
+        let key = format!("{name}:{ordinal}");
+        {
+            let mut fail = self.fail_next.lock().unwrap();
+            if fail.as_deref() == Some(&key) {
+                *fail = None;
+                return Err(ChvError::Internal {
+                    reason: format!("mock injected failure at {key}"),
+                });
+            }
+        }
+        if self.fail_steps.lock().unwrap().remove(&key) {
             return Err(ChvError::Internal {
-                reason: format!("mock injected failure at {name}:{ordinal}"),
+                reason: format!("mock injected failure at {key}"),
             });
         }
         Ok(())
@@ -516,9 +544,15 @@ impl HostResourceController for MockHostResourceController {
                 .lock()
                 .unwrap()
                 .push((volume_id.to_string(), read_only));
+            let returned_handle = self
+                .next_open_attachment_handle
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| handle.to_string());
             return Ok((
                 volume_id.to_string(),
-                handle.to_string(),
+                returned_handle,
                 format!("/dev/mock/{volume_id}"),
             ));
         }

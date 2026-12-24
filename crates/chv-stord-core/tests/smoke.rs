@@ -1011,6 +1011,10 @@ async fn hydrated_nfs_session_class_names_nfs_capacity_on_restore() {
             export_path: volume_path.to_string_lossy().to_string(),
             runtime_status: "open".to_string(),
             backend_class: "nfs".to_string(),
+
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         })
         .await
         .unwrap();

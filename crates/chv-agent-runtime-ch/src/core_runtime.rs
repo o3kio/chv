@@ -1333,7 +1333,7 @@ impl CloudHypervisorCoreRuntime {
                     op_id,
                 )
                 .await;
-                return Err(Self::map_err(e));
+                return Err(e);
             }
         }
         for network in &definition.networks {
@@ -1526,12 +1526,13 @@ impl CloudHypervisorCoreRuntime {
         op_id: &str,
         disks: &mut Vec<VmDiskConfig>,
         opened: &mut Vec<(String, String, bool)>,
-    ) -> Result<(), ChvError> {
+    ) -> Result<(), RuntimeFailure> {
         // Validate and canonicalize the declared type before any stord side
         // effect, exactly like the live attach path: an NFS volume is always
         // exported as `{volume_id}.img` even when its content is qcow2, and
         // an unknown value must not silently become Raw or autodetect.
-        let image_type = declared_image_type(storage.image_type.as_deref())?;
+        let image_type =
+            declared_image_type(storage.image_type.as_deref()).map_err(Self::map_err)?;
         let mut normalized = storage.clone();
         normalized.image_type = image_type.map(str::to_string);
         let (handle, export_path) = self
@@ -1655,10 +1656,11 @@ impl CloudHypervisorCoreRuntime {
         vm_id: &str,
         op_id: &str,
         explicit_attachment_id: Option<&str>,
-    ) -> Result<(String, String), ChvError> {
+    ) -> Result<(String, String), RuntimeFailure> {
         let volume_id = storage.storage_ref.as_str();
-        let (backend_class, locator, open_options, _image_type) =
-            self.storage_open_plan(storage, vm_dir)?;
+        let (backend_class, locator, open_options, _image_type) = self
+            .storage_open_plan(storage, vm_dir)
+            .map_err(Self::map_err)?;
         let (_volume_id, handle, _export_path) = match explicit_attachment_id {
             Some(attachment_id) => {
                 let opened = self
@@ -1672,34 +1674,55 @@ impl CloudHypervisorCoreRuntime {
                         Some(op_id),
                         Some(attachment_id),
                     )
-                    .await?;
+                    .await
+                    .map_err(Self::map_err)?;
                 if opened.1 != attachment_id {
                     let returned = opened.1.clone();
-                    let _ = self
+                    let original_detail = format!(
+                        "stord opened volume {volume_id} with handle '{returned}', expected explicit attachment_id '{attachment_id}'"
+                    );
+                    match self
                         .resources
                         .close_volume(volume_id, &returned, Some(op_id))
-                        .await;
-                    return Err(ChvError::Conflict {
-                        resource: "volume attachment".to_string(),
-                        id: format!(
-                            "stord opened volume {volume_id} with handle '{returned}', expected explicit attachment_id '{attachment_id}'"
-                        ),
-                    });
+                        .await
+                    {
+                        Ok(()) => {
+                            return Err(RuntimeFailure::Conflict);
+                        }
+                        Err(close_error) => {
+                            let cleanup = format!(
+                                "close_volume volume {volume_id} handle '{returned}': {close_error}"
+                            );
+                            error!(
+                                vm_id,
+                                volume_id,
+                                operation_id = op_id,
+                                original = %original_detail,
+                                error = %close_error,
+                                "stord returned a mismatched explicit attachment handle and the follow-up close also failed; the session may leak its lease"
+                            );
+                            return Err(RuntimeFailure::VolumeSessionCleanupFailed {
+                                original: Box::new(RuntimeFailure::Conflict),
+                                original_detail,
+                                cleanup,
+                            });
+                        }
+                    }
                 }
                 opened
             }
-            None => {
-                self.resources
-                    .open_volume(
-                        volume_id,
-                        &backend_class,
-                        &locator,
-                        storage.read_only,
-                        open_options,
-                        Some(op_id),
-                    )
-                    .await?
-            }
+            None => self
+                .resources
+                .open_volume(
+                    volume_id,
+                    &backend_class,
+                    &locator,
+                    storage.read_only,
+                    open_options,
+                    Some(op_id),
+                )
+                .await
+                .map_err(Self::map_err)?,
         };
         match self
             .resources
@@ -1707,22 +1730,33 @@ impl CloudHypervisorCoreRuntime {
             .await
         {
             Ok((_export_kind, export_path)) => Ok((handle, export_path)),
-            Err(error) => {
-                if let Err(close_error) = self
-                    .resources
-                    .close_volume(volume_id, &handle, Some(op_id))
-                    .await
-                {
+            Err(error) => match self
+                .resources
+                .close_volume(volume_id, &handle, Some(op_id))
+                .await
+            {
+                Ok(()) => Err(Self::map_err(error)),
+                Err(close_error) => {
+                    let original_detail = error.to_string();
+                    let cleanup =
+                        format!("close_volume volume {volume_id} handle '{handle}': {close_error}");
+                    let original = Self::map_err(error);
                     error!(
                         vm_id,
                         volume_id,
                         operation_id = op_id,
+                        original = ?original,
+                        original_detail = %original_detail,
                         error = %close_error,
                         "attach failed and the follow-up volume close also failed; the session may leak its lease"
                     );
+                    Err(RuntimeFailure::VolumeSessionCleanupFailed {
+                        original: Box::new(original),
+                        original_detail,
+                        cleanup,
+                    })
                 }
-                Err(error)
-            }
+            },
         }
     }
 
@@ -1859,7 +1893,7 @@ impl CloudHypervisorCoreRuntime {
                 .await
             {
                 Ok(value) => value,
-                Err(error) => return Err(Self::map_err(error)),
+                Err(failure) => return Err(failure),
             };
             let params = AddDiskParams {
                 path: PathBuf::from(&export_path),
@@ -1973,7 +2007,7 @@ impl CloudHypervisorCoreRuntime {
             .await
         {
             Ok(value) => value,
-            Err(error) => return Err(Self::map_err(error)),
+            Err(failure) => return Err(failure),
         };
         let params = AddDiskParams {
             path: PathBuf::from(&export_path),

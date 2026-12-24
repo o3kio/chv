@@ -856,6 +856,224 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
         }
     }
 
+    /// Canonical replay identity of the requested backend locator/path.
+    /// Local classes resolve relative locators against `runtime_dir` exactly
+    /// like `LocalFileBackend::resolve_path`, then canonicalize the effective
+    /// path. Non-path device classes compare their raw locator verbatim.
+    fn canonical_replay_locator(&self, locator: &BackendLocator) -> Result<String, ChvError> {
+        if is_local_carrier_class(&locator.backend_class) || locator.backend_class == "nfs" {
+            let path = std::path::Path::new(&locator.locator);
+            let effective = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                self.runtime_dir.join(path)
+            };
+            return Ok(canonicalize_or_ancestor(&effective)?
+                .to_string_lossy()
+                .into_owned());
+        }
+        Ok(locator.locator.clone())
+    }
+
+    fn canonical_open_options(options: &std::collections::HashMap<String, String>) -> String {
+        let sorted: std::collections::BTreeMap<&str, &str> = options
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        serde_json::to_string(&sorted).unwrap_or_default()
+    }
+
+    fn canonical_device_policy(policy: &DevicePolicy) -> String {
+        serde_json::json!({
+            "read_bps": policy.read_bps,
+            "write_bps": policy.write_bps,
+            "read_iops": policy.read_iops,
+            "write_iops": policy.write_iops,
+            "burst_allowed": policy.burst_allowed,
+            "read_only": policy.read_only,
+            "no_exec": policy.no_exec,
+            "io_scheduler": policy.io_scheduler,
+            "cache_mode": policy.cache_mode,
+        })
+        .to_string()
+    }
+
+    /// The export kind the requested backend will produce for this replay.
+    /// The local backend (and class nfs on it) autodetects existing artifact
+    /// content; device backends have fixed kind tokens.
+    fn expected_replay_export_kind(
+        &self,
+        locator: &BackendLocator,
+        canonical_locator: &str,
+    ) -> Result<String, ChvError> {
+        match locator.backend_class.as_str() {
+            "local" | "local-file" | "localdisk" | "nfs" => Ok(
+                chv_hypervisor_api::seed::detect_kind(std::path::Path::new(canonical_locator)),
+            ),
+            "lvm" | "block" => Ok("lvm".to_string()),
+            "ceph" | "rbd" => Ok("rbd".to_string()),
+            "iscsi" => Ok("iscsi".to_string()),
+            other => Err(ChvError::Conflict {
+                resource: "volume open replay".to_string(),
+                id: format!("cannot verify replay export kind for backend class '{other}'"),
+            }),
+        }
+    }
+
+    /// Compare a cached session against the full replay identity requested by
+    /// a new OpenVolume. Any mismatch is a typed Conflict; an old row with
+    /// empty replay fields can never pass this check (fail closed).
+    #[allow(clippy::too_many_arguments)]
+    fn validate_open_replay_identity(
+        &self,
+        session: &Session,
+        volume_id: &str,
+        attachment_id: &str,
+        locator: &BackendLocator,
+        canonical_locator: &str,
+        open_options: &str,
+        device_policy: &str,
+        expected_export_kind: &str,
+        expected_export_path: Option<&str>,
+        expected_backend_handle: Option<&str>,
+    ) -> Result<(), ChvError> {
+        let conflict = |reason: String| ChvError::Conflict {
+            resource: "volume open replay".to_string(),
+            id: format!("volume {volume_id}: {reason}"),
+        };
+        if session.volume_id != volume_id {
+            return Err(conflict(format!(
+                "session volume '{}' does not match requested volume",
+                session.volume_id
+            )));
+        }
+        if session.backend_class != locator.backend_class {
+            return Err(conflict(format!(
+                "session backend class '{}' does not match requested class '{}'",
+                session.backend_class, locator.backend_class
+            )));
+        }
+        if session.backend_locator.is_empty() || session.backend_locator != canonical_locator {
+            return Err(conflict(format!(
+                "session canonical locator '{}' does not match requested '{}'",
+                session.backend_locator, canonical_locator
+            )));
+        }
+        if session.open_options.is_empty() || session.open_options != open_options {
+            return Err(conflict(format!(
+                "session open options '{}' do not match requested '{}'",
+                session.open_options, open_options
+            )));
+        }
+        if session.device_policy.is_empty() || session.device_policy != device_policy {
+            return Err(conflict(format!(
+                "session device policy '{}' does not match requested '{}'",
+                session.device_policy, device_policy
+            )));
+        }
+        if session.export_kind != expected_export_kind {
+            return Err(conflict(format!(
+                "session export kind '{}' does not match expected '{}'",
+                session.export_kind, expected_export_kind
+            )));
+        }
+        if session.copy_id.is_some() {
+            return Err(conflict(
+                "session is owned by a volume copy operation".to_string(),
+            ));
+        }
+        if session.export_path.is_empty() {
+            return Err(conflict("session has no carrier export path".to_string()));
+        }
+        if is_local_carrier_class(&session.backend_class) || session.backend_class == "nfs" {
+            let export_canonical = canonicalize_or_ancestor(std::path::Path::new(
+                &session.export_path,
+            ))
+            .map_err(|error| {
+                conflict(format!(
+                    "cannot canonicalize session carrier path '{}': {error}",
+                    session.export_path
+                ))
+            })?;
+            if export_canonical.to_string_lossy() != canonical_locator {
+                return Err(conflict(format!(
+                    "session carrier path '{}' resolves to '{}', not canonical locator '{}'",
+                    session.export_path,
+                    export_canonical.display(),
+                    canonical_locator
+                )));
+            }
+        }
+        if session.attachment_handle.is_empty() {
+            return Err(conflict(
+                "session has an empty attachment handle".to_string(),
+            ));
+        }
+        if attachment_id.is_empty() {
+            if !session.backend_handle.is_empty()
+                && session.backend_handle != session.attachment_handle
+            {
+                return Err(conflict(format!(
+                    "legacy open replay cannot reuse explicit-id session handle '{}' with backend handle '{}'",
+                    session.attachment_handle, session.backend_handle
+                )));
+            }
+        } else if session.attachment_handle != attachment_id {
+            return Err(conflict(format!(
+                "session attachment handle '{}' does not match explicit attachment_id '{}'",
+                session.attachment_handle, attachment_id
+            )));
+        }
+        if let Some(expected_backend_handle) = expected_backend_handle {
+            if session.backend_handle() != expected_backend_handle {
+                return Err(conflict(format!(
+                    "session backend handle '{}' does not match opened handle '{}'",
+                    session.backend_handle(),
+                    expected_backend_handle
+                )));
+            }
+        }
+        if let Some(expected_export_path) = expected_export_path {
+            if session.export_path != expected_export_path {
+                return Err(conflict(format!(
+                    "session export path '{}' does not match opened path '{}'",
+                    session.export_path, expected_export_path
+                )));
+            }
+        }
+        match session.runtime_status.as_str() {
+            "open" => {
+                if session
+                    .vm_id
+                    .as_deref()
+                    .is_some_and(|vm_id| !vm_id.is_empty())
+                {
+                    return Err(conflict(format!(
+                        "session is marked open but bound to VM '{}'",
+                        session.vm_id.as_deref().unwrap_or_default()
+                    )));
+                }
+            }
+            "attached" => {
+                if !session
+                    .vm_id
+                    .as_deref()
+                    .is_some_and(|vm_id| !vm_id.is_empty())
+                {
+                    return Err(conflict(
+                        "session is marked attached without a bound VM".to_string(),
+                    ));
+                }
+            }
+            other => {
+                return Err(conflict(format!(
+                    "session attachment state '{other}' is not replayable"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn check_allowlist(&self, backend_class: &str) -> Result<(), ChvError> {
         if self.backend_allowlist.is_empty() {
             return Ok(());
@@ -1828,16 +2046,37 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         }
 
         let policy = Self::map_device_policy(req.policy);
-
-        // Idempotency: if already open with same volume+path, return existing
-        let precompute_path = if std::path::Path::new(&locator.locator).is_absolute() {
-            locator.locator.clone()
-        } else {
-            // We don't know runtime_dir here; backend handles resolution.
-            // For local backend idempotency we rely on the backend trait eventually.
-            // As a best-effort shortcut, skip pre-check for relative locators.
-            String::new()
+        let canonical_locator = match self.canonical_replay_locator(&locator) {
+            Ok(locator) => locator,
+            Err(e) => {
+                return Ok(Response::new(proto::OpenVolumeResponse {
+                    result: Some(e.to_proto_result()),
+                    volume_id: req.volume_id,
+                    attachment_handle: String::new(),
+                    export_kind: String::new(),
+                    export_path: String::new(),
+                }));
+            }
         };
+        let open_options_identity = Self::canonical_open_options(&locator.options);
+        let device_policy_identity = Self::canonical_device_policy(&policy);
+
+        // Idempotency: if already open with same volume+path, return existing.
+        // Every replay shortcut must prove the complete stored identity matches
+        // the request or fail closed with Conflict (never return a different
+        // open as if it were this request).
+        // NFS lease-bearing opens must always reach the backend so a changed
+        // witness epoch/owner is honored; they rely on the post-open lookup,
+        // which validates the same full identity after backend.open.
+        let lease_bearing_nfs = locator.backend_class == "nfs" && !req.standby;
+        let precompute_path =
+            if !lease_bearing_nfs && std::path::Path::new(&locator.locator).is_absolute() {
+                locator.locator.clone()
+            } else {
+                // Relative locators skip the path shortcut and use the post-open
+                // handle lookup, which validates the same identity fields below.
+                String::new()
+            };
         if !precompute_path.is_empty() {
             if let Some(s) = self
                 .sessions
@@ -1846,6 +2085,39 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
                 let explicit_handle_matches =
                     req.attachment_id.is_empty() || req.attachment_id == s.attachment_handle;
                 if explicit_handle_matches && !s.export_path.is_empty() {
+                    let expected_export_kind =
+                        match self.expected_replay_export_kind(&locator, &canonical_locator) {
+                            Ok(kind) => kind,
+                            Err(e) => {
+                                return Ok(Response::new(proto::OpenVolumeResponse {
+                                    result: Some(e.to_proto_result()),
+                                    volume_id: req.volume_id,
+                                    attachment_handle: String::new(),
+                                    export_kind: String::new(),
+                                    export_path: String::new(),
+                                }));
+                            }
+                        };
+                    if let Err(e) = self.validate_open_replay_identity(
+                        &s,
+                        &req.volume_id,
+                        &req.attachment_id,
+                        &locator,
+                        &canonical_locator,
+                        &open_options_identity,
+                        &device_policy_identity,
+                        &expected_export_kind,
+                        None,
+                        None,
+                    ) {
+                        return Ok(Response::new(proto::OpenVolumeResponse {
+                            result: Some(e.to_proto_result()),
+                            volume_id: req.volume_id,
+                            attachment_handle: String::new(),
+                            export_kind: String::new(),
+                            export_path: String::new(),
+                        }));
+                    }
                     // #946: this shortcut returns before `backend.open`, so
                     // repopulate the class registry here too.
                     self.note_hydrated_volume_class(&s.volume_id, &s.backend_class)
@@ -1864,6 +2136,39 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         if !req.attachment_id.is_empty() {
             if let Some(existing) = self.sessions.get(&req.volume_id, &req.attachment_id) {
                 if !existing.export_path.is_empty() {
+                    let expected_export_kind =
+                        match self.expected_replay_export_kind(&locator, &canonical_locator) {
+                            Ok(kind) => kind,
+                            Err(e) => {
+                                return Ok(Response::new(proto::OpenVolumeResponse {
+                                    result: Some(e.to_proto_result()),
+                                    volume_id: req.volume_id,
+                                    attachment_handle: String::new(),
+                                    export_kind: String::new(),
+                                    export_path: String::new(),
+                                }));
+                            }
+                        };
+                    if let Err(e) = self.validate_open_replay_identity(
+                        &existing,
+                        &req.volume_id,
+                        &req.attachment_id,
+                        &locator,
+                        &canonical_locator,
+                        &open_options_identity,
+                        &device_policy_identity,
+                        &expected_export_kind,
+                        None,
+                        None,
+                    ) {
+                        return Ok(Response::new(proto::OpenVolumeResponse {
+                            result: Some(e.to_proto_result()),
+                            volume_id: req.volume_id,
+                            attachment_handle: String::new(),
+                            export_kind: String::new(),
+                            export_path: String::new(),
+                        }));
+                    }
                     self.note_hydrated_volume_class(&existing.volume_id, &existing.backend_class)
                         .await;
                     return Ok(Response::new(proto::OpenVolumeResponse {
@@ -1925,6 +2230,28 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .get(&req.volume_id, &session_attachment_handle)
         {
             if !s.export_path.is_empty() {
+                if let Err(e) = self.validate_open_replay_identity(
+                    &s,
+                    &req.volume_id,
+                    &req.attachment_id,
+                    &locator,
+                    &canonical_locator,
+                    &open_options_identity,
+                    &device_policy_identity,
+                    &export.export_kind,
+                    Some(&export.export_path),
+                    Some(&export.attachment_handle),
+                ) {
+                    return Ok(Response::new(proto::OpenVolumeResponse {
+                        result: Some(e.to_proto_result()),
+                        volume_id: req.volume_id,
+                        attachment_handle: String::new(),
+                        export_kind: String::new(),
+                        export_path: String::new(),
+                    }));
+                }
+                self.note_hydrated_volume_class(&s.volume_id, &s.backend_class)
+                    .await;
                 return Ok(Response::new(proto::OpenVolumeResponse {
                     result: Some(Self::ok_result()),
                     volume_id: s.volume_id,
@@ -1986,6 +2313,9 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             export_path: export.export_path.clone(),
             runtime_status: "open".to_string(),
             backend_class: locator.backend_class.clone(),
+            backend_locator: canonical_locator.clone(),
+            open_options: open_options_identity.clone(),
+            device_policy: device_policy_identity.clone(),
         };
         self.sessions.upsert(session.clone());
         self.persist_upsert(&session).await;
@@ -2557,6 +2887,27 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             }));
         };
         let backend_handle = session.backend_handle().to_string();
+        // ADR-053 O2b review: refuse rebinding an already-bound session to a
+        // different VM before any backend mutation. Same-VM replay remains
+        // idempotent through the normal backend attach path.
+        if let Some(existing_vm) = session.vm_id.as_deref() {
+            if existing_vm != req.vm_id {
+                let e = ChvError::Conflict {
+                    resource: "volume attachment".to_string(),
+                    id: format!(
+                        "volume {} session '{}' is already attached to VM '{}'; refusing re-attach to VM '{}'",
+                        req.volume_id, req.attachment_handle, existing_vm, req.vm_id
+                    ),
+                };
+                return Ok(Response::new(proto::AttachVolumeToVmResponse {
+                    result: Some(e.to_proto_result()),
+                    volume_id: req.volume_id,
+                    vm_id: req.vm_id,
+                    export_kind: String::new(),
+                    export_path: String::new(),
+                }));
+            }
+        }
 
         let export = match self
             .backend
@@ -4925,6 +5276,31 @@ mod tests {
         (svc, store)
     }
 
+    fn stored_core_service_with_classes(
+        runtime_dir: &std::path::Path,
+        classes: &[&str],
+    ) -> (
+        StorageServiceImpl<LocalFileBackend>,
+        crate::store::SessionStore,
+    ) {
+        let db = runtime_dir.join("stord.db");
+        let backend = Arc::new(LocalFileBackend::new(runtime_dir.to_path_buf()));
+        let mut svc = StorageServiceImpl::new(
+            backend,
+            Arc::new(SessionTable::new()),
+            Arc::new(Metrics::new()),
+            runtime_dir.to_path_buf(),
+            classes.iter().map(|class| (*class).to_string()).collect(),
+            vec![runtime_dir.to_path_buf()],
+            vec![],
+            vec![],
+            None,
+        );
+        let store = crate::store::SessionStore::new(&db).unwrap();
+        svc.set_store(crate::store::SessionStore::new(&db).unwrap());
+        (svc, store)
+    }
+
     async fn call_delete_snapshot(
         svc: &StorageServiceImpl<LocalFileBackend>,
         request: proto::DeleteSnapshotRequest,
@@ -5345,6 +5721,10 @@ mod tests {
             export_path: carrier.to_string_lossy().to_string(),
             runtime_status: "open".to_string(),
             backend_class: "local".to_string(),
+
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         });
 
         let replay = call_delete_snapshot(&svc, request).await;
@@ -5755,6 +6135,10 @@ mod tests {
             export_path: carrier.to_string_lossy().to_string(),
             runtime_status: "open".to_string(),
             backend_class: "local".to_string(),
+
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         });
         let request =
             core_delete_snapshot_request("op-core-attached", "vol-core-attached", "snap1");
@@ -5827,6 +6211,10 @@ mod tests {
             export_path: carrier.to_string_lossy().to_string(),
             runtime_status: "open".to_string(),
             backend_class: "local".to_string(),
+
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         });
 
         let replay = call_delete_snapshot(
@@ -6027,6 +6415,10 @@ mod tests {
             export_path: carrier.to_string_lossy().to_string(),
             runtime_status: "open".to_string(),
             backend_class: "local".to_string(),
+
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         });
         let replay = call_restore_snapshot(&svc, request).await;
         let (status, code, summary) = result_fields(&replay);
@@ -6123,6 +6515,10 @@ mod tests {
             export_path: carrier.to_string_lossy().to_string(),
             runtime_status: "open".to_string(),
             backend_class: "local".to_string(),
+
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         });
         let attached = call_restore_snapshot(
             &svc,
@@ -6611,6 +7007,10 @@ mod tests {
             export_path: carrier.to_string_lossy().to_string(),
             runtime_status: "open".to_string(),
             backend_class: "local".to_string(),
+
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         });
 
         let result = call_restore_snapshot(
@@ -6885,6 +7285,10 @@ mod tests {
             export_path: img.to_string_lossy().to_string(),
             runtime_status: "open".to_string(),
             backend_class: "local".to_string(),
+
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         });
 
         let resp = proto::storage_service_server::StorageService::destroy_volume(
@@ -6980,7 +7384,13 @@ mod tests {
     #[derive(Default)]
     struct WitnessMockBackend {
         opens: AtomicUsize,
+        attach_calls: AtomicUsize,
         provision_calls: AtomicUsize,
+        /// Runtime root used to resolve relative locators exactly like the
+        /// real local backend does, so replay identity checks see a carrier
+        /// path consistent with the requested canonical locator.
+        runtime_dir: Option<std::path::PathBuf>,
+        opened_export_paths: std::sync::Mutex<std::collections::HashMap<String, String>>,
         /// When set, this mock advertises local provisioning and deliberately
         /// writes an exact-sized carrier before returning a typed failure.
         provision_failure_dir: Option<std::path::PathBuf>,
@@ -6993,8 +7403,23 @@ mod tests {
             self.opens.load(Ordering::SeqCst)
         }
 
+        fn attach_calls(&self) -> usize {
+            self.attach_calls.load(Ordering::SeqCst)
+        }
+
         fn provision_calls(&self) -> usize {
             self.provision_calls.load(Ordering::SeqCst)
+        }
+
+        fn export_path(&self, volume_id: &str, locator: &BackendLocator) -> String {
+            let path = std::path::Path::new(&locator.locator);
+            if path.is_absolute() {
+                return path.to_string_lossy().to_string();
+            }
+            match &self.runtime_dir {
+                Some(dir) => dir.join(path).to_string_lossy().to_string(),
+                None => format!("/mock/{volume_id}.img"),
+            }
         }
     }
 
@@ -7010,13 +7435,18 @@ mod tests {
         async fn open(
             &self,
             volume_id: &str,
-            _locator: &BackendLocator,
+            locator: &BackendLocator,
             _policy: &DevicePolicy,
         ) -> Result<chv_stord_backends::VolumeExport, ChvError> {
             self.opens.fetch_add(1, Ordering::SeqCst);
+            let export_path = self.export_path(volume_id, locator);
+            self.opened_export_paths
+                .lock()
+                .unwrap()
+                .insert(volume_id.to_string(), export_path.clone());
             Ok(chv_stord_backends::VolumeExport {
                 export_kind: "raw".to_string(),
-                export_path: format!("/mock/{volume_id}.img"),
+                export_path,
                 attachment_handle: format!("mock-{volume_id}"),
             })
         }
@@ -7027,11 +7457,23 @@ mod tests {
 
         async fn attach(
             &self,
-            _volume_id: &str,
-            _handle: &str,
+            volume_id: &str,
+            handle: &str,
             _vm_id: &str,
         ) -> Result<chv_stord_backends::VolumeExport, ChvError> {
-            panic!("not needed for witness handler tests")
+            self.attach_calls.fetch_add(1, Ordering::SeqCst);
+            let export_path = self
+                .opened_export_paths
+                .lock()
+                .unwrap()
+                .get(volume_id)
+                .cloned()
+                .unwrap_or_else(|| format!("/mock/{volume_id}.img"));
+            Ok(chv_stord_backends::VolumeExport {
+                export_kind: "raw".to_string(),
+                export_path,
+                attachment_handle: handle.to_string(),
+            })
         }
 
         async fn detach(
@@ -7663,6 +8105,10 @@ mod tests {
                 .into_owned(),
             runtime_status: "open".to_string(),
             backend_class: "local".to_string(),
+
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         });
         let resp = proto::storage_service_server::StorageService::create_volume(
             &svc,
@@ -7899,6 +8345,10 @@ mod tests {
             export_path: carrier.to_string_lossy().into_owned(),
             runtime_status: "open".to_string(),
             backend_class: "local".to_string(),
+
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         });
         std::fs::write(&carrier, vec![0u8; 4096]).unwrap();
         let resp = proto::storage_service_server::StorageService::create_volume(
@@ -8014,7 +8464,10 @@ mod tests {
         StorageServiceImpl<WitnessMockBackend>,
         Arc<WitnessMockBackend>,
     ) {
-        let backend = Arc::new(WitnessMockBackend::default());
+        let backend = Arc::new(WitnessMockBackend {
+            runtime_dir: Some(runtime_dir.to_path_buf()),
+            ..Default::default()
+        });
         let svc = StorageServiceImpl::new(
             backend.clone(),
             Arc::new(SessionTable::new()),
@@ -8130,7 +8583,10 @@ mod tests {
 
         assert_eq!(status, "OK", "open should succeed: {summary}");
         assert_eq!(backend.opens(), 1);
-        assert_eq!(response.export_path, "/mock/vol-1.img");
+        assert_eq!(
+            response.export_path,
+            dir.path().join("vol-1.img").to_string_lossy()
+        );
 
         let record = read_witness(dir.path());
         assert_eq!(record.volume_id, "vol-1");
@@ -8664,6 +9120,10 @@ mod tests {
             export_path: carrier.to_string_lossy().to_string(),
             runtime_status: "attached".to_string(),
             backend_class: "local".to_string(),
+
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         };
         let request =
             || core_online_resize_request("op-online-session", volume_id, handle, 4096, 8192);
@@ -8984,5 +9444,524 @@ mod tests {
             legacy_session.backend_handle(),
             legacy_session.attachment_handle
         );
+    }
+
+    /// ADR-053 O2b review P1-1: every explicit-id OpenVolume replay shortcut
+    /// must compare the full identity (class, canonical locator, options,
+    /// device policy, export kind, carrier/handle identity, attachment state)
+    /// for both relative and absolute locators and return typed Conflict
+    /// without mutating the existing session.
+    #[tokio::test]
+    async fn open_volume_explicit_replay_rejects_conflicting_identity_for_relative_and_absolute_locators(
+    ) {
+        #[derive(Clone, Copy, Debug)]
+        enum Mismatch {
+            BackendClass,
+            Locator,
+            OpenOptions,
+            DevicePolicy,
+            ExportKind,
+            CarrierIdentity,
+            AttachmentState,
+        }
+
+        for absolute in [false, true] {
+            for mismatch in [
+                Mismatch::BackendClass,
+                Mismatch::Locator,
+                Mismatch::OpenOptions,
+                Mismatch::DevicePolicy,
+                Mismatch::ExportKind,
+                Mismatch::CarrierIdentity,
+                Mismatch::AttachmentState,
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let (svc, _store) =
+                    stored_core_service_with_classes(dir.path(), &["local", "local-file"]);
+                let volume_id = "vol-explicit-replay";
+                let relative_locator = format!("{volume_id}.img");
+                let absolute_locator = dir
+                    .path()
+                    .join(&relative_locator)
+                    .to_string_lossy()
+                    .to_string();
+                let locator = if absolute {
+                    absolute_locator.clone()
+                } else {
+                    relative_locator.clone()
+                };
+                let attachment_id = "disk-explicit-replay";
+                let baseline_options = std::collections::HashMap::from([(
+                    "size_bytes".to_string(),
+                    "4096".to_string(),
+                )]);
+                let baseline_policy = proto::DevicePolicy {
+                    read_bps: 1024,
+                    ..Default::default()
+                };
+                let request = |backend_class: &str,
+                               locator: String,
+                               options: std::collections::HashMap<String, String>,
+                               policy: Option<proto::DevicePolicy>| {
+                    proto::OpenVolumeRequest {
+                        meta: Some(proto::Meta {
+                            operation_id: "op-explicit-replay".to_string(),
+                            request_unix_ms: 0,
+                        }),
+                        volume_id: volume_id.to_string(),
+                        backend: Some(proto::BackendLocator {
+                            backend_class: backend_class.to_string(),
+                            locator,
+                            options,
+                        }),
+                        policy,
+                        lease: None,
+                        standby: false,
+                        attachment_id: attachment_id.to_string(),
+                    }
+                };
+                let open = |request: proto::OpenVolumeRequest| {
+                    let svc = &svc;
+                    async move {
+                        proto::storage_service_server::StorageService::open_volume(
+                            svc,
+                            Request::new(request),
+                        )
+                        .await
+                        .unwrap()
+                        .into_inner()
+                    }
+                };
+
+                let opened = open(request(
+                    "local",
+                    locator.clone(),
+                    baseline_options.clone(),
+                    Some(baseline_policy.clone()),
+                ))
+                .await;
+                assert_eq!(
+                    opened.result.as_ref().unwrap().status,
+                    "OK",
+                    "baseline explicit open must succeed: {:?}",
+                    opened.result
+                );
+                assert_eq!(opened.attachment_handle, attachment_id);
+                let session = svc.sessions().list().pop().expect("session");
+                let carrier = dir.path().join(&relative_locator);
+
+                // The equivalent alternate locator spelling (relative vs
+                // absolute) must canonicalize to the same identity and replay
+                // idempotently.
+                let equivalent = if absolute {
+                    relative_locator.clone()
+                } else {
+                    absolute_locator.clone()
+                };
+                let replay = open(request(
+                    "local",
+                    equivalent,
+                    baseline_options.clone(),
+                    Some(baseline_policy.clone()),
+                ))
+                .await;
+                assert_eq!(
+                    replay.result.as_ref().unwrap().status,
+                    "OK",
+                    "{mismatch:?} ({absolute}): equivalent canonical locator must replay: {:?}",
+                    replay.result
+                );
+                assert_eq!(svc.sessions().list().len(), 1);
+
+                let mut conflicting = request(
+                    "local",
+                    locator.clone(),
+                    baseline_options.clone(),
+                    Some(baseline_policy.clone()),
+                );
+                match mismatch {
+                    Mismatch::BackendClass => {
+                        conflicting.backend.as_mut().unwrap().backend_class =
+                            "local-file".to_string();
+                    }
+                    Mismatch::Locator => {
+                        let other = if absolute {
+                            dir.path().join("other.img").to_string_lossy().to_string()
+                        } else {
+                            "other.img".to_string()
+                        };
+                        conflicting.backend.as_mut().unwrap().locator = other;
+                    }
+                    Mismatch::OpenOptions => {
+                        conflicting
+                            .backend
+                            .as_mut()
+                            .unwrap()
+                            .options
+                            .insert("size_bytes".to_string(), "8192".to_string());
+                    }
+                    Mismatch::DevicePolicy => {
+                        conflicting.policy = Some(proto::DevicePolicy {
+                            read_bps: 2048,
+                            ..Default::default()
+                        });
+                    }
+                    Mismatch::ExportKind => {
+                        let mut qcow = vec![0u8; 4096];
+                        qcow[..4].copy_from_slice(b"QFI\xfb");
+                        std::fs::write(&carrier, qcow).unwrap();
+                    }
+                    Mismatch::CarrierIdentity => {
+                        let mut tampered = session.clone();
+                        tampered.export_path = dir
+                            .path()
+                            .join("tampered.img")
+                            .to_string_lossy()
+                            .to_string();
+                        svc.sessions().upsert(tampered);
+                    }
+                    Mismatch::AttachmentState => {
+                        let mut tampered = session.clone();
+                        tampered.vm_id = Some("vm-tampered".to_string());
+                        tampered.runtime_status = "open".to_string();
+                        svc.sessions().upsert(tampered);
+                    }
+                }
+                let before = svc.sessions().list().pop().expect("before session");
+                let conflict = open(conflicting).await;
+                let result = conflict.result.as_ref().expect("result");
+                assert_eq!(
+                    result.status, "error",
+                    "{mismatch:?} ({absolute}): expected Conflict refusal: {result:?}"
+                );
+                assert_eq!(
+                    result.error_code,
+                    ErrorCode::CONFLICT,
+                    "{mismatch:?} ({absolute}): expected CONFLICT: {result:?}"
+                );
+                assert!(
+                    conflict.attachment_handle.is_empty(),
+                    "{mismatch:?} ({absolute}): conflict must not return a handle"
+                );
+                let sessions = svc.sessions().list();
+                assert_eq!(
+                    sessions.len(),
+                    1,
+                    "{mismatch:?} ({absolute}): conflict must not create/replace sessions"
+                );
+                let after = &sessions[0];
+                assert_eq!(
+                    (before.vm_id.as_deref(), before.runtime_status.as_str()),
+                    (after.vm_id.as_deref(), after.runtime_status.as_str()),
+                    "{mismatch:?} ({absolute}): conflict must not mutate attachment state"
+                );
+                assert_eq!(
+                    before.backend_locator, after.backend_locator,
+                    "{mismatch:?} ({absolute}): conflict must not mutate replay identity"
+                );
+                assert_eq!(
+                    before.export_path, after.export_path,
+                    "{mismatch:?} ({absolute}): conflict must not mutate carrier path"
+                );
+                assert_eq!(
+                    std::fs::metadata(&carrier).unwrap().len(),
+                    4096,
+                    "{mismatch:?} ({absolute}): conflict must not materialize/resize the carrier"
+                );
+            }
+        }
+    }
+
+    /// ADR-053 O2b review P1-1: the relative-locator post-open replay shortcut
+    /// validates the same full identity instead of returning any matching
+    /// handle, including canonical locator, options, policy, opened export
+    /// kind/path, carrier identity, and attachment state.
+    #[tokio::test]
+    async fn open_volume_post_open_replay_rejects_conflicting_identity() {
+        #[derive(Clone, Copy, Debug)]
+        enum Mismatch {
+            BackendClass,
+            Locator,
+            OpenOptions,
+            DevicePolicy,
+            ExportKind,
+            CarrierIdentity,
+            AttachmentState,
+        }
+
+        for mismatch in [
+            Mismatch::BackendClass,
+            Mismatch::Locator,
+            Mismatch::OpenOptions,
+            Mismatch::DevicePolicy,
+            Mismatch::ExportKind,
+            Mismatch::CarrierIdentity,
+            Mismatch::AttachmentState,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (svc, _store) =
+                stored_core_service_with_classes(dir.path(), &["local", "local-file"]);
+            let volume_id = "vol-post-open-replay";
+            let locator = format!("{volume_id}.img");
+            let baseline_options =
+                std::collections::HashMap::from([("size_bytes".to_string(), "4096".to_string())]);
+            let baseline_policy = proto::DevicePolicy {
+                read_bps: 1024,
+                ..Default::default()
+            };
+            let request =
+                |backend_class: &str,
+                 options: std::collections::HashMap<String, String>,
+                 policy: Option<proto::DevicePolicy>| proto::OpenVolumeRequest {
+                    meta: Some(proto::Meta {
+                        operation_id: "op-post-open-replay".to_string(),
+                        request_unix_ms: 0,
+                    }),
+                    volume_id: volume_id.to_string(),
+                    backend: Some(proto::BackendLocator {
+                        backend_class: backend_class.to_string(),
+                        locator: locator.clone(),
+                        options,
+                    }),
+                    policy,
+                    lease: None,
+                    standby: false,
+                    attachment_id: String::new(),
+                };
+            let open = |request: proto::OpenVolumeRequest| {
+                let svc = &svc;
+                async move {
+                    proto::storage_service_server::StorageService::open_volume(
+                        svc,
+                        Request::new(request),
+                    )
+                    .await
+                    .unwrap()
+                    .into_inner()
+                }
+            };
+
+            let opened = open(request(
+                "local",
+                baseline_options.clone(),
+                Some(baseline_policy.clone()),
+            ))
+            .await;
+            assert_eq!(
+                opened.result.as_ref().unwrap().status,
+                "OK",
+                "baseline post-open open must succeed: {:?}",
+                opened.result
+            );
+            let session = svc.sessions().list().pop().expect("session");
+            let carrier = dir.path().join(&locator);
+
+            // Exact replay of the relative-locator request must pass through
+            // backend.open and then the post-open shortcut idempotently.
+            let replay = open(request(
+                "local",
+                baseline_options.clone(),
+                Some(baseline_policy.clone()),
+            ))
+            .await;
+            assert_eq!(
+                replay.result.as_ref().unwrap().status,
+                "OK",
+                "{mismatch:?}: matching post-open replay must succeed: {:?}",
+                replay.result
+            );
+            assert_eq!(replay.attachment_handle, opened.attachment_handle);
+            assert_eq!(svc.sessions().list().len(), 1);
+
+            let mut conflicting = request(
+                "local",
+                baseline_options.clone(),
+                Some(baseline_policy.clone()),
+            );
+            match mismatch {
+                Mismatch::BackendClass => {
+                    conflicting.backend.as_mut().unwrap().backend_class = "local-file".to_string();
+                }
+                Mismatch::Locator => {
+                    let mut tampered = session.clone();
+                    tampered.backend_locator =
+                        crate::handlers::canonicalize_or_ancestor(&dir.path().join("other.img"))
+                            .unwrap()
+                            .to_string_lossy()
+                            .to_string();
+                    svc.sessions().upsert(tampered);
+                }
+                Mismatch::OpenOptions => {
+                    conflicting
+                        .backend
+                        .as_mut()
+                        .unwrap()
+                        .options
+                        .insert("size_bytes".to_string(), "8192".to_string());
+                }
+                Mismatch::DevicePolicy => {
+                    conflicting.policy = Some(proto::DevicePolicy {
+                        read_bps: 2048,
+                        ..Default::default()
+                    });
+                }
+                Mismatch::ExportKind => {
+                    let mut qcow = vec![0u8; 4096];
+                    qcow[..4].copy_from_slice(b"QFI\xfb");
+                    std::fs::write(&carrier, qcow).unwrap();
+                }
+                Mismatch::CarrierIdentity => {
+                    let mut tampered = session.clone();
+                    tampered.export_path = dir
+                        .path()
+                        .join("tampered.img")
+                        .to_string_lossy()
+                        .to_string();
+                    svc.sessions().upsert(tampered);
+                }
+                Mismatch::AttachmentState => {
+                    let mut tampered = session.clone();
+                    tampered.runtime_status = "detached".to_string();
+                    svc.sessions().upsert(tampered);
+                }
+            }
+            let before = svc.sessions().list().pop().expect("before session");
+            let conflict = open(conflicting).await;
+            let result = conflict.result.as_ref().expect("result");
+            assert_eq!(
+                result.status, "error",
+                "{mismatch:?}: expected Conflict refusal: {result:?}"
+            );
+            assert_eq!(
+                result.error_code,
+                ErrorCode::CONFLICT,
+                "{mismatch:?}: expected CONFLICT: {result:?}"
+            );
+            assert!(conflict.attachment_handle.is_empty());
+            let sessions = svc.sessions().list();
+            assert_eq!(sessions.len(), 1);
+            let after = &sessions[0];
+            assert_eq!(
+                (before.vm_id.as_deref(), before.runtime_status.as_str()),
+                (after.vm_id.as_deref(), after.runtime_status.as_str()),
+                "{mismatch:?}: conflict must not mutate attachment state"
+            );
+            assert_eq!(before.backend_locator, after.backend_locator);
+            assert_eq!(before.export_path, after.export_path);
+            assert_eq!(
+                std::fs::metadata(&carrier).unwrap().len(),
+                4096,
+                "{mismatch:?}: conflict must not materialize/resize the carrier"
+            );
+        }
+    }
+
+    /// ADR-053 O2b review P1-2: an already-bound session refuses a rebind to
+    /// a different VM with typed Conflict BEFORE calling backend.attach,
+    /// while same-VM replay stays idempotent.
+    #[tokio::test]
+    async fn attach_volume_to_vm_refuses_different_vm_rebind_before_backend_attach() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, backend) = make_witness_service(dir.path());
+        let volume_id = "vol-rebind-guard";
+        let opened = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(proto::OpenVolumeRequest {
+                meta: Some(proto::Meta {
+                    operation_id: "op-rebind-open".to_string(),
+                    request_unix_ms: 0,
+                }),
+                volume_id: volume_id.to_string(),
+                backend: Some(proto::BackendLocator {
+                    backend_class: "local".to_string(),
+                    locator: format!("{volume_id}.img"),
+                    options: Default::default(),
+                }),
+                policy: None,
+                lease: None,
+                standby: false,
+                attachment_id: "disk-rebind-guard".to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(opened.result.as_ref().unwrap().status, "OK");
+        let handle = opened.attachment_handle.clone();
+        assert_eq!(handle, "disk-rebind-guard");
+
+        let attach = |vm_id: String| {
+            let svc = &svc;
+            let handle = handle.clone();
+            async move {
+                proto::storage_service_server::StorageService::attach_volume_to_vm(
+                    svc,
+                    Request::new(proto::AttachVolumeToVmRequest {
+                        meta: Some(proto::Meta {
+                            operation_id: format!("op-rebind-attach-{vm_id}"),
+                            request_unix_ms: 0,
+                        }),
+                        volume_id: volume_id.to_string(),
+                        vm_id: vm_id.clone(),
+                        attachment_handle: handle,
+                    }),
+                )
+                .await
+                .unwrap()
+                .into_inner()
+            }
+        };
+
+        let first = attach("vm-first".to_string()).await;
+        assert_eq!(
+            first.result.as_ref().unwrap().status,
+            "OK",
+            "first attach must succeed: {:?}",
+            first.result
+        );
+        assert_eq!(backend.attach_calls(), 1);
+        let bound = svc.sessions().list().pop().expect("bound session");
+        assert_eq!(bound.vm_id.as_deref(), Some("vm-first"));
+        assert_eq!(bound.runtime_status, "attached");
+
+        // Different-VM rebind must fail closed before backend.attach and leave
+        // both the session and the backend untouched.
+        let refused = attach("vm-second".to_string()).await;
+        let result = refused.result.as_ref().expect("result");
+        assert_eq!(result.status, "error", "{result:?}");
+        assert_eq!(result.error_code, ErrorCode::CONFLICT, "{result:?}");
+        assert!(
+            result.human_summary.contains("vm-first") && result.human_summary.contains("vm-second"),
+            "refusal must name both VMs: {}",
+            result.human_summary
+        );
+        assert!(refused.export_path.is_empty());
+        assert_eq!(
+            backend.attach_calls(),
+            1,
+            "different-VM conflict must not call backend.attach"
+        );
+        let after_refusal = svc.sessions().list().pop().expect("session");
+        assert_eq!(
+            after_refusal.vm_id.as_deref(),
+            Some("vm-first"),
+            "conflict must not mutate session VM ownership"
+        );
+        assert_eq!(after_refusal.runtime_status, "attached");
+        assert_eq!(after_refusal.attachment_handle, handle);
+        assert_eq!(after_refusal.backend_handle, bound.backend_handle);
+
+        // Same-VM replay remains idempotent success.
+        let same = attach("vm-first".to_string()).await;
+        assert_eq!(
+            same.result.as_ref().unwrap().status,
+            "OK",
+            "same-VM attach replay must stay idempotent: {:?}",
+            same.result
+        );
+        assert_eq!(backend.attach_calls(), 2);
+        let after_same = svc.sessions().list().pop().expect("session");
+        assert_eq!(after_same.vm_id.as_deref(), Some("vm-first"));
+        assert_eq!(after_same.runtime_status, "attached");
     }
 }

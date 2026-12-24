@@ -1104,6 +1104,10 @@ async fn destination_capacity_rejection_is_synchronous_and_same_token_retry_succ
             .to_string(),
         runtime_status: "open".to_string(),
         backend_class: "local".to_string(),
+
+        backend_locator: String::new(),
+        open_options: String::new(),
+        device_policy: String::new(),
     });
 
     let token = migration_token("vol-cap", BLOCK);
@@ -1279,6 +1283,10 @@ async fn pause_signal_latches_for_senders_not_yet_at_their_gate() {
             .to_string(),
         runtime_status: "open".to_string(),
         backend_class: "local".to_string(),
+
+        backend_locator: String::new(),
+        open_options: String::new(),
+        device_policy: String::new(),
     });
 
     // Trigger through the REAL handler, pause-first.
@@ -1409,6 +1417,10 @@ async fn resume_after_completion_is_a_benign_noop() {
             .to_string(),
         runtime_status: "open".to_string(),
         backend_class: "local".to_string(),
+
+        backend_locator: String::new(),
+        open_options: String::new(),
+        device_policy: String::new(),
     });
 
     // Trigger through the REAL handler, pause-first, then latch an
@@ -1752,7 +1764,11 @@ async fn source_stord_kill_mid_transfer_fails_fast_and_destination_cleans_partia
                     .to_string(),
                 runtime_status: "open".to_string(),
                 backend_class: "local".to_string(),
-            });
+
+                backend_locator: String::new(),
+                open_options: String::new(),
+                device_policy: String::new(),
+});
             let resp =
                 chv_stord_api::chv_stord_api::storage_service_server::StorageService::trigger_disk_migration(
                     &svc,
@@ -2025,6 +2041,10 @@ async fn source_stord_kill_mid_transfer_fails_fast_and_destination_cleans_partia
             .to_string(),
         runtime_status: "open".to_string(),
         backend_class: "local".to_string(),
+
+        backend_locator: String::new(),
+        open_options: String::new(),
+        device_policy: String::new(),
     });
     let retry = chv_stord_api::chv_stord_api::storage_service_server::StorageService::trigger_disk_migration(
         &second,

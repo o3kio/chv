@@ -107,6 +107,9 @@ impl SessionStore {
                 runtime_status TEXT NOT NULL,
                 backend_class TEXT NOT NULL DEFAULT 'local',
                 backend_handle TEXT NOT NULL DEFAULT '',
+                backend_locator TEXT NOT NULL DEFAULT '',
+                open_options TEXT NOT NULL DEFAULT '',
+                device_policy TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (volume_id, attachment_handle)
             )",
             [],
@@ -309,30 +312,46 @@ impl SessionStore {
         // ADR-053 O2b: explicit session attachment identity may differ from
         // the backend-internal handle. Existing/new rows default to empty,
         // which the Session helper treats as "same as attachment_handle".
-        let alter_backend_handle = conn
-            .execute(
+        // The replay identity fields are additive for O2b review: legacy rows
+        // default to empty and fail replay comparison closed.
+        for (column, ddl) in [
+            (
+                "backend_handle",
                 "ALTER TABLE sessions ADD COLUMN backend_handle TEXT NOT NULL DEFAULT ''",
-                [],
-            )
-            .err();
-        let has_backend_handle = conn
-            .prepare("PRAGMA table_info(sessions)")
-            .and_then(|mut stmt| {
-                let names = stmt
-                    .query_map([], |row| row.get::<_, String>(1))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(names.iter().any(|name| name == "backend_handle"))
-            })
-            .map_err(|e| ChvError::Internal {
-                reason: format!("sqlite schema introspection failed: {}", e),
-            })?;
-        if !has_backend_handle {
-            let detail = alter_backend_handle
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "column still absent after ALTER".to_string());
-            return Err(ChvError::Internal {
-                reason: format!("sqlite schema upgrade failed: {detail}"),
-            });
+            ),
+            (
+                "backend_locator",
+                "ALTER TABLE sessions ADD COLUMN backend_locator TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "open_options",
+                "ALTER TABLE sessions ADD COLUMN open_options TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "device_policy",
+                "ALTER TABLE sessions ADD COLUMN device_policy TEXT NOT NULL DEFAULT ''",
+            ),
+        ] {
+            let alter_error = conn.execute(ddl, []).err();
+            let has_column = conn
+                .prepare("PRAGMA table_info(sessions)")
+                .and_then(|mut stmt| {
+                    let names = stmt
+                        .query_map([], |row| row.get::<_, String>(1))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(names.iter().any(|name| name == column))
+                })
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite schema introspection failed: {}", e),
+                })?;
+            if !has_column {
+                let detail = alter_error
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "column still absent after ALTER".to_string());
+                return Err(ChvError::Internal {
+                    reason: format!("sqlite schema upgrade failed: {detail}"),
+                });
+            }
         }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -345,15 +364,18 @@ impl SessionStore {
         tokio::task::spawn_blocking(move || {
             let conn = conn.blocking_lock();
             conn.execute(
-                "INSERT INTO sessions (volume_id, attachment_handle, vm_id, export_kind, export_path, runtime_status, backend_class, backend_handle)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                "INSERT INTO sessions (volume_id, attachment_handle, vm_id, export_kind, export_path, runtime_status, backend_class, backend_handle, backend_locator, open_options, device_policy)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT(volume_id, attachment_handle) DO UPDATE SET
                    vm_id = excluded.vm_id,
                    export_kind = excluded.export_kind,
                    export_path = excluded.export_path,
                    runtime_status = excluded.runtime_status,
                    backend_class = excluded.backend_class,
-                   backend_handle = excluded.backend_handle",
+                   backend_handle = excluded.backend_handle,
+                   backend_locator = excluded.backend_locator,
+                   open_options = excluded.open_options,
+                   device_policy = excluded.device_policy",
                 params![
                     session.volume_id,
                     session.attachment_handle,
@@ -363,6 +385,9 @@ impl SessionStore {
                     session.runtime_status,
                     session.backend_class,
                     session.backend_handle,
+                    session.backend_locator,
+                    session.open_options,
+                    session.device_policy,
                 ],
             ).map_err(|e| ChvError::Internal { reason: format!("sqlite upsert failed: {}", e) })?;
             Ok(())
@@ -399,7 +424,7 @@ impl SessionStore {
         tokio::task::spawn_blocking(move || {
             let conn = conn.blocking_lock();
             let mut stmt = conn.prepare(
-                "SELECT volume_id, attachment_handle, vm_id, export_kind, export_path, runtime_status, backend_class, backend_handle FROM sessions"
+                "SELECT volume_id, attachment_handle, vm_id, export_kind, export_path, runtime_status, backend_class, backend_handle, backend_locator, open_options, device_policy FROM sessions"
             ).map_err(|e| ChvError::Internal { reason: format!("sqlite prepare failed: {}", e) })?;
             let rows = stmt
                 .query_map([], |row| {
@@ -422,6 +447,9 @@ impl SessionStore {
                         } else {
                             backend_class
                         },
+                        backend_locator: row.get(8)?,
+                        open_options: row.get(9)?,
+                        device_policy: row.get(10)?,
                     })
                 })
                 .map_err(|e| ChvError::Internal {
@@ -1380,6 +1408,9 @@ mod tests {
             export_path: "/dev/null".to_string(),
             runtime_status: "open".to_string(),
             backend_class: "local".to_string(),
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         }
     }
 

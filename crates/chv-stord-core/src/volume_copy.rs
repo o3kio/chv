@@ -563,6 +563,11 @@ pub(crate) async fn start_copy<B: StorageBackend>(
         export_path: source.export_path.clone(),
         runtime_status: "copying".to_string(),
         backend_class: request.source.backend_class.clone(),
+        // Copy sessions are never replayed as an ordinary OpenVolume; the
+        // identity columns stay empty and fail closed if ever compared.
+        backend_locator: String::new(),
+        open_options: String::new(),
+        device_policy: String::new(),
     });
 
     info!(
@@ -1718,6 +1723,10 @@ mod tests {
             export_path: source.to_string_lossy().to_string(),
             runtime_status: "copying".to_string(),
             backend_class: "local".to_string(),
+
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         });
         svc.sessions().upsert(Session {
             backend_handle: String::new(),
@@ -1729,6 +1738,10 @@ mod tests {
             export_path: source.to_string_lossy().to_string(),
             runtime_status: "open".to_string(),
             backend_class: "local".to_string(),
+
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         });
 
         let response = call_copy(
@@ -1762,6 +1775,10 @@ mod tests {
             export_path: source.to_string_lossy().to_string(),
             runtime_status: "open".to_string(),
             backend_class: "local".to_string(),
+
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         });
         svc.sessions().upsert(Session {
             backend_handle: String::new(),
@@ -1773,6 +1790,10 @@ mod tests {
             export_path: source.to_string_lossy().to_string(),
             runtime_status: "copying".to_string(),
             backend_class: "local".to_string(),
+
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         });
 
         let response = StorageService::open_volume(
@@ -2056,6 +2077,10 @@ mod tests {
             export_path: source.to_string_lossy().into_owned(),
             runtime_status: "copying".to_string(),
             backend_class: "local".to_string(),
+
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         });
 
         let task = Arc::new(VolumeCopyTask::new(
@@ -2463,6 +2488,10 @@ mod tests {
             export_path: attached.to_string_lossy().into_owned(),
             runtime_status: "open".to_string(),
             backend_class: "local".to_string(),
+
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         });
 
         let replay = call_copy(&svc, request).await;
@@ -2507,6 +2536,10 @@ mod tests {
             export_path: temp.to_string_lossy().into_owned(),
             runtime_status: "copying".to_string(),
             backend_class: "local".to_string(),
+
+            backend_locator: String::new(),
+            open_options: String::new(),
+            device_policy: String::new(),
         });
 
         let locator = common_nfs_locator(&mount, &temp);
