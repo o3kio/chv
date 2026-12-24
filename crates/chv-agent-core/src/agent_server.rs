@@ -3878,13 +3878,20 @@ fn stord_session_already_gone(error: &ChvError) -> bool {
 /// hardcoding `ok`, or the control plane ends the operation `Succeeded` while
 /// the copy never happened. The non-ok status is the agent-ack contract's
 /// [`chv_common::ACK_STATUS_FAILED`]; `"error"` is the generic `ChvError`
-/// status and is not part of that vocabulary. `BackendUnavailable` and
-/// `Internal` return `None` and keep today's gRPC status: they are
-/// transport/RPC failures where retrying on the dispatch curve is right and
-/// there is no trustworthy typed refusal to report. Since #981 the only
-/// retryable stord in-band codes (`BACKEND_UNAVAILABLE`/`IO_ERROR`) map to
-/// `BackendUnavailable`; every other unknown in-band code is a terminal
-/// `InvalidArgument` here, not a retry-transport error.
+/// status and is not part of that vocabulary. `BackendUnavailable`,
+/// `OutcomeUnknown`, and `Internal` return `None` and keep a gRPC status:
+/// they are transport/RPC failures or post-side-effect ambiguity where
+/// retrying on the dispatch curve is right and there is no trustworthy typed
+/// refusal to report. Since #981 the only retryable stord in-band codes
+/// (`BACKEND_UNAVAILABLE`/`IO_ERROR`) map to `BackendUnavailable`. The
+/// post-side-effect ambiguous class `OUTCOME_UNKNOWN` maps to
+/// `ChvError::OutcomeUnknown` (current stord emits it for an online resize
+/// Core path that consumes it as `RuntimeFailure::Ambiguous`/
+/// InspectRequired); if shared wrappers such as snapshot/clone receive it
+/// through `map_prepare_result`, returning `None` keeps ambiguity
+/// non-terminal instead of recording a terminal caller refusal. Every other
+/// unknown in-band code maps to a terminal `InvalidArgument` here, not a
+/// retry-transport error.
 fn typed_refusal_meta(
     operation_id: &str,
     observed_generation: String,
@@ -3892,7 +3899,9 @@ fn typed_refusal_meta(
 ) -> Option<proto::ResultMeta> {
     if matches!(
         error,
-        ChvError::BackendUnavailable { .. } | ChvError::Internal { .. }
+        ChvError::BackendUnavailable { .. }
+            | ChvError::OutcomeUnknown { .. }
+            | ChvError::Internal { .. }
     ) {
         return None;
     }
@@ -15599,6 +15608,59 @@ mod tests {
         );
     }
 
+    /// ADR-053 O2a: a post-side-effect `OUTCOME_UNKNOWN` on a shared legacy
+    /// copy wrapper is ambiguous, not a terminal refusal. The handler keeps a
+    /// gRPC status, drops its replay guard so a retry can start, and the
+    /// retry succeeds once stord answers normally (no cached terminal ack).
+    #[tokio::test]
+    async fn legacy_snapshot_outcome_unknown_stays_non_terminal_and_retryable() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+        *opens.prepare_snapshot_refusal.lock().unwrap() = Some((
+            chv_errors::ErrorCode::OUTCOME_UNKNOWN.to_string(),
+            "carrier grew before claim commit".to_string(),
+        ));
+
+        let error = proto::lifecycle_service_server::LifecycleService::snapshot_volume(
+            &server,
+            copy_request(snapshot_request(), true),
+        )
+        .await
+        .expect_err("ambiguous OUTCOME_UNKNOWN must not become a terminal ack");
+        assert_eq!(error.code(), tonic::Code::Internal);
+        assert!(
+            error.message().contains("OUTCOME_UNKNOWN"),
+            "the gRPC status must preserve the ambiguous stord cause: {}",
+            error.message()
+        );
+        assert_eq!(
+            server.legacy_copy_replay.live_len(),
+            0,
+            "the ambiguous attempt must release its live guard for retry"
+        );
+        assert_eq!(
+            server.legacy_copy_replay.completed_len(),
+            0,
+            "ambiguity must not be cached as a terminal refusal"
+        );
+        assert_eq!(snapshot_calls(&opens), 1);
+
+        let retry = proto::lifecycle_service_server::LifecycleService::snapshot_volume(
+            &server,
+            copy_request(snapshot_request(), true),
+        )
+        .await
+        .expect("the retry after ambiguity must be an ack")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(retry.status, chv_common::ACK_STATUS_OK);
+        assert_eq!(
+            snapshot_calls(&opens),
+            2,
+            "the retry must reach stord instead of replaying a terminal refusal"
+        );
+    }
+
     /// #980: the legacy restore/delete handlers must not ack `ok` when stord
     /// refused in-band (same defect class #978 fixed for snapshot/clone). The
     /// mock answers RPC-OK with a typed refusal, so this pins the handler's
@@ -15712,6 +15774,18 @@ mod tests {
         assert!(
             typed_refusal_meta("op-1", "7".to_string(), &transport).is_none(),
             "a transport failure must stay a gRPC status"
+        );
+
+        // OUTCOME_UNKNOWN is post-side-effect ambiguity, not a terminal
+        // caller refusal: keep it a gRPC status so the dispatch remains
+        // non-terminal instead of acking Failed with a definitive code.
+        let ambiguous = ChvError::OutcomeUnknown {
+            operation: "stord prepare_snapshot".to_string(),
+            reason: "side effects may have been applied".to_string(),
+        };
+        assert!(
+            typed_refusal_meta("op-1", "7".to_string(), &ambiguous).is_none(),
+            "post-side-effect ambiguity must not become a terminal ack"
         );
 
         // #981: an unmapped stord code is mapped to a typed InvalidArgument

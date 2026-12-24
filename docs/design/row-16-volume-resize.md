@@ -8,7 +8,9 @@ qualification; O2a online default-off/unqualified**; non-local classes (`lvm`,
 `ceph`, `iscsi`, `nfs`), qcow2/unknown images, and default
 online/running/paused/transitioning/unobserved attached volumes remain refused
 on core-managed nodes and legacy-only. No all-class, online, or all-case
-retirement claim is made. `chvctl vm disk resize` remains deferred to C1b.
+retirement claim is made. The merged C1b stopped/offline-only
+`chvctl vm disk resize` CLI exists for the B3 path but sends no online intent
+and exposes no online resize capability; online remains default-off/unqualified.
 [ADR-053](../specs/adr/053-online-volume-and-network-attachment.md) also
 defines the online extension (explicit online intent, matching active-session
 safety, storage-then-device ordering, capability token `online-volume-resize`
@@ -286,8 +288,9 @@ additive:
   refusal, and CP/BFF gate/admission/ingress refusal/no-journal/no-fallback/
   partial non-terminal behavior.
 
-Implementation, nested-KVM qualification, token enablement, and UI/CLI
-updates remain scoped to ADR-053 Phases O3–O4. Row 16 remains **Open — local
+Nested-KVM qualification, token enablement, and online UI/CLI updates remain
+scoped to ADR-053 Phases O3–O4; the merged C1b stopped/offline-only CLI is not
+an online control. Row 16 remains **Open — local
 raw detached and offline-attached growth-only qualification; O2a online
 default-off/unqualified**.
 
@@ -318,7 +321,9 @@ qcow2/unknown images, online/running/paused/transitioning/unobserved attached
 volumes in production (O2a online remains default-off and unqualified), disk
 hot-plug, guest filesystem growth automation, live-KVM qualification, and
 UI/CLI online controls remain unsupported/legacy-only or design-only per
-ADR-053; `chvctl vm disk resize` remains deferred to C1b. Row 16 stays **Open —
+ADR-053; the merged C1b stopped/offline-only `chvctl vm disk resize` CLI
+exists but exposes no online intent or capability, so online remains
+default-off/unqualified. Row 16 stays **Open —
 local raw detached and offline-attached growth-only qualification; O2a online
 default-off/unqualified** until classes/cases are implemented/qualified or
 explicitly dispositioned and the legacy handler is removed.

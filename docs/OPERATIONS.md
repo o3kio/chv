@@ -904,8 +904,16 @@ agent's snapshot/clone/restore/delete seam classifies that code as follows:
   gRPC status and the control plane observes/re-dispatches under the normal
   bounded retry policy. `IO_ERROR` covers transient LVM/Ceph spawn/read/write
   failures and must not be terminalised.
-- **Terminal:** every other code is a deterministic caller refusal, acked
-  in-band `Failed` with its own typed code — `SNAPSHOT_UNSUPPORTED_BACKEND`,
+- **Ambiguous (non-terminal):** `OUTCOME_UNKNOWN` is the explicit
+  post-side-effect ambiguous class (for example an online resize whose
+  storage carrier grew before its claim commit failed). It maps to
+  `ChvError::OutcomeUnknown`; the current stord online-resize Core path
+  consumes it as `RuntimeFailure::Ambiguous`/InspectRequired, and if shared
+  legacy copy wrappers receive it they keep it a gRPC status rather than a
+  terminal ack. It is not a deterministic caller refusal and must not be
+  terminalised or cached as one.
+- **Terminal:** every other known code is a deterministic caller refusal,
+  acked in-band `Failed` with its own typed code — `SNAPSHOT_UNSUPPORTED_BACKEND`,
   `SNAPSHOT_IN_USE`, `CLONE_CAPACITY`/`RESOURCE_EXHAUSTED`, `NOT_FOUND`, or
   `INVALID_ARGUMENT` — so the operation row ends terminal on that dispatch
   (`retry_count` unchanged). An unrecognised code joins them as
@@ -1568,8 +1576,10 @@ additionally requires the owning node's exact durable
 `ServiceVersions.feature_capabilities` report to contain that token (persisted
 by additive CP migration `0107_node_feature_capabilities.sql`); absent, empty,
 malformed, stale, or mismatched reports fail closed `FEATURE_UNAVAILABLE` before
-journaling, no UI/CLI online control exists, and no live-KVM qualification is
-claimed. Default Core resize still refuses active
+journaling, no online UI/CLI control exists (the merged C1b stopped/offline-only
+`chvctl vm disk resize` and `chvctl vm nic ...` commands send no online intent
+and expose no online capability), and no live-KVM qualification is claimed.
+Default Core resize still refuses active
 sessions and never calls `/vm.resize-disk`; when the internal gate is enabled
 it grows storage first and calls `adapter.resize_disk` with the exact disk
 id/size, surfacing partial/ambiguous outcomes for inspection without stopping/

@@ -1880,6 +1880,9 @@ mod tests {
         restore_snapshot_calls: Arc<StdMutex<Vec<stord_proto::RestoreSnapshotRequest>>>,
         create_calls: Arc<StdMutex<Vec<stord_proto::CreateVolumeRequest>>>,
         create_response: Arc<StdMutex<Option<stord_proto::CreateVolumeResponse>>>,
+        resize_calls: Arc<StdMutex<Vec<stord_proto::ResizeVolumeRequest>>>,
+        resize_response: Arc<StdMutex<Option<stord_proto::Result>>>,
+        pending_online_resize_claims: Arc<StdMutex<Vec<String>>>,
         open_error: Arc<StdMutex<Option<String>>>,
     }
 
@@ -2051,8 +2054,24 @@ mod tests {
         }
         async fn resize_volume(
             &self,
-            _req: Request<stord_proto::ResizeVolumeRequest>,
+            req: Request<stord_proto::ResizeVolumeRequest>,
         ) -> Result<Response<stord_proto::Result>, Status> {
+            let inner = req.into_inner();
+            self.resize_calls.lock().unwrap().push(inner.clone());
+            if let Some(response) = self.resize_response.lock().unwrap().clone() {
+                if inner.online && response.error_code == chv_errors::ErrorCode::OUTCOME_UNKNOWN {
+                    let operation_id = inner
+                        .meta
+                        .as_ref()
+                        .map(|meta| meta.operation_id.clone())
+                        .unwrap_or_default();
+                    self.pending_online_resize_claims
+                        .lock()
+                        .unwrap()
+                        .push(operation_id);
+                }
+                return Ok(Response::new(response));
+            }
             Err(Status::unimplemented(""))
         }
         async fn prepare_snapshot(
@@ -4242,5 +4261,357 @@ mod tests {
             }
             other => panic!("validated resize must reach stord: {other:?}"),
         }
+    }
+
+    struct OnlineResizeUnknownEvidence;
+
+    #[async_trait::async_trait]
+    impl chv_agent_runtime_ch::core_runtime::VolumeInUseOracle for OnlineResizeUnknownEvidence {
+        async fn running_attachment(&self, _volume_id: &str) -> Option<String> {
+            None
+        }
+
+        async fn any_attachment(&self, _volume_id: &str) -> Option<String> {
+            Some("<fail-closed-any-attachment>".to_string())
+        }
+
+        async fn resize_online_attachment(
+            &self,
+            volume_id: &str,
+            attachment_id: &str,
+        ) -> chv_agent_runtime_ch::core_runtime::ResizeAttachmentEvidence {
+            if volume_id == "vol-online-outcome-unknown"
+                && attachment_id == "disk-online-outcome-unknown"
+            {
+                chv_agent_runtime_ch::core_runtime::ResizeAttachmentEvidence::OnlineAttached {
+                    vm_id: "vm-online-outcome-unknown".to_string(),
+                    attachment_id: attachment_id.to_string(),
+                    desired_power_state: Some("Running".to_string()),
+                    observed_power_state: Some("Running".to_string()),
+                }
+            } else {
+                chv_agent_runtime_ch::core_runtime::ResizeAttachmentEvidence::Refused {
+                    reason: "unexpected online resize evidence request".to_string(),
+                }
+            }
+        }
+    }
+
+    struct FixedOnlineResizeGeneration;
+
+    #[async_trait::async_trait]
+    impl chv_agent_runtime_ch::core_runtime::VolumeGenerationOracle for FixedOnlineResizeGeneration {
+        async fn observed_generation(&self, volume_id: &str) -> Option<u64> {
+            (volume_id == "vol-online-outcome-unknown").then_some(3)
+        }
+    }
+
+    fn online_resize_vm_definition(vm_id: &str) -> cellhv_core_types::VmDefinition {
+        cellhv_core_types::VmDefinition {
+            id: cellhv_core_types::VmId::new(vm_id).unwrap(),
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
+            name: format!("{vm_id}-guest"),
+            boot: cellhv_core_types::BootSpec::new("/kernel").unwrap(),
+            compute: cellhv_core_types::ComputeSpec::new(2, 1024).unwrap(),
+            storage: Vec::new(),
+            networks: Vec::new(),
+            requested_power_state: cellhv_core_types::RequestedPowerState::Stopped,
+            observed_power_state: cellhv_core_types::ObservedPowerState::Unknown,
+            resource_version: cellhv_core_types::ResourceVersion::ONE,
+            cloud_init_userdata: None,
+            hypervisor_tuning: None,
+            vsock: None,
+        }
+    }
+
+    /// ADR-053 O2a finding B: stord's proto `OUTCOME_UNKNOWN` for an online
+    /// resize post-growth commit failure must survive the real
+    /// `AgentResourceController -> StordClient::resize_volume_scoped ->
+    /// map_prepare_result` boundary as `ChvError::OutcomeUnknown`, so the Core
+    /// runtime returns `RuntimeFailure::Ambiguous` and retains the durable
+    /// operation/claim for inspection instead of terminalising as
+    /// `INVALID_REQUEST`.
+    #[tokio::test]
+    async fn online_resize_stord_outcome_unknown_is_ambiguous_and_retains_claim() {
+        use cellhv_core_executor::{CoreVmRuntime, RuntimeFailure};
+        use cellhv_core_operations::{
+            Acceptance, AttemptToken, AuthorityActor, ClaimResult, MutationCommand,
+            OperationService, RestartDisposition, SubmitMutation,
+        };
+        use cellhv_core_types::{
+            HostId, HostIdentity, IdempotencyKey, ObservedPowerState, OperationId,
+            OperationRequestMetadata, OperationStatus, ResourceVersion, StorageAttachmentRef, VmId,
+            VolumeId,
+        };
+        use chv_agent_runtime_ch::core_runtime::CloudHypervisorCoreRuntime;
+        use chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter;
+        use std::os::unix::fs::PermissionsExt;
+
+        const VOLUME_ID: &str = "vol-online-outcome-unknown";
+        const VM_ID: &str = "vm-online-outcome-unknown";
+        const ATTACHMENT_ID: &str = "disk-online-outcome-unknown";
+        const OP_ID: &str = "op-online-stord-outcome-unknown";
+
+        let dir = tempfile::tempdir().unwrap();
+        let sink = RecordingStord::default();
+        let resize_calls = sink.resize_calls.clone();
+        let pending_claims = sink.pending_online_resize_claims.clone();
+        let stord_events = sink.events.clone();
+        let destroy_calls = sink.destroy_calls.clone();
+        *sink.resize_response.lock().unwrap() = Some(stord_proto::Result {
+            status: "error".to_string(),
+            error_code: chv_errors::ErrorCode::OUTCOME_UNKNOWN.to_string(),
+            human_summary: format!(
+                "outcome unknown for resize volume operation {OP_ID}: storage carrier resize was applied but recording the committed mutation claim failed"
+            ),
+        });
+        let socket = spawn_recording_stord(&dir, sink).await;
+
+        let core_dir = dir.path().join("core");
+        std::fs::create_dir_all(&core_dir).unwrap();
+        std::fs::set_permissions(&core_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let host = HostIdentity {
+            id: HostId::new("node-online-resize-outcome-unknown").unwrap(),
+            resource_version: ResourceVersion::ONE,
+        };
+        let mut service =
+            OperationService::create_new(&core_dir.join("core.db"), &host).expect("core service");
+        let vm_id = VmId::new(VM_ID).unwrap();
+        let submission =
+            |command, operation: &str, key: &str, expected_vm_version| SubmitMutation {
+                operation_id: OperationId::new(operation).unwrap(),
+                idempotency_scope: "online-resize-outcome-unknown-tests".to_string(),
+                idempotency_key: IdempotencyKey::new(key).unwrap(),
+                expected_vm_version,
+                metadata: OperationRequestMetadata {
+                    requested_by: "test-requester".to_string(),
+                    external_operation_id: format!("external-{operation}"),
+                    request_unix_ms: 1_700_000_000_000,
+                    legacy_generation: None,
+                },
+                command,
+            };
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: online_resize_vm_definition(VM_ID),
+                },
+                "seed-create-online-outcome-unknown-vm",
+                "seed-create-online-outcome-unknown-vm-key",
+                Some(ResourceVersion::ONE),
+            ))
+            .expect("create VM");
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Stopped)
+            .expect("observed stopped");
+        let version_now = service.vm(&vm_id).unwrap().resource_version;
+        service
+            .submit(submission(
+                MutationCommand::AttachVolume {
+                    vm_id: vm_id.clone(),
+                    attachment: StorageAttachmentRef {
+                        attachment_id: ATTACHMENT_ID.to_string(),
+                        storage_ref: VOLUME_ID.to_string(),
+                        read_only: false,
+                        size_bytes: None,
+                        seed_from: None,
+                        backend_class: None,
+                        nfs_mount_path: None,
+                        nfs_fsid: None,
+                        image_type: None,
+                        migratable: None,
+                        direct: None,
+                        locator: None,
+                    },
+                },
+                "seed-attach-online-outcome-unknown-volume",
+                "seed-attach-online-outcome-unknown-volume-key",
+                Some(version_now),
+            ))
+            .expect("attach volume");
+        let after_attach = service.vm(&vm_id).unwrap().resource_version;
+        service
+            .submit(submission(
+                MutationCommand::StartVm {
+                    vm_id: vm_id.clone(),
+                },
+                "seed-start-online-outcome-unknown-vm",
+                "seed-start-online-outcome-unknown-vm-key",
+                Some(after_attach),
+            ))
+            .expect("start VM");
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Running)
+            .expect("observed running");
+        let (authority, join) = AuthorityActor::spawn(service, 16).expect("authority actor");
+
+        let runtime_dir = dir.path().join("runtime");
+        let adapter =
+            Arc::new(MockCloudHypervisorAdapter::default().with_runtime_dir(runtime_dir.clone()));
+        adapter.seed_vm(VM_ID, "Running");
+        let controller: Arc<dyn HostResourceController> = Arc::new(AgentResourceController::new(
+            socket,
+            dir.path().join("nwd.sock"),
+        ));
+        let runtime = CloudHypervisorCoreRuntime::new(adapter.clone(), controller, runtime_dir)
+            .with_volume_in_use(Arc::new(OnlineResizeUnknownEvidence))
+            .with_volume_generation(Arc::new(FixedOnlineResizeGeneration));
+        runtime.bind_migration_authority(authority.clone()).await;
+
+        let operation_id = OperationId::new(OP_ID).unwrap();
+        let accepted = authority
+            .submit(submission(
+                MutationCommand::ResizeVolume {
+                    volume_id: VolumeId::new(VOLUME_ID).unwrap(),
+                    source_generation: ResourceVersion::new(3).unwrap(),
+                    expected_generation: ResourceVersion::new(3).unwrap(),
+                    backend_class: "local".to_string(),
+                    size_bytes: 8192,
+                    current_size_bytes: 4096,
+                    image_type: Some("raw".to_string()),
+                    migratable: Some(true),
+                    nfs_mount_path: None,
+                    nfs_fsid: None,
+                    owner_id: "u-operator".to_string(),
+                    volume_kind: "data".to_string(),
+                    attached_vm_id: Some(vm_id),
+                    online: true,
+                    attachment_id: Some(ATTACHMENT_ID.to_string()),
+                },
+                OP_ID,
+                "online-stord-outcome-unknown-key",
+                None,
+            ))
+            .await
+            .expect("online resize accepted");
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(accepted.operation.id, operation_id);
+        let token = AttemptToken::new("attempt-online-stord-outcome-unknown").unwrap();
+        let entry = match authority
+            .execution_handle()
+            .claim_attempt(operation_id.clone(), token)
+            .await
+            .expect("claim online resize")
+        {
+            ClaimResult::Acquired(entry) => entry,
+            ClaimResult::Replay(_) => panic!("fresh online resize must be acquired, not replayed"),
+            ClaimResult::Refused(_) => panic!("fresh online resize must not be claim-refused"),
+        };
+
+        let result = runtime.execute(entry).await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::Ambiguous)),
+            "stord OUTCOME_UNKNOWN must surface as ambiguous/InspectRequired, got {result:?}"
+        );
+
+        let calls = resize_calls.lock().unwrap().clone();
+        assert_eq!(
+            calls.len(),
+            1,
+            "ambiguous storage outcome must call stord exactly once (no blind resend)"
+        );
+        let stord = &calls[0];
+        assert!(stord.online);
+        assert_eq!(stord.volume_id, VOLUME_ID);
+        assert_eq!(stord.expected_old_size_bytes, 4096);
+        assert_eq!(stord.new_size_bytes, 8192);
+        assert_eq!(stord.expected_generation, 3);
+        assert_eq!(stord.attached_vm_id, VM_ID);
+        assert_eq!(stord.attachment_id, ATTACHMENT_ID);
+        assert_eq!(
+            stord.meta.as_ref().map(|meta| meta.operation_id.as_str()),
+            Some(OP_ID)
+        );
+        assert_eq!(
+            *pending_claims.lock().unwrap(),
+            vec![OP_ID.to_string()],
+            "stord pending claim must remain retained for inspection/recovery"
+        );
+        assert!(
+            adapter.resize_disk_calls.lock().unwrap().is_empty(),
+            "device resize must never run when storage outcome is unknown"
+        );
+        assert!(
+            adapter.lifecycle_calls.lock().unwrap().is_empty(),
+            "no stop/restart/recreate/rollback of the running VM"
+        );
+        assert!(adapter.start_calls.lock().unwrap().is_empty());
+        assert!(adapter.pause_calls.lock().unwrap().is_empty());
+        assert!(adapter.resume_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get(VM_ID)
+                .map(String::as_str),
+            Some("Running")
+        );
+        assert!(destroy_calls.lock().unwrap().is_empty());
+        assert!(
+            stord_events
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|event| { !event.starts_with("destroy:") && !event.starts_with("close:") }),
+            "ambiguous outcome must not truncate, destroy, or close storage: {:?}",
+            *stord_events.lock().unwrap()
+        );
+
+        // Mirror the executor abandonment path for `RuntimeFailure::Ambiguous`:
+        // it records the durable InspectRequired/restart-interruption marker
+        // while leaving the operation Running and the attempt claim retained.
+        let execution = authority.execution_handle();
+        assert!(
+            execution
+                .mark_operation_abandoned(operation_id.clone(), "RUNTIME_AMBIGUOUS".to_string())
+                .await
+                .expect("mark ambiguous operation abandoned"),
+            "ambiguous online resize must receive the durable InspectRequired marker"
+        );
+        let durable = authority
+            .operation(operation_id.clone())
+            .await
+            .expect("operation");
+        assert_eq!(
+            durable.operation.status,
+            OperationStatus::Running,
+            "durable operation claim must stay non-terminal for inspection, never Failed/INVALID_REQUEST"
+        );
+        assert!(
+            durable.recovery_assessment.is_some(),
+            "ambiguous outcome must retain the durable recovery/InspectRequired marker"
+        );
+        let restarts = execution
+            .restart_operations()
+            .await
+            .expect("restart operations");
+        assert!(
+            restarts.iter().any(|restart| {
+                restart.entry.operation.id == operation_id
+                    && restart.disposition == RestartDisposition::InspectRequired
+                    && restart.recovery_assessment.is_some()
+            }),
+            "ambiguous online resize must be classified InspectRequired: {restarts:?}"
+        );
+        let events = authority
+            .list_operation_events(operation_id)
+            .await
+            .expect("operation events");
+        assert!(
+            events
+                .iter()
+                .all(|event| !event.kind.starts_with("resize.")),
+            "no storage_grown/partial event may be fabricated from an unknown reply: {:?}",
+            events
+                .iter()
+                .map(|event| event.kind.clone())
+                .collect::<Vec<_>>()
+        );
+
+        let _ = authority.shutdown().await;
+        join.join().await.unwrap();
     }
 }
