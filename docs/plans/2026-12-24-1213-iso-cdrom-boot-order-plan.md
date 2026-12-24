@@ -1,0 +1,416 @@
+# Issue #1213 plan: stopped-VM ISO media and boot-order editing
+
+**Status:** bounded execution plan (2026-12-24), recorded before implementation.
+**Issue:** #1213 (ISO/CD-ROM attach/detach and boot-order editing; cloud-init
+editing is context from the same day-2 gap).
+
+**Baseline:** `docs/open-issues-batch-2-plan` worktree at `f1cd078a`.
+Core migrations end at `0017_network_attachment_operations.sql`; CP migrations
+end at `0107_node_feature_capabilities.sql`. Core operation journal and
+attachment `CHECK` constraints are SQL-enforced; CP `operations.operation_type`
+is application-validated, but CP VM desired state has no media or boot-order
+carrier today.
+
+**Design authority:**
+[`ADR-053`](../specs/adr/053-online-volume-and-network-attachment.md),
+[`ADR-022`](../specs/adr/022-dual-vm-boot-model.md),
+[`chv-vm-boot-contract-v1`](../specs/contracts/chv-vm-boot-contract-v1.md),
+[`cloud-hypervisor-reference.md`](../specs/ops/cloud-hypervisor-reference.md),
+[`2026-12-24-day2-phase-d-migration-rehome-plan.md`](2026-12-24-day2-phase-d-migration-rehome-plan.md),
+and [`CONTRIBUTING.md`](../../CONTRIBUTING.md) high-risk rules.
+
+This document is a plan only. It changes no product code, migration, release
+asset, qualification claim, or legacy authority behavior.
+
+## 1. Scope, truthful semantics, and non-claims
+
+### 1.1 In scope
+
+A stopped-only, Core-managed slice for existing VMs:
+
+1. **ISO media attach/detach** as a separate, read-only raw media attachment
+   (`attachment_id`, node-local `source_path`) added to the VM's next-boot
+   configuration.
+2. **Boot-order editing** as a validated ordered list of existing device
+   attachment ids, persisted as desired next-boot configuration and applied
+   only as a qualification-gated device ordering hint for firmware-boot VMs.
+
+### 1.2 Explicit non-claims and out of scope
+
+- **No live/online media or boot-order operation.** Attach, detach, and
+  boot-order edits require a durably stopped VM (desired `Stopped`/`Created`
+  and observed stopped). Running, paused, transitioning, failed, and unknown
+  states fail closed before journaling. No stop/restart/recreate side effect,
+  no hotplug, no legacy `AddDisk`/`RemoveDevice`, and no silent fallback to a
+  different path.
+- **No ATAPI/removable CD-ROM claim.** Pinned Cloud Hypervisor v53 has no
+  documented CD-ROM device type. The ISO is attached as an ordinary read-only
+  raw virtio block disk (`readonly=true`, raw image type), the same mechanism
+  already used for the cloud-init seed ISO. UI/API wording must say “ISO media
+  (read-only disk)” or equivalent; “CD-ROM” is only a user-facing shorthand,
+  not a device or eject capability claim.
+- **No guest boot-order guarantee.** Cloud Hypervisor v53 exposes no boot-order
+  field. A boot-order edit can only order devices in the generated payload
+  and persisted `vm-config.json`; firmware/guest boot selection is not proven
+  by acceptance or config convergence. Execution stays behind a default-off,
+  unadvertised node capability token until qualification evidence exists.
+- **No guest ejection/removal signal and no file deletion.** Detach removes the
+  media from next-boot configuration only; it never unlinks or modifies the
+  host ISO file and does not signal a running guest.
+- **No live device presence claim.** While stopped, successful attach/detach
+  means desired next-boot configuration converged, not that a guest saw a
+  device. Observed device truth remains separate.
+- **No cloud-init edit in this slice.** Cloud-init userdata is currently
+  create-time only and the seed ISO has network-rebuild behavior. Editing it
+  safely needs its own stopped-only command, seed rebuild/rollback, and
+  desired-state semantics; record it as follow-up rather than smuggling it
+  through this plan.
+- **No legacy authority change.** Core-managed operations never fall back to
+  legacy handlers; missing/NULL/`core-native`/unknown authority fails closed.
+- **No create-time ISO/boot-order surface in the minimal slice** unless a
+  maintainer explicitly expands it (see §11). VMs can be created normally and
+  edited while stopped.
+
+## 2. Current state and gap
+
+- `VmDefinition` (`crates/cellhv-core-types/src/lib.rs`) carries `boot`,
+  `storage`, `networks`, cloud-init userdata, tuning, and vsock; `BootSpec`
+  has only `kernel`, `firmware`, and legacy `initial_disk`. There is no media
+  attachment model or boot-order field.
+- Core `UpdateVm` (`crates/cellhv-core-operations/src/lib.rs`) deliberately
+  rejects changes to boot, storage, networks, cloud-init, tuning, and vsock;
+  only compute and operator metadata may change. Metadata updates dispatch
+  through `ApplyVmDesiredState`/`UpdateVmEffect::MetadataOnly`.
+- Core `attachments.kind` allows only `network`/`storage`; Core
+  `operations.kind` has a fixed `CHECK` list. Adding a media kind or new
+  operation kinds requires a new Core migration.
+- CP `vm_desired_state` has `boot_mode`, `image_ref`, `cloud_init_userdata`,
+  and compute fields, but no media rows or boot-order storage. CP's agent VM
+  spec has disks/NICs only. CP `operations.operation_type` has no SQL `CHECK`,
+  but CP durability for this feature needs a migration.
+- Runtime `chv-agent-runtime-ch` already builds read-only raw disks in
+  `vm.create`, persists `vm-config.json` for next boot, and has safe
+  stopped/next-boot attach/detach seams for volumes and NICs. It has no ISO
+  media or boot-order handling.
+- BFF `handlers/vms.rs` has auth/owner/audit/idempotency patterns
+  (`update_vm_metadata`, `mutate_vm`) and `/v1/vms/nics/*` routes; UI
+  `VmDisksSection.svelte` has disk dialogs; CLI has `vm disk` commands.
+- Legacy `AddDiskRequest`/`RemoveDeviceRequest` remain unreachable/unimplemented
+  on core-managed nodes and are not a design basis.
+
+## 3. Bounded model and schema additions
+
+### 3.1 Core model
+
+Add additive, serde-compatible fields so pre-existing definitions and journal
+entries parse and serialize byte-identically when absent/empty:
+
+- `IsoMediaAttachmentRef` (or a clearly named media ref):
+  - `attachment_id: String` — safe id, unique per VM across storage, network,
+    and media attachments.
+  - `source_path: String` — node-local absolute path; never a URL or relative
+    path. `read_only` is not caller-settable; the type is read-only by
+    definition (API rejects a `read_only=false` input; executor always emits
+    `readonly=true` and `image_type=raw`).
+  - Validation rejects control characters/NUL, empty/pathological paths, and
+    unsafe ids.
+- `VmDefinition` gains `media: Vec<IsoMediaAttachmentRef>` (default empty,
+  omitted when empty). `VmDefinition::validate()` checks:
+  - unique `attachment_id` across storage, networks, and media;
+  - media path syntax/format constraints;
+  - boot-order references after all attachments validate.
+- `BootSpec` (or a dedicated `boot_order` field on `VmDefinition`) gains an
+  additive ordered list of `attachment_id`s (default empty, omitted when
+  empty). `RawBootSpec`/`RawVmDefinition` mirror the default so older JSON
+  still deserializes.
+- Boot-order validation:
+  - every entry is a safe id, unique, and references an existing attachment
+    in the same definition (storage or media; network/PXE eligibility is a
+    maintainer decision in §11);
+  - non-empty boot order is refused for direct-kernel boot (`kernel` direct
+    boot has no device selection), or explicitly documented as inapplicable;
+  - detaching a media/device still referenced by boot order is refused until
+    boot order is updated first (no dangling references);
+  - an empty list clears the hint/uses runtime default.
+- New Core operation kinds and commands:
+  - `AttachIsoMedia`, `DetachIsoMedia`, `UpdateBootOrder` (or one clearly
+    reviewed equivalent command family) with explicit expected VM version,
+    idempotency/canonical-request binding, and VM-subject journaling.
+  - `UpdateVm` remains compute/metadata-only; do not weaken its immutable-field
+    rejection. New operations are the only path for media/boot changes.
+  - Add media sync to the Core `attachments` projection (`kind='media'`),
+    preserving storage/network behavior and row-order migration guarantees.
+
+### 3.2 Proto additions
+
+Additive proto only; regenerate via workspace `cargo build` and never
+hand-edit `gen/rust`:
+
+- Lifecycle service requests/responses for the stopped operations (mirroring
+  the B1 `AttachNetwork`/`DetachNetwork` shape): e.g.
+  `AttachIsoMediaRequest`, `DetachIsoMediaRequest`, `UpdateBootOrderRequest`
+  carrying `RequestMeta`, `node_id`, `vm_id`, safe attachment id/path or
+  ordered ids, and expected/generation fencing. Old peers fail closed rather
+  than treating a missing/unknown operation as success.
+- Additive fields in VM desired-state/agent spec payloads for media attachments
+  and boot order, omitted when empty so existing payload bytes stay unchanged.
+- Reuse the generic `node_feature_capabilities` table from CP `0107` and
+  `ServiceVersions.feature_capabilities`. Proposed default-false,
+  unadvertised tokens: `iso-media-attach` and `boot-order-ordering` (or a
+  single reviewed token); no agent advertises them until the qualification
+  evidence in §8 exists.
+
+### 3.3 CP desired-state schema
+
+CP needs durable operator intent for media attachments and boot order:
+
+- Additive CP table for per-VM ISO media desired state (vm_id, attachment_id,
+  source_path, desired/observed status or attachment state, timestamps,
+  uniqueness on `(vm_id, attachment_id)` and safe-id constraints), or an
+  equivalently bounded additive representation; no changes to existing pinned
+  migrations.
+- Additive `vm_desired_state` boot-order carrier (e.g. `boot_order_json TEXT`
+  validated as a JSON array of safe ids) or a bounded companion table.
+- CP operations use new `operation_type` strings (application-validated) with
+  replay/idempotency/placement/audit behavior matching existing lifecycle
+  operations.
+
+### 3.4 Migration reservations and sequencing
+
+Existing pinned migrations must not be edited. New migrations must be pinned in
+`tests/fixtures/immutable-migrations.sha256` and Core migrations registered in
+`crates/cellhv-core-store/src/lib.rs`.
+
+Current reservations (Day-2 Phase D plan):
+
+| Track | Core | CP |
+|---|---|---|
+| P7-5 | `0018_migration_destination_staging.sql` | `0108_core_managed_migration_orchestration.sql` |
+| P7-6 | `0019` only if truly required | `0109_node_rehome_plans.sql` |
+| #1213 | Do not allocate while P7-5/P7-6 are unmerged; take the first unreserved slot after their actual outcomes (for example `0019` or `0020`) and update the reservation table first. | Do not take `0108`/`0109`; take the first unreserved slot after P7-5/P7-6 outcomes (for example `0110`) and update the reservation table first. |
+
+This slice expects one Core migration (operation-kind `CHECK` expansion plus
+`attachments.kind` `'media'` and indexes) and one CP migration (media desired
+state + boot-order carrier). If implementation finds a way to reuse existing
+generic storage with no schema expansion, stop and update this plan before
+changing the slot table.
+
+## 4. Validation and safety rules
+
+- **Ids:** `vm_id`, `attachment_id`, node id, and all boot-order entries use
+  `chv_common::is_safe_id`/`validate_safe_id` conventions (bounded ASCII,
+  no `.`/`..`/`:` path tricks). Attachment ids are never derived from paths.
+- **ISO raw/read-only path:**
+  - API accepts only an explicit absolute path; reject relative paths, NUL/
+    control characters, empty components, `..` traversal, and URLs. Do not
+    accept `read_only=false` or non-raw declared image types for ISO media.
+  - The node runtime is the authoritative validator and revalidates under the
+    VM lifecycle lock at execution time: canonicalize path; require a regular
+    file (not directory/device/FIFO/socket); require it remain within an
+    explicitly configured node media-root allowlist; refuse symlink escape;
+    require readable access; verify ISO9660/UDF (or explicitly accepted hybrid)
+    media signature; enforce bounded path length.
+  - Emit only `readonly=true`, `image_type=raw` to the VMM; never open media
+    for write and never fall back to qcow2 autodetection.
+  - If a separate `image_type` field is accepted at an API boundary, only
+    `raw` is valid and the stored/executed value is normalized; validation
+    failures are typed and pre-side-effect.
+- **Boot order:**
+  - Non-empty lists must reference only existing attachment ids in the same
+    VM definition; duplicates, unknown ids, unsafe ids, and direct-kernel boot
+    with a non-empty order are rejected.
+  - Detach of a referenced media/device is rejected until the order is edited.
+  - Boot-order updates are permitted only for firmware boot; direct-kernel VMs
+    reject the operation with a clear unsupported/invalid-argument response.
+- **Stopped-only admission:** CP rejects before journaling unless authority is
+  exact durable `core-managed`, VM is live/not tombstoned, desired power state
+  is `Stopped`/`Created`, and observed runtime is stopped/created (no
+  transitioning/failed/unknown). Execution rechecks under the VM lock so a
+  start racing an edit fails closed with no VMM call on a running VM.
+- **Capability gates:** while tokens are absent/unadvertised, admission
+  refuses `FEATURE_UNAVAILABLE` before journaling. Absent, empty, malformed, or
+  mismatched capability reports fail closed. No legacy fallback.
+
+## 5. Execution semantics (stopped/next-boot only)
+
+- **Attach ISO:** validate/record intent, then under the VM lock verify stopped,
+  revalidate path/media, update the persisted runtime config (`vm-config.json`)
+  with a read-only raw disk entry carrying the safe attachment id, and
+  converge desired state. No VMM start/reboot/add-device call. Success is
+  next-boot config convergence; observed attachment/device stays distinct.
+- **Detach ISO:** verify stopped, remove the media entry from persisted
+  configuration, drop its desired attachment, and never touch the host file.
+  No guest eject signal. If the VM is running, refuse before side effect.
+- **Boot order:** verify stopped and firmware boot, validate existing device
+  references, persist the ordered intent and deterministic payload ordering.
+  Only behind the qualified capability token; success is config convergence,
+  never “guest booted from device X.” Apply ordering only to devices the
+  runtime actually emits; do not invent boot behavior for devices the pinned
+  VMM cannot order.
+- **Failure/ambiguity:** pre-effect validation failures are typed and leave
+  config untouched. Any ambiguous post-effect persistence result maps to
+  inspect-required/ambiguous rather than claiming success; retries are
+  idempotent by operation identity and expected generation.
+
+## 6. Authorization, audit, API/BFF/CLI/UI surfaces
+
+### 6.1 Authorization and audit
+
+- BFF handlers follow `update_vm_metadata`/`mutate_vm`/NIC patterns:
+  `require_operator_or_admin` plus `require_vm_owner`/admin policy as
+  appropriate; bearer claims; `AuditTicket` with resource `vm` and `vm_id`;
+  audit outbox/adopted audit on the CP operation; correlation/idempotency
+  fingerprint over VM id, action, safe attachment id, normalized path/order,
+  and expected generation.
+- Reserve source-path privileges as a maintainer decision (§11): at minimum
+  require operator/admin and restrict to node-configured media roots; consider
+  admin-only for host-path media if owner accounts are tenant-scoped.
+- No new unauthenticated or legacy route. Replays return the recorded outcome;
+  changed payload with the same key is a conflict.
+
+### 6.2 Minimal API/BFF
+
+Additive BFF routes beside `/v1/vms/nics/*` and `/v1/vms/metadata`:
+
+- `POST /v1/vms/iso-media/attach` — `{vm_id, attachment_id?, source_path,
+  expected_generation}`; optional attachment id generated by CP/BFF as a safe
+  id; returns accepted operation id, not an observed-device claim.
+- `POST /v1/vms/iso-media/detach` — `{vm_id, attachment_id,
+  expected_generation}`; returns accepted operation only.
+- `POST /v1/vms/boot-order` — `{vm_id, ordered_attachment_ids,
+  expected_generation}`; validates references and stopped/firmware/gate
+  constraints.
+- Extend VM detail projection with `media_attachments`, `boot_order`, and
+  capability/gate state; omit absent fields to preserve existing responses.
+
+### 6.3 CLI
+
+Minimal `chvctl` additions beside `vm disk`:
+
+- `chvctl vm iso attach <vm> <source-path> [--attachment-id ...]`
+- `chvctl vm iso detach <vm> <attachment-id>` (confirmation; states it removes
+  next-boot media only and does not delete the file)
+- `chvctl vm boot-order set <vm> <id,id,...>` and `... show`/clear if needed.
+
+CLI output must say accepted/next-boot configuration only, mention the
+stopped-VM requirement and firmware-dependent boot-order caveat, and echo the
+operation id/outcome rather than claiming live device presence or boot success.
+
+### 6.4 UI
+
+Keep changes small and within component-size guidance:
+
+- Add ISO media list/attach/detach controls in the hardware/disks area
+  (`VmDisksSection.svelte` or a small sibling component) and a boot-order
+  editor with an explicit “next boot, firmware-dependent” label.
+- Disable controls with truthful explanation when VM is not stopped, node
+  capability token is absent, or boot mode is direct-kernel; no online/live
+  toggle, no CD-ROM/ATAPI/eject wording, no cloud-init editor.
+- All mutations go through `mutateWithRefresh()` (never direct
+  `refreshAll()`/`invalidatePattern()`), surface operation outcomes/errors, and
+  refresh detail after adoption.
+
+## 7. Tests and verification ladder
+
+Start targeted and widen before PR:
+
+- **Core types/store:** old definitions/journal entries parse/serialize
+  unchanged; media and boot-order validation accepts/rejects safe ids,
+  paths, duplicates, unknown references, detach-with-reference, direct-kernel
+  rejection; Core `UpdateVm` still rejects boot/storage changes; new operation
+  canonical requests/fingerprints replay idempotently; migration preservation
+  tests cover row order, children/indexes, CHECK expansion, and pinned
+  migration hash.
+- **Core operations/executor/runtime:** stopped-only recheck under lock; running
+  VM refuses with no VMM side effect; attach writes read-only raw disk to
+  next-boot config only; detach removes it without deleting/unlinking file;
+  path validation covers relative/traversal/NUL/control/symlink-escape/non-
+  regular/non-ISO/missing/unreadable and allowed-root success; boot-order
+  payload ordering only with gate/firmware/valid refs; ambiguous persistence
+  becomes inspect-required; no legacy `AddDisk`/`RemoveDevice` calls.
+- **CP/BFF/CLI/UI:** admission rejects non-stopped desired/observed states,
+  legacy/missing authority, absent/malformed capability, stale generation,
+  missing/duplicate/unknown attachments, and direct-kernel boot order before
+  journaling; audit ticket/idempotency/owner/operator authorization tests;
+  BFF and CLI contract tests; UI test/build and mutation-store compliance.
+- **Full gates:** affected package checks/tests first, then workspace
+  nextest/clippy/build, doctests, proto regeneration check, frontend build, and
+  migration immutability test. High-risk disclosure and linked evidence are
+  required in the implementation PR.
+
+## 8. Qualification and evidence needs
+
+Before enabling/advertising either capability token:
+
+- Run on the pinned Cloud Hypervisor v53 + supported edk2/QEMU/firmware stack
+  in an isolated lab VM: attach a known ISO under the allowed media root,
+  start from stopped, prove the guest sees a **read-only raw block device**
+  (not ATAPI/removable), read media content, stop, detach, restart, and prove
+  the device is absent; prove no host-file deletion and no live-change claim.
+- For boot order, prove whether firmware honors payload disk ordering on the
+  pinned stack (and document any device types it does not order). If evidence
+  does not show predictable behavior, keep `boot-order-ordering` unadvertised
+  and treat the edit as unsupported rather than shipping a no-op claim.
+- Record negative evidence: running VM refusal, path/symlink escape refusal,
+  non-raw/non-ISO file refusal, missing capability refusal, direct-kernel boot
+  refusal, and detach-referenced-by-order refusal.
+- No 3/5-node, HA, live migration, or online qualification claim is made by
+  this slice. Keep tokens default false/unadvertised until evidence is linked
+  and maintainers approve enablement.
+
+## 9. Risks and rollback
+
+- **Host-file exposure:** ISO paths can read host files. Mitigate with
+  node-configured media-root allowlist, regular-file/ownership/permission
+  checks, canonicalization/symlink refusal, raw read-only open, and admin/
+  operator authz review. Never accept arbitrary relative paths or URLs.
+- **TOCTOU/path swap:** revalidate under the VM lifecycle lock immediately
+  before persisting/starting; ambiguous changes fail closed.
+- **Guest expectation mismatch:** users may expect hotplug/eject/ATAPI/boot
+  selection. Mitigate with truthful API/UI/CLI naming, capability gates, and
+  docs; no “live” or “booted from” claim.
+- **Boot-order no-op:** if firmware ignores payload order, the feature would
+  be misleading; capability stays unadvertised until lab evidence proves
+  behavior.
+- **Compatibility:** additive JSON fields default empty; old definitions must
+  stay byte-compatible; proto changes additive and regenerated. New Core
+  migration is roll-forward only (old binaries cannot read expanded schema);
+  binary rollback requires restoring the pre-migration Core/CP database
+  backup. Withdrawing capability advertisement disables admission without data
+  loss; detach never deletes backing media.
+
+## 10. Dependencies on P7-5/P7-6
+
+- Do not add Core/CP migrations until P7-5 (Core `0018`, CP `0108`) and P7-6
+  (CP `0109`, Core `0019` only if needed) outcomes are known and the Day-2
+  Phase D reservation table is updated. Do not edit pinned `0017`/`0107` or
+  reuse reserved slots without coordination.
+- P7-5/P7-6 touch shared CP migration, lifecycle, orchestrator, and dispatch
+  files. This implementation branch should start from `origin/main` after
+  those merges (or be explicitly stacked and disclosed) to avoid conflicting
+  migration slots and dispatch/operation-kind edits.
+- If P7-5/P7-6 are delayed, only this docs-only plan can proceed; no product
+  PR should claim a reserved slot or ship an unpinned migration.
+
+## 11. Maintainer decisions needed before implementation
+
+1. **Media source model:** confirm node-local path under configured media-root
+   allowlist (recommended for minimal slice) versus requiring an imported/
+   managed image artifact with digest. Decide whether owner-level operators
+   may reference host paths or only admins.
+2. **Naming/contract:** confirm API/UI uses “ISO media”/read-only disk naming
+   and avoids ATAPI/CD-ROM/eject claims; confirm route names and whether
+   `read_only` is omitted (always true) or rejected unless true.
+3. **Boot-order eligibility:** confirm whether network/PXE attachment ids may
+   be listed or only storage/media attachment ids; confirm direct-kernel
+   behavior (recommended: reject non-empty order).
+4. **Gate policy:** confirm `iso-media-attach` and `boot-order-ordering`
+   default-false capability tokens and when qualification enables them; if
+   maintainers prefer stopped-only ISO ungated, record the evidence and remove
+   the token requirement explicitly before implementation.
+5. **Create-time parity:** confirm create wizard does not need ISO/boot-order
+   inputs in this slice, or scope a follow-up for create-time fields.
+6. **Cloud-init edit:** confirm it remains a separate stopped-only follow-up
+   with its own seed rebuild/rollback plan (not part of #1213’s ISO/boot slice).
+7. **Migration slots:** after P7-5/P7-6 merge, approve the exact next Core/CP
+   migration numbers and update the reservation table before opening the PR.
