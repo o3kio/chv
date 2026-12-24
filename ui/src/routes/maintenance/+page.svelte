@@ -1,20 +1,55 @@
 <script lang="ts">
 	import PageHeaderWithAction from '#lib/components/shell/PageHeaderWithAction.svelte';
 	import SectionCard from '#lib/components/shell/SectionCard.svelte';
-	import StatusBadge from '#lib/components/shell/StatusBadge.svelte';
 	import CompactMetricCard from '#lib/components/shared/CompactMetricCard.svelte';
 	import ErrorState from '#lib/components/shell/ErrorState.svelte';
 	import EmptyInfrastructureState from '#lib/components/shell/EmptyInfrastructureState.svelte';
+	import Button from '#lib/components/primitives/Button.svelte';
+	import MaintenanceWindowList from '#lib/components/maintenance/MaintenanceWindowList.svelte';
+	import MaintenanceWindowCreateModal from '#lib/components/maintenance/MaintenanceWindowCreateModal.svelte';
+	import MaintenanceWindowCancelDialog from '#lib/components/maintenance/MaintenanceWindowCancelDialog.svelte';
+	import MaintenanceHostActions from '#lib/components/maintenance/MaintenanceHostActions.svelte';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
-	import type { ShellTone } from '#lib/shell/app-shell.ts';
+	import { getStoredRole } from '#lib/api/client.ts';
 	import type { PageData } from './$types';
-	import { Clock, ArrowUpFromLine, Activity } from 'lucide-svelte';
-	import { buildMaintenanceView } from '#lib/webui/maintenance.ts';
+	import { onMount } from 'svelte';
+	import { Activity, Plus } from 'lucide-svelte';
+	import { buildMaintenanceView, type MaintenanceWindowView } from '#lib/webui/maintenance.ts';
+	import type {
+		CancelMaintenanceWindowResponse,
+		CreateMaintenanceWindowResponse
+	} from '#lib/bff/types.ts';
 
 	let { data }: { data: PageData } = $props();
 
 	const page = getPageDefinition('/maintenance');
-	const maintenance = $derived(buildMaintenanceView(data.maintenance));
+	const maintenance = $derived(buildMaintenanceView(data.maintenance, data.hosts));
+
+	let role = $state<string | null>(null);
+	let roleResolved = $state(false);
+	let createOpen = $state(false);
+	let cancelOpen = $state(false);
+	let cancelTarget = $state<MaintenanceWindowView | null>(null);
+	let actionNotice = $state('');
+
+	onMount(() => {
+		role = getStoredRole();
+		roleResolved = true;
+	});
+
+	const normalizedRole = $derived((role ?? '').trim().toLowerCase());
+	const canOperate = $derived(
+		roleResolved && (normalizedRole === 'admin' || normalizedRole === 'operator')
+	);
+	const roleHint = $derived(
+		!roleResolved
+			? 'Checking permissions...'
+			: normalizedRole === 'viewer'
+				? 'Requires operator or admin role'
+				: canOperate
+					? null
+					: 'Role not confirmed; sign in again'
+	);
 
 	const evacuatingCount = $derived(
 		maintenance.nodes.filter((node) => node.state === 'draining').length
@@ -23,37 +58,50 @@
 		maintenance.nodes.filter((node) => node.state === 'in_maintenance').length
 	);
 
-	function statusTone(status: string): ShellTone {
-		const s = status.toLowerCase();
-		if (['active', 'scheduled', 'draining', 'in_maintenance'].includes(s)) return 'warning';
-		if (['completed', 'ready'].includes(s)) return 'healthy';
-		return 'unknown';
+	function openCancel(window: MaintenanceWindowView) {
+		if (!canOperate) return;
+		cancelTarget = window;
+		cancelOpen = true;
+	}
+
+	function onCreated(result: CreateMaintenanceWindowResponse) {
+		const audit = result.audit_id ? ` Audit ${result.audit_id}.` : '';
+		actionNotice = `Window ${result.window.window_id} created with status ${result.window.status}.${audit}`;
+	}
+
+	function onCancelled(result: CancelMaintenanceWindowResponse) {
+		const audit = result.audit_id ? ` Audit ${result.audit_id}.` : '';
+		actionNotice = `Window ${result.window.window_id} cancelled; terminal status ${result.window.status}.${audit}`;
 	}
 </script>
 
 <div class="inventory-page">
-	<PageHeaderWithAction page={page} />
+	<PageHeaderWithAction page={page}>
+		{#snippet actions()}
+			{#if canOperate}
+				<Button variant="primary" onclick={() => (createOpen = true)}>
+					<Plus size={14} />
+					Create window
+				</Button>
+			{/if}
+		{/snippet}
+	</PageHeaderWithAction>
 
 	{#if data.error}
 		<ErrorState />
 	{:else if maintenance.empty}
 		<EmptyInfrastructureState
 			title="No maintenance activity"
-			description="No maintenance windows are scheduled and no hosts are draining."
-			hint="Drain hosts before hardware or kernel upgrades. Related tasks, events, and alerts stay visible in their own views."
+			description="No maintenance windows are recorded and no hosts are available."
+			hint="Windows are coordination records. Host actions are explicit operator actions on hosts."
 		/>
 	{:else}
+		{#if actionNotice}
+			<div class="action-notice" role="status">{actionNotice}</div>
+		{/if}
 		<div class="inventory-metrics">
-			<CompactMetricCard
-				label="Draining hosts"
-				value={evacuatingCount}
-				color="warning"
-			/>
-			<CompactMetricCard
-				label="In maintenance"
-				value={inMaintenanceCount}
-				color="neutral"
-			/>
+			<CompactMetricCard label="Draining hosts" value={evacuatingCount} color="warning" />
+			<CompactMetricCard label="In maintenance" value={inMaintenanceCount} color="neutral" />
 			<CompactMetricCard
 				label="Pending actions"
 				value={maintenance.pendingActions}
@@ -63,45 +111,20 @@
 
 		<main class="inventory-main">
 			<div class="main-content-flow">
-				<SectionCard title="Maintenance windows" icon={Clock} badgeLabel={String(maintenance.windows.length)}>
-					{#if maintenance.windows.length === 0}
-						<p class="empty-hint">No maintenance windows scheduled.</p>
-					{:else}
-						<div class="window-registry">
-							{#each maintenance.windows as window (window.window_id)}
-								<div class="window-entry">
-									<div class="window-main">
-										<span class="window-title">{window.name}</span>
-										<div class="window-meta">
-											<span>Starts: {window.startsAt}</span>
-											<span>Ends: {window.endsAt}</span>
-										</div>
-									</div>
-									<StatusBadge label={window.status} tone={statusTone(window.status)} />
-								</div>
-							{/each}
-						</div>
-					{/if}
-				</SectionCard>
+				<MaintenanceWindowList
+					windows={maintenance.windows}
+					{canOperate}
+					{roleHint}
+					onCancel={openCancel}
+				/>
 
-				<SectionCard title="Host maintenance" icon={ArrowUpFromLine}>
-					{#if maintenance.nodes.length === 0}
-						<p class="empty-hint">No host is in maintenance or draining state.</p>
-					{:else}
-						<div class="node-op-registry">
-							{#each maintenance.nodes as node (node.node_id)}
-								<div class="node-op-entry">
-									<div class="node-op-header">
-										<div class="node-info">
-											<span class="node-name">{node.name}</span>
-											<span class="node-status">{node.node_id}</span>
-										</div>
-										<StatusBadge label={node.state} tone={statusTone(node.state)} />
-									</div>
-								</div>
-							{/each}
-						</div>
-					{/if}
+				<SectionCard title="Host maintenance" icon={Activity}>
+					<MaintenanceHostActions
+						hosts={maintenance.hosts}
+						{role}
+						{roleResolved}
+						hostsError={data.hostsError}
+					/>
 				</SectionCard>
 			</div>
 
@@ -114,7 +137,7 @@
 						</div>
 						<div class="summary-row">
 							<span>Hosts</span>
-							<span>{maintenance.nodes.length}</span>
+							<span>{maintenance.hosts.length}</span>
 						</div>
 						<div class="summary-row">
 							<span>Pending actions</span>
@@ -127,116 +150,64 @@
 	{/if}
 </div>
 
+<MaintenanceWindowCreateModal
+	bind:open={createOpen}
+	hosts={data.hosts.map((host) => ({ node_id: host.node_id, name: host.name }))}
+	disabled={!canOperate}
+	disabledReason={roleHint ?? ''}
+	{onCreated}
+/>
+
+<MaintenanceWindowCancelDialog
+	bind:open={cancelOpen}
+	window={cancelTarget}
+	disabled={!canOperate}
+	disabledReason={roleHint ?? ''}
+	{onCancelled}
+/>
+
 <style>
 	.inventory-page {
 		display: flex;
 		flex-direction: column;
 		gap: 0.75rem;
 	}
-
+	.action-notice {
+		padding: 0.5rem 0.75rem;
+		border: 1px solid var(--shell-line);
+		border-radius: 0.25rem;
+		background: var(--bg-surface-muted);
+		font-size: var(--chv-text-xs);
+		color: var(--chv-text);
+		user-select: text;
+	}
 	.inventory-metrics {
 		display: grid;
 		grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
 		gap: 0.75rem;
 	}
-
 	.inventory-main {
 		display: grid;
 		grid-template-columns: 1fr 300px;
 		gap: 1rem;
 		align-items: start;
 	}
-
 	.main-content-flow {
 		display: flex;
 		flex-direction: column;
 		gap: 1rem;
+		min-width: 0;
 	}
-
 	.support-area {
 		display: flex;
 		flex-direction: column;
 		gap: 1rem;
 	}
-
-	.window-registry {
-		display: flex;
-		flex-direction: column;
-		gap: 0.35rem;
-	}
-
-	.window-entry {
-		display: flex;
-		justify-content: space-between;
-		align-items: center;
-		gap: 1rem;
-		padding: 0.5rem 0.75rem;
-		background: var(--bg-surface-muted);
-		border-radius: var(--radius-xs);
-	}
-
-	.window-main {
-		display: flex;
-		flex-direction: column;
-		gap: 1px;
-	}
-
-	.window-title {
-		font-size: 11px;
-		font-weight: 700;
-		color: var(--chv-color-neutral-900);
-	}
-
-	.window-meta {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 0.5rem;
-		font-size: 10px;
-		color: var(--chv-color-neutral-500);
-	}
-
-	.node-op-registry {
-		display: flex;
-		flex-direction: column;
-		gap: 0.35rem;
-	}
-
-	.node-op-entry {
-		padding: 0.5rem 0.75rem;
-		background: var(--bg-surface-muted);
-		border-radius: var(--radius-xs);
-	}
-
-	.node-op-header {
-		display: flex;
-		justify-content: space-between;
-		align-items: center;
-		gap: 1rem;
-	}
-
-	.node-info {
-		display: flex;
-		flex-direction: column;
-		gap: 1px;
-	}
-
-	.node-name {
-		font-size: 11px;
-		font-weight: 700;
-		color: var(--chv-color-neutral-900);
-	}
-
-	.node-status {
-		font-size: 10px;
-		color: var(--chv-color-neutral-500);
-	}
-
 	.audit-summary {
 		display: flex;
 		flex-direction: column;
 		gap: 0.35rem;
 	}
-
 	.summary-row {
 		display: flex;
 		justify-content: space-between;
@@ -246,19 +217,10 @@
 		background: var(--bg-surface-muted);
 		border-radius: var(--radius-xs);
 	}
-
 	.summary-row span:last-child {
 		font-weight: 800;
 		color: var(--chv-color-neutral-900);
 	}
-
-	.empty-hint {
-		font-size: 11px;
-		color: var(--chv-color-neutral-400);
-		padding: 1rem;
-		text-align: center;
-	}
-
 	@media (max-width: 1100px) {
 		.inventory-main {
 			grid-template-columns: 1fr;

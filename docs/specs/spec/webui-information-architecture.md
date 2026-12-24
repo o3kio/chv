@@ -299,10 +299,21 @@ lifecycle, acknowledgment/silence, and delivery records.
 
 ## Maintenance page
 Reachable by direct URL or command search only; no in-app workflow links to it
-in this release. Coordinates maintenance windows and host draining. Labels use
-Hosts and Instances; actions use familiar verbs (Enter maintenance, Drain host,
-Pause scheduling, Resume scheduling, Remove host) and never hide the resulting
-tasks, events, or alerts.
+in this release. Coordinates node-scoped maintenance windows and explicit host
+actions. Maintenance windows are operator coordination records: creating,
+cancelling, or clock-derived starting/ending a window does not enter
+maintenance, pause scheduling, drain, stop, or move instances. Operators and
+admins can create a window for a live host with a reason and UTC start/end
+times and cancel non-terminal windows; terminal/cancelled windows stay visible
+with truthful scope, affected-host known/unknown state, requester/updater, and
+timestamps. Labels use Hosts and Instances; host actions reuse familiar verbs
+(Enter maintenance, Exit maintenance, Drain host, Pause scheduling, Resume
+scheduling, and admin-only Remove host). Enter maintenance forces only with a
+reason and never stops or migrates instances; Drain host with the stop opt-in
+stops affected instances and does not migrate them in this release; exit
+requires fresh host evidence. Actions never hide the resulting tasks, events,
+or alerts, and no automatic evacuation, HA failover, or re-home plan controls
+are claimed in this release.
 
 ## Settings page
 Covers environment information, users and access (roles, display names, last

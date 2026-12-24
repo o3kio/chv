@@ -47,6 +47,8 @@ export const BFFEndpoints = {
 	detachVmNic: '/v1/vms/nics/detach',
 	replaceVmNic: '/v1/vms/nics/replace',
 	getMaintenance: '/v1/maintenance',
+	createMaintenanceWindow: '/v1/maintenance/windows/create',
+	cancelMaintenanceWindow: '/v1/maintenance/windows/cancel',
 	getSettings: '/v1/settings',
 	getHypervisorSettings: '/v1/settings/hypervisor',
 	updateHypervisorSettings: '/v1/settings/hypervisor/update',

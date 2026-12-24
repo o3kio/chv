@@ -424,12 +424,28 @@ message ListImagesResponse {
 
 message MaintenanceWindow {
   string window_id = 1;
+  // Legacy compatibility alias for `reason` (the operator-entered label).
   string name = 2;
-  string cluster = 3;
+  // Deprecated: maintenance windows in 1210-A are node-scoped only; use
+  // scope_kind/scope_id instead of treating scope_id as a cluster.
+  string cluster = 3 [deprecated = true];
+  // Effective display status: cancelled/completed are terminal; otherwise
+  // scheduled/active/ended are derived from the clock without persisting
+  // background transitions.
   string status = 4;
   string start_time = 5;
   string end_time = 6;
   uint32 affected_nodes = 7;
+  string scope_kind = 8;
+  string scope_id = 9;
+  string reason = 10;
+  string requested_by = 11;
+  string updated_by = 12;
+  string created_at = 13;
+  string updated_at = 14;
+  bool affected_nodes_known = 15;
+  string started_at = 16;
+  string ended_at = 17;
 }
 
 message MaintenanceNode {
@@ -448,6 +464,34 @@ message MaintenanceSummaryResponse {
   repeated MaintenanceWindow windows = 1;
   repeated MaintenanceNode nodes = 2;
   uint32 pending_actions = 3;
+}
+
+// Operator coordination record only: creating or cancelling a window never
+// enters maintenance, pauses scheduling, drains, stops, or migrates hosts or
+// instances. Host changes use the separate node lifecycle mutation.
+message CreateMaintenanceWindowRequest {
+  string reason = 1;
+  // Only "node" is supported in 1210-A.
+  string scope_kind = 2;
+  string scope_id = 3;
+  string starts_at = 4;
+  string ends_at = 5;
+}
+
+message CreateMaintenanceWindowResponse {
+  bool accepted = 1;
+  MaintenanceWindow window = 2;
+  string audit_id = 3;
+}
+
+message CancelMaintenanceWindowRequest {
+  string window_id = 1;
+}
+
+message CancelMaintenanceWindowResponse {
+  bool accepted = 1;
+  MaintenanceWindow window = 2;
+  string audit_id = 3;
 }
 
 message SettingsRequest {}
@@ -483,4 +527,6 @@ service WebUiMutationService {
   rpc MutateNode(MutateNodeRequest) returns (MutateNodeResponse);
   rpc MutateVolume(MutateVolumeRequest) returns (MutateVolumeResponse);
   rpc MutateNetwork(MutateNetworkRequest) returns (MutateNetworkResponse);
+  rpc CreateMaintenanceWindow(CreateMaintenanceWindowRequest) returns (CreateMaintenanceWindowResponse);
+  rpc CancelMaintenanceWindow(CancelMaintenanceWindowRequest) returns (CancelMaintenanceWindowResponse);
 }
