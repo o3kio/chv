@@ -5,6 +5,7 @@ import {
 	buildMaintenanceView,
 	formatMaintenanceTimestamp,
 	normalizeMaintenanceDateTimeInput,
+	shouldShowMaintenanceEmptyState,
 	validateMaintenanceWindowForm
 } from './maintenance';
 
@@ -157,6 +158,15 @@ describe('maintenance view model', () => {
 			{ node_id: 'node-1', name: 'node-one', state: 'Draining', maintenance: false },
 			{ node_id: 'node-2', name: 'node-two', state: 'In maintenance', maintenance: true }
 		]);
+	});
+});
+
+describe('maintenance partial load state', () => {
+	it('does not present a hosts load failure as an empty maintenance state', () => {
+		const view = buildMaintenanceView({ windows: [], nodes: [], pending_actions: 0 }, []);
+		expect(view.empty).toBe(true);
+		expect(shouldShowMaintenanceEmptyState(view, false)).toBe(true);
+		expect(shouldShowMaintenanceEmptyState(view, true)).toBe(false);
 	});
 });
 

@@ -66,10 +66,27 @@ describe('MaintenanceWindowCancelDialog', () => {
 		render(MaintenanceWindowCancelDialog, { props: { open: true, window: WINDOW } });
 		expect(screen.getByText('Cancel maintenance window?')).toBeTruthy();
 		expect(screen.getByText('kernel upgrade')).toBeTruthy();
-		expect(screen.getByText(/Host: hv-01 \(node-1\)/)).toBeTruthy();
+		expect(screen.getByText(/Scope: node · hv-01 \(node-1\)/)).toBeTruthy();
 		expect(screen.getByText(/changes only this window record/i)).toBeTruthy();
 		expect(screen.getByText(/does not exit maintenance/i)).toBeTruthy();
 		expect(screen.getByText(/change any host or workload state/i)).toBeTruthy();
+	});
+
+	it('labels a legacy non-node scope truthfully without calling it a host', () => {
+		render(MaintenanceWindowCancelDialog, {
+			props: {
+				open: true,
+				window: {
+					...WINDOW,
+					scopeKind: 'cluster',
+					scopeId: 'cluster-prod',
+					scopeLabel: 'cluster cluster-prod',
+					hostName: null
+				}
+			}
+		});
+		expect(screen.getByText('Scope: cluster · cluster cluster-prod')).toBeTruthy();
+		expect(screen.queryByText(/^Host:/)).toBeNull();
 	});
 
 	it('cancels through mutateWithRefresh and reports the terminal result', async () => {

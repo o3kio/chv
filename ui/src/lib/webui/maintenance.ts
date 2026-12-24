@@ -218,6 +218,17 @@ function windowView(window: MaintenanceWindow, hostNames: Map<string, string>): 
 }
 
 /**
+ * An empty maintenance payload is only a truthful empty state when the live
+ * hosts load also succeeded; a hosts failure must stay visible as an error.
+ */
+export function shouldShowMaintenanceEmptyState(
+	view: MaintenanceView,
+	hostsError: boolean
+): boolean {
+	return view.empty && !hostsError;
+}
+
+/**
  * Map the maintenance read contract to the view model. Missing fields stay
  * absent/Unknown; the mapper never invents a cluster label or affected count.
  */

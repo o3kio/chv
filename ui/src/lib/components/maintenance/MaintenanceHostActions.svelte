@@ -128,7 +128,7 @@
 		this release. Exit maintenance requires fresh host evidence.
 	</p>
 
-	{#if outcome}
+	{#if outcome && !dialogOpen}
 		<OperationOutcomeNotice entry={outcome} fallbackTarget={lifecycleHost?.name ?? ''} />
 	{/if}
 	{#if actionError && !dialogOpen}
@@ -172,7 +172,13 @@
 	busy={lifecycleHost ? pendingFor(lifecycleHost.node_id) !== null : false}
 	onConfirm={confirmLifecycle}
 	onCancel={cancelDialog}
-/>
+>
+	{#snippet notice()}
+		{#if outcome}
+			<OperationOutcomeNotice entry={outcome} fallbackTarget={lifecycleHost?.name ?? ''} />
+		{/if}
+	{/snippet}
+</NodeLifecycleDialog>
 
 <style>
 	.host-actions {

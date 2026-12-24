@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import MaintenanceHostActions from './MaintenanceHostActions.svelte';
 import { getNode, mutateNode } from '#lib/bff/nodes.ts';
 import { BFFError } from '#lib/bff/client.ts';
-import { mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
+import { isMutationOutcomeError, mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
+import { operationOutcomes } from '#lib/stores/operation-outcome.svelte.ts';
 import type { MaintenanceHostView } from '#lib/webui/maintenance.ts';
 
 vi.mock('#lib/bff/nodes.ts', () => ({
@@ -62,11 +63,21 @@ describe('MaintenanceHostActions', () => {
 				summary: 'accepted'
 			});
 		vi.mocked(mutateWithRefresh).mockReset();
+		vi.mocked(isMutationOutcomeError).mockReset().mockReturnValue(false);
+		vi.mocked(operationOutcomes.byKey).mockReset().mockReturnValue(undefined);
 		mockMutationSuccess();
 	});
 
 	afterEach(() => {
 		cleanup();
+	});
+
+	it('shows a hosts load failure instead of a no-hosts hint', () => {
+		render(MaintenanceHostActions, {
+			props: { hosts: [], role: 'operator', roleResolved: true, hostsError: true }
+		});
+		expect(screen.getByRole('alert').textContent).toContain('Hosts could not be loaded');
+		expect(screen.queryByText('No live hosts are available for maintenance actions.')).toBeNull();
 	});
 
 	it('states host action limits and gates viewers with a visible role hint', () => {
@@ -169,6 +180,47 @@ describe('MaintenanceHostActions', () => {
 		const alert = await within(dialog).findByRole('alert');
 		expect(alert.textContent).toContain('DRAIN_BLOCKED');
 		expect(alert.textContent).toContain('workload(s)');
+		expect(screen.getByRole('dialog')).toBeTruthy();
+	});
+
+	it('shows an ambiguous outcome notice inside the open dialog instead of behind the modal', async () => {
+		const entry = {
+			key: 'out-key',
+			operationId: 'op-drain-1',
+			phase: 'ambiguous' as const,
+			action: 'drain',
+			actionLabel: 'Drain host',
+			targetKind: 'node',
+			targetId: 'node-1',
+			targetLabel: 'hv-01',
+			message: 'Drain request outcome is unknown.',
+			createdAt: 1,
+			updatedAt: 2
+		};
+		vi.mocked(isMutationOutcomeError).mockReturnValueOnce(true);
+		vi.mocked(operationOutcomes.byKey).mockImplementation((key) =>
+			key === 'out-key' ? entry : undefined
+		);
+		vi.mocked(mutateWithRefresh).mockRejectedValueOnce(
+			Object.assign(new Error('Drain request outcome is unknown.'), {
+				outcomePhase: 'ambiguous',
+				outcomeKey: 'out-key'
+			})
+		);
+		render(MaintenanceHostActions, {
+			props: { hosts: HOSTS, role: 'operator', roleResolved: true }
+		});
+		await fireEvent.click(screen.getAllByRole('button', { name: /^Drain host$/ })[0]);
+		const dialog = await screen.findByRole('dialog');
+		await within(dialog).findByText(/web-server \(vm-1\) — Running/);
+		await fireEvent.click(within(dialog).getByRole('button', { name: /^Drain host$/ }));
+
+		const notice = await within(dialog).findByTestId('operation-outcome');
+		expect(notice.getAttribute('data-phase')).toBe('ambiguous');
+		expect(notice.textContent).toContain('Drain request outcome is unknown.');
+		expect(notice.textContent).toContain('Check task history and current inventory before retrying');
+		expect(within(dialog).getByTestId('operation-reconcile')).toBeTruthy();
+		expect(screen.getAllByTestId('operation-outcome')).toHaveLength(1);
 		expect(screen.getByRole('dialog')).toBeTruthy();
 	});
 

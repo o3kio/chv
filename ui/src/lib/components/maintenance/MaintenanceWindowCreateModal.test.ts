@@ -89,6 +89,19 @@ describe('MaintenanceWindowCreateModal', () => {
 		expect(options).toEqual(['', 'node-1', 'node-2']);
 	});
 
+	it('reports a host load failure instead of claiming there are no live hosts', () => {
+		render(MaintenanceWindowCreateModal, {
+			props: { open: true, hosts: [], hostsError: true }
+		});
+		expect(screen.getByRole('alert').textContent).toContain('Hosts could not be loaded');
+		const select = byId<HTMLSelectElement>('maintenance-scope');
+		expect(select.disabled).toBe(true);
+		expect(select.options[0].textContent?.trim()).toBe('Hosts could not be loaded');
+		expect(screen.queryByText('No live hosts available')).toBeNull();
+		const submitButton = screen.getByRole('button', { name: /Create window/i }) as HTMLButtonElement;
+		expect(submitButton.disabled).toBe(true);
+	});
+
 	it('validates form inputs before calling the BFF', async () => {
 		render(MaintenanceWindowCreateModal, { props: { open: true, hosts: HOSTS } });
 		await submit();

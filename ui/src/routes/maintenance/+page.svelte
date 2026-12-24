@@ -14,7 +14,11 @@
 	import type { PageData } from './$types';
 	import { onMount } from 'svelte';
 	import { Activity, Plus } from 'lucide-svelte';
-	import { buildMaintenanceView, type MaintenanceWindowView } from '#lib/webui/maintenance.ts';
+	import {
+		buildMaintenanceView,
+		shouldShowMaintenanceEmptyState,
+		type MaintenanceWindowView
+	} from '#lib/webui/maintenance.ts';
 	import type {
 		CancelMaintenanceWindowResponse,
 		CreateMaintenanceWindowResponse
@@ -24,6 +28,7 @@
 
 	const page = getPageDefinition('/maintenance');
 	const maintenance = $derived(buildMaintenanceView(data.maintenance, data.hosts));
+	const showEmpty = $derived(shouldShowMaintenanceEmptyState(maintenance, data.hostsError));
 
 	let role = $state<string | null>(null);
 	let roleResolved = $state(false);
@@ -89,7 +94,7 @@
 
 	{#if data.error}
 		<ErrorState />
-	{:else if maintenance.empty}
+	{:else if showEmpty}
 		<EmptyInfrastructureState
 			title="No maintenance activity"
 			description="No maintenance windows are recorded and no hosts are available."
@@ -137,7 +142,7 @@
 						</div>
 						<div class="summary-row">
 							<span>Hosts</span>
-							<span>{maintenance.hosts.length}</span>
+							<span>{data.hostsError ? 'Unavailable' : maintenance.hosts.length}</span>
 						</div>
 						<div class="summary-row">
 							<span>Pending actions</span>
@@ -153,6 +158,7 @@
 <MaintenanceWindowCreateModal
 	bind:open={createOpen}
 	hosts={data.hosts.map((host) => ({ node_id: host.node_id, name: host.name }))}
+	hostsError={data.hostsError}
 	disabled={!canOperate}
 	disabledReason={roleHint ?? ''}
 	{onCreated}

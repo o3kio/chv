@@ -18,6 +18,7 @@
 	interface Props {
 		open?: boolean;
 		hosts: HostOption[];
+		hostsError?: boolean;
 		disabled?: boolean;
 		disabledReason?: string;
 		onCreated?: (result: CreateMaintenanceWindowResponse) => void;
@@ -26,6 +27,7 @@
 	let {
 		open = $bindable(false),
 		hosts,
+		hostsError = false,
 		disabled = false,
 		disabledReason = '',
 		onCreated
@@ -128,6 +130,9 @@
 		{#if disabled && disabledReason}
 			<p class="hint" role="status">{disabledReason}</p>
 		{/if}
+		{#if hostsError}
+			<p class="hint" role="alert">Hosts could not be loaded; reload before creating a window.</p>
+		{/if}
 		{#if formError}
 			<div class="form-error" role="alert">{formError}</div>
 		{/if}
@@ -152,7 +157,13 @@
 				disabled={submitting || disabled || hosts.length === 0}
 				aria-invalid={errors.scopeId ? 'true' : undefined}
 			>
-				<option value="">{hosts.length === 0 ? 'No live hosts available' : 'Select a host'}</option>
+				<option value="">
+					{hostsError
+						? 'Hosts could not be loaded'
+						: hosts.length === 0
+							? 'No live hosts available'
+							: 'Select a host'}
+				</option>
 				{#each hosts as host (host.node_id)}
 					<option value={host.node_id}>{host.name} ({host.node_id})</option>
 				{/each}

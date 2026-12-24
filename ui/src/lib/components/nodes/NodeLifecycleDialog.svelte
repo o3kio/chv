@@ -2,6 +2,7 @@
 	import Modal from '#lib/components/primitives/Modal.svelte';
 	import Button from '#lib/components/primitives/Button.svelte';
 	import { AlertTriangle } from 'lucide-svelte';
+	import type { Snippet } from 'svelte';
 	import type { NodeHostedVm } from '#lib/bff/types.ts';
 	import type { NodeLifecycleAction } from './node-lifecycle.ts';
 
@@ -15,6 +16,8 @@
 		workloadsState?: 'ready' | 'loading' | 'unavailable';
 		/** Mutation refusal/error text surfaced inside the open dialog. */
 		error?: string;
+		/** Optional outcome/reconcile notice rendered inside the open dialog. */
+		notice?: Snippet;
 		busy?: boolean;
 		onConfirm: (opts: {
 			allow_workload_stop: boolean;
@@ -32,6 +35,7 @@
 		workloads = [],
 		workloadsState = 'ready',
 		error = '',
+		notice,
 		busy = false,
 		onConfirm,
 		onCancel
@@ -193,6 +197,7 @@
 			</label>
 		{/if}
 
+		{@render notice?.()}
 		{#if error}
 			<p class="confirm-error" role="alert">{error}</p>
 		{/if}

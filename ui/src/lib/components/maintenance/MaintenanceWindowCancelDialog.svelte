@@ -88,7 +88,9 @@
 		{#if window}
 			<div class="window-summary">
 				<p class="summary-title">{window.reason || window.window_id}</p>
-				<p class="summary-meta">Host: {window.scopeLabel}</p>
+				<p class="summary-meta">
+					Scope: {window.scopeKind || 'unknown'} · {window.scopeLabel}
+				</p>
 				<p class="summary-meta">Starts: {window.startsAt} · Ends: {window.endsAt}</p>
 				<p class="summary-meta">Status: {window.status}</p>
 			</div>
