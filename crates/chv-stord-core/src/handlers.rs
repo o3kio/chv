@@ -921,8 +921,10 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
     }
 
     /// Compare a cached session against the full replay identity requested by
-    /// a new OpenVolume. Any mismatch is a typed Conflict; an old row with
-    /// empty replay fields can never pass this check (fail closed).
+    /// a new OpenVolume. Any mismatch is a typed Conflict. Pre-upgrade rows
+    /// with all new replay-identity columns empty preserve the historical
+    /// empty/absent-attachment_id replay contract, while explicit-id replays
+    /// and rows carrying any new identity field are checked strictly.
     #[allow(clippy::too_many_arguments)]
     fn validate_open_replay_identity(
         &self,
@@ -946,6 +948,42 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
                 "session volume '{}' does not match requested volume",
                 session.volume_id
             )));
+        }
+        // A row migrated from before the O2b replay-identity columns has all
+        // three fields empty. Preserve legacy OpenVolume replay only for an
+        // empty/absent attachment_id; explicit-id replays still fail closed,
+        // and any partially populated row goes through the strict path below.
+        let legacy_identity_absent = session.backend_locator.is_empty()
+            && session.open_options.is_empty()
+            && session.device_policy.is_empty();
+        if legacy_identity_absent {
+            if !attachment_id.is_empty() {
+                return Err(conflict(format!(
+                    "pre-upgrade session lacks replay identity and cannot authorize explicit attachment_id '{}'",
+                    attachment_id
+                )));
+            }
+            if session.export_path.is_empty() {
+                return Err(conflict("session has no carrier export path".to_string()));
+            }
+            if let Some(expected_backend_handle) = expected_backend_handle {
+                if session.backend_handle() != expected_backend_handle {
+                    return Err(conflict(format!(
+                        "session backend handle '{}' does not match opened handle '{}'",
+                        session.backend_handle(),
+                        expected_backend_handle
+                    )));
+                }
+            }
+            if let Some(expected_export_path) = expected_export_path {
+                if session.export_path != expected_export_path {
+                    return Err(conflict(format!(
+                        "session export path '{}' does not match opened path '{}'",
+                        session.export_path, expected_export_path
+                    )));
+                }
+            }
+            return Ok(());
         }
         if session.backend_class != locator.backend_class {
             return Err(conflict(format!(
@@ -9444,6 +9482,129 @@ mod tests {
             legacy_session.backend_handle(),
             legacy_session.attachment_handle
         );
+    }
+
+    /// ADR-053 O2b P2 compatibility: a pre-upgrade session row auto-migrated
+    /// with empty replay-identity columns must still support legacy
+    /// empty/absent-attachment_id OpenVolume replay for both relative and
+    /// absolute locators, while explicit-id replay of that row fails closed.
+    #[tokio::test]
+    async fn legacy_open_replay_accepts_pre_upgrade_hydrated_sessions() {
+        use rusqlite::{params, Connection};
+
+        for absolute in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("stord.db");
+            let volume_id = if absolute {
+                "vol-pre-upgrade-abs"
+            } else {
+                "vol-pre-upgrade-rel"
+            };
+            let locator = format!("{volume_id}.img");
+            let export_path = dir.path().join(&locator).to_string_lossy().to_string();
+            let handle = format!("local-{volume_id}-{locator}");
+            {
+                let conn = Connection::open(&db).unwrap();
+                conn.execute(
+                    "CREATE TABLE sessions (
+                        volume_id TEXT NOT NULL,
+                        attachment_handle TEXT NOT NULL,
+                        vm_id TEXT,
+                        export_kind TEXT NOT NULL,
+                        export_path TEXT NOT NULL,
+                        runtime_status TEXT NOT NULL,
+                        backend_class TEXT NOT NULL DEFAULT 'local',
+                        backend_handle TEXT NOT NULL DEFAULT '',
+                        PRIMARY KEY (volume_id, attachment_handle)
+                    )",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO sessions (volume_id, attachment_handle, vm_id, export_kind, export_path, runtime_status, backend_class, backend_handle)
+                     VALUES (?1, ?2, '', 'raw', ?3, 'open', 'local', '')",
+                    params![volume_id, handle, export_path],
+                )
+                .unwrap();
+            }
+
+            // Opening the store performs the additive auto-migration and reads
+            // back the pre-upgrade signature with empty new columns.
+            let store = crate::store::SessionStore::new(&db).unwrap();
+            let migrated = store.list().await.unwrap();
+            assert_eq!(migrated.len(), 1);
+            let hydrated = migrated[0].clone();
+            assert_eq!(hydrated.attachment_handle, handle);
+            assert_eq!(hydrated.export_path, export_path);
+            assert!(hydrated.backend_locator.is_empty());
+            assert!(hydrated.open_options.is_empty());
+            assert!(hydrated.device_policy.is_empty());
+
+            let mut svc = make_service(dir.path(), vec![dir.path().to_path_buf()]);
+            svc.set_store(crate::store::SessionStore::new(&db).unwrap());
+            svc.sessions().upsert(hydrated);
+
+            let request = |attachment_id: String| proto::OpenVolumeRequest {
+                meta: Some(proto::Meta {
+                    operation_id: "op-legacy-pre-upgrade-replay".to_string(),
+                    request_unix_ms: 0,
+                }),
+                volume_id: volume_id.to_string(),
+                backend: Some(proto::BackendLocator {
+                    backend_class: "local".to_string(),
+                    locator: if absolute {
+                        export_path.clone()
+                    } else {
+                        locator.clone()
+                    },
+                    options: Default::default(),
+                }),
+                policy: None,
+                lease: None,
+                standby: false,
+                attachment_id,
+            };
+            let open = |attachment_id: String| {
+                let svc = &svc;
+                async move {
+                    proto::storage_service_server::StorageService::open_volume(
+                        svc,
+                        Request::new(request(attachment_id)),
+                    )
+                    .await
+                    .unwrap()
+                    .into_inner()
+                }
+            };
+
+            let replay = open(String::new()).await;
+            let result = replay.result.as_ref().expect("replay result");
+            assert_eq!(
+                result.status, "OK",
+                "absolute={absolute}: pre-upgrade legacy replay must succeed: {result:?}"
+            );
+            assert_eq!(replay.volume_id, volume_id);
+            assert_eq!(replay.attachment_handle, handle);
+            assert_eq!(replay.export_kind, "raw");
+            assert_eq!(replay.export_path, export_path);
+            assert_eq!(svc.sessions().list().len(), 1);
+            let after = svc.sessions().list().pop().expect("session");
+            assert!(after.backend_locator.is_empty());
+            assert!(after.open_options.is_empty());
+            assert!(after.device_policy.is_empty());
+
+            // Explicit-id replay of the same pre-upgrade row remains strict
+            // and fails closed even when it names the stored handle.
+            let explicit = open(handle.clone()).await;
+            let result = explicit.result.as_ref().expect("explicit result");
+            assert_eq!(
+                result.error_code,
+                ErrorCode::CONFLICT,
+                "absolute={absolute}: explicit-id replay of a pre-upgrade row must conflict: {result:?}"
+            );
+            assert!(explicit.attachment_handle.is_empty());
+            assert_eq!(svc.sessions().list().len(), 1);
+        }
     }
 
     /// ADR-053 O2b review P1-1: every explicit-id OpenVolume replay shortcut

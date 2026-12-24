@@ -313,7 +313,9 @@ impl SessionStore {
         // the backend-internal handle. Existing/new rows default to empty,
         // which the Session helper treats as "same as attachment_handle".
         // The replay identity fields are additive for O2b review: legacy rows
-        // default to empty and fail replay comparison closed.
+        // default to empty. Empty/absent-attachment_id OpenVolume replay keeps
+        // the historical behavior when all three are empty; explicit-id and
+        // new-row replay comparisons stay strict.
         for (column, ddl) in [
             (
                 "backend_handle",

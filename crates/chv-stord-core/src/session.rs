@@ -29,8 +29,9 @@ pub struct Session {
     /// ADR-053 O2b review: canonical resolved backend locator/path requested
     /// when this session was opened. Every OpenVolume replay shortcut compares
     /// this plus `open_options`/`device_policy`/export/identity/attachment
-    /// state and fails closed with Conflict on any mismatch. Legacy rows
-    /// default to empty and therefore never pass a replay identity check.
+    /// state and fails closed with Conflict on any mismatch. Pre-upgrade rows
+    /// default all three fields to empty and preserve legacy empty/absent
+    /// attachment_id replay only; explicit-id replay stays strict.
     pub backend_locator: String,
     /// Canonical serialization of the requested open options map.
     pub open_options: String,
