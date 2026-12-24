@@ -153,6 +153,7 @@ pub enum LegacyVmMutation {
     AttachNetwork {
         vm_id: String,
         attachment: NetworkAttachmentRef,
+        online: bool,
     },
     DetachNetwork {
         vm_id: String,
@@ -363,12 +364,20 @@ pub fn adapt_legacy_vm_mutation(
                 },
             )
         }
-        LegacyVmMutation::AttachNetwork { vm_id, attachment } => {
+        LegacyVmMutation::AttachNetwork {
+            vm_id,
+            attachment,
+            online,
+        } => {
             attachment.validate()?;
             let vm_id = VmId::new(vm_id)?;
             (
                 vm_id.clone(),
-                MutationCommand::AttachNetwork { vm_id, attachment },
+                MutationCommand::AttachNetwork {
+                    vm_id,
+                    attachment,
+                    online,
+                },
             )
         }
         LegacyVmMutation::DetachNetwork {
@@ -3962,6 +3971,7 @@ mod tests {
                         LegacyVmMutation::AttachNetwork {
                             vm_id: "vm-a".into(),
                             attachment: converted.clone(),
+                            online: false,
                         },
                         version(3),
                     )

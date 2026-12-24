@@ -51,6 +51,9 @@ struct AttachmentMetadata {
     vm_id: String,
     network_id: String,
     mac_address: Option<String>,
+    /// Attach outcome retained in-process so an explicit caller-side rollback
+    /// can restore a reused tap and revert DHCP without deleting the tap.
+    rollback_outcome: Option<AttachVmNicOutcome>,
 }
 
 /// Build the durable snapshot from the in-memory desired state, dropping a half
@@ -1867,6 +1870,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                 let bridge_name = state.bridge_name.clone();
                 let namespace_handle = outcome.namespace_handle.clone();
                 let tap_handle = outcome.tap_handle.clone();
+                let tap_created = outcome.tap_created;
                 if let Err(e) = self.ebpf.load_policy_program(&tap_handle).await {
                     tracing::error!(tap = %tap_handle, error = %e, "eBPF policy load failed — refusing NIC attach (default-deny)");
                     self.ebpf_load_failures.fetch_add(1, Ordering::Relaxed);
@@ -1938,13 +1942,14 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                         vm_id: nic.vm_id.clone(),
                         network_id: nic.network_id.clone(),
                         mac_address: metadata_mac,
+                        rollback_outcome: Some(outcome),
                     },
                 );
                 Ok(Response::new(proto::AttachVmNicResponse {
                     result: Some(Self::ok_result()),
                     namespace_handle,
                     tap_handle,
-                    tap_created: outcome.tap_created,
+                    tap_created,
                 }))
             }
             Err(e) => Ok(Response::new(proto::AttachVmNicResponse {
@@ -1984,18 +1989,43 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             }
         }
 
-        match self
-            .executor
-            .detach_vm_nic(
-                &req.nic_id,
-                chv_common::AttachmentOwnership {
-                    vm_id: req.vm_id.clone(),
-                    operation_id: req.meta.as_ref().map(|m| m.operation_id.clone()),
-                    requester: None,
-                },
-            )
-            .await
-        {
+        let ownership = chv_common::AttachmentOwnership {
+            vm_id: req.vm_id.clone(),
+            operation_id: req.meta.as_ref().map(|m| m.operation_id.clone()),
+            requester: None,
+        };
+        if req.preserve_tap {
+            // ADR-053 O2c rollback of a just-attached port whose tap was
+            // reused: never delete the pre-existing tap. Restore its prior
+            // state and revert the DHCP transaction when this process retained
+            // the attach outcome; otherwise release only the DHCP reservation.
+            if let Some(outcome) = metadata
+                .as_ref()
+                .and_then(|entry| entry.rollback_outcome.as_ref())
+            {
+                return match self
+                    .executor
+                    .rollback_attach_vm_nic(&req.nic_id, outcome, ownership)
+                    .await
+                {
+                    Ok(()) => {
+                        self.attachment_metadata.remove(&metadata_key);
+                        Ok(Response::new(Self::ok_result()))
+                    }
+                    Err(e) => Ok(Response::new(Self::err_result(&e))),
+                };
+            }
+            if let Err(e) = self
+                .dhcp
+                .remove_dhcp_host(&req.network_id, &req.vm_mac)
+                .await
+            {
+                return Ok(Response::new(Self::err_result(&e)));
+            }
+            self.attachment_metadata.remove(&metadata_key);
+            return Ok(Response::new(Self::ok_result()));
+        }
+        match self.executor.detach_vm_nic(&req.nic_id, ownership).await {
             Ok(()) => {
                 // #792: the tap is gone (or was already absent); release this
                 // NIC's DHCP reservation. Empty `vm_mac` keeps legacy callers

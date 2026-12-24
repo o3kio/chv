@@ -18,6 +18,11 @@ pub struct VmNicAttachmentRequest {
     /// route from the target network's durable CIDR/gateway. Attach/replace
     /// require non-empty IPAM addressing before dispatch; detach ignores it.
     pub addressing: Option<cellhv_core_types::NicAddressing>,
+    /// ADR-053 O2c: additive explicit live NIC attach intent. Absent/false
+    /// (the default for every pre-existing caller) preserves stopped B1
+    /// behavior byte-for-byte; true requires explicit attachment id/MAC/
+    /// addressing and the default-off online-nic-attach capability gate.
+    pub online: bool,
 }
 
 /// #990: result of an audited operator clone-target reclaim.
@@ -179,10 +184,22 @@ pub trait MutationService: Send + Sync {
     /// keep compiling without pretending the mutation was dispatched.
     async fn attach_vm_nic(
         &self,
-        _request: VmNicAttachmentRequest,
+        request: VmNicAttachmentRequest,
         _requested_by: String,
         _audit: Option<&crate::audit::AuditOutboxTicket>,
     ) -> Result<MutateVmResponse, BffError> {
+        // ADR-053 O2c: adapters that do not override online NIC attach must
+        // fail closed instead of silently dropping online intent. Offline
+        // requests keep the historical NotImplemented behavior.
+        if request.online {
+            return Err(BffError::ClusterApi {
+                status: 501,
+                code: "FEATURE_UNAVAILABLE".to_string(),
+                message: "online-nic-attach capability is not available through this adapter; \
+                          refusing online NIC attach"
+                    .to_string(),
+            });
+        }
         Err(BffError::NotImplemented(
             "network attachments are not supported by this mutation adapter".into(),
         ))
@@ -191,10 +208,15 @@ pub trait MutationService: Send + Sync {
     /// B1 (#1201): detach a NIC from a stopped core-managed VM.
     async fn detach_vm_nic(
         &self,
-        _request: VmNicAttachmentRequest,
+        request: VmNicAttachmentRequest,
         _requested_by: String,
         _audit: Option<&crate::audit::AuditOutboxTicket>,
     ) -> Result<MutateVmResponse, BffError> {
+        if request.online {
+            return Err(BffError::BadRequest(
+                "online NIC detach is not supported; detach remains stopped-only".into(),
+            ));
+        }
         Err(BffError::NotImplemented(
             "network attachments are not supported by this mutation adapter".into(),
         ))
@@ -203,10 +225,15 @@ pub trait MutationService: Send + Sync {
     /// B1 (#1201): replace a NIC's network attachment in one Core operation.
     async fn replace_vm_nic(
         &self,
-        _request: VmNicAttachmentRequest,
+        request: VmNicAttachmentRequest,
         _requested_by: String,
         _audit: Option<&crate::audit::AuditOutboxTicket>,
     ) -> Result<MutateVmResponse, BffError> {
+        if request.online {
+            return Err(BffError::BadRequest(
+                "online NIC replace is not supported; replace remains stopped-only".into(),
+            ));
+        }
         Err(BffError::NotImplemented(
             "network attachments are not supported by this mutation adapter".into(),
         ))

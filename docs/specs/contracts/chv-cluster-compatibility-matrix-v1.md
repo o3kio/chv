@@ -124,15 +124,15 @@ used in the support matrix as a shipped capability.
 | `backup.nfs`, `backup.s3` | Backup target kinds. | Target refused. |
 | `online-volume-resize` | Core-managed online growth of an attached volume on a running VM (ADR-053; O2a carrier/stord/runtime path implemented behind a default-off internal gate, unqualified). | Online resize refused (`FEATURE_UNAVAILABLE`) by default. The agent does not advertise the token; CP/BFF admit online intent only when the internal gate is enabled and the owning node's durable `ServiceVersions.feature_capabilities` report contains the exact token (additive CP migration `0107_node_feature_capabilities.sql`); absent/empty/stale/malformed report fails closed before journaling. No UI/CLI online control exists; stopped/offline resize behavior unchanged. **Default false; not advertised today.** |
 | `online-volume-attach` | Core-managed attachment of an additional disk to a running VM (ADR-053; O2b carrier/stord/runtime path implemented behind a default-off internal gate, unqualified). | Online disk attach refused (`FEATURE_UNAVAILABLE`/typed validation) by default. The agent does not advertise the token; CP/BFF admit explicit online intent only when the internal gate is enabled, authority is exact `core-managed`, the volume/VM/attachment/state are qualified (local raw data, clean detached ownership, strict desired+observed `Running`, safe exact `attachment_id != volume_id`), and the owning node's durable `ServiceVersions.feature_capabilities` report contains the exact token (reusing CP migration `0107_node_feature_capabilities.sql`); absent/empty/stale/malformed report and legacy/NULL/unknown/`core-native` authority fail closed before journaling and dispatch rechecks withdrawal. No UI/CLI online control exists; stopped/offline attach behavior and canonical requests/digests remain unchanged. **Default false; not advertised today.** |
-| `online-nic-attach` | Core-managed addition of a NIC to a running VM (ADR-053, design-only). | Live NIC attach refused; stopped-VM attach/detach/replace behavior unchanged. **Default false; not advertised today.** |
+| `online-nic-attach` | Core-managed addition of a NIC to a running VM (ADR-053; O2c distinct Core/runtime live path implemented behind a default-off internal gate, unqualified). | Online NIC attach refused (`FEATURE_UNAVAILABLE`/typed validation) by default. The agent does not advertise the token; CP/BFF admit explicit online intent only when the internal gate is enabled, authority is exact `core-managed`, the target is strict desired+observed `Running` with an access-mode network and explicit safe attachment id distinct from the network ref/derived id/VM id, canonical MAC, complete explicit IPv4 addressing, and no missing/duplicate/conflicting attachment, and the owning node's durable `ServiceVersions.feature_capabilities` report contains the exact token (reusing CP migration `0107_node_feature_capabilities.sql`); absent/empty/stale/malformed report and legacy/NULL/unknown/`core-native` authority fail closed before journaling and dispatch rechecks withdrawal. No UI/CLI online control or guest-network/live-KVM qualification exists; stopped-VM attach/detach/replace behavior and stopped B1 canonical requests/digests remain unchanged. **Default false; not advertised today.** |
 
 The three online tokens are contract names defined by
 [ADR-053](../adr/053-online-volume-and-network-attachment.md). They are
 default false, unadvertised until Phases O3/O4 qualification and enablement
 complete, and never inferred from the presence of additive proto fields or a
-legacy endpoint. O2a (`online-volume-resize`) and O2b (`online-volume-attach`)
-implement internal default-off paths only; `online-nic-attach` remains
-design-only. A CP MUST refuse an online intent before journaling when the
+legacy endpoint. O2a (`online-volume-resize`), O2b (`online-volume-attach`),
+and O2c (`online-nic-attach`) implement internal default-off paths only and no
+token is advertised. A CP MUST refuse an online intent before journaling when the
 token is absent and MUST NOT send online fields to an older/non-advertising
 node.
 
@@ -307,9 +307,10 @@ Supported matrix row as rendered in docs:
 
 The online tokens `online-volume-resize`, `online-volume-attach`, and
 `online-nic-attach` are **no** in every current pair until qualified and
-advertised; O2a's default-off internal online volume-resize implementation and
-O2b's default-off internal online disk-attach implementation are not advertised
-by agents and require an exact durable owning-node capability report that fails
+advertised; O2a's default-off internal online volume-resize implementation,
+O2b's default-off internal online disk-attach implementation, and O2c's
+default-off internal live NIC attach implementation are not advertised by
+agents and require an exact durable owning-node capability report that fails
 closed when absent/stale/malformed; they change no support entry, and a support
 table must not render any of them as supported from this design record.
 

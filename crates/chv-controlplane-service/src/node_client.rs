@@ -1691,6 +1691,32 @@ impl NodeClient {
         operation_id: &str,
         requested_by: Option<&str>,
     ) -> Result<proto::AckResponse, ChvError> {
+        self.attach_network_with_online(
+            node_id,
+            vm_id,
+            attachment,
+            generation,
+            operation_id,
+            requested_by,
+            false,
+        )
+        .await
+    }
+
+    /// ADR-053 O2c: dispatch an explicit online NIC attach. Absent/false
+    /// preserves the stopped B1 wire shape byte-for-byte; online intent is
+    /// carried only on the distinct live Core path with no legacy fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn attach_network_with_online(
+        &mut self,
+        node_id: &str,
+        vm_id: &str,
+        attachment: proto::NetworkAttachmentSpec,
+        generation: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+        online: bool,
+    ) -> Result<proto::AckResponse, ChvError> {
         let req = proto::AttachNetworkRequest {
             meta: Some(proto::RequestMeta {
                 operation_id: operation_id.to_string(),
@@ -1702,7 +1728,7 @@ impl NodeClient {
             node_id: node_id.to_string(),
             vm_id: vm_id.to_string(),
             attachment: Some(attachment),
-            online: false,
+            online,
         };
         let method = "attach_network";
         let span = tracing::info_span!("attach_network", operation_id);

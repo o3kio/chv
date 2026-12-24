@@ -116,6 +116,14 @@ pub enum MutationCommand {
     AttachNetwork {
         vm_id: VmId,
         attachment: cellhv_core_types::NetworkAttachmentRef,
+        /// ADR-053 O2c: explicit online NIC attach intent. Absent/false
+        /// preserves the historical stopped B1 canonical request and
+        /// fingerprint byte-for-byte. When true admission requires a strictly
+        /// desired+observed Running VM and a qualified access-mode attachment;
+        /// execution uses the distinct live VMM/nwd path and never the
+        /// stopped seam or legacy AddNet handler.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        online: bool,
     },
     DetachNetwork {
         vm_id: VmId,
@@ -1879,7 +1887,11 @@ impl OperationService {
                 current.resource_version = expected_next(expected)?;
                 Ok(Some(current))
             }
-            MutationCommand::AttachNetwork { vm_id, attachment } => {
+            MutationCommand::AttachNetwork {
+                vm_id,
+                attachment,
+                online,
+            } => {
                 // B1: attach is a dedicated attachment operation. Validate the
                 // attachment and append it to the durable desired topology.
                 // NICs are unique by `attachment_id` only: a VM may carry
@@ -1888,6 +1900,17 @@ impl OperationService {
                     .validate()
                     .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
                 let mut current = self.store.get_vm(vm_id)?;
+                if *online {
+                    validate_online_network_attach_attachment(vm_id, attachment)?;
+                    if current.requested_power_state != RequestedPowerState::Running
+                        || current.observed_power_state != ObservedPowerState::Running
+                    {
+                        return Err(OperationServiceError::Invalid(
+                            "online AttachNetwork requires the target VM to be desired+observed Running"
+                                .to_owned(),
+                        ));
+                    }
+                }
                 if let Some(existing) = current
                     .networks
                     .iter()
@@ -2953,6 +2976,71 @@ fn validate_online_attach_attachment(
     Ok(())
 }
 
+/// ADR-053 O2c: static qualification for an explicit online NIC attach.
+///
+/// Online NIC attach is limited to a new access-mode attachment with canonical
+/// safe colon-free ids, an explicit MAC/addressing, and an attachment id that
+/// is not the legacy VM/network-derived identity. Unsupported network
+/// modes/classes and durable VM/network state are enforced by the CP and store
+/// at admission time.
+fn validate_online_network_attach_attachment(
+    vm_id: &VmId,
+    attachment: &cellhv_core_types::NetworkAttachmentRef,
+) -> Result<()> {
+    cellhv_core_types::require_safe_id(vm_id.as_str(), "vm_id")
+        .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+    let legacy_id = format!("{}-{}", vm_id.as_str(), attachment.network_ref);
+    if attachment.attachment_id == attachment.network_ref
+        || attachment.attachment_id == legacy_id
+        || attachment.attachment_id == vm_id.as_str()
+    {
+        return Err(OperationServiceError::Invalid(
+            "online AttachNetwork requires an explicit attachment_id not derived from vm/network \
+             identity; the legacy derived attachment id is forbidden"
+                .to_owned(),
+        ));
+    }
+    if attachment.mac_address.is_none() {
+        return Err(OperationServiceError::Invalid(
+            "online AttachNetwork requires an explicit canonical MAC address".to_owned(),
+        ));
+    }
+    let Some(addressing) = attachment.addressing.as_ref() else {
+        return Err(OperationServiceError::Invalid(
+            "online AttachNetwork requires explicit IPv4 addressing".to_owned(),
+        ));
+    };
+    if addressing.cidr.trim().is_empty() || addressing.gateway.trim().is_empty() {
+        return Err(OperationServiceError::Invalid(
+            "online AttachNetwork requires complete explicit IPv4 addressing \
+             (ip_address, cidr, gateway)"
+                .to_owned(),
+        ));
+    }
+    let access_mode = attachment.l2.as_ref().is_some_and(|l2| {
+        l2.vlan_id.is_some()
+            || l2
+                .uplink_iface
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+            || l2
+                .l2_segment_id
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+            || l2.migratable
+            || l2
+                .role
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty() && value.trim() != "tenant")
+    });
+    if !access_mode {
+        return Err(OperationServiceError::Invalid(
+            "online AttachNetwork only qualifies access-mode network attachments".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 const DELETE_VOLUME_BACKEND_CLASSES: &[&str] = &["local", "iscsi", "ceph", "lvm", "nfs"];
 /// Core-managed detached snapshot deletion is qualified only for the local
 /// carrier family. Non-local deletion remains available only through the
@@ -3023,6 +3111,18 @@ fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
                         .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
                     if *online {
                         validate_online_attach_attachment(vm_id, attachment)?;
+                    }
+                }
+                MutationCommand::AttachNetwork {
+                    vm_id,
+                    attachment,
+                    online,
+                } => {
+                    attachment
+                        .validate()
+                        .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                    if *online {
+                        validate_online_network_attach_attachment(vm_id, attachment)?;
                     }
                 }
                 MutationCommand::MigrateVm {
@@ -4586,6 +4686,7 @@ mod tests {
                 MutationCommand::AttachNetwork {
                     vm_id: VmId::new("a").unwrap(),
                     attachment,
+                    online: false,
                 },
                 id,
                 key,
@@ -4683,6 +4784,7 @@ mod tests {
                 MutationCommand::AttachNetwork {
                     vm_id: vm_id.clone(),
                     attachment: first.clone(),
+                    online: false,
                 },
                 "op-2",
                 "attach",
@@ -4701,6 +4803,7 @@ mod tests {
                 MutationCommand::AttachNetwork {
                     vm_id: vm_id.clone(),
                     attachment: second_same_network.clone(),
+                    online: false,
                 },
                 "op-2b",
                 "attach-second-same-network",
@@ -4720,6 +4823,7 @@ mod tests {
                 MutationCommand::AttachNetwork {
                     vm_id: vm_id.clone(),
                     attachment: first.clone(),
+                    online: false,
                 },
                 "op-3",
                 "attach-again",
@@ -4736,6 +4840,7 @@ mod tests {
                 MutationCommand::AttachNetwork {
                     vm_id: vm_id.clone(),
                     attachment: nic("nic-1", "network-other"),
+                    online: false,
                 },
                 "op-3b",
                 "attach-conflicting-spec",
@@ -4752,6 +4857,7 @@ mod tests {
                 MutationCommand::AttachNetwork {
                     vm_id: vm_id.clone(),
                     attachment: nic("nic-invalid", "../network"),
+                    online: false,
                 },
                 "op-3c",
                 "attach-invalid",
@@ -4764,6 +4870,7 @@ mod tests {
                 MutationCommand::AttachNetwork {
                     vm_id: vm_id.clone(),
                     attachment: nic("nic-cas", "network-1"),
+                    online: false,
                 },
                 "op-3d",
                 "attach-stale-cas",
@@ -9785,6 +9892,368 @@ mod tests {
         assert!(
             matches!(duplicate, OperationServiceError::Invalid(ref message) if message.contains("already attached")),
             "unexpected duplicate refusal: {duplicate:?}"
+        );
+    }
+
+    // ---- ADR-053 O2c online NIC attach carrier and acceptance ----
+
+    fn online_network_attachment(
+        network_ref: &str,
+        attachment_id: &str,
+    ) -> cellhv_core_types::NetworkAttachmentRef {
+        cellhv_core_types::NetworkAttachmentRef {
+            attachment_id: attachment_id.to_owned(),
+            network_ref: network_ref.to_owned(),
+            mac_address: Some("02:00:00:00:00:41".to_owned()),
+            addressing: Some(cellhv_core_types::NicAddressing {
+                ip_address: "10.60.0.11".to_owned(),
+                cidr: "10.60.0.0/24".to_owned(),
+                gateway: "10.60.0.1".to_owned(),
+            }),
+            firewall_policy_json: None,
+            l2: Some(cellhv_core_types::NetworkAttachmentL2 {
+                vlan_id: Some(100),
+                uplink_iface: Some("eth0".to_owned()),
+                l2_segment_id: None,
+                mtu: None,
+                dhcp_mode: Some("external".to_owned()),
+                migratable: false,
+                role: None,
+            }),
+        }
+    }
+
+    fn online_attach_network_command(
+        vm_id: &str,
+        network_ref: &str,
+        attachment_id: &str,
+    ) -> MutationCommand {
+        MutationCommand::AttachNetwork {
+            vm_id: VmId::new(vm_id).unwrap(),
+            attachment: online_network_attachment(network_ref, attachment_id),
+            online: true,
+        }
+    }
+
+    fn running_online_network_service(
+        vm_name: &str,
+    ) -> (TempDir, std::path::PathBuf, OperationService, VmId) {
+        let (dir, path, mut service) = service();
+        let vm_id = VmId::new(vm_name).unwrap();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm(vm_name),
+                },
+                "create-online-net",
+                "create-online-net-key",
+                1,
+            ))
+            .unwrap();
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Stopped)
+            .unwrap();
+        service
+            .submit(submission(
+                MutationCommand::StartVm {
+                    vm_id: vm_id.clone(),
+                },
+                "start-online-net",
+                "start-online-net-key",
+                1,
+            ))
+            .unwrap();
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Running)
+            .unwrap();
+        (dir, path, service, vm_id)
+    }
+
+    #[test]
+    fn attach_network_online_canonical_serialization_preserves_offline_bytes() {
+        let attachment = online_network_attachment("net-bytes", "nic-offline");
+        let offline = MutationCommand::AttachNetwork {
+            vm_id: VmId::new("vm-bytes").unwrap(),
+            attachment: attachment.clone(),
+            online: false,
+        };
+        let json = serde_json::to_value(&offline).unwrap();
+        assert!(
+            json.get("online").is_none(),
+            "absent/default online must not materialize in offline canonical bytes: {json}"
+        );
+        let mut historical_attachment = serde_json::to_value(&attachment).unwrap();
+        // Historical B1 attachment without online intent.
+        let historical = serde_json::json!({
+            "command": "attach_network",
+            "vm_id": "vm-bytes",
+            "attachment": historical_attachment.take(),
+        });
+        assert_eq!(
+            json, historical,
+            "offline attach network canonical bytes must not drift"
+        );
+        let offline_fp = canonical_request_fingerprint(&serde_json::json!({
+            "command": offline,
+            "expected_vm_version": 1,
+        }))
+        .unwrap();
+        let historical_fp = canonical_request_fingerprint(&serde_json::json!({
+            "command": historical,
+            "expected_vm_version": 1,
+        }))
+        .unwrap();
+        assert_eq!(offline_fp, historical_fp);
+
+        let online = online_attach_network_command("vm-bytes", "net-bytes", "nic-online");
+        let online_json = serde_json::to_value(&online).unwrap();
+        assert_eq!(online_json["online"], serde_json::json!(true));
+        let online_fp = canonical_request_fingerprint(&serde_json::json!({
+            "command": online,
+            "expected_vm_version": 1,
+        }))
+        .unwrap();
+        assert_ne!(online_fp, offline_fp);
+        let other = online_attach_network_command("vm-bytes", "net-bytes", "nic-other");
+        let other_fp = canonical_request_fingerprint(&serde_json::json!({
+            "command": other,
+            "expected_vm_version": 1,
+        }))
+        .unwrap();
+        assert_ne!(
+            online_fp, other_fp,
+            "explicit attachment identity must bind into the online network fingerprint"
+        );
+
+        // Malformed/unknown online fields fail strict deserialization.
+        let mut wrong_bool = serde_json::to_value(&online).unwrap();
+        wrong_bool["online"] = serde_json::json!("true");
+        assert!(serde_json::from_value::<MutationCommand>(wrong_bool).is_err());
+        let mut unknown = serde_json::to_value(&online).unwrap();
+        unknown["online_nic"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<MutationCommand>(unknown).is_err());
+        let mut partial = serde_json::to_value(&online).unwrap();
+        partial["attachment"]
+            .as_object_mut()
+            .unwrap()
+            .remove("mac_address");
+        assert!(serde_json::from_value::<MutationCommand>(partial).is_ok());
+        // Missing MAC parses but fails online qualification below.
+    }
+
+    #[test]
+    fn attach_network_online_validates_qualified_fields_identity_and_running_state() {
+        let (_dir, _path, mut service, vm_id) = running_online_network_service("vm-online-net");
+        let vm_lock = OperationSubject::Vm(VmId::new("vm-online-net").unwrap());
+        let online = online_attach_network_command("vm-online-net", "net-online", "nic-online");
+        let subjects = online.lock_subjects();
+        assert!(
+            subjects.contains(&vm_lock),
+            "online NIC attach must lock the target VM: {subjects:?}"
+        );
+
+        let version_now = service.vm(&vm_id).unwrap().resource_version.get();
+        let mut cases: Vec<(&str, MutationCommand)> = Vec::new();
+        macro_rules! case {
+            ($name:literal, $mutate:expr) => {{
+                let mut cmd =
+                    online_attach_network_command("vm-online-net", "net-online", "nic-online");
+                if let MutationCommand::AttachNetwork { attachment, .. } = &mut cmd {
+                    ($mutate)(attachment);
+                }
+                cases.push(($name, cmd));
+            }};
+        }
+        case!(
+            "missing MAC",
+            |a: &mut cellhv_core_types::NetworkAttachmentRef| {
+                a.mac_address = None;
+            }
+        );
+        case!(
+            "missing addressing",
+            |a: &mut cellhv_core_types::NetworkAttachmentRef| {
+                a.addressing = None;
+            }
+        );
+        case!(
+            "missing access mode",
+            |a: &mut cellhv_core_types::NetworkAttachmentRef| {
+                a.l2 = None;
+            }
+        );
+        case!(
+            "mtu-only non-access L2",
+            |a: &mut cellhv_core_types::NetworkAttachmentRef| {
+                a.l2 = Some(cellhv_core_types::NetworkAttachmentL2 {
+                    mtu: Some(1400),
+                    ..Default::default()
+                });
+            }
+        );
+        case!(
+            "tenant-only L2",
+            |a: &mut cellhv_core_types::NetworkAttachmentRef| {
+                a.l2 = Some(cellhv_core_types::NetworkAttachmentL2 {
+                    role: Some("tenant".to_owned()),
+                    ..Default::default()
+                });
+            }
+        );
+        case!(
+            "malformed access L2",
+            |a: &mut cellhv_core_types::NetworkAttachmentRef| {
+                a.l2 = Some(cellhv_core_types::NetworkAttachmentL2 {
+                    vlan_id: Some(100),
+                    uplink_iface: None,
+                    ..Default::default()
+                });
+            }
+        );
+        case!(
+            "legacy derived id",
+            |a: &mut cellhv_core_types::NetworkAttachmentRef| {
+                a.attachment_id = "vm-online-net-net-online".to_owned();
+            }
+        );
+        case!(
+            "attachment equals network",
+            |a: &mut cellhv_core_types::NetworkAttachmentRef| {
+                a.attachment_id = "net-online".to_owned();
+            }
+        );
+        case!(
+            "unsafe attachment id",
+            |a: &mut cellhv_core_types::NetworkAttachmentRef| {
+                a.attachment_id = "../nic".to_owned();
+            }
+        );
+        case!(
+            "unsafe network id",
+            |a: &mut cellhv_core_types::NetworkAttachmentRef| {
+                a.network_ref = "../net".to_owned();
+            }
+        );
+        for (index, (label, command)) in cases.into_iter().enumerate() {
+            let error = service
+                .submit(submission(
+                    command,
+                    &format!("online-nic-invalid-{index}"),
+                    &format!("online-nic-invalid-key-{index}"),
+                    version_now,
+                ))
+                .expect_err(label);
+            assert!(
+                matches!(error, OperationServiceError::Invalid(_)),
+                "{label}: expected Invalid, got {error:?}"
+            );
+        }
+        // Strict desired+observed Running is required before journaling.
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Paused)
+            .unwrap();
+        let error = service
+            .submit(submission(
+                online_attach_network_command("vm-online-net", "net-online", "nic-online"),
+                "online-nic-not-running",
+                "online-nic-not-running-key",
+                version_now,
+            ))
+            .expect_err("paused observed VM must refuse online NIC attach");
+        assert!(
+            matches!(error, OperationServiceError::Invalid(ref message) if message.contains("Running")),
+            "unexpected non-running refusal: {error:?}"
+        );
+    }
+
+    #[test]
+    fn attach_network_online_accepts_qualified_running_vm_and_replays_idempotently() {
+        let (_dir, _path, mut service, vm_id) = running_online_network_service("vm-online-net");
+        let version_now = service.vm(&vm_id).unwrap().resource_version.get();
+        let command = online_attach_network_command("vm-online-net", "net-online", "nic-online");
+        let accepted = service
+            .submit(submission(
+                command.clone(),
+                "online-nic-accept",
+                "online-nic-key",
+                version_now,
+            ))
+            .expect("qualified online NIC attach must accept");
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(accepted.operation.kind, OperationKind::AttachNetwork);
+        let desired = service.vm(&vm_id).unwrap();
+        assert!(desired.networks.iter().any(|item| {
+            item.attachment_id == "nic-online" && item.network_ref == "net-online"
+        }));
+        let events = service
+            .list_operation_events(&accepted.operation.id)
+            .unwrap();
+        assert!(!events
+            .iter()
+            .any(|event| event.kind == "attach.device_added"));
+        let entry = service.operation(&accepted.operation.id).unwrap();
+        assert_eq!(entry.operation.status, OperationStatus::Accepted);
+
+        // Exact replay converges on the same canonical request/fingerprint.
+        let replay = service
+            .submit(submission(
+                command.clone(),
+                "online-nic-accept",
+                "online-nic-key",
+                version_now,
+            ))
+            .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(replay.operation.id, accepted.operation.id);
+        assert_eq!(
+            replay.operation.request_fingerprint,
+            accepted.operation.request_fingerprint
+        );
+
+        // Changed online identity under the same key is an idempotency conflict.
+        let changed = online_attach_network_command("vm-online-net", "net-online", "nic-other");
+        let conflict = service
+            .submit(submission(
+                changed.clone(),
+                "online-nic-accept",
+                "online-nic-key",
+                version_now,
+            ))
+            .expect_err("changed online NIC identity on same key must conflict");
+        assert!(matches!(
+            conflict,
+            OperationServiceError::Store(StoreError::IdempotencyConflict { .. })
+        ));
+        // A different attachment on the same network is allowed (multiple NICs
+        // per network are valid); reusing an attachment id for another network conflicts.
+        let current_version = service.vm(&vm_id).unwrap().resource_version.get();
+        let mut second_command =
+            online_attach_network_command("vm-online-net", "net-online", "nic-second");
+        if let MutationCommand::AttachNetwork { attachment, .. } = &mut second_command {
+            attachment.mac_address = Some("02:00:00:00:00:42".to_owned());
+            attachment.addressing.as_mut().unwrap().ip_address = "10.60.0.12".to_owned();
+        }
+        let second = service
+            .submit(submission(
+                second_command,
+                "online-nic-second",
+                "online-nic-second-key",
+                current_version,
+            ))
+            .expect("second NIC on same network must accept");
+        assert_eq!(second.disposition, Acceptance::Accepted);
+        let current_version = service.vm(&vm_id).unwrap().resource_version.get();
+        let duplicate_id = service
+            .submit(submission(
+                online_attach_network_command("vm-online-net", "net-other", "nic-online"),
+                "online-nic-dup-id",
+                "online-nic-dup-id-key",
+                current_version,
+            ))
+            .expect_err("reusing attachment id on another network must fail");
+        assert!(
+            matches!(duplicate_id, OperationServiceError::Invalid(ref message) if message.contains("is already attached")),
+            "unexpected duplicate refusal: {duplicate_id:?}"
         );
     }
 }

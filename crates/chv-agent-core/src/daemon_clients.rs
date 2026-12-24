@@ -2341,6 +2341,34 @@ impl NwdClient {
         vm_mac: &str,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        self.detach_vm_nic_with_tap_policy(nic_id, vm_id, network_id, vm_mac, false, operation_id)
+            .await
+    }
+
+    /// Roll back a just-attached port while preserving a reused tap. See
+    /// `DetachVmNicRequest.preserve_tap`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn detach_vm_nic_preserving_tap(
+        &mut self,
+        nic_id: &str,
+        vm_id: &str,
+        network_id: &str,
+        vm_mac: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        self.detach_vm_nic_with_tap_policy(nic_id, vm_id, network_id, vm_mac, true, operation_id)
+            .await
+    }
+
+    async fn detach_vm_nic_with_tap_policy(
+        &mut self,
+        nic_id: &str,
+        vm_id: &str,
+        network_id: &str,
+        vm_mac: &str,
+        preserve_tap: bool,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
         let req = DetachVmNicRequest {
             meta: Some(chv_nwd_api::chv_nwd_api::Meta {
                 operation_id: operation_id.unwrap_or("").to_string(),
@@ -2353,6 +2381,7 @@ impl NwdClient {
             vm_id: vm_id.to_string(),
             network_id: network_id.to_string(),
             vm_mac: vm_mac.to_string(),
+            preserve_tap,
         };
         let span = tracing::info_span!("detach_vm_nic", operation_id = operation_id.unwrap_or(""));
         self.inner

@@ -32,14 +32,16 @@ Relationship to existing decisions:
   design-only create-time reservation model for future live CPU/memory
   updates. It changes no status, does not implement or advertise live resize,
   and leaves row 7 closed only for stopped/next-boot compute updates.
-- **Related proposed design / O2a default-off implementation:**
+- **Related proposed design / O2a/O2b/O2c default-off implementation:**
   [ADR-053](053-online-volume-and-network-attachment.md) defines online
   attached volume resize, disk attach, and live NIC attach contracts. O2a
-  implements only the online volume-resize carrier/stord/runtime path behind
+  implements only the online volume-resize carrier/stord/runtime path, O2b
+  implements only the online disk-attach carrier/stord/runtime path, and O2c
+  implements only the live NIC attach distinct Core/runtime path, each behind
   a default-false internal gate with no advertised compatibility token, no
-  UI/CLI, and no qualification; online disk attach and live NIC attach remain
-  design-only. It changes no qualification status, keeps online work
-  core-managed/core-native only, and leaves rows 8/16 Open and `#1050` NO-GO.
+  UI/CLI, and no live-KVM or guest-network qualification. It changes no
+  qualification status, keeps online work core-managed/core-native only, and
+  leaves rows 8/16 Open and `#1050` NO-GO.
 
 The freeze rule and the retirement sequence below are decisions made by this
 record. The target date is the maintainer target already recorded in the mode

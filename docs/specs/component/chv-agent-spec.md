@@ -192,8 +192,9 @@ released before `mutation.apply()` runs, so even a callback failure leaves no
 stale dead-VMM runtime state behind while still returning the typed failure. A
 running, paused, unreachable, or otherwise unproven VM returns typed
 `Unsupported` with the exact message
-`stop the VM or wait for live NIC hot-plug`; running-VM live NIC hot-plug is
-not implemented by this step.
+`stop the VM or wait for live NIC hot-plug`; the distinct live NIC attach path
+exists only behind the ADR-053 O2c default-off/unadvertised internal gate (see
+below).
 
 Attachment identity is the caller-supplied `attachment_id`, unique per VM;
 multiple NICs may share one network, so the persisted/nwd port identity is
@@ -337,22 +338,22 @@ persist the terminal Core outcome; explicit `legacy` returns typed
 through the explicit Core network operations instead. `apply_network_policy`
 remains the shared firewall-policy carrier.
 
-## Online volume resize, disk attach, and NIC attach (ADR-053; O2a volume resize and O2b disk attach default-off, live NIC design-only)
+## Online volume resize, disk attach, and NIC attach (ADR-053; O2a volume resize, O2b disk attach, and O2c live NIC attach default-off)
 
 [ADR-053](../adr/053-online-volume-and-network-attachment.md) defines the
 contract for growing an attached volume, attaching a disk, and attaching a NIC
 to a running VM without shutdown. O2a implements the online volume-resize
-carrier/stord/runtime path and O2b implements the online disk-attach
-carrier/stord/runtime path, each behind a default-false internal gate; the
-agent does not advertise `online-volume-resize` or `online-volume-attach`,
-while CP/BFF admission requires exact `core-managed` authority and an exact
-durable owning-node capability report (reusing additive CP migration
-`0107_node_feature_capabilities.sql`; absent/empty/stale/malformed reports and
-malformed/partial online fields fail closed before journaling and dispatch
-rechecks withdrawal), no UI/CLI online control, and no live-KVM qualification;
-default online requests are refused and existing stopped/offline behavior and
-row 8/16 boundaries remain unchanged. Live NIC attach remains design-only and
-unimplemented.
+carrier/stord/runtime path, O2b implements the online disk-attach
+carrier/stord/runtime path, and O2c implements the live NIC attach distinct
+Core/runtime path, each behind a default-false internal gate; the agent does
+not advertise `online-volume-resize`, `online-volume-attach`, or
+`online-nic-attach`, while CP/BFF admission requires exact `core-managed`
+authority and an exact durable owning-node capability report (reusing additive
+CP migration `0107_node_feature_capabilities.sql`; absent/empty/stale/malformed
+reports and malformed/partial online fields fail closed before journaling and
+dispatch rechecks withdrawal), no UI/CLI online control, and no live-KVM or
+guest-network qualification; default online requests are refused and existing
+stopped/offline behavior and row 8/16 boundaries remain unchanged.
 
 The agent/Core responsibilities are:
 
@@ -397,14 +398,32 @@ The agent/Core responsibilities are:
   `AttachDiskNotApplied`, and preserves it for `InspectRequired` on other/
   ambiguous outcomes. Stopped/next-boot behavior remains only for explicit
   stopped/offline intent. No guest filesystem automation is claimed.
-- **NIC attach path.** Live NIC attach needs a distinct Core/runtime path that
-  keeps nwd's transactional port attach and serialization, presents the new
-  NIC through `adapter.add_net`/Cloud Hypervisor `/vm.add-net` on the running
-  VMM, and atomically converges `vm-config.json` with durable step recovery.
-  Existing stopped-only `apply_stopped_network_mutation` and
+- **NIC attach path.** O2c implements live NIC attach on a distinct
+  Core/runtime path that keeps nwd's transactional port/tap/DHCP attach and
+  serialization with canonical `<attachment_id>::<network_ref>` identity,
+  presents the new NIC through `adapter.add_net`/Cloud Hypervisor `/vm.add-net`
+  with the exact NIC id/tap/MAC on the reachable Running VMM, observes the
+  device, and atomically upserts `vm-config.json` (temp write, fsync, rename,
+  directory sync, readback verify) plus metadata sidecar/seed convergence.
+  Online admission requires explicit safe `attachment_id` distinct from the
+  network ref/VM id and not derived from `<vm_id>-<network_ref>`, a canonical
+  MAC, complete explicit IPv4 addressing, access-mode network, strict
+  desired+observed `Running`, and no duplicate/conflicting attachment. Proven
+  pre-device failure rolls back only newly created port/tap/DHCP state with
+  typed `NetworkAttachmentRollbackFailed` propagation; proven `add-net`
+  not-applied rolls back the new port while preserving any reused tap via nwd
+  `DetachVmNicRequest.preserve_tap`; ambiguous/lost-reply preserves the port
+  and enters `InspectRequired`; post-device/config-write failure preserves the
+  live NIC/port and surfaces partial/inspect-required for idempotent config
+  convergence. It never removes a live NIC, retries a duplicate `add_net`,
+  stops/restarts the VM, or falls back to the stopped seam/legacy `add_net`.
+  Legacy/non-Core attach refuses `online=true` with a typed in-band
+  `InvalidArgument` before side effects. Existing stopped-only
+  `apply_stopped_network_mutation` and
   `DetachNetwork`/`ReplaceNetworkAttachment` are not changed or reused as a
-  live path. The existing `running/paused/unproven -> Unsupported("stop the VM
-  or wait for live NIC hot-plug")` behavior stays truthful until qualification.
+  live path; the existing `running/paused/unproven -> Unsupported("stop the VM
+  or wait for live NIC hot-plug")` behavior stays truthful when the internal
+  gate is off. Guest NIC discovery/configuration is not automated or claimed.
 
 ## Required capabilities
 - idempotent reconcile loop

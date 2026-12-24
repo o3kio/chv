@@ -35,8 +35,9 @@
 //! persistence; the fallback narrows that debt to the cache-empty case.
 
 use crate::adapter::{
-    AddedDiskObservation, CloudHypervisorAdapter, SnapshotResumeGate, SnapshotVmFailure,
-    StoppedVmNetworkMutation, StoppedVmNetworkMutationError, VmConfig, VmDiskConfig, VmNicConfig,
+    AddNetParams, AddedDiskObservation, AddedNetObservation, CloudHypervisorAdapter,
+    SnapshotResumeGate, SnapshotVmFailure, StoppedVmNetworkMutation, StoppedVmNetworkMutationError,
+    VmConfig, VmDiskConfig, VmNicConfig,
 };
 use crate::restore_marker::{
     self, MarkerReadError, RestoreMarker, RestorePhase, SnapshotDestinationError,
@@ -908,6 +909,11 @@ impl CloudHypervisorCoreRuntime {
                 RuntimeFailure::AttachDiskLiveStateUnknown
             }
             ChvError::AttachDiskNotApplied { .. } => RuntimeFailure::AttachDiskNotApplied,
+            ChvError::AttachNetLiveSpecUnresolved { .. } => {
+                RuntimeFailure::AttachNetLiveSpecUnresolved
+            }
+            ChvError::AttachNetLiveStateUnknown { .. } => RuntimeFailure::AttachNetLiveStateUnknown,
+            ChvError::AttachNetNotApplied { .. } => RuntimeFailure::AttachNetNotApplied,
             // #1032: keep the firmware-boot image-shape verdict typed. Both
             // are deterministic pre-VMM refusals, so neither joins the
             // retryable create-failure set.
@@ -3546,8 +3552,11 @@ impl CloudHypervisorCoreRuntime {
         operation: &OperationJournalEntry,
         op_id: &str,
     ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
-        let MutationCommand::AttachNetwork { vm_id, attachment } =
-            Self::request_command(&operation.request)?
+        let MutationCommand::AttachNetwork {
+            vm_id,
+            attachment,
+            online,
+        } = Self::request_command(&operation.request)?
         else {
             return Err(RuntimeFailure::InvalidRequest);
         };
@@ -3559,6 +3568,11 @@ impl CloudHypervisorCoreRuntime {
             return Err(RuntimeFailure::InvalidRequest);
         }
         attachment.validate().map_err(Self::map_err)?;
+        if online {
+            // ADR-053 O2c: explicit online intent selects a distinct live
+            // path. It never enters the stopped-only mutation seam.
+            return self.attach_network_online(vm_id, op_id, &attachment).await;
+        }
         self.apply_stopped_network_mutation(
             vm_id,
             op_id,
@@ -3566,6 +3580,373 @@ impl CloudHypervisorCoreRuntime {
         )
         .await?;
         Ok(None)
+    }
+
+    /// ADR-053 O2c: attach one new NIC to a strictly Running VM without
+    /// stopping, restarting, or staging a next-boot mutation.
+    async fn attach_network_online(
+        &self,
+        vm_id: &str,
+        op_id: &str,
+        attachment: &cellhv_core_types::NetworkAttachmentRef,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        let legacy_id = format!("{vm_id}-{}", attachment.network_ref);
+        if attachment.attachment_id == attachment.network_ref
+            || attachment.attachment_id == legacy_id
+            || attachment.attachment_id == vm_id
+        {
+            return Err(RuntimeFailure::AttachLegacyIdForbidden);
+        }
+        let access_mode = attachment.l2.as_ref().is_some_and(|l2| {
+            l2.vlan_id.is_some()
+                || l2
+                    .uplink_iface
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+                || l2
+                    .l2_segment_id
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+                || l2.migratable
+                || l2
+                    .role
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty() && value.trim() != "tenant")
+        });
+        let complete_addressing = attachment.addressing.as_ref().is_some_and(|addressing| {
+            !addressing.cidr.trim().is_empty() && !addressing.gateway.trim().is_empty()
+        });
+        if attachment.mac_address.is_none() || !complete_addressing || !access_mode {
+            return Err(RuntimeFailure::AttachOnlineFieldsInvalid);
+        }
+        self.ensure_side_effects_unpoisoned().await?;
+        let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
+        let Some(authority) = self.bound_migration_authority() else {
+            return Err(RuntimeFailure::RuntimeUnavailable);
+        };
+        let parsed_vm = VmId::new(vm_id).map_err(|_| RuntimeFailure::InvalidRequest)?;
+        match authority.vm(parsed_vm).await {
+            Ok(definition) => {
+                if definition.requested_power_state != RequestedPowerState::Running {
+                    return Err(RuntimeFailure::AttachVmNotRunning);
+                }
+                match definition.observed_power_state {
+                    ObservedPowerState::Unknown => {
+                        return Err(RuntimeFailure::AttachVmStateUnobserved);
+                    }
+                    ObservedPowerState::Running => {}
+                    _ => return Err(RuntimeFailure::AttachVmNotRunning),
+                }
+            }
+            Err(AuthorityActorError::Service(error))
+                if matches!(error, OperationServiceError::Store(_))
+                    && error.class() == cellhv_core_operations::ErrorClass::NotFound =>
+            {
+                return Err(RuntimeFailure::AttachVmNotFound);
+            }
+            Err(_) => return Err(RuntimeFailure::AttachVmStateUnobserved),
+        }
+        match self.adapter.vm_info(vm_id).await {
+            Ok(info) if info.state.eq_ignore_ascii_case("Running") => {}
+            Ok(_) => return Err(RuntimeFailure::AttachVmNotRunning),
+            Err(ChvError::NotFound { .. }) => return Err(RuntimeFailure::AttachVmNotFound),
+            Err(_) => return Err(RuntimeFailure::AttachVmUnreachable),
+        }
+        Self::reject_ambiguous_persisted_network_port_ids(vm_id, &vm_dir, op_id)?;
+        let port_id =
+            crate::process::network_port_id(&attachment.attachment_id, &attachment.network_ref);
+        let expected_mac = attachment.mac_address.clone().unwrap_or_default();
+        match self.side_effects.lock() {
+            Ok(map) => {
+                if let Some(entry) = map.get(vm_id) {
+                    if let Some(existing) = entry.nics.iter().find(|nic| {
+                        nic.nic_id == port_id
+                            || crate::process::network_port_matches_attachment(
+                                &nic.nic_id,
+                                &attachment.attachment_id,
+                            )
+                    }) {
+                        if existing.nic_id != port_id
+                            || existing.network_id != attachment.network_ref.as_str()
+                            || !existing.mac_address.eq_ignore_ascii_case(&expected_mac)
+                        {
+                            return Err(RuntimeFailure::AttachAttachmentConflict);
+                        }
+                    }
+                }
+            }
+            Err(_) => return Err(RuntimeFailure::AttachAttachmentConflict),
+        }
+        let attached = self
+            .attach_nic_with_id(attachment, vm_id, &port_id, op_id, "", true)
+            .await
+            .map_err(|failure| Self::map_err(failure.error))?;
+        let AttachedNetworkNic {
+            config,
+            nic,
+            tap_created,
+        } = attached;
+        let parsed_op = cellhv_core_types::OperationId::new(op_id.to_string())
+            .map_err(|_| RuntimeFailure::InvalidRequest)?;
+        if let Err(error) = authority
+            .append_operation_event(
+                parsed_op.clone(),
+                format!("{op_id}:online-attach:network-port-attached"),
+                "attach.network_port_attached".to_string(),
+                serde_json::json!({
+                    "vm_id": vm_id,
+                    "attachment_id": attachment.attachment_id.as_str(),
+                    "network_id": attachment.network_ref.as_str(),
+                    "port_id": port_id.as_str(),
+                    "tap_created": tap_created,
+                }),
+            )
+            .await
+        {
+            warn!(
+                vm_id,
+                attachment_id = %attachment.attachment_id,
+                port_id = %port_id,
+                operation_id = op_id,
+                error = %error,
+                "online NIC attach could not record durable port evidence; rolling back the pre-device port"
+            );
+            let rollback = self
+                .rollback_online_network_port(
+                    vm_id,
+                    attachment,
+                    &port_id,
+                    &config.mac_address,
+                    tap_created,
+                    op_id,
+                )
+                .await;
+            if rollback.is_empty() {
+                return Err(RuntimeFailure::Internal);
+            }
+            return Err(RuntimeFailure::NetworkAttachmentRollbackFailed {
+                original: Box::new(RuntimeFailure::Internal),
+                original_detail: format!("append network port operation event failed: {error}"),
+                rollback: rollback.join("; "),
+            });
+        }
+        let params = AddNetParams {
+            tap_name: config.tap_name.clone(),
+            mac_address: config.mac_address.clone(),
+            id: Some(port_id.clone()),
+        };
+        match self.adapter.add_net(vm_id, &params, Some(op_id)).await {
+            Ok(_accepted) => {}
+            Err(error) => {
+                if matches!(
+                    error,
+                    ChvError::AttachNetNotApplied { .. }
+                        | ChvError::AttachNetLiveSpecUnresolved { .. }
+                ) {
+                    let original_detail = error.to_string();
+                    let rollback = self
+                        .rollback_online_network_port(
+                            vm_id,
+                            attachment,
+                            &port_id,
+                            &config.mac_address,
+                            tap_created,
+                            op_id,
+                        )
+                        .await;
+                    if rollback.is_empty() {
+                        warn!(
+                            vm_id,
+                            attachment_id = %attachment.attachment_id,
+                            port_id = %port_id,
+                            operation_id = op_id,
+                            original_error = %original_detail,
+                            "online NIC add-net was proven not applied; rolled back the newly created port"
+                        );
+                        return Err(Self::map_err(error));
+                    }
+                    return Err(Self::network_mutation_failure(
+                        vm_id,
+                        op_id,
+                        "online-attach-pre-device",
+                        error,
+                        rollback,
+                    ));
+                }
+                error!(
+                    vm_id,
+                    attachment_id = %attachment.attachment_id,
+                    port_id = %port_id,
+                    operation_id = op_id,
+                    error = ?error,
+                    "online NIC add-net outcome is ambiguous; preserving the port and live device state for inspection"
+                );
+                return Err(RuntimeFailure::Ambiguous);
+            }
+        }
+        let observed = match self
+            .adapter
+            .observe_added_net(vm_id, &params, Some(op_id))
+            .await
+        {
+            Ok(observation) => observation,
+            Err(error) => {
+                warn!(
+                    vm_id,
+                    attachment_id = %attachment.attachment_id,
+                    port_id = %port_id,
+                    operation_id = op_id,
+                    error = %error,
+                    "online NIC attach could not observe the live device after add-net; preserving the port for inspection"
+                );
+                return Err(RuntimeFailure::Ambiguous);
+            }
+        };
+        if observed != AddedNetObservation::Present {
+            warn!(
+                vm_id,
+                attachment_id = %attachment.attachment_id,
+                port_id = %port_id,
+                operation_id = op_id,
+                observation = ?observed,
+                "online NIC add-net was accepted but the device was not observed present; preserving the port for inspection"
+            );
+            return Err(RuntimeFailure::Ambiguous);
+        }
+        if let Err(failure) = self.record_network_side_effect(vm_id, nic, None) {
+            warn!(
+                vm_id,
+                attachment_id = %attachment.attachment_id,
+                port_id = %port_id,
+                operation_id = op_id,
+                failure = ?failure,
+                "online NIC attach succeeded live but side-effect bookkeeping failed; preserving the live device"
+            );
+            return Err(RuntimeFailure::Ambiguous);
+        }
+        if let Err(error) = authority
+            .append_operation_event(
+                parsed_op,
+                format!("{op_id}:online-attach:device-added"),
+                "attach.device_added".to_string(),
+                serde_json::json!({
+                    "vm_id": vm_id,
+                    "attachment_id": attachment.attachment_id.as_str(),
+                    "network_id": attachment.network_ref.as_str(),
+                    "port_id": port_id.as_str(),
+                    "tap_name": config.tap_name.as_str(),
+                    "mac_address": config.mac_address.as_str(),
+                    "observed_device_present": true,
+                }),
+            )
+            .await
+        {
+            warn!(
+                vm_id,
+                attachment_id = %attachment.attachment_id,
+                port_id = %port_id,
+                operation_id = op_id,
+                error = %error,
+                "online NIC device is live but durable device evidence could not be recorded; preserving the live NIC for inspection"
+            );
+            return Err(RuntimeFailure::Ambiguous);
+        }
+        let change = crate::process::PersistedNetworkConfigChange::Upsert {
+            attachment_id: attachment.attachment_id.clone(),
+            entry: crate::process::NetworkPortEntry {
+                id: port_id.clone(),
+                mac: config.mac_address.clone(),
+                tap: config.tap_name.clone(),
+            },
+        };
+        let metadata_change = crate::process::PersistedNetworkMetadataChange::Upsert(
+            crate::process::PersistedNetworkAttachmentMetadata {
+                port_id: port_id.clone(),
+                attachment_id: attachment.attachment_id.clone(),
+                network_id: attachment.network_ref.clone(),
+                mac_address: config.mac_address.clone(),
+                ip_address: config.ip_address.clone(),
+                cidr: config.cidr.clone(),
+                gateway: config.gateway.clone(),
+            },
+        );
+        if let Err(error) = crate::process::persist_network_attachment_update(
+            &vm_dir,
+            vm_id,
+            &change,
+            &metadata_change,
+        )
+        .await
+        {
+            error!(
+                vm_id,
+                attachment_id = %attachment.attachment_id,
+                port_id = %port_id,
+                operation_id = op_id,
+                error = %error,
+                "online NIC attach persisted-config convergence failed after the device was live; preserving the live NIC and port for inspection"
+            );
+            return Err(RuntimeFailure::Ambiguous);
+        }
+        info!(
+            vm_id,
+            attachment_id = %attachment.attachment_id,
+            network_id = %attachment.network_ref,
+            port_id = %port_id,
+            operation_id = op_id,
+            "attached network NIC to running VM and converged persisted config"
+        );
+        Ok(Some(serde_json::json!({
+            "vm_id": vm_id,
+            "attachment_id": attachment.attachment_id.as_str(),
+            "network_id": attachment.network_ref.as_str(),
+            "port_id": port_id.as_str(),
+            "observed_device_present": true,
+            "guest_visibility": false,
+        })))
+    }
+
+    /// Roll back a port created by the online attach pre-device phase. A tap
+    /// newly created by this attempt is detached; a reused pre-existing tap is
+    /// preserved while only this attachment's port metadata/DHCP reservation
+    /// is released (and prior tap state restored where known).
+    async fn rollback_online_network_port(
+        &self,
+        vm_id: &str,
+        attachment: &cellhv_core_types::NetworkAttachmentRef,
+        port_id: &str,
+        mac_address: &str,
+        tap_created: bool,
+        op_id: &str,
+    ) -> Vec<String> {
+        if !tap_created {
+            warn!(
+                vm_id,
+                attachment_id = %attachment.attachment_id,
+                port_id,
+                operation_id = op_id,
+                "online NIC pre-device rollback preserves a reused pre-existing tap while releasing the new port"
+            );
+        }
+        match self
+            .resources
+            .rollback_vm_nic_attach(
+                port_id,
+                vm_id,
+                &attachment.network_ref,
+                mac_address,
+                tap_created,
+                Some(op_id),
+            )
+            .await
+        {
+            Ok(()) => Vec::new(),
+            Err(error) => vec![if tap_created {
+                format!("detach new port {port_id}: {error}")
+            } else {
+                format!("rollback reused-tap port {port_id}: {error}")
+            }],
+        }
     }
 
     async fn detach_network(

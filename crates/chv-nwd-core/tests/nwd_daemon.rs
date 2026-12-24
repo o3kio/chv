@@ -1043,6 +1043,7 @@ async fn all_network_handlers_smoke() {
             nic_id: "nic-1".to_string(),
             network_id: "net-1".to_string(),
             vm_mac: "02:00:00:00:00:01".to_string(),
+            preserve_tap: false,
         })
         .await
         .unwrap()
@@ -3478,6 +3479,7 @@ async fn concurrent_attach_detach_replace_ipc_is_serialized_and_preserves_dhcp_s
                     nic_id: format!("nic-{i}"),
                     network_id: "net-concurrent-ipc".to_string(),
                     vm_mac: mac,
+                    preserve_tap: false,
                 }))
                 .await
                 .unwrap()
@@ -3571,15 +3573,25 @@ fn recording_service(
     reject_firewall: bool,
     reject_nat: bool,
 ) -> NetworkServiceImpl<RecordingExecutor> {
+    recording_service_with_tap_policy(calls, reject_firewall, reject_nat, true, None)
+}
+
+fn recording_service_with_tap_policy(
+    calls: Arc<std::sync::Mutex<Vec<String>>>,
+    reject_firewall: bool,
+    reject_nat: bool,
+    attach_tap_created: bool,
+    dhcp: Option<DhcpStore>,
+) -> NetworkServiceImpl<RecordingExecutor> {
     NetworkServiceImpl::new(
         Arc::new(RecordingExecutor {
             calls,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
             reject_firewall,
             reject_nat,
-            attach_tap_created: true,
+            attach_tap_created,
             rollback_fails: false,
-            dhcp: None,
+            dhcp,
             active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             mutation_delay_ms: 0,
@@ -3775,6 +3787,133 @@ async fn attach_nat_refresh_failure_rolls_back_nic_and_keeps_successful_firewall
 }
 
 #[tokio::test]
+async fn preserve_tap_detach_rolls_back_reused_tap_without_legacy_detach() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService;
+
+    let dir = tempfile::tempdir().unwrap();
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let dhcp = DhcpStore::new(dir.path().join("dhcp-state"), dir.path().join("run"));
+    let mut service =
+        recording_service_with_tap_policy(calls.clone(), false, false, false, Some(dhcp.clone()));
+    service.set_dhcp_store(dhcp.clone());
+    let ensured = service
+        .ensure_network_topology(TonicRequest::new(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(bridge_only_spec("net-o2c")),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ensured.status, "OK");
+
+    let encoded = "nic-o2c::net-o2c";
+    let mac = "02:00:00:00:00:61";
+    let attached = service
+        .attach_vm_nic(TonicRequest::new(attach_request(
+            "net-o2c",
+            encoded,
+            "vm-o2c",
+            mac,
+            "10.0.8.61",
+            "",
+        )))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        attached.result.as_ref().expect("result").status,
+        "OK",
+        "{attached:?}"
+    );
+    let hosts_path = dhcp.hosts_path("net-o2c");
+    let hosts = tokio::fs::read_to_string(&hosts_path).await.unwrap();
+    assert!(hosts.contains(mac), "{hosts}");
+    calls.lock().unwrap().clear();
+
+    // preserve_tap=true replays the retained attach outcome through the
+    // executor's rollback path, preserving the pre-existing tap, and removes
+    // the attachment metadata.
+    let rolled_back = service
+        .detach_vm_nic(TonicRequest::new(DetachVmNicRequest {
+            meta: None,
+            vm_id: "vm-o2c".to_string(),
+            nic_id: encoded.to_string(),
+            network_id: "net-o2c".to_string(),
+            vm_mac: mac.to_string(),
+            preserve_tap: true,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(rolled_back.status, "OK", "{rolled_back:?}");
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        ["rollback:nic-o2c::net-o2c:tap_created=false:dhcp_undo=true"]
+    );
+
+    // A retry after the retained outcome was consumed falls back to releasing
+    // only this NIC's DHCP reservation, still without deleting the tap.
+    let fallback = service
+        .detach_vm_nic(TonicRequest::new(DetachVmNicRequest {
+            meta: None,
+            vm_id: "vm-o2c".to_string(),
+            nic_id: encoded.to_string(),
+            network_id: "net-o2c".to_string(),
+            vm_mac: mac.to_string(),
+            preserve_tap: true,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(fallback.status, "OK", "{fallback:?}");
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    let hosts_after_fallback = tokio::fs::read_to_string(&hosts_path)
+        .await
+        .unwrap_or_default();
+    assert!(
+        !hosts_after_fallback.contains(mac),
+        "fallback preserve_tap detach must release DHCP reservation: {hosts_after_fallback}"
+    );
+
+    // Legacy preserve_tap=false still invokes normal detach_vm_nic.
+    let reattached = service
+        .attach_vm_nic(TonicRequest::new(attach_request(
+            "net-o2c",
+            encoded,
+            "vm-o2c",
+            mac,
+            "10.0.8.61",
+            "",
+        )))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reattached.result.as_ref().expect("result").status, "OK");
+    calls.lock().unwrap().clear();
+    let legacy = service
+        .detach_vm_nic(TonicRequest::new(DetachVmNicRequest {
+            meta: None,
+            vm_id: "vm-o2c".to_string(),
+            nic_id: encoded.to_string(),
+            network_id: "net-o2c".to_string(),
+            vm_mac: mac.to_string(),
+            preserve_tap: false,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(legacy.status, "OK", "{legacy:?}");
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        ["detach_nic:nic-o2c::net-o2c"]
+    );
+    let hosts_after_legacy = tokio::fs::read_to_string(&hosts_path)
+        .await
+        .unwrap_or_default();
+    assert!(!hosts_after_legacy.contains(mac), "{hosts_after_legacy}");
+}
+
+#[tokio::test]
 async fn detach_validates_encoded_port_network_and_resolved_metadata() {
     use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService;
 
@@ -3811,6 +3950,7 @@ async fn detach_validates_encoded_port_network_and_resolved_metadata() {
                 nic_id: bad_nic.to_string(),
                 network_id: "net-n3".to_string(),
                 vm_mac: "02:00:00:00:00:51".to_string(),
+                preserve_tap: false,
             }))
             .await
             .unwrap()
@@ -3854,6 +3994,7 @@ async fn detach_validates_encoded_port_network_and_resolved_metadata() {
             nic_id: encoded.to_string(),
             network_id: "net-n3".to_string(),
             vm_mac: "02:00:00:00:00:ff".to_string(),
+            preserve_tap: false,
         }))
         .await
         .unwrap()
@@ -3868,6 +4009,7 @@ async fn detach_validates_encoded_port_network_and_resolved_metadata() {
             nic_id: encoded.to_string(),
             network_id: "net-n3".to_string(),
             vm_mac: "02:00:00:00:00:51".to_string(),
+            preserve_tap: false,
         }))
         .await
         .unwrap()
@@ -3885,6 +4027,7 @@ async fn detach_validates_encoded_port_network_and_resolved_metadata() {
             nic_id: encoded.to_string(),
             network_id: "net-n3".to_string(),
             vm_mac: "02:00:00:00:00:ff".to_string(),
+            preserve_tap: false,
         }))
         .await
         .unwrap()

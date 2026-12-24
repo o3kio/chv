@@ -111,42 +111,61 @@ For `vlan_id != null`, nwd MUST:
 
 If `vlan_id` is null, the tap attaches to the bridge directly.
 
-### 3.4 Live NIC attach (ADR-053, design-only)
+### 3.4 Live NIC attach (ADR-053; O2c default-off implementation)
 
 [ADR-053](../adr/053-online-volume-and-network-attachment.md) defines the
-proposed contract for adding a new NIC to a **running** VM without shutdown or
-restart. This is design-only; implementation and nested-KVM qualification are
-pending and no feature token is advertised today.
+contract for adding a new NIC to a **running** VM without shutdown or restart.
+O2c implements this path only behind a default-false internal CP/BFF gate; no
+feature token is advertised today and nested-KVM/guest-network qualification is
+pending.
 
 - **Explicit online intent.** Control-plane `AttachNetworkRequest` adds an
   additive `online` flag (field 5). Absent/false preserves the B1 step 1
-  stopped-VM path and its existing prove-stopped/teardown semantics. When
-  `online = true`, admission requires strict desired+observed `Running`, the
-  `online-nic-attach` capability token, canonical safe attachment/network/VM
-  ids and valid addressing, and a live Core/runtime path distinct from
-  `apply_stopped_network_mutation` and the legacy `AddNet`/`add_net` handler.
-  Old agents ignore the field and their stopped-only path must fail closed on a
-  running VM; CP capability negotiation refuses before dispatch/journal.
+  stopped-VM path and its existing prove-stopped/teardown semantics and
+  canonical request/digest bytes. When `online = true`, CP/BFF admission
+  requires the enabled internal gate, exact `core-managed` authority, the
+  owning node's exact durable `online-nic-attach` capability report (reusing CP
+  migration `0107_node_feature_capabilities.sql`; no new Core/CP migration),
+  strict desired+observed `Running`, an access-mode network, canonical safe
+  attachment/network/VM ids, a canonical MAC, complete explicit IPv4
+  addressing, and an explicit `attachment_id` distinct from the network ref,
+  derived `<vm_id>-<network_ref>` id, and VM id, with no missing/duplicate/
+  conflicting attachment. BFF strict online ingress requires explicit
+  attachment id/network id/canonical MAC/addressing and refuses
+  unknown/partial/malformed/derived/synthesized values before mutation. The
+  Core/runtime live path is distinct from `apply_stopped_network_mutation` and
+  the legacy `AddNet`/`add_net` handler. Old agents ignore the field and their
+  stopped-only path must fail closed on a running VM; legacy non-Core attach
+  refuses `online=true` in-band; CP capability negotiation refuses before
+  dispatch/journal.
 - **No live detach/replace claim.** `DetachNetwork` and
   `ReplaceNetworkAttachment` remain stopped-only. Only adding/attaching a new
-  NIC is in scope.
+  NIC is in scope; online detach/replace requests are refused.
 - **nwd port transaction and VMM presentation.** The live path keeps nwd's
   per-network serialization, lock ordering, canonical
   `<attachment_id>::<network_ref>` port identity, transactional
   `AttachVmNic` tap/DHCP/policy rollback, and `tap_created` ownership rules.
   After the nwd port succeeds, the Core runtime presents the exact NIC/tap/MAC
-  on the reachable running VMM (`add_net`/Cloud Hypervisor `/vm.add-net`) and
-  observes it; it never stops/restarts the VM, never duplicates an existing NIC
-  id/MAC, and never falls back to stopped mutation or legacy `add_net`.
+  on the reachable running VMM (`add_net`/Cloud Hypervisor `/vm.add-net`) with
+  the exact new NIC id and observes the device; it never stops/restarts the
+  VM, never duplicates an existing NIC id/MAC or retries a duplicate `add_net`,
+  and never falls back to stopped mutation or legacy `add_net`.
 - **Config and failure truth.** After device observation the runtime atomically
-  upserts the `net` entry in persisted `vm-config.json`; crash recovery uses
-  durable operation step evidence to complete config idempotently without
-  duplicating the device or silently removing a live NIC. A proven pre-device
-  failure rolls back the newly created port; an ambiguous/lost-reply VMM
-  outcome preserves the port and enters `InspectRequired`. Rollback failures
-  remain typed `NetworkAttachmentRollbackFailed` preserving original and
-  rollback causes. The guest must discover/configure the NIC (DHCP/static); host
-  port existence is not guest-online proof.
+  upserts the `net` entry in persisted `vm-config.json` (temp write, fsync,
+  rename, directory sync, readback verify) with metadata sidecar/seed
+  convergence; crash recovery uses durable operation step evidence to complete
+  config idempotently without duplicating the device or silently removing a
+  live NIC. A proven pre-device failure rolls back only newly created port/tap/
+  DHCP state; a proven-not-applied `add-net` rolls back the new port while
+  preserving reused-tap ownership (additive nwd
+  `DetachVmNicRequest.preserve_tap`); an ambiguous/lost-reply VMM outcome
+  preserves the port and enters `InspectRequired`; post-device/config-write
+  failure preserves the live NIC/port and surfaces partial/inspect-required for
+  idempotent config convergence. Rollback failures remain typed
+  `NetworkAttachmentRollbackFailed` preserving original and rollback causes.
+  The guest must discover/configure the NIC (DHCP/static); host port/device
+  existence is not guest-online proof, and no guest network configuration is
+  automated or claimed.
 
 ## 4. Data model and invariants
 
@@ -250,9 +269,11 @@ runtime refusal means the live node rejected the intent.
    an untagged bridge, preserving single-host behaviour.
 5. `l2_segment_id` is operator data. Changing it is a network identity change
    and MUST be treated as a new network for migration purposes.
-6. Live NIC attach (`AttachNetworkRequest.online`, ADR-053 design-only) is
-   additive and default false; absent/false preserves stopped-VM behavior.
-   A v1 implementation without the `online-nic-attach` token refuses online
+6. Live NIC attach (`AttachNetworkRequest.online`, ADR-053 O2c default-off
+   implementation) is additive and default false; absent/false preserves
+   stopped-VM behavior and canonical request bytes. The agent does not advertise
+   the `online-nic-attach` token; a v1 implementation without the enabled
+   internal gate and exact durable owning-node capability report refuses online
    intent (`FEATURE_UNAVAILABLE`) before journaling and never silently treats it
    as a stopped-VM attach. Online detach/replace are not part of v1.
 

@@ -6633,6 +6633,229 @@ fn validate_online_attach_binding_conn(
     Ok(())
 }
 
+struct AttachNetworkRequest {
+    vm_id: String,
+    attachment_id: String,
+    network_ref: String,
+    online: bool,
+    attachment: Option<cellhv_core_types::NetworkAttachmentRef>,
+}
+
+/// Parse and validate a canonical `AttachNetwork` request. Offline (B1
+/// stopped) parsing only extracts the identity/online flag so every
+/// pre-existing stopped behavior is preserved; online parsing requires the
+/// complete access-mode attachment field set and rejects unknown/partial/
+/// malformed wire fields and the legacy derived attachment id before any
+/// desired-state or attachment row is written.
+fn attach_network_request(request: &serde_json::Value) -> Result<AttachNetworkRequest> {
+    let command = request
+        .get("command")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            StoreError::InvalidDomain("attach request has no command object".to_owned())
+        })?;
+    if command.get("command").and_then(serde_json::Value::as_str) != Some("attach_network") {
+        return Err(StoreError::InvalidDomain(
+            "attach request command tag is not attach_network".to_owned(),
+        ));
+    }
+    let vm_id = command
+        .get("vm_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| StoreError::InvalidDomain("attach request has no vm_id".to_owned()))?
+        .to_owned();
+    cellhv_core_types::require_safe_id(&vm_id, "vm_id")
+        .map_err(|error| StoreError::InvalidDomain(error.to_string()))?;
+    let attachment_object = command
+        .get("attachment")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            StoreError::InvalidDomain("attach request has no attachment object".to_owned())
+        })?;
+    let attachment_id = attachment_object
+        .get("attachment_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| StoreError::InvalidDomain("attach request has no attachment_id".to_owned()))?
+        .to_owned();
+    let network_ref = attachment_object
+        .get("network_ref")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| StoreError::InvalidDomain("attach request has no network_ref".to_owned()))?
+        .to_owned();
+    cellhv_core_types::require_safe_network_attachment_id(&attachment_id, "network.attachment_id")
+        .map_err(|error| StoreError::InvalidDomain(error.to_string()))?;
+    cellhv_core_types::require_safe_network_attachment_id(&network_ref, "network.network_ref")
+        .map_err(|error| StoreError::InvalidDomain(error.to_string()))?;
+    let online = match command.get("online") {
+        None => false,
+        Some(serde_json::Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(StoreError::InvalidDomain(
+                "ATTACH_ONLINE_FIELDS_INVALID: attach request online must be a boolean".to_owned(),
+            ))
+        }
+    };
+    if !online {
+        return Ok(AttachNetworkRequest {
+            vm_id,
+            attachment_id,
+            network_ref,
+            online,
+            attachment: None,
+        });
+    }
+    let legacy_id = format!("{vm_id}-{network_ref}");
+    if attachment_id == network_ref || attachment_id == legacy_id || attachment_id == vm_id {
+        return Err(StoreError::InvalidDomain(
+            "ATTACH_LEGACY_ID_FORBIDDEN: online attach requires an explicit attachment_id not \
+             derived from vm/network identity"
+                .to_owned(),
+        ));
+    }
+    let allowed_command = ["command", "vm_id", "attachment", "online"];
+    if let Some(unknown) = command
+        .keys()
+        .find(|key| !allowed_command.contains(&key.as_str()))
+    {
+        return Err(StoreError::InvalidDomain(format!(
+            "ATTACH_ONLINE_FIELDS_INVALID: online attach command has unknown field '{unknown}'"
+        )));
+    }
+    let attachment_value = command
+        .get("attachment")
+        .cloned()
+        .ok_or_else(|| StoreError::InvalidDomain("attach request has no attachment".to_owned()))?;
+    let attachment: cellhv_core_types::NetworkAttachmentRef =
+        serde_json::from_value(attachment_value).map_err(|error| {
+            StoreError::InvalidDomain(format!(
+                "ATTACH_ONLINE_FIELDS_INVALID: online attach attachment is malformed: {error}"
+            ))
+        })?;
+    if attachment.attachment_id != attachment_id || attachment.network_ref != network_ref {
+        return Err(StoreError::InvalidDomain(
+            "ATTACH_ONLINE_FIELDS_INVALID: online attach attachment identity is malformed"
+                .to_owned(),
+        ));
+    }
+    if attachment.mac_address.is_none() {
+        return Err(StoreError::InvalidDomain(
+            "ATTACH_ONLINE_FIELDS_INVALID: online attach requires an explicit canonical MAC address"
+                .to_owned(),
+        ));
+    }
+    let Some(addressing) = attachment.addressing.as_ref() else {
+        return Err(StoreError::InvalidDomain(
+            "ATTACH_ONLINE_FIELDS_INVALID: online attach requires explicit IPv4 addressing"
+                .to_owned(),
+        ));
+    };
+    if addressing.cidr.trim().is_empty() || addressing.gateway.trim().is_empty() {
+        return Err(StoreError::InvalidDomain(
+            "ATTACH_ONLINE_FIELDS_INVALID: online attach requires complete explicit IPv4 \
+             addressing (ip_address, cidr, gateway)"
+                .to_owned(),
+        ));
+    }
+    let access_mode = attachment.l2.as_ref().is_some_and(|l2| {
+        l2.vlan_id.is_some()
+            || l2
+                .uplink_iface
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+            || l2
+                .l2_segment_id
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+            || l2.migratable
+            || l2
+                .role
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty() && value.trim() != "tenant")
+    });
+    if !access_mode {
+        return Err(StoreError::InvalidDomain(
+            "ATTACH_ONLINE_FIELDS_INVALID: online attach only qualifies access-mode network attachments"
+                .to_owned(),
+        ));
+    }
+    Ok(AttachNetworkRequest {
+        vm_id,
+        attachment_id,
+        network_ref,
+        online,
+        attachment: Some(attachment),
+    })
+}
+
+/// ADR-053 O2c: validate durable VM state and attachment ownership for an
+/// online NIC attach inside the acceptance transaction. Multiple NICs on the
+/// same network are allowed; only the exact attachment id identity must be
+/// unique.
+fn validate_online_network_attach_binding_conn(
+    conn: &Connection,
+    vm_id: &str,
+    attachment_id: &str,
+    network_ref: &str,
+) -> Result<()> {
+    let legacy_id = format!("{vm_id}-{network_ref}");
+    if attachment_id == network_ref || attachment_id == legacy_id || attachment_id == vm_id {
+        return Err(StoreError::InvalidDomain(
+            "ATTACH_LEGACY_ID_FORBIDDEN: online attach requires an explicit attachment_id not \
+             derived from vm/network identity"
+                .to_owned(),
+        ));
+    }
+    let power: Option<(String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT requested_power_state, observed_power_state, deleted_at FROM vms WHERE vm_id=?1",
+            [vm_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((requested, observed, deleted_at)) = power else {
+        return Err(StoreError::InvalidDomain(format!(
+            "ATTACH_VM_NOT_FOUND: online attach target VM '{vm_id}' does not exist"
+        )));
+    };
+    if deleted_at.is_some() {
+        return Err(StoreError::InvalidDomain(format!(
+            "ATTACH_VM_NOT_FOUND: online attach target VM '{vm_id}' is deleted"
+        )));
+    }
+    if requested != "running" {
+        return Err(StoreError::InvalidDomain(format!(
+            "ATTACH_VM_NOT_RUNNING: online attach target VM '{vm_id}' desired_power_state is '{requested}', not 'running'"
+        )));
+    }
+    if observed == "unknown" {
+        return Err(StoreError::InvalidDomain(format!(
+            "ATTACH_VM_STATE_UNOBSERVED: online attach target VM '{vm_id}' has no observed power state"
+        )));
+    }
+    if observed != "running" {
+        return Err(StoreError::InvalidDomain(format!(
+            "ATTACH_VM_NOT_RUNNING: online attach target VM '{vm_id}' observed_power_state is '{observed}', not 'running'"
+        )));
+    }
+    let mut attachment_owners = conn.prepare(
+        "SELECT vm_id, provider_ref FROM attachments WHERE kind='network' AND attachment_id=?1 ORDER BY vm_id, provider_ref",
+    )?;
+    let attachment_owners = attachment_owners
+        .query_map([attachment_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for (owner_vm, owner_network) in attachment_owners {
+        if owner_vm == vm_id && owner_network == network_ref {
+            continue;
+        }
+        return Err(StoreError::InvalidDomain(format!(
+            "ATTACH_ATTACHMENT_CONFLICT: attachment_id '{attachment_id}' is already owned by VM '{owner_vm}' for network '{owner_network}'"
+        )));
+    }
+    Ok(())
+}
+
 struct ResizeVolumeAttachmentRequest {
     volume_id: String,
     attached_vm_id: Option<String>,
@@ -6928,9 +7151,55 @@ fn persist_accepted_desired_state(
         // operations too. The accepted desired VM state carries the complete
         // next topology, so the VM row advances and the network attachment
         // rows are reconciled to match it.
-        OperationKind::AttachNetwork
-        | OperationKind::DetachNetwork
-        | OperationKind::ReplaceNetworkAttachment => {
+        OperationKind::AttachNetwork => {
+            let expected = required_expected_vm_version(request)?;
+            let requested_vm_id = required_vm_id(operation)?;
+            let desired = required_desired_vm(request)?;
+            let accepted = expected
+                .next()
+                .map_err(|error| StoreError::InvalidDomain(error.to_string()))?;
+            if desired.resource_version != accepted {
+                return Err(StoreError::InvalidDomain(
+                    "desired VM state must carry expected resource version + 1".to_owned(),
+                ));
+            }
+            let parsed = attach_network_request(request.request)?;
+            if parsed.vm_id != requested_vm_id.as_str() {
+                return Err(StoreError::InvalidDomain(
+                    "attach command vm_id disagrees with operation subject VM".to_owned(),
+                ));
+            }
+            if parsed.online {
+                let attachment = parsed.attachment.as_ref().ok_or_else(|| {
+                    StoreError::InvalidDomain(
+                        "ATTACH_ONLINE_FIELDS_INVALID: online attach has no validated attachment"
+                            .to_owned(),
+                    )
+                })?;
+                if !desired.networks.iter().any(|item| item == attachment) {
+                    return Err(StoreError::InvalidDomain(
+                        "online attach desired topology does not carry the requested attachment"
+                            .to_owned(),
+                    ));
+                }
+                validate_online_network_attach_binding_conn(
+                    conn,
+                    &parsed.vm_id,
+                    &parsed.attachment_id,
+                    &parsed.network_ref,
+                )?;
+            }
+            let changed = conn.execute(
+                "UPDATE vms SET definition_json=?1,requested_power_state=?2,observed_power_state=?3,resource_version=?4,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE vm_id=?5 AND resource_version=?6 AND deleted_at IS NULL",
+                params![serde_json::to_string(desired)?, requested_text(desired.requested_power_state), observed_text(desired.observed_power_state), version_i64(accepted)?, desired.id.as_str(), version_i64(expected)?],
+            )?;
+            if changed != 1 {
+                return Err(vm_version_error(conn, requested_vm_id, expected)?);
+            }
+            sync_network_attachments(conn, desired, accepted)?;
+            Ok(accepted)
+        }
+        OperationKind::DetachNetwork | OperationKind::ReplaceNetworkAttachment => {
             let expected = required_expected_vm_version(request)?;
             let requested_vm_id = required_vm_id(operation)?;
             let desired = required_desired_vm(request)?;
@@ -21609,6 +21878,500 @@ mod tests {
                 metadata: &test_metadata(),
                 idempotency_scope: "offline-attach-tests",
                 idempotency_key: &IdempotencyKey::new("offline-ok-key").unwrap(),
+                expected_vm_version: Some(version(1)),
+            })
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(store.get_vm(&offline_desired.id).unwrap(), offline_desired);
+    }
+
+    // ---- ADR-053 O2c online NIC attach acceptance contracts ----
+
+    fn online_network_attachment(network_ref: &str, attachment_id: &str) -> NetworkAttachmentRef {
+        NetworkAttachmentRef {
+            attachment_id: attachment_id.to_owned(),
+            network_ref: network_ref.to_owned(),
+            mac_address: Some("02:00:00:00:00:51".to_owned()),
+            addressing: Some(cellhv_core_types::NicAddressing {
+                ip_address: "10.61.0.11".to_owned(),
+                cidr: "10.61.0.0/24".to_owned(),
+                gateway: "10.61.0.1".to_owned(),
+            }),
+            firewall_policy_json: None,
+            l2: Some(cellhv_core_types::NetworkAttachmentL2 {
+                vlan_id: Some(200),
+                uplink_iface: Some("eth0".to_owned()),
+                l2_segment_id: None,
+                mtu: None,
+                dhcp_mode: Some("external".to_owned()),
+                migratable: false,
+                role: None,
+            }),
+        }
+    }
+
+    fn online_attach_network_request(
+        vm_id: &str,
+        network_ref: &str,
+        attachment_id: &str,
+        online: bool,
+        expected_vm_version: u64,
+    ) -> serde_json::Value {
+        let mut command = serde_json::json!({
+            "command": "attach_network",
+            "vm_id": vm_id,
+            "attachment": {
+                "attachment_id": attachment_id,
+                "network_ref": network_ref,
+                "mac_address": "02:00:00:00:00:51",
+                "addressing": {
+                    "ip_address": "10.61.0.11",
+                    "cidr": "10.61.0.0/24",
+                    "gateway": "10.61.0.1"
+                },
+                "l2": {
+                    "vlan_id": 200,
+                    "uplink_iface": "eth0",
+                    "dhcp_mode": "external"
+                }
+            }
+        });
+        if online {
+            command["online"] = serde_json::json!(true);
+        }
+        serde_json::json!({
+            "command": command,
+            "expected_vm_version": expected_vm_version
+        })
+    }
+
+    fn seed_online_network_vm(store: &mut CoreStore) {
+        let mut definition = vm("vm-online-net", 1);
+        definition.requested_power_state = RequestedPowerState::Running;
+        definition.observed_power_state = ObservedPowerState::Running;
+        definition.networks.clear();
+        store.create_vm(&definition).unwrap();
+    }
+
+    fn attach_network_accept_operation(
+        vm_id: &str,
+        operation_id: &str,
+        request: &serde_json::Value,
+    ) -> Operation {
+        let mut op = operation(
+            operation_id,
+            &canonical_request_fingerprint(request).unwrap(),
+        );
+        op.kind = OperationKind::AttachNetwork;
+        op.subject = OperationSubject::Vm(VmId::new(vm_id).unwrap());
+        op
+    }
+
+    #[test]
+    fn online_network_attach_accept_refuses_malformed_partial_and_unqualified_atomically() {
+        let (_directory, _path, mut store) = new_store();
+        seed_online_network_vm(&mut store);
+        let base =
+            online_attach_network_request("vm-online-net", "net-online", "nic-online", true, 1);
+        let legacy_id = online_attach_network_request(
+            "vm-online-net",
+            "net-online",
+            "vm-online-net-net-online",
+            true,
+            1,
+        );
+        let same_id =
+            online_attach_network_request("vm-online-net", "net-online", "net-online", true, 1);
+        let mut cases: Vec<(String, serde_json::Value, &str)> = vec![
+            (
+                "online string".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["online"] = serde_json::json!("true");
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "unknown command field".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["extra"] = serde_json::json!(true);
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "missing attachment_id".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("attachment_id");
+                    r
+                },
+                "attachment_id",
+            ),
+            (
+                "missing network_ref".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("network_ref");
+                    r
+                },
+                "network_ref",
+            ),
+            (
+                "legacy derived id".to_owned(),
+                legacy_id,
+                "ATTACH_LEGACY_ID_FORBIDDEN",
+            ),
+            (
+                "attachment equals network".to_owned(),
+                same_id,
+                "ATTACH_LEGACY_ID_FORBIDDEN",
+            ),
+            (
+                "unknown attachment field".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]["extra"] = serde_json::json!(1);
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "unknown l2 field".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]["l2"]["extra"] = serde_json::json!(1);
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "missing MAC".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("mac_address");
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "malformed MAC".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]["mac_address"] =
+                        serde_json::json!("02:00:00:00:00:5a:ff");
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "missing addressing".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("addressing");
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "malformed addressing".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]["addressing"]["ip_address"] =
+                        serde_json::json!("not-an-ip");
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "missing access mode L2".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("l2");
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "mtu-only non-access L2".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]["l2"] = serde_json::json!({"mtu": 1400});
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "tenant-only L2".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]["l2"] = serde_json::json!({"role": "tenant"});
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "partial access L2 without uplink".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]["l2"] = serde_json::json!({"vlan_id": 200});
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+            (
+                "invalid vlan".to_owned(),
+                {
+                    let mut r = base.clone();
+                    r["command"]["attachment"]["l2"]["vlan_id"] = serde_json::json!(5000);
+                    r
+                },
+                "ATTACH_ONLINE_FIELDS_INVALID",
+            ),
+        ];
+        let attachment = online_network_attachment("net-online", "nic-online");
+        for (index, (label, request, code)) in cases.drain(..).enumerate() {
+            let mut desired = vm("vm-online-net", 2);
+            desired.requested_power_state = RequestedPowerState::Running;
+            desired.observed_power_state = ObservedPowerState::Running;
+            desired.networks = vec![attachment.clone()];
+            let op = attach_network_accept_operation(
+                "vm-online-net",
+                &format!("op-online-net-invalid-{index}"),
+                &request,
+            );
+            let result = store.accept_operation(&AcceptOperation {
+                operation: &op,
+                request: &request,
+                desired_vm: Some(&desired),
+                metadata: &test_metadata(),
+                idempotency_scope: "online-net-attach-tests",
+                idempotency_key: &IdempotencyKey::new(format!("online-net-invalid-{index}"))
+                    .unwrap(),
+                expected_vm_version: Some(version(1)),
+            });
+            expect_attach_store_code(result, code);
+            let ops: i64 = store
+                .conn
+                .query_row("SELECT count(*) FROM operations", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(ops, 0, "{label}: refused accept must journal nothing");
+            let current = store.get_vm(&VmId::new("vm-online-net").unwrap()).unwrap();
+            assert_eq!(
+                current.resource_version,
+                version(1),
+                "{label}: VM unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn online_network_attach_accept_requires_running_vm_and_unique_attachment_ownership() {
+        type Seed = fn(&mut CoreStore);
+        fn desired_stopped(store: &mut CoreStore) {
+            store
+                .conn
+                .execute(
+                    "UPDATE vms SET requested_power_state='stopped' WHERE vm_id='vm-online-net'",
+                    [],
+                )
+                .unwrap();
+        }
+        fn observed_unknown(store: &mut CoreStore) {
+            store
+                .conn
+                .execute(
+                    "UPDATE vms SET observed_power_state='unknown' WHERE vm_id='vm-online-net'",
+                    [],
+                )
+                .unwrap();
+        }
+        fn observed_paused(store: &mut CoreStore) {
+            store
+                .conn
+                .execute(
+                    "UPDATE vms SET observed_power_state='paused' WHERE vm_id='vm-online-net'",
+                    [],
+                )
+                .unwrap();
+        }
+        fn missing_vm(store: &mut CoreStore) {
+            store
+                .conn
+                .execute("DELETE FROM vms WHERE vm_id='vm-online-net'", [])
+                .unwrap();
+        }
+        fn deleted_vm(store: &mut CoreStore) {
+            store
+                .conn
+                .execute(
+                    "UPDATE vms SET deleted_at='2026-01-01T00:00:00.000Z' WHERE vm_id='vm-online-net'",
+                    [],
+                )
+                .unwrap();
+        }
+        fn same_vm_other_network(store: &mut CoreStore) {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO attachments (attachment_id,vm_id,kind,provider_ref,requested_state,observed_state,resource_version) VALUES ('nic-online','vm-online-net','network','net-other','attached','unknown',1)",
+                    [],
+                )
+                .unwrap();
+        }
+        fn attachment_id_owned_elsewhere(store: &mut CoreStore) {
+            let mut other = vm("vm-other", 1);
+            other.networks = vec![online_network_attachment("net-other", "nic-online")];
+            store.create_vm(&other).unwrap();
+        }
+        let cases: [(&str, Seed, &str); 7] = [
+            ("desired stopped", desired_stopped, "ATTACH_VM_NOT_RUNNING"),
+            (
+                "observed unknown",
+                observed_unknown,
+                "ATTACH_VM_STATE_UNOBSERVED",
+            ),
+            ("observed paused", observed_paused, "ATTACH_VM_NOT_RUNNING"),
+            ("missing vm", missing_vm, "ATTACH_VM_NOT_FOUND"),
+            ("deleted vm", deleted_vm, "ATTACH_VM_NOT_FOUND"),
+            (
+                "same vm attachment different network",
+                same_vm_other_network,
+                "ATTACH_ATTACHMENT_CONFLICT",
+            ),
+            (
+                "attachment id owned elsewhere",
+                attachment_id_owned_elsewhere,
+                "ATTACH_ATTACHMENT_CONFLICT",
+            ),
+        ];
+        for (index, (label, seed, code)) in cases.into_iter().enumerate() {
+            let (_directory, _path, mut store) = new_store();
+            seed_online_network_vm(&mut store);
+            seed(&mut store);
+            let request =
+                online_attach_network_request("vm-online-net", "net-online", "nic-online", true, 1);
+            let mut desired = vm("vm-online-net", 2);
+            desired.requested_power_state = RequestedPowerState::Running;
+            desired.observed_power_state = ObservedPowerState::Running;
+            desired.networks = vec![online_network_attachment("net-online", "nic-online")];
+            let op = attach_network_accept_operation(
+                "vm-online-net",
+                &format!("op-online-net-state-{index}"),
+                &request,
+            );
+            let result = store.accept_operation(&AcceptOperation {
+                operation: &op,
+                request: &request,
+                desired_vm: Some(&desired),
+                metadata: &test_metadata(),
+                idempotency_scope: "online-net-attach-tests",
+                idempotency_key: &IdempotencyKey::new(format!("online-net-state-{index}")).unwrap(),
+                expected_vm_version: Some(version(1)),
+            });
+            expect_attach_store_code(result, code);
+            let ops: i64 = store
+                .conn
+                .query_row("SELECT count(*) FROM operations", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(ops, 0, "{label}: refused accept must journal nothing");
+        }
+
+        // Valid qualified case accepts, converges on exact replay, and keeps
+        // offline absent-online byte behavior unchanged.
+        let (_directory, _path, mut store) = new_store();
+        seed_online_network_vm(&mut store);
+        let request =
+            online_attach_network_request("vm-online-net", "net-online", "nic-online", true, 1);
+        let mut desired = vm("vm-online-net", 2);
+        desired.requested_power_state = RequestedPowerState::Running;
+        desired.observed_power_state = ObservedPowerState::Running;
+        desired.networks = vec![online_network_attachment("net-online", "nic-online")];
+        let op = attach_network_accept_operation("vm-online-net", "op-online-net-ok", &request);
+        let key = IdempotencyKey::new("online-net-ok-key").unwrap();
+        let accepted = store
+            .accept_operation(&AcceptOperation {
+                operation: &op,
+                request: &request,
+                desired_vm: Some(&desired),
+                metadata: &test_metadata(),
+                idempotency_scope: "online-net-attach-tests",
+                idempotency_key: &key,
+                expected_vm_version: Some(version(1)),
+            })
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        let stored = store.get_vm(&desired.id).unwrap();
+        assert_eq!(stored, desired, "desired network attachment reconciled");
+        let replay = store
+            .accept_operation(&AcceptOperation {
+                operation: &op,
+                request: &request,
+                desired_vm: Some(&desired),
+                metadata: &test_metadata(),
+                idempotency_scope: "online-net-attach-tests",
+                idempotency_key: &key,
+                expected_vm_version: Some(version(1)),
+            })
+            .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        let ops: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM operations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            ops, 1,
+            "exact online network replay must not journal a second row"
+        );
+        let observed: String = store
+            .conn
+            .query_row(
+                "SELECT observed_state FROM attachments WHERE kind='network' AND attachment_id='nic-online'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(observed, "unknown");
+
+        // Offline attach request without the additive online field still works
+        // on a non-running VM and does not gain online validation.
+        let (_directory, _path, mut store) = new_store();
+        let offline_vm = vm("vm-offline-net", 1);
+        store.create_vm(&offline_vm).unwrap();
+        let offline =
+            online_attach_network_request("vm-offline-net", "net-offline", "nic-offline", false, 1);
+        assert!(offline["command"].get("online").is_none());
+        let mut offline_desired = vm("vm-offline-net", 2);
+        offline_desired
+            .networks
+            .push(online_network_attachment("net-offline", "nic-offline"));
+        let offline_op =
+            attach_network_accept_operation("vm-offline-net", "op-offline-net-ok", &offline);
+        let accepted = store
+            .accept_operation(&AcceptOperation {
+                operation: &offline_op,
+                request: &offline,
+                desired_vm: Some(&offline_desired),
+                metadata: &test_metadata(),
+                idempotency_scope: "offline-net-attach-tests",
+                idempotency_key: &IdempotencyKey::new("offline-net-ok-key").unwrap(),
                 expected_vm_version: Some(version(1)),
             })
             .unwrap();

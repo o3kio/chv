@@ -5343,16 +5343,195 @@ impl Orchestrator {
                         })?;
                 let attachment =
                     overlay_dispatch_network_attachment(&self.pool, attachment).await?;
-                client
-                    .attach_network(
-                        node_id,
+                if correlation.online {
+                    if correlation.online_authority.as_deref()
+                        != Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED)
+                        || correlation.online_node_id.as_deref() != Some(node_id)
+                    {
+                        return Err(ChvError::Precondition {
+                            code: "ATTACH_ONLINE_AUTHORITY_REFUSED".to_string(),
+                            reason: format!(
+                                "AttachNetwork operation {} carries online intent without the \
+                                 exact Core-managed authority/owning-node binding; refusing \
+                                 legacy or mismatched dispatch",
+                                row.operation_id
+                            ),
+                        });
+                    }
+                    let legacy_id = format!("{}-{}", row.resource_id, attachment.network_ref);
+                    if attachment.attachment_id == attachment.network_ref
+                        || attachment.attachment_id == legacy_id
+                        || attachment.attachment_id == row.resource_id
+                    {
+                        return Err(ChvError::Precondition {
+                            code: "ATTACH_ONLINE_FIELDS_INVALID".to_string(),
+                            reason: format!(
+                                "AttachNetwork operation {} has a derived/legacy online \
+                                 attachment id; refusing dispatch",
+                                row.operation_id
+                            ),
+                        });
+                    }
+                    let complete_addressing =
+                        attachment.addressing.as_ref().is_some_and(|addressing| {
+                            !addressing.cidr.trim().is_empty()
+                                && !addressing.gateway.trim().is_empty()
+                        });
+                    if attachment.mac_address.is_none()
+                        || !complete_addressing
+                        || !crate::network_attachment::network_attachment_is_access_mode(
+                            &attachment,
+                        )
+                    {
+                        return Err(ChvError::Precondition {
+                            code: "ATTACH_ONLINE_FIELDS_INVALID".to_string(),
+                            reason: format!(
+                                "AttachNetwork operation {} requires explicit MAC/addressing \
+                                 and an access-mode network for online dispatch",
+                                row.operation_id
+                            ),
+                        });
+                    }
+                    let node_domain =
+                        NodeId::new(node_id.to_string()).map_err(|e| ChvError::Internal {
+                            reason: format!("invalid node_id {node_id:?}: {e}"),
+                        })?;
+                    let node_repo = NodeRepository::new(self.pool.clone());
+                    let mode = node_repo
+                        .get_authority_mode(&node_domain)
+                        .await
+                        .map_err(|e| ChvError::Internal {
+                            reason: format!(
+                                "failed to read authority mode for node {node_id}: {e}"
+                            ),
+                        })?;
+                    if mode.as_deref() != Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED)
+                    {
+                        return Err(ChvError::Precondition {
+                            code: "ATTACH_ONLINE_AUTHORITY_REFUSED".to_string(),
+                            reason: format!(
+                                "AttachNetwork operation {} carries online intent but node \
+                                 {node_id} authority is {}; online NIC attach requires \
+                                 explicit 'core-managed' authority with no legacy fallback",
+                                row.operation_id,
+                                match mode.as_deref() {
+                                    Some(value) => format!("'{value}'"),
+                                    None => "missing/NULL".to_string(),
+                                }
+                            ),
+                        });
+                    }
+                    let advertised = node_repo
+                        .has_feature_capability(
+                            &node_domain,
+                            chv_controlplane_store::ONLINE_NIC_ATTACH_CAPABILITY,
+                        )
+                        .await
+                        .map_err(|e| ChvError::Internal {
+                            reason: format!(
+                                "failed to read feature capabilities for node {node_id}: {e}"
+                            ),
+                        })?;
+                    if !advertised {
+                        return Err(ChvError::Precondition {
+                            code: "FEATURE_UNAVAILABLE".to_string(),
+                            reason: format!(
+                                "AttachNetwork operation {} carries online intent but node \
+                                 {node_id} does not durably advertise online-nic-attach; \
+                                 refusing online dispatch without legacy/stopped fallback",
+                                row.operation_id
+                            ),
+                        });
+                    }
+                    let expected = crate::network_attachment::nic_row_from_attachment(
                         &row.resource_id,
-                        crate::network_attachment::attachment_to_proto(&attachment),
-                        &generation,
-                        &row.operation_id,
-                        None,
-                    )
-                    .await
+                        &attachment,
+                    );
+                    let recorded_nic: Option<chv_controlplane_store::VmNicDesiredStateRow> =
+                        sqlx::query_as(
+                            "SELECT nic_id, vm_id, network_id, mac_address, ip_address, \
+                                    nic_model \
+                             FROM vm_nic_desired_state WHERE vm_id = ? AND nic_id = ?",
+                        )
+                        .bind(&row.resource_id)
+                        .bind(&attachment.attachment_id)
+                        .fetch_optional(&self.pool)
+                        .await
+                        .map_err(|e| ChvError::Internal {
+                            reason: format!(
+                                "failed to read online network attachment ownership for \
+                                 operation {}: {e}",
+                                row.operation_id
+                            ),
+                        })?;
+                    if recorded_nic.as_ref() != Some(&expected) {
+                        return Err(ChvError::Precondition {
+                            code: "ATTACH_ATTACHMENT_CONFLICT".to_string(),
+                            reason: format!(
+                                "online AttachNetwork operation {} does not own the exact \
+                                 durable desired NIC row for vm {} attachment '{}'; refusing \
+                                 on-line dispatch",
+                                row.operation_id, row.resource_id, attachment.attachment_id
+                            ),
+                        });
+                    }
+                    let (present, desired_power_state, observed_power_state) =
+                        crate::lifecycle::load_resize_attached_vm_state(
+                            &self.pool,
+                            &row.resource_id,
+                        )
+                        .await
+                        .map_err(|e| ChvError::Internal {
+                            reason: format!(
+                                "failed to read power state for online NIC attach VM {}: {e}",
+                                row.resource_id
+                            ),
+                        })?;
+                    if let Err(refusal) = crate::lifecycle::check_resize_online_vm_state(
+                        present,
+                        desired_power_state.as_deref(),
+                        observed_power_state.as_deref(),
+                    ) {
+                        let code = if matches!(
+                            refusal,
+                            crate::lifecycle::ResizeOnlineVmRefusal::Unobserved
+                        ) {
+                            "ATTACH_VM_STATE_UNOBSERVED"
+                        } else {
+                            "ATTACH_VM_NOT_RUNNING"
+                        };
+                        return Err(ChvError::Precondition {
+                            code: code.to_string(),
+                            reason: format!(
+                                "online NIC attach VM {} must be desired+observed Running: {}",
+                                row.resource_id,
+                                refusal.message(&row.resource_id)
+                            ),
+                        });
+                    }
+                    client
+                        .attach_network_with_online(
+                            node_id,
+                            &row.resource_id,
+                            crate::network_attachment::attachment_to_proto(&attachment),
+                            &generation,
+                            &row.operation_id,
+                            None,
+                            true,
+                        )
+                        .await
+                } else {
+                    client
+                        .attach_network(
+                            node_id,
+                            &row.resource_id,
+                            crate::network_attachment::attachment_to_proto(&attachment),
+                            &generation,
+                            &row.operation_id,
+                            None,
+                        )
+                        .await
+                }
             }
             "DetachNetwork" => {
                 let correlation = decode_network_dispatch_correlation(row)?;
@@ -20687,6 +20866,10 @@ mod tests {
         /// OK ack so the dispatch converges; tests assert the
         /// `volume_spec_json` the CP threaded.
         attach_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::AttachVolumeRequest>>>,
+        /// ADR-053 O2c: every AttachNetwork request, so tests can pin online
+        /// intent and explicit attachment carrier bytes and prove refusal
+        /// never falls back to a stopped/legacy dispatch.
+        attach_network_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::AttachNetworkRequest>>>,
         /// #1081: every DetachVolume request. A dispatch-time placement
         /// refusal must leave this empty (no agent RPC).
         detach_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::DetachVolumeRequest>>>,
@@ -20790,6 +20973,7 @@ mod tests {
                 overlay_calls: Default::default(),
                 overlay_status_by_node: Default::default(),
                 attach_calls: Default::default(),
+                attach_network_calls: Default::default(),
                 detach_calls: Default::default(),
                 attach_status: tonic::Status::ok(""),
                 detach_status: tonic::Status::ok(""),
@@ -20830,6 +21014,7 @@ mod tests {
                 std::collections::HashMap::new(),
             )),
             attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             attach_status: tonic::Status::ok(""),
             detach_status: tonic::Status::ok(""),
@@ -21571,9 +21756,25 @@ mod tests {
 
         async fn attach_network(
             &self,
-            _request: tonic::Request<proto::AttachNetworkRequest>,
+            request: tonic::Request<proto::AttachNetworkRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
-            Err(tonic::Status::unimplemented(""))
+            let inner = request.into_inner();
+            let op_id = inner
+                .meta
+                .as_ref()
+                .map(|m| m.operation_id.clone())
+                .unwrap_or_default();
+            self.attach_network_calls.lock().unwrap().push(inner);
+            Ok(tonic::Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: op_id,
+                    status: "ok".to_string(),
+                    node_observed_generation: "1".to_string(),
+                    error_code: String::new(),
+                    human_summary: "attach network accepted".to_string(),
+                    receiver_url: String::new(),
+                }),
+            }))
         }
 
         async fn detach_network(
@@ -36800,6 +37001,358 @@ mod tests {
             assert!(
                 calls.is_empty(),
                 "{}: refused online attach must not reach agent or fall back; calls={calls:?}",
+                case.name
+            );
+            let (status, _, error_message, _, _, completed_at) = op_row(&pool, &operation_id).await;
+            assert_eq!(status, "RetryPending", "{}", case.name);
+            assert!(completed_at.is_none(), "{}", case.name);
+            assert!(
+                error_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(case.needle),
+                "{}: expected {:?} in {error_message:?}",
+                case.name,
+                case.needle
+            );
+        }
+    }
+    // -----------------------------------------------------------------------
+    // ADR-053 O2c: Core-managed live NIC attach dispatch
+    // -----------------------------------------------------------------------
+
+    async fn seed_core_orch_online_nic_attach(
+        pool: &StorePool,
+        node_id: &str,
+        network_id: &str,
+        vm_id: &str,
+    ) {
+        seed_node(pool, node_id).await;
+        set_node_authority(pool, node_id, "core-managed").await;
+        sqlx::query(
+            "INSERT INTO node_feature_capabilities (node_id, capabilities_json) VALUES (?, ?)",
+        )
+        .bind(node_id)
+        .bind(r#"["online-nic-attach"]"#)
+        .execute(pool)
+        .await
+        .expect("seed online NIC capability");
+        sqlx::query("INSERT INTO networks (network_id, node_id, display_name) VALUES (?, ?, ?)")
+            .bind(network_id)
+            .bind(node_id)
+            .bind(network_id)
+            .execute(pool)
+            .await
+            .expect("seed online NIC network");
+        sqlx::query(
+            "INSERT INTO network_desired_state \
+             (network_id, desired_generation, desired_status, cidr, gateway) \
+             VALUES (?, 1, 'Ready', '10.200.0.0/24', '10.200.0.1')",
+        )
+        .bind(network_id)
+        .execute(pool)
+        .await
+        .expect("seed online NIC network desired");
+        sqlx::query(
+            "UPDATE networks SET vlan_id = 400, uplink_iface = 'eth0', \
+             dhcp_mode = 'external', role = 'tenant' WHERE network_id = ?",
+        )
+        .bind(network_id)
+        .execute(pool)
+        .await
+        .expect("seed online NIC access-mode network");
+        sqlx::query("INSERT INTO vms (vm_id, display_name, node_id) VALUES (?, ?, ?)")
+            .bind(vm_id)
+            .bind(vm_id)
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .expect("seed online NIC vm");
+        sqlx::query(
+            "INSERT INTO vm_desired_state \
+             (vm_id, desired_generation, desired_power_state, target_node_id) \
+             VALUES (?, 1, 'Running', ?)",
+        )
+        .bind(vm_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .expect("seed online NIC vm desired");
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status, health_status, node_id, \
+              observed_power_state) \
+             VALUES (?, 1, 'Running', 'healthy', ?, 'Running')",
+        )
+        .bind(vm_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .expect("seed online NIC vm observed");
+    }
+
+    async fn accept_core_orch_online_nic_attach(
+        pool: &StorePool,
+        node_id: &str,
+        network_id: &str,
+        vm_id: &str,
+        operation_id: &str,
+        attachment_id: &str,
+    ) -> String {
+        use crate::lifecycle::{LifecycleService as _, LifecycleServiceImplementation};
+        use chv_controlplane_store::{DesiredStateRepository, EventRepository, NodeRepository};
+        let lifecycle = LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        )
+        .with_online_nic_attach_enabled(true);
+        let ack = lifecycle
+            .attach_network(
+                proto::AttachNetworkRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: operation_id.into(),
+                        requested_by: "test".into(),
+                        target_node_id: node_id.into(),
+                        desired_state_version: "1".into(),
+                        request_unix_ms: 1000,
+                    }),
+                    node_id: node_id.into(),
+                    vm_id: vm_id.into(),
+                    attachment: Some(proto::NetworkAttachmentSpec {
+                        attachment_id: attachment_id.into(),
+                        network_ref: network_id.into(),
+                        mac_address: Some("02:00:00:00:00:91".into()),
+                        addressing: Some(proto::NicAddressingSpec {
+                            ip_address: "10.200.0.91".into(),
+                            cidr: "10.200.0.0/24".into(),
+                            gateway: "10.200.0.1".into(),
+                        }),
+                        firewall_policy_json: None,
+                        l2: None,
+                    }),
+                    online: true,
+                },
+                None,
+            )
+            .await
+            .expect("qualified online Core NIC attach must be accepted");
+        let result = ack.result.expect("attach ack result");
+        assert_eq!(result.status, "OK");
+        result.operation_id
+    }
+
+    async fn spawn_mock_online_nic_attach_agent(
+        node_id: &str,
+    ) -> (tempfile::TempDir, String, MockLifecycleAgent) {
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, node_id, agent.clone());
+        (dir, pattern, agent)
+    }
+
+    #[tokio::test]
+    async fn core_online_nic_attach_dispatches_exact_carrier_and_completes() {
+        let pool = create_test_pool().await;
+        seed_core_orch_online_nic_attach(
+            &pool,
+            "node-orch-nic-online",
+            "net-orch-nic-online",
+            "vm-orch-nic-online",
+        )
+        .await;
+        let operation_id = accept_core_orch_online_nic_attach(
+            &pool,
+            "node-orch-nic-online",
+            "net-orch-nic-online",
+            "vm-orch-nic-online",
+            "op-orch-nic-online",
+            "nic-orch-online",
+        )
+        .await;
+        let correlation: Option<String> =
+            sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+                .bind(&operation_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let correlation = correlation.expect("online NIC correlation");
+        assert!(correlation.contains(r#""online":true"#), "{correlation}");
+        assert!(
+            correlation.contains(r#""online_authority":"core-managed""#),
+            "{correlation}"
+        );
+        assert!(
+            correlation.contains(r#""online_node_id":"node-orch-nic-online""#),
+            "{correlation}"
+        );
+        assert!(
+            correlation.contains(r#""attachment_id":"nic-orch-online""#)
+                && correlation.contains(r#""network_ref":"net-orch-nic-online""#),
+            "{correlation}"
+        );
+        let (_dir, pattern, agent) =
+            spawn_mock_online_nic_attach_agent("node-orch-nic-online").await;
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.attach_network_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "one online NIC dispatch: {calls:?}");
+        let call = &calls[0];
+        assert_eq!(call.node_id, "node-orch-nic-online");
+        assert_eq!(call.vm_id, "vm-orch-nic-online");
+        assert!(call.online, "online NIC intent must reach the agent");
+        let attachment = call.attachment.as_ref().expect("attachment carrier");
+        assert_eq!(attachment.attachment_id, "nic-orch-online");
+        assert_eq!(attachment.network_ref, "net-orch-nic-online");
+        assert_eq!(attachment.mac_address.as_deref(), Some("02:00:00:00:00:91"));
+        let addressing = attachment.addressing.as_ref().expect("addressing");
+        assert_eq!(addressing.ip_address, "10.200.0.91");
+        assert_eq!(addressing.cidr, "10.200.0.0/24");
+        assert_eq!(addressing.gateway, "10.200.0.1");
+        let l2 = attachment.l2.as_ref().expect("durable l2 overlay");
+        assert_eq!(l2.vlan_id, Some(400));
+        assert_eq!(l2.uplink_iface.as_deref(), Some("eth0"));
+        assert_eq!(l2.dhcp_mode.as_deref(), Some("external"));
+        let meta = call.meta.as_ref().expect("dispatch meta");
+        assert_eq!(meta.operation_id, operation_id);
+        assert!(
+            agent.attach_calls.lock().unwrap().is_empty(),
+            "online NIC dispatch must never use the stopped volume attach path"
+        );
+        let (status, error_code, _, _, _, completed_at) = op_row(&pool, &operation_id).await;
+        assert_eq!(status, "Succeeded");
+        assert_eq!(error_code, None);
+        assert!(completed_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn core_online_nic_attach_dispatch_refuses_authority_capability_state_and_drift_without_fallback(
+    ) {
+        struct Case {
+            name: &'static str,
+            setup: &'static [&'static str],
+            needle: &'static str,
+        }
+        let cases = [
+            Case {
+                name: "legacy authority",
+                setup: &["UPDATE node_inventory SET authority_mode = 'legacy' WHERE node_id = 'node-orch-nic-refuse'"],
+                needle: "online NIC attach requires explicit 'core-managed' authority",
+            },
+            Case {
+                name: "NULL authority",
+                setup: &["UPDATE node_inventory SET authority_mode = NULL WHERE node_id = 'node-orch-nic-refuse'"],
+                needle: "online NIC attach requires explicit 'core-managed' authority",
+            },
+            Case {
+                name: "core-native authority",
+                setup: &["UPDATE node_inventory SET authority_mode = 'core-native' WHERE node_id = 'node-orch-nic-refuse'"],
+                needle: "online NIC attach requires explicit 'core-managed' authority",
+            },
+            Case {
+                name: "withdrawn capability",
+                setup: &["DELETE FROM node_feature_capabilities WHERE node_id = 'node-orch-nic-refuse'"],
+                needle: "does not durably advertise online-nic-attach",
+            },
+            Case {
+                name: "malformed capability",
+                setup: &["UPDATE node_feature_capabilities SET capabilities_json = 'not-json' WHERE node_id = 'node-orch-nic-refuse'"],
+                needle: "does not durably advertise online-nic-attach",
+            },
+            Case {
+                name: "versioned capability only",
+                setup: &[r#"UPDATE node_feature_capabilities SET capabilities_json = '["online-nic-attach-v2"]' WHERE node_id = 'node-orch-nic-refuse'"#],
+                needle: "does not durably advertise online-nic-attach",
+            },
+            Case {
+                name: "vm desired stopped",
+                setup: &["UPDATE vm_desired_state SET desired_power_state = 'Stopped' WHERE vm_id = 'vm-orch-nic-refuse'"],
+                needle: "must be desired+observed Running",
+            },
+            Case {
+                name: "vm observed paused",
+                setup: &["UPDATE vm_observed_state SET observed_power_state = 'Paused', runtime_status = 'Paused' WHERE vm_id = 'vm-orch-nic-refuse'"],
+                needle: "must be desired+observed Running",
+            },
+            Case {
+                name: "vm observed unobserved",
+                setup: &["UPDATE vm_observed_state SET observed_power_state = NULL WHERE vm_id = 'vm-orch-nic-refuse'"],
+                needle: "ATTACH_VM_STATE_UNOBSERVED",
+            },
+            Case {
+                name: "desired NIC ownership drift",
+                setup: &["UPDATE vm_nic_desired_state SET mac_address = '02:00:00:00:00:92' WHERE nic_id = 'nic-orch-refuse'"],
+                needle: "does not own the exact durable desired NIC row",
+            },
+            Case {
+                name: "desired NIC row missing",
+                setup: &["DELETE FROM vm_nic_desired_state WHERE nic_id = 'nic-orch-refuse'"],
+                needle: "does not own the exact durable desired NIC row",
+            },
+            Case {
+                name: "mismatched correlation node binding",
+                setup: &["UPDATE operations SET correlation_id = REPLACE(correlation_id, '\"online_node_id\":\"node-orch-nic-refuse\"', '\"online_node_id\":\"node-other\"') WHERE operation_type = 'AttachNetwork'"],
+                needle: "without the exact Core-managed authority/owning-node binding",
+            },
+            Case {
+                name: "mismatched correlation authority binding",
+                setup: &["UPDATE operations SET correlation_id = REPLACE(correlation_id, '\"online_authority\":\"core-managed\"', '\"online_authority\":\"legacy\"') WHERE operation_type = 'AttachNetwork'"],
+                needle: "requires 'core-managed' authority",
+            },
+            Case {
+                name: "tombstoned network",
+                setup: &["UPDATE network_desired_state SET desired_status = 'Deleting' WHERE network_id = 'net-orch-nic-refuse'"],
+                needle: "not found",
+            },
+        ];
+        for case in cases {
+            let pool = create_test_pool().await;
+            seed_core_orch_online_nic_attach(
+                &pool,
+                "node-orch-nic-refuse",
+                "net-orch-nic-refuse",
+                "vm-orch-nic-refuse",
+            )
+            .await;
+            let operation_id = accept_core_orch_online_nic_attach(
+                &pool,
+                "node-orch-nic-refuse",
+                "net-orch-nic-refuse",
+                "vm-orch-nic-refuse",
+                "op-orch-nic-refuse",
+                "nic-orch-refuse",
+            )
+            .await;
+            for statement in case.setup {
+                sqlx::query(*statement)
+                    .execute(&pool)
+                    .await
+                    .unwrap_or_else(|e| panic!("{}: {e}", case.name));
+            }
+            let (_dir, pattern, agent) =
+                spawn_mock_online_nic_attach_agent("node-orch-nic-refuse").await;
+            test_orchestrator(&pool, &pattern)
+                .tick()
+                .await
+                .expect("tick");
+            let calls = agent.attach_network_calls.lock().unwrap().clone();
+            assert!(
+                calls.is_empty(),
+                "{}: refused online NIC attach must not reach agent or fall back; calls={calls:?}",
                 case.name
             );
             let (status, _, error_message, _, _, completed_at) = op_row(&pool, &operation_id).await;

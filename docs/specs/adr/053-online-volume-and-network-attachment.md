@@ -2,15 +2,17 @@
 
 ## Status
 
-**Proposed — 2026-12-23; O2a implementation status update.** Decision record
-for day-2 online disk and network attachment work. It extends the B3 row 16
-volume-resize track and the B1 row 8 network-attachment track. The original
-O1 design step implemented nothing; **O2a (2026-12-23)** now implements only
-the online volume-resize carrier/stord/runtime path behind a default-false
-internal gate, with the agent not advertising the compatibility token and
-CP/BFF admission requiring an exact durable owning-node capability report, no
-UI/CLI control, and no live-KVM qualification. Online disk attach and live NIC
-attach remain design-only.
+**Proposed — 2026-12-23; O2a/O2b/O2c implementation status update.** Decision
+record for day-2 online disk and network attachment work. It extends the B3
+row 16 volume-resize track and the B1 row 8 network-attachment track. The
+original O1 design step implemented nothing; **O2a (2026-12-23)** implements
+the online volume-resize carrier/stord/runtime path, **O2b (2026-12-24)**
+implements online disk attach on the existing `AttachVolume` carrier, and
+**O2c (2026-12-24)** implements live NIC attach on a distinct Core/runtime
+path. All three paths exist only behind default-false internal CP/BFF gates,
+with the agent not advertising the compatibility tokens, CP/BFF admission
+requiring exact `core-managed` authority and an exact durable owning-node
+capability report, no online UI/CLI control, and no live-KVM qualification.
 
 This ADR defines the contract, authority, ordering, failure, and qualification
 boundaries for three operations while a VM keeps running:
@@ -21,8 +23,7 @@ boundaries for three operations while a VM keeps running:
 3. attaching a new network device to a running VM without stopping or
    restarting the VM.
 
-Except for the O2a default-off online volume-resize implementation, this ADR
-does not implement online disk attach or live NIC attach, and it claims no
+The O2a/O2b/O2c default-off internal implementations do not claim any
 qualified live capability. The current capability truth is:
 
 - core-managed `ResizeVolume` is qualified only for detached local raw `data`
@@ -39,15 +40,22 @@ qualified live capability. The current capability truth is:
   claimed;
 - `AttachVolume` has a dynamic Core/runtime path that opens an attachment
   session and calls Cloud Hypervisor `/vm.add-disk` for a reachable VMM, and
-  stages `vm-config.json` when the VMM is absent. That path is unit/fake-VMM
-  covered historical behavior, not a live-KVM-qualified online-attach claim;
-- Core `AttachNetwork`, `DetachNetwork`, and `ReplaceNetworkAttachment` are
-  stopped-VM operations only; running-VM live NIC attach remains unimplemented
-  (row 8, B1 step 2);
+  stages `vm-config.json` when the VMM is absent. Behind the O2b internal
+  default-false gate, explicit online intent carries an exact safe
+  `attachment_id`, rejects stopped/next-boot staging, requires observed VMM
+  device presence, and treats VMM `NotFound`/unreachable/non-running as typed
+  failure with no stop/restart/recreate. That path is unit/fake-VMM covered
+  historical behavior, not a live-KVM-qualified online-attach claim;
+- Core `AttachNetwork`/`DetachNetwork`/`ReplaceNetworkAttachment` remain
+  stopped-VM operations by default. Behind the O2c internal default-false gate,
+  explicit online `AttachNetwork` uses a distinct Core/runtime live path
+  (nwd transactional port/tap/DHCP then VMM `add_net`, observed device, atomic
+  `vm-config.json` convergence) while detach/replace remain stopped-only; row 8
+  stays Open and this is not a qualified live capability;
 - no compatibility-matrix token for online volume resize, online volume
-  attach, or live NIC attach is advertised by agents; online volume resize
-  admission additionally requires an exact durable owning-node capability report
-  that fails closed when absent or withdrawn; and
+  attach, or live NIC attach is advertised by agents; all three admissions
+  additionally require an exact durable owning-node capability report that
+  fails closed when absent, stale, malformed, or withdrawn; and
 - [legacy authority retirement](../ops/legacy-authority-retirement.md) rows 8
   and 16 remain **Open**, and `#1050` remains **OPEN/NO-GO**.
 
@@ -448,8 +456,9 @@ nodes, and legacy network handlers fail closed.
 
 #### 4.2 Ordered execution
 
-When implemented, the live path preserves the nwd transactional invariants and
-adds an explicit VMM step:
+O2c implements this ordering only behind the default-off internal gate, with
+the token unadvertised and no qualification claim; the live path preserves the
+nwd transactional invariants and adds an explicit VMM step:
 
 1. **Admission and journal.** CP/BFF validates the input and durable VM/network
    facts, requires strict `Running` desired+observed state and the
@@ -572,9 +581,9 @@ Once a token is qualified and enabled:
 
 This ADR requires separate reviewed implementation changes with their own
 evidence. The original O1 design step authorized no implementation; the O2a
-online volume-resize subset described under Phase O2 is implemented only
-behind a default-false internal gate without token advertisement or
-qualification.
+online volume-resize, O2b online disk-attach, and O2c live NIC attach subsets
+described under Phase O2 are implemented only behind default-false internal
+gates without token advertisement or qualification.
 
 - **Phase O1 — contract and schema substrate (this change).** Additive proto
   fields/comments, compatibility tokens documented default-off/unadvertised,
@@ -602,8 +611,27 @@ qualification.
   reports), typed storage-grown/device-pending partial with same-operation
   rearm, ambiguous/outcome-unknown inspection, restart inspection, CP partial
   non-terminal handling, and strict BFF/CP ingress/admission capability and
-  state refusals without legacy fallback. Online disk attach and live NIC
-  attach remain unimplemented design-only work for later O2 increments.
+  state refusals without legacy fallback. **O2b (2026-12-24)** implements only
+  the online disk-attach subset on the existing `AttachVolume` carrier behind a
+  default-false internal CP/BFF gate with explicit `online` + exact safe
+  `attachment_id` (no new Core/CP migration; no stopped/next-boot staging under
+  online intent; observed device presence; proven-not-applied unwind vs
+  ambiguous `InspectRequired`; unadvertised token; no UI/CLI; no qualification).
+  **O2c (2026-12-24)** implements only the live NIC attach subset behind a
+  default-false internal CP/BFF gate with additive explicit online
+  `AttachNetwork` intent (no new Core/CP migration; reuses Core `0017` and CP
+  `0107`, plus additive nwd `DetachVmNicRequest.preserve_tap` for reused-tap
+  rollback), strict explicit attachment/MAC/complete IPv4 addressing/access-mode
+  and desired+observed `Running` validation, nwd transactional port/tap/DHCP
+  then VMM `add_net` with observed device and atomic `vm-config.json`
+  convergence, proven pre-device rollback with typed
+  `NetworkAttachmentRollbackFailed`, ambiguity preserving port/device for
+  `InspectRequired`, post-device/config-write failure preserving the live NIC
+  for idempotent config convergence, no duplicate `add_net` retry, no
+  stop/restart/legacy fallback, stopped-only detach/replace, unadvertised
+  `online-nic-attach`, no UI/CLI, and no guest-network or live-KVM qualification
+  claim. Online disk attach and live NIC attach remain default-off/unqualified
+  pending O3/O4.
 - **Phase O3 — bounded nested-KVM lab qualification.** Record evidence against
   pinned Cloud Hypervisor v53.0 with an explicit guest matrix covering:
   - online `/vm.resize-disk` on a running VM with matching virtio disk id,
@@ -647,8 +675,9 @@ qualification.
   and may require additional sub-tokens.
 - Durable step persistence for the storage/device and port/device two-phase
   boundaries may require an additive Core operation step/evidence schema and
-  migration; exact shape and replay compatibility need review against the
-  operation model.
+  migration; O2a/O2b/O2c currently reuse the existing operation-scoped Core
+  `events` table with no new Core migration, and any future schema change still
+  needs review against the operation model and the immutable-migration process.
 - Recovery/operator inspection evidence must prove whether an ambiguous VMM
   call applied the device without duplicating it; if the VMM cannot prove
   state, the operation remains inspect-required and the guest/filesystem state
@@ -676,10 +705,10 @@ qualification.
   success.
 - Qualification across guests for device exposure/filesystem rescan is costly
   and may limit rollout to a documented guest matrix.
-- Until Phase O3/O4 pass, online disk attach and live NIC attach remain
-  unimplemented and all three features remain unadvertised/unqualified; online
-  volume resize exists only behind the default-off O2a internal gate and is
-  refused by default, and no timeline-derived support claim is made.
+- Until Phase O3/O4 pass, all three features remain unadvertised/unqualified;
+  online volume resize, online disk attach, and live NIC attach exist only
+  behind default-off internal O2a/O2b/O2c gates and are refused by default, and
+  no timeline-derived support claim is made.
 
 ## Related documents
 

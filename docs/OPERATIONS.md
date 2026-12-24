@@ -282,8 +282,9 @@ both send the VM mutate action `restart`.
   `--attachment-id` is a one-shot server allocation: a lost-response retry may
   allocate a new suffix, so inspect `vm nic list` before retrying; an explicit
   stable `--attachment-id` lets a retry converge/replay on the control plane.
-  Core network attachment is stopped-VM only; running-VM live NIC hot-plug is
-  not exposed.
+  Core network attachment is stopped-VM only by default; running-VM live NIC
+  hot-plug is not exposed through `chvctl` (the ADR-053 O2c path is
+  default-off/unqualified/unadvertised).
 - `chvctl vm nic remove <vm_id> <attachment_id> [--wait [--timeout
   <seconds>]]` — destructively detach a NIC via `POST /v1/vms/nics/detach`
   (`vm_id`, `attachment_id`). Destructive confirmation is required (typed
@@ -292,7 +293,7 @@ both send the VM mutate action `restart`.
   [--timeout <seconds>]]` — replace a NIC's network in one operation via
   `POST /v1/vms/nics/replace` (`vm_id`, `attachment_id`, `network_id`); it
   never chains separate detach and attach. Running-VM live NIC changes are not
-  exposed.
+  exposed through `chvctl`; live detach/replace remain stopped-only.
 - `chvctl volume attach <volume_id> --vm <vm_id> [--wait [--timeout
   <seconds>]]` — attach a volume via `POST /v1/volumes/mutate` (`action =
   "attach"`, `force = false`, `vm_id`).
@@ -375,12 +376,12 @@ as its single document (there is no task-bearing `accepted`/`status`
 combined document).
 
 **Deferred CLI surfaces:** running-VM online disk resize, online disk attach,
-and live NIC attach/detach/replace have no CLI controls (ADR-053; online resize
-and online disk attach are implemented only behind internal default-off gates
-with no CLI flag or capability claim, while live NIC attach remains
-design-only). The stopped/offline `chvctl vm disk resize` and `chvctl vm
-nic ...` commands are implemented for the merged B1/B3 Core-backed operations
-and remain refused by the server for running/unknown-state VMs.
+and live NIC attach/detach/replace have no CLI controls (ADR-053; online
+resize, online disk attach, and live NIC attach are implemented only behind
+internal default-off gates with no CLI flag or capability claim). The
+stopped/offline `chvctl vm disk resize` and `chvctl vm nic ...` commands are
+implemented for the merged B1/B3 Core-backed operations and remain refused by
+the server for running/unknown-state VMs.
 
 > **Removed groups:** the `chvctl storage` and `chvctl backup` command
 > groups were removed (#372) — every subcommand 404'd against routes
@@ -1565,48 +1566,72 @@ Hardware → Disks enables resize for stopped attached local raw `data` volumes,
 shows truthful disabled reasons, and notes that guest filesystem growth is the
 operator's job.
 
-**Online volume resize (O2a) and online disk attach (O2b) are default-off/
-unqualified; live NIC attach is design-only (ADR-053).**
+**Online volume resize (O2a), online disk attach (O2b), and live NIC attach
+(O2c) are default-off/unqualified (ADR-053).**
 [ADR-053](specs/adr/053-online-volume-and-network-attachment.md) defines
 online attached volume growth, online disk attach, and live NIC attach for
 running VMs, with explicit additive online intent fields and default-off,
 unadvertised compatibility tokens `online-volume-resize`,
 `online-volume-attach`, and `online-nic-attach`. O2a implements the online
-volume-resize carrier/stord/runtime path and O2b implements the online disk
-attach carrier/stord/runtime path, each only behind an internal default-false
-gate: the agent does not advertise either token, and CP/BFF admission
-additionally requires exact `core-managed` authority and the owning node's
-exact durable `ServiceVersions.feature_capabilities` report to contain the
-token (reusing additive CP migration `0107_node_feature_capabilities.sql`);
-absent, empty, malformed, stale, mismatched, legacy/NULL/unknown/`core-native`
-authority, malformed/partial/unknown online fields, or unqualified state fail
-closed `FEATURE_UNAVAILABLE`/typed validation before journaling, and dispatch
-rechecks capability withdrawal. No online UI/CLI control exists (the merged C1b
-stopped/offline-only `chvctl vm disk resize` and `chvctl vm nic ...` commands
-send no online intent and expose no online capability), and no live-KVM
-qualification is claimed. Default Core resize still refuses active sessions and
-never calls `/vm.resize-disk`; when the internal gate is enabled it grows
-storage first and calls `adapter.resize_disk` with the exact disk id/size,
-surfacing partial/ambiguous outcomes for inspection without stopping/restarting
-the VM or legacy fallback. Online disk attach accepts only a local raw `data`
-volume with clean detached ownership, no lease/copy/migration conflict, a
-strictly Running VM, and an explicit safe `attachment_id != volume_id`;
-stopped/offline canonical requests/digests remain byte-compatible. Runtime
-opens/attaches stord with the exact attachment identity, calls
-`adapter.add_disk` on the reachable Running VMM, and requires observed device
-presence (RPC acceptance alone is not success) with durable step evidence in
-existing Core events; VMM `NotFound`/unreachable/non-running under online
-intent is a typed failure with no `vm-config.json` next-boot staging, no
-stop/restart/recreate, and no legacy `AddDisk`/`add_disk` fallback. Proven
-`AttachDiskNotApplied` unwinds only the new session; other/ambiguous outcomes
-preserve the session for `InspectRequired`. Live NIC attach remains
-design-only: Core network attach remains stopped-only and returns `stop the VM
-or wait for live NIC hot-plug` for running VMs. Do not attempt operator
-workarounds that stop/restart VMs, bypass gates, or use legacy handlers on
-core-managed nodes; wait for implementation/lab qualification. Host exposure
-does not mean guest filesystem growth, guest disk recognition, or guest NIC
-configuration. The stopped/offline `chvctl vm disk resize` and `chvctl vm nic
-...` commands are not online controls and remain refused for running VMs.
+volume-resize carrier/stord/runtime path, O2b implements the online disk
+attach carrier/stord/runtime path, and O2c implements the live NIC attach
+distinct Core/runtime path, each only behind an internal default-false gate:
+the agent does not advertise any token, and CP/BFF admission additionally
+requires exact `core-managed` authority and the owning node's exact durable
+`ServiceVersions.feature_capabilities` report to contain the token (reusing
+additive CP migration `0107_node_feature_capabilities.sql`; no new Core/CP
+migration); absent, empty, malformed, stale, mismatched, legacy/NULL/unknown/
+`core-native` authority, malformed/partial/unknown online fields, or
+unqualified state fail closed `FEATURE_UNAVAILABLE`/typed validation before
+journaling, and dispatch rechecks capability withdrawal. No online UI/CLI
+control exists (the merged C1b stopped/offline-only `chvctl vm disk resize`
+and `chvctl vm nic ...` commands send no online intent and expose no online
+capability), and no live-KVM or guest-network qualification is claimed.
+Default Core resize still refuses active sessions and never calls
+`/vm.resize-disk`; when the internal gate is enabled it grows storage first
+and calls `adapter.resize_disk` with the exact disk id/size, surfacing
+partial/ambiguous outcomes for inspection without stopping/restarting the VM
+or legacy fallback. Online disk attach accepts only a local raw `data` volume
+with clean detached ownership, no lease/copy/migration conflict, a strictly
+Running VM, and an explicit safe `attachment_id != volume_id`; stopped/offline
+canonical requests/digests remain byte-compatible. Runtime opens/attaches
+stord with the exact attachment identity, calls `adapter.add_disk` on the
+reachable Running VMM, and requires observed device presence (RPC acceptance
+alone is not success) with durable step evidence in existing Core events; VMM
+`NotFound`/unreachable/non-running under online intent is a typed failure with
+no `vm-config.json` next-boot staging, no stop/restart/recreate, and no legacy
+`AddDisk`/`add_disk` fallback. Proven `AttachDiskNotApplied` unwinds only the
+new session; other/ambiguous outcomes preserve the session for
+`InspectRequired`. Live NIC attach accepts only an access-mode network, strict
+desired+observed `Running`, canonical safe attachment/network/VM ids, an
+explicit `attachment_id` not equal to the network ref, derived
+`<vm_id>-<network_ref>` id, or VM id, a canonical MAC, and complete explicit
+IPv4 addressing (`ip_address`, `cidr`, `gateway`), with no duplicate/conflict
+attachments; BFF strict online ingress requires those explicit values and
+refuses malformed/partial/derived/synthesized inputs, while online
+detach/replace are refused. Runtime ensures topology/firewall and
+transactionally attaches the nwd port/tap/DHCP with canonical
+`<attachment_id>::<network_ref>` identity, calls the owning VMM adapter
+`add_net` with the exact NIC id/tap/MAC on the reachable Running VMM, observes
+the device, and atomically upserts `vm-config.json` (temp write, fsync,
+rename, directory sync, readback verify) for later respawn. Proven pre-device
+failure rolls back only newly created port/tap/DHCP state with typed
+`NetworkAttachmentRollbackFailed` propagation; proven `add-net` not-applied
+rolls back the new port; ambiguous/lost-reply preserves the port and enters
+`InspectRequired`; post-device/config-write failure preserves the live
+NIC/port and surfaces partial/inspect-required for idempotent config
+convergence. It never removes a live NIC, retries a duplicate `add_net`,
+stops/restarts the VM, or falls back to stopped mutation/legacy `add_net`.
+Old peers/legacy paths fail closed on online intent; stopped-only detach/
+replace and stopped/offline canonical requests remain unchanged. Core network
+attach remains stopped-only by default and returns `stop the VM or wait for
+live NIC hot-plug` for running VMs when the internal gate is off. Do not
+attempt operator workarounds that stop/restart VMs, bypass gates, or use
+legacy handlers on core-managed nodes; wait for lab qualification. Host
+exposure does not mean guest filesystem growth, guest disk recognition, guest
+NIC configuration, or guest-online proof. The stopped/offline `chvctl vm disk
+resize` and `chvctl vm nic ...` commands are not online controls and remain
+refused for running VMs.
 
 Operational checks:
 

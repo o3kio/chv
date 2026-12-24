@@ -833,6 +833,32 @@ pub trait HostResourceController: Send + Sync + 'static {
         operation_id: Option<&str>,
     ) -> Result<(), ChvError>;
 
+    /// Roll back a NIC attachment after a proven pre-device failure.
+    ///
+    /// A tap newly created by this attach is detached as usual. A reused
+    /// pre-existing tap must never be deleted; implementations release only
+    /// this attachment's port metadata and DHCP reservation (restoring the
+    /// reused tap's prior link state where known). The default preserves the
+    /// historical detach-only behavior for test doubles that do not model a
+    /// reused tap.
+    #[allow(clippy::too_many_arguments)]
+    async fn rollback_vm_nic_attach(
+        &self,
+        nic_id: &str,
+        vm_id: &str,
+        network_id: &str,
+        mac_address: &str,
+        tap_created: bool,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        if tap_created {
+            self.detach_vm_nic(nic_id, vm_id, network_id, mac_address, operation_id)
+                .await
+        } else {
+            Ok(())
+        }
+    }
+
     /// Open one migration-destination standby volume under a verified
     /// `handoff_prepare` ticket.
     ///

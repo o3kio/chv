@@ -373,6 +373,18 @@ pub struct AddDiskParams {
     pub direct: bool,
 }
 
+/// ADR-053 O2c: post-add observation of the live VMM's network device set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddedNetObservation {
+    /// The live VMM reports the exact requested NIC id/tap/MAC.
+    Present,
+    /// The live VMM reports no matching NIC (proven absent).
+    Absent,
+    /// The live VMM's network device set could not be read or a matching
+    /// entry was malformed/ambiguous.
+    Uninspectable,
+}
+
 #[derive(Debug, Clone)]
 pub struct AddNetParams {
     pub tap_name: String,
@@ -581,6 +593,21 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
         params: &AddNetParams,
         operation_id: Option<&str>,
     ) -> Result<String, ChvError>;
+
+    /// Observe whether the live VMM currently owns the exact requested NIC.
+    /// ADR-053 O2c online NIC attach requires positive `Present` observation
+    /// after `add_net`; RPC acceptance alone is never success. The default
+    /// fails closed as unsupported so an adapter cannot silently skip proof.
+    async fn observe_added_net(
+        &self,
+        _vm_id: &str,
+        _params: &AddNetParams,
+        _operation_id: Option<&str>,
+    ) -> Result<AddedNetObservation, ChvError> {
+        Err(ChvError::Unimplemented {
+            reason: "added-net observation is unsupported by this hypervisor adapter".to_string(),
+        })
+    }
 
     async fn resize_disk(
         &self,

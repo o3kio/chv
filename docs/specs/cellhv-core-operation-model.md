@@ -132,14 +132,16 @@ operation, idempotency mapping, and `operation.accepted` event.
 - Stale-version and validation failures leave no operation, mapping, event, or
   version reservation.
 
-### Online attachment/resize intent (ADR-053; O2a volume-resize default-off)
+### Online attachment/resize intent (ADR-053; O2a volume-resize, O2b disk-attach, and O2c live NIC attach default-off)
 
-[ADR-053](adr/053-online-volume-and-network-attachment.md) defines proposed
-online extensions for running VMs: attached volume growth via `ResizeVolume`,
+[ADR-053](adr/053-online-volume-and-network-attachment.md) defines online
+extensions for running VMs: attached volume growth via `ResizeVolume`,
 disk add/attach via the existing `AttachVolume`, and new NIC attach via
 `AttachNetwork`. No new operation authority or parallel executor is
-introduced. O2a implements only the online `ResizeVolume` carrier and
-execution path behind an internal default-false gate: when online, the
+introduced. O2a implements the online `ResizeVolume` carrier and
+execution path, O2b implements online disk attach on `AttachVolume`, and O2c
+implements live NIC attach on a distinct `AttachNetwork` online branch, each
+behind an internal default-false gate. For O2a, when online, the
 canonical request binds `online`, `attached_vm_id`, and exact `attachment_id`
 (absent/default offline requests stay byte-compatible), volume+VM lock
 subjects apply, and durable step evidence reuses the existing operation-scoped
@@ -153,9 +155,27 @@ are refused until resolved; restart classifies in-flight online resize for
 inspection with no automatic retry loop. The agent does not advertise the
 compatibility token; CP/BFF admission requires the owning node's exact durable
 capability report (empty/stale/malformed fails closed), and no nested-KVM
-qualification is claimed; default online requests remain refused, and online
-disk attach/live NIC attach are still design-only. The target contract for all
-three operations is:
+qualification is claimed; default online requests remain refused. O2b adds
+additive explicit online intent and exact safe `attachment_id` on the existing
+`AttachVolume` carrier (no new Core/CP migration), strict local raw `data`/
+clean detached/desired+observed `Running` validation, observed VMM device
+presence, no stopped/next-boot staging under online intent, proven
+`AttachDiskNotApplied` unwind vs ambiguous preservation, and fails closed
+before journaling without an exact durable `online-volume-attach` capability
+report. O2c adds additive explicit online intent on `AttachNetwork` (no new
+Core/CP migration; reuses Core migration `0017` and CP
+`0107_node_feature_capabilities.sql`), strict explicit
+attachment/MAC/complete IPv4 addressing/access-mode and desired+observed
+`Running` validation, nwd transactional port/tap/DHCP then VMM `add_net` with
+observed device and atomic `vm-config.json` convergence, proven pre-device
+rollback with typed `NetworkAttachmentRollbackFailed`, ambiguity preserving
+port/device for `InspectRequired`, post-device/config-write failure preserving
+the live NIC for idempotent config convergence, no duplicate `add_net` retry,
+no stop/restart/legacy fallback, stopped-only detach/replace, and fails closed
+before journaling without an exact durable `online-nic-attach` capability
+report. None of these default-off slices advertises a token or claims UI/CLI,
+live-KVM, guest-filesystem, or guest-network qualification. The target
+contract for all three operations is:
 
 - online intent is explicit (`ResizeVolumeRequest.online`/`attachment_id`,
   `AttachNetworkRequest.online`; `AttachVolume` is classified online when the
@@ -173,10 +193,10 @@ three operations is:
   Partial and ambiguous outcomes are typed and require retry inspection; no
   automatic destructive rollback or false success is allowed.
 
-Except for the O2a online volume-resize default-off slice described above,
-this section records design only; online disk attach/live NIC attach command
-and journey semantics remain unchanged until separate implementation phases
-pass, and no online capability is advertised or qualified.
+The O2a/O2b/O2c paths above are implemented only behind default-off internal
+gates; no online capability is advertised or qualified, and stopped/offline
+command and journey semantics remain unchanged. Production enablement still
+requires Phase O3 qualification and Phase O4 token/UI/CLI/documentation work.
 
 ## 5. State transitions and retry bound
 
