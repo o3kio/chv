@@ -76,8 +76,8 @@ impl Drop for VmOpGuard {
 
 use crate::adapter::{
     AddDiskParams, AddNetParams, BootObservation, CloudHypervisorAdapter, ComputeUpdateOutcome,
-    StoppedVmNetworkMutation, StoppedVmNetworkMutationError, VmConfig, VmCounters, VmDiskConfig,
-    VmInfo,
+    LiveVmNetworkAttachMutation, LiveVmNetworkAttachMutationError, StoppedVmNetworkMutation,
+    StoppedVmNetworkMutationError, VmConfig, VmCounters, VmDiskConfig, VmInfo,
 };
 use crate::ch_api::{parse_http_status, CloudHypervisorApiClient};
 
@@ -4925,7 +4925,131 @@ fn disk_not_applied(reason: impl std::fmt::Display) -> ChvError {
     }
 }
 
-/// Build the body of a live `vm.add-disk` request.
+/// The live VMM's view of a NIC matching an add-net request (read from
+/// `vm.info.config.net`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveNetState {
+    /// No live NIC entry matches any requested identity field.
+    Absent,
+    /// Exactly one live NIC entry matches the requested id, tap, and MAC.
+    Present,
+    /// The live network config could not be read unambiguously (malformed,
+    /// missing, partial, cross-matching, or duplicate entries). Fail closed:
+    /// never treat this as absent or present.
+    Uninspectable,
+}
+
+/// Pure parser for the live network device state carried by `vm.info`.
+///
+/// Online NIC attach replay is identity-complete: the explicit device `id`
+/// (canonical `<attachment_id>::<network_ref>`), `tap`, and `mac` must all
+/// identify exactly the same single live entry. A NIC matching one identity
+/// field while disagreeing on another, multiple matching entries, or any
+/// malformed entry/config is uninspectable rather than "present" or "absent".
+fn live_net_state_from_info(info: &serde_json::Value, params: &AddNetParams) -> LiveNetState {
+    let Some(config) = info.get("config") else {
+        return LiveNetState::Uninspectable;
+    };
+    if !config.is_object() {
+        return LiveNetState::Uninspectable;
+    }
+    let nets: &[serde_json::Value] = match config.get("net") {
+        None => &[],
+        Some(serde_json::Value::Array(nets)) => nets,
+        Some(_) => return LiveNetState::Uninspectable,
+    };
+    let Some(want_id) = params
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return LiveNetState::Uninspectable;
+    };
+    let want_tap = params.tap_name.trim();
+    let want_mac = params.mac_address.trim();
+    if want_tap.is_empty() || want_mac.is_empty() {
+        return LiveNetState::Uninspectable;
+    }
+    let mut id_matches = Vec::new();
+    let mut tap_matches = Vec::new();
+    let mut mac_matches = Vec::new();
+    for (index, entry) in nets.iter().enumerate() {
+        let Some(object) = entry.as_object() else {
+            return LiveNetState::Uninspectable;
+        };
+        let id = match object.get("id") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(id)) => Some(id.as_str()),
+            Some(_) => return LiveNetState::Uninspectable,
+        };
+        let Some(tap) = object.get("tap").and_then(serde_json::Value::as_str) else {
+            return LiveNetState::Uninspectable;
+        };
+        let Some(mac) = object.get("mac").and_then(serde_json::Value::as_str) else {
+            return LiveNetState::Uninspectable;
+        };
+        if id == Some(want_id) {
+            id_matches.push(index);
+        }
+        if tap == want_tap {
+            tap_matches.push(index);
+        }
+        if mac.eq_ignore_ascii_case(want_mac) {
+            mac_matches.push(index);
+        }
+    }
+    if id_matches.is_empty() && tap_matches.is_empty() && mac_matches.is_empty() {
+        return LiveNetState::Absent;
+    }
+    match (
+        id_matches.as_slice(),
+        tap_matches.as_slice(),
+        mac_matches.as_slice(),
+    ) {
+        ([id], [tap], [mac]) if id == tap && tap == mac => LiveNetState::Present,
+        _ => LiveNetState::Uninspectable,
+    }
+}
+
+/// Inspect the live VMM's `vm.info` for a NIC matching `params`.
+async fn inspect_live_net(
+    api_socket: &Path,
+    params: &AddNetParams,
+) -> Result<LiveNetState, ChvError> {
+    let info = fetch_vm_info(api_socket).await?;
+    Ok(live_net_state_from_info(&info, params))
+}
+
+fn net_identity(params: &AddNetParams) -> String {
+    params
+        .id
+        .clone()
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| params.tap_name.clone())
+}
+
+fn net_live_spec_refusal(params: &AddNetParams, reason: impl std::fmt::Display) -> ChvError {
+    ChvError::AttachNetLiveSpecUnresolved {
+        attachment_id: net_identity(params),
+        reason: reason.to_string(),
+    }
+}
+
+fn net_live_state_unknown(params: &AddNetParams, reason: impl std::fmt::Display) -> ChvError {
+    ChvError::AttachNetLiveStateUnknown {
+        attachment_id: net_identity(params),
+        reason: reason.to_string(),
+    }
+}
+
+fn net_not_applied(reason: impl std::fmt::Display) -> ChvError {
+    ChvError::AttachNetNotApplied {
+        reason: reason.to_string(),
+    }
+}
+
+/// Build the body of a live `vm.add-net` request.
 ///
 /// `image_type` rides the live request only when the storage attachment
 /// declared one (`raw`/`qcow2`). When it is absent the key is omitted so Cloud
@@ -11488,6 +11612,16 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             .await
     }
 
+    async fn apply_live_vm_network_attach(
+        &self,
+        vm_id: &str,
+        operation_id: Option<&str>,
+        mutation: &dyn LiveVmNetworkAttachMutation,
+    ) -> Result<(), LiveVmNetworkAttachMutationError> {
+        self.apply_live_vm_network_attach_locked(vm_id, operation_id, mutation)
+            .await
+    }
+
     async fn update_vm_compute(
         &self,
         vm_id: &str,
@@ -12123,6 +12257,48 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
 
         info!(vm_id = %vm_id, tap = %params.tap_name, mac = %params.mac_address, op = operation_id.unwrap_or("-"), "hot-adding net via ch api");
 
+        let explicit_id = params
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if explicit_id.is_some() {
+            // ADR-053 O2c: make live NIC attach idempotent across an agent
+            // restart without ever issuing a blind duplicate add-net. The
+            // explicit device id/tap/MAC must agree on one live entry.
+            let live = match inspect_live_net(&api_socket, params).await {
+                Ok(state) => state,
+                Err(error) => {
+                    warn!(vm_id = %vm_id, op = operation_id.unwrap_or("-"), error = %error, "could not inspect vm.info before vm.add-net");
+                    return Err(net_live_spec_refusal(
+                        params,
+                        format!("the live VMM could not be inspected before vm.add-net: {error}"),
+                    ));
+                }
+            };
+            match live {
+                LiveNetState::Absent => {}
+                LiveNetState::Present => {
+                    info!(vm_id = %vm_id, tap = %params.tap_name, mac = %params.mac_address, op = operation_id.unwrap_or("-"), "NIC already present in the VMM; treating vm.add-net as an idempotent replay");
+                    return Ok("already-present".to_string());
+                }
+                LiveNetState::Uninspectable => {
+                    warn!(
+                        vm_id = %vm_id,
+                        tap = %params.tap_name,
+                        mac = %params.mac_address,
+                        op = operation_id.unwrap_or("-"),
+                        marker = "ATTACH_NET_LIVE_SPEC_UNRESOLVED",
+                        "refusing vm.add-net: live config.net is malformed, ambiguous, or does not match the requested NIC identity"
+                    );
+                    return Err(net_live_spec_refusal(
+                        params,
+                        "live config.net is malformed, ambiguous, or contains an entry that conflicts with the requested id/tap/MAC",
+                    ));
+                }
+            }
+        }
+
         let mut obj = serde_json::Map::new();
         obj.insert(
             "tap".to_string(),
@@ -12137,11 +12313,76 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         }
         let body = serde_json::Value::Object(obj).to_string();
 
-        let (status, response_body) =
+        let response =
             Self::ch_api_request_with_body(&api_socket, "PUT", "/api/v1/vm.add-net", Some(&body))
-                .await?;
-        Self::expect_status(status, "vm.add-net")?;
+                .await;
+        let (status, response_body) = match response {
+            Ok(response) => response,
+            Err(error) if explicit_id.is_some() => {
+                // A lost response does not prove the NIC was not added.
+                // Re-inspection is the single-writer guard: only proven
+                // present converges; only proven absent is unwindable.
+                return match inspect_live_net(&api_socket, params).await {
+                    Ok(LiveNetState::Present) => Ok(String::new()),
+                    Ok(LiveNetState::Absent) => Err(net_not_applied(error)),
+                    Ok(LiveNetState::Uninspectable) | Err(_) => Err(net_live_state_unknown(
+                        params,
+                        format!(
+                            "vm.add-net failed ({error}) and the follow-up inspection could not prove the live NIC state"
+                        ),
+                    )),
+                };
+            }
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = Self::expect_status(status, "vm.add-net") {
+            if explicit_id.is_some() {
+                return match inspect_live_net(&api_socket, params).await {
+                    Ok(LiveNetState::Present) => Ok(response_body),
+                    Ok(LiveNetState::Absent) => Err(net_not_applied(error)),
+                    Ok(LiveNetState::Uninspectable) | Err(_) => Err(net_live_state_unknown(
+                        params,
+                        format!(
+                            "vm.add-net returned status {status} ({error}) and the follow-up inspection could not prove the live NIC state"
+                        ),
+                    )),
+                };
+            }
+            return Err(error);
+        }
         Ok(response_body)
+    }
+
+    async fn observe_added_net(
+        &self,
+        vm_id: &str,
+        params: &AddNetParams,
+        operation_id: Option<&str>,
+    ) -> Result<chv_hypervisor_api::AddedNetObservation, ChvError> {
+        let api_socket = self.get_vm_socket(vm_id).await?;
+        let Some(_) = params
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return Err(ChvError::InvalidArgument {
+                field: "network.id".to_string(),
+                reason: "added-net observation requires an explicit device id".to_string(),
+            });
+        };
+        let live = inspect_live_net(&api_socket, params).await.map_err(|error| {
+            warn!(vm_id = %vm_id, op = operation_id.unwrap_or("-"), error = %error, "could not observe the hot-added NIC");
+            net_live_state_unknown(
+                params,
+                format!("live VMM inspection failed after vm.add-net: {error}"),
+            )
+        })?;
+        Ok(match live {
+            LiveNetState::Present => chv_hypervisor_api::AddedNetObservation::Present,
+            LiveNetState::Absent => chv_hypervisor_api::AddedNetObservation::Absent,
+            LiveNetState::Uninspectable => chv_hypervisor_api::AddedNetObservation::Uninspectable,
+        })
     }
 
     async fn resize_disk(
@@ -12578,6 +12819,55 @@ impl AdoptedVmHandle {
 }
 
 impl ProcessCloudHypervisorAdapter {
+    /// ADR-053 O2c: serialize a live NIC attach under the per-VM lifecycle
+    /// lock. The lock is held across the Running-state proof, nwd port
+    /// attach/rollback, `vm.add-net`, live observation, and persisted config
+    /// convergence, so a pause/stop that wins the lock before the attach
+    /// prevents every side effect.
+    ///
+    /// Lock order: this per-VM lifecycle lock is acquired before the
+    /// callback runs. The runtime callback calls nwd, whose ordering is
+    /// `network_op_lock -> fabric_ops -> executor/nft locks`; nwd never calls
+    /// back into the agent adapter, so the strict order is
+    /// `agent per-VM lifecycle lock -> nwd per-network lock -> fabric_ops ->
+    /// executor/nft locks` and cannot deadlock.
+    async fn apply_live_vm_network_attach_locked(
+        &self,
+        vm_id: &str,
+        operation_id: Option<&str>,
+        mutation: &dyn LiveVmNetworkAttachMutation,
+    ) -> Result<(), LiveVmNetworkAttachMutationError> {
+        let mut __guard = VmOpGuard::new("network_attach");
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        if !is_safe_resource_id(vm_id) {
+            return Err(LiveVmNetworkAttachMutationError::Failed(
+                ChvError::NotFound {
+                    resource: "vm".to_string(),
+                    id: vm_id.to_string(),
+                },
+            ));
+        }
+        match self.vm_info(vm_id).await {
+            Ok(info) if info.state.eq_ignore_ascii_case("Running") => {}
+            Ok(info) => {
+                return Err(LiveVmNetworkAttachMutationError::RequiresRunningVm {
+                    reason: format!(
+                        "vm {vm_id} is in state {:?}, not Running; refusing live NIC attach (op {})",
+                        info.state,
+                        operation_id.unwrap_or("-")
+                    ),
+                });
+            }
+            Err(error) => return Err(LiveVmNetworkAttachMutationError::Failed(error)),
+        }
+        mutation
+            .apply()
+            .await
+            .map_err(LiveVmNetworkAttachMutationError::Failed)?;
+        __guard.succeeded = true;
+        Ok(())
+    }
+
     /// B1 (#1201): prove the VM stopped and run a network attachment mutation
     /// under the per-VM lifecycle lock. Every tracked VMM that reports the
     /// stopped vocabulary (`Stopped`/`Created`/`Shutdown`) is retired BEFORE
@@ -13869,6 +14159,7 @@ mod tests {
     use super::cloud_init_meta_data;
     use super::disk_replay_decision;
     use super::live_disk_state_from_info;
+    use super::live_net_state_from_info;
     use super::parse_http_status;
     use super::persist_disk_for_next_boot;
     use super::persist_disk_for_next_boot_with_sync;
@@ -13891,6 +14182,7 @@ mod tests {
     use super::LiveDeviceState;
     use super::LiveDiskImageType;
     use super::LiveDiskState;
+    use super::LiveNetState;
     use super::ProcessCloudHypervisorAdapter;
     use super::ProducerTestGate;
     use super::SerialTransport;
@@ -13898,9 +14190,9 @@ mod tests {
     use super::VmmChild;
     use super::BROADCASTER_START_TIMEOUT;
     use crate::adapter::{
-        CloudHypervisorAdapter, ComputeUpdateOutcome, SnapshotResumeGate, SnapshotVmFailure,
-        StoppedVmNetworkMutation, StoppedVmNetworkMutationError, VmConfig, VmDiskConfig,
-        VmNicConfig, VmVsockConfig,
+        CloudHypervisorAdapter, ComputeUpdateOutcome, LiveVmNetworkAttachMutationError,
+        SnapshotResumeGate, SnapshotVmFailure, StoppedVmNetworkMutation,
+        StoppedVmNetworkMutationError, VmConfig, VmDiskConfig, VmNicConfig, VmVsockConfig,
     };
     use crate::core_runtime::CloudHypervisorCoreRuntime;
     use crate::mock::MockHostResourceController;
@@ -13915,7 +14207,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::os::fd::{AsRawFd, OwnedFd};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
 
     const FAKE_GENISOIMAGE_SCRIPT: &str = r#"#!/bin/sh
@@ -16424,6 +16716,336 @@ done
         assert_eq!(requests.len(), 2, "{requests:?}");
         assert!(requests[1].starts_with("PUT /api/v1/vm.add-disk"));
 
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// ADR-053 O2c: live NIC identity is id/tap/MAC complete; malformed,
+    /// partial, cross-matching, or duplicate entries are uninspectable.
+    #[test]
+    fn live_net_state_from_info_requires_exact_unambiguous_identity() {
+        use chv_hypervisor_api::AddNetParams;
+        let params = AddNetParams {
+            tap_name: "tap-nic".to_string(),
+            mac_address: "02:00:00:00:00:10".to_string(),
+            id: Some("nic-1::net-a".to_string()),
+        };
+        let state = |nets: serde_json::Value| {
+            live_net_state_from_info(&serde_json::json!({"config": {"net": nets}}), &params)
+        };
+        assert_eq!(state(serde_json::json!([])), LiveNetState::Absent);
+        assert_eq!(
+            state(serde_json::json!([
+                {"id": "nic-1::net-a", "tap": "tap-nic", "mac": "02:00:00:00:00:10"}
+            ])),
+            LiveNetState::Present
+        );
+        // A MAC mismatch on an otherwise matching id/tap is partial identity.
+        assert_eq!(
+            state(serde_json::json!([
+                {"id": "nic-1::net-a", "tap": "tap-nic", "mac": "02:00:00:00:00:AA"}
+            ])),
+            LiveNetState::Uninspectable
+        );
+        // MAC comparison is case-insensitive when the intent matches.
+        let case_params = AddNetParams {
+            mac_address: "02:00:00:00:00:aa".to_string(),
+            ..params.clone()
+        };
+        assert_eq!(
+            live_net_state_from_info(
+                &serde_json::json!({"config": {"net": [
+                    {"id": "nic-1::net-a", "tap": "tap-nic", "mac": "02:00:00:00:00:AA"}
+                ]}}),
+                &case_params,
+            ),
+            LiveNetState::Present
+        );
+        // Unrelated legacy NIC (no id) is not a match and does not block.
+        assert_eq!(
+            state(serde_json::json!([
+                {"tap": "tap-legacy", "mac": "02:00:00:00:00:01"}
+            ])),
+            LiveNetState::Absent
+        );
+        // Every malformed/partial/duplicate/cross-match shape fails closed.
+        for malformed in [
+            serde_json::json!("not-an-array"),
+            serde_json::json!([42]),
+            serde_json::json!([{"id": 7, "tap": "tap-nic", "mac": "02:00:00:00:00:10"}]),
+            serde_json::json!([{"id": "nic-1::net-a", "mac": "02:00:00:00:00:10"}]),
+            serde_json::json!([{"id": "nic-1::net-a", "tap": "tap-nic"}]),
+            serde_json::json!([{"id": "nic-1::net-a", "tap": "tap-other", "mac": "02:00:00:00:00:aa"}]),
+            serde_json::json!([
+                {"id": "nic-1::net-a", "tap": "tap-nic", "mac": "02:00:00:00:00:10"},
+                {"id": "nic-1::net-a", "tap": "tap-nic", "mac": "02:00:00:00:00:10"}
+            ]),
+            serde_json::json!([
+                {"id": "nic-1::net-a", "tap": "tap-other", "mac": "02:00:00:00:00:01"},
+                {"id": "nic-other", "tap": "tap-other", "mac": "02:00:00:00:00:10"}
+            ]),
+        ] {
+            assert_eq!(
+                state(malformed.clone()),
+                LiveNetState::Uninspectable,
+                "{malformed}"
+            );
+        }
+        // Missing config or missing id cannot prove absence/presence.
+        assert_eq!(
+            live_net_state_from_info(&serde_json::json!({}), &params),
+            LiveNetState::Uninspectable
+        );
+        let idless = AddNetParams {
+            id: None,
+            ..params.clone()
+        };
+        assert_eq!(
+            live_net_state_from_info(&serde_json::json!({"config": {"net": []}}), &idless),
+            LiveNetState::Uninspectable
+        );
+    }
+
+    #[tokio::test]
+    async fn hot_add_net_is_idempotent_and_observes_exact_nic() {
+        use chv_hypervisor_api::AddNetParams;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-net-wire";
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 5).await;
+        mock.set_vm_info_nets(vec![serde_json::json!({
+            "tap": "tap-legacy",
+            "mac": "02:00:00:00:00:01",
+        })]);
+        let params = AddNetParams {
+            tap_name: "tap-nic-with-id".to_string(),
+            mac_address: "02:00:00:00:00:10".to_string(),
+            id: Some("nic-1::net-a".to_string()),
+        };
+
+        adapter
+            .add_net(vm_id, &params, Some("op-net-wire"))
+            .await
+            .expect("the hot-add must succeed");
+        assert_eq!(
+            adapter
+                .observe_added_net(vm_id, &params, Some("op-net-wire"))
+                .await
+                .expect("observe"),
+            chv_hypervisor_api::AddedNetObservation::Present
+        );
+        let replay = adapter
+            .add_net(vm_id, &params, Some("op-net-wire-replay"))
+            .await
+            .expect("the replay must converge");
+        assert_eq!(replay, "already-present");
+        assert_eq!(
+            adapter
+                .observe_added_net(vm_id, &params, Some("op-net-wire-replay"))
+                .await
+                .expect("observe replay"),
+            chv_hypervisor_api::AddedNetObservation::Present
+        );
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 5, "{requests:?}");
+        assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+        assert!(requests[1].starts_with("PUT /api/v1/vm.add-net"));
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.starts_with("PUT /api/v1/vm.add-net"))
+                .count(),
+            1,
+            "replay must never issue a duplicate add-net: {requests:?}"
+        );
+        let live = mock.current_vm_info_nets();
+        assert_eq!(live.len(), 2, "one legacy + one exact new NIC: {live:?}");
+        assert_eq!(live[1]["id"], "nic-1::net-a");
+        assert_eq!(live[1]["tap"], "tap-nic-with-id");
+        assert_eq!(live[1]["mac"], "02:00:00:00:00:10");
+
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn lost_add_net_response_converges_only_on_present_or_proven_absence() {
+        use chv_hypervisor_api::AddNetParams;
+        let params = AddNetParams {
+            tap_name: "tap-nic-lost".to_string(),
+            mac_address: "02:00:00:00:00:11".to_string(),
+            id: Some("nic-lost::net-a".to_string()),
+        };
+        let applied = serde_json::json!({
+            "id": "nic-lost::net-a",
+            "tap": "tap-nic-lost",
+            "mac": "02:00:00:00:00:11",
+        });
+
+        // Dropped connection after the VMM applied the NIC converges.
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-net-dropped";
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 3).await;
+        mock.drop_next_add_net_response();
+        adapter
+            .add_net(vm_id, &params, Some("op-net-dropped"))
+            .await
+            .expect("a live NIC after a dropped reply must converge");
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(requests[1].starts_with("PUT /api/v1/vm.add-net"));
+        assert!(requests[2].starts_with("GET /api/v1/vm.info"));
+        teardown_watchdog_vm(&adapter, vm_id).await;
+
+        // Non-2xx after applying the NIC also converges.
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-net-500-applied";
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 3).await;
+        mock.set_add_net_response(500, "");
+        mock.apply_net_on_next_add(applied.clone());
+        adapter
+            .add_net(vm_id, &params, Some("op-net-500-applied"))
+            .await
+            .expect("a live NIC after a failed reply must converge");
+        teardown_watchdog_vm(&adapter, vm_id).await;
+
+        // Non-2xx with proven-absent re-inspection is the only not-applied.
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-net-not-applied";
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 3).await;
+        mock.set_add_net_response(500, "");
+        let error = adapter
+            .add_net(vm_id, &params, Some("op-net-not-applied"))
+            .await
+            .expect_err("a proven-absent NIC must surface not-applied");
+        assert!(
+            matches!(error, ChvError::AttachNetNotApplied { .. }),
+            "{error:?}"
+        );
+        assert!(mock
+            .current_vm_info_nets()
+            .iter()
+            .all(|net| { net.get("id").and_then(|v| v.as_str()) != Some("nic-lost::net-a") }));
+        teardown_watchdog_vm(&adapter, vm_id).await;
+
+        // Lost reply + failed re-inspection is indeterminate, never absent.
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-net-live-unknown";
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 2).await;
+        mock.set_add_net_response(500, "");
+        let error = adapter
+            .add_net(vm_id, &params, Some("op-net-live-unknown"))
+            .await
+            .expect_err("a failed re-inspection must be unknown");
+        assert!(
+            matches!(error, ChvError::AttachNetLiveStateUnknown { .. }),
+            "{error:?}"
+        );
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn add_net_refuses_uninspectable_or_conflicting_live_state_before_send() {
+        use chv_hypervisor_api::AddNetParams;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-net-uninspectable";
+        let cases = [
+            serde_json::json!([
+                {"id": "nic-1::net-a", "tap": "tap-other", "mac": "02:00:00:00:00:01"}
+            ]),
+            serde_json::json!([
+                {"id": "nic-other", "tap": "tap-nic", "mac": "02:00:00:00:00:01"}
+            ]),
+            serde_json::json!([
+                {"id": "nic-1::net-a", "tap": "tap-other", "mac": "02:00:00:00:00:01"},
+                {"id": "nic-other", "tap": "tap-other", "mac": "02:00:00:00:00:10"}
+            ]),
+            serde_json::json!([{"id": "nic-1::net-a", "tap": "tap-nic"}]),
+            serde_json::json!("not-an-array"),
+        ];
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, Vec::new(), cases.len()).await;
+        let params = AddNetParams {
+            tap_name: "tap-nic".to_string(),
+            mac_address: "02:00:00:00:00:10".to_string(),
+            id: Some("nic-1::net-a".to_string()),
+        };
+        for nets in cases {
+            mock.set_vm_info_nets(vec![nets.clone()]);
+            let error = adapter
+                .add_net(vm_id, &params, Some("op-net-uninspectable"))
+                .await
+                .expect_err("uninspectable/conflicting live NIC state must refuse");
+            assert!(
+                matches!(error, ChvError::AttachNetLiveSpecUnresolved { .. }),
+                "{nets}: {error:?}"
+            );
+        }
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 5, "{requests:?}");
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.starts_with("GET /api/v1/vm.info")),
+            "the refusal must not issue add-net: {requests:?}"
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn observe_added_net_reports_present_absent_uninspectable_and_unknown() {
+        use chv_hypervisor_api::{AddNetParams, AddedNetObservation};
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-net-observe";
+        let params = AddNetParams {
+            tap_name: "tap-nic".to_string(),
+            mac_address: "02:00:00:00:00:10".to_string(),
+            id: Some("nic-1::net-a".to_string()),
+        };
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 3).await;
+        mock.set_vm_info_nets(vec![serde_json::json!({
+            "id": "nic-1::net-a",
+            "tap": "tap-nic",
+            "mac": "02:00:00:00:00:10",
+        })]);
+        assert_eq!(
+            adapter
+                .observe_added_net(vm_id, &params, Some("op-observe-net"))
+                .await
+                .unwrap(),
+            AddedNetObservation::Present
+        );
+        mock.set_vm_info_nets(Vec::new());
+        assert_eq!(
+            adapter
+                .observe_added_net(vm_id, &params, Some("op-observe-net"))
+                .await
+                .unwrap(),
+            AddedNetObservation::Absent
+        );
+        mock.set_vm_info_nets(vec![serde_json::json!({"id": 1, "tap": "tap-nic"})]);
+        assert_eq!(
+            adapter
+                .observe_added_net(vm_id, &params, Some("op-observe-net"))
+                .await
+                .unwrap(),
+            AddedNetObservation::Uninspectable
+        );
+        // Listener exhausted: inspection failure is a typed unknown state.
+        let error = adapter
+            .observe_added_net(vm_id, &params, Some("op-observe-net"))
+            .await
+            .expect_err("failed observation must be unknown");
+        assert!(
+            matches!(error, ChvError::AttachNetLiveStateUnknown { .. }),
+            "{error:?}"
+        );
         teardown_watchdog_vm(&adapter, vm_id).await;
     }
 
@@ -21907,6 +22529,7 @@ done
         request_signal: Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
         vm_info_state: Arc<std::sync::Mutex<String>>,
         vm_info_nics: Arc<std::sync::Mutex<usize>>,
+        vm_info_nets: Arc<std::sync::Mutex<Option<Vec<serde_json::Value>>>>,
         vm_info_disks: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
         vm_info_device_tree: Arc<std::sync::Mutex<serde_json::Value>>,
         vm_info_omit_device_tree: Arc<std::sync::Mutex<bool>>,
@@ -21915,6 +22538,9 @@ done
         vm_add_disk: Arc<std::sync::Mutex<(u16, String)>>,
         vm_add_disk_applies: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
         vm_add_disk_drop: Arc<std::sync::Mutex<bool>>,
+        vm_add_net: Arc<std::sync::Mutex<(u16, String)>>,
+        vm_add_net_applies: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+        vm_add_net_drop: Arc<std::sync::Mutex<bool>>,
         vm_remove_device: Arc<std::sync::Mutex<(u16, String)>>,
         vm_resize_disk: Arc<std::sync::Mutex<(u16, String)>>,
         vm_remove_device_applies: Arc<std::sync::Mutex<bool>>,
@@ -21943,6 +22569,7 @@ done
                 request_signal: Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new())),
                 vm_info_state: Arc::new(std::sync::Mutex::new("Running".to_string())),
                 vm_info_nics: Arc::new(std::sync::Mutex::new(0)),
+                vm_info_nets: Arc::new(std::sync::Mutex::new(None)),
                 vm_info_disks: Arc::new(std::sync::Mutex::new(Vec::new())),
                 vm_info_compute: Arc::new(std::sync::Mutex::new((1, 1, 1024, None, 0))),
                 vm_info_device_tree: Arc::new(std::sync::Mutex::new(serde_json::json!({
@@ -21953,6 +22580,9 @@ done
                 vm_add_disk: Arc::new(std::sync::Mutex::new((204, String::new()))),
                 vm_add_disk_applies: Arc::new(std::sync::Mutex::new(None)),
                 vm_add_disk_drop: Arc::new(std::sync::Mutex::new(false)),
+                vm_add_net: Arc::new(std::sync::Mutex::new((204, String::new()))),
+                vm_add_net_applies: Arc::new(std::sync::Mutex::new(None)),
+                vm_add_net_drop: Arc::new(std::sync::Mutex::new(false)),
                 vm_remove_device: Arc::new(std::sync::Mutex::new((204, String::new()))),
                 vm_resize_disk: Arc::new(std::sync::Mutex::new((204, String::new()))),
                 vm_remove_device_applies: Arc::new(std::sync::Mutex::new(false)),
@@ -21974,6 +22604,7 @@ done
             let request_signal = handle.request_signal.clone();
             let vm_info_state = handle.vm_info_state.clone();
             let vm_info_nics = handle.vm_info_nics.clone();
+            let vm_info_nets = handle.vm_info_nets.clone();
             let vm_info_disks = handle.vm_info_disks.clone();
             let vm_info_compute = handle.vm_info_compute.clone();
             let vm_info_device_tree = handle.vm_info_device_tree.clone();
@@ -21982,6 +22613,9 @@ done
             let vm_add_disk = handle.vm_add_disk.clone();
             let vm_add_disk_applies = handle.vm_add_disk_applies.clone();
             let vm_add_disk_drop = handle.vm_add_disk_drop.clone();
+            let vm_add_net = handle.vm_add_net.clone();
+            let vm_add_net_applies = handle.vm_add_net_applies.clone();
+            let vm_add_net_drop = handle.vm_add_net_drop.clone();
             let vm_remove_device = handle.vm_remove_device.clone();
             let vm_resize_disk = handle.vm_resize_disk.clone();
             let vm_remove_device_applies = handle.vm_remove_device_applies.clone();
@@ -22061,9 +22695,12 @@ done
                                     "hotplug_method": compute.3.clone(),
                                     "hotplug_size": compute.4,
                                 },
-                                "net": (0..*vm_info_nics.lock().unwrap())
-                                    .map(|i| serde_json::json!({ "tap": format!("tap{i}") }))
-                                    .collect::<Vec<_>>(),
+                                "net": match vm_info_nets.lock().unwrap().clone() {
+                                    Some(nets) => nets,
+                                    None => (0..*vm_info_nics.lock().unwrap())
+                                        .map(|i| serde_json::json!({ "tap": format!("tap{i}") }))
+                                        .collect::<Vec<_>>(),
+                                },
                                 "disks": vm_info_disks.lock().unwrap().clone(),
                             },
                         });
@@ -22165,6 +22802,58 @@ done
                             // Model a connection dropped after the effect
                             // (guest already owns the disk, caller sees no
                             // reply).
+                            continue;
+                        }
+                        let reason = match status {
+                            200 => "OK",
+                            204 => "No Content",
+                            500 => "Internal Server Error",
+                            _ => "Response",
+                        };
+                        let _ = conn.write_all(
+                            format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\n\r\n{}",
+                                response_body.len(),
+                                response_body
+                            )
+                            .as_bytes(),
+                        );
+                    } else if request_line.starts_with("PUT /api/v1/vm.add-net") {
+                        // ADR-053 O2c: parse the actual add-net body so the
+                        // live NIC reflects exactly id/mac/tap the adapter sent.
+                        let body = request
+                            .split_once("\r\n\r\n")
+                            .map(|(_, body)| body)
+                            .unwrap_or("");
+                        let (status, response_body) = vm_add_net.lock().unwrap().clone();
+                        if let Some(net) = vm_add_net_applies.lock().unwrap().take() {
+                            let mut guard = vm_info_nets.lock().unwrap();
+                            let nets = guard.get_or_insert_with(|| {
+                                (0..*vm_info_nics.lock().unwrap())
+                                    .map(|i| serde_json::json!({ "tap": format!("tap{i}") }))
+                                    .collect()
+                            });
+                            nets.push(net);
+                        } else if (200..300).contains(&status) {
+                            if let Ok(parsed) =
+                                serde_json::from_str::<serde_json::Value>(body.trim())
+                            {
+                                let mut live = serde_json::Map::new();
+                                for key in ["id", "mac", "tap"] {
+                                    if let Some(value) = parsed.get(key) {
+                                        live.insert(key.to_string(), value.clone());
+                                    }
+                                }
+                                let mut guard = vm_info_nets.lock().unwrap();
+                                let nets = guard.get_or_insert_with(|| {
+                                    (0..*vm_info_nics.lock().unwrap())
+                                        .map(|i| serde_json::json!({ "tap": format!("tap{i}") }))
+                                        .collect()
+                                });
+                                nets.push(serde_json::Value::Object(live));
+                            }
+                        }
+                        if *vm_add_net_drop.lock().unwrap() {
                             continue;
                         }
                         let reason = match status {
@@ -22312,6 +23001,21 @@ done
 
         fn set_vm_info_nics(&self, nics: usize) {
             *self.vm_info_nics.lock().unwrap() = nics;
+            *self.vm_info_nets.lock().unwrap() = None;
+        }
+
+        /// Set the exact live `config.net` array returned by `vm.info`.
+        fn set_vm_info_nets(&self, nets: Vec<serde_json::Value>) {
+            *self.vm_info_nets.lock().unwrap() = Some(nets);
+        }
+
+        fn current_vm_info_nets(&self) -> Vec<serde_json::Value> {
+            match self.vm_info_nets.lock().unwrap().clone() {
+                Some(nets) => nets,
+                None => (0..*self.vm_info_nics.lock().unwrap())
+                    .map(|i| serde_json::json!({ "tap": format!("tap{i}") }))
+                    .collect(),
+            }
         }
 
         fn set_vm_info_disks(&self, disks: Vec<serde_json::Value>) {
@@ -22347,6 +23051,21 @@ done
 
         fn set_add_disk_response(&self, status: u16, body: &str) {
             *self.vm_add_disk.lock().unwrap() = (status, body.to_string());
+        }
+
+        fn set_add_net_response(&self, status: u16, body: &str) {
+            *self.vm_add_net.lock().unwrap() = (status, body.to_string());
+        }
+
+        /// Apply this NIC to `vm.info` when the next add-net arrives, even
+        /// if the response is a failure (the lost-response window).
+        fn apply_net_on_next_add(&self, net: serde_json::Value) {
+            *self.vm_add_net_applies.lock().unwrap() = Some(net);
+        }
+
+        /// Drop the next add-net connection after applying the effect.
+        fn drop_next_add_net_response(&self) {
+            *self.vm_add_net_drop.lock().unwrap() = true;
         }
 
         fn set_remove_device_response(&self, status: u16, body: &str) {
@@ -27812,6 +28531,100 @@ done
             mock.requests(),
             vec!["GET /api/v1/vm.info HTTP/1.1".to_string()],
             "only the under-lock state recheck may run; no PUT /vm.resize-disk"
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// ADR-053 O2c: the live NIC attach serializes its Running recheck and the
+    /// whole mutation callback under the per-VM lifecycle lock. A pause/stop
+    /// that wins the lock while the attach waits must prevent every side
+    /// effect (no callback, no `/vm.add-net`); when Running, the lock is held
+    /// across the callback.
+    #[tokio::test]
+    async fn live_vm_network_attach_waits_for_lifecycle_lock_and_rechecks_running() {
+        struct LiveProbe {
+            adapter: Arc<ProcessCloudHypervisorAdapter>,
+            vm_id: String,
+            calls: Arc<AtomicUsize>,
+            lock_was_held: Arc<AtomicBool>,
+        }
+        #[async_trait::async_trait]
+        impl crate::adapter::LiveVmNetworkAttachMutation for LiveProbe {
+            async fn apply(&self) -> Result<(), ChvError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let lock = self.adapter.vm_op_lock(&self.vm_id);
+                self.lock_was_held
+                    .store(lock.try_lock().is_err(), Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-live-net-attach-race";
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        mock.set_vm_info_state("Running");
+        let adapter = Arc::new(adapter);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let lock_was_held = Arc::new(AtomicBool::new(false));
+        let probe = Arc::new(LiveProbe {
+            adapter: adapter.clone(),
+            vm_id: vm_id.to_string(),
+            calls: calls.clone(),
+            lock_was_held: lock_was_held.clone(),
+        });
+
+        let held = adapter.vm_op_lock(vm_id).lock_owned().await;
+        let attach = tokio::spawn({
+            let adapter = adapter.clone();
+            let probe = probe.clone();
+            async move {
+                adapter
+                    .apply_live_vm_network_attach(vm_id, Some("op-live-net-race"), &*probe)
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            mock.requests().is_empty(),
+            "live NIC attach must not inspect or mutate the VMM while the lifecycle lock is held"
+        );
+        mock.set_vm_info_state("Paused");
+        drop(held);
+        let error = attach
+            .await
+            .expect("task must not panic")
+            .expect_err("pause that won the lock must prevent live NIC attach");
+        assert!(
+            matches!(
+                error,
+                LiveVmNetworkAttachMutationError::RequiresRunningVm { .. }
+            ),
+            "got {error:?}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "the mutation callback (which owns nwd port attach and add-net) must not run"
+        );
+        assert_eq!(
+            mock.requests(),
+            vec!["GET /api/v1/vm.info HTTP/1.1".to_string()],
+            "only the under-lock state recheck may run; no PUT /api/v1/vm.add-net"
+        );
+
+        // When Running, the adapter holds the lifecycle lock across the whole
+        // callback, and no add-net is issued if the callback itself refuses or
+        // returns (the probe only records invocation).
+        mock.set_vm_info_state("Running");
+        adapter
+            .apply_live_vm_network_attach(vm_id, Some("op-live-net-ok"), &*probe)
+            .await
+            .expect("Running mutation must invoke the callback under lock");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            lock_was_held.load(Ordering::SeqCst),
+            "per-VM lifecycle lock must be held across the mutation callback"
         );
         teardown_watchdog_vm(&adapter, vm_id).await;
     }

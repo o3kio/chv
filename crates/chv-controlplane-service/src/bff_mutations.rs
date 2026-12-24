@@ -30,6 +30,9 @@ pub struct ControlPlaneMutationService {
     /// ADR-053 O2b internal/default-off online-volume-attach gate. Production
     /// construction leaves this false and advertises no compatibility token.
     online_volume_attach_enabled: bool,
+    /// ADR-053 O2c internal/default-off online-nic-attach gate. Production
+    /// construction leaves this false and advertises no compatibility token.
+    online_nic_attach_enabled: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -93,6 +96,7 @@ impl ControlPlaneMutationService {
             lifecycle_service,
             online_volume_resize_enabled: false,
             online_volume_attach_enabled: false,
+            online_nic_attach_enabled: false,
         }
     }
 
@@ -107,6 +111,13 @@ impl ControlPlaneMutationService {
     /// Production construction keeps the gate disabled and advertises no token.
     pub fn with_online_volume_attach_enabled(mut self, enabled: bool) -> Self {
         self.online_volume_attach_enabled = enabled;
+        self
+    }
+
+    /// ADR-053 O2c hermetic-test hook for the default-off online-NIC gate.
+    /// Production construction keeps the gate disabled and advertises no token.
+    pub fn with_online_nic_attach_enabled(mut self, enabled: bool) -> Self {
+        self.online_nic_attach_enabled = enabled;
         self
     }
 
@@ -2016,6 +2027,19 @@ impl ControlPlaneMutationService {
             }
             Some(network_id) => Some(network_id.to_string()),
         };
+        if request.online {
+            let network_id = network_id.as_deref().ok_or_else(|| {
+                BffError::BadRequest("network_id is required for online NIC attach".into())
+            })?;
+            let legacy_id = format!("{vm_id}-{network_id}");
+            if attachment_id == vm_id || attachment_id == network_id || attachment_id == legacy_id {
+                return Err(BffError::BadRequest(
+                    "online NIC attach requires an explicit attachment_id not derived from \
+                     vm/network identity"
+                        .into(),
+                ));
+            }
+        }
         let mac_address = match request.mac_address.as_deref() {
             Some("") | None if require_network => {
                 return Err(BffError::BadRequest(
@@ -2023,6 +2047,11 @@ impl ControlPlaneMutationService {
                 ))
             }
             Some("") | None => None,
+            Some(mac_address) if request.online => Some({
+                cellhv_core_types::require_canonical_mac_address(mac_address, "mac_address")
+                    .map_err(|error| BffError::BadRequest(error.to_string()))?;
+                mac_address.to_string()
+            }),
             Some(mac_address) => Some(
                 cellhv_core_types::canonical_mac_address(mac_address, "mac_address")
                     .map_err(|error| BffError::BadRequest(error.to_string()))?,
@@ -2127,8 +2156,18 @@ impl ControlPlaneMutationService {
         requested_by: String,
         audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<MutateVmResponse, BffError> {
+        let online = request.online;
         let (vm_id, attachment_id, network_id, mac_address, addressing) =
             Self::validate_nic_attachment_request(&request, true)?;
+        if online && !self.online_nic_attach_enabled {
+            return Err(BffError::ClusterApi {
+                status: 501,
+                code: "FEATURE_UNAVAILABLE".to_string(),
+                message: "online-nic-attach capability is disabled and not advertised on this \
+                          control plane; refusing online NIC attach before journaling"
+                    .to_string(),
+            });
+        }
         let network_id = network_id.ok_or_else(|| {
             BffError::BadRequest("network_id is required for network attach".into())
         })?;
@@ -2149,7 +2188,7 @@ impl ControlPlaneMutationService {
                         mac_address,
                         addressing,
                     )),
-                    online: false,
+                    online,
                 },
                 coupling.as_ref(),
             )
@@ -2163,6 +2202,11 @@ impl ControlPlaneMutationService {
         requested_by: String,
         audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<MutateVmResponse, BffError> {
+        if request.online {
+            return Err(BffError::BadRequest(
+                "online NIC detach is not supported; detach remains stopped-only".into(),
+            ));
+        }
         let (vm_id, attachment_id, _, _, _) =
             Self::validate_nic_attachment_request(&request, false)?;
         let node_id = self.lookup_live_vm_node(&vm_id).await?;
@@ -2190,6 +2234,11 @@ impl ControlPlaneMutationService {
         requested_by: String,
         audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<MutateVmResponse, BffError> {
+        if request.online {
+            return Err(BffError::BadRequest(
+                "online NIC replace is not supported; replace remains stopped-only".into(),
+            ));
+        }
         let (vm_id, attachment_id, network_id, mac_address, addressing) =
             Self::validate_nic_attachment_request(&request, true)?;
         let network_id = network_id.ok_or_else(|| {
@@ -3517,6 +3566,7 @@ mod tests {
                         cidr: "10.200.0.0/24".into(),
                         gateway: "10.200.0.1".into(),
                     }),
+                    online: false,
                 },
                 "operator-1".into(),
                 None,
@@ -3553,6 +3603,7 @@ mod tests {
                     network_id: None,
                     mac_address: None,
                     addressing: None,
+                    online: false,
                 },
                 "operator-2".into(),
                 None,
@@ -3577,6 +3628,7 @@ mod tests {
                         cidr: "10.201.0.0/24".into(),
                         gateway: "10.201.0.1".into(),
                     }),
+                    online: false,
                 },
                 "operator-3".into(),
                 None,
@@ -3619,6 +3671,7 @@ mod tests {
                         cidr: "10.200.0.0/24".into(),
                         gateway: "10.200.0.1".into(),
                     }),
+                    online: false,
                 },
                 "operator-1".into(),
                 None,
@@ -3639,6 +3692,7 @@ mod tests {
                     network_id: Some("net-1".into()),
                     mac_address: Some("02:00:00:00:00:33".into()),
                     addressing: None,
+                    online: false,
                 },
                 "operator-1".into(),
                 None,
@@ -3663,6 +3717,7 @@ mod tests {
                         cidr: "10.200.0.0/24".into(),
                         gateway: "10.200.0.1".into(),
                     }),
+                    online: false,
                 },
                 "operator-1".into(),
                 None,
@@ -3687,6 +3742,7 @@ mod tests {
                         cidr: "10.200.0.0/24".into(),
                         gateway: "10.200.0.1".into(),
                     }),
+                    online: false,
                 },
                 "operator-1".into(),
                 None,
@@ -3711,6 +3767,7 @@ mod tests {
                         cidr: "10.201.0.0/24".into(),
                         gateway: "10.201.0.1".into(),
                     }),
+                    online: false,
                 },
                 "operator-3".into(),
                 None,
@@ -8730,5 +8787,573 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(operations, 1, "conflict must not journal another operation");
+    }
+    // ── ADR-053 O2c: BFF adapter online NIC attach gate/admission ────────
+
+    async fn seed_bff_online_nic_fixture(
+        pool: &StorePool,
+        node_id: &str,
+        network_id: &str,
+        vm_id: &str,
+    ) {
+        sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, ?, ?)")
+            .bind(node_id)
+            .bind(node_id)
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, authority_mode) \
+             VALUES (?, 'x86_64', 1, 1024, 'core-managed')",
+        )
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO node_feature_capabilities (node_id, capabilities_json) VALUES (?, ?)",
+        )
+        .bind(node_id)
+        .bind(r#"["online-nic-attach"]"#)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO networks (network_id, node_id, display_name) VALUES (?, ?, ?)")
+            .bind(network_id)
+            .bind(node_id)
+            .bind(network_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO network_desired_state \
+             (network_id, desired_generation, desired_status, cidr, gateway) \
+             VALUES (?, 1, 'Ready', '10.200.0.0/24', '10.200.0.1')",
+        )
+        .bind(network_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE networks SET vlan_id = 400, uplink_iface = 'eth0', \
+             dhcp_mode = 'external', role = 'tenant' WHERE network_id = ?",
+        )
+        .bind(network_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?, ?, ?)")
+            .bind(vm_id)
+            .bind(node_id)
+            .bind(vm_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO vm_desired_state \
+             (vm_id, desired_generation, desired_power_state, target_node_id) \
+             VALUES (?, 1, 'Running', ?)",
+        )
+        .bind(vm_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status, health_status, node_id, \
+              observed_power_state) \
+             VALUES (?, 1, 'Running', 'healthy', ?, 'Running')",
+        )
+        .bind(vm_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    fn bff_online_nic_request(
+        vm_id: &str,
+        network_id: &str,
+        attachment_id: &str,
+        mac_address: &str,
+        ip_address: &str,
+    ) -> chv_webui_bff::mutations::VmNicAttachmentRequest {
+        chv_webui_bff::mutations::VmNicAttachmentRequest {
+            vm_id: vm_id.into(),
+            attachment_id: attachment_id.into(),
+            network_id: Some(network_id.into()),
+            mac_address: Some(mac_address.into()),
+            addressing: Some(cellhv_core_types::NicAddressing {
+                ip_address: ip_address.into(),
+                cidr: "10.200.0.0/24".into(),
+                gateway: "10.200.0.1".into(),
+            }),
+            online: true,
+        }
+    }
+
+    async fn assert_bff_online_nic_no_side_effects(pool: &StorePool, label: &str) {
+        let ops: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations WHERE operation_type = 'AttachNetwork'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(ops, 0, "{label}: refusal must journal nothing");
+        let nics: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vm_nic_desired_state")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(nics, 0, "{label}: refusal must not write NIC desired state");
+        assert_eq!(
+            outbox_rows(pool).await,
+            0,
+            "{label}: refusal must not commit audit"
+        );
+    }
+
+    #[tokio::test]
+    async fn mutate_nic_online_attach_default_off_gate_refuses_before_journal() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_bff_online_nic_fixture(
+            &pool,
+            "node-bff-nic-off",
+            "net-bff-nic-off",
+            "vm-bff-nic-off",
+        )
+        .await;
+        let service = power_service(&pool);
+        let ticket = audit_ticket("vm.nic_attach", "vm", "vm-bff-nic-off");
+        let error = service
+            .attach_vm_nic(
+                bff_online_nic_request(
+                    "vm-bff-nic-off",
+                    "net-bff-nic-off",
+                    "nic-bff-off",
+                    "02:00:00:00:02:01",
+                    "10.200.0.101",
+                ),
+                "user-1".into(),
+                Some(&ticket),
+            )
+            .await
+            .expect_err("default-off online NIC gate must refuse");
+        match error {
+            BffError::ClusterApi {
+                status,
+                code,
+                message,
+            } => {
+                assert_eq!(status, 501);
+                assert_eq!(code, "FEATURE_UNAVAILABLE");
+                assert!(message.contains("online-nic-attach"));
+                assert!(message.contains("disabled and not advertised"));
+            }
+            other => panic!("expected FEATURE_UNAVAILABLE ClusterApi, got {other:?}"),
+        }
+        assert!(!ticket.was_committed());
+        assert_bff_online_nic_no_side_effects(&pool, "default-off").await;
+    }
+
+    #[tokio::test]
+    async fn mutate_nic_online_attach_refuses_malformed_partial_and_live_detach_replace_before_lookup(
+    ) {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_bff_online_nic_fixture(
+            &pool,
+            "node-bff-nic-bad",
+            "net-bff-nic-bad",
+            "vm-bff-nic-bad",
+        )
+        .await;
+        let service = power_service(&pool).with_online_nic_attach_enabled(true);
+        let base = bff_online_nic_request(
+            "vm-bff-nic-bad",
+            "net-bff-nic-bad",
+            "nic-bff-bad",
+            "02:00:00:00:02:11",
+            "10.200.0.111",
+        );
+        let mut cases: Vec<(&str, chv_webui_bff::mutations::VmNicAttachmentRequest, &str)> = vec![
+            (
+                "online missing network_id",
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    network_id: None,
+                    ..base.clone()
+                },
+                "network_id is required",
+            ),
+            (
+                "online derived attachment_id",
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    attachment_id: "vm-bff-nic-bad-net-bff-nic-bad".into(),
+                    ..base.clone()
+                },
+                "not derived from vm/network identity",
+            ),
+            (
+                "online attachment_id equals network",
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    attachment_id: "net-bff-nic-bad".into(),
+                    ..base.clone()
+                },
+                "not derived from vm/network identity",
+            ),
+            (
+                "online attachment_id equals vm",
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    attachment_id: "vm-bff-nic-bad".into(),
+                    ..base.clone()
+                },
+                "not derived from vm/network identity",
+            ),
+            (
+                "online missing MAC",
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    mac_address: None,
+                    ..base.clone()
+                },
+                "mac_address is required",
+            ),
+            (
+                "online empty MAC",
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    mac_address: Some(String::new()),
+                    ..base.clone()
+                },
+                "mac_address is required",
+            ),
+            (
+                "online non-canonical uppercase MAC",
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    mac_address: Some("02:00:00:00:02:AB".into()),
+                    ..base.clone()
+                },
+                "lowercase canonical",
+            ),
+            (
+                "online malformed MAC",
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    mac_address: Some("not-a-mac".into()),
+                    ..base.clone()
+                },
+                "mac_address",
+            ),
+            (
+                "online missing addressing",
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    addressing: None,
+                    ..base.clone()
+                },
+                "addressing",
+            ),
+            (
+                "online empty addressing ip",
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    addressing: Some(cellhv_core_types::NicAddressing {
+                        ip_address: "   ".into(),
+                        cidr: "10.200.0.0/24".into(),
+                        gateway: "10.200.0.1".into(),
+                    }),
+                    ..base.clone()
+                },
+                "addressing.ip_address is required",
+            ),
+            (
+                "online partial addressing missing cidr",
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    addressing: Some(cellhv_core_types::NicAddressing {
+                        ip_address: "10.200.0.111".into(),
+                        cidr: String::new(),
+                        gateway: "10.200.0.1".into(),
+                    }),
+                    ..base.clone()
+                },
+                "addressing is invalid",
+            ),
+            (
+                "online partial addressing missing gateway",
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    addressing: Some(cellhv_core_types::NicAddressing {
+                        ip_address: "10.200.0.111".into(),
+                        cidr: "10.200.0.0/24".into(),
+                        gateway: String::new(),
+                    }),
+                    ..base.clone()
+                },
+                "addressing is invalid",
+            ),
+        ];
+        for (label, request, needle) in cases.drain(..) {
+            let ticket = audit_ticket("vm.nic_attach", "vm", "vm-bff-nic-bad");
+            let error = service
+                .attach_vm_nic(request, "user-1".into(), Some(&ticket))
+                .await
+                .expect_err(label);
+            assert!(
+                matches!(&error, BffError::BadRequest(message) if message.contains(needle)),
+                "{label}: expected BadRequest containing {needle:?}, got {error:?}"
+            );
+            assert!(!ticket.was_committed(), "{label}: no audit commit");
+        }
+
+        // Online detach/replace are refused at the adapter boundary too,
+        // before any VM lookup/journal.
+        for (label, request, needle) in [
+            (
+                "online detach",
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    vm_id: "vm-bff-nic-bad".into(),
+                    attachment_id: "nic-bff-bad".into(),
+                    network_id: None,
+                    mac_address: None,
+                    addressing: None,
+                    online: true,
+                },
+                "online NIC detach is not supported; detach remains stopped-only",
+            ),
+            (
+                "online replace",
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    vm_id: "vm-bff-nic-bad".into(),
+                    attachment_id: "nic-bff-bad".into(),
+                    network_id: Some("net-bff-nic-bad".into()),
+                    mac_address: Some("02:00:00:00:02:11".into()),
+                    addressing: Some(cellhv_core_types::NicAddressing {
+                        ip_address: "10.200.0.111".into(),
+                        cidr: "10.200.0.0/24".into(),
+                        gateway: "10.200.0.1".into(),
+                    }),
+                    online: true,
+                },
+                "online NIC replace is not supported; replace remains stopped-only",
+            ),
+        ] {
+            let error = if label == "online detach" {
+                service.detach_vm_nic(request, "user-1".into(), None).await
+            } else {
+                service.replace_vm_nic(request, "user-1".into(), None).await
+            }
+            .expect_err(label);
+            assert!(
+                matches!(&error, BffError::BadRequest(message) if message.contains(needle)),
+                "{label}: expected BadRequest containing {needle:?}, got {error:?}"
+            );
+        }
+        assert_bff_online_nic_no_side_effects(&pool, "malformed/live-detach-replace").await;
+    }
+
+    #[tokio::test]
+    async fn mutate_nic_online_attach_gate_enabled_forwards_online_and_journals_replays() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_bff_online_nic_fixture(&pool, "node-bff-nic-ok", "net-bff-nic-ok", "vm-bff-nic-ok")
+            .await;
+
+        // Adapter dispatch shape: online=true reaches the lifecycle request
+        // with exact attachment bytes; online=false keeps offline shape.
+        let attach_network_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recording = ControlPlaneMutationService::new(
+            pool.clone(),
+            std::sync::Arc::new(RecordingLifecycle {
+                attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                attach_network_calls: attach_network_calls.clone(),
+                detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                replace_network_attachment_calls: std::sync::Arc::new(std::sync::Mutex::new(
+                    Vec::new(),
+                )),
+                migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_error: None,
+            }),
+        )
+        .with_online_nic_attach_enabled(true);
+        recording
+            .attach_vm_nic(
+                bff_online_nic_request(
+                    "vm-bff-nic-ok",
+                    "net-bff-nic-ok",
+                    "nic-bff-ok",
+                    "02:00:00:00:02:21",
+                    "10.200.0.121",
+                ),
+                "user-1".into(),
+                None,
+            )
+            .await
+            .expect("gate-enabled online NIC attach forwards to lifecycle");
+        let calls = attach_network_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].online, "online intent must reach lifecycle");
+        assert_eq!(calls[0].node_id, "node-bff-nic-ok");
+        assert_eq!(calls[0].vm_id, "vm-bff-nic-ok");
+        let attachment = calls[0].attachment.as_ref().expect("attachment");
+        assert_eq!(attachment.attachment_id, "nic-bff-ok");
+        assert_eq!(attachment.network_ref, "net-bff-nic-ok");
+        assert_eq!(attachment.mac_address.as_deref(), Some("02:00:00:00:02:21"));
+        let addressing = attachment.addressing.as_ref().expect("addressing");
+        assert_eq!(addressing.ip_address, "10.200.0.121");
+        assert_eq!(addressing.cidr, "10.200.0.0/24");
+        assert_eq!(addressing.gateway, "10.200.0.1");
+
+        recording
+            .attach_vm_nic(
+                chv_webui_bff::mutations::VmNicAttachmentRequest {
+                    vm_id: "vm-bff-nic-ok".into(),
+                    attachment_id: "nic-bff-offline".into(),
+                    network_id: Some("net-bff-nic-ok".into()),
+                    mac_address: Some("02:00:00:00:02:22".into()),
+                    addressing: Some(cellhv_core_types::NicAddressing {
+                        ip_address: "10.200.0.122".into(),
+                        cidr: "10.200.0.0/24".into(),
+                        gateway: "10.200.0.1".into(),
+                    }),
+                    online: false,
+                },
+                "user-1".into(),
+                None,
+            )
+            .await
+            .expect("offline NIC attach remains admitted without online intent");
+        let calls = attach_network_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            !calls[1].online,
+            "offline attach must not carry online intent"
+        );
+
+        // Real lifecycle: journals exact online correlation/NIC, exact retry
+        // replays without a second operation or NIC, changed identity conflicts.
+        let lifecycle = crate::lifecycle::LifecycleServiceImplementation::new(
+            chv_controlplane_store::NodeRepository::new(pool.clone()),
+            chv_controlplane_store::OperationRepository::new(pool.clone()),
+            chv_controlplane_store::EventRepository::new(pool.clone()),
+            chv_controlplane_store::DesiredStateRepository::new(pool.clone()),
+        )
+        .with_online_nic_attach_enabled(true);
+        let service =
+            ControlPlaneMutationService::new(pool.clone(), std::sync::Arc::new(lifecycle))
+                .with_online_nic_attach_enabled(true);
+        let ticket = audit_ticket("vm.nic_attach", "vm", "vm-bff-nic-ok");
+        let response = service
+            .attach_vm_nic(
+                bff_online_nic_request(
+                    "vm-bff-nic-ok",
+                    "net-bff-nic-ok",
+                    "nic-bff-ok",
+                    "02:00:00:00:02:21",
+                    "10.200.0.121",
+                ),
+                "user-1".into(),
+                Some(&ticket),
+            )
+            .await
+            .expect("gate-enabled online NIC attach journals");
+        assert!(response.accepted);
+        assert!(ticket.was_committed());
+        assert_eq!(outbox_rows(&pool).await, 1);
+        let (operation_id, correlation, status, dispatch_node): (
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT operation_id, correlation_id, status, dispatch_node_id FROM operations \
+             WHERE operation_type = 'AttachNetwork' AND resource_id = 'vm-bff-nic-ok'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(response.task_id, operation_id);
+        assert_eq!(status, "Accepted");
+        assert_eq!(dispatch_node.as_deref(), Some("node-bff-nic-ok"));
+        let correlation = correlation.expect("online NIC correlation");
+        assert!(correlation.contains(r#""online":true"#), "{correlation}");
+        assert!(
+            correlation.contains(r#""online_authority":"core-managed""#),
+            "{correlation}"
+        );
+        assert!(
+            correlation.contains(r#""online_node_id":"node-bff-nic-ok""#),
+            "{correlation}"
+        );
+        assert!(
+            correlation.contains(r#""attachment_id":"nic-bff-ok""#)
+                && correlation.contains(r#""network_ref":"net-bff-nic-ok""#),
+            "{correlation}"
+        );
+        let nic: (String, String, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT vm_id, network_id, mac_address, ip_address FROM vm_nic_desired_state \
+             WHERE nic_id = 'nic-bff-ok'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(nic.0, "vm-bff-nic-ok");
+        assert_eq!(nic.1, "net-bff-nic-ok");
+        assert_eq!(nic.2.as_deref(), Some("02:00:00:00:02:21"));
+        assert_eq!(nic.3.as_deref(), Some("10.200.0.121"));
+
+        let replay = service
+            .attach_vm_nic(
+                bff_online_nic_request(
+                    "vm-bff-nic-ok",
+                    "net-bff-nic-ok",
+                    "nic-bff-ok",
+                    "02:00:00:00:02:21",
+                    "10.200.0.121",
+                ),
+                "user-1".into(),
+                None,
+            )
+            .await
+            .expect("exact online NIC attach replay must succeed");
+        assert!(replay.accepted);
+        assert_eq!(
+            replay.task_id, operation_id,
+            "replay must return the journaled operation id"
+        );
+        let ops: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations WHERE operation_type = 'AttachNetwork'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(ops, 1, "replay must not journal a second operation");
+        let nics: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vm_nic_desired_state")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(nics, 1, "replay must not duplicate the desired NIC row");
+
+        let conflict = service
+            .attach_vm_nic(
+                bff_online_nic_request(
+                    "vm-bff-nic-ok",
+                    "net-bff-nic-ok",
+                    "nic-bff-ok",
+                    "02:00:00:00:02:29",
+                    "10.200.0.129",
+                ),
+                "user-1".into(),
+                None,
+            )
+            .await
+            .expect_err("changed online NIC attachment identity must conflict");
+        assert!(
+            matches!(conflict, BffError::Conflict(_)),
+            "expected Conflict, got {conflict:?}"
+        );
+        let ops: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations WHERE operation_type = 'AttachNetwork'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(ops, 1, "conflict must not journal another operation");
     }
 }

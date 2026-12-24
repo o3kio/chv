@@ -2959,6 +2959,7 @@ async fn running_vm_network_attachment_commands_are_refused_without_side_effects
             MutationCommand::AttachNetwork {
                 vm_id: vm.clone(),
                 attachment: attachment.clone(),
+                online: false,
             },
         ),
         (
@@ -3124,6 +3125,7 @@ async fn stopped_vm_network_attach_writes_config_and_nwd_port() {
             envelope(MutationCommand::AttachNetwork {
                 vm_id: VmId::new(vm_id).expect("vm id"),
                 attachment,
+                online: false,
             }),
         ))
         .await;
@@ -3160,6 +3162,7 @@ async fn running_vm_network_attach_is_refused_typed() {
             envelope(MutationCommand::AttachNetwork {
                 vm_id: VmId::new(vm_id).expect("vm id"),
                 attachment: network_attachment("nic-a", "net-a", "02:00:00:00:00:01"),
+                online: false,
             }),
         ))
         .await;
@@ -3193,6 +3196,7 @@ async fn stopped_vm_network_mutations_reject_colon_ids_and_ambiguous_legacy_port
             envelope(MutationCommand::AttachNetwork {
                 vm_id: VmId::new(vm_id).expect("vm id"),
                 attachment: network_attachment("a::b", "net-a", "02:00:00:00:00:11"),
+                online: false,
             }),
         ))
         .await;
@@ -3209,6 +3213,7 @@ async fn stopped_vm_network_mutations_reject_colon_ids_and_ambiguous_legacy_port
             envelope(MutationCommand::AttachNetwork {
                 vm_id: VmId::new(vm_id).expect("vm id"),
                 attachment: network_attachment("nic-a", "net::b", "02:00:00:00:00:12"),
+                online: false,
             }),
         ))
         .await;
@@ -3304,6 +3309,7 @@ async fn stopped_vm_network_attach_rolls_back_nwd_port_when_config_write_fails()
             envelope(MutationCommand::AttachNetwork {
                 vm_id: VmId::new(vm_id).expect("vm id"),
                 attachment: network_attachment("nic-a", "net-a", "02:00:00:00:00:01"),
+                online: false,
             }),
         ))
         .await;
@@ -4712,6 +4718,7 @@ async fn poisoned_side_effect_mutex_fails_closed_typed_for_all_network_mutations
                     "10.63.0.0/24",
                     "10.63.0.1",
                 ),
+                online: false,
             },
             serde_json::json!([]),
         ),
@@ -4803,6 +4810,7 @@ async fn stopped_vm_network_attach_replace_detach_rebuilds_cloud_init_network_co
                     "10.65.0.0/24",
                     "10.65.0.1",
                 ),
+                online: false,
             }),
         ))
         .await
@@ -12600,6 +12608,7 @@ async fn stopped_vm_network_attach_and_replace_refuse_empty_mac_or_ip_without_si
                     attachment.mac_address = None;
                     attachment
                 },
+                online: false,
             },
         ),
         (
@@ -12615,6 +12624,7 @@ async fn stopped_vm_network_attach_and_replace_refuse_empty_mac_or_ip_without_si
                     "10.96.0.0/24",
                     "10.96.0.1",
                 ),
+                online: false,
             },
         ),
         (
@@ -13131,6 +13141,7 @@ async fn stopped_vm_network_attach_reused_tap_is_preserved_when_config_persisten
                     "10.200.0.0/24",
                     "10.200.0.1",
                 ),
+                online: false,
             }),
         ))
         .await;
@@ -13318,6 +13329,7 @@ async fn stopped_vm_network_attach_rollback_failure_reports_combined_error() {
             envelope(MutationCommand::AttachNetwork {
                 vm_id: VmId::new(vm_id).expect("vm id"),
                 attachment: network_attachment("nic-a", "net-a", "02:00:00:00:00:01"),
+                online: false,
             }),
         ))
         .await;
@@ -14388,4 +14400,713 @@ async fn attach_failure_followed_by_close_failure_escalates_with_both_causes() {
         h.adapter.lifecycle_calls.lock().unwrap().is_empty(),
         "cleanup failure must not touch VMM lifecycle"
     );
+}
+
+// -------------------------------------------------------------------------
+// ADR-053 O2c: Core-managed ONLINE NIC attach runtime
+// -------------------------------------------------------------------------
+
+const ONLINE_NIC_VM: &str = ONLINE_RESIZE_VM;
+
+fn online_network_attachment(
+    attachment_id: &str,
+    network_ref: &str,
+    mac: &str,
+) -> NetworkAttachmentRef {
+    NetworkAttachmentRef {
+        attachment_id: attachment_id.to_string(),
+        network_ref: network_ref.to_string(),
+        mac_address: Some(mac.to_string()),
+        addressing: Some(cellhv_core_types::NicAddressing {
+            ip_address: "10.201.0.21".to_string(),
+            cidr: "10.201.0.0/24".to_string(),
+            gateway: "10.201.0.1".to_string(),
+        }),
+        firewall_policy_json: None,
+        l2: Some(cellhv_core_types::NetworkAttachmentL2 {
+            uplink_iface: Some("eth0".to_string()),
+            ..Default::default()
+        }),
+    }
+}
+
+fn online_network_attach_command(attachment: NetworkAttachmentRef) -> MutationCommand {
+    MutationCommand::AttachNetwork {
+        vm_id: VmId::new(ONLINE_NIC_VM).unwrap(),
+        attachment,
+        online: true,
+    }
+}
+
+fn online_network_seed(h: &Harness) {
+    seed_network_config(
+        h,
+        ONLINE_NIC_VM,
+        "Running",
+        serde_json::json!([
+            {"mac": "02:00:00:00:00:99", "tap": "tap-legacy"}
+        ]),
+    );
+}
+
+#[tokio::test]
+async fn online_network_attach_uses_live_path_and_replay_never_duplicates_nic() {
+    let fixture = OnlineAuthority::running().await;
+    let h = harness(None);
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    online_network_seed(&h);
+    let attachment = online_network_attachment("nic-online-a", "net-online", "02:00:00:00:00:21");
+    let (operation_id, token, entry) = submit_and_claim_online_attach(
+        &fixture.authority,
+        online_network_attach_command(attachment.clone()),
+        "op-online-net-attach",
+        "online-net-attach-key",
+        "attempt-online-net-attach",
+    )
+    .await;
+    let result = h
+        .runtime
+        .execute(entry.clone())
+        .await
+        .expect("online NIC attach succeeds")
+        .expect("online NIC attach returns metadata");
+    assert_eq!(result["vm_id"], serde_json::json!(ONLINE_NIC_VM));
+    assert_eq!(result["attachment_id"], serde_json::json!("nic-online-a"));
+    assert_eq!(result["network_id"], serde_json::json!("net-online"));
+    assert_eq!(
+        result["port_id"],
+        serde_json::json!("nic-online-a::net-online")
+    );
+    assert_eq!(result["observed_device_present"], serde_json::json!(true));
+    assert_eq!(result["guest_visibility"], serde_json::json!(false));
+
+    let params = h.adapter.added_net_params.lock().unwrap().clone();
+    assert_eq!(params.len(), 1, "exactly one live NIC add");
+    assert_eq!(params[0].id.as_deref(), Some("nic-online-a::net-online"));
+    assert_eq!(params[0].tap_name, "tap-nic-online-a::net-online");
+    assert_eq!(params[0].mac_address, "02:00:00:00:00:21");
+
+    let log = calls(&h.controller);
+    assert!(
+        is_subsequence(
+            &log,
+            &["ensure:net-online", "attach_nic:nic-online-a::net-online",]
+        ),
+        "online attach must ensure topology/firewall and nwd port: {log:?}"
+    );
+    assert!(
+        log.iter()
+            .any(|call| call.starts_with("policy:net-online:")),
+        "firewall must be applied before the port: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|call| call.starts_with("detach_nic:")),
+        "successful online attach must keep the port: {log:?}"
+    );
+    assert!(
+        h.adapter.lifecycle_calls.lock().unwrap().is_empty(),
+        "online NIC attach must never stop/restart/recreate the VM"
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.pause_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(ONLINE_NIC_VM)
+            .map(String::as_str),
+        Some("Running")
+    );
+
+    let vm_dir = vm_dir_path(&h, ONLINE_NIC_VM);
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(vm_dir.join("vm-config.json")).unwrap())
+            .unwrap();
+    let net = config["net"].as_array().unwrap();
+    assert_eq!(net.len(), 2, "legacy NIC plus the new NIC: {net:?}");
+    assert_eq!(net[1]["id"], "nic-online-a::net-online");
+    assert_eq!(net[1]["mac"], "02:00:00:00:00:21");
+    assert_eq!(net[1]["tap"], "tap-nic-online-a::net-online");
+    let metadata = std::fs::read_to_string(vm_dir.join("network-attachments.json")).unwrap();
+    assert!(metadata.contains("nic-online-a"), "{metadata}");
+
+    let events = attach_events(&fixture.authority, &operation_id).await;
+    let kinds: Vec<_> = events.iter().map(|event| event.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec!["attach.network_port_attached", "attach.device_added"],
+        "online NIC attach records durable port/device evidence"
+    );
+    assert_eq!(
+        events[0].payload["port_id"],
+        serde_json::json!("nic-online-a::net-online")
+    );
+    assert_eq!(
+        events[1].payload["observed_device_present"],
+        serde_json::json!(true)
+    );
+
+    // Replay converges without adding a duplicate NIC or config entry.
+    let replay = h
+        .runtime
+        .execute(entry)
+        .await
+        .expect("online NIC replay converges")
+        .expect("replay metadata");
+    assert_eq!(
+        replay["port_id"],
+        serde_json::json!("nic-online-a::net-online")
+    );
+    assert_eq!(
+        h.adapter.added_net_params.lock().unwrap().len(),
+        1,
+        "replay must never apply a duplicate NIC"
+    );
+    assert_eq!(h.adapter.added_nets.lock().unwrap().len(), 1);
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(vm_dir.join("vm-config.json")).unwrap())
+            .unwrap();
+    assert_eq!(config["net"].as_array().unwrap().len(), 2);
+    assert!(
+        !calls(&h.controller)
+            .iter()
+            .any(|call| call.starts_with("detach_nic:")),
+        "replay must not remove the live port"
+    );
+
+    fixture
+        .authority
+        .execution_handle()
+        .finish(
+            operation_id,
+            token,
+            TerminalOutcome::Succeeded(Some(result)),
+        )
+        .await
+        .expect("finish online NIC attach");
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn online_network_attach_proven_not_applied_rolls_back_port_and_reports_rollback_failure() {
+    for (rollback_fails, expect_combined) in [(false, false), (true, true)] {
+        let fixture = OnlineAuthority::running().await;
+        let h = harness(if rollback_fails {
+            Some("detach_nic:1")
+        } else {
+            None
+        });
+        h.runtime
+            .bind_migration_authority(fixture.authority.clone())
+            .await;
+        online_network_seed(&h);
+        h.adapter
+            .fail_next_add_net_with(ChvError::AttachNetNotApplied {
+                reason: "proven absent after re-inspection".to_string(),
+            });
+        let attachment =
+            online_network_attachment("nic-online-a", "net-online", "02:00:00:00:00:22");
+        let (_operation_id, _token, entry) = submit_and_claim_online_attach(
+            &fixture.authority,
+            online_network_attach_command(attachment),
+            if rollback_fails {
+                "op-online-net-not-applied-rb-fail"
+            } else {
+                "op-online-net-not-applied"
+            },
+            if rollback_fails {
+                "online-net-not-applied-rb-fail-key"
+            } else {
+                "online-net-not-applied-key"
+            },
+            if rollback_fails {
+                "attempt-online-net-not-applied-rb-fail"
+            } else {
+                "attempt-online-net-not-applied"
+            },
+        )
+        .await;
+        let result = h.runtime.execute(entry).await;
+        if expect_combined {
+            match result {
+                Err(RuntimeFailure::NetworkAttachmentRollbackFailed {
+                    original, rollback, ..
+                }) => {
+                    assert_eq!(*original, RuntimeFailure::AttachNetNotApplied);
+                    assert!(
+                        rollback.contains("detach new port nic-online-a::net-online"),
+                        "{rollback}"
+                    );
+                }
+                other => panic!("expected combined rollback failure, got {other:?}"),
+            }
+        } else {
+            assert!(
+                matches!(result, Err(RuntimeFailure::AttachNetNotApplied)),
+                "proven not-applied must stay typed, got {result:?}"
+            );
+        }
+        let log = calls(&h.controller);
+        assert!(
+            log.iter()
+                .any(|call| call == "attach_nic:nic-online-a::net-online"),
+            "port was attached before the pre-device failure: {log:?}"
+        );
+        if rollback_fails {
+            assert!(
+                !log.iter().any(|call| call.starts_with("detach_nic:")),
+                "injected detach failure is not recorded as success: {log:?}"
+            );
+        } else {
+            assert!(
+                log.iter()
+                    .any(|call| call == "detach_nic:nic-online-a::net-online"),
+                "proven not-applied must roll back the new port: {log:?}"
+            );
+        }
+        assert!(
+            h.adapter.added_net_params.lock().unwrap().is_empty(),
+            "not-applied device must not be recorded live"
+        );
+        let config: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(vm_dir_path(&h, ONLINE_NIC_VM).join("vm-config.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            config["net"].as_array().unwrap().len(),
+            1,
+            "pre-device failure must not persist the new NIC"
+        );
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn online_network_attach_proven_not_applied_preserves_reused_tap_and_reports_rollback_failure(
+) {
+    for (rollback_fails, expect_combined) in [(false, false), (true, true)] {
+        let fixture = OnlineAuthority::running().await;
+        let h = harness(if rollback_fails {
+            Some("rollback_nic_preserve_tap:1")
+        } else {
+            None
+        });
+        h.controller
+            .mark_existing_tap_nic("nic-online-a::net-online");
+        h.runtime
+            .bind_migration_authority(fixture.authority.clone())
+            .await;
+        online_network_seed(&h);
+        h.adapter
+            .fail_next_add_net_with(ChvError::AttachNetNotApplied {
+                reason: "proven absent after re-inspection".to_string(),
+            });
+        let attachment =
+            online_network_attachment("nic-online-a", "net-online", "02:00:00:00:00:25");
+        let (_operation_id, _token, entry) = submit_and_claim_online_attach(
+            &fixture.authority,
+            online_network_attach_command(attachment),
+            if rollback_fails {
+                "op-online-net-reused-tap-rb-fail"
+            } else {
+                "op-online-net-reused-tap"
+            },
+            if rollback_fails {
+                "online-net-reused-tap-rb-fail-key"
+            } else {
+                "online-net-reused-tap-key"
+            },
+            if rollback_fails {
+                "attempt-online-net-reused-tap-rb-fail"
+            } else {
+                "attempt-online-net-reused-tap"
+            },
+        )
+        .await;
+        let result = h.runtime.execute(entry).await;
+        if expect_combined {
+            match result {
+                Err(RuntimeFailure::NetworkAttachmentRollbackFailed {
+                    original, rollback, ..
+                }) => {
+                    assert_eq!(*original, RuntimeFailure::AttachNetNotApplied);
+                    assert!(
+                        rollback.contains("rollback reused-tap port nic-online-a::net-online"),
+                        "{rollback}"
+                    );
+                }
+                other => panic!("expected combined rollback failure, got {other:?}"),
+            }
+        } else {
+            assert!(
+                matches!(result, Err(RuntimeFailure::AttachNetNotApplied)),
+                "proven not-applied must stay typed, got {result:?}"
+            );
+        }
+        let log = calls(&h.controller);
+        assert!(
+            log.iter()
+                .any(|call| call == "attach_nic:nic-online-a::net-online"),
+            "port was attached before the pre-device failure: {log:?}"
+        );
+        assert!(
+            !log.iter().any(|call| call.starts_with("detach_nic:")),
+            "reused pre-existing tap must never be deleted: {log:?}"
+        );
+        if rollback_fails {
+            assert!(
+                !log.iter()
+                    .any(|call| call.starts_with("rollback_nic_preserve_tap:")),
+                "injected rollback failure is not recorded as success: {log:?}"
+            );
+        } else {
+            assert!(
+                log.iter()
+                    .any(|call| call == "rollback_nic_preserve_tap:nic-online-a::net-online"),
+                "proven not-applied must release the new port while preserving the reused tap: {log:?}"
+            );
+        }
+        assert!(
+            h.adapter.added_net_params.lock().unwrap().is_empty(),
+            "not-applied device must not be recorded live"
+        );
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn online_network_attach_ambiguous_and_post_device_failures_preserve_live_port() {
+    // Generic/unknown add-net errors, absent/uninspectable observations, and
+    // config convergence failures all preserve the live port/NIC.
+    for mode in [
+        "add-error",
+        "unknown-state",
+        "observe-absent",
+        "config-fail",
+    ] {
+        let fixture = OnlineAuthority::running().await;
+        let h = harness(None);
+        h.runtime
+            .bind_migration_authority(fixture.authority.clone())
+            .await;
+        online_network_seed(&h);
+        let vm_dir = vm_dir_path(&h, ONLINE_NIC_VM);
+        if mode == "config-fail" {
+            std::fs::write(vm_dir.join("seed"), b"blocking-file").unwrap();
+        }
+        match mode {
+            "add-error" => h.adapter.fail_next_add_net(),
+            "unknown-state" => {
+                h.adapter
+                    .fail_next_add_net_with(ChvError::AttachNetLiveStateUnknown {
+                        attachment_id: "nic-online-a::net-online".to_string(),
+                        reason: "lost reply and unreadable vm.info".to_string(),
+                    })
+            }
+            "observe-absent" => h
+                .adapter
+                .set_next_add_net_observation(chv_hypervisor_api::AddedNetObservation::Absent),
+            "config-fail" => {}
+            _ => unreachable!(),
+        }
+        let attachment =
+            online_network_attachment("nic-online-a", "net-online", "02:00:00:00:00:23");
+        let (_operation_id, _token, entry) = submit_and_claim_online_attach(
+            &fixture.authority,
+            online_network_attach_command(attachment),
+            &format!("op-online-net-{mode}"),
+            &format!("online-net-{mode}-key"),
+            &format!("attempt-online-net-{mode}"),
+        )
+        .await;
+        let result = h.runtime.execute(entry.clone()).await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::Ambiguous)),
+            "{mode}: ambiguous/post-device failure must preserve for inspection, got {result:?}"
+        );
+        let log = calls(&h.controller);
+        assert!(
+            log.iter()
+                .any(|call| call == "attach_nic:nic-online-a::net-online"),
+            "{mode}: port must have been created: {log:?}"
+        );
+        assert!(
+            !log.iter().any(|call| call.starts_with("detach_nic:")),
+            "{mode}: ambiguous/post-device failure must never detach the port: {log:?}"
+        );
+        if matches!(mode, "observe-absent" | "config-fail") {
+            assert_eq!(
+                h.adapter.added_nets.lock().unwrap().len(),
+                1,
+                "{mode}: live NIC is preserved"
+            );
+        }
+        assert!(
+            h.adapter.lifecycle_calls.lock().unwrap().is_empty(),
+            "{mode}: no stop/restart"
+        );
+
+        if mode == "config-fail" {
+            // Remove the blocking seed path and replay: the live NIC is
+            // observed, no duplicate add-net occurs, and config converges.
+            std::fs::remove_file(vm_dir.join("seed")).unwrap();
+            let converged = h
+                .runtime
+                .execute(entry)
+                .await
+                .expect("idempotent replay converges config")
+                .expect("converged metadata");
+            assert_eq!(
+                converged["observed_device_present"],
+                serde_json::json!(true)
+            );
+            assert_eq!(
+                h.adapter.added_net_params.lock().unwrap().len(),
+                1,
+                "config convergence replay must not duplicate the live NIC"
+            );
+            let config: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(vm_dir.join("vm-config.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(config["net"].as_array().unwrap().len(), 2);
+        }
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn online_network_attach_waits_for_lifecycle_lock_and_rechecks_running_under_lock() {
+    for state in ["Paused", "Stopped"] {
+        let fixture = OnlineAuthority::running().await;
+        let h = harness(None);
+        h.runtime
+            .bind_migration_authority(fixture.authority.clone())
+            .await;
+        online_network_seed(&h);
+        let attachment =
+            online_network_attachment("nic-online-a", "net-online", "02:00:00:00:00:25");
+        let (_operation_id, _token, entry) = submit_and_claim_online_attach(
+            &fixture.authority,
+            online_network_attach_command(attachment),
+            &format!("op-online-net-lock-{state}"),
+            &format!("online-net-lock-{state}-key"),
+            &format!("attempt-online-net-lock-{state}"),
+        )
+        .await;
+
+        let held = h.adapter.vm_op_lock(ONLINE_NIC_VM).lock_owned().await;
+        let runtime = h.runtime.clone();
+        let task = tokio::spawn(async move { runtime.execute(entry).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            h.adapter.add_net_calls.lock().unwrap().is_empty(),
+            "{state}: live attach must wait for the per-VM lifecycle lock before any add-net"
+        );
+        assert!(
+            calls(&h.controller).is_empty(),
+            "{state}: live attach must wait for the per-VM lifecycle lock before any nwd side effect"
+        );
+        // Model a pause/stop that wins the lifecycle lock while the attach is
+        // queued: the under-lock Running recheck must observe it and skip the
+        // entire mutation callback (no nwd port attach, no vm.add-net).
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .insert(ONLINE_NIC_VM.to_string(), state.to_string());
+        drop(held);
+        let result = task.await.expect("task must not panic");
+        assert!(
+            matches!(result, Err(RuntimeFailure::AttachVmNotRunning)),
+            "{state}: pause/stop that wins the lock must refuse before side effects, got {result:?}"
+        );
+        assert!(
+            h.adapter.add_net_calls.lock().unwrap().is_empty(),
+            "{state}: no add-net after pause/stop won the lifecycle lock"
+        );
+        assert!(
+            h.adapter.added_net_params.lock().unwrap().is_empty(),
+            "{state}: no live NIC record after pause/stop won the lifecycle lock"
+        );
+        assert!(
+            calls(&h.controller).is_empty(),
+            "{state}: no nwd port attach/rollback after pause/stop won the lifecycle lock"
+        );
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn online_network_attach_live_spec_unresolved_preserves_port_and_requires_inspection() {
+    // AttachNetLiveSpecUnresolved (malformed or conflicting live config.net)
+    // does NOT prove the add-net was not applied and may coexist with an
+    // already-live matching NIC. It must preserve the nwd port/device state
+    // without any rollback and surface non-terminal Ambiguous so the executor
+    // classifies the operation InspectRequired.
+    for (mode, reused_tap) in [("malformed", false), ("conflicting", true)] {
+        let fixture = OnlineAuthority::running().await;
+        let h = harness(None);
+        h.runtime
+            .bind_migration_authority(fixture.authority.clone())
+            .await;
+        online_network_seed(&h);
+        let attachment =
+            online_network_attachment("nic-online-a", "net-online", "02:00:00:00:00:26");
+        match mode {
+            "malformed" => {
+                h.adapter
+                    .fail_next_add_net_with(ChvError::AttachNetLiveSpecUnresolved {
+                        attachment_id: "nic-online-a::net-online".to_string(),
+                        reason: "malformed config.net entry".to_string(),
+                    })
+            }
+            "conflicting" => {
+                h.controller
+                    .mark_existing_tap_nic("nic-online-a::net-online");
+                // Seed a conflicting live NIC with the same explicit id but a
+                // different tap/MAC; the mock add_net refuses it with the same
+                // typed unresolved-live-spec error the process adapter emits.
+                h.adapter.added_nets.lock().unwrap().push((
+                    ONLINE_NIC_VM.to_string(),
+                    chv_hypervisor_api::AddNetParams {
+                        tap_name: "tap-conflicting".to_string(),
+                        mac_address: "02:00:00:00:00:99".to_string(),
+                        id: Some("nic-online-a::net-online".to_string()),
+                    },
+                ));
+            }
+            _ => unreachable!(),
+        }
+        let (operation_id, _token, entry) = submit_and_claim_online_attach(
+            &fixture.authority,
+            online_network_attach_command(attachment),
+            &format!("op-online-net-unresolved-{mode}"),
+            &format!("online-net-unresolved-{mode}-key"),
+            &format!("attempt-online-net-unresolved-{mode}"),
+        )
+        .await;
+        let result = h.runtime.execute(entry).await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::Ambiguous)),
+            "{mode}: unresolved live spec must preserve for inspection, got {result:?}"
+        );
+        let log = calls(&h.controller);
+        assert!(
+            log.iter()
+                .any(|call| call == "attach_nic:nic-online-a::net-online"),
+            "{mode}: port was attached before add-net: {log:?}"
+        );
+        assert!(
+            !log.iter().any(|call| call.starts_with("detach_nic:")),
+            "{mode}: unresolved live spec must never detach/remove the port: {log:?}"
+        );
+        assert!(
+            !log.iter()
+                .any(|call| call.starts_with("rollback_nic_preserve_tap:")),
+            "{mode}: unresolved live spec must never roll back a reused-tap port: {log:?}"
+        );
+        if reused_tap {
+            assert!(
+                !h.controller.existing_tap_nic_ids.lock().unwrap().is_empty(),
+                "conflicting mode exercises the reused-tap rollback branch"
+            );
+        }
+        assert!(
+            h.adapter.lifecycle_calls.lock().unwrap().is_empty(),
+            "{mode}: no stop/restart/recreate"
+        );
+        let execution = fixture.authority.execution_handle();
+        let operation = execution
+            .operation(operation_id.clone())
+            .await
+            .expect("operation record");
+        assert_eq!(
+            operation.operation.status,
+            OperationStatus::Running,
+            "{mode}: unresolved live spec must stay non-terminal"
+        );
+        // Mirror the executor's abandonment path: an Ambiguous runtime
+        // failure abandons the Running operation and classifies it
+        // InspectRequired (never terminal Failed/retry).
+        let marked = execution
+            .mark_operation_abandoned(
+                operation_id.clone(),
+                RuntimeFailure::Ambiguous.code().to_string(),
+            )
+            .await
+            .expect("mark abandoned");
+        assert!(marked, "{mode}: Running operation must be marked abandoned");
+        let restarts = execution
+            .restart_operations()
+            .await
+            .expect("classify restart operations");
+        assert!(
+            restarts.iter().any(|restart| {
+                restart.entry.operation.id == operation_id
+                    && restart.disposition
+                        == cellhv_core_operations::RestartDisposition::InspectRequired
+            }),
+            "{mode}: abandoned Ambiguous operation must classify InspectRequired, got {restarts:?}"
+        );
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn online_network_attach_refuses_unqualified_fields_without_side_effects() {
+    let h = harness(None);
+    let vm_id = ONLINE_NIC_VM;
+    online_network_seed(&h);
+    let valid = online_network_attachment("nic-online-a", "net-online", "02:00:00:00:00:24");
+    let legacy_id = NetworkAttachmentRef {
+        attachment_id: format!("{vm_id}-net-online"),
+        ..valid.clone()
+    };
+    let no_mac = NetworkAttachmentRef {
+        mac_address: None,
+        ..valid.clone()
+    };
+    let no_addressing = NetworkAttachmentRef {
+        addressing: None,
+        ..valid.clone()
+    };
+    let non_access = NetworkAttachmentRef {
+        l2: None,
+        ..valid.clone()
+    };
+    for (index, (attachment, expected)) in [
+        (legacy_id, RuntimeFailure::AttachLegacyIdForbidden),
+        (no_mac, RuntimeFailure::AttachOnlineFieldsInvalid),
+        (no_addressing, RuntimeFailure::AttachOnlineFieldsInvalid),
+        (non_access, RuntimeFailure::AttachOnlineFieldsInvalid),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let result = h
+            .runtime
+            .execute(entry(
+                OperationKind::AttachNetwork,
+                vm_id,
+                &format!("op-online-net-invalid-{index}"),
+                envelope(online_network_attach_command(attachment)),
+            ))
+            .await;
+        assert!(
+            matches!(result, Err(ref failure) if *failure == expected),
+            "case {index}: expected {expected:?}, got {result:?}"
+        );
+    }
+    assert!(
+        calls(&h.controller).is_empty(),
+        "invalid online intent must have no side effects"
+    );
+    assert!(h.adapter.add_net_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
 }

@@ -4,8 +4,8 @@ use crate::network_attachment::{
     apply_durable_network_attachment_fields, core_validation_error, decode_correlation,
     encode_correlation, ensure_network_attachment_addressing_unique,
     fill_missing_network_attachment_addressing, load_live_network_attachment_fields,
-    network_attachment_from_proto, nic_row_from_attachment, normalize_optional_string,
-    NetworkAttachmentCorrelation, NETWORK_ATTACHMENT_STOPPED_MESSAGE,
+    network_attachment_from_proto, network_attachment_is_access_mode, nic_row_from_attachment,
+    normalize_optional_string, NetworkAttachmentCorrelation, NETWORK_ATTACHMENT_STOPPED_MESSAGE,
 };
 use crate::node_endpoint::resolve_node_endpoint;
 use async_trait::async_trait;
@@ -23,7 +23,7 @@ use chv_controlplane_store::{
     VmPowerStatePatchInput, VmResourcesPatchInput, VmTeardownOperation, VolumeAttachmentPatchInput,
     VolumeLeaseRepository, VolumePlacementGuard, VolumeResizePatchInput,
     AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_LEGACY, DESIRED_GENERATION_AUTO,
-    VOLUME_COPY_AUTHORITY_PREFIX,
+    ONLINE_NIC_ATTACH_CAPABILITY, VOLUME_COPY_AUTHORITY_PREFIX,
 };
 use chv_controlplane_types::domain::{
     EventSeverity, EventType, Generation, NodeId, NodeState, OperationId, OperationStatus,
@@ -830,6 +830,13 @@ pub struct LifecycleServiceImplementation {
     /// fail-closed admission ordering. Online attach never falls back to
     /// stopped/next-boot staging or legacy `AddDisk`/`add_disk`.
     online_volume_attach_enabled: bool,
+    /// ADR-053 O2c internal/default-off online-nic-attach gate.
+    ///
+    /// Production leaves this `false` and advertises no `online-nic-attach`
+    /// compatibility token. Hermetic tests may enable it to exercise the
+    /// fail-closed admission ordering. Online NIC attach never falls back to
+    /// the stopped B1 seam or legacy `AddNet`/`add_net`.
+    online_nic_attach_enabled: bool,
 }
 
 /// Process-wide serialization for the five synchronous control-plane-only node
@@ -911,6 +918,16 @@ struct CoreResizeReplay {
 
 /// ADR-053 O2b: validated durable replay record for an online `AttachVolume`.
 struct CoreAttachReplay {
+    operation_id: OperationId,
+    idempotency_key: String,
+    status: OperationStatus,
+    dispatch_node_id: NodeId,
+    desired_generation: Generation,
+    error_code: Option<String>,
+}
+
+/// ADR-053 O2c: validated durable replay record for an online `AttachNetwork`.
+struct CoreOnlineNetworkReplay {
     operation_id: OperationId,
     idempotency_key: String,
     status: OperationStatus,
@@ -1201,6 +1218,7 @@ impl LifecycleServiceImplementation {
             migration_network_cidr: None,
             online_volume_resize_enabled: false,
             online_volume_attach_enabled: false,
+            online_nic_attach_enabled: false,
         }
     }
 
@@ -1215,6 +1233,13 @@ impl LifecycleServiceImplementation {
     /// Production constructors leave the gate disabled and advertise no token.
     pub fn with_online_volume_attach_enabled(mut self, enabled: bool) -> Self {
         self.online_volume_attach_enabled = enabled;
+        self
+    }
+
+    /// ADR-053 O2c hermetic-test hook for the default-off online NIC attach gate.
+    /// Production constructors leave the gate disabled and advertise no token.
+    pub fn with_online_nic_attach_enabled(mut self, enabled: bool) -> Self {
+        self.online_nic_attach_enabled = enabled;
         self
     }
 
@@ -2625,6 +2650,600 @@ impl LifecycleServiceImplementation {
         Ok((authority, node_id))
     }
 
+    /// ADR-053 O2c: resolve strict durable authority for an explicit online
+    /// NIC attach. Missing/NULL/legacy/unknown/core-native authority and a
+    /// missing owning-node `online-nic-attach` capability report all fail
+    /// closed before journaling with no stopped or legacy fallback.
+    async fn resolve_online_network_attachment_authority(
+        &self,
+        vm_id: &ResourceId,
+    ) -> Result<NodeId, ControlPlaneServiceError> {
+        let vm_node: Option<Option<String>> = sqlx::query_scalar(
+            r#"
+            SELECT COALESCE(vds.target_node_id, v.node_id)
+            FROM live_vms v
+            LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+            WHERE v.vm_id = ?
+            "#,
+        )
+        .bind(vm_id.as_str())
+        .fetch_optional(self.desired_state_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to resolve placement for vm {vm_id}: {e}"
+            ))
+        })?;
+        let Some(vm_node) = vm_node else {
+            return Err(ControlPlaneServiceError::NotFound(format!(
+                "vm {vm_id} not found; online NIC attach authority cannot be proven"
+            )));
+        };
+        let node_id = vm_node
+            .as_deref()
+            .filter(|node| !node.trim().is_empty())
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "vm {vm_id} has no owning node; online NIC attach authority cannot be proven"
+                ))
+            })
+            .and_then(|node| {
+                NodeId::new(node).map_err(|_| {
+                    ControlPlaneServiceError::FailedPrecondition(format!(
+                        "vm {vm_id} has an invalid owning node id '{node}'"
+                    ))
+                })
+            })?;
+        let mode = self.node_repo.get_authority_mode(&node_id).await?;
+        if mode.as_deref() != Some(AUTHORITY_MODE_CORE_MANAGED) {
+            return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                "online NIC attach on node {node_id} requires explicit 'core-managed' authority \
+                 with no legacy fallback; found {}",
+                match mode.as_deref() {
+                    Some(value) => format!("'{value}'"),
+                    None => "missing/NULL".to_string(),
+                }
+            )));
+        }
+        let advertised = self
+            .node_repo
+            .has_feature_capability(&node_id, ONLINE_NIC_ATTACH_CAPABILITY)
+            .await?;
+        if !advertised {
+            return Err(ControlPlaneServiceError::ClusterApi {
+                status: 501,
+                code: "FEATURE_UNAVAILABLE".to_string(),
+                message: format!(
+                    "online-nic-attach capability is not durably advertised by owning node \
+                     {node_id}; refusing online NIC attach before journaling"
+                ),
+            });
+        }
+        Ok(node_id)
+    }
+
+    /// ADR-053 O2c: validate explicit online attachment identity, MAC and
+    /// IPv4 addressing before any durable mutation. The attachment id must be
+    /// explicit and must not be derived from VM/network identity.
+    fn validate_online_network_attachment_explicit(
+        vm_id: &ResourceId,
+        attachment: &NetworkAttachmentRef,
+    ) -> Result<(), ControlPlaneServiceError> {
+        let legacy_id = format!("{}-{}", vm_id.as_str(), attachment.network_ref);
+        if attachment.attachment_id == attachment.network_ref
+            || attachment.attachment_id == legacy_id
+            || attachment.attachment_id == vm_id.as_str()
+        {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "online NIC attach requires an explicit attachment_id not derived from \
+                 vm/network identity"
+                    .into(),
+            ));
+        }
+        if attachment.mac_address.is_none() {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "online NIC attach requires an explicit canonical MAC address".into(),
+            ));
+        }
+        let Some(addressing) = attachment.addressing.as_ref() else {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "online NIC attach requires explicit IPv4 addressing".into(),
+            ));
+        };
+        if addressing.cidr.trim().is_empty() || addressing.gateway.trim().is_empty() {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "online NIC attach requires complete explicit IPv4 addressing \
+                 (ip_address, cidr, gateway)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// ADR-053 O2c: overlay the durable live network's L2/firewall identity
+    /// and require the resulting network attachment to be access-mode.
+    async fn overlay_online_network_attachment(
+        &self,
+        vm_id: &ResourceId,
+        mut attachment: NetworkAttachmentRef,
+    ) -> Result<NetworkAttachmentRef, ControlPlaneServiceError> {
+        Self::validate_online_network_attachment_explicit(vm_id, &attachment)?;
+        let fields = load_live_network_attachment_fields(
+            self.desired_state_repo.pool(),
+            &attachment.network_ref,
+        )
+        .await?;
+        apply_durable_network_attachment_fields(&mut attachment, &fields)?;
+        if !network_attachment_is_access_mode(&attachment) {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "online NIC attach only qualifies access-mode network attachments".into(),
+            ));
+        }
+        Ok(attachment)
+    }
+
+    /// ADR-053 O2c: canonical online-NIC-attach idempotency discriminator.
+    /// Offline stopped network operations keep their historical discriminator
+    /// bytes untouched; online intent binds online classification, authority,
+    /// owning node, VM binding, and exact attachment identity.
+    fn online_network_attach_discriminator(
+        vm_id: &ResourceId,
+        node_id: &NodeId,
+        attachment: &NetworkAttachmentRef,
+    ) -> String {
+        format!(
+            "attachment_id={}:network={};online=true;online-authority={}:online-node={node_id};vm={vm_id}",
+            attachment.attachment_id, attachment.network_ref, AUTHORITY_MODE_CORE_MANAGED
+        )
+    }
+
+    /// ADR-053 O2c: durable online NIC attach admission fences before any
+    /// journal or desired-state write: unique attachment id, no duplicate
+    /// MAC/IP addressing, no active VM operation, and strictly desired+
+    /// observed Running VM state.
+    async fn validate_online_network_attach_qualification(
+        &self,
+        vm_id: &ResourceId,
+        attachment: &NetworkAttachmentRef,
+    ) -> Result<(), ControlPlaneServiceError> {
+        let owner: Option<String> =
+            sqlx::query_scalar("SELECT vm_id FROM vm_nic_desired_state WHERE nic_id = ?")
+                .bind(&attachment.attachment_id)
+                .fetch_optional(self.desired_state_repo.pool())
+                .await
+                .map_err(|e| {
+                    ControlPlaneServiceError::Internal(format!(
+                        "failed to check durable network attachment ownership for {}: {e}",
+                        attachment.attachment_id
+                    ))
+                })?;
+        if let Some(owner) = owner {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "network attachment '{}' already exists on vm {}; online NIC attach requires a \
+                 new exact attachment identity or an idempotent replay",
+                attachment.attachment_id, owner
+            )));
+        }
+        let siblings = self.desired_state_repo.list_vm_nics(vm_id).await?;
+        ensure_network_attachment_addressing_unique(attachment, &siblings)?;
+        let active_op: Option<(String, String)> = sqlx::query_as(
+            "SELECT operation_id, operation_type FROM operations \
+             WHERE resource_kind = 'vm' AND resource_id = ? \
+               AND status NOT IN ('Succeeded', 'Failed', 'Rejected', 'Cancelled', 'Stale', \
+                                  'Conflict') \
+             ORDER BY requested_at ASC, operation_id ASC LIMIT 1",
+        )
+        .bind(vm_id.as_str())
+        .fetch_optional(self.desired_state_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to read active operations for vm {vm_id}: {e}"
+            ))
+        })?;
+        if let Some((operation_id, operation_type)) = active_op {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "vm {vm_id} already has an active {operation_type} operation {operation_id}; \
+                 refusing online NIC attach conflict"
+            )));
+        }
+        let (present, desired_power_state, observed_power_state) =
+            load_resize_attached_vm_state(self.desired_state_repo.pool(), vm_id.as_str())
+                .await
+                .map_err(|e| {
+                    ControlPlaneServiceError::Internal(format!(
+                        "failed to read power state for online NIC attach vm {vm_id}: {e}"
+                    ))
+                })?;
+        if let Err(refusal) = check_resize_online_vm_state(
+            present,
+            desired_power_state.as_deref(),
+            observed_power_state.as_deref(),
+        ) {
+            return Err(match refusal {
+                ResizeOnlineVmRefusal::NotFound => ControlPlaneServiceError::NotFound(format!(
+                    "vm {vm_id} was not found or has been deleted; online NIC attach requires a \
+                     live VM proven Running"
+                )),
+                ResizeOnlineVmRefusal::Unobserved => {
+                    ControlPlaneServiceError::FailedPrecondition(format!(
+                        "vm {vm_id} is unobserved; online NIC attach requires explicit desired \
+                         and observed power state Running"
+                    ))
+                }
+                ResizeOnlineVmRefusal::NotRunning {
+                    desired_power_state,
+                    observed_power_state,
+                } => ControlPlaneServiceError::FailedPrecondition(format!(
+                    "vm {vm_id} must be Running in both desired and observed state for online \
+                     NIC attach (desired_power_state={desired_power_state:?}, \
+                     observed_power_state={observed_power_state:?})"
+                )),
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_online_network_replay_correlation(
+        recorded: &NetworkAttachmentCorrelation,
+        vm_id: &ResourceId,
+        node_id: &NodeId,
+        attachment: &NetworkAttachmentRef,
+        expected: &chv_controlplane_store::VmNicDesiredStateRow,
+    ) -> Result<(), ControlPlaneServiceError> {
+        if !recorded.online
+            || recorded.online_authority.as_deref() != Some(AUTHORITY_MODE_CORE_MANAGED)
+            || recorded.online_node_id.as_deref() != Some(node_id.as_str())
+        {
+            return Err(ControlPlaneServiceError::Conflict(
+                "recorded online NIC attach correlation does not bind this Core-managed owning \
+                 node"
+                    .into(),
+            ));
+        }
+        if recorded.revert.vm_id != vm_id.as_str()
+            || recorded.attachment_id != attachment.attachment_id
+            || recorded.attachment.as_ref() != Some(attachment)
+            || recorded.revert.expected.as_ref() != Some(expected)
+        {
+            return Err(ControlPlaneServiceError::Conflict(
+                "operation already exists with a different online network attachment request"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_core_online_network_replay(
+        &self,
+        record: chv_controlplane_store::NetworkAttachmentReplayRecord,
+        meta: &proto::RequestMeta,
+        vm_id: &ResourceId,
+        node_id: &NodeId,
+        attachment: &NetworkAttachmentRef,
+        expected: &chv_controlplane_store::VmNicDesiredStateRow,
+    ) -> Result<CoreOnlineNetworkReplay, ControlPlaneServiceError> {
+        if record.operation_type != "AttachNetwork" || record.resource_id.as_ref() != Some(vm_id) {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} already exists for {} on resource {}, not this AttachNetwork on \
+                 vm {vm_id}",
+                record.operation_id,
+                record.operation_type,
+                record
+                    .resource_id
+                    .as_ref()
+                    .map(ResourceId::as_str)
+                    .unwrap_or("<none>")
+            )));
+        }
+        let recorded_correlation = record.correlation_id.as_deref().ok_or_else(|| {
+            ControlPlaneServiceError::Conflict(format!(
+                "operation {} has no recorded network attachment correlation; it cannot be \
+                 replayed as an online NIC attach",
+                record.operation_id
+            ))
+        })?;
+        let recorded = decode_correlation(Some(recorded_correlation)).map_err(|error| {
+            ControlPlaneServiceError::Conflict(format!(
+                "operation {} has a malformed network attachment correlation payload: {error}",
+                record.operation_id
+            ))
+        })?;
+        Self::validate_online_network_replay_correlation(
+            &recorded, vm_id, node_id, attachment, expected,
+        )
+        .map_err(|error| match error {
+            ControlPlaneServiceError::Conflict(message) => ControlPlaneServiceError::Conflict(
+                format!("operation {}: {message}", record.operation_id),
+            ),
+            other => other,
+        })?;
+        let recorded_desired = record
+            .desired_generation
+            .filter(|generation| generation.get() > 0)
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "online NIC attach operation {} has no positive durable desired_generation; \
+                     replay authority cannot be proven",
+                    record.operation_id
+                ))
+            })?;
+        if meta.desired_state_version != DESIRED_GENERATION_AUTO {
+            let requested_desired = Self::desired_generation_from_meta(meta)?;
+            if requested_desired != recorded_desired {
+                return Err(ControlPlaneServiceError::Conflict(format!(
+                    "operation {} was journaled with desired_generation {}, not {}; a replay \
+                     must repeat the original dispatch generation",
+                    record.operation_id, recorded_desired, requested_desired
+                )));
+            }
+        }
+        let dispatch_node = record
+            .dispatch_node_id
+            .as_deref()
+            .filter(|node| !node.trim().is_empty())
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "online NIC attach operation {} has no durable dispatch node; replay \
+                     authority cannot be proven",
+                    record.operation_id
+                ))
+            })
+            .and_then(|node| {
+                NodeId::new(node).map_err(|_| {
+                    ControlPlaneServiceError::FailedPrecondition(format!(
+                        "online NIC attach operation {} has an invalid durable dispatch node id \
+                         '{node}'",
+                        record.operation_id
+                    ))
+                })
+            })?;
+        if &dispatch_node != node_id {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "online NIC attach operation {} was dispatched to node {dispatch_node}, not \
+                 owning node {node_id}; refusing a changed replay",
+                record.operation_id
+            )));
+        }
+        Ok(CoreOnlineNetworkReplay {
+            operation_id: record.operation_id,
+            idempotency_key: record.idempotency_key,
+            status: record.status,
+            dispatch_node_id: dispatch_node,
+            desired_generation: recorded_desired,
+            error_code: record.error_code,
+        })
+    }
+
+    async fn lookup_core_online_network_attach_replay(
+        &self,
+        meta: &proto::RequestMeta,
+        vm_id: &ResourceId,
+        node_id: &NodeId,
+        attachment: &NetworkAttachmentRef,
+        expected: &chv_controlplane_store::VmNicDesiredStateRow,
+    ) -> Result<Option<CoreOnlineNetworkReplay>, ControlPlaneServiceError> {
+        let record = if !meta.operation_id.trim().is_empty() {
+            let key = format!("request:{}", meta.operation_id.trim());
+            self.operation_repo
+                .find_network_attachment_replay_by_key(&key)
+                .await?
+        } else if meta.desired_state_version == DESIRED_GENERATION_AUTO {
+            let mut matches = self
+                .operation_repo
+                .find_online_network_attachment_replays(
+                    vm_id,
+                    &attachment.attachment_id,
+                    AUTHORITY_MODE_CORE_MANAGED,
+                    node_id.as_str(),
+                )
+                .await?;
+            if matches.len() > 1 {
+                return Err(ControlPlaneServiceError::Conflict(format!(
+                    "multiple online AttachNetwork operations for vm {vm_id} attachment '{}' \
+                     were journaled; refusing an ambiguous replay",
+                    attachment.attachment_id
+                )));
+            }
+            matches.pop()
+        } else {
+            let dispatch_generation = Self::desired_generation_from_meta(meta)?;
+            let discriminator =
+                Self::online_network_attach_discriminator(vm_id, node_id, attachment);
+            let key = format!(
+                "AttachNetwork:{}:{}:{}:{}",
+                node_id, vm_id, dispatch_generation, discriminator
+            );
+            self.operation_repo
+                .find_network_attachment_replay_by_key(&key)
+                .await?
+        };
+        record
+            .map(|record| {
+                self.validate_core_online_network_replay(
+                    record, meta, vm_id, node_id, attachment, expected,
+                )
+            })
+            .transpose()
+    }
+
+    async fn ensure_online_network_operation_replay_matches(
+        &self,
+        operation_id: &OperationId,
+        vm_id: &ResourceId,
+        correlation: &NetworkAttachmentCorrelation,
+    ) -> Result<(), ControlPlaneServiceError> {
+        let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT operation_type, resource_id, correlation_id \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(operation_id.as_str())
+        .fetch_optional(self.operation_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to read replayed AttachNetwork operation {operation_id}: {e}"
+            ))
+        })?;
+        let Some((recorded_type, recorded_resource, recorded_correlation)) = row else {
+            return Err(ControlPlaneServiceError::Internal(format!(
+                "replayed AttachNetwork operation {operation_id} disappeared from the journal"
+            )));
+        };
+        if recorded_type != "AttachNetwork" || recorded_resource.as_deref() != Some(vm_id.as_str())
+        {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {operation_id} already exists for {recorded_type} on resource {}, \
+                 not this AttachNetwork on resource {vm_id}",
+                recorded_resource.as_deref().unwrap_or("<none>")
+            )));
+        }
+        let recorded = decode_correlation(recorded_correlation.as_deref()).map_err(|error| {
+            ControlPlaneServiceError::Conflict(format!(
+                "operation {operation_id} has no valid online network attachment correlation \
+                 payload: {error}"
+            ))
+        })?;
+        let attachment = correlation.attachment.as_ref().ok_or_else(|| {
+            ControlPlaneServiceError::Internal(
+                "online network attachment correlation has no attachment".into(),
+            )
+        })?;
+        let expected = correlation.revert.expected.as_ref().ok_or_else(|| {
+            ControlPlaneServiceError::Internal(
+                "online network attachment correlation has no expected row".into(),
+            )
+        })?;
+        let node_id = correlation
+            .online_node_id
+            .as_deref()
+            .and_then(|node| NodeId::new(node).ok())
+            .ok_or_else(|| {
+                ControlPlaneServiceError::Internal(
+                    "online network attachment correlation has no valid node id".into(),
+                )
+            })?;
+        Self::validate_online_network_replay_correlation(
+            &recorded, vm_id, &node_id, attachment, expected,
+        )
+    }
+
+    /// ADR-053 O2c: explicit online NIC attach admission. Validates explicit
+    /// request fields first, enforces the default-false gate and exact
+    /// durable authority/capability, resolves an exact replay before state
+    /// qualification, and journals/dispatches only the distinct online path.
+    async fn attach_network_online(
+        &self,
+        meta: &proto::RequestMeta,
+        vm_id: &ResourceId,
+        proto_attachment: Option<proto::NetworkAttachmentSpec>,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+        let proto_attachment = proto_attachment.ok_or_else(|| {
+            ControlPlaneServiceError::InvalidArgument("missing attachment".into())
+        })?;
+        let attachment = network_attachment_from_proto(proto_attachment)?;
+        Self::validate_online_network_attachment_explicit(vm_id, &attachment)?;
+        if !self.online_nic_attach_enabled {
+            return Err(ControlPlaneServiceError::ClusterApi {
+                status: 501,
+                code: "FEATURE_UNAVAILABLE".to_string(),
+                message: "online-nic-attach capability is disabled and not advertised on this \
+                          control plane; refusing online NIC attach before journaling"
+                    .to_string(),
+            });
+        }
+        let vm_node_id = self
+            .resolve_online_network_attachment_authority(vm_id)
+            .await?;
+        self.require_node_admits_operation("AttachNetwork", &vm_node_id)
+            .await?;
+        if meta.desired_state_version != DESIRED_GENERATION_AUTO {
+            Self::desired_generation_from_meta(meta)?;
+        }
+        let attachment = self
+            .overlay_online_network_attachment(vm_id, attachment)
+            .await?;
+        let expected = nic_row_from_attachment(vm_id.as_str(), &attachment);
+        let mut replay_key = None;
+        let mut replay_generation = None;
+        let mut replay_dispatch_node = None;
+        if let Some(replay) = self
+            .lookup_core_online_network_attach_replay(
+                meta,
+                vm_id,
+                &vm_node_id,
+                &attachment,
+                &expected,
+            )
+            .await?
+        {
+            match replay.status {
+                OperationStatus::Succeeded => {
+                    return Ok(Self::ok_ack(
+                        &replay.operation_id,
+                        "attach network accepted",
+                    ));
+                }
+                OperationStatus::Failed if replay.error_code.as_deref() == Some("NODE_REMOVED") => {
+                    return Err(Self::node_removed_during_admission());
+                }
+                OperationStatus::Pending
+                | OperationStatus::Accepted
+                | OperationStatus::Running
+                | OperationStatus::RetryPending
+                | OperationStatus::AwaitingOperatorInput
+                | OperationStatus::Failed => {
+                    replay_key = Some(replay.idempotency_key.clone());
+                    replay_generation = Some(replay.desired_generation);
+                    replay_dispatch_node = Some(replay.dispatch_node_id.to_string());
+                }
+                status => {
+                    return Err(ControlPlaneServiceError::Conflict(format!(
+                        "operation {} is already terminal with status {}; a new online NIC \
+                         attach requires a new operation id and observation",
+                        replay.operation_id,
+                        status.as_str()
+                    )));
+                }
+            }
+        }
+        if replay_key.is_none() {
+            self.validate_online_network_attach_qualification(vm_id, &attachment)
+                .await?;
+        }
+        let existing = self
+            .desired_state_repo
+            .get_vm_nic(vm_id, &attachment.attachment_id)
+            .await?;
+        let revert = NetworkAttachmentRevert {
+            vm_id: vm_id.as_str().to_string(),
+            nic_id: attachment.attachment_id.clone(),
+            prior: existing,
+            expected: Some(expected),
+        };
+        let correlation = NetworkAttachmentCorrelation {
+            attachment_id: attachment.attachment_id.clone(),
+            attachment: Some(attachment),
+            revert,
+            online: true,
+            online_authority: Some(AUTHORITY_MODE_CORE_MANAGED.to_string()),
+            online_node_id: Some(vm_node_id.as_str().to_string()),
+        };
+        self.accept_core_online_network_attach(
+            vm_node_id,
+            vm_id,
+            meta,
+            &correlation,
+            audit,
+            replay_key,
+            replay_generation,
+            replay_dispatch_node,
+        )
+        .await
+    }
+
     /// B1 (#1201): strict stopped-VM admission. Both durable desired state
     /// and a durable observation must exist and prove the VM quiescent.
     /// Admission follows the shared BFF power-state precedence: authority
@@ -2787,6 +3406,9 @@ impl LifecycleServiceImplementation {
             attachment_id: attachment.attachment_id.clone(),
             attachment: Some(attachment),
             revert,
+            online: false,
+            online_authority: None,
+            online_node_id: None,
         })
     }
 
@@ -2815,6 +3437,9 @@ impl LifecycleServiceImplementation {
             attachment_id,
             attachment: None,
             revert,
+            online: false,
+            online_authority: None,
+            online_node_id: None,
         })
     }
 
@@ -2900,6 +3525,9 @@ impl LifecycleServiceImplementation {
             attachment_id,
             attachment: Some(attachment),
             revert,
+            online: false,
+            online_authority: None,
+            online_node_id: None,
         })
     }
 
@@ -2940,8 +3568,27 @@ impl LifecycleServiceImplementation {
                  {error}"
             ))
         })?;
+        // ADR-053 O2c: an offline/stopped replay must bind the complete
+        // correlation classification. Otherwise an online-journaled attach
+        // could be replayed as an offline mutation (or vice versa), allowing a
+        // stopped mutation seam to target a row/authority it was not admitted
+        // for. Compare the stable revert binding (vm/nic/expected), not
+        // `prior`, because offline replays legitimately recompute `prior`
+        // from the current desired row as that state evolves.
+        if recorded.online != correlation.online
+            || recorded.online_authority != correlation.online_authority
+            || recorded.online_node_id != correlation.online_node_id
+        {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {operation_id} already exists with a different online network attachment \
+                 classification"
+            )));
+        }
         if recorded.attachment_id != correlation.attachment_id
             || recorded.attachment != correlation.attachment
+            || recorded.revert.vm_id != correlation.revert.vm_id
+            || recorded.revert.nic_id != correlation.revert.nic_id
+            || recorded.revert.expected != correlation.revert.expected
         {
             return Err(ControlPlaneServiceError::Conflict(format!(
                 "operation {operation_id} already exists with a different network attachment request"
@@ -3062,6 +3709,107 @@ impl LifecycleServiceImplementation {
         })
         .await?;
         Ok(Self::ok_ack(&operation_id, success_summary))
+    }
+
+    /// ADR-053 O2c: accept an explicit online NIC attach. The correlation
+    /// envelope binds online classification, Core-managed authority, owning
+    /// dispatch node, attachment identity, and VM/network/expected-row
+    /// binding. Replays validate the exact recorded online correlation and
+    /// never rewrite terminal state or duplicate the live operation.
+    #[allow(clippy::too_many_arguments)]
+    async fn accept_core_online_network_attach(
+        &self,
+        vm_node_id: NodeId,
+        vm_id: &ResourceId,
+        meta: &proto::RequestMeta,
+        correlation: &NetworkAttachmentCorrelation,
+        audit: Option<&AdoptedAudit<'_>>,
+        replay_key: Option<String>,
+        replay_generation: Option<Generation>,
+        replay_dispatch_node: Option<String>,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+        let correlation_json = encode_correlation(correlation)?;
+        let attachment = correlation.attachment.as_ref().ok_or_else(|| {
+            ControlPlaneServiceError::Internal(
+                "online network attachment correlation has no attachment".into(),
+            )
+        })?;
+        let discriminator =
+            Self::online_network_attach_discriminator(vm_id, &vm_node_id, attachment);
+        let dispatch_node_id = replay_dispatch_node
+            .as_deref()
+            .unwrap_or(vm_node_id.as_str());
+        let (operation_id, _, operation_created) = self
+            .create_operation_and_emit_with_correlation_and_dispatch(
+                "AttachNetwork",
+                vm_node_id.clone(),
+                ResourceKind::Vm,
+                Some(vm_id.clone()),
+                meta,
+                Some(discriminator),
+                Some(correlation_json),
+                Some(dispatch_node_id),
+                None,
+                None,
+                replay_key,
+                replay_generation,
+                None,
+            )
+            .await?;
+        if !operation_created {
+            self.ensure_online_network_operation_replay_matches(&operation_id, vm_id, correlation)
+                .await?;
+            let outcome = self
+                .operation_repo
+                .operation_outcome_details(&operation_id)
+                .await?;
+            let Some((status, error_code, error_message)) = outcome else {
+                return Err(ControlPlaneServiceError::Internal(format!(
+                    "replayed AttachNetwork operation {operation_id} disappeared from the journal"
+                )));
+            };
+            if status == "Failed" && error_code.as_deref() == Some("NODE_REMOVED") {
+                return Err(Self::node_removed_during_admission());
+            }
+            if status != "Pending" {
+                if matches!(
+                    status.as_str(),
+                    "Succeeded" | "Accepted" | "Running" | "RetryPending" | "AwaitingOperatorInput"
+                ) {
+                    return Ok(Self::ok_ack(&operation_id, "attach network accepted"));
+                }
+                return Ok(Self::recorded_terminal_failure_ack(
+                    &operation_id,
+                    "AttachNetwork",
+                    &status,
+                    error_code.as_deref(),
+                    error_message.as_deref(),
+                ));
+            }
+        }
+        let expected = correlation.revert.expected.clone();
+        let attachment_id = correlation.attachment_id.clone();
+        let vm_id_for_persist = vm_id.clone();
+        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
+            match expected.as_ref() {
+                Some(row) => {
+                    self.desired_state_repo
+                        .upsert_vm_nic(row, audit.map(AdoptedAudit::insert))
+                        .await
+                }
+                None => self
+                    .desired_state_repo
+                    .delete_vm_nic(
+                        &vm_id_for_persist,
+                        &attachment_id,
+                        audit.map(AdoptedAudit::insert),
+                    )
+                    .await
+                    .map(|_| ()),
+            }
+        })
+        .await?;
+        Ok(Self::ok_ack(&operation_id, "attach network accepted"))
     }
 
     /// Row 4: refuse to let an operation accepted under Core authority fall
@@ -10882,6 +11630,11 @@ impl LifecycleService for LifecycleServiceImplementation {
         let meta = self.meta_from_request(request.meta)?;
         let _request_node = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
+        if request.online {
+            return self
+                .attach_network_online(&meta, &vm_id, request.attachment, audit)
+                .await;
+        }
         let (authority, vm_node_id) = self.resolve_network_attachment_authority(&vm_id).await?;
         if !matches!(authority, NetworkAttachmentAuthority::CoreManaged) {
             return Err(ControlPlaneServiceError::Unsupported(

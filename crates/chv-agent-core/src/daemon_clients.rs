@@ -2341,6 +2341,34 @@ impl NwdClient {
         vm_mac: &str,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        self.detach_vm_nic_with_tap_policy(nic_id, vm_id, network_id, vm_mac, false, operation_id)
+            .await
+    }
+
+    /// Roll back a just-attached port while preserving a reused tap. See
+    /// `DetachVmNicRequest.preserve_tap`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn detach_vm_nic_preserving_tap(
+        &mut self,
+        nic_id: &str,
+        vm_id: &str,
+        network_id: &str,
+        vm_mac: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        self.detach_vm_nic_with_tap_policy(nic_id, vm_id, network_id, vm_mac, true, operation_id)
+            .await
+    }
+
+    async fn detach_vm_nic_with_tap_policy(
+        &mut self,
+        nic_id: &str,
+        vm_id: &str,
+        network_id: &str,
+        vm_mac: &str,
+        preserve_tap: bool,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
         let req = DetachVmNicRequest {
             meta: Some(chv_nwd_api::chv_nwd_api::Meta {
                 operation_id: operation_id.unwrap_or("").to_string(),
@@ -2353,16 +2381,28 @@ impl NwdClient {
             vm_id: vm_id.to_string(),
             network_id: network_id.to_string(),
             vm_mac: vm_mac.to_string(),
+            preserve_tap,
         };
         let span = tracing::info_span!("detach_vm_nic", operation_id = operation_id.unwrap_or(""));
-        self.inner
+        let result = self
+            .inner
             .detach_vm_nic(with_operation_id(req, operation_id))
             .instrument(span)
             .await
             .map_err(|e| ChvError::NetworkUnavailable {
                 resource: "nwd".to_string(),
                 reason: e.to_string(),
-            })?;
+            })?
+            .into_inner();
+        if !result.status.eq_ignore_ascii_case("ok") && !result.status.is_empty() {
+            return Err(ChvError::NetworkUnavailable {
+                resource: "nwd".to_string(),
+                reason: format!(
+                    "detach_vm_nic failed: {} ({})",
+                    result.human_summary, result.error_code
+                ),
+            });
+        }
         Ok(())
     }
 
@@ -3556,6 +3596,11 @@ mod tests {
         /// instead of gRPC-unimplemented. Pins that the agent client inspects
         /// `status` instead of treating any RPC response as success.
         refuse_scope: bool,
+        /// When true, `detach_vm_nic` answers an in-band typed refusal (the
+        /// shape nwd returns when preserved-tap rollback evidence is missing)
+        /// so callers must surface the failure instead of treating RPC OK as
+        /// success.
+        refuse_detach: bool,
     }
     #[tonic::async_trait]
     impl NetworkService for MockNwd {
@@ -3598,6 +3643,15 @@ mod tests {
             req: Request<chv_nwd_api::chv_nwd_api::DetachVmNicRequest>,
         ) -> Result<Response<chv_nwd_api::chv_nwd_api::Result>, Status> {
             self.detach_calls.lock().unwrap().push(req.into_inner());
+            if self.refuse_detach {
+                return Ok(Response::new(chv_nwd_api::chv_nwd_api::Result {
+                    status: "error".to_string(),
+                    error_code: "FAILED_PRECONDITION".to_string(),
+                    human_summary:
+                        "NETWORK_ATTACHMENT_ROLLBACK_UNAVAILABLE: no retained transactional attach outcome"
+                            .to_string(),
+                }));
+            }
             Ok(Response::new(chv_nwd_api::chv_nwd_api::Result {
                 status: "ok".to_string(),
                 error_code: "".to_string(),
@@ -4363,6 +4417,66 @@ mod tests {
         assert_eq!(
             calls[0].vm_mac, "02:00:00:00:00:09",
             "the guest MAC must be threaded so nwd can release the DHCP reservation"
+        );
+    }
+
+    #[tokio::test]
+    async fn nwd_detach_vm_nic_preserving_tap_in_band_refusal_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("nwd.sock");
+
+        let nwd = MockNwd {
+            refuse_detach: true,
+            ..Default::default()
+        };
+        let captured = nwd.detach_calls.clone();
+        let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    chv_nwd_api::chv_nwd_api::network_service_server::NetworkServiceServer::new(
+                        nwd,
+                    ),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                .await
+                .ok();
+        });
+
+        let mut client = NwdClient::connect(&socket).await.unwrap();
+        let error = client
+            .detach_vm_nic_preserving_tap(
+                "nic-1",
+                "vm-1",
+                "net-1",
+                "02:00:00:00:00:09",
+                Some("op-preserve-refusal"),
+            )
+            .await
+            .expect_err("nwd in-band refusal must not be treated as OK");
+        match error {
+            ChvError::NetworkUnavailable { resource, reason } => {
+                assert_eq!(resource, "nwd");
+                assert!(
+                    reason.contains("detach_vm_nic failed"),
+                    "refusal must retain nwd failure context: {reason}"
+                );
+                assert!(
+                    reason.contains("NETWORK_ATTACHMENT_ROLLBACK_UNAVAILABLE"),
+                    "refusal must retain the typed rollback-evidence code: {reason}"
+                );
+                assert!(
+                    reason.contains("FAILED_PRECONDITION"),
+                    "refusal must retain the nwd error code: {reason}"
+                );
+            }
+            other => panic!("expected NetworkUnavailable, got {other:?}"),
+        }
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(
+            calls[0].preserve_tap,
+            "preserving-tap rollback must set DetachVmNicRequest.preserve_tap"
         );
     }
 

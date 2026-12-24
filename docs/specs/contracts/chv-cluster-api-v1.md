@@ -231,24 +231,25 @@ into the freed id. `confirm` records the operator's consent; it is not proof
 that no copy is in flight. The operator must stop or remove any replayable
 operation and make the node quiescent before reclaiming.
 
-### 3.5.4 Online disk and NIC operations (ADR-053; O2a volume resize and O2b disk attach default-off, live NIC design-only)
+### 3.5.4 Online disk and NIC operations (ADR-053; O2a volume resize, O2b disk attach, and O2c live NIC attach default-off)
 
 [ADR-053](../adr/053-online-volume-and-network-attachment.md) defines the
 contract for three running-VM operations without shutdown or restart: growing
 an attached volume, attaching an additional disk, and attaching a new network
-device. O2a implements the online volume-resize carrier/stord/runtime path and
-O2b implements the online disk-attach carrier/stord/runtime path, each behind a
+device. O2a implements the online volume-resize carrier/stord/runtime path,
+O2b implements the online disk-attach carrier/stord/runtime path, and O2c
+implements live NIC attach on a distinct Core/runtime path, each behind a
 default-false internal gate. The agent does not advertise the
-`online-volume-resize` or `online-volume-attach` tokens; CP/BFF admission
-requires exact `core-managed` authority and the owning node's exact durable
-`ServiceVersions.feature_capabilities` report (reusing additive CP migration
-`0107_node_feature_capabilities.sql`; absent/empty/stale/malformed reports and
-legacy/NULL/unknown/`core-native` authority fail closed
-`FEATURE_UNAVAILABLE`/typed validation before journaling, and dispatch rechecks
-withdrawal), no new native API route, no UI/CLI control, and no live-KVM
-qualification; default online requests are refused and current stopped/offline
-behavior and canonical requests/digests are unchanged. Live NIC attach remains
-design-only.
+`online-volume-resize`, `online-volume-attach`, or `online-nic-attach` tokens;
+CP/BFF admission requires exact `core-managed` authority and the owning node's
+exact durable `ServiceVersions.feature_capabilities` report (reusing additive
+CP migration `0107_node_feature_capabilities.sql`; no new Core/CP migration;
+absent/empty/stale/malformed reports and legacy/NULL/unknown/`core-native`
+authority fail closed `FEATURE_UNAVAILABLE`/typed validation before journaling,
+and dispatch rechecks withdrawal), no new native API route, no UI/CLI control,
+no live-KVM or guest-network qualification, and no token advertisement; default
+online requests are refused and current stopped/offline behavior and canonical
+requests/digests are unchanged.
 
 Target admission and response rules:
 
@@ -260,14 +261,20 @@ Target admission and response rules:
   bytes and behavior, and malformed/partial/unknown online fields fail closed.
   The CP/BFF refuses an online request before journaling when the node lacks
   the corresponding token (`online-volume-resize`, `online-volume-attach`,
-  `online-nic-attach`; for O2a/O2b this means the owning node's exact durable
-  capability report, absent/empty/stale/malformed failing closed) or when
-  authority is legacy/NULL/unknown/`core-native`, or when the target is not
-  strictly `Running`, or when durable attachment/ownership/class/format/
+  `online-nic-attach`; for O2a/O2b/O2c this means the owning node's exact
+  durable capability report, absent/empty/stale/malformed failing closed) or
+  when authority is legacy/NULL/unknown/`core-native`, or when the target is
+  not strictly `Running`, or when durable attachment/ownership/class/format/
   generation evidence is missing or contradictory. Online disk attach also
   requires local raw `data`, clean detached ownership, no active lease/copy/
   migration conflict, and a safe exact `attachment_id` never derived from
-  `volume_id`.
+  `volume_id`. Online NIC attach also requires an access-mode network, explicit
+  safe `attachment_id` distinct from the network ref, derived
+  `<vm_id>-<network_ref>` id, and VM id, canonical MAC, complete explicit IPv4
+  addressing (`ip_address`, `cidr`, `gateway`), and no missing/duplicate/
+  conflicting attachment; BFF strict online ingress refuses malformed/partial/
+  unknown/derived/synthesized fields and online detach/replace before mutation,
+  while absent/default `online=false` preserves offline B1 behavior.
 - **No shutdown or fallback.** An accepted online operation is a Core-journaled
   operation with VM/volume locks and must not stop, restart, recreate, or
   legacy-downgrade the VM. Online disk attach must prove observed VMM device
@@ -285,9 +292,20 @@ Target admission and response rules:
   host evidence alone.
 - **Network scope.** Live NIC scope is add/attach only. Existing
   `DetachNetwork`/`ReplaceNetworkAttachment` remain stopped-only until a
-  separate design and qualification. Old agents/CP peers that ignore online
+  separate design and qualification and refuse live/online requests. O2c's
+  distinct runtime path keeps nwd transactional port/tap/DHCP attach, then
+  calls `add_net` for the exact NIC id/tap/MAC on the reachable Running VMM,
+  requires observed device presence, and atomically upserts `vm-config.json`
+  with metadata sidecar/seed convergence and durable step evidence. Proven
+  pre-device failure rolls back only newly created port/tap/DHCP state with
+  typed `NetworkAttachmentRollbackFailed` propagation; proven `add-net`
+  not-applied rolls back the new port while preserving reused-tap ownership;
+  ambiguous/lost-reply preserves the port/device and enters `InspectRequired`;
+  post-device/config-write failure preserves the live NIC/port for idempotent
+  config convergence; no duplicate `add_net` retry, no stop/restart, and no
+  legacy `AddNet`/`add_net` fallback. Old agents/CP peers that ignore online
   intent fail closed on existing stopped/active-session checks; they never
-  silently degrade.
+  silently degrade. Host device/port exposure is not guest-networking proof.
 
 ### 3.6 Placement
 

@@ -352,6 +352,143 @@ async fn network_ipam_addressing(
     })
 }
 
+/// ADR-053 O2c: parse the additive `online` marker strictly. Absent defaults
+/// to false and keeps stopped B1 ingress byte-for-byte; any non-boolean value
+/// fails closed before any journal or host side effect.
+fn parse_nic_online_flag(payload: &Value, action: &str) -> Result<bool, BffError> {
+    match payload.get("online") {
+        None => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(BffError::BadRequest(format!(
+            "online must be a boolean for network {action}"
+        ))),
+    }
+}
+
+struct ExplicitOnlineNicAttachment {
+    attachment_id: String,
+    mac_address: String,
+    addressing: cellhv_core_types::NicAddressing,
+}
+
+/// ADR-053 O2c strict ingress for an explicit online NIC attach.
+///
+/// Online intent never derives/synthesizes an attachment id, default MAC, or
+/// IPAM addressing: all three must be supplied explicitly as valid canonical
+/// values and the attachment id must not be derived from the VM/network
+/// identity. Unknown or malformed fields fail closed before the mutation
+/// service, journal, or audit side effects.
+fn parse_explicit_online_nic_attachment(
+    payload: &Value,
+    vm_id: &str,
+    network_id: &str,
+) -> Result<ExplicitOnlineNicAttachment, BffError> {
+    let object = payload.as_object().ok_or_else(|| {
+        BffError::BadRequest("network attach payload must be a JSON object".into())
+    })?;
+    const ALLOWED: &[&str] = &[
+        "vm_id",
+        "network_id",
+        "attachment_id",
+        "mac_address",
+        "addressing",
+        "online",
+    ];
+    for key in object.keys() {
+        if !ALLOWED.contains(&key.as_str()) {
+            return Err(BffError::BadRequest(format!(
+                "unknown field '{key}' for online network attach"
+            )));
+        }
+    }
+    let attachment_id = required_safe_string(payload, "attachment_id")?;
+    let legacy_id = format!("{vm_id}-{network_id}");
+    if attachment_id == vm_id || attachment_id == network_id || attachment_id == legacy_id {
+        return Err(BffError::BadRequest(
+            "online NIC attach requires an explicit attachment_id not derived from vm/network \
+             identity"
+                .into(),
+        ));
+    }
+    let mac_address = match payload.get("mac_address") {
+        Some(Value::String(value)) if !value.is_empty() => value.clone(),
+        None | Some(Value::Null) => {
+            return Err(BffError::BadRequest(
+                "online NIC attach requires an explicit canonical mac_address".into(),
+            ))
+        }
+        Some(Value::String(_)) => {
+            return Err(BffError::BadRequest(
+                "online NIC attach requires a non-empty canonical mac_address".into(),
+            ))
+        }
+        Some(_) => {
+            return Err(BffError::BadRequest(
+                "mac_address must be a string for online NIC attach".into(),
+            ))
+        }
+    };
+    cellhv_core_types::require_canonical_mac_address(&mac_address, "mac_address")
+        .map_err(|error| BffError::BadRequest(error.to_string()))?;
+    let addressing = match payload.get("addressing") {
+        Some(Value::Object(addressing)) => addressing,
+        None | Some(Value::Null) => {
+            return Err(BffError::BadRequest(
+                "online NIC attach requires explicit addressing".into(),
+            ))
+        }
+        Some(_) => {
+            return Err(BffError::BadRequest(
+                "addressing must be an object for online NIC attach".into(),
+            ))
+        }
+    };
+    for key in addressing.keys() {
+        if !matches!(key.as_str(), "ip_address" | "cidr" | "gateway") {
+            return Err(BffError::BadRequest(format!(
+                "unknown field '{key}' in addressing for online NIC attach"
+            )));
+        }
+    }
+    let explicit_field = |field: &str| -> Result<String, BffError> {
+        match addressing.get(field) {
+            Some(Value::String(value)) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    Err(BffError::BadRequest(format!(
+                        "online NIC attach requires non-empty addressing.{field}"
+                    )))
+                } else {
+                    Ok(trimmed.to_string())
+                }
+            }
+            None | Some(Value::Null) => Err(BffError::BadRequest(format!(
+                "online NIC attach requires explicit addressing.{field}"
+            ))),
+            Some(_) => Err(BffError::BadRequest(format!(
+                "addressing.{field} must be a string for online NIC attach"
+            ))),
+        }
+    };
+    let ip_address = explicit_field("ip_address")?;
+    let cidr = explicit_field("cidr")?;
+    let gateway = explicit_field("gateway")?;
+    chv_common::validate_ipv4_addressing(&ip_address, &cidr, &gateway).map_err(|reason| {
+        BffError::BadRequest(format!(
+            "addressing is invalid for online NIC attach: {reason}"
+        ))
+    })?;
+    Ok(ExplicitOnlineNicAttachment {
+        attachment_id,
+        mac_address,
+        addressing: cellhv_core_types::NicAddressing {
+            ip_address,
+            cidr,
+            gateway,
+        },
+    })
+}
+
 fn nic_response(
     attachment_id: &str,
     network_id: Option<&str>,
@@ -383,7 +520,36 @@ pub async fn attach_vm_nic(
     crate::auth::require_operator_or_admin(&claims)?;
     let vm_id = required_safe_string(&payload, "vm_id")?;
     ticket.set_resource(Some("vm"), Some(&vm_id));
+    let online = parse_nic_online_flag(&payload, "attach")?;
     let network_id = required_safe_string(&payload, "network_id")?;
+
+    if online {
+        let explicit = parse_explicit_online_nic_attachment(&payload, &vm_id, &network_id)?;
+        require_vm_access(&state, &vm_id, &claims.sub, claims.role == "admin").await?;
+        crate::audit::log_mutation(&claims.sub, "attach_vm_nic", "vm", &vm_id);
+        let response = state
+            .mutations
+            .attach_vm_nic(
+                VmNicAttachmentRequest {
+                    vm_id: vm_id.clone(),
+                    attachment_id: explicit.attachment_id.clone(),
+                    network_id: Some(network_id.clone()),
+                    mac_address: Some(explicit.mac_address),
+                    addressing: Some(explicit.addressing),
+                    online: true,
+                },
+                claims.sub.clone(),
+                ticket.as_ref(),
+            )
+            .await?;
+        state.cache.invalidate("vms:").await;
+        state.cache.invalidate("overview").await;
+        return Ok(Json(nic_response(
+            &explicit.attachment_id,
+            Some(&network_id),
+            response,
+        )));
+    }
 
     require_vm_access(&state, &vm_id, &claims.sub, claims.role == "admin").await?;
     let requested_attachment_id = optional_safe_string(&payload, "attachment_id")?;
@@ -429,6 +595,7 @@ pub async fn attach_vm_nic(
                     network_id: Some(network_id.clone()),
                     mac_address: Some(mac_address),
                     addressing,
+                    online: false,
                 },
                 claims.sub.clone(),
                 ticket.as_ref(),
@@ -471,6 +638,11 @@ pub async fn detach_vm_nic(
     crate::auth::require_operator_or_admin(&claims)?;
     let vm_id = required_safe_string(&payload, "vm_id")?;
     ticket.set_resource(Some("vm"), Some(&vm_id));
+    if parse_nic_online_flag(&payload, "detach")? {
+        return Err(BffError::BadRequest(
+            "online NIC detach is not supported; detach remains stopped-only".into(),
+        ));
+    }
     let attachment_id = required_safe_string(&payload, "attachment_id")?;
 
     require_vm_access(&state, &vm_id, &claims.sub, claims.role == "admin").await?;
@@ -484,6 +656,7 @@ pub async fn detach_vm_nic(
                 network_id: None,
                 mac_address: None,
                 addressing: None,
+                online: false,
             },
             claims.sub.clone(),
             ticket.as_ref(),
@@ -503,6 +676,11 @@ pub async fn replace_vm_nic(
     crate::auth::require_operator_or_admin(&claims)?;
     let vm_id = required_safe_string(&payload, "vm_id")?;
     ticket.set_resource(Some("vm"), Some(&vm_id));
+    if parse_nic_online_flag(&payload, "replace")? {
+        return Err(BffError::BadRequest(
+            "online NIC replace is not supported; replace remains stopped-only".into(),
+        ));
+    }
     let attachment_id = required_safe_string(&payload, "attachment_id")?;
     let network_id = required_safe_string(&payload, "network_id")?;
 
@@ -530,6 +708,7 @@ pub async fn replace_vm_nic(
                 network_id: Some(network_id.clone()),
                 mac_address,
                 addressing,
+                online: false,
             },
             claims.sub.clone(),
             ticket.as_ref(),

@@ -48,6 +48,12 @@ pub const ONLINE_VOLUME_RESIZE_CAPABILITY: &str = "online-volume-resize";
 /// or legacy fallback.
 pub const ONLINE_VOLUME_ATTACH_CAPABILITY: &str = "online-volume-attach";
 
+/// ADR-053 O2c compatibility feature capability token for online NIC attach.
+/// Default off and unadvertised: absence from a node's durable capability
+/// report is a refusal for online NIC attach requests; it never permits a
+/// stopped or legacy fallback.
+pub const ONLINE_NIC_ATTACH_CAPABILITY: &str = "online-nic-attach";
+
 /// Parse the copy authority marker from an operation idempotency key.
 /// Returns `None` when the key is unmarked or the marker is malformed.
 pub fn volume_copy_authority_from_key(key: &str) -> Option<&str> {

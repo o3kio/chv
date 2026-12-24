@@ -373,6 +373,18 @@ pub struct AddDiskParams {
     pub direct: bool,
 }
 
+/// ADR-053 O2c: post-add observation of the live VMM's network device set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddedNetObservation {
+    /// The live VMM reports the exact requested NIC id/tap/MAC.
+    Present,
+    /// The live VMM reports no matching NIC (proven absent).
+    Absent,
+    /// The live VMM's network device set could not be read or a matching
+    /// entry was malformed/ambiguous.
+    Uninspectable,
+}
+
 #[derive(Debug, Clone)]
 pub struct AddNetParams {
     pub tap_name: String,
@@ -452,6 +464,36 @@ pub enum StoppedVmNetworkMutationError {
     /// operator-facing refusal.
     RequiresStoppedVm { reason: String },
     /// The pre-callback VMM teardown or the mutation callback failed.
+    Failed(ChvError),
+}
+
+/// One live-VM network attachment mutation executed by a hypervisor adapter
+/// while the adapter holds the per-VM lifecycle lock and has proven the VM
+/// Running.
+///
+/// The callback owns the nwd port attach/rollback, live `vm.add-net` and
+/// observation, and persisted `vm-config.json` convergence. Returning `Err`
+/// surfaces to the adapter without any further VMM mutation.
+///
+/// Lock order: the adapter's per-VM lifecycle lock is held for the whole
+/// callback. Implementations may call nwd, whose ordering is
+/// `network_op_lock -> fabric_ops -> executor/nft locks`; nwd never calls back
+/// into the agent adapter, so the strict order is
+/// `agent per-VM lifecycle lock -> nwd per-network lock -> fabric_ops ->
+/// executor/nft locks` and cannot deadlock.
+#[async_trait]
+pub trait LiveVmNetworkAttachMutation: Send + Sync {
+    async fn apply(&self) -> Result<(), ChvError>;
+}
+
+/// Outcome of [`HypervisorAdapter::apply_live_vm_network_attach`].
+#[derive(Debug)]
+pub enum LiveVmNetworkAttachMutationError {
+    /// The adapter could not prove the VM is in the Running CH state, or could
+    /// not read its state safely. Carries diagnostic context; callers map it
+    /// to the stable public operator-facing refusal.
+    RequiresRunningVm { reason: String },
+    /// The pre-callback VMM inspection or the mutation callback failed.
     Failed(ChvError),
 }
 
@@ -546,6 +588,36 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
         ))
     }
 
+    /// Run a live-VM network attachment mutation under the adapter's per-VM
+    /// lifecycle lock and Running-state proof.
+    ///
+    /// The adapter MUST acquire the per-VM lifecycle lock, recheck that the
+    /// VMM is `Running` under that lock before invoking `mutation`, MUST hold
+    /// the lock across the callback, and MUST NOT send `vm.add-net` if the VM
+    /// is not Running or its state cannot be read. A pause/stop that completes
+    /// while the mutation waits for the lock must serialize ahead of the
+    /// mutation and prevent every side effect.
+    ///
+    /// Lock order: the per-VM lifecycle lock is held while `mutation` runs.
+    /// The runtime callback calls nwd, whose own ordering is
+    /// `network_op_lock -> fabric_ops -> executor/nft locks`; nwd never calls
+    /// back into the agent adapter, so there is no inversion.
+    ///
+    /// The default fails closed as `Unimplemented`.
+    async fn apply_live_vm_network_attach(
+        &self,
+        _vm_id: &str,
+        _operation_id: Option<&str>,
+        _mutation: &dyn LiveVmNetworkAttachMutation,
+    ) -> Result<(), LiveVmNetworkAttachMutationError> {
+        Err(LiveVmNetworkAttachMutationError::Failed(
+            ChvError::Unimplemented {
+                reason: "live-VM network attachment is unsupported by this hypervisor adapter"
+                    .to_string(),
+            },
+        ))
+    }
+
     async fn add_disk(
         &self,
         vm_id: &str,
@@ -581,6 +653,21 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
         params: &AddNetParams,
         operation_id: Option<&str>,
     ) -> Result<String, ChvError>;
+
+    /// Observe whether the live VMM currently owns the exact requested NIC.
+    /// ADR-053 O2c online NIC attach requires positive `Present` observation
+    /// after `add_net`; RPC acceptance alone is never success. The default
+    /// fails closed as unsupported so an adapter cannot silently skip proof.
+    async fn observe_added_net(
+        &self,
+        _vm_id: &str,
+        _params: &AddNetParams,
+        _operation_id: Option<&str>,
+    ) -> Result<AddedNetObservation, ChvError> {
+        Err(ChvError::Unimplemented {
+            reason: "added-net observation is unsupported by this hypervisor adapter".to_string(),
+        })
+    }
 
     async fn resize_disk(
         &self,

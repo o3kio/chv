@@ -1360,6 +1360,10 @@ pub struct ResizeVolumeReplayRecord {
 /// This reuses the existing `operations` columns only; no schema change.
 pub type AttachVolumeReplayRecord = ResizeVolumeReplayRecord;
 
+/// ADR-053 O2c: durable replay record for an online `AttachNetwork`.
+/// Reuses the existing `operations` columns only; no schema/migration change.
+pub type NetworkAttachmentReplayRecord = ResizeVolumeReplayRecord;
+
 #[derive(sqlx::FromRow)]
 struct ResizeVolumeReplayRow {
     operation_id: String,
@@ -2443,6 +2447,78 @@ impl OperationRepository {
         )
         .bind(volume_id.as_str())
         .bind(like)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(resize_replay_from_row).collect()
+    }
+
+    /// ADR-053 O2c: read an `AttachNetwork` replay row by idempotency key.
+    pub async fn find_network_attachment_replay_by_key(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<Option<NetworkAttachmentReplayRecord>, StoreError> {
+        let row: Option<ResizeVolumeReplayRow> = sqlx::query_as(
+            "SELECT operation_id, idempotency_key, status, operation_type, resource_id, \
+                    desired_generation, expected_generation, correlation_id, \
+                    dispatch_node_id, error_code \
+             FROM operations WHERE idempotency_key = $1",
+        )
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(resize_replay_from_row).transpose()
+    }
+
+    /// ADR-053 O2c: read an `AttachNetwork` replay row by durable operation id.
+    pub async fn find_network_attachment_replay_by_operation_id(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<Option<NetworkAttachmentReplayRecord>, StoreError> {
+        let row: Option<ResizeVolumeReplayRow> = sqlx::query_as(
+            "SELECT operation_id, idempotency_key, status, operation_type, resource_id, \
+                    desired_generation, expected_generation, correlation_id, \
+                    dispatch_node_id, error_code \
+             FROM operations WHERE operation_id = $1",
+        )
+        .bind(operation_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(resize_replay_from_row).transpose()
+    }
+
+    /// ADR-053 O2c: find online `AttachNetwork` rows for a VM binding the
+    /// exact attachment, authority, node, and VM correlation fields without
+    /// an operation id. Bounded by two so an ambiguous duplicate observation
+    /// fails closed.
+    pub async fn find_online_network_attachment_replays(
+        &self,
+        vm_id: &ResourceId,
+        attachment_id: &str,
+        authority: &str,
+        node_id: &str,
+    ) -> Result<Vec<NetworkAttachmentReplayRecord>, StoreError> {
+        let rows: Vec<ResizeVolumeReplayRow> = sqlx::query_as(
+            "SELECT operation_id, idempotency_key, status, operation_type, resource_id, \
+                    desired_generation, expected_generation, correlation_id, \
+                    dispatch_node_id, error_code \
+             FROM operations \
+             WHERE operation_type = 'AttachNetwork' \
+               AND resource_id = $1 \
+               AND correlation_id IS NOT NULL \
+               AND json_valid(correlation_id) \
+               AND json_extract(correlation_id, '$.online') = 1 \
+               AND json_extract(correlation_id, '$.attachment_id') = $2 \
+               AND json_extract(correlation_id, '$.online_authority') = $3 \
+               AND json_extract(correlation_id, '$.online_node_id') = $4 \
+               AND json_extract(correlation_id, '$.revert.vm_id') = $5 \
+             ORDER BY requested_at ASC, operation_id ASC \
+             LIMIT 2",
+        )
+        .bind(vm_id.as_str())
+        .bind(attachment_id)
+        .bind(authority)
+        .bind(node_id)
+        .bind(vm_id.as_str())
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(resize_replay_from_row).collect()

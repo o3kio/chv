@@ -30,11 +30,22 @@ pub(crate) const NETWORK_ATTACHMENT_STOPPED_MESSAGE: &str =
 /// rollback; dispatch parses `attachment` / `attachment_id` for the agent RPC.
 /// Detach omits `attachment`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct NetworkAttachmentCorrelation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment: Option<NetworkAttachmentRef>,
     pub attachment_id: String,
     pub revert: NetworkAttachmentRevert,
+    /// ADR-053 O2c: explicit live NIC attach intent. Absent/false preserves
+    /// the stopped B1 serialized envelope byte-for-byte; online rows bind
+    /// the Core-managed authority and owning dispatch node in addition to the
+    /// attachment id and revert VM/nic identity.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online_authority: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online_node_id: Option<String>,
 }
 
 pub(crate) fn core_validation_error(error: chv_errors::ChvError) -> ControlPlaneServiceError {
@@ -45,6 +56,27 @@ pub(crate) fn normalize_optional_string(value: Option<String>) -> Option<String>
     value.and_then(|value| {
         let trimmed = value.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+/// ADR-053 O2c: whether an attachment's durable L2 identity selects the
+/// access-mode network topology (tagged uplink or explicit segment/role).
+pub(crate) fn network_attachment_is_access_mode(attachment: &NetworkAttachmentRef) -> bool {
+    attachment.l2.as_ref().is_some_and(|l2| {
+        l2.vlan_id.is_some()
+            || l2
+                .uplink_iface
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+            || l2
+                .l2_segment_id
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+            || l2.migratable
+            || l2
+                .role
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty() && value.trim() != "tenant")
     })
 }
 
@@ -430,7 +462,125 @@ pub(crate) fn decode_correlation(
             reason: "network attachment operation has no correlation payload".to_string(),
         });
     };
-    serde_json::from_str(raw).map_err(|error| StoreError::InvalidConfiguration {
-        reason: format!("network attachment operation correlation payload is malformed: {error}"),
-    })
+    let correlation: NetworkAttachmentCorrelation =
+        serde_json::from_str(raw).map_err(|error| StoreError::InvalidConfiguration {
+            reason: format!(
+                "network attachment operation correlation payload is malformed: {error}"
+            ),
+        })?;
+    validate_correlation(&correlation)?;
+    Ok(correlation)
+}
+
+/// ADR-053 O2c: fail closed on partial/stale online correlation markers and
+/// on online rows that do not bind the exact Core-managed authority, owning
+/// node, attachment identity, and VM/network binding. Offline rows must not
+/// carry online-only fields and keep their historical shape untouched.
+fn validate_correlation(correlation: &NetworkAttachmentCorrelation) -> Result<(), StoreError> {
+    if !correlation.online {
+        if correlation.online_authority.is_some() || correlation.online_node_id.is_some() {
+            return Err(StoreError::InvalidConfiguration {
+                reason: "offline network attachment correlation carries online-only markers"
+                    .to_string(),
+            });
+        }
+        return Ok(());
+    }
+    if correlation.online_authority.as_deref()
+        != Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED)
+    {
+        return Err(StoreError::InvalidConfiguration {
+            reason: format!(
+                "online network attachment correlation requires '{}' authority, found {:?}",
+                chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED,
+                correlation.online_authority
+            ),
+        });
+    }
+    let node_id = correlation
+        .online_node_id
+        .as_deref()
+        .filter(|node| !node.trim().is_empty())
+        .ok_or_else(|| StoreError::InvalidConfiguration {
+            reason: "online network attachment correlation has no owning node id".to_string(),
+        })?;
+    if chv_controlplane_types::domain::NodeId::new(node_id.to_string()).is_err() {
+        return Err(StoreError::InvalidConfiguration {
+            reason: format!(
+                "online network attachment correlation has an invalid owning node id '{node_id}'"
+            ),
+        });
+    }
+    let attachment =
+        correlation
+            .attachment
+            .as_ref()
+            .ok_or_else(|| StoreError::InvalidConfiguration {
+                reason: "online network attachment correlation is missing the attachment payload"
+                    .to_string(),
+            })?;
+    attachment
+        .validate()
+        .map_err(|error| StoreError::InvalidConfiguration {
+            reason: format!(
+                "online network attachment correlation has an invalid attachment: {error}"
+            ),
+        })?;
+    if attachment.attachment_id != correlation.attachment_id
+        || correlation.revert.nic_id != correlation.attachment_id
+    {
+        return Err(StoreError::InvalidConfiguration {
+            reason: "online network attachment correlation attachment identity is inconsistent"
+                .to_string(),
+        });
+    }
+    if correlation.revert.vm_id.trim().is_empty()
+        || !chv_common::is_safe_id(&correlation.revert.vm_id)
+    {
+        return Err(StoreError::InvalidConfiguration {
+            reason: "online network attachment correlation has no safe VM binding".to_string(),
+        });
+    }
+    let legacy_id = format!("{}-{}", correlation.revert.vm_id, attachment.network_ref);
+    if attachment.attachment_id == attachment.network_ref
+        || attachment.attachment_id == legacy_id
+        || attachment.attachment_id == correlation.revert.vm_id
+    {
+        return Err(StoreError::InvalidConfiguration {
+            reason: "online network attachment correlation uses a derived legacy attachment id"
+                .to_string(),
+        });
+    }
+    let complete_addressing = attachment.addressing.as_ref().is_some_and(|addressing| {
+        !addressing.cidr.trim().is_empty() && !addressing.gateway.trim().is_empty()
+    });
+    if attachment.mac_address.is_none() || !complete_addressing {
+        return Err(StoreError::InvalidConfiguration {
+            reason: "online network attachment correlation requires explicit MAC and complete \
+                     addressing"
+                .to_string(),
+        });
+    }
+    if !network_attachment_is_access_mode(attachment) {
+        return Err(StoreError::InvalidConfiguration {
+            reason: "online network attachment correlation only qualifies access-mode networks"
+                .to_string(),
+        });
+    }
+    let expected_row =
+        correlation
+            .revert
+            .expected
+            .as_ref()
+            .ok_or_else(|| StoreError::InvalidConfiguration {
+                reason: "online network attachment correlation has no expected desired-state row"
+                    .to_string(),
+            })?;
+    if *expected_row != nic_row_from_attachment(&correlation.revert.vm_id, attachment) {
+        return Err(StoreError::InvalidConfiguration {
+            reason: "online network attachment correlation expected row does not match attachment"
+                .to_string(),
+        });
+    }
+    Ok(())
 }

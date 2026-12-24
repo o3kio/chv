@@ -800,6 +800,27 @@ impl HostResourceController for AgentResourceController {
             .detach_vm_nic(nic_id, vm_id, network_id, mac_address, operation_id)
             .await
     }
+
+    async fn rollback_vm_nic_attach(
+        &self,
+        nic_id: &str,
+        vm_id: &str,
+        network_id: &str,
+        mac_address: &str,
+        tap_created: bool,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        let mut client = NwdClient::connect(&self.nwd_socket).await?;
+        if tap_created {
+            client
+                .detach_vm_nic(nic_id, vm_id, network_id, mac_address, operation_id)
+                .await
+        } else {
+            client
+                .detach_vm_nic_preserving_tap(nic_id, vm_id, network_id, mac_address, operation_id)
+                .await
+        }
+    }
 }
 
 /// Production [`ObservedAttachmentSource`] for the Core runtime's

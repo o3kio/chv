@@ -35,24 +35,25 @@ The existing attach path can hot-plug a reachable VMM and stages
 online-attach claim and is not token-gated. See ADR-053 below for the proposed
 online contract and boundaries.
 
-## Online volume resize / disk attach / NIC attach (ADR-053; O2a volume resize and O2b disk attach default-off, live NIC design-only)
+## Online volume resize / disk attach / NIC attach (ADR-053; O2a volume resize, O2b disk attach, and O2c live NIC attach default-off)
 
-These sequences are the ADR-053 target contract. The O2a online volume-resize
-and O2b online disk-attach carrier/stord/runtime paths are implemented only
-behind internal default-false CP/BFF gates; the agent does not advertise
-`online-volume-resize` or `online-volume-attach`, while CP/BFF admission
-requires the owning node's exact durable capability report (reusing additive CP
-migration `0107_node_feature_capabilities.sql`; absent/empty/stale/malformed
-reports fail closed `FEATURE_UNAVAILABLE` before journaling and dispatch
-rechecks withdrawal), no UI/CLI control, and no live-KVM qualification. Default
-online requests remain refused. Live NIC attach remains **proposed design only
-(not implemented or advertised)**. Production enablement requires the
-corresponding default-off compatibility token (`online-volume-resize`,
-`online-volume-attach`, `online-nic-attach`) and strict desired+observed
-`Running` admission before journaling; absent token/authority or unqualified
-state/class/format/ownership fails closed, malformed/partial online fields are
-refused, and no path may stop/restart the VM or fall back to stopped/legacy
-effectors. Stopped/offline canonical requests/digests stay byte-compatible.
+These sequences are the ADR-053 target contract, with O2a/O2b/O2c implemented
+only behind internal default-false CP/BFF gates. The agent does not advertise
+`online-volume-resize`, `online-volume-attach`, or `online-nic-attach`, while
+CP/BFF admission requires exact `core-managed` authority and the owning node's
+exact durable capability report (reusing additive CP migration
+`0107_node_feature_capabilities.sql`; no new Core/CP migration;
+absent/empty/stale/malformed reports fail closed `FEATURE_UNAVAILABLE` before
+journaling and dispatch rechecks withdrawal), no UI/CLI control, and no
+live-KVM or guest-network qualification. Default online requests remain
+refused. Production enablement requires the corresponding default-off
+compatibility token (`online-volume-resize`, `online-volume-attach`,
+`online-nic-attach`) and strict desired+observed `Running` admission before
+journaling; absent token/authority or unqualified state/class/format/ownership
+fails closed, malformed/partial online fields are refused, and no path may
+stop/restart the VM or fall back to stopped/legacy effectors. Stopped/offline
+canonical requests/digests stay byte-compatible; old peers/legacy paths fail
+closed on online intent.
 
 1. **Online volume resize.** CP/BFF admits explicit online resize with durable
    `attached_vm_id` + exact `attachment_id`, positive generation, growth-only
@@ -88,15 +89,29 @@ effectors. Stopped/offline canonical requests/digests stay byte-compatible.
    blind resend. Guest must enumerate/detect the new disk; no guest filesystem
    automation is claimed.
 3. **Live NIC attach.** CP/BFF admits `AttachNetworkRequest.online` only for a
-   strictly Running target with the token. Core journals a distinct live
-   operation with VM lock. nwd transactionally attaches the port/tap/DHCP under
-   its per-network serialization; runtime then presents the exact NIC via
-   `adapter.add_net`/Cloud Hypervisor `/vm.add-net` on the running VMM and
-   converges `vm-config.json` atomically with durable step recovery. Proven
-   pre-device failure rolls back the new port; ambiguous VMM outcome preserves
-   the port and enters `InspectRequired`; no duplicate NIC/port or stopped
-   mutation fallback. Guest must discover/configure the NIC. Live detach and
-   replace remain stopped-only.
+   strictly Running target with the enabled internal gate, exact `core-managed`
+   authority, and owning-node durable `online-nic-attach` capability report.
+   Admission requires an access-mode network, explicit safe attachment id
+   distinct from the network ref/derived `<vm_id>-<network_ref>` id/VM id,
+   canonical MAC, complete explicit IPv4 addressing, and no duplicate/conflict;
+   online detach/replace are refused and stopped/offline B1 behavior stays
+   byte-compatible. Core journals a distinct live operation with VM lock and
+   online correlation/authority. nwd ensures topology/firewall and
+   transactionally attaches the port/tap/DHCP with canonical
+   `<attachment_id>::<network_ref>` identity under its per-network
+   serialization; runtime then calls `adapter.add_net` with the exact new NIC
+   id/tap/MAC on the reachable running VMM, observes device presence, and
+   atomically upserts `vm-config.json` (temp write, fsync, rename, directory
+   sync, readback verify) with metadata sidecar/seed convergence and durable
+   step events. Proven pre-device failure rolls back only newly created
+   port/tap/DHCP state with typed `NetworkAttachmentRollbackFailed`;
+   proven-not-applied `add-net` rolls back the new port while preserving
+   reused-tap ownership; ambiguous/lost-reply preserves the port and enters
+   `InspectRequired`; post-device/config-write failure preserves the live
+   NIC/port for idempotent config convergence; no duplicate `add_net` retry,
+   no stop/restart/legacy fallback, and no duplicate NIC/port. Guest must
+   discover/configure the NIC; host port/device existence is not guest-online
+   proof. Live detach and replace remain stopped-only.
 
 After Volvisor integration, new Volvisor-owned volumes use the agent's
 Volvisor adapter for storage preparation and attachment fencing. The agent

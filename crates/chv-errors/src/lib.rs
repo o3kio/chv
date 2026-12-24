@@ -105,6 +105,30 @@ pub enum ChvError {
     #[error("disk attach was not applied: {reason}")]
     AttachDiskNotApplied { reason: String },
 
+    /// ADR-053 O2c: the live network device matching an attach request could
+    /// not be proven absent or matching (malformed/ambiguous `config.net`).
+    /// Fail closed before or around `vm.add-net`; never claim success.
+    #[error("network interface {attachment_id} live spec is unresolved: {reason}")]
+    AttachNetLiveSpecUnresolved {
+        attachment_id: String,
+        reason: String,
+    },
+
+    /// ADR-053 O2c: a network hot-add may have reached the VMM but the
+    /// follow-up inspection could not establish the resulting live state.
+    /// Preserve the nwd port because the guest may already own the NIC.
+    #[error("network interface {attachment_id} live state is unknown: {reason}")]
+    AttachNetLiveStateUnknown {
+        attachment_id: String,
+        reason: String,
+    },
+
+    /// ADR-053 O2c: the network hot-add was proven not to have reached the
+    /// live VMM (re-inspection established exact absence). Only this outcome
+    /// is safe to unwind by detaching the newly created nwd port.
+    #[error("network attach was not applied: {reason}")]
+    AttachNetNotApplied { reason: String },
+
     #[error("stale generation: {resource} {id} — expected >= {expected}, got {got}")]
     StaleGeneration {
         resource: String,
@@ -333,6 +357,9 @@ impl ErrorCode {
     pub const ATTACH_DISK_LIVE_SPEC_UNRESOLVED: &str = "ATTACH_DISK_LIVE_SPEC_UNRESOLVED";
     pub const ATTACH_DISK_LIVE_STATE_UNKNOWN: &str = "ATTACH_DISK_LIVE_STATE_UNKNOWN";
     pub const ATTACH_DISK_NOT_APPLIED: &str = "ATTACH_DISK_NOT_APPLIED";
+    pub const ATTACH_NET_LIVE_SPEC_UNRESOLVED: &str = "ATTACH_NET_LIVE_SPEC_UNRESOLVED";
+    pub const ATTACH_NET_LIVE_STATE_UNKNOWN: &str = "ATTACH_NET_LIVE_STATE_UNKNOWN";
+    pub const ATTACH_NET_NOT_APPLIED: &str = "ATTACH_NET_NOT_APPLIED";
     /// #1081: a node-local volume was offered to a VM on another node.
     /// The BFF/control-plane accept boundary refuses synchronously with
     /// HTTP 409 and journals no operation.
@@ -385,6 +412,11 @@ impl ChvError {
                 ErrorCode::ATTACH_DISK_LIVE_STATE_UNKNOWN
             }
             ChvError::AttachDiskNotApplied { .. } => ErrorCode::ATTACH_DISK_NOT_APPLIED,
+            ChvError::AttachNetLiveSpecUnresolved { .. } => {
+                ErrorCode::ATTACH_NET_LIVE_SPEC_UNRESOLVED
+            }
+            ChvError::AttachNetLiveStateUnknown { .. } => ErrorCode::ATTACH_NET_LIVE_STATE_UNKNOWN,
+            ChvError::AttachNetNotApplied { .. } => ErrorCode::ATTACH_NET_NOT_APPLIED,
             ChvError::StaleGeneration { .. } => ErrorCode::STALE_GENERATION,
             ChvError::StaleGenerationRefused { .. } => ErrorCode::STALE_GENERATION,
             ChvError::CoreOperationPending { .. } => ErrorCode::CORE_OPERATION_PENDING,
@@ -489,6 +521,24 @@ impl From<ChvError> for tonic::Status {
             ChvError::AttachDiskNotApplied { reason } => tonic::Status::internal(format!(
                 "{}: disk attach was not applied: {reason}",
                 ErrorCode::ATTACH_DISK_NOT_APPLIED
+            )),
+            ChvError::AttachNetLiveSpecUnresolved {
+                attachment_id,
+                reason,
+            } => tonic::Status::failed_precondition(format!(
+                "{}: network interface {attachment_id} live spec is unresolved: {reason}",
+                ErrorCode::ATTACH_NET_LIVE_SPEC_UNRESOLVED
+            )),
+            ChvError::AttachNetLiveStateUnknown {
+                attachment_id,
+                reason,
+            } => tonic::Status::failed_precondition(format!(
+                "{}: network interface {attachment_id} live state is unknown: {reason}",
+                ErrorCode::ATTACH_NET_LIVE_STATE_UNKNOWN
+            )),
+            ChvError::AttachNetNotApplied { reason } => tonic::Status::internal(format!(
+                "{}: network attach was not applied: {reason}",
+                ErrorCode::ATTACH_NET_NOT_APPLIED
             )),
             ChvError::StaleGeneration {
                 resource,
@@ -908,6 +958,43 @@ mod tests {
             reason: "re-inspection proved absence".to_string(),
         };
         assert_eq!(not_applied.error_code(), ErrorCode::ATTACH_DISK_NOT_APPLIED);
+        assert_eq!(
+            tonic::Status::from(not_applied).code(),
+            tonic::Code::Internal
+        );
+    }
+
+    /// ADR-053 O2c: each live NIC attach refusal keeps its distinct typed code.
+    #[test]
+    fn attach_net_refusals_preserve_their_codes_and_map_to_failed_precondition() {
+        let unresolved = ChvError::AttachNetLiveSpecUnresolved {
+            attachment_id: "nic-1".to_string(),
+            reason: "config.net is ambiguous".to_string(),
+        };
+        assert_eq!(
+            unresolved.error_code(),
+            ErrorCode::ATTACH_NET_LIVE_SPEC_UNRESOLVED
+        );
+        assert_eq!(
+            tonic::Status::from(unresolved).code(),
+            tonic::Code::FailedPrecondition
+        );
+        let unknown = ChvError::AttachNetLiveStateUnknown {
+            attachment_id: "nic-1".to_string(),
+            reason: "re-inspection failed".to_string(),
+        };
+        assert_eq!(
+            unknown.error_code(),
+            ErrorCode::ATTACH_NET_LIVE_STATE_UNKNOWN
+        );
+        assert_eq!(
+            tonic::Status::from(unknown).code(),
+            tonic::Code::FailedPrecondition
+        );
+        let not_applied = ChvError::AttachNetNotApplied {
+            reason: "re-inspection proved absence".to_string(),
+        };
+        assert_eq!(not_applied.error_code(), ErrorCode::ATTACH_NET_NOT_APPLIED);
         assert_eq!(
             tonic::Status::from(not_applied).code(),
             tonic::Code::Internal

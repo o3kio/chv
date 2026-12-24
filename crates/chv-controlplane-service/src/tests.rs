@@ -33977,3 +33977,925 @@ async fn online_attach_gate_enabled_accepts_binds_online_replay_and_preserves_de
         .unwrap();
     assert_eq!(ops, 1, "refused replay must journal nothing");
 }
+
+// ── ADR-053 O2c live NIC attach (default-off internal gate) ────────────
+
+async fn online_nic_test_service() -> (crate::lifecycle::LifecycleServiceImplementation, StorePool)
+{
+    let (service, pool) = snapshot_family_test_service().await;
+    (service.with_online_nic_attach_enabled(true), pool)
+}
+
+async fn seed_core_online_nic_fixture(
+    pool: &StorePool,
+    node_id: &str,
+    mode: Option<&str>,
+    network_id: &str,
+    vm_id: &str,
+    access_mode: bool,
+) {
+    seed_node_with_authority_mode(pool, node_id, mode).await;
+    sqlx::query("INSERT INTO node_feature_capabilities (node_id, capabilities_json) VALUES (?, ?)")
+        .bind(node_id)
+        .bind(r#"["online-nic-attach"]"#)
+        .execute(pool)
+        .await
+        .unwrap();
+    seed_live_network_attachment_network(pool, network_id, Some(node_id)).await;
+    if access_mode {
+        sqlx::query(
+            "UPDATE networks SET vlan_id = 400, uplink_iface = 'eth0', \
+             dhcp_mode = 'external', role = 'tenant' WHERE network_id = ?",
+        )
+        .bind(network_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    seed_resize_attached_vm(
+        pool,
+        vm_id,
+        node_id,
+        Some("Running"),
+        Some("Running"),
+        "Running",
+    )
+    .await;
+}
+
+fn online_nic_attachment_spec(
+    attachment_id: &str,
+    network_ref: &str,
+    mac_address: &str,
+    ip_address: &str,
+) -> proto::NetworkAttachmentSpec {
+    proto::NetworkAttachmentSpec {
+        attachment_id: attachment_id.into(),
+        network_ref: network_ref.into(),
+        mac_address: Some(mac_address.into()),
+        addressing: Some(proto::NicAddressingSpec {
+            ip_address: ip_address.into(),
+            cidr: TEST_NETWORK_ATTACHMENT_CIDR.into(),
+            gateway: TEST_NETWORK_ATTACHMENT_GATEWAY.into(),
+        }),
+        firewall_policy_json: None,
+        l2: None,
+    }
+}
+
+fn online_nic_attach_request(
+    node_id: &str,
+    vm_id: &str,
+    operation_id: &str,
+    attachment: proto::NetworkAttachmentSpec,
+) -> proto::AttachNetworkRequest {
+    let mut request = attach_network_request(node_id, vm_id, operation_id, attachment);
+    request.online = true;
+    request
+}
+
+async fn assert_online_nic_refused_without_side_effects(
+    service: &crate::lifecycle::LifecycleServiceImplementation,
+    pool: &StorePool,
+    request: proto::AttachNetworkRequest,
+    context: &str,
+    expected_variant: &str,
+    expected_needle: &str,
+) {
+    let ops_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let nics_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vm_nic_desired_state")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let error = service
+        .attach_network(request, None)
+        .await
+        .expect_err(context);
+    let rendered = error.to_string();
+    let variant_matches = match expected_variant {
+        "InvalidArgument" => matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+        "FailedPrecondition" => {
+            matches!(error, ControlPlaneServiceError::FailedPrecondition(_))
+        }
+        "Conflict" => matches!(error, ControlPlaneServiceError::Conflict(_)),
+        "NotFound" => matches!(error, ControlPlaneServiceError::NotFound(_)),
+        "ClusterApi" => matches!(
+            &error,
+            ControlPlaneServiceError::ClusterApi { status: 501, code, .. }
+                if code == "FEATURE_UNAVAILABLE"
+        ),
+        other => panic!("unknown expected variant {other}"),
+    };
+    assert!(
+        variant_matches,
+        "{context}: expected {expected_variant}, got {error:?}"
+    );
+    assert!(
+        rendered.contains(expected_needle),
+        "{context}: expected message to contain {expected_needle:?}, got {rendered:?}"
+    );
+    let ops_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        ops_before, ops_after,
+        "{context}: refusal must journal no operation"
+    );
+    let nics_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vm_nic_desired_state")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        nics_before, nics_after,
+        "{context}: refusal must not write NIC desired state"
+    );
+}
+
+#[tokio::test]
+async fn online_nic_attach_default_off_gate_refuses_before_journal() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_core_online_nic_fixture(
+        &pool,
+        "node-nic-off",
+        Some("core-managed"),
+        "net-nic-off",
+        "vm-nic-off",
+        true,
+    )
+    .await;
+    let request = online_nic_attach_request(
+        "node-nic-off",
+        "vm-nic-off",
+        "req-nic-off",
+        online_nic_attachment_spec("nic-off", "net-nic-off", "02:00:00:00:01:01", "10.200.0.41"),
+    );
+    assert_online_nic_refused_without_side_effects(
+        &service,
+        &pool,
+        request,
+        "default-off online NIC gate",
+        "ClusterApi",
+        "online-nic-attach capability is disabled and not advertised",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn online_nic_attach_refuses_malformed_partial_fields_and_unsupported_mode() {
+    type NicCase = (
+        &'static str,
+        fn(&mut proto::AttachNetworkRequest),
+        &'static str,
+    );
+    let cases: Vec<NicCase> = vec![
+        (
+            "missing attachment",
+            |r| r.attachment = None,
+            "missing attachment",
+        ),
+        (
+            "empty attachment_id",
+            |r| {
+                r.attachment.as_mut().unwrap().attachment_id.clear();
+            },
+            "network.attachment_id",
+        ),
+        (
+            "legacy derived attachment_id",
+            |r| {
+                r.attachment.as_mut().unwrap().attachment_id = "vm-nic-bad-net-nic-bad".into();
+            },
+            "not derived from",
+        ),
+        (
+            "attachment_id equals network",
+            |r| {
+                r.attachment.as_mut().unwrap().attachment_id = "net-nic-bad".into();
+            },
+            "not derived from",
+        ),
+        (
+            "attachment_id equals vm",
+            |r| {
+                r.attachment.as_mut().unwrap().attachment_id = "vm-nic-bad".into();
+            },
+            "not derived from",
+        ),
+        (
+            "missing MAC",
+            |r| r.attachment.as_mut().unwrap().mac_address = None,
+            "explicit canonical MAC address",
+        ),
+        (
+            "empty MAC",
+            |r| r.attachment.as_mut().unwrap().mac_address = Some(String::new()),
+            "explicit canonical MAC address",
+        ),
+        (
+            "malformed MAC",
+            |r| r.attachment.as_mut().unwrap().mac_address = Some("not-a-mac".into()),
+            "MAC address",
+        ),
+        (
+            "missing addressing",
+            |r| r.attachment.as_mut().unwrap().addressing = None,
+            "explicit IPv4 addressing",
+        ),
+        (
+            "partial addressing ip only",
+            |r| {
+                let addressing = r.attachment.as_mut().unwrap().addressing.as_mut().unwrap();
+                addressing.cidr.clear();
+                addressing.gateway.clear();
+            },
+            "complete explicit IPv4 addressing",
+        ),
+        (
+            "partial addressing missing gateway",
+            |r| {
+                r.attachment
+                    .as_mut()
+                    .unwrap()
+                    .addressing
+                    .as_mut()
+                    .unwrap()
+                    .gateway
+                    .clear();
+            },
+            "gateway must not be empty",
+        ),
+        (
+            "invalid addressing",
+            |r| {
+                r.attachment
+                    .as_mut()
+                    .unwrap()
+                    .addressing
+                    .as_mut()
+                    .unwrap()
+                    .ip_address = "10.201.0.9".into();
+            },
+            "outside IPv4 CIDR",
+        ),
+    ];
+    for (label, mutate, needle) in cases {
+        let (service, pool) = online_nic_test_service().await;
+        seed_core_online_nic_fixture(
+            &pool,
+            "node-nic-bad",
+            Some("core-managed"),
+            "net-nic-bad",
+            "vm-nic-bad",
+            true,
+        )
+        .await;
+        let mut request = online_nic_attach_request(
+            "node-nic-bad",
+            "vm-nic-bad",
+            "req-nic-bad",
+            online_nic_attachment_spec(
+                "nic-bad",
+                "net-nic-bad",
+                "02:00:00:00:01:11",
+                "10.200.0.42",
+            ),
+        );
+        mutate(&mut request);
+        assert_online_nic_refused_without_side_effects(
+            &service,
+            &pool,
+            request,
+            label,
+            "InvalidArgument",
+            needle,
+        )
+        .await;
+    }
+
+    // Unsupported (non-access-mode) network fails closed before journaling.
+    let (service, pool) = online_nic_test_service().await;
+    seed_core_online_nic_fixture(
+        &pool,
+        "node-nic-mode",
+        Some("core-managed"),
+        "net-nic-mode",
+        "vm-nic-mode",
+        false,
+    )
+    .await;
+    let request = online_nic_attach_request(
+        "node-nic-mode",
+        "vm-nic-mode",
+        "req-nic-mode",
+        online_nic_attachment_spec(
+            "nic-mode",
+            "net-nic-mode",
+            "02:00:00:00:01:12",
+            "10.200.0.43",
+        ),
+    );
+    assert_online_nic_refused_without_side_effects(
+        &service,
+        &pool,
+        request,
+        "unsupported non-access network",
+        "InvalidArgument",
+        "only qualifies access-mode network attachments",
+    )
+    .await;
+
+    // Tombstoned/deleted network fails closed before journaling.
+    let (service, pool) = online_nic_test_service().await;
+    seed_core_online_nic_fixture(
+        &pool,
+        "node-nic-tomb",
+        Some("core-managed"),
+        "net-nic-tomb",
+        "vm-nic-tomb",
+        true,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE network_desired_state SET desired_status = 'Deleting' WHERE network_id = ?",
+    )
+    .bind("net-nic-tomb")
+    .execute(&pool)
+    .await
+    .unwrap();
+    let request = online_nic_attach_request(
+        "node-nic-tomb",
+        "vm-nic-tomb",
+        "req-nic-tomb",
+        online_nic_attachment_spec(
+            "nic-tomb",
+            "net-nic-tomb",
+            "02:00:00:00:01:13",
+            "10.200.0.44",
+        ),
+    );
+    assert_online_nic_refused_without_side_effects(
+        &service,
+        &pool,
+        request,
+        "tombstoned network",
+        "NotFound",
+        "not found",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn online_nic_attach_refuses_non_core_authority_and_capability_report() {
+    for (label, mode, expected_found) in [
+        ("legacy", Some("legacy"), "'legacy'"),
+        ("NULL", None, "missing/NULL"),
+        ("core-native", Some("core-native"), "'core-native'"),
+        ("unknown", Some("bogus"), "'bogus'"),
+    ] {
+        let (service, pool) = online_nic_test_service().await;
+        seed_core_online_nic_fixture(
+            &pool,
+            "node-nic-auth",
+            mode,
+            "net-nic-auth",
+            "vm-nic-auth",
+            true,
+        )
+        .await;
+        let request = online_nic_attach_request(
+            "node-nic-auth",
+            "vm-nic-auth",
+            "req-nic-auth",
+            online_nic_attachment_spec(
+                "nic-auth",
+                "net-nic-auth",
+                "02:00:00:00:01:21",
+                "10.200.0.51",
+            ),
+        );
+        assert_online_nic_refused_without_side_effects(
+            &service,
+            &pool,
+            request,
+            label,
+            "FailedPrecondition",
+            &format!(
+                "requires explicit 'core-managed' authority with no legacy fallback; found {expected_found}"
+            ),
+        )
+        .await;
+    }
+
+    let cases: [(&str, &str); 6] = [
+        (
+            "missing capability row",
+            "DELETE FROM node_feature_capabilities WHERE node_id = 'node-nic-cap'",
+        ),
+        (
+            "empty capability report",
+            "UPDATE node_feature_capabilities SET capabilities_json = '[]' \
+             WHERE node_id = 'node-nic-cap'",
+        ),
+        (
+            "stale/other capability only",
+            r#"UPDATE node_feature_capabilities SET capabilities_json = '["online-volume-attach"]' WHERE node_id = 'node-nic-cap'"#,
+        ),
+        (
+            "versioned capability only",
+            r#"UPDATE node_feature_capabilities SET capabilities_json = '["online-nic-attach-v2"]' WHERE node_id = 'node-nic-cap'"#,
+        ),
+        (
+            "case-mismatched capability",
+            r#"UPDATE node_feature_capabilities SET capabilities_json = '["Online-Nic-Attach"]' WHERE node_id = 'node-nic-cap'"#,
+        ),
+        (
+            "malformed capability JSON",
+            "UPDATE node_feature_capabilities SET capabilities_json = 'not-json' \
+             WHERE node_id = 'node-nic-cap'",
+        ),
+    ];
+    for (label, setup) in cases {
+        let (service, pool) = online_nic_test_service().await;
+        seed_core_online_nic_fixture(
+            &pool,
+            "node-nic-cap",
+            Some("core-managed"),
+            "net-nic-cap",
+            "vm-nic-cap",
+            true,
+        )
+        .await;
+        sqlx::query(setup).execute(&pool).await.unwrap();
+        let request = online_nic_attach_request(
+            "node-nic-cap",
+            "vm-nic-cap",
+            "req-nic-cap",
+            online_nic_attachment_spec(
+                "nic-cap",
+                "net-nic-cap",
+                "02:00:00:00:01:22",
+                "10.200.0.52",
+            ),
+        );
+        assert_online_nic_refused_without_side_effects(
+            &service,
+            &pool,
+            request,
+            label,
+            "ClusterApi",
+            "online-nic-attach capability is not durably advertised by owning node",
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn online_nic_attach_refuses_unqualified_vm_state_and_attachment_conflicts() {
+    struct Case {
+        name: &'static str,
+        setup: &'static [&'static str],
+        variant: &'static str,
+        needle: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "desired stopped",
+            setup: &["UPDATE vm_desired_state SET desired_power_state = 'Stopped' WHERE vm_id = 'vm-nic-refuse'"],
+            variant: "FailedPrecondition",
+            needle: "must be Running in both desired and observed state for online NIC attach",
+        },
+        Case {
+            name: "observed paused",
+            setup: &["UPDATE vm_observed_state SET observed_power_state = 'Paused', runtime_status = 'Paused' WHERE vm_id = 'vm-nic-refuse'"],
+            variant: "FailedPrecondition",
+            needle: "must be Running in both desired and observed state for online NIC attach",
+        },
+        Case {
+            name: "observed unknown/null",
+            setup: &["UPDATE vm_observed_state SET observed_power_state = NULL WHERE vm_id = 'vm-nic-refuse'"],
+            variant: "FailedPrecondition",
+            needle: "is unobserved; online NIC attach requires explicit desired and observed power state Running",
+        },
+        Case {
+            name: "observed literal unknown",
+            setup: &["UPDATE vm_observed_state SET observed_power_state = 'unknown' WHERE vm_id = 'vm-nic-refuse'"],
+            variant: "FailedPrecondition",
+            needle: "is unobserved; online NIC attach requires explicit desired and observed power state Running",
+        },
+        Case {
+            name: "active operation conflict",
+            setup: &["INSERT INTO operations (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, requested_by, desired_generation, requested_at, created_at, updated_at) VALUES ('op-nic-active', 'op-nic-active', 'vm', 'vm-nic-refuse', 'RestartVm', 'Running', 'test', 1, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))"],
+            variant: "Conflict",
+            needle: "already has an active RestartVm operation op-nic-active",
+        },
+        Case {
+            name: "duplicate attachment id owned elsewhere",
+            setup: &[
+                "INSERT INTO vms (vm_id, display_name, node_id) VALUES ('vm-nic-other', 'vm-nic-other', 'node-nic-refuse')",
+                "INSERT INTO vm_nic_desired_state (nic_id, vm_id, network_id, mac_address, ip_address) VALUES ('nic-refuse', 'vm-nic-other', 'net-nic-refuse', '02:00:00:00:01:31', '10.200.0.61')",
+            ],
+            variant: "Conflict",
+            needle: "already exists on vm vm-nic-other",
+        },
+        Case {
+            name: "duplicate sibling MAC",
+            setup: &["INSERT INTO vm_nic_desired_state (nic_id, vm_id, network_id, mac_address, ip_address) VALUES ('nic-sibling', 'vm-nic-refuse', 'net-nic-refuse', '02:00:00:00:01:32', '10.200.0.62')"],
+            variant: "Conflict",
+            needle: "MAC address 02:00:00:00:01:32 is already used by network attachment 'nic-sibling'",
+        },
+        Case {
+            name: "duplicate sibling IP",
+            setup: &["INSERT INTO vm_nic_desired_state (nic_id, vm_id, network_id, mac_address, ip_address) VALUES ('nic-sibling', 'vm-nic-refuse', 'net-nic-refuse', '02:00:00:00:01:33', '10.200.0.63')"],
+            variant: "Conflict",
+            needle: "IP address 10.200.0.63 on network net-nic-refuse is already used",
+        },
+    ];
+    for case in cases {
+        let (service, pool) = online_nic_test_service().await;
+        seed_core_online_nic_fixture(
+            &pool,
+            "node-nic-refuse",
+            Some("core-managed"),
+            "net-nic-refuse",
+            "vm-nic-refuse",
+            true,
+        )
+        .await;
+        for statement in case.setup {
+            sqlx::query(*statement)
+                .execute(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", case.name));
+        }
+        let request = online_nic_attach_request(
+            "node-nic-refuse",
+            "vm-nic-refuse",
+            "req-nic-refuse",
+            online_nic_attachment_spec(
+                "nic-refuse",
+                "net-nic-refuse",
+                "02:00:00:00:01:32",
+                "10.200.0.63",
+            ),
+        );
+        // For the duplicate-IP case the sibling carries MAC ...:33, so the
+        // requested MAC ...:32 is unique; both conflict checks therefore hit
+        // the intended duplicate. For the duplicate-MAC case the sibling IP
+        // is .62, so the requested .63 is unique.
+        assert_online_nic_refused_without_side_effects(
+            &service,
+            &pool,
+            request,
+            case.name,
+            case.variant,
+            case.needle,
+        )
+        .await;
+    }
+
+    // Missing VM row is NotFound before journaling.
+    let (service, pool) = online_nic_test_service().await;
+    seed_core_online_nic_fixture(
+        &pool,
+        "node-nic-refuse",
+        Some("core-managed"),
+        "net-nic-refuse",
+        "vm-nic-refuse",
+        true,
+    )
+    .await;
+    sqlx::query("DELETE FROM vm_observed_state WHERE vm_id = 'vm-nic-refuse'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM vm_desired_state WHERE vm_id = 'vm-nic-refuse'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM vms WHERE vm_id = 'vm-nic-refuse'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let request = online_nic_attach_request(
+        "node-nic-refuse",
+        "vm-nic-refuse",
+        "req-nic-refuse",
+        online_nic_attachment_spec(
+            "nic-refuse",
+            "net-nic-refuse",
+            "02:00:00:00:01:32",
+            "10.200.0.63",
+        ),
+    );
+    assert_online_nic_refused_without_side_effects(
+        &service,
+        &pool,
+        request,
+        "missing target VM",
+        "NotFound",
+        "not found",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn online_nic_attach_gate_enabled_accepts_replays_and_live_detach_replace_stay_refused() {
+    let (service, pool) = online_nic_test_service().await;
+    seed_core_online_nic_fixture(
+        &pool,
+        "node-nic-ok",
+        Some("core-managed"),
+        "net-nic-ok",
+        "vm-nic-ok",
+        true,
+    )
+    .await;
+    let request = online_nic_attach_request(
+        "node-nic-ok",
+        "vm-nic-ok",
+        "req-nic-ok",
+        online_nic_attachment_spec("nic-ok", "net-nic-ok", "02:00:00:00:01:41", "10.200.0.71"),
+    );
+    let ack = service
+        .attach_network(request.clone(), None)
+        .await
+        .expect("qualified online NIC attach must accept");
+    let operation_id = ack.result.expect("ack result").operation_id;
+    let (operation_type, correlation, status, key, dispatch_node, desired_generation): (
+        String,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        Option<i64>,
+    ) = sqlx::query_as(
+        "SELECT operation_type, correlation_id, status, idempotency_key, dispatch_node_id, \
+                desired_generation FROM operations WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(operation_type, "AttachNetwork");
+    assert_eq!(status, "Accepted");
+    assert_eq!(key, "request:req-nic-ok");
+    assert_eq!(dispatch_node.as_deref(), Some("node-nic-ok"));
+    assert!(
+        desired_generation.is_some_and(|generation| generation > 0),
+        "online NIC attach must reserve a positive desired generation"
+    );
+    let correlation = correlation.expect("online correlation");
+    assert!(correlation.contains(r#""online":true"#), "{correlation}");
+    assert!(
+        correlation.contains(r#""online_authority":"core-managed""#),
+        "{correlation}"
+    );
+    assert!(
+        correlation.contains(r#""online_node_id":"node-nic-ok""#),
+        "{correlation}"
+    );
+    assert!(
+        correlation.contains(r#""attachment_id":"nic-ok""#)
+            && correlation.contains(r#""network_ref":"net-nic-ok""#),
+        "{correlation}"
+    );
+    assert!(
+        !correlation.contains(r#""online_authority":null"#),
+        "{correlation}"
+    );
+    let desired_row: (String, String, Option<String>, Option<String>, String) = sqlx::query_as(
+        "SELECT vm_id, network_id, mac_address, ip_address, nic_model \
+         FROM vm_nic_desired_state WHERE nic_id = 'nic-ok'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(desired_row.0, "vm-nic-ok");
+    assert_eq!(desired_row.1, "net-nic-ok");
+    assert_eq!(desired_row.2.as_deref(), Some("02:00:00:00:01:41"));
+    assert_eq!(desired_row.3.as_deref(), Some("10.200.0.71"));
+    assert_eq!(desired_row.4, "virtio");
+
+    // Exact online replay reuses the journal row and never duplicates the NIC.
+    let replay = service
+        .attach_network(request.clone(), None)
+        .await
+        .expect("exact online NIC replay must accept");
+    assert_eq!(
+        replay.result.expect("ack result").operation_id,
+        operation_id
+    );
+    let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ops, 1, "replay must not journal a second operation");
+    let nics: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vm_nic_desired_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(nics, 1, "replay must never duplicate the desired NIC row");
+
+    // Changed exact attachment identity under the same operation id conflicts.
+    let mut changed = request;
+    changed.attachment.as_mut().unwrap().attachment_id = "nic-ok-other".into();
+    let error = service
+        .attach_network(changed, None)
+        .await
+        .expect_err("changed online attachment identity must conflict");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Conflict(_)),
+        "expected Conflict, got {error:?}"
+    );
+    let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ops, 1, "refused replay must journal nothing");
+
+    // Live detach and replace remain stopped-only/refused while the VM runs.
+    let detach = service
+        .detach_network(
+            detach_network_request("node-nic-ok", "vm-nic-ok", "req-nic-detach", "nic-ok"),
+            None,
+        )
+        .await
+        .expect_err("live detach must be refused");
+    assert!(
+        matches!(detach, ControlPlaneServiceError::Unsupported(_)),
+        "expected Unsupported, got {detach:?}"
+    );
+    let replace = service
+        .replace_network_attachment(
+            replace_network_attachment_request(
+                "node-nic-ok",
+                "vm-nic-ok",
+                "req-nic-replace",
+                "nic-ok",
+                online_nic_attachment_spec(
+                    "nic-ok",
+                    "net-nic-ok",
+                    "02:00:00:00:01:42",
+                    "10.200.0.72",
+                ),
+            ),
+            None,
+        )
+        .await
+        .expect_err("live replace must be refused");
+    assert!(
+        matches!(replace, ControlPlaneServiceError::Unsupported(_)),
+        "expected Unsupported, got {replace:?}"
+    );
+    let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ops, 1, "refused live detach/replace must journal nothing");
+}
+
+#[tokio::test]
+async fn offline_stopped_network_attach_correlation_stays_byte_compatible() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-nic-offline", Some("core-managed")).await;
+    seed_live_network_attachment_network(&pool, "net-nic-offline", Some("node-nic-offline")).await;
+    seed_network_attachment_vm(
+        &pool,
+        "vm-nic-offline",
+        "node-nic-offline",
+        Some("Stopped"),
+        Some("Stopped"),
+        Some("Stopped"),
+    )
+    .await;
+    let request = attach_network_request(
+        "node-nic-offline",
+        "vm-nic-offline",
+        "req-nic-offline",
+        network_attachment_spec("nic-offline", "net-nic-offline", Some("02:00:00:00:01:51")),
+    );
+    assert!(!request.online);
+    let ack = service
+        .attach_network(request, None)
+        .await
+        .expect("stopped B1 attach must remain unchanged");
+    let operation_id = ack.result.expect("ack result").operation_id;
+    let correlation: Option<String> =
+        sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+            .bind(&operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let correlation = correlation.expect("offline correlation");
+    assert!(
+        !correlation.contains("online"),
+        "offline B1 correlation must not gain online-only bytes: {correlation}"
+    );
+    assert!(
+        !correlation.contains("online_authority") && !correlation.contains("online_node_id"),
+        "{correlation}"
+    );
+    let decoded: serde_json::Value = serde_json::from_str(&correlation).unwrap();
+    let keys: Vec<&str> = decoded
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert!(!keys.contains(&"online"), "{keys:?}");
+}
+
+#[tokio::test]
+async fn online_nic_attach_journaled_row_cannot_be_replayed_on_offline_path_after_stop() {
+    let (service, pool) = online_nic_test_service().await;
+    seed_core_online_nic_fixture(
+        &pool,
+        "node-nic-replay",
+        Some("core-managed"),
+        "net-nic-replay",
+        "vm-nic-replay",
+        true,
+    )
+    .await;
+    let request = online_nic_attach_request(
+        "node-nic-replay",
+        "vm-nic-replay",
+        "req-nic-replay",
+        online_nic_attachment_spec(
+            "nic-replay",
+            "net-nic-replay",
+            "02:00:00:00:01:61",
+            "10.200.0.81",
+        ),
+    );
+    let ack = service
+        .attach_network(request.clone(), None)
+        .await
+        .expect("online NIC attach must accept");
+    let operation_id = ack.result.expect("ack result").operation_id;
+    let correlation_before: Option<String> =
+        sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+            .bind(&operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let desired_before = vm_nic_row_for_test(&pool, "nic-replay").await;
+    assert!(
+        desired_before.is_some(),
+        "online admission must journal the optimistic desired NIC"
+    );
+
+    // Stop the VM so the same operation id/attachment would qualify for the
+    // offline/stopped path if the online/offline classification were ignored.
+    sqlx::query(
+        "UPDATE vm_desired_state SET desired_power_state = 'Stopped' \
+         WHERE vm_id = 'vm-nic-replay'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE vm_observed_state SET observed_power_state = 'Stopped', runtime_status = 'Stopped' \
+         WHERE vm_id = 'vm-nic-replay'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut offline = request;
+    offline.online = false;
+    let error = service
+        .attach_network(offline, None)
+        .await
+        .expect_err("online-journaled attach must not replay on the offline path");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Conflict(_)),
+        "expected Conflict, got {error:?}"
+    );
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("online network attachment classification")
+            || rendered.contains("online network attachment"),
+        "refusal must name the online/offline mismatch: {rendered}"
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+    let correlation_after: Option<String> =
+        sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+            .bind(&operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        correlation_after, correlation_before,
+        "refused offline replay must not rewrite the journal correlation"
+    );
+    assert_eq!(
+        vm_nic_row_for_test(&pool, "nic-replay").await,
+        desired_before,
+        "refused offline replay must not mutate desired NIC state"
+    );
+}

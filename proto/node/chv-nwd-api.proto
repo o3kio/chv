@@ -122,6 +122,11 @@ message DetachVmNicRequest {
   string nic_id = 3;
   string network_id = 4;
   string vm_mac = 5;
+  // Additive (ADR-053 O2c): when true, roll back a just-attached port whose
+  // tap was reused pre-existing. The tap is preserved (restoring its prior
+  // link state when known) while this port's DHCP reservation and metadata
+  // are removed. Absent/false preserves legacy detach behavior.
+  bool preserve_tap = 6;
 }
 
 message SetFirewallPolicyRequest {

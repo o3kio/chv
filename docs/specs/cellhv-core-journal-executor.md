@@ -394,7 +394,8 @@ derived from Core execution** — never an independent authority.
   exposed, not guest-grown. The agent does not advertise the compatibility
   token; CP/BFF admission requires the owning node's exact durable capability
   report (empty/stale/malformed fails closed), no online UI/CLI control exists, online
-  disk attach/live NIC attach remain design-only, and no nested-KVM
+  disk attach/live NIC attach were design-only at that O2a point (later O2b/O2c
+  default-off implementation notes below), and no nested-KVM
   qualification is claimed. Default online resize remains refused; rows 8/16
   remain Open. See
   *(Dated note, 2026-12-24 — ADR-053 O2b online disk-attach default-off
@@ -430,6 +431,43 @@ derived from Core execution** — never an independent authority.
   only for explicit stopped/offline intent; online disk attach remains
   default-off/unqualified with no UI/CLI control or live-KVM qualification
   claim, and rows 8/9/16 remain Open.)*
+  *(Dated note, 2026-12-24 — ADR-053 O2c live NIC attach default-off
+  implementation: `AttachNetworkRequest.online` and the Core `AttachNetwork`
+  command/model carry additive explicit online intent that preserves stopped B1
+  canonical requests/fingerprints/digests when absent/default and binds exact
+  VM/node/attachment online correlation and authority so replay cannot switch
+  to the stopped seam. CP/BFF ingress adds a default-false internal gate and
+  requires exact `core-managed` authority plus the owning node's exact durable
+  `online-nic-attach` capability report (reusing CP migration
+  `0107_node_feature_capabilities.sql`, Core migration `0017`; no new Core/CP
+  migration); absent/empty/stale/malformed reports, legacy/NULL/unknown/
+  `core-native` authority, malformed/partial/unknown online fields,
+  paused/stopped/unobserved/non-Running target, unsupported network mode,
+  invalid/duplicate/derived attachment identity, missing canonical MAC or
+  incomplete IPv4 addressing fail closed `FEATURE_UNAVAILABLE`/typed validation
+  before journaling, and dispatch rechecks withdrawal, authority, owning node,
+  desired NIC row, and Running desired+observed state without legacy fallback.
+  Runtime uses a distinct live path (never `apply_stopped_network_mutation` or
+  legacy `AddNet`/`add_net`): ensure topology/firewall and transactionally
+  attach the nwd port/tap/DHCP with canonical `<attachment_id>::<network_ref>`
+  identity, then call the owning VMM adapter `add_net` with the exact new NIC
+  id/tap/MAC against the reachable Running VMM, observe device presence, record
+  durable step events in existing Core `events` (no new migration), and
+  atomically upsert `vm-config.json` (temp write, fsync, rename, directory
+  sync, readback verify) with metadata sidecar/seed convergence. Proven
+  pre-device failure rolls back only newly created port/tap/DHCP state with
+  typed `NetworkAttachmentRollbackFailed` propagation; proven `add-net`
+  not-applied rolls back the new port while preserving reused-tap ownership via
+  additive nwd `DetachVmNicRequest.preserve_tap`; ambiguous/lost-reply preserves
+  the port and enters `InspectRequired`; post-device/config-write failure
+  preserves the live NIC/port and surfaces partial/inspect-required for
+  idempotent config convergence. It never removes a live NIC, retries a
+  duplicate `add_net`, stops/restarts the VM, or falls back to stopped/legacy
+  mutation; replay is idempotent and never adds a duplicate NIC; detach/replace
+  remain stopped-only/refused live; old peers/legacy attach fail closed on
+  `online=true`. The token remains unadvertised/default-off with no UI/CLI, no
+  live-KVM qualification, and no guest-network/online proof claim; row 8 and
+  `#1050` remain Open/NO-GO.)*
   *(Dated note, 2026-12-18 — Row 4 narrow stopped-VM artifact qualification:
   `restore_snapshot` is core-routed in core-managed mode as a VM-subject
   journal-only Core operation (`RestoreSnapshot`, additive migration

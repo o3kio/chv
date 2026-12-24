@@ -8120,6 +8120,23 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .await?;
         let inner = req.into_inner();
         let Some(ref authority) = self.core_authority else {
+            if inner.online {
+                let meta = inner
+                    .meta
+                    .as_ref()
+                    .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+                let observed_generation = self.cache.lock().await.observed_generation.clone();
+                return Ok(Response::new(proto::AckResponse {
+                    result: typed_refusal_meta(
+                        &meta.operation_id,
+                        observed_generation,
+                        &ChvError::InvalidArgument {
+                            field: "online".to_owned(),
+                            reason: "online network attach requires durable Core authority and is unavailable on the legacy path".to_owned(),
+                        },
+                    ),
+                }));
+            }
             return Err(Status::unimplemented(
                 "attach_network requires core-managed mode",
             ));
@@ -8157,6 +8174,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             crate::legacy_core_adapter::LegacyVmMutation::AttachNetwork {
                 vm_id: inner.vm_id.clone(),
                 attachment,
+                online: inner.online,
             },
             expected_version,
         )
@@ -10478,6 +10496,64 @@ mod tests {
             disk_id: "vol-1".to_string(),
             image_type: image_type.map(str::to_string),
         }
+    }
+
+    /// ADR-053 O2c: an old/legacy agent path must fail closed on explicit
+    /// online NIC intent rather than reaching legacy `add_net`, while absent
+    /// online intent keeps the historical unimplemented legacy behavior.
+    #[tokio::test]
+    async fn attach_network_online_refuses_on_legacy_agent_path() {
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        let request = proto::AttachNetworkRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+            attachment: Some(proto::NetworkAttachmentSpec {
+                attachment_id: "nic-online-legacy-refuse".to_string(),
+                network_ref: "net-online-legacy-refuse".to_string(),
+                mac_address: Some("02:00:00:00:00:11".to_string()),
+                addressing: Some(proto::NicAddressingSpec {
+                    ip_address: "10.60.0.11".to_string(),
+                    cidr: "10.60.0.0/24".to_string(),
+                    gateway: "10.60.0.1".to_string(),
+                }),
+                firewall_policy_json: None,
+                l2: None,
+            }),
+            online: true,
+        };
+        let response = proto::lifecycle_service_server::LifecycleService::attach_network(
+            &server,
+            Request::new(request.clone()),
+        )
+        .await
+        .expect("online refusal on the legacy path is an in-band typed refusal");
+        let result = response
+            .get_ref()
+            .result
+            .as_ref()
+            .expect("typed refusal result");
+        assert_eq!(result.status, chv_common::ACK_STATUS_FAILED);
+        assert_eq!(result.error_code, chv_errors::ErrorCode::INVALID_ARGUMENT);
+        assert!(
+            result.human_summary.contains("legacy path"),
+            "{}",
+            result.human_summary
+        );
+        assert!(
+            mock.add_net_calls.lock().unwrap().is_empty(),
+            "legacy online refusal must not call legacy AddNet/live add_net"
+        );
+
+        let mut offline = request;
+        offline.online = false;
+        let error = proto::lifecycle_service_server::LifecycleService::attach_network(
+            &server,
+            Request::new(offline),
+        )
+        .await
+        .expect_err("absent online intent keeps legacy attach_network unimplemented");
+        assert_eq!(error.code(), tonic::Code::Unimplemented);
     }
 
     /// #985: the declared `image_type` reaches `AddDiskParams`, so a

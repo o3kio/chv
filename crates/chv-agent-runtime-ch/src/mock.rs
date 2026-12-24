@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::adapter::{
     AddDiskParams, AddNetParams, BootObservation, CloudHypervisorAdapter, ComputeUpdateOutcome,
-    StoppedVmNetworkMutation, StoppedVmNetworkMutationError, VmConfig, VmCounters, VmInfo,
+    LiveVmNetworkAttachMutation, LiveVmNetworkAttachMutationError, StoppedVmNetworkMutation,
+    StoppedVmNetworkMutationError, VmConfig, VmCounters, VmInfo,
 };
 use crate::restore_marker::{self, RestoreMarker, RestorePhase};
 
@@ -1049,6 +1050,25 @@ impl HostResourceController for MockHostResourceController {
         self.record("detach_nic", nic_id);
         Ok(())
     }
+
+    async fn rollback_vm_nic_attach(
+        &self,
+        nic_id: &str,
+        vm_id: &str,
+        network_id: &str,
+        mac_address: &str,
+        tap_created: bool,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        if tap_created {
+            return self
+                .detach_vm_nic(nic_id, vm_id, network_id, mac_address, operation_id)
+                .await;
+        }
+        self.begin_step("rollback_nic_preserve_tap")?;
+        self.record("rollback_nic_preserve_tap", nic_id);
+        Ok(())
+    }
 }
 
 /// `(vm_id, snapshot_dir, operation_id)` recorded for a fresh restore call.
@@ -1270,6 +1290,24 @@ pub struct MockCloudHypervisorAdapter {
     pub next_add_disk_observation: Arc<Mutex<Option<chv_hypervisor_api::AddedDiskObservation>>>,
     /// One-shot typed error from `observe_added_disk`.
     pub next_observe_added_disk_error: Arc<Mutex<Option<ChvError>>>,
+    /// ADR-053 O2c: every live `add_net` call `(vm_id, params)` in call order,
+    /// including idempotent replays.
+    pub add_net_calls: Arc<Mutex<Vec<(String, AddNetParams)>>>,
+    /// ADR-053 O2c: applied live NICs `(vm_id, params)`. Exact replays do not
+    /// append a duplicate entry.
+    pub added_nets: Arc<Mutex<Vec<(String, AddNetParams)>>>,
+    /// ADR-053 O2c: applied live NIC parameters in first-add order. Exact
+    /// replays do not append a duplicate entry.
+    pub added_net_params: Arc<Mutex<Vec<AddNetParams>>>,
+    /// When true, the next `add_net` fails deterministically (generic
+    /// `Internal`) without recording the NIC.
+    pub fail_add_net: Arc<Mutex<bool>>,
+    /// A typed one-shot `add_net` failure.
+    pub next_add_net_error: Arc<Mutex<Option<ChvError>>>,
+    /// ADR-053 O2c: overrides the post-add live observation.
+    pub next_add_net_observation: Arc<Mutex<Option<chv_hypervisor_api::AddedNetObservation>>>,
+    /// One-shot typed error from `observe_added_net`.
+    pub next_observe_added_net_error: Arc<Mutex<Option<ChvError>>>,
     /// E07: hot-removed device ids in call order: `(vm_id, device_id)`.
     pub removed_devices: Arc<Mutex<Vec<(String, String)>>>,
     /// A typed one-shot `remove_device` failure. Lets the detach path's
@@ -1376,6 +1414,30 @@ impl MockCloudHypervisorAdapter {
     /// ADR-053 O2b: arm a one-shot typed error from post-add observation.
     pub fn fail_next_observe_added_disk_with(&self, error: ChvError) {
         *self.next_observe_added_disk_error.lock().unwrap() = Some(error);
+    }
+
+    /// ADR-053 O2c: arm a one-shot generic `add_net` failure.
+    pub fn fail_next_add_net(&self) {
+        *self.fail_add_net.lock().unwrap() = true;
+    }
+
+    /// ADR-053 O2c: arm a one-shot typed `add_net` failure.
+    pub fn fail_next_add_net_with(&self, error: ChvError) {
+        *self.next_add_net_error.lock().unwrap() = Some(error);
+    }
+
+    /// ADR-053 O2c: model `add_net` accepting the RPC without a live NIC (or
+    /// an uninspectable VMM) on the next post-add observation.
+    pub fn set_next_add_net_observation(
+        &self,
+        observation: chv_hypervisor_api::AddedNetObservation,
+    ) {
+        *self.next_add_net_observation.lock().unwrap() = Some(observation);
+    }
+
+    /// ADR-053 O2c: arm a one-shot typed error from post-add observation.
+    pub fn fail_next_observe_added_net_with(&self, error: ChvError) {
+        *self.next_observe_added_net_error.lock().unwrap() = Some(error);
     }
 
     /// Arm a one-shot typed `create_vm` failure, so a deterministic adapter
@@ -1761,6 +1823,31 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         }
     }
 
+    async fn apply_live_vm_network_attach(
+        &self,
+        vm_id: &str,
+        _operation_id: Option<&str>,
+        mutation: &dyn LiveVmNetworkAttachMutation,
+    ) -> Result<(), LiveVmNetworkAttachMutationError> {
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        match self.vm_info(vm_id).await {
+            Ok(info) if info.state.eq_ignore_ascii_case("Running") => {}
+            Ok(info) => {
+                return Err(LiveVmNetworkAttachMutationError::RequiresRunningVm {
+                    reason: format!(
+                        "vm {vm_id} is in state {:?}, not Running; refusing live NIC attach",
+                        info.state
+                    ),
+                });
+            }
+            Err(error) => return Err(LiveVmNetworkAttachMutationError::Failed(error)),
+        }
+        mutation
+            .apply()
+            .await
+            .map_err(LiveVmNetworkAttachMutationError::Failed)
+    }
+
     async fn update_vm_compute(
         &self,
         vm_id: &str,
@@ -1878,11 +1965,88 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
 
     async fn add_net(
         &self,
-        _vm_id: &str,
-        _params: &AddNetParams,
+        vm_id: &str,
+        params: &AddNetParams,
         _operation_id: Option<&str>,
     ) -> Result<String, ChvError> {
+        self.add_net_calls
+            .lock()
+            .unwrap()
+            .push((vm_id.to_string(), params.clone()));
+        if let Some(error) = self.next_add_net_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        if std::mem::take(&mut *self.fail_add_net.lock().unwrap()) {
+            return Err(ChvError::Internal {
+                reason: "forced add_net failure (fail_add_net knob)".to_string(),
+            });
+        }
+        let exact = |existing: &AddNetParams| {
+            params.id.is_some()
+                && existing.id == params.id
+                && existing.tap_name == params.tap_name
+                && existing
+                    .mac_address
+                    .eq_ignore_ascii_case(&params.mac_address)
+        };
+        let mut nets = self.added_nets.lock().unwrap();
+        let vm_entries: Vec<&AddNetParams> = nets
+            .iter()
+            .filter(|(recorded_vm, _)| recorded_vm == vm_id)
+            .map(|(_, recorded)| recorded)
+            .collect();
+        if vm_entries
+            .iter()
+            .any(|existing| params.id.is_some() && existing.id == params.id && !exact(existing))
+        {
+            return Err(ChvError::AttachNetLiveSpecUnresolved {
+                attachment_id: params.id.clone().unwrap_or_else(|| params.tap_name.clone()),
+                reason: "mock live NIC id conflicts with a different tap/MAC".to_string(),
+            });
+        }
+        if vm_entries.iter().any(|existing| exact(existing)) {
+            return Ok("already-present".to_string());
+        }
+        nets.push((vm_id.to_string(), params.clone()));
+        self.added_net_params.lock().unwrap().push(params.clone());
         Ok("mock-net-id".to_string())
+    }
+
+    async fn observe_added_net(
+        &self,
+        vm_id: &str,
+        params: &AddNetParams,
+        _operation_id: Option<&str>,
+    ) -> Result<chv_hypervisor_api::AddedNetObservation, ChvError> {
+        if let Some(error) = self.next_observe_added_net_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        if let Some(observation) = self.next_add_net_observation.lock().unwrap().take() {
+            return Ok(observation);
+        }
+        let Some(want_id) = params.id.as_deref() else {
+            return Ok(chv_hypervisor_api::AddedNetObservation::Uninspectable);
+        };
+        let nets = self.added_nets.lock().unwrap();
+        let matching: Vec<_> = nets
+            .iter()
+            .filter(|(recorded_vm, recorded)| {
+                recorded_vm == vm_id && recorded.id.as_deref() == Some(want_id)
+            })
+            .map(|(_, recorded)| recorded)
+            .collect();
+        if matching.is_empty() {
+            return Ok(chv_hypervisor_api::AddedNetObservation::Absent);
+        }
+        if matching.len() == 1
+            && matching[0].tap_name == params.tap_name
+            && matching[0]
+                .mac_address
+                .eq_ignore_ascii_case(&params.mac_address)
+        {
+            return Ok(chv_hypervisor_api::AddedNetObservation::Present);
+        }
+        Ok(chv_hypervisor_api::AddedNetObservation::Uninspectable)
     }
 
     async fn resize_disk(

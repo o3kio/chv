@@ -94,6 +94,12 @@ pub enum RuntimeFailure {
     /// the stord session was safely unwound. Distinct from a generic internal
     /// failure to make the cleanup evidence explicit.
     AttachDiskNotApplied,
+    /// ADR-053 O2c: the live NIC spec could not be resolved from `vm.info`.
+    AttachNetLiveSpecUnresolved,
+    /// ADR-053 O2c: a network hot-add outcome could not be verified.
+    AttachNetLiveStateUnknown,
+    /// ADR-053 O2c: a network hot-add was proven not applied.
+    AttachNetNotApplied,
     /// #1036/#1032: the create reached the hypervisor and materialised the
     /// VMM and its attached storage, but the subsequent boot did not execute.
     /// Distinct from `Internal`: the control plane must NOT treat the boot
@@ -218,6 +224,9 @@ impl RuntimeFailure {
             Self::AttachDiskLiveSpecUnresolved => "ATTACH_DISK_LIVE_SPEC_UNRESOLVED",
             Self::AttachDiskLiveStateUnknown => "ATTACH_DISK_LIVE_STATE_UNKNOWN",
             Self::AttachDiskNotApplied => "ATTACH_DISK_NOT_APPLIED",
+            Self::AttachNetLiveSpecUnresolved => "ATTACH_NET_LIVE_SPEC_UNRESOLVED",
+            Self::AttachNetLiveStateUnknown => "ATTACH_NET_LIVE_STATE_UNKNOWN",
+            Self::AttachNetNotApplied => "ATTACH_NET_NOT_APPLIED",
             Self::BootDidNotExecute => "BOOT_DID_NOT_EXECUTE",
             Self::BootArtifactMissingEsp => "BOOT_ARTIFACT_MISSING_ESP",
             Self::BootArtifactProbeFailed => "BOOT_ARTIFACT_PROBE_FAILED",

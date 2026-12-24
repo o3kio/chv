@@ -165,8 +165,9 @@ impl RecordingMutations {
                 .map_err(|e| BffError::Internal(format!("persist test nic: {e}")))?;
             }
         }
+        let online_suffix = if request.online { ":online=true" } else { "" };
         self.calls.lock().unwrap().push(format!(
-            "{verb}:{vm_id}:{attachment_id}:{network_id}:{mac}:{ip}:{cidr}:{gateway}:{requested_by}:audit={audit_flag}"
+            "{verb}:{vm_id}:{attachment_id}:{network_id}:{mac}:{ip}:{cidr}:{gateway}:{requested_by}:audit={audit_flag}{online_suffix}"
         ));
         let outcome = {
             let mut sequence = self.outcome_sequence.lock().unwrap();
@@ -1749,5 +1750,364 @@ async fn vm_nic_routes_report_derived_id_exhaustion_and_accept_explicit_id_recov
     assert_eq!(
         recovered["attachment_id"],
         serde_json::json!("explicit-recovery-id")
+    );
+}
+
+// ── ADR-053 O2c: BFF HTTP ingress for the additive online NIC carrier ──
+
+#[tokio::test]
+async fn vm_nic_routes_online_attach_requires_explicit_canonical_identity_and_preserves_offline_defaults(
+) {
+    let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+    let state = build_state(mutations.clone()).await;
+    let token = seed_vm(&state).await;
+    seed_network(&state, "net-online", "10.56.0.0/24", "10.56.0.1").await;
+
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/nics/attach",
+        Some(&token),
+        serde_json::json!({
+            "vm_id": "vm-nic-1",
+            "network_id": "net-online",
+            "attachment_id": "nic-online-1",
+            "mac_address": "02:00:00:00:00:ab",
+            "addressing": {
+                "ip_address": "10.56.0.10",
+                "cidr": "10.56.0.0/24",
+                "gateway": "10.56.0.1"
+            },
+            "online": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["accepted"], serde_json::json!(true));
+    assert_eq!(response["task_id"], serde_json::json!("attach-task-1"));
+    assert_eq!(response["attachment_id"], serde_json::json!("nic-online-1"));
+    assert_eq!(response["network_id"], serde_json::json!("net-online"));
+    assert_eq!(
+        mutations.calls(),
+        vec![
+            "attach:vm-nic-1:nic-online-1:net-online:02:00:00:00:00:ab:10.56.0.10:10.56.0.0/24:10.56.0.1:u-operator:audit=true:online=true"
+                .to_string()
+        ],
+        "online ingress must forward the exact explicit values and online intent"
+    );
+
+    // Explicit online=false and absent online keep the historical offline
+    // derived-ID/synthesized-MAC/IPAM path byte-for-byte.
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/nics/attach",
+        Some(&token),
+        serde_json::json!({
+            "vm_id": "vm-nic-1",
+            "network_id": "net-online",
+            "online": false
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(
+        response["attachment_id"],
+        serde_json::json!("vm-nic-1-net-online")
+    );
+    let offline_mac =
+        chv_common::default_attach_mac_address("vm-nic-1", "net-online", "vm-nic-1-net-online");
+    let offline_ip = chv_common::default_attach_ipv4_address(
+        "vm-nic-1",
+        "net-online",
+        "vm-nic-1-net-online",
+        "10.56.0.0/24",
+    )
+    .expect("valid IPAM");
+    let calls = mutations.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(
+        calls[1],
+        format!(
+            "attach:vm-nic-1:vm-nic-1-net-online:net-online:{offline_mac}:{offline_ip}:10.56.0.0/24:10.56.0.1:u-operator:audit=true"
+        ),
+        "online=false must not carry online intent or require explicit fields"
+    );
+    let audit_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE path = '/v1/vms/nics/attach'")
+            .fetch_one(&state.pool)
+            .await
+            .expect("audit count");
+    assert_eq!(
+        audit_rows, 2,
+        "accepted online/offline attaches audit once each"
+    );
+}
+
+#[tokio::test]
+async fn vm_nic_routes_online_attach_rejects_malformed_partial_unknown_and_derived_fields_before_mutation(
+) {
+    let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+    let state = build_state(mutations.clone()).await;
+    let token = seed_vm(&state).await;
+    seed_network(&state, "net-online-bad", "10.57.0.0/24", "10.57.0.1").await;
+    let valid = serde_json::json!({
+        "vm_id": "vm-nic-1",
+        "network_id": "net-online-bad",
+        "attachment_id": "nic-online-bad",
+        "mac_address": "02:00:00:00:00:bc",
+        "addressing": {
+            "ip_address": "10.57.0.10",
+            "cidr": "10.57.0.0/24",
+            "gateway": "10.57.0.1"
+        },
+        "online": true
+    });
+    let with = |mutate: &dyn Fn(&mut serde_json::Value)| {
+        let mut body = valid.clone();
+        mutate(&mut body);
+        body
+    };
+    let cases: Vec<(String, serde_json::Value, &str)> = vec![
+        (
+            "online non-boolean string".into(),
+            with(&|b| b["online"] = serde_json::json!("true")),
+            "online must be a boolean",
+        ),
+        (
+            "online null".into(),
+            with(&|b| b["online"] = serde_json::Value::Null),
+            "online must be a boolean",
+        ),
+        (
+            "unknown attach field".into(),
+            with(&|b| b["synthesize"] = serde_json::json!(true)),
+            "unknown field 'synthesize'",
+        ),
+        (
+            "missing attachment_id".into(),
+            with(&|b| {
+                b.as_object_mut().unwrap().remove("attachment_id");
+            }),
+            "missing attachment_id",
+        ),
+        (
+            "derived attachment_id".into(),
+            with(&|b| b["attachment_id"] = serde_json::json!("vm-nic-1-net-online-bad")),
+            "not derived from vm/network identity",
+        ),
+        (
+            "attachment_id equals network".into(),
+            with(&|b| b["attachment_id"] = serde_json::json!("net-online-bad")),
+            "not derived from vm/network identity",
+        ),
+        (
+            "attachment_id equals vm".into(),
+            with(&|b| b["attachment_id"] = serde_json::json!("vm-nic-1")),
+            "not derived from vm/network identity",
+        ),
+        (
+            "missing mac_address".into(),
+            with(&|b| {
+                b.as_object_mut().unwrap().remove("mac_address");
+            }),
+            "explicit canonical mac_address",
+        ),
+        (
+            "empty mac_address".into(),
+            with(&|b| b["mac_address"] = serde_json::json!("")),
+            "non-empty canonical mac_address",
+        ),
+        (
+            "uppercase non-canonical mac_address".into(),
+            with(&|b| b["mac_address"] = serde_json::json!("02:00:00:00:00:BC")),
+            "lowercase canonical",
+        ),
+        (
+            "hyphenated mac_address".into(),
+            with(&|b| b["mac_address"] = serde_json::json!("02-00-00-00-00-bc")),
+            "mac_address",
+        ),
+        (
+            "missing addressing".into(),
+            with(&|b| {
+                b.as_object_mut().unwrap().remove("addressing");
+            }),
+            "explicit addressing",
+        ),
+        (
+            "null addressing".into(),
+            with(&|b| b["addressing"] = serde_json::Value::Null),
+            "explicit addressing",
+        ),
+        (
+            "addressing not object".into(),
+            with(&|b| b["addressing"] = serde_json::json!("10.57.0.10/24")),
+            "addressing must be an object",
+        ),
+        (
+            "unknown addressing field".into(),
+            with(&|b| b["addressing"]["dns"] = serde_json::json!("10.57.0.2")),
+            "unknown field 'dns' in addressing",
+        ),
+        (
+            "missing addressing ip".into(),
+            with(&|b| {
+                b["addressing"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("ip_address");
+            }),
+            "explicit addressing.ip_address",
+        ),
+        (
+            "missing addressing cidr".into(),
+            with(&|b| {
+                b["addressing"].as_object_mut().unwrap().remove("cidr");
+            }),
+            "explicit addressing.cidr",
+        ),
+        (
+            "empty addressing gateway".into(),
+            with(&|b| b["addressing"]["gateway"] = serde_json::json!("")),
+            "non-empty addressing.gateway",
+        ),
+        (
+            "non-string addressing ip".into(),
+            with(&|b| b["addressing"]["ip_address"] = serde_json::json!(10)),
+            "addressing.ip_address must be a string",
+        ),
+        (
+            "invalid ip outside cidr".into(),
+            with(&|b| b["addressing"]["ip_address"] = serde_json::json!("10.58.0.10")),
+            "addressing is invalid for online NIC attach",
+        ),
+        (
+            "invalid gateway".into(),
+            with(&|b| b["addressing"]["gateway"] = serde_json::json!("10.57.0.255")),
+            "addressing is invalid for online NIC attach",
+        ),
+    ];
+    for (label, body, needle) in cases {
+        let (status, response) =
+            post_json(state.clone(), "/v1/vms/nics/attach", Some(&token), body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {response}");
+        assert_eq!(
+            response["code"],
+            serde_json::json!("BAD_REQUEST"),
+            "{label}"
+        );
+        assert!(
+            response["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(needle),
+            "{label}: expected {needle:?} in {response}"
+        );
+    }
+    assert!(
+        mutations.calls().is_empty(),
+        "online ingress refusals must never dispatch: {:?}",
+        mutations.calls()
+    );
+    let audit_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE path LIKE '/v1/vms/nics/%' AND outcome = 'success'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .expect("audit count");
+    assert_eq!(
+        audit_rows, 0,
+        "malformed online ingress must fail before any successful mutation audit"
+    );
+    let outbox_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&state.pool)
+        .await
+        .expect("audit outbox count");
+    assert_eq!(
+        outbox_rows, 0,
+        "malformed online ingress must not commit audit outbox"
+    );
+}
+
+#[tokio::test]
+async fn vm_nic_routes_refuse_online_detach_and_replace_before_mutation_or_audit() {
+    let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+    let state = build_state(mutations.clone()).await;
+    let token = seed_vm(&state).await;
+    seed_network(&state, "net-online-refuse", "10.58.0.0/24", "10.58.0.1").await;
+
+    let cases = [
+        (
+            "/v1/vms/nics/detach",
+            serde_json::json!({
+                "vm_id": "vm-nic-1",
+                "attachment_id": "nic-a",
+                "online": true
+            }),
+            "online NIC detach is not supported; detach remains stopped-only",
+        ),
+        (
+            "/v1/vms/nics/replace",
+            serde_json::json!({
+                "vm_id": "vm-nic-1",
+                "attachment_id": "nic-a",
+                "network_id": "net-online-refuse",
+                "online": true
+            }),
+            "online NIC replace is not supported; replace remains stopped-only",
+        ),
+        (
+            "/v1/vms/nics/detach",
+            serde_json::json!({
+                "vm_id": "vm-nic-1",
+                "attachment_id": "nic-a",
+                "online": "true"
+            }),
+            "online must be a boolean",
+        ),
+        (
+            "/v1/vms/nics/replace",
+            serde_json::json!({
+                "vm_id": "vm-nic-1",
+                "attachment_id": "nic-a",
+                "network_id": "net-online-refuse",
+                "online": 1
+            }),
+            "online must be a boolean",
+        ),
+    ];
+    for (path, body, needle) in cases {
+        let (status, response) = post_json(state.clone(), path, Some(&token), body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {response}");
+        assert_eq!(response["code"], serde_json::json!("BAD_REQUEST"), "{path}");
+        assert!(
+            response["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(needle),
+            "{path}: expected {needle:?} in {response}"
+        );
+    }
+    assert!(
+        mutations.calls().is_empty(),
+        "online detach/replace refusals must never dispatch: {:?}",
+        mutations.calls()
+    );
+    let audit_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE path LIKE '/v1/vms/nics/%' AND outcome = 'success'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .expect("audit count");
+    assert_eq!(
+        audit_rows, 0,
+        "online detach/replace refusals must not record a successful audit mutation"
+    );
+    let outbox_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&state.pool)
+        .await
+        .expect("audit outbox count");
+    assert_eq!(
+        outbox_rows, 0,
+        "online detach/replace refusals must not commit audit outbox"
     );
 }

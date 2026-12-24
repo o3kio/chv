@@ -69,7 +69,7 @@ of performing its legacy side effect.
 | Standalone volume snapshot delete (`POST /v1/volumes/delete-snapshot`) | Legacy direct-stord path | Core-journaled `DeleteVolumeSnapshot` for detached standalone `data` volumes on the local carrier family (positive generation, snapshot existence probe, operation-scoped pending/committed delete records); non-local classes, attached volumes, and invalid authority fail closed | No legacy RPC surface; no native standalone volume snapshot-delete route |
 | Standalone volume restore (`POST /v1/volumes/restore-snapshot` / `RestoreVolume`) | Legacy direct-stord path for all classes/cases that opt in explicitly (journals `expected_generation = NULL`); missing/NULL/`core-native`/unknown authority fails closed | Explicit `legacy`/`core-managed` authority only. Core-journaled `RestoreVolume` qualified only for detached local raw `data` standalone volumes with no NFS/export linkage, safe volume/owner IDs, canonical safe snapshot name (≤255 bytes), positive caller-observed `expected_generation` fitting `1..=i64::MAX` and matching current desired generation, pre-journal snapshot-existence probe, and no attachments/leases/marker conflicts; operation-scoped stord pending/committed restore claims (committed retained 7 days with lazy expiry; pending never expired) requiring backend verified-restore capability and verified no-follow identity restore. Non-local classes, qcow2/unknown images, attached volumes, and live/ambiguous leases remain refused and legacy-only; status **Open — local detached raw qualification** | No legacy RPC surface; no native standalone volume-restore route added by row 3 |
 | Standalone volume resize (`mutate_volume` `action = "resize"` / `ResizeVolume`) | Legacy path for non-local classes, qcow2/unknown images, and default online/non-stopped attached volumes | Missing/NULL authority resolves fail-open as `legacy`; explicit `legacy`/`core-managed` authority supported. Core executor qualified for local raw `data` standalone volumes with no NFS export linkage, positive growth-only sizes, and positive `expected_generation`, either detached or attached to a VM proven `Stopped` in durable desired and observed state with explicit matching `attached_vm_id` (B3 step 1; operation-scoped stord path, no session/lease, VM-subject race lock, no hot-plug/`vm.resize-disk`); non-local classes, qcow2/unknown images, and default online/running/paused/unobserved attached volumes remain refused and legacy-only; status **Open — local raw detached and offline-attached growth-only qualification; O2a online default-off/unqualified**. ADR-053 O2a implements the online carrier/stord matching-session claim + runtime `adapter.resize_disk` path only behind an internal default-false gate: agent does not advertise `online-volume-resize`, CP/BFF require the owning node's exact durable capability report (additive CP migration `0107_node_feature_capabilities.sql`; absent/empty/stale/malformed fails closed `FEATURE_UNAVAILABLE` before journaling and dispatch rechecks withdrawal), no UI/CLI, no live-KVM qualification | No legacy RPC surface; no native volume-resize route added by row 16; Hardware → Disks enables stopped-attached local raw resize with truthful disabled reasons; no UI/CLI online control |
-| Online volume resize / disk attach / live NIC attach (ADR-053; O2a online volume resize and O2b online disk attach default-off/unqualified, live NIC design-only) | Historical legacy direct paths may exist for some cases (for example legacy session-first resize or `add_disk`), but no qualified online capability token is advertised; online disk attach refuses online/partial intent on non-Core nodes and no online intent path is added to legacy | **No (not qualified or advertised)** — `online-volume-resize`, `online-volume-attach`, and `online-nic-attach` compatibility tokens default false and are not advertised; default online volume resize and online disk attach are refused `FEATURE_UNAVAILABLE`/typed validation before journaling, and live NIC attach remains refused/design-only. The O2a online volume-resize and O2b online disk-attach carrier/stord/runtime paths are implemented only behind internal default-false gates: explicit online intent and exact attachment identity, no stopped/next-boot staging or downgrade, observed device apply required, proven-not-applied unwind vs ambiguous `InspectRequired`; the agent does not advertise either token, CP/BFF require the owning node's exact durable capability report (reusing `0107_node_feature_capabilities.sql`) that fails closed when absent/empty/stale/malformed, no UI/CLI online control exists, and no live-KVM qualification is claimed. Live NIC attach remains design-only. Target enablement requires Phases O3–O4 implementation/lab qualification (ADR-053) | **No (not qualified or advertised)** — same capability gates through the Core executor; no legacy RPC surface; tokens unadvertised; O2a online resize and O2b online disk attach gated internally default-false only |
+| Online volume resize / disk attach / live NIC attach (ADR-053; O2a online volume resize, O2b online disk attach, and O2c live NIC attach default-off/unqualified) | Historical legacy direct paths may exist for some cases (for example legacy session-first resize, `add_disk`, or `add_net`), but no qualified online capability token is advertised; online disk/NIC attach refuse online/partial intent on non-Core nodes and no online intent path is added to legacy | **No (not qualified or advertised)** — `online-volume-resize`, `online-volume-attach`, and `online-nic-attach` compatibility tokens default false and are not advertised; default online volume resize, online disk attach, and online NIC attach are refused `FEATURE_UNAVAILABLE`/typed validation before journaling. The O2a online volume-resize, O2b online disk-attach carrier/stord/runtime, and O2c live NIC attach distinct Core/runtime paths are implemented only behind internal default-false gates: explicit online intent and exact attachment identity, no stopped/next-boot staging or downgrade, observed device apply required, proven-not-applied unwind vs ambiguous `InspectRequired`; O2c additionally attests topology/firewall + transactional nwd port/tap/DHCP, exact VMM `add_net` with observed device, atomic `vm-config.json` convergence, proven pre-device rollback with typed `NetworkAttachmentRollbackFailed`, ambiguity preserving port/device, post-device/config failure preserving the live NIC for idempotent convergence, no duplicate `add_net` retry, no stop/restart, and stopped-only detach/replace. The agent does not advertise any token, CP/BFF require exact `core-managed` authority and the owning node's exact durable capability report (reusing `0107_node_feature_capabilities.sql`; no new Core/CP migration) that fails closed when absent/empty/stale/malformed, dispatch rechecks withdrawal, no UI/CLI online control exists, and no live-KVM or guest-network qualification is claimed. Target enablement requires Phases O3–O4 lab qualification (ADR-053) | **No (not qualified or advertised)** — same capability gates through the Core executor; no legacy RPC surface; tokens unadvertised; O2a online resize, O2b online disk attach, and O2c live NIC attach gated internally default-false only |
 | VM spec update / resize (`UpdateVm`) and metadata | Legacy path supports resize; metadata is projected/desired-state only with no new legacy runtime effector | Core `UpdateVm` covers compute and optional operator metadata (`display_name`, `description`, `labels`): stopped/non-running compute updates atomically persist verified next-boot compute config; metadata-only updates never call the VMM/adapter or write/remove `vm-config.json` and do not require a stopped VM; running VMs already at target converge; running VMs needing a live compute change fail typed `Unsupported` before side effects (no implicit restart). Legacy desired-state gen ≥ 2 and direct `resize_vm` route to Core; Core journals `metadata_only` for every compute-unchanged update (including a complete no-op) and `compute_changed` only when compute differs (legacy rows fall back to compute); CP `0106_vm_metadata.sql` projects metadata atomically with BFF `/v1/vms/metadata` CAS/audit and agent reconciliation preserves operator metadata; native `PATCH` accepts the same metadata | Same semantics through native `PATCH`; no legacy surface. Live resize is not implemented or advertised |
 | VM snapshot restore (`POST /v1/vms/snapshots/restore` / `RestoreSnapshot`) | Legacy direct-CH effector on explicit `legacy` nodes routed via durable VM placement (`dispatch_node_id` NULL falls back to `vm_desired_state.target_node_id`, then `live_vms.node_id`; historical request-node acceptance preserved at admission; journals `expected_generation = NULL`); missing/NULL/`core-native`/unknown authority fails closed | Explicit `legacy`/`core-managed` authority only. Core-journaled `RestoreSnapshot` qualified only for a stopped VM (desired `Stopped`/`Created`, observed runtime absent/`Stopped`/`Created`/`Shutdown`; fresh accepts recheck both inside the store transaction while replays are exempt) with a positive caller-observed `expected_generation` fitting `1..=i64::MAX` and matching current desired generation, strict safe VM id/path, confined strict structural artifact check and Cloud Hypervisor v53 allowlisted config cross-check before any marker/external effect, and durable `restore_intent`/`restored_paused`/`resuming` marker with private 0700/0400 staging, fresh VMM restore (`resume: false`, no `/vm.create`, exact `Paused`) and controlled resume. BFF reads `snapshot_id` and optional `expected_generation` (not `vm_id`) and additively exposes read-only VM `desired_generation` on `/v1/vms` and `/v1/vms/get` (`0` when no desired-state row exists); `chvctl vm get` exposes the detail summary and the UI detail shows it. The UI sends the observed positive safe-integer `desired_generation` as `expected_generation` and fails closed when missing/zero/invalid, surfacing stale `409 CONFLICT` truthfully. Running-VM restore, changed/unmatched attached-disk or device configurations, snapshot-integrity/memory/device/firmware compatibility and KVM/release qualification are not claimed; status **Open — narrow stopped-VM artifact qualification** (post-rc.23 on `main`, not in rc.22/rc.23) | No legacy RPC surface; no native VM snapshot-restore route added by row 4 |
 | NodeCache | Legacy authoritative cache | Compatibility projection: rebuilt from the Core store at startup and projected after successful Core execution | **No** legacy cache; a present legacy NodeCache fails closed during activation |
@@ -163,8 +163,8 @@ of performing its legacy side effect.
   not claimed. Live migration still fails closed in `core-managed`. Both remain
   open parity gaps in
   [`legacy-authority-retirement.md`](legacy-authority-retirement.md).
-- **Online volume resize (O2a) and online disk attach (O2b) are default-off/
-  unqualified; live NIC attach is design-only.** [ADR-053](../adr/053-online-volume-and-network-attachment.md)
+- **Online volume resize (O2a), online disk attach (O2b), and live NIC attach
+  (O2c) are default-off/unqualified.** [ADR-053](../adr/053-online-volume-and-network-attachment.md)
   specifies additive online intent fields (`ResizeVolumeRequest.attachment_id`/
   `online`, stord `attachment_id`/`online`, `AttachVolumeRequest.attachment_id`/
   `online`, `AttachNetworkRequest.online`, stord `OpenVolumeRequest.attachment_id`)
@@ -173,23 +173,37 @@ of performing its legacy side effect.
   volume-resize carrier, stord matching-session growth, and Core runtime
   storage-then-device path; O2b implements the online disk-attach carrier,
   explicit stord session identity, and Core runtime session-then-`add_disk`
-  observed-device path. Both are only behind default-false internal CP/BFF
-  gates; the agent does not advertise either compatibility token, CP/BFF
-  require the owning node's exact durable capability report (reusing additive
-  CP migration `0107_node_feature_capabilities.sql`; absent/empty/stale/
-  malformed reports fail closed `FEATURE_UNAVAILABLE` before journaling and
-  dispatch rechecks withdrawal), default online requests are refused, no UI/CLI
-  online control exists, and no live-KVM qualification is claimed. Online disk
-  attach refuses unqualified/non-local/qcow2/NFS/attached/conflicting state,
-  never stages `vm-config.json`, never stops/restarts/recreates the VM, and
-  never uses legacy `AddDisk`/`add_disk`; observed VMM device presence is
-  required, proven-not-applied unwinds only the new session, and ambiguous
-  outcomes preserve it for `InspectRequired`. Live NIC attach remains
-  design-only. Existing stopped/offline `AttachVolume` behavior, default Core
-  `ResizeVolume` detached/offline-stopped-only behavior, and Core
-  `AttachNetwork` stopped-only behavior are unchanged; qualification requires
-  isolated nested-KVM evidence on pinned Cloud Hypervisor v53.0 before any
-  token is enabled.
+  observed-device path; O2c implements the distinct live NIC attach Core/runtime
+  path, nwd transactional port/tap/DHCP attach, exact VMM `add_net` with
+  observed device, and atomic `vm-config.json` convergence. All three are only
+  behind default-false internal CP/BFF gates; the agent does not advertise any
+  compatibility token, CP/BFF require exact `core-managed` authority plus the
+  owning node's exact durable capability report (reusing additive CP migration
+  `0107_node_feature_capabilities.sql`; no new Core/CP migration;
+  absent/empty/stale/malformed reports fail closed `FEATURE_UNAVAILABLE` before
+  journaling and dispatch rechecks withdrawal), default online requests are
+  refused, no UI/CLI online control exists, and no live-KVM or guest-network
+  qualification is claimed. Online disk attach refuses unqualified/non-local/
+  qcow2/NFS/attached/conflicting state, never stages `vm-config.json`, never
+  stops/restarts/recreates the VM, and never uses legacy `AddDisk`/`add_disk`;
+  observed VMM device presence is required, proven-not-applied unwinds only
+  the new session, and ambiguous outcomes preserve it for `InspectRequired`.
+  Online NIC attach requires an access-mode network, strict desired+observed
+  `Running`, explicit safe `attachment_id` distinct from the network ref/
+  derived `<vm_id>-<network_ref>` id/VM id, canonical MAC, and complete
+  explicit IPv4 addressing; BFF strict ingress refuses malformed/partial/
+  derived/synthesized values and online detach/replace. Runtime proven
+  pre-device failure rolls back only newly created port/tap/DHCP state with
+  typed `NetworkAttachmentRollbackFailed` propagation; proven `add-net`
+  not-applied rolls back the new port while preserving reused-tap ownership;
+  ambiguity preserves port/device and enters `InspectRequired`; post-device/
+  config-write failure preserves the live NIC/port for idempotent config
+  convergence; no duplicate `add_net` retry, no stop/restart/legacy fallback,
+  and detach/replace remain stopped-only. Existing stopped/offline
+  `AttachVolume` behavior, default Core `ResizeVolume` detached/stopped-only
+  behavior, and Core `AttachNetwork` stopped-only behavior and B1 canonical
+  requests/digests are unchanged; qualification requires isolated nested-KVM
+  evidence on pinned Cloud Hypervisor v53.0 before any token is enabled.
 - **`core-native` refuses a legacy cache.** Activation fails closed before
   migration/creation when a legacy `NodeCache` is present; this prevents a
   silent second source of truth
@@ -269,7 +283,9 @@ evidence is recorded (in this document or a linked decision record):
    and exact durable owning-node capability report required; O2b online disk
    attach is likewise default-off/unqualified with the agent token unadvertised,
    exact durable owning-node capability report required, and no stopped/legacy
-   fallback; standalone volume restore —
+   fallback; O2c live NIC attach is default-off/unqualified with the agent
+   token unadvertised, exact durable owning-node capability report required,
+   distinct live path, and stopped-only detach/replace; standalone volume restore —
    detached local raw is qualified with status **Open — local detached raw
    qualification**, while non-local/qcow2/attached classes remain
    legacy-only; VM snapshot restore — narrow stopped-VM artifact qualification

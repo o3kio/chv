@@ -315,7 +315,9 @@ impl ProjectingCoreRuntime {
             // B1 (#1201): stopped-VM network attachment changes alter the
             // durable topology, so the compatibility projection must apply
             // them to the VM fragment and attachment axis.
-            MutationCommand::AttachNetwork { vm_id, attachment } => {
+            MutationCommand::AttachNetwork {
+                vm_id, attachment, ..
+            } => {
                 let mut cache = self.cache.lock().await;
                 cache.project_attach_network(vm_id.as_str(), attachment)
             }
@@ -1381,6 +1383,7 @@ mod tests {
                 envelope(MutationCommand::AttachNetwork {
                     vm_id: VmId::new("vm-a").unwrap(),
                     attachment: first.clone(),
+                    online: false,
                 }),
             ))
             .await
@@ -1419,6 +1422,7 @@ mod tests {
                 envelope(MutationCommand::AttachNetwork {
                     vm_id: VmId::new("vm-a").unwrap(),
                     attachment: second.clone(),
+                    online: false,
                 }),
             ))
             .await
