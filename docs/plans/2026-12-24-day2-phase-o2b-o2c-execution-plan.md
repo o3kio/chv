@@ -79,12 +79,27 @@ reused for O2b/O2c reports).
 
 | Branch | Core migration | CP migration |
 |---|---|---|
-| O2b ADR-053 | Expected none: carry additive online intent in the existing Core journal request/events storage. Reserve `0018_*` only if durable step/effect evidence truly requires it; never edit `0017`. | Expected none: reuse `0107_node_feature_capabilities.sql`. Reserve `0108_*` only if a CP projection/durability path requires it; never edit `0107`. |
-| O2c ADR-053 | Expected none: reuse existing journal/events storage. If O2b allocated `0018`, next is `0019`; otherwise `0018`. Never reuse or skip. | Expected none: reuse `0107`. If O2b allocated `0108`, next is `0109`; otherwise `0108`. Never reuse or skip. |
+| O2b ADR-053 | Expected none: carry additive online intent in the existing Core journal request/events storage. Reserve `0018_*` only if durable step/effect evidence truly requires it; never edit `0017`. **Actual: none — reuses existing Core journal/events/attachments storage; no `0018` allocated.** | Expected none: reuse `0107_node_feature_capabilities.sql`. Reserve `0108_*` only if a CP projection/durability path requires it; never edit `0107`. **Actual: none — reuses CP `0107_node_feature_capabilities.sql`; no `0108` allocated.** |
+| O2c ADR-053 | Expected none: reuse existing journal/events storage. If O2b allocated `0018`, next is `0019`; otherwise `0018`. Never reuse or skip. **Actual: none — reuses Core `0017_network_attachment_operations.sql` and existing operation-scoped `events` storage; no `0018`/`0019` allocated.** | Expected none: reuse `0107`. If O2b allocated `0108`, next is `0109`; otherwise `0108`. Never reuse or skip. **Actual: none — reuses CP `0107_node_feature_capabilities.sql`; no `0108`/`0109` allocated.** |
 
 If implementation evidence requires a migration beyond this table, stop and
 update this plan before adding it. Update this table with the actual outcome
 before opening each PR.
+
+**O2b migration/proto outcome (actual):** no new Core or CP migration was
+required. O2b reuses existing Core journal/events/attachments storage and CP
+`0107_node_feature_capabilities.sql`; stord session replay identity uses local
+SQLite auto-migration (no pinned migration). Proto changes are additive:
+`AttachVolumeRequest.attachment_id = 4`/`online = 5` and stord
+`OpenVolumeRequest.attachment_id = 7`; generated Rust is produced by the
+workspace build.
+
+**O2c migration/proto outcome (actual):** no new Core or CP migration was
+required. O2c reuses Core `0017_network_attachment_operations.sql` and CP
+`0107_node_feature_capabilities.sql`; durable step evidence uses the existing
+operation-scoped Core `events` table. The only proto change is additive
+`DetachVmNicRequest.preserve_tap = 6` in `proto/node/chv-nwd-api.proto` for
+reused-tap rollback; generated Rust is produced by the workspace build.
 
 ## 2. Track 1: O2b online disk attach (ADR-053 §3)
 
@@ -261,5 +276,5 @@ For each implementation branch:
 | Date | Track/WP | Outcome | PR / issue | Notes |
 |---|---|---|---|---|
 | 2026-12-24 | T0 plan | Plan recorded against `origin/main` `171400b1`; prior plan log and O2a migration outcome updated | — | O2a merged #1231; C1b merged #1230; O2a used no Core migration and CP `0107`, so next slots are Core `0018` / CP `0108` |
-| 2026-12-24 | T1 O2b | Pending | ADR-053 / #1050 | — |
-| 2026-12-24 | T2 O2c | Pending | ADR-053 / #1201 / #1050 | Stacked on T1 |
+| 2026-12-24 | T1 O2b | Implemented online disk attach behind default-false internal CP/BFF gate; token unadvertised/unqualified, no UI/CLI, no live-KVM qualification/guest filesystem claim; offline/stopped canonical requests unchanged; retirement rows remain Open and #1050 NO-GO; read-only review loop `NO FINDINGS` after fixing three P1 and one P2 findings; opened PR | PR #1233 (`feat/day2-o2b-online-disk-attach`), ADR-053 / #1050 | Commits `118cf14d`, `5aa47e4f`, `1a21b63a`, `f54574a3`; no new Core/CP migration (reused existing Core storage and CP `0107`); additive proto `AttachVolumeRequest.attachment_id/online` and stord `OpenVolumeRequest.attachment_id`; full workspace gates passed (6,628 nextest tests, doctests, clippy, migration immutability, docs checks) |
+| 2026-12-24 | T2 O2c | Implemented live NIC attach behind default-false internal CP/BFF gate; token unadvertised/unqualified, no UI/CLI, no live-KVM/guest-network claim; stopped B1 attach/detach/replace and pinned migrations unchanged; row 8 stays Open and #1050 NO-GO; read-only review loop `NO FINDINGS` after fixing two P1 and two P2 findings; opened stacked PR | PR #1234 (`feat/day2-o2c-live-nic-attach`, base `feat/day2-o2b-online-disk-attach`), ADR-053 / #1201 / #1050 | Commits `6bda1bba`, `14419a16`; no new Core/CP migration (reused Core `0017` / CP `0107`); additive nwd proto `DetachVmNicRequest.preserve_tap = 6`; reuses existing Core `events`; full workspace gates passed (6,665 nextest tests, doctests, clippy, migration immutability, docs checks); retarget to `main` after #1233 merges and re-run gates |
