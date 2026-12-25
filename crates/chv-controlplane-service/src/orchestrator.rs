@@ -2066,6 +2066,15 @@ impl Orchestrator {
         // the reaper, not to a second state machine.
         if row.operation_type == "MigrateVm" {
             let migration_id = format!("mig-{}", row.operation_id);
+            let corr = row.correlation_id.as_deref().unwrap_or("");
+            let (source_node_id, dest_node_id, _) =
+                match crate::migration::MigrationConfig::from_correlation_id(corr) {
+                    Ok(parsed) => parsed,
+                    Err(error) => {
+                        self.fail_malformed_migration_tuning(row, error).await?;
+                        return Ok(());
+                    }
+                };
             // P7-5: Core and unknown lanes never enter the legacy retry
             // classification or generic bounded-retry arm. A Core row is owned
             // by its persisted row/markers (a failed dispatch leaves durable
@@ -2084,14 +2093,6 @@ impl Orchestrator {
                         Ok(crate::migration_core::MigrationLane::Legacy) => false,
                     },
                     Ok(None) => {
-                        let corr = row.correlation_id.as_deref().unwrap_or("");
-                        let (source_node_id, dest_node_id, _) =
-                            crate::migration::MigrationConfig::from_correlation_id(corr).map_err(
-                                |error| ChvError::InvalidArgument {
-                                    field: error.field.to_string(),
-                                    reason: error.reason,
-                                },
-                            )?;
                         if source_node_id.is_empty() || dest_node_id.is_empty() {
                             true
                         } else {
@@ -4616,12 +4617,13 @@ impl Orchestrator {
         let repo = chv_controlplane_store::MigrationRepository::new(self.pool.clone());
         let corr = row.correlation_id.as_deref().unwrap_or("");
         let (source_node_id, dest_node_id, config) =
-            crate::migration::MigrationConfig::from_correlation_id(corr).map_err(|error| {
-                ChvError::InvalidArgument {
-                    field: error.field.to_string(),
-                    reason: error.reason,
+            match crate::migration::MigrationConfig::from_correlation_id(corr) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    self.fail_malformed_migration_tuning(row, error).await?;
+                    return Ok(true);
                 }
-            })?;
+            };
 
         let persisted = repo
             .get(&migration_id)
@@ -4776,6 +4778,34 @@ impl Orchestrator {
             }
         }
         Ok(true)
+    }
+
+    /// Terminalise a `MigrateVm` whose persisted correlation carries malformed,
+    /// out-of-range, or unknown #1247 tuning. The refusal is deterministic and
+    /// pre-send, so it must land as terminal `Failed/INVALID_ARGUMENT` and never
+    /// enter lane selection, legacy retry, or the reaper's requeue path.
+    async fn fail_malformed_migration_tuning(
+        &self,
+        row: &AcceptedOperationRow,
+        error: chv_common::migration_tuning::MigrationTuningError,
+    ) -> Result<(), ChvError> {
+        let reason = format!(
+            "INVALID_ARGUMENT: MigrateVm {} has malformed persisted migration tuning ({}): {}",
+            row.operation_id, error.field, error.reason
+        );
+        warn!(
+            operation_id = %row.operation_id,
+            field = error.field,
+            reason = %error.reason,
+            "refusing MigrateVm with malformed persisted migration tuning"
+        );
+        self.finish_core_migrate_vm_operation(
+            row,
+            OperationStatus::Failed,
+            Some("INVALID_ARGUMENT".to_string()),
+            Some(reason),
+        )
+        .await
     }
 
     async fn finish_core_migrate_vm_operation(
@@ -37991,14 +38021,21 @@ mod tests {
         let row = migrate_vm_dispatch_row(operation_id, "vm-malformed-tuning", correlation);
         let orchestrator = test_orchestrator(&pool, "/tmp/unused-malformed-tuning-{node_id}.sock");
 
-        let error = orchestrator
+        orchestrator
             .dispatch_operation(&row)
             .await
-            .expect_err("malformed persisted tuning must fail closed before legacy dispatch");
-        assert!(
-            matches!(&error, ChvError::InvalidArgument { field, .. } if field == "downtime_ms"),
-            "expected typed InvalidArgument for downtime_ms, got {error:?}"
-        );
+            .expect("malformed persisted tuning must terminalise without legacy dispatch");
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, operation_id).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("INVALID_ARGUMENT"));
+        assert_eq!(retry_count, 0);
+        assert!(next_retry_at.is_none());
+        assert!(completed_at.is_some());
+        assert!(error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("downtime_ms"));
         let migration_rows: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM migrations WHERE migration_id = ?")
                 .bind(format!("mig-{operation_id}"))
@@ -38028,7 +38065,7 @@ mod tests {
         let orchestrator =
             test_orchestrator(&pool, "/tmp/unused-malformed-tuning-error-{node_id}.sock");
 
-        let error = orchestrator
+        orchestrator
             .handle_dispatch_error(
                 &row,
                 &ChvError::Internal {
@@ -38038,18 +38075,18 @@ mod tests {
                 false,
             )
             .await
-            .expect_err("malformed persisted tuning must fail closed, not enter legacy retry");
-        assert!(
-            matches!(
-                &error,
-                ChvError::InvalidArgument { field, .. } if field == "timeout_strategy"
-            ),
-            "expected typed InvalidArgument for timeout_strategy, got {error:?}"
-        );
-        let (status, _, _, retry_count, next_retry_at, _) = op_row(&pool, operation_id).await;
-        assert_eq!(status, "Running");
+            .expect("malformed persisted tuning must terminalise, not abort the tick");
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, operation_id).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("INVALID_ARGUMENT"));
         assert_eq!(retry_count, 0);
         assert!(next_retry_at.is_none());
+        assert!(completed_at.is_some());
+        assert!(error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("timeout_strategy"));
     }
 
     #[tokio::test]

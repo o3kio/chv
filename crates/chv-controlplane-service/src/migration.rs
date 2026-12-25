@@ -135,8 +135,9 @@ impl MigrationMode {
     }
 
     /// Parse the correlation_id token. An unknown token is ignored so the
-    /// absent/legacy default applies, matching the other lenient keys in
-    /// the correlation format.
+    /// absent/legacy default applies, matching the pre-#1247 lenient keys
+    /// (`pause_first`, `mode`) in the correlation format. Issue #1247 tuning
+    /// keys are strict and fail closed via [`MigrationTuningError`].
     pub fn parse(token: &str) -> Option<Self> {
         match token {
             "local_precopy" => Some(Self::LocalPrecopy),
@@ -300,8 +301,9 @@ impl MigrationConfig {
     /// `source={source_node_id}:dest={dest_node_id}:threshold={N}:rounds={N}:block_size={N}:timeout={N}:timeout_multiplier={F}`
     ///
     /// Issue #394 Option C adds an optional `pause_first=true` key (any
-    /// other value means false — the format's other keys are equally
-    /// lenient with unparseable values). Without the key the mode is off:
+    /// other value means false — the pre-#1247 correlation keys are lenient
+    /// with unparseable values; the #1247 tuning keys are strict and fail
+    /// closed via [`MigrationTuningError`]). Without the key the mode is off:
     /// the correlation_id is the ONLY carrier from the RPC's
     /// `MigrationConfig` to the migration state machine, so a dropped key
     /// would silently downgrade an operator's stop-the-world request to
