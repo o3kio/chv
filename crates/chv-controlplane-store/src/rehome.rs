@@ -448,6 +448,31 @@ pub struct NodeRehomeConvergenceCandidate {
     pub entry_updated_at: String,
 }
 
+/// Bounded, read-only operator status summary for one node.
+///
+/// Counts are aggregate SQL facts across all persisted plans/entries for the
+/// node (so summary counts stay total even when a caller only pages a bounded
+/// plan list); `blocks_maintenance_entry` uses the same rule as
+/// [`NodeRehomeNodeActivity::blocks_maintenance_entry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeRehomeNodeSummary {
+    pub node_id: String,
+    pub unresolved_plan: Option<NodeRehomePlanRow>,
+    pub blocked_entry_count: i64,
+    pub needs_attention_entry_count: i64,
+    pub in_flight_entry_count: i64,
+    pub non_terminal_migration_count: i64,
+}
+
+impl NodeRehomeNodeSummary {
+    pub fn blocks_maintenance_entry(&self) -> bool {
+        self.unresolved_plan.is_some()
+            || self.in_flight_entry_count > 0
+            || self.needs_attention_entry_count > 0
+            || self.non_terminal_migration_count > 0
+    }
+}
+
 /// Lifecycle/maintenance refusal projection for one node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeRehomeNodeActivity {
@@ -957,6 +982,40 @@ impl NodeRehomeRepository {
         Ok(rows)
     }
 
+    /// Count all persisted plans for a node without loading their rows.
+    pub async fn count_plans_for_node(&self, node_id: &str) -> Result<i64, StoreError> {
+        let node_id = required_trimmed("node_id", node_id)?;
+        let count = sqlx::query_scalar("SELECT COUNT(*) FROM node_rehome_plans WHERE node_id = ?")
+            .bind(&node_id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(count)
+    }
+
+    /// Bounded version of [`Self::list_plans_for_node`] with the same
+    /// deterministic newest-first order. Non-positive limits return an empty
+    /// page.
+    pub async fn list_plans_for_node_limited(
+        &self,
+        node_id: &str,
+        limit: i64,
+    ) -> Result<Vec<NodeRehomePlanRow>, StoreError> {
+        let node_id = required_trimmed("node_id", node_id)?;
+        if limit <= 0 {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {PLAN_COLUMNS} FROM node_rehome_plans \
+             WHERE node_id = ? ORDER BY created_at DESC, plan_id ASC LIMIT ?"
+        );
+        let rows = sqlx::query_as::<_, NodeRehomePlanRow>(sqlx::AssertSqlSafe(sql))
+            .bind(&node_id)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows)
+    }
+
     pub async fn list_unresolved_plans(&self) -> Result<Vec<NodeRehomePlanRow>, StoreError> {
         let sql = format!(
             "SELECT {PLAN_COLUMNS} FROM node_rehome_plans \
@@ -982,6 +1041,41 @@ impl NodeRehomeRepository {
             .fetch_all(&self.pool)
             .await?;
         Ok(rows)
+    }
+
+    /// Bounded version of [`Self::list_entries_for_plan`] with the same
+    /// deterministic `(created_at, vm_id)` order. Non-positive limits return
+    /// an empty page.
+    pub async fn list_entries_for_plan_limited(
+        &self,
+        plan_id: &str,
+        limit: i64,
+    ) -> Result<Vec<NodeRehomePlanEntryRow>, StoreError> {
+        let plan_id = required_trimmed("plan_id", plan_id)?;
+        if limit <= 0 {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {ENTRY_COLUMNS} FROM node_rehome_plan_entries \
+             WHERE plan_id = ? ORDER BY created_at ASC, vm_id ASC LIMIT ?"
+        );
+        let rows = sqlx::query_as::<_, NodeRehomePlanEntryRow>(sqlx::AssertSqlSafe(sql))
+            .bind(&plan_id)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows)
+    }
+
+    /// Count all entries for a plan without loading their rows.
+    pub async fn count_entries_for_plan(&self, plan_id: &str) -> Result<i64, StoreError> {
+        let plan_id = required_trimmed("plan_id", plan_id)?;
+        let count =
+            sqlx::query_scalar("SELECT COUNT(*) FROM node_rehome_plan_entries WHERE plan_id = ?")
+                .bind(&plan_id)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(count)
     }
 
     pub async fn list_entries_for_vm(
@@ -2413,6 +2507,58 @@ impl NodeRehomeRepository {
         Ok(rows)
     }
 
+    /// Bounded aggregate status projection for one node. Read-only and fixed
+    /// query count independent of the node's plan/entry history size.
+    pub async fn inspect_node_summary(
+        &self,
+        node_id: &str,
+    ) -> Result<NodeRehomeNodeSummary, StoreError> {
+        let node_id = required_trimmed("node_id", node_id)?;
+        let unresolved_plan = self.find_unresolved_plan_for_node(&node_id).await?;
+        #[derive(sqlx::FromRow)]
+        struct EntryCounts {
+            blocked_entry_count: i64,
+            needs_attention_entry_count: i64,
+            in_flight_entry_count: i64,
+        }
+        let counts = sqlx::query_as::<_, EntryCounts>(
+            r#"
+            SELECT
+                COALESCE(SUM(CASE WHEN e.state = 'Blocked' THEN 1 ELSE 0 END), 0)
+                    AS blocked_entry_count,
+                COALESCE(SUM(CASE WHEN e.state = 'NeedsAttention' THEN 1 ELSE 0 END), 0)
+                    AS needs_attention_entry_count,
+                COALESCE(SUM(CASE WHEN e.state IN ('Preflighting', 'Migrating') THEN 1 ELSE 0 END), 0)
+                    AS in_flight_entry_count
+            FROM node_rehome_plan_entries e
+            JOIN node_rehome_plans p ON p.plan_id = e.plan_id
+            WHERE p.node_id = ?
+            "#,
+        )
+        .bind(&node_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let non_terminal_migration_count: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*) FROM migrations
+             WHERE (source_node_id = ? OR destination_node_id = ?)
+               AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
+            "#,
+        )
+        .bind(&node_id)
+        .bind(&node_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(NodeRehomeNodeSummary {
+            node_id,
+            unresolved_plan,
+            blocked_entry_count: counts.blocked_entry_count,
+            needs_attention_entry_count: counts.needs_attention_entry_count,
+            in_flight_entry_count: counts.in_flight_entry_count,
+            non_terminal_migration_count,
+        })
+    }
+
     /// Truthful refusal/observability projection for lifecycle and maintenance
     /// paths. Read-only; no node state is changed.
     pub async fn inspect_node_activity(
@@ -3340,6 +3486,86 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(new_entry, StoreError::Conflict { .. }));
+    }
+
+    #[tokio::test]
+    async fn bounded_status_queries_count_limit_and_summarize_truthfully() {
+        let db = TestDb::new().await;
+        let repo = NodeRehomeRepository::new(db.pool.clone());
+        create_plan_with_vms(&repo, &db.pool, "plan-bounded", &["vm-a", "vm-b", "vm-c"]).await;
+
+        assert_eq!(repo.count_plans_for_node(SRC).await.unwrap(), 1);
+        assert!(repo
+            .list_plans_for_node_limited(SRC, 0)
+            .await
+            .unwrap()
+            .is_empty());
+        let limited_plans = repo.list_plans_for_node_limited(SRC, 1).await.unwrap();
+        assert_eq!(limited_plans.len(), 1);
+        assert_eq!(limited_plans[0].plan_id, "plan-bounded");
+
+        assert_eq!(
+            repo.count_entries_for_plan("plan-bounded").await.unwrap(),
+            3
+        );
+        let limited_entries = repo
+            .list_entries_for_plan_limited("plan-bounded", 2)
+            .await
+            .unwrap();
+        assert_eq!(limited_entries.len(), 2);
+        assert!(repo
+            .list_entries_for_plan_limited("plan-bounded", 0)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let summary = repo.inspect_node_summary(SRC).await.unwrap();
+        assert_eq!(
+            summary
+                .unresolved_plan
+                .as_ref()
+                .map(|plan| plan.plan_id.as_str()),
+            Some("plan-bounded")
+        );
+        assert_eq!(summary.blocked_entry_count, 0);
+        assert_eq!(summary.needs_attention_entry_count, 0);
+        assert_eq!(summary.in_flight_entry_count, 0);
+        assert_eq!(summary.non_terminal_migration_count, 0);
+        assert!(summary.blocks_maintenance_entry());
+
+        let started = repo
+            .start_entry_preflight(
+                &StartNodeRehomeEntryPreflightInput {
+                    plan_id: "plan-bounded".to_string(),
+                    vm_id: "vm-a".to_string(),
+                    expected_generation: 1,
+                    actor: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let summary = repo.inspect_node_summary(SRC).await.unwrap();
+        assert_eq!(summary.in_flight_entry_count, 1);
+        assert_eq!(summary.blocked_entry_count, 0);
+
+        repo.block_entry(
+            &BlockNodeRehomeEntryInput {
+                plan_id: "plan-bounded".to_string(),
+                vm_id: "vm-a".to_string(),
+                expected_generation: started.generation,
+                refusal_code: "MIGRATION_DEST_CAPACITY".to_string(),
+                refusal_reason: "destination lacks capacity".to_string(),
+                actor: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let summary = repo.inspect_node_summary(SRC).await.unwrap();
+        assert_eq!(summary.in_flight_entry_count, 0);
+        assert_eq!(summary.blocked_entry_count, 1);
+        assert!(summary.blocks_maintenance_entry());
     }
 
     #[tokio::test]

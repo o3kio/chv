@@ -164,11 +164,11 @@ pub use rehome::{
     MarkNodeRehomeEntryNeedsAttentionInput, MarkNodeRehomePlanBlockedInput,
     MarkNodeRehomePlanNeedsAttentionInput, NodeEmptyProofInput, NodeRehomeConvergenceCandidate,
     NodeRehomeConvergenceOutcome, NodeRehomeEntryAttentionOutcome, NodeRehomeEntryCreateOutcome,
-    NodeRehomeEntryState, NodeRehomeNodeActivity, NodeRehomePlanCreateOutcome,
-    NodeRehomePlanEntryRow, NodeRehomePlanRow, NodeRehomePlanState, NodeRehomeRepository,
-    ResolveNodeRehomeEntryAttentionInput, ResolveNodeRehomePlanInput, ResumeNodeRehomePlanInput,
-    StartNodeRehomeEntryPreflightInput, NODE_REHOME_PROOF_FUTURE_SKEW_MS,
-    NODE_REHOME_PROOF_MAX_AGE_MS,
+    NodeRehomeEntryState, NodeRehomeNodeActivity, NodeRehomeNodeSummary,
+    NodeRehomePlanCreateOutcome, NodeRehomePlanEntryRow, NodeRehomePlanRow, NodeRehomePlanState,
+    NodeRehomeRepository, ResolveNodeRehomeEntryAttentionInput, ResolveNodeRehomePlanInput,
+    ResumeNodeRehomePlanInput, StartNodeRehomeEntryPreflightInput,
+    NODE_REHOME_PROOF_FUTURE_SKEW_MS, NODE_REHOME_PROOF_MAX_AGE_MS,
 };
 pub use storage_exports::{
     ExportIdentity, ExportResolveError, ExportResolveMode, ExportUnavailableCode,

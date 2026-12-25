@@ -541,6 +541,9 @@ async fn node_rehome_active_plan_serializes_persisted_entries_and_fences() {
         "eligible": true,
         "destination_node_id": DST,
         "api_token": "super-secret-token-value",
+        "apiKey": "camel-secret-value",
+        "private-key": "hyphen-secret-value",
+        "passphrase": "phrase-secret-value",
     })
     .to_string();
     let bound_migrating = bind_entry(
@@ -558,10 +561,17 @@ async fn node_rehome_active_plan_serializes_persisted_entries_and_fences() {
     let (status, body) = get_json(state, "/v1/nodes/n-src/rehome", Some(&token)).await;
     assert_eq!(status, StatusCode::OK);
     let raw_body = body.to_string();
-    assert!(
-        !raw_body.contains("super-secret-token-value"),
-        "preflight report secrets must be redacted: {raw_body}"
-    );
+    for secret in [
+        "super-secret-token-value",
+        "camel-secret-value",
+        "hyphen-secret-value",
+        "phrase-secret-value",
+    ] {
+        assert!(
+            !raw_body.contains(secret),
+            "preflight report secrets must be redacted: {raw_body}"
+        );
+    }
     assert!(
         !raw_body.contains(&"P".repeat(500)),
         "oversized preflight report bytes must not be echoed"
@@ -666,6 +676,18 @@ async fn node_rehome_active_plan_serializes_persisted_entries_and_fences() {
         migrating["preflight_report"]["report"]["api_token"],
         "[REDACTED]"
     );
+    assert_eq!(
+        migrating["preflight_report"]["report"]["apiKey"],
+        "[REDACTED]"
+    );
+    assert_eq!(
+        migrating["preflight_report"]["report"]["private-key"],
+        "[REDACTED]"
+    );
+    assert_eq!(
+        migrating["preflight_report"]["report"]["passphrase"],
+        "[REDACTED]"
+    );
 
     let completed_json = &entries[2];
     assert_eq!(completed_json["destination_node_id"], DST);
@@ -688,6 +710,127 @@ async fn node_rehome_active_plan_serializes_persisted_entries_and_fences() {
             .as_u64()
             .unwrap()
             > 8_000
+    );
+}
+
+#[tokio::test]
+async fn node_rehome_entry_truncation_invalid_report_and_query_validation() {
+    let state = build_state().await;
+    let token = seed_jwt_as(&state, "u-viewer", "viewer", false).await;
+    seed_node(&state, SRC).await;
+    seed_node(&state, DST).await;
+    let repo = NodeRehomeRepository::new(state.pool.clone());
+    create_plan(&repo, "plan-large", SRC, false, "op-large").await;
+
+    sqlx::query(
+        "WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < 201) \
+         INSERT INTO vms (vm_id, node_id, display_name) \
+         SELECT printf('vm-%03d', x), 'n-src', printf('vm-%03d', x) FROM seq",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed 201 VMs");
+    sqlx::query(
+        "WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < 201) \
+         INSERT INTO node_rehome_plan_entries \
+             (plan_id, vm_id, state, requested_by, created_at, updated_at, generation) \
+         SELECT 'plan-large', printf('vm-%03d', x), 'Pending', 'op-user', \
+                '2026-01-04T00:00:00Z', '2026-01-04T00:00:00Z', 1 FROM seq",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed 201 entries");
+    sqlx::query(
+        "UPDATE node_rehome_plan_entries SET preflight_report_json = '{not-valid-json' \
+         WHERE plan_id = 'plan-large' AND vm_id = 'vm-001'",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("corrupt one persisted report");
+
+    let (status, body) = get_json(
+        state.clone(),
+        "/v1/nodes/n-src/rehome?limit=1",
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["summary"]["plan_count"], 1);
+    assert_eq!(body["summary"]["returned_plan_count"], 1);
+    let plan = &body["plans"][0];
+    assert_eq!(plan["entry_count"], 201);
+    assert_eq!(plan["returned_entry_count"], 200);
+    assert_eq!(plan["entries_truncated"], true);
+    assert_eq!(plan["entries"].as_array().unwrap().len(), 200);
+    let first = &plan["entries"][0];
+    assert_eq!(first["vm_id"], "vm-001");
+    assert_eq!(first["preflight_report"]["present"], true);
+    assert_eq!(first["preflight_report"]["truncated"], true);
+    assert_eq!(first["preflight_report"]["report"]["available"], false);
+    assert_eq!(
+        first["preflight_report"]["report"]["reason"],
+        "evidence_not_valid_json"
+    );
+
+    let (status, invalid) = get_json(
+        state.clone(),
+        "/v1/nodes/n-src/rehome?foo=bar",
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid["code"], "BAD_REQUEST");
+
+    let (status, zero_clamped) =
+        get_json(state, "/v1/nodes/n-src/rehome?limit=0", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(zero_clamped["limit"], 1);
+    assert_eq!(zero_clamped["summary"]["returned_plan_count"], 1);
+    assert_eq!(zero_clamped["truncated"], false);
+}
+
+#[tokio::test]
+async fn node_rehome_invalid_persisted_proof_json_is_not_echoed() {
+    let state = build_state().await;
+    let token = seed_jwt_as(&state, "u-viewer", "viewer", false).await;
+    seed_node(&state, SRC).await;
+    seed_node(&state, DST).await;
+    let repo = NodeRehomeRepository::new(state.pool.clone());
+    create_plan(&repo, "plan-proof", SRC, false, "op-proof").await;
+    let observed_at_ms = chv_common::now_unix_ms();
+    repo.complete_plan(
+        &CompleteNodeRehomePlanInput {
+            plan_id: "plan-proof".to_string(),
+            expected_state: NodeRehomePlanState::Active,
+            expected_generation: 1,
+            proof: NodeEmptyProofInput {
+                observed_at_ms,
+                evidence_json: r#"{"probe":"workloads"}"#.to_string(),
+            },
+            actor: Some("operator".to_string()),
+        },
+        None,
+    )
+    .await
+    .expect("complete empty plan");
+    sqlx::query(
+        "UPDATE node_rehome_plans SET node_empty_proof_evidence_json = '{not-valid-json' \
+         WHERE plan_id = 'plan-proof'",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("corrupt persisted proof JSON");
+
+    let (status, body) = get_json(state, "/v1/nodes/n-src/rehome", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    let plan = &body["plans"][0];
+    assert_eq!(plan["state"], "Completed");
+    assert_eq!(plan["node_empty_proof"]["present"], true);
+    assert_eq!(plan["node_empty_proof"]["evidence_truncated"], true);
+    assert_eq!(plan["node_empty_proof"]["evidence"]["available"], false);
+    assert_eq!(
+        plan["node_empty_proof"]["evidence"]["reason"],
+        "evidence_not_valid_json"
     );
 }
 
