@@ -30,6 +30,7 @@ mod network_attachment;
 mod node_client;
 mod node_client_pool;
 pub mod node_endpoint;
+mod node_rehome_preflight;
 mod orchestrator;
 pub mod overlay;
 pub mod peer_identity;
@@ -94,6 +95,9 @@ pub use volume_lease::{VolumeLeaseService, VolumeLeaseServiceImplementation};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod node_rehome_preflight_tests;
 
 #[cfg(test)]
 mod server_audit_tests;
