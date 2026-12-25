@@ -4504,23 +4504,26 @@ fn live_disk_image_type(disk: &serde_json::Value) -> Option<LiveDiskImageType> {
 
 /// The live VMM's view of a disk matching an attach request (read from
 /// `vm.info`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum LiveDiskState {
     /// No disk in the live config matches the requested id/path.
     Absent,
-    /// The disk is present; its live `config.direct` is known and its
-    /// `config.image_type` is resolved when the document names one.
+    /// The disk is present; its live `config.direct` is known, its
+    /// `config.image_type` is resolved when the document names one, and its
+    /// `config.serial` is resolved when the document carries a valid one.
     Present {
         direct: bool,
         image_type: Option<LiveDiskImageType>,
+        serial: Option<String>,
     },
     /// The disk matched, but its live `config.direct` is missing or not a
-    /// boolean. Refuse rather than assume how it was opened.
+    /// boolean, or a requested `serial` is missing/malformed. Refuse rather
+    /// than assume how it was opened or what guest identity it owns.
     Uninspectable,
 }
 
 /// What an idempotent replay against the live VMM should do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum DiskReplayDecision {
     /// No matching live disk: the caller must issue `vm.add-disk`.
     NotPresent,
@@ -4534,17 +4537,30 @@ enum DiskReplayDecision {
         live: Option<LiveDiskImageType>,
         declared: &'static str,
     },
-    /// The live device exists but its open mode cannot be read.
+    /// The caller declared a serial, but the live device carries a different
+    /// one.
+    RefuseSerialMismatch {
+        live: Option<String>,
+        declared: String,
+    },
+    /// The live device exists but its open mode or requested serial cannot be
+    /// read.
     RefuseUninspectable,
 }
 
 /// Decide whether an already-present live disk satisfies an attach request.
 ///
 /// Idempotent replay is intent-complete: path/id (established by the parser),
-/// `direct`, and the declared `image_type` must all agree. A direct device
-/// satisfies a buffered request (stronger guarantee), but a buffered device
-/// can never satisfy a direct request: migration/precopy would read a
-/// page-cache-backed image and silently violate the O_DIRECT contract.
+/// `serial` (when declared), `direct`, and the declared `image_type` must all
+/// agree. A direct device satisfies a buffered request (stronger guarantee),
+/// but a buffered device can never satisfy a direct request: migration/precopy
+/// would read a page-cache-backed image and silently violate the O_DIRECT
+/// contract.
+///
+/// A declared serial is strict: reporting success while the guest keeps a
+/// different (or absent) virtio-blk identity would make the persisted payload
+/// lie about the running device and let migration trust a serial the guest
+/// does not expose. Legacy callers that omit `serial` keep the wildcard.
 ///
 /// A declared type is strict: the live device must resolve to the same type,
 /// because reporting success while the guest keeps a differently-formatted fd
@@ -4554,7 +4570,23 @@ enum DiskReplayDecision {
 fn disk_replay_decision(params: &AddDiskParams, live: LiveDiskState) -> DiskReplayDecision {
     match live {
         LiveDiskState::Absent => DiskReplayDecision::NotPresent,
-        LiveDiskState::Present { direct, image_type } => {
+        LiveDiskState::Present {
+            direct,
+            image_type,
+            serial,
+        } => {
+            if let Some(declared) = params.serial.as_deref() {
+                match serial.as_deref() {
+                    Some(actual) if actual == declared => {}
+                    Some(_) => {
+                        return DiskReplayDecision::RefuseSerialMismatch {
+                            live: serial,
+                            declared: declared.to_string(),
+                        };
+                    }
+                    None => return DiskReplayDecision::RefuseUninspectable,
+                }
+            }
             if let Some(declared) = params
                 .image_type
                 .as_deref()
@@ -4840,15 +4872,52 @@ fn live_disk_state_from_info(info: &serde_json::Value, params: &AddDiskParams) -
     if disk_field(disk, "path") != Some(path.as_ref()) {
         return LiveDiskState::Uninspectable;
     }
+    // #1251: replay must verify the live virtio-blk serial when the caller
+    // requested one. A requested serial that is missing or malformed in
+    // `vm.info` cannot prove the live identity, so fail closed; legacy callers
+    // (no requested serial) keep the compatibility wildcard.
+    let serial = match (params.serial.as_deref(), live_disk_serial(disk)) {
+        (Some(_), LiveDiskSerial::Valid(serial)) => Some(serial),
+        (Some(_), LiveDiskSerial::Absent | LiveDiskSerial::Malformed) => {
+            return LiveDiskState::Uninspectable;
+        }
+        (None, LiveDiskSerial::Valid(serial)) => Some(serial),
+        (None, LiveDiskSerial::Absent | LiveDiskSerial::Malformed) => None,
+    };
     match disk.get("direct").and_then(|v| v.as_bool()) {
         Some(direct) => LiveDiskState::Present {
             direct,
             image_type: live_disk_image_type(disk),
+            serial,
         },
         // Cloud Hypervisor always serializes `DiskConfig.direct`; a missing or
         // non-boolean field means this config cannot be trusted to prove the
         // open mode, so fail closed instead of assuming buffered or direct.
         None => LiveDiskState::Uninspectable,
+    }
+}
+
+/// Resolve a live disk's `serial` field against the shared persisted-serial
+/// contract. Missing/null is `Absent`, a valid printable ASCII string is
+/// `Valid`, and anything else is `Malformed` (never guessed or truncated).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LiveDiskSerial {
+    Absent,
+    Valid(String),
+    Malformed,
+}
+
+fn live_disk_serial(disk: &serde_json::Value) -> LiveDiskSerial {
+    match disk.get("serial") {
+        None | Some(serde_json::Value::Null) => LiveDiskSerial::Absent,
+        Some(serde_json::Value::String(serial)) => {
+            if chv_hypervisor_api::validate_virtio_blk_serial(serial).is_ok() {
+                LiveDiskSerial::Valid(serial.clone())
+            } else {
+                LiveDiskSerial::Malformed
+            }
+        }
+        Some(_) => LiveDiskSerial::Malformed,
     }
 }
 
@@ -4874,8 +4943,9 @@ fn buffered_live_disk_refusal(params: &AddDiskParams) -> ChvError {
 fn uninspectable_live_disk_refusal(params: &AddDiskParams) -> ChvError {
     ChvError::AttachDiskLiveSpecUnresolved {
         attachment_id: disk_identity(params),
-        reason: "the live disk is present but its identity or open mode (config.direct) \
-                 could not be determined; detach and re-attach before relying on direct I/O"
+        reason: "the live disk is present but its identity, serial, or open mode \
+                 (config.direct) could not be determined; detach and re-attach before \
+                 relying on direct I/O or the requested serial"
             .to_string(),
     }
 }
@@ -4898,6 +4968,21 @@ fn image_type_mismatch_refusal(
             "the live device's image_type is {live}, but the caller declared {declared}; \
              refusing an idempotent replay that would report success while the device stays \
              {live}; detach and re-attach to change the format"
+        ),
+    }
+}
+
+/// Typed refusal when the caller declared a serial but the live device carries
+/// a different one. Reporting success would persist a serial the running guest
+/// does not have, so the payload is deliberately left untouched.
+fn serial_mismatch_refusal(params: &AddDiskParams, live: Option<&str>, declared: &str) -> ChvError {
+    let live = live.unwrap_or("unresolved");
+    ChvError::AttachDiskSerialMismatch {
+        attachment_id: disk_identity(params),
+        reason: format!(
+            "the live device's serial is {live}, but the caller requested {declared}; \
+             refusing an idempotent replay that would report success while the guest keeps \
+             {live}; detach and re-attach to change the serial"
         ),
     }
 }
@@ -12137,13 +12222,25 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 // format, so the payload must keep describing that format.
                 return Err(image_type_mismatch_refusal(params, live, declared));
             }
+            DiskReplayDecision::RefuseSerialMismatch { live, declared } => {
+                warn!(
+                    vm_id = %vm_id,
+                    path = %params.path.display(),
+                    op = operation_id.unwrap_or("-"),
+                    marker = "ATTACH_DISK_SERIAL_MISMATCH",
+                    "refusing an attach: the live device serial does not match the requested serial"
+                );
+                // Never persist here: the running device keeps its live
+                // serial, so the payload must not claim the requested one.
+                return Err(serial_mismatch_refusal(params, live.as_deref(), &declared));
+            }
             DiskReplayDecision::RefuseUninspectable => {
                 warn!(
                     vm_id = %vm_id,
                     path = %params.path.display(),
                     op = operation_id.unwrap_or("-"),
                     marker = "ATTACH_DISK_LIVE_SPEC_UNRESOLVED",
-                    "refusing an attach: the live disk's open mode could not be determined"
+                    "refusing an attach: the live disk's open mode or serial could not be determined"
                 );
                 return Err(uninspectable_live_disk_refusal(params));
             }
@@ -12182,6 +12279,9 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                         DiskReplayDecision::RefuseImageTypeMismatch { live, declared } => {
                             Err(image_type_mismatch_refusal(params, live, declared))
                         }
+                        DiskReplayDecision::RefuseSerialMismatch { live, declared } => {
+                            Err(serial_mismatch_refusal(params, live.as_deref(), &declared))
+                        }
                         DiskReplayDecision::RefuseUninspectable => {
                             Err(uninspectable_live_disk_refusal(params))
                         }
@@ -12210,6 +12310,9 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                     DiskReplayDecision::RefuseBuffered => Err(buffered_live_disk_refusal(params)),
                     DiskReplayDecision::RefuseImageTypeMismatch { live, declared } => {
                         Err(image_type_mismatch_refusal(params, live, declared))
+                    }
+                    DiskReplayDecision::RefuseSerialMismatch { live, declared } => {
+                        Err(serial_mismatch_refusal(params, live.as_deref(), &declared))
                     }
                     DiskReplayDecision::RefuseUninspectable => {
                         Err(uninspectable_live_disk_refusal(params))
@@ -12252,6 +12355,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             DiskReplayDecision::NotPresent => chv_hypervisor_api::AddedDiskObservation::Absent,
             DiskReplayDecision::RefuseBuffered
             | DiskReplayDecision::RefuseImageTypeMismatch { .. }
+            | DiskReplayDecision::RefuseSerialMismatch { .. }
             | DiskReplayDecision::RefuseUninspectable => {
                 chv_hypervisor_api::AddedDiskObservation::Uninspectable
             }
@@ -14575,8 +14679,10 @@ done
             "mismatch must name the serial field: {error:?}"
         );
 
-        // An existing pre-serial entry converges in place to the declared
-        // serial without duplicating the disk.
+        // Persistence upserts an existing entry lacking a serial to the
+        // declared serial without duplicating the disk (the live replay path
+        // still refuses before reaching this helper if the live serial is
+        // absent or divergent).
         std::fs::write(
             &config,
             serde_json::json!({
@@ -14610,10 +14716,12 @@ done
         let direct = LiveDiskState::Present {
             direct: true,
             image_type: None,
+            serial: None,
         };
         let buffered = LiveDiskState::Present {
             direct: false,
             image_type: None,
+            serial: None,
         };
         let request = |direct: bool| AddDiskParams {
             path: PathBuf::from("/mnt/chv-shared/vol-live.img"),
@@ -14629,7 +14737,7 @@ done
             DiskReplayDecision::NotPresent
         );
         assert_eq!(
-            disk_replay_decision(&request(true), direct),
+            disk_replay_decision(&request(true), direct.clone()),
             DiskReplayDecision::Accept
         );
         // A direct device satisfies a buffered request (stronger guarantee).
@@ -14638,7 +14746,7 @@ done
             DiskReplayDecision::Accept
         );
         assert_eq!(
-            disk_replay_decision(&request(false), buffered),
+            disk_replay_decision(&request(false), buffered.clone()),
             DiskReplayDecision::Accept
         );
         // A buffered device can never satisfy a direct-intent attach.
@@ -14674,6 +14782,7 @@ done
         let live = |image_type: Option<LiveDiskImageType>| LiveDiskState::Present {
             direct: false,
             image_type,
+            serial: None,
         };
 
         // Running Raw + declared Qcow2: refuse, not a false success.
@@ -14714,6 +14823,54 @@ done
         );
     }
 
+    /// #1251: an idempotent replay with a requested serial must match the live
+    /// virtio-blk serial; no declaration keeps the legacy wildcard.
+    #[test]
+    fn disk_replay_decision_requires_a_declared_serial_to_match() {
+        use chv_hypervisor_api::AddDiskParams;
+        let requested = chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-live").unwrap();
+        let other = chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-other").unwrap();
+        let request = |serial: Option<&str>| AddDiskParams {
+            path: PathBuf::from("/mnt/chv-shared/vol-live.img"),
+            read_only: false,
+            id: Some("vol-live".to_string()),
+            serial: serial.map(str::to_string),
+            image_type: None,
+            direct: false,
+        };
+        let live = |serial: Option<&str>| LiveDiskState::Present {
+            direct: false,
+            image_type: None,
+            serial: serial.map(str::to_string),
+        };
+
+        assert_eq!(
+            disk_replay_decision(&request(Some(&requested)), live(Some(&requested))),
+            DiskReplayDecision::Accept
+        );
+        assert_eq!(
+            disk_replay_decision(&request(Some(&requested)), live(Some(&other))),
+            DiskReplayDecision::RefuseSerialMismatch {
+                live: Some(other.clone()),
+                declared: requested.clone(),
+            }
+        );
+        // A requested serial against an unresolved live serial fails closed.
+        assert_eq!(
+            disk_replay_decision(&request(Some(&requested)), live(None)),
+            DiskReplayDecision::RefuseUninspectable
+        );
+        // Legacy callers without a requested serial keep the wildcard.
+        assert_eq!(
+            disk_replay_decision(&request(None), live(Some(&other))),
+            DiskReplayDecision::Accept
+        );
+        assert_eq!(
+            disk_replay_decision(&request(None), live(None)),
+            DiskReplayDecision::Accept
+        );
+    }
+
     #[test]
     fn live_disk_image_type_is_parsed_case_insensitively() {
         use chv_hypervisor_api::AddDiskParams;
@@ -14743,6 +14900,7 @@ done
             LiveDiskState::Present {
                 direct: false,
                 image_type: Some(LiveDiskImageType::Raw),
+                serial: None,
             }
         );
         assert_eq!(
@@ -14750,6 +14908,7 @@ done
             LiveDiskState::Present {
                 direct: false,
                 image_type: Some(LiveDiskImageType::Qcow2),
+                serial: None,
             }
         );
         // Unknown/absent is unresolved, never guessed.
@@ -14759,8 +14918,101 @@ done
                 LiveDiskState::Present {
                     direct: false,
                     image_type: None,
+                    serial: None,
                 },
                 "{unknown}"
+            );
+        }
+    }
+
+    /// #1251: `vm.info` serial resolution: requested serials must be present
+    /// and valid, divergent serials resolve for comparison, and legacy requests
+    /// keep the compatibility wildcard.
+    #[test]
+    fn live_disk_state_parser_resolves_serial_for_requested_replays() {
+        use chv_hypervisor_api::AddDiskParams;
+        let requested = chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-live").unwrap();
+        let other = chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-other").unwrap();
+        let base = AddDiskParams {
+            path: PathBuf::from("/mnt/chv-shared/vol-live.img"),
+            read_only: false,
+            id: Some("vol-live".to_string()),
+            serial: Some(requested.clone()),
+            image_type: None,
+            direct: true,
+        };
+        let state = |params: &AddDiskParams, serial: serde_json::Value| {
+            let mut disk = serde_json::json!({
+                "id": "vol-live",
+                "path": "/mnt/chv-shared/vol-live.img",
+                "direct": true,
+            });
+            if !serial.is_null() {
+                disk["serial"] = serial;
+            }
+            live_disk_state_from_info(&serde_json::json!({"config": {"disks": [disk]}}), params)
+        };
+
+        assert_eq!(
+            state(&base, serde_json::json!(requested)),
+            LiveDiskState::Present {
+                direct: true,
+                image_type: None,
+                serial: Some(requested.clone()),
+            }
+        );
+        assert_eq!(
+            state(&base, serde_json::json!(other)),
+            LiveDiskState::Present {
+                direct: true,
+                image_type: None,
+                serial: Some(other.clone()),
+            }
+        );
+
+        // Missing/null/malformed live serial cannot prove the requested
+        // identity: uninspectable rather than present or absent.
+        for missing_or_malformed in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!("bad\nserial"),
+            serde_json::json!(123),
+            serde_json::json!("x".repeat(21)),
+        ] {
+            assert_eq!(
+                state(&base, missing_or_malformed.clone()),
+                LiveDiskState::Uninspectable,
+                "{missing_or_malformed}"
+            );
+        }
+
+        // Legacy caller: no requested serial is a wildcard even when the live
+        // serial is absent, divergent, or malformed.
+        let legacy = AddDiskParams {
+            serial: None,
+            ..base
+        };
+        assert_eq!(
+            state(&legacy, serde_json::json!(other)),
+            LiveDiskState::Present {
+                direct: true,
+                image_type: None,
+                serial: Some(other),
+            }
+        );
+        for ignored in [
+            serde_json::Value::Null,
+            serde_json::json!("bad\nserial"),
+            serde_json::json!(123),
+        ] {
+            assert_eq!(
+                state(&legacy, ignored.clone()),
+                LiveDiskState::Present {
+                    direct: true,
+                    image_type: None,
+                    serial: None,
+                },
+                "{ignored}"
             );
         }
     }
@@ -14784,6 +15036,7 @@ done
             LiveDiskState::Present {
                 direct: false,
                 image_type: None,
+                serial: None,
             }
         );
 
@@ -16672,6 +16925,264 @@ done
         assert!(
             requests[2].starts_with("GET /api/v1/vm.info"),
             "the replay must see the body-applied direct device: {requests:?}"
+        );
+
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// #1251: a hot-add with a derived serial records the serial in the wire
+    /// body and an idempotent replay accepts only the matching live serial.
+    #[tokio::test]
+    async fn hot_add_with_serial_replays_only_when_live_serial_matches() {
+        use chv_hypervisor_api::AddDiskParams;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-wire-serial";
+        let volume_id = "vol-wire-serial";
+        let path = format!("/mnt/chv-shared/{volume_id}.img");
+        let serial = chv_hypervisor_api::virtio_blk_serial_for_volume_id(volume_id).unwrap();
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 4).await;
+        std::fs::write(vm_config_file(&vm_dir), r#"{"cpus":1,"disks":[]}"#).unwrap();
+        let params = AddDiskParams {
+            path: PathBuf::from(&path),
+            read_only: false,
+            id: Some(volume_id.to_string()),
+            serial: Some(serial.clone()),
+            image_type: None,
+            direct: true,
+        };
+
+        adapter
+            .add_disk(vm_id, &params, Some("op-wire-serial"))
+            .await
+            .expect("the serialized hot-add must succeed");
+        let replay = adapter
+            .add_disk(vm_id, &params, Some("op-wire-serial-replay"))
+            .await
+            .expect("a replay with the same live serial must converge");
+        assert_eq!(replay, "already-present");
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+        assert!(requests[1].starts_with("PUT /api/v1/vm.add-disk"));
+        assert!(
+            requests[2].starts_with("GET /api/v1/vm.info"),
+            "the replay must inspect the serialized live disk: {requests:?}"
+        );
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        assert_eq!(persisted["disks"][0]["serial"], serial);
+
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// #1251: a replay with a requested serial must refuse when the live disk
+    /// is missing that serial, without persisting the requested identity.
+    #[tokio::test]
+    async fn serial_replay_refuses_an_absent_live_serial_and_keeps_the_payload() {
+        use chv_hypervisor_api::AddDiskParams;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-live-serial-absent";
+        let volume_id = "vol-live-serial-absent";
+        let path = format!("/mnt/chv-shared/{volume_id}.img");
+        let serial = chv_hypervisor_api::virtio_blk_serial_for_volume_id(volume_id).unwrap();
+        let (adapter, mock, _console_peer, vm_dir) = hotplug_test_adapter(
+            dir.path(),
+            vm_id,
+            vec![serde_json::json!({
+                "id": volume_id,
+                "path": path,
+                "direct": true,
+                "image_type": "Raw",
+            })],
+            2,
+        )
+        .await;
+        let initial = serde_json::json!({
+            "cpus": 1,
+            "disks": [{"id": volume_id, "path": path, "image_type": "Raw", "direct": true}],
+        })
+        .to_string();
+        std::fs::write(vm_config_file(&vm_dir), &initial).unwrap();
+        let params = AddDiskParams {
+            path: PathBuf::from(&path),
+            read_only: false,
+            id: Some(volume_id.to_string()),
+            serial: Some(serial.clone()),
+            image_type: Some("raw".to_string()),
+            direct: true,
+        };
+
+        let error = adapter
+            .add_disk(vm_id, &params, Some("op-live-serial-absent"))
+            .await
+            .expect_err("a live disk without the requested serial must not replay as success");
+        match error {
+            ChvError::AttachDiskLiveSpecUnresolved {
+                attachment_id,
+                reason,
+            } => {
+                assert_eq!(attachment_id, volume_id);
+                assert!(reason.contains("serial"), "{reason}");
+            }
+            other => panic!("expected a typed unresolved-spec refusal, got {other:?}"),
+        }
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+        assert_eq!(
+            std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap(),
+            initial,
+            "the refusal must not persist the requested serial into vm-config.json"
+        );
+
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// #1251: a replay with a requested serial must refuse a divergent live
+    /// serial with the typed serial-mismatch refusal and leave the payload
+    /// untouched.
+    #[tokio::test]
+    async fn serial_replay_refuses_a_divergent_live_serial_and_keeps_the_payload() {
+        use chv_hypervisor_api::AddDiskParams;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-live-serial-divergent";
+        let volume_id = "vol-live-serial-divergent";
+        let path = format!("/mnt/chv-shared/{volume_id}.img");
+        let requested = chv_hypervisor_api::virtio_blk_serial_for_volume_id(volume_id).unwrap();
+        let live_serial =
+            chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-someone-else").unwrap();
+        assert_ne!(requested, live_serial);
+        let (adapter, mock, _console_peer, vm_dir) = hotplug_test_adapter(
+            dir.path(),
+            vm_id,
+            vec![serde_json::json!({
+                "id": volume_id,
+                "path": path,
+                "direct": true,
+                "image_type": "Raw",
+                "serial": live_serial,
+            })],
+            2,
+        )
+        .await;
+        let initial = serde_json::json!({
+            "cpus": 1,
+            "disks": [{
+                "id": volume_id,
+                "path": path,
+                "image_type": "Raw",
+                "direct": true,
+                "serial": live_serial,
+            }],
+        })
+        .to_string();
+        std::fs::write(vm_config_file(&vm_dir), &initial).unwrap();
+        let params = AddDiskParams {
+            path: PathBuf::from(&path),
+            read_only: false,
+            id: Some(volume_id.to_string()),
+            serial: Some(requested.clone()),
+            image_type: Some("raw".to_string()),
+            direct: true,
+        };
+
+        let error = adapter
+            .add_disk(vm_id, &params, Some("op-live-serial-divergent"))
+            .await
+            .expect_err("a divergent live serial must not replay as success");
+        match error {
+            ChvError::AttachDiskSerialMismatch {
+                attachment_id,
+                reason,
+            } => {
+                assert_eq!(attachment_id, volume_id);
+                assert!(
+                    reason.contains(&live_serial) && reason.contains(&requested),
+                    "the refusal must name both serials: {reason}"
+                );
+            }
+            other => panic!("expected a typed serial-mismatch refusal, got {other:?}"),
+        }
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+        assert_eq!(
+            std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap(),
+            initial,
+            "the refusal must not overwrite the persisted serial with the requested one"
+        );
+
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// #1251: post-add observation is serial-aware: matching serial is Present,
+    /// while absent or divergent live serials are Uninspectable.
+    #[tokio::test]
+    async fn observe_added_disk_requires_matching_live_serial_when_requested() {
+        use chv_hypervisor_api::AddDiskParams;
+        use chv_hypervisor_api::AddedDiskObservation;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-observe-serial";
+        let volume_id = "vol-observe-serial";
+        let path = format!("/mnt/chv-shared/{volume_id}.img");
+        let requested = chv_hypervisor_api::virtio_blk_serial_for_volume_id(volume_id).unwrap();
+        let other =
+            chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-observe-other").unwrap();
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 4).await;
+        let params = AddDiskParams {
+            path: PathBuf::from(&path),
+            read_only: false,
+            id: Some(volume_id.to_string()),
+            serial: Some(requested.clone()),
+            image_type: None,
+            direct: true,
+        };
+
+        mock.set_vm_info_disks(vec![serde_json::json!({
+            "id": volume_id,
+            "path": path,
+            "direct": true,
+            "serial": requested,
+        })]);
+        assert_eq!(
+            adapter
+                .observe_added_disk(vm_id, &params, Some("op-observe-match"))
+                .await
+                .unwrap(),
+            AddedDiskObservation::Present
+        );
+
+        mock.set_vm_info_disks(vec![serde_json::json!({
+            "id": volume_id,
+            "path": path,
+            "direct": true,
+        })]);
+        assert_eq!(
+            adapter
+                .observe_added_disk(vm_id, &params, Some("op-observe-absent"))
+                .await
+                .unwrap(),
+            AddedDiskObservation::Uninspectable
+        );
+
+        mock.set_vm_info_disks(vec![serde_json::json!({
+            "id": volume_id,
+            "path": path,
+            "direct": true,
+            "serial": other,
+        })]);
+        assert_eq!(
+            adapter
+                .observe_added_disk(vm_id, &params, Some("op-observe-divergent"))
+                .await
+                .unwrap(),
+            AddedDiskObservation::Uninspectable
         );
 
         teardown_watchdog_vm(&adapter, vm_id).await;
@@ -22961,7 +23472,7 @@ done
                                 serde_json::from_str::<serde_json::Value>(body.trim())
                             {
                                 let mut live = serde_json::Map::new();
-                                for key in ["id", "path", "direct"] {
+                                for key in ["id", "path", "direct", "serial"] {
                                     if let Some(value) = parsed.get(key) {
                                         live.insert(key.to_string(), value.clone());
                                     }

@@ -148,6 +148,8 @@ describe('diskSerialPresentation', () => {
 		});
 		expect(DISK_SERIAL_BY_ID_PREFIX).toBe('/dev/disk/by-id/virtio-');
 		expect(DISK_SERIAL_GUEST_NOTE).toContain('/dev/disk/by-id/virtio-<serial>');
+		expect(DISK_SERIAL_GUEST_NOTE).toContain('not backfilled by stop/start or respawn');
+		expect(DISK_SERIAL_GUEST_NOTE).toContain('recreation/rebuild');
 	});
 
 	it('omits missing or blank serials instead of fabricating an identity', () => {

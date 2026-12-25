@@ -2711,7 +2711,9 @@ async fn source_applied_disk_spec_is_required_and_must_prove_direct_io() {
     .await;
 
     // #1251: a pre-serial source config lacks the deterministic serial and
-    // fails closed (cold boot converges vm-config.json before migration).
+    // fails closed; stop/start or respawn does not backfill vm-config.json, so
+    // the VM must be recreated/rebuilt through the create path (or its config
+    // regenerated) before retrying migration.
     let vm = h.create_running_source("vm-disk-serial-missing").await;
     h.write_source_disk_config(
         "vm-disk-serial-missing",
@@ -2736,6 +2738,14 @@ async fn source_applied_disk_spec_is_required_and_must_prove_direct_io() {
     assert!(
         reason.contains("serial") && reason.contains("deterministic"),
         "missing-serial refusal must name the serial mismatch detail: {reason}"
+    );
+    assert!(
+        reason.contains("recreate") && reason.contains("regenerate"),
+        "missing-serial refusal must not tell operators a cold boot converges the config: {reason}"
+    );
+    assert!(
+        !reason.contains("cold boot"),
+        "pre-serial configs are not backfilled by cold boot: {reason}"
     );
 
     // A persisted serial for a different durable volume id is refused rather

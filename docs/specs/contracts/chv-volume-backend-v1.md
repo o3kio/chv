@@ -285,14 +285,19 @@ definitions remain valid and omit the key.
   plane and WebUI (VM Hardware → Disks, the VM summary attachments, and the
   technical-details volume list show the serial plus the by-id hint). Backfilling
   or changing a serial on an existing definition never mutates a live device in
-  place; the guest observes the persisted serial on the next cold boot/respawn.
-  A pre-serial persisted `vm-config.json` converges on that cold boot/apply. A
-  newly hot-added disk receives the serial in its live add-disk payload.
+  place: a disk created or hot-added with a serial carries it in the
+  Cloud Hypervisor payload, and the guest observes the persisted serial on the
+  next cold boot/respawn. A pre-serial persisted `vm-config.json` is not
+  backfilled by stop/start or respawn; serial-aware operations refuse it, and the
+  VM must be recreated/rebuilt through the create path (or its config otherwise
+  regenerated with derived serials) before the guest or migration sees a serial.
 - **Create and hot-add:** both `vm.create` and live `/vm.add-disk` payloads carry
   the same serial for the same durable volume id, and a hot-added disk persists
   the serial into `vm-config.json` so respawn replays the same guest identity.
-  Legacy callers that omit `serial` keep pre-serial behavior; an already
-  persisted serial is not erased.
+  Live hot-add replay compares the requested serial against the live `vm.info`
+  serial: a missing/malformed or divergent live serial fails closed without
+  persisting the requested serial. Legacy callers that omit `serial` keep
+  pre-serial behavior; an already persisted serial is not erased.
 - **Legacy `AddDisk` fallback:** the legacy `AddDiskRequest` contract has no
   separate volume-id field. Its `disk_id` is treated as the durable CHV volume
   id fallback (the same identity legacy create emits as the disk `id`); empty or
@@ -304,8 +309,10 @@ definitions remain valid and omit the key.
   configs. Shared-storage migration preflight on the source requires each
   applied data disk's persisted serial to equal the deterministic serial of its
   declared `storage_ref` and derives destination disks from the same durable id;
-  missing or mismatched serials fail closed as `MIGRATION_DISK_SPEC_UNRESOLVED`
-  (cold boot converges a pre-serial source config before migration).
+  missing or mismatched serials fail closed as `MIGRATION_DISK_SPEC_UNRESOLVED`.
+  Stop/start or respawn does not backfill a pre-serial source config; recreate or
+  rebuild the VM through the create path (or regenerate `vm-config.json` with the
+  derived serials) before retrying migration.
 
 ### 4.3 `detach`
 

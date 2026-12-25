@@ -25,7 +25,7 @@ export const DISK_RESIZE_DISABLED_REASON =
 export const DISK_SERIAL_BY_ID_PREFIX = '/dev/disk/by-id/virtio-';
 
 export const DISK_SERIAL_GUEST_NOTE =
-	'Disk serials are read-only and derived from the durable volume ID; Linux guests expose /dev/disk/by-id/virtio-<serial> on the next cold boot.';
+	'Disk serials are read-only and derived from the durable volume ID; Linux guests expose /dev/disk/by-id/virtio-<serial> for disks created or hot-added with a serial. Pre-serial configs are not backfilled by stop/start or respawn and require VM recreation/rebuild through the create path (or regenerating the config).';
 
 export type DiskSerialPresentation = {
 	serial: string;

@@ -937,6 +937,7 @@ impl CloudHypervisorCoreRuntime {
             ChvError::AttachDiskLiveSpecUnresolved { .. } => {
                 RuntimeFailure::AttachDiskLiveSpecUnresolved
             }
+            ChvError::AttachDiskSerialMismatch { .. } => RuntimeFailure::AttachDiskSerialMismatch,
             ChvError::AttachDiskLiveStateUnknown { .. } => {
                 RuntimeFailure::AttachDiskLiveStateUnknown
             }
@@ -7193,13 +7194,15 @@ impl CloudHypervisorCoreRuntime {
             // #1251: the source's applied persisted disk must carry the exact
             // deterministic serial for the same durable volume id the
             // destination derives, otherwise the migration would move a guest
-            // device with different by-id identity. Fail closed; a pre-serial
-            // config converges only after a cold boot/apply.
+            // device with different by-id identity. Fail closed; stop/start or
+            // respawn does not backfill a pre-serial config, so operators must
+            // recreate/rebuild the VM through the create path or otherwise
+            // regenerate vm-config.json with the derived serials.
             if disk.serial != Some(expected_serial.as_str()) {
                 return Err(Self::migration_precondition(
                     "MIGRATION_DISK_SPEC_UNRESOLVED",
                     format!(
-                        "source vm {vm_id} applied disk {} serial {:?} does not match the deterministic serial {expected_serial:?} for the declared durable volume id; refusing shared-storage migration because the destination serial would differ (cold boot the VM to converge vm-config.json if this is a pre-serial config)",
+                        "source vm {vm_id} applied disk {} serial {:?} does not match the deterministic serial {expected_serial:?} for the declared durable volume id; refusing shared-storage migration because the destination serial would differ (stop/start or respawn does not backfill a pre-serial config; recreate/rebuild the VM through the create path or regenerate vm-config.json with the derived serial before retrying)",
                         storage.storage_ref, disk.serial
                     ),
                 ));
