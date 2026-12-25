@@ -1858,6 +1858,18 @@ impl OperationService {
                         "update definitions cannot change vsock configuration".to_owned(),
                     ));
                 }
+                // #1250: a pre-identity VM may receive its stable platform
+                // identity exactly once (`None -> Some`). Any later change or
+                // removal is refused; Core classifies this as metadata-only.
+                cellhv_core_types::validate_platform_identity_transition(
+                    current.platform.as_ref(),
+                    definition.platform.as_ref(),
+                )
+                .map_err(|reason| {
+                    OperationServiceError::Invalid(format!(
+                        "update definitions cannot change platform identity: {reason}"
+                    ))
+                })?;
 
                 Ok(Some(definition.clone()))
             }
@@ -3562,6 +3574,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_tuning: None,
             vsock: None,
+            platform: None,
         }
     }
 
@@ -4599,6 +4612,131 @@ mod tests {
     }
 
     #[test]
+    fn update_vm_platform_identity_is_one_time_and_metadata_only() {
+        let (_dir, _path, mut service) = service();
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let other = "6ba7b810-9dad-41d1-80b4-00c04fd430c8";
+
+        let mut invalid_create = vm("platform-invalid");
+        invalid_create.platform = Some(cellhv_core_types::PlatformIdentity::new(
+            "550E8400-E29B-41D4-A716-446655440000",
+        ));
+        assert!(matches!(
+            service.submit(submission(
+                MutationCommand::CreateVm {
+                    definition: invalid_create,
+                },
+                "create-platform-invalid",
+                "create-platform-invalid",
+                1,
+            )),
+            Err(OperationServiceError::Invalid(_))
+        ));
+
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("a"),
+                },
+                "create-a",
+                "create-a",
+                1,
+            ))
+            .unwrap();
+        let initial = service.vm(&VmId::new("a").unwrap()).unwrap();
+        assert_eq!(initial.platform, None);
+
+        // Existing VMs may receive their identity exactly once; the change is
+        // metadata-only so a live VMM is not touched until the next cold boot.
+        let mut assign = initial.clone();
+        assign.resource_version = version(2);
+        assign.platform = Some(cellhv_core_types::PlatformIdentity::new(uuid));
+        let accepted = service
+            .submit(submission(
+                MutationCommand::UpdateVm { definition: assign },
+                "update-platform-assign",
+                "update-platform-assign",
+                initial.resource_version.get(),
+            ))
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        let assigned = service.vm(&VmId::new("a").unwrap()).unwrap();
+        assert_eq!(
+            assigned.platform,
+            Some(cellhv_core_types::PlatformIdentity::new(uuid))
+        );
+        let entry = service
+            .operation(&OperationId::new("update-platform-assign").unwrap())
+            .unwrap();
+        assert_eq!(
+            entry.update_vm_effect,
+            Some(cellhv_core_types::UpdateVmEffect::MetadataOnly)
+        );
+        assert_eq!(entry.update_vm_platform_assigned, Some(true));
+
+        // Keeping the exact assigned identity remains a valid metadata-only
+        // update.
+        let mut same = assigned.clone();
+        same.resource_version = assigned.resource_version.next().unwrap();
+        service
+            .submit(submission(
+                MutationCommand::UpdateVm { definition: same },
+                "update-platform-same",
+                "update-platform-same",
+                assigned.resource_version.get(),
+            ))
+            .unwrap();
+        let same_entry = service
+            .operation(&OperationId::new("update-platform-same").unwrap())
+            .unwrap();
+        assert_eq!(
+            same_entry.update_vm_effect,
+            Some(cellhv_core_types::UpdateVmEffect::MetadataOnly)
+        );
+        assert_eq!(same_entry.update_vm_platform_assigned, Some(false));
+        let current = service.vm(&VmId::new("a").unwrap()).unwrap();
+        assert_eq!(
+            current.platform,
+            Some(cellhv_core_types::PlatformIdentity::new(uuid))
+        );
+
+        for (label, next) in [
+            (
+                "change",
+                Some(cellhv_core_types::PlatformIdentity::new(other)),
+            ),
+            ("removal", None),
+        ] {
+            let mut candidate = current.clone();
+            candidate.resource_version = current.resource_version.next().unwrap();
+            candidate.platform = next;
+            let operation_id = format!("update-platform-{label}");
+            let error = service
+                .submit(submission(
+                    MutationCommand::UpdateVm {
+                        definition: candidate,
+                    },
+                    &operation_id,
+                    &operation_id,
+                    current.resource_version.get(),
+                ))
+                .unwrap_err();
+            assert!(
+                matches!(error, OperationServiceError::Invalid(_)),
+                "{label} must be rejected as invalid, got {error:?}"
+            );
+            assert!(service
+                .operation(&OperationId::new(operation_id).unwrap())
+                .is_err());
+        }
+        assert_eq!(
+            service.vm(&VmId::new("a").unwrap()).unwrap(),
+            current,
+            "refused platform identity drift/removal must leave desired state unchanged"
+        );
+    }
+
+    #[test]
     fn update_vm_metadata_only_and_compute_changes_derive_authoritative_effect() {
         let (_dir, _path, mut service) = service();
         service
@@ -4641,6 +4779,7 @@ mod tests {
             entry.update_vm_effect,
             Some(cellhv_core_types::UpdateVmEffect::MetadataOnly)
         );
+        assert_eq!(entry.update_vm_platform_assigned, Some(false));
         assert!(entry.request.get("effect").is_none());
         assert!(entry.request["command"]["update_vm"]
             .get("effect")
@@ -4739,13 +4878,14 @@ mod tests {
                 3,
             ))
             .unwrap();
+        let combined_entry = service
+            .operation(&OperationId::new("update-combined").unwrap())
+            .unwrap();
         assert_eq!(
-            service
-                .operation(&OperationId::new("update-combined").unwrap())
-                .unwrap()
-                .update_vm_effect,
+            combined_entry.update_vm_effect,
             Some(cellhv_core_types::UpdateVmEffect::ComputeChanged)
         );
+        assert_eq!(combined_entry.update_vm_platform_assigned, Some(false));
 
         // A complete no-op (compute and metadata both unchanged) is also
         // metadata-only: runtime convergence must not touch the VMM/adapter.
@@ -4783,13 +4923,14 @@ mod tests {
                 5,
             ))
             .unwrap();
+        let compute_entry = service
+            .operation(&OperationId::new("update-compute").unwrap())
+            .unwrap();
         assert_eq!(
-            service
-                .operation(&OperationId::new("update-compute").unwrap())
-                .unwrap()
-                .update_vm_effect,
+            compute_entry.update_vm_effect,
             Some(cellhv_core_types::UpdateVmEffect::ComputeChanged)
         );
+        assert_eq!(compute_entry.update_vm_platform_assigned, Some(false));
     }
 
     #[test]

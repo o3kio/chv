@@ -621,6 +621,7 @@ impl ReconcileService for ReconcileServiceImplementation {
                     boot_mode: spec.boot_mode,
                     desired_power_state: spec.desired_power_state,
                     vsock_enabled: None,
+                    platform_uuid: None,
                     requested_unix_ms: now,
                 },
                 audit.map(AdoptedAudit::insert),

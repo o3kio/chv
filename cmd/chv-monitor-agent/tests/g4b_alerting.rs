@@ -848,6 +848,7 @@ async fn g4b_real_vm_alerting_and_signed_notifications() {
         cloud_init_userdata: Some(guest_userdata(&ssh_pubkey)),
         hypervisor_overrides: None,
         vsock: None,
+        platform_identity: None,
     };
 
     checkpoint("creating vm (production adapter, seed built)");

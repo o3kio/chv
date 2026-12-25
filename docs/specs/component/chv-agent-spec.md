@@ -67,6 +67,26 @@
 - stale desired-state generations must be rejected
 - generation values are monotonic decimal strings, non-numeric values are invalid
 
+Stable guest platform identity (#1250): the agent carries the optional
+`platform` identity (`uuid`, default-empty `oem_strings`) from the control
+plane `AgentVmSpec` through agent `VmSpec`, Core `VmDefinition`, cache
+projection, and `VmConfig` into the persisted `vm-config.json` create payload.
+The payload uses one canonical Cloud Hypervisor v53 `platform` object with
+`system_uuid`, `system_serial_number` set to the durable CHV VM id, optional
+`oem_strings`, and any existing `kvm_hyperv` preserved in the same object.
+Legacy aliases `uuid`/`serial_number` are never emitted. When no identity is
+configured, the pre-change payload shape (only optional `kvm_hyperv`) is
+preserved byte-for-byte. Identity is validated before payload mutation;
+once Core has a platform identity, only the same value is accepted on later
+updates (one-time `None -> Some`, never change or removal). Assigning identity
+to an existing VM is metadata-only: the adapter atomically rewrites only the
+persisted next-boot `vm-config.json` (retiring a tracked non-running VMM so the
+next start respawns with the canonical identity) and takes effect on the next
+cold boot/respawn; live VMM configs and pre-existing no-identity snapshots are
+never silently rewritten. Older agents ignore the additive `VmSpec.platform` field,
+so agents must be upgraded with the control plane for new VMs to receive
+identity; this document claims no agent rollout or live guest qualification.
+
 Lifecycle ordering (#801): every control-plane lifecycle submission carries
 its acceptance generation (`legacy_generation`). The agent's Core journal
 refuses a new submission whose generation is below the highest already

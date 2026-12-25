@@ -21,6 +21,8 @@ export type VmDetailModel = {
 		desired_power_state?: string;
 		/** P5-L4: control-plane desired-state generation; 0 when absent. */
 		desired_generation?: number;
+		/** #1250: read-only stable SMBIOS platform UUID; null/undefined when unassigned. */
+		platform_uuid?: string | null;
 		/** #799: the observed power state; null when unobserved. */
 		observed_power_state?: string | null;
 		/** #799: where `power_state` came from. */
@@ -119,6 +121,13 @@ function buildConfiguration(
 ): Array<{ label: string; value: string; subtext?: string }> {
 	return [
 		{ label: 'Instance ID', ...valueOrNotAvailable(summary.vm_id, 'Instance ID was not supplied.') },
+		{
+			label: 'Guest platform UUID',
+			...valueOrNotAvailable(
+				summary.platform_uuid ?? undefined,
+				'No guest platform UUID was reported by the control plane.'
+			)
+		},
 		{ label: 'Name', ...valueOrNotAvailable(summary.name, 'Instance name was not supplied.') },
 		{
 			label: 'Description',
@@ -205,6 +214,7 @@ export function buildDetailModel(
 				node_id: '',
 				power_state: '',
 				desired_power_state: '',
+				platform_uuid: null,
 				observed_power_state: null,
 				power_state_source: 'unknown',
 				runtime_status: null,
@@ -233,6 +243,7 @@ export function buildDetailModel(
 			power_state: summary.power_state,
 			desired_power_state: summary.desired_power_state,
 			desired_generation: summary.desired_generation,
+			platform_uuid: summary.platform_uuid ?? null,
 			observed_power_state: summary.observed_power_state,
 			power_state_source: summary.power_state_source,
 			runtime_status: summary.runtime_status,

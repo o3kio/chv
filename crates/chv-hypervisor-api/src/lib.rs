@@ -23,6 +23,10 @@ pub struct VmInfo {
     /// Configured memory hotplug capacity in bytes, when present.
     #[serde(default)]
     pub memory_hotplug_size: u64,
+    /// Live `config.platform` object reported by `vm.info`, when the VMM
+    /// advertises one. `None` when absent or null.
+    #[serde(default)]
+    pub platform: Option<serde_json::Value>,
 }
 
 /// Result of a compute-only VM definition update at the adapter seam.
@@ -135,6 +139,10 @@ pub struct VmConfig {
     /// the VMM proxies guest connections to, owned by the node agent —
     /// never a VMM API or control socket.
     pub vsock: Option<VmVsockConfig>,
+    /// #1250: stable CHV-owned SMBIOS platform identity emitted into
+    /// `vm-config.json` and the CH `platform` create payload. `None` preserves
+    /// the pre-change payload shape (optional `kvm_hyperv` only).
+    pub platform_identity: Option<chv_common::platform::PlatformIdentity>,
 }
 
 /// The virtio-vsock device contract (cloud-hypervisor `VsockConfig`:
@@ -609,16 +617,26 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
         operation_id: Option<&str>,
     ) -> Result<(), ChvError>;
 
-    /// Apply a compute-only desired-definition update (vCPUs and memory).
+    /// Apply a desired-definition compute update (vCPUs and memory),
+    /// optionally atomically converging the persisted next-boot platform
+    /// identity in the same replacement.
     ///
     /// This is the Core `UpdateVm` seam: adapters that implement it own the
     /// per-VM lifecycle lock across inspection, persisted next-boot config
-    /// convergence, and any VMM side effect. A running VM whose observed
-    /// compute already matches the target converges without a VMM call; a
-    /// running VM that needs a live change must be refused before any side
-    /// effect unless the adapter genuinely supports and preflights it. A
-    /// non-running VM persists the target config atomically for the next
-    /// boot/respawn.
+    /// convergence, and any VMM side effect. When `platform` is `Some`, the
+    /// adapter validates the identity against `vm_id` before any side effect
+    /// and atomically merges the canonical platform object with the target
+    /// compute into the persisted next-boot `vm-config.json` (preserving
+    /// unrelated fields such as `platform.kvm_hyperv`). When `platform` is
+    /// `None`, existing persisted platform configuration is preserved and
+    /// never dropped.
+    ///
+    /// A running VM whose observed compute already matches the target
+    /// converges persisted configuration (including a requested platform
+    /// assignment) without a live VMM side effect; a running VM that needs a
+    /// live change must be refused before any side effect unless the adapter
+    /// genuinely supports and preflights it. A non-running VM persists the
+    /// target config atomically for the next boot/respawn.
     ///
     /// The default is a typed refusal so adapters that have not implemented
     /// compute updates fail closed rather than silently reporting success.
@@ -627,10 +645,37 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
         _vm_id: &str,
         _cpus: u32,
         _memory_bytes: u64,
+        _platform: Option<&chv_common::platform::PlatformIdentity>,
         _operation_id: Option<&str>,
     ) -> Result<ComputeUpdateOutcome, ChvError> {
         Err(ChvError::Unimplemented {
             reason: "compute update is unsupported by this hypervisor adapter".to_string(),
+        })
+    }
+
+    /// Converge the persisted next-boot platform identity without mutating a
+    /// live VMM.
+    ///
+    /// #1250: assigning the stable SMBIOS identity to an existing VM is a
+    /// metadata-only Core update. The adapter owns the per-VM lifecycle lock
+    /// and atomically rewrites only the persisted `vm-config.json` platform
+    /// fields for the next cold boot/respawn. A running guest is never
+    /// changed: for a tracked non-running VMM the adapter retires that VMM
+    /// after the durable rewrite so the next start respawns from the updated
+    /// payload instead of `/vm.boot`ing stale config. Missing persisted
+    /// config (the VM was never materialized on this node) is a no-op; a
+    /// malformed persisted payload fails closed.
+    ///
+    /// The default fails closed as `Unimplemented`.
+    async fn update_vm_platform_identity(
+        &self,
+        _vm_id: &str,
+        _platform: &chv_common::platform::PlatformIdentity,
+        _operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        Err(ChvError::Unimplemented {
+            reason: "platform identity update is unsupported by this hypervisor adapter"
+                .to_string(),
         })
     }
 

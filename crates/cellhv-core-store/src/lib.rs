@@ -443,6 +443,13 @@ pub struct OperationJournalEntry {
     /// retains the existing compute-update execution path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update_vm_effect: Option<UpdateVmEffect>,
+    /// Authoritative `UpdateVm` platform-assignment classification derived at
+    /// acceptance: `true` only for the one-time `None -> Some` platform
+    /// identity assignment, `false` for every other accepted `UpdateVm`.
+    /// Stored as a separate operation-scoped journal event so legacy entries
+    /// without it return `None` and are treated as unclassified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_vm_platform_assigned: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1366,7 +1373,7 @@ impl CoreStore {
                 }
             }
         }
-        let update_vm_effect = derive_update_vm_effect(&tx, request)?;
+        let update_vm_classification = derive_update_vm_effect(&tx, request)?;
         let accepted_version = persist_accepted_desired_state(&tx, request)?;
         tx.execute(
             "INSERT INTO operations (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,status,retry_count,max_retries,requested_by,external_operation_id,request_unix_ms,legacy_generation) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
@@ -1380,7 +1387,7 @@ impl CoreStore {
             "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,'operation.accepted','{}')",
             params![format!("{}:accepted", operation.id.as_str()), operation.id.as_str(), operation.vm_id().map(VmId::as_str)],
         )?;
-        if let Some(effect) = update_vm_effect {
+        if let Some((effect, platform_assigned)) = update_vm_classification {
             tx.execute(
                 "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,'operation.update_vm_effect',?4)",
                 params![
@@ -1388,6 +1395,15 @@ impl CoreStore {
                     operation.id.as_str(),
                     operation.vm_id().map(VmId::as_str),
                     serde_json::to_string(&serde_json::json!({ "effect": effect }))?,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,'operation.update_vm_platform_assignment',?4)",
+                params![
+                    format!("{}:update-vm-platform-assignment", operation.id.as_str()),
+                    operation.id.as_str(),
+                    operation.vm_id().map(VmId::as_str),
+                    serde_json::to_string(&serde_json::json!({ "assigned": platform_assigned }))?,
                 ],
             )?;
         }
@@ -6471,7 +6487,7 @@ fn enforce_request_metadata_invariants(
 fn derive_update_vm_effect(
     conn: &Connection,
     request: &AcceptOperation<'_>,
-) -> Result<Option<UpdateVmEffect>> {
+) -> Result<Option<(UpdateVmEffect, bool)>> {
     if request.operation.kind != OperationKind::UpdateVm {
         return Ok(None);
     }
@@ -6490,11 +6506,13 @@ fn derive_update_vm_effect(
         })?;
     let current: VmDefinition = serde_json::from_str(&current_json)?;
     let compute_changed = desired.compute != current.compute;
-    Ok(Some(if compute_changed {
+    let platform_assigned = current.platform.is_none() && desired.platform.is_some();
+    let effect = if compute_changed {
         UpdateVmEffect::ComputeChanged
     } else {
         UpdateVmEffect::MetadataOnly
-    }))
+    };
+    Ok(Some((effect, platform_assigned)))
 }
 
 const UPDATE_VM_EFFECT_EVENT_KIND: &str = "operation.update_vm_effect";
@@ -6561,6 +6579,74 @@ fn read_update_vm_effect(
             ))
         })?;
     Ok(Some(effect))
+}
+
+const UPDATE_VM_PLATFORM_ASSIGNMENT_EVENT_KIND: &str = "operation.update_vm_platform_assignment";
+
+fn read_update_vm_platform_assignment(
+    conn: &Connection,
+    operation: &Operation,
+) -> Result<Option<bool>> {
+    let mut statement = conn.prepare(
+        "SELECT vm_id,payload_json FROM events WHERE operation_id=?1 AND kind=?2 ORDER BY sequence",
+    )?;
+    let rows = statement
+        .query_map(
+            params![
+                operation.id.as_str(),
+                UPDATE_VM_PLATFORM_ASSIGNMENT_EVENT_KIND
+            ],
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
+        )?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    if operation.kind != OperationKind::UpdateVm {
+        return Err(StoreError::Integrity(format!(
+            "operation {} carries an update_vm_platform_assignment event on kind {}",
+            operation.id,
+            operation_kind_text(operation.kind)
+        )));
+    }
+    if rows.len() != 1 {
+        return Err(StoreError::Integrity(format!(
+            "operation {} carries multiple update_vm_platform_assignment events",
+            operation.id
+        )));
+    }
+    let (event_vm_id, payload_json) = &rows[0];
+    if event_vm_id.as_deref() != operation.vm_id().map(VmId::as_str) {
+        return Err(StoreError::Integrity(format!(
+            "operation {} update_vm_platform_assignment event targets a different VM",
+            operation.id
+        )));
+    }
+    let payload: serde_json::Value = serde_json::from_str(payload_json).map_err(|error| {
+        StoreError::Integrity(format!(
+            "operation {} update_vm_platform_assignment event is malformed: {error}",
+            operation.id
+        ))
+    })?;
+    let object = payload.as_object().ok_or_else(|| {
+        StoreError::Integrity(format!(
+            "operation {} update_vm_platform_assignment event must be a JSON object",
+            operation.id
+        ))
+    })?;
+    if object.len() != 1 || !object.contains_key("assigned") {
+        return Err(StoreError::Integrity(format!(
+            "operation {} update_vm_platform_assignment event must contain only assigned",
+            operation.id
+        )));
+    }
+    let assigned = object["assigned"].as_bool().ok_or_else(|| {
+        StoreError::Integrity(format!(
+            "operation {} update_vm_platform_assignment event assigned must be a boolean",
+            operation.id
+        ))
+    })?;
+    Ok(Some(assigned))
 }
 
 /// ADR-053 O2a: refuse a new resize while any other resize operation for the
@@ -8500,6 +8586,7 @@ fn read_operation_entry(conn: &Connection, id: &str) -> Result<OperationJournalE
         }
     };
     let update_vm_effect = read_update_vm_effect(conn, &operation)?;
+    let update_vm_platform_assigned = read_update_vm_platform_assignment(conn, &operation)?;
     let entry = OperationJournalEntry {
         operation,
         request: serde_json::from_str(&request)?,
@@ -8515,6 +8602,7 @@ fn read_operation_entry(conn: &Connection, id: &str) -> Result<OperationJournalE
         // resolution history) on every journal entry read.
         recovery_assessment: read_latest_recovery_assessment(conn, id.as_str())?.map(|s| s.record),
         update_vm_effect,
+        update_vm_platform_assigned,
     };
     let outcome_valid = match entry.operation.status {
         OperationStatus::Accepted | OperationStatus::Running => {
@@ -9244,6 +9332,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_tuning: None,
             vsock: None,
+            platform: None,
         }
     }
     fn operation(id: &str, fingerprint: &str) -> Operation {
@@ -11595,7 +11684,7 @@ mod tests {
         store
             .conn
             .execute(
-                "DELETE FROM events WHERE operation_id='op-legacy-update' AND kind='operation.update_vm_effect'",
+                "DELETE FROM events WHERE operation_id='op-legacy-update' AND kind IN ('operation.update_vm_effect','operation.update_vm_platform_assignment')",
                 [],
             )
             .unwrap();
@@ -11603,6 +11692,7 @@ mod tests {
             .operation_entry(&OperationId::new("op-legacy-update").unwrap())
             .unwrap();
         assert_eq!(entry.update_vm_effect, None);
+        assert_eq!(entry.update_vm_platform_assigned, None);
         let stored: String = store
             .conn
             .query_row(
@@ -11615,13 +11705,11 @@ mod tests {
 
         drop(store);
         let mut reopened = CoreStore::open_existing(&path).unwrap();
-        assert_eq!(
-            reopened
-                .operation_entry(&OperationId::new("op-legacy-update").unwrap())
-                .unwrap()
-                .update_vm_effect,
-            None
-        );
+        let reopened_legacy = reopened
+            .operation_entry(&OperationId::new("op-legacy-update").unwrap())
+            .unwrap();
+        assert_eq!(reopened_legacy.update_vm_effect, None);
+        assert_eq!(reopened_legacy.update_vm_platform_assigned, None);
         let replay = accept_update_vm(
             &mut reopened,
             &desired,
@@ -11756,6 +11844,303 @@ mod tests {
             .unwrap();
         assert!(matches!(
             store.operation_entry(&OperationId::new("op-start-effect").unwrap()),
+            Err(StoreError::Integrity(_))
+        ));
+    }
+
+    #[test]
+    fn update_vm_platform_assignment_event_persists_classification_and_replays() {
+        let (directory, path, mut store) = new_store();
+        let original = vm("vm-1", 1);
+        store.create_vm(&original).unwrap();
+        let identity =
+            cellhv_core_types::PlatformIdentity::new("550e8400-e29b-41d4-a716-446655440000");
+
+        // None -> Some is the one-time platform assignment.
+        let mut assigned = vm("vm-1", 2);
+        assigned.display_name = Some("Platform VM".to_owned());
+        assigned.platform = Some(identity.clone());
+        let assign_request = serde_json::json!({
+            "command": {"update_vm": {"definition": assigned}},
+            "expected_vm_version": 1,
+        });
+        let accepted = accept_update_vm(
+            &mut store,
+            &assigned,
+            &assign_request,
+            "op-platform-assign",
+            "platform-assign-key",
+            1,
+        )
+        .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        let entry = store
+            .operation_entry(&OperationId::new("op-platform-assign").unwrap())
+            .unwrap();
+        assert_eq!(entry.update_vm_effect, Some(UpdateVmEffect::MetadataOnly));
+        assert_eq!(entry.update_vm_platform_assigned, Some(true));
+        let (event_id, payload): (String, String) = store
+            .conn
+            .query_row(
+                "SELECT event_id,payload_json FROM events WHERE operation_id='op-platform-assign' AND kind='operation.update_vm_platform_assignment'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(event_id, "op-platform-assign:update-vm-platform-assignment");
+        assert_eq!(payload, r#"{"assigned":true}"#);
+        let effect_payload: String = store
+            .conn
+            .query_row(
+                "SELECT payload_json FROM events WHERE operation_id='op-platform-assign' AND kind='operation.update_vm_effect'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(effect_payload, r#"{"effect":"metadata_only"}"#);
+
+        // Keeping the exact identity records assigned:false.
+        let mut same = assigned.clone();
+        same.resource_version = version(3);
+        same.labels.insert("env".to_owned(), "prod".to_owned());
+        let same_request = serde_json::json!({
+            "command": {"update_vm": {"definition": same}},
+            "expected_vm_version": 2,
+        });
+        accept_update_vm(
+            &mut store,
+            &same,
+            &same_request,
+            "op-platform-same",
+            "platform-same-key",
+            2,
+        )
+        .unwrap();
+        let entry = store
+            .operation_entry(&OperationId::new("op-platform-same").unwrap())
+            .unwrap();
+        assert_eq!(entry.update_vm_effect, Some(UpdateVmEffect::MetadataOnly));
+        assert_eq!(entry.update_vm_platform_assigned, Some(false));
+        let payload: String = store
+            .conn
+            .query_row(
+                "SELECT payload_json FROM events WHERE operation_id='op-platform-same' AND kind='operation.update_vm_platform_assignment'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(payload, r#"{"assigned":false}"#);
+
+        // Removing metadata while keeping the identity also records false.
+        let mut cleared = same.clone();
+        cleared.resource_version = version(4);
+        cleared.display_name = None;
+        cleared.labels.clear();
+        let cleared_request = serde_json::json!({
+            "command": {"update_vm": {"definition": cleared}},
+            "expected_vm_version": 3,
+        });
+        accept_update_vm(
+            &mut store,
+            &cleared,
+            &cleared_request,
+            "op-platform-cleared",
+            "platform-cleared-key",
+            3,
+        )
+        .unwrap();
+        let entry = store
+            .operation_entry(&OperationId::new("op-platform-cleared").unwrap())
+            .unwrap();
+        assert_eq!(entry.update_vm_effect, Some(UpdateVmEffect::MetadataOnly));
+        assert_eq!(entry.update_vm_platform_assigned, Some(false));
+
+        // A compute-only update keeps assigned:false and still classifies the
+        // compute effect independently.
+        let mut compute = cleared.clone();
+        compute.resource_version = version(5);
+        compute.compute = ComputeSpec::new(4, 2_147_483_648).unwrap();
+        let compute_request = serde_json::json!({
+            "command": {"update_vm": {"definition": compute}},
+            "expected_vm_version": 4,
+        });
+        accept_update_vm(
+            &mut store,
+            &compute,
+            &compute_request,
+            "op-platform-compute",
+            "platform-compute-key",
+            4,
+        )
+        .unwrap();
+        let entry = store
+            .operation_entry(&OperationId::new("op-platform-compute").unwrap())
+            .unwrap();
+        assert_eq!(entry.update_vm_effect, Some(UpdateVmEffect::ComputeChanged));
+        assert_eq!(entry.update_vm_platform_assigned, Some(false));
+
+        // A complete no-op records assigned:false.
+        let mut noop = compute.clone();
+        noop.resource_version = version(6);
+        let noop_request = serde_json::json!({
+            "command": {"update_vm": {"definition": noop}},
+            "expected_vm_version": 5,
+        });
+        accept_update_vm(
+            &mut store,
+            &noop,
+            &noop_request,
+            "op-platform-noop",
+            "platform-noop-key",
+            5,
+        )
+        .unwrap();
+        let entry = store
+            .operation_entry(&OperationId::new("op-platform-noop").unwrap())
+            .unwrap();
+        assert_eq!(entry.update_vm_effect, Some(UpdateVmEffect::MetadataOnly));
+        assert_eq!(entry.update_vm_platform_assigned, Some(false));
+
+        // Reopen preserves the classification for every operation.
+        drop(store);
+        let mut reopened = CoreStore::open_existing(&path).unwrap();
+        let reopened_assign = reopened
+            .operation_entry(&OperationId::new("op-platform-assign").unwrap())
+            .unwrap();
+        assert_eq!(
+            reopened_assign.update_vm_effect,
+            Some(UpdateVmEffect::MetadataOnly)
+        );
+        assert_eq!(reopened_assign.update_vm_platform_assigned, Some(true));
+        for op_id in [
+            "op-platform-same",
+            "op-platform-cleared",
+            "op-platform-compute",
+            "op-platform-noop",
+        ] {
+            let entry = reopened
+                .operation_entry(&OperationId::new(op_id).unwrap())
+                .unwrap();
+            assert_eq!(entry.update_vm_platform_assigned, Some(false), "{op_id}");
+        }
+        // Exact idempotent replay returns the original classification.
+        let replay = accept_update_vm(
+            &mut reopened,
+            &assigned,
+            &assign_request,
+            "op-platform-assign-replay",
+            "platform-assign-key",
+            1,
+        )
+        .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(
+            replay.operation.id,
+            OperationId::new("op-platform-assign").unwrap()
+        );
+        assert_eq!(
+            reopened
+                .operation_entry(&OperationId::new("op-platform-assign").unwrap())
+                .unwrap()
+                .update_vm_platform_assigned,
+            Some(true)
+        );
+        drop(reopened);
+        drop(directory);
+    }
+
+    #[test]
+    fn malformed_or_inconsistent_update_vm_platform_assignment_fails_closed() {
+        fn accepted_assignment_store() -> (tempfile::TempDir, std::path::PathBuf, CoreStore) {
+            let (directory, path, mut store) = new_store();
+            store.create_vm(&vm("vm-1", 1)).unwrap();
+            store.create_vm(&vm("vm-2", 1)).unwrap();
+            let mut assigned = vm("vm-1", 2);
+            assigned.platform = Some(cellhv_core_types::PlatformIdentity::new(
+                "550e8400-e29b-41d4-a716-446655440000",
+            ));
+            let request = serde_json::json!({
+                "command": {"update_vm": {"definition": assigned}},
+                "expected_vm_version": 1,
+            });
+            accept_update_vm(
+                &mut store,
+                &assigned,
+                &request,
+                "op-platform-bad",
+                "platform-bad-key",
+                1,
+            )
+            .unwrap();
+            (directory, path, store)
+        }
+
+        for mutation in [
+            "UPDATE events SET payload_json='[]' WHERE kind='operation.update_vm_platform_assignment'",
+            "UPDATE events SET payload_json='{\"assigned\":\"true\"}' WHERE kind='operation.update_vm_platform_assignment'",
+            "UPDATE events SET payload_json='{\"assigned\":1}' WHERE kind='operation.update_vm_platform_assignment'",
+            "UPDATE events SET payload_json='{\"assigned\":null}' WHERE kind='operation.update_vm_platform_assignment'",
+            "UPDATE events SET payload_json='{\"assigned\":true,\"extra\":true}' WHERE kind='operation.update_vm_platform_assignment'",
+            "UPDATE events SET payload_json='{\"other\":true}' WHERE kind='operation.update_vm_platform_assignment'",
+            "UPDATE events SET vm_id='vm-2' WHERE kind='operation.update_vm_platform_assignment'",
+            "UPDATE events SET vm_id=NULL WHERE kind='operation.update_vm_platform_assignment'",
+        ] {
+            let (_directory, _path, store) = accepted_assignment_store();
+            store.conn.execute_batch(mutation).unwrap();
+            assert!(
+                matches!(
+                    store.operation_entry(&OperationId::new("op-platform-bad").unwrap()),
+                    Err(StoreError::Integrity(_))
+                ),
+                "mutation {mutation:?} must fail closed"
+            );
+        }
+
+        // A duplicate assignment event is integrity corruption.
+        let (_directory, _path, store) = accepted_assignment_store();
+        store
+            .conn
+            .execute(
+                "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES ('op-platform-bad:extra',999,'op-platform-bad','vm-1','operation.update_vm_platform_assignment','{\"assigned\":false}')",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.operation_entry(&OperationId::new("op-platform-bad").unwrap()),
+            Err(StoreError::Integrity(_))
+        ));
+
+        // An assignment event attached to a non-UpdateVm operation is corruption.
+        let (_directory, _path, mut store) = new_store();
+        store.create_vm(&vm("vm-1", 1)).unwrap();
+        let mut desired = vm("vm-1", 2);
+        desired.requested_power_state = RequestedPowerState::Running;
+        let start_request = serde_json::json!({"command":"start"});
+        let mut start = operation(
+            "op-start-platform-assignment",
+            &canonical_request_fingerprint(&start_request).unwrap(),
+        );
+        start.kind = OperationKind::StartVm;
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &start,
+                request: &start_request,
+                desired_vm: Some(&desired),
+                metadata: &test_metadata(),
+                idempotency_scope: "metadata-test",
+                idempotency_key: &IdempotencyKey::new("start-platform-assignment-key").unwrap(),
+                expected_vm_version: Some(version(1)),
+            })
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES ('op-start-platform-assignment:bad-assignment',999,'op-start-platform-assignment','vm-1','operation.update_vm_platform_assignment','{\"assigned\":false}')",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.operation_entry(&OperationId::new("op-start-platform-assignment").unwrap()),
             Err(StoreError::Integrity(_))
         ));
     }
@@ -23361,6 +23746,7 @@ mod tests {
                 ..HypervisorTuning::default()
             }),
             vsock: None,
+            platform: None,
         }
     }
 

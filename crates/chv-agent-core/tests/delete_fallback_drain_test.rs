@@ -83,6 +83,7 @@ fn definition(vm_id: &str) -> VmDefinition {
         cloud_init_userdata: None,
         hypervisor_tuning: None,
         vsock: None,
+        platform: None,
     }
 }
 
@@ -115,6 +116,7 @@ fn entry(
         request_metadata: None,
         recovery_assessment: None,
         update_vm_effect: None,
+        update_vm_platform_assigned: None,
     }
 }
 

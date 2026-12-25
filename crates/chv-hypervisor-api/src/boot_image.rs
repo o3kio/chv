@@ -878,6 +878,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         }
     }
 

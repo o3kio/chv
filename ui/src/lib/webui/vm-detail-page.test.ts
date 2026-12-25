@@ -38,6 +38,7 @@ function vmResponse(desired_generation?: number) {
 			attached_volumes: [],
 			attached_nics: [],
 			snapshot_count: 1,
+			platform_uuid: null as string | null,
 			description: null as string | null,
 			labels: {} as Record<string, string>
 		}
@@ -97,6 +98,39 @@ describe('vm detail page load generation exposure', () => {
 		expect(result.detail.configuration).toContainEqual({
 			label: 'Labels',
 			value: 'env=prod, tier=web'
+		});
+	});
+
+	it('carries the read-only guest platform UUID into the detail model and configuration', async () => {
+		const response = vmResponse(7);
+		response.summary.platform_uuid = '550e8400-e29b-41d4-a716-446655440000';
+		vi.mocked(getVm).mockResolvedValue(response as any);
+
+		const result = (await load({
+			params: { id: 'vm-1' },
+			url: createUrl('summary')
+		} as Parameters<typeof load>[0])) as any;
+
+		expect(result.detail.summary.platform_uuid).toBe('550e8400-e29b-41d4-a716-446655440000');
+		expect(result.detail.configuration).toContainEqual({
+			label: 'Guest platform UUID',
+			value: '550e8400-e29b-41d4-a716-446655440000'
+		});
+	});
+
+	it('reports a missing guest platform UUID as unavailable rather than fabricating one', async () => {
+		vi.mocked(getVm).mockResolvedValue(vmResponse(7) as any);
+
+		const result = (await load({
+			params: { id: 'vm-1' },
+			url: createUrl('summary')
+		} as Parameters<typeof load>[0])) as any;
+
+		expect(result.detail.summary.platform_uuid).toBeNull();
+		expect(result.detail.configuration).toContainEqual({
+			label: 'Guest platform UUID',
+			value: 'Not available',
+			subtext: 'No guest platform UUID was reported by the control plane.'
 		});
 	});
 

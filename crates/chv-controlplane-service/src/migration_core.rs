@@ -12,14 +12,14 @@
 use cellhv_core_types::{
     migration_cancel_operation_id, migration_operation_id, BootSpec, ComputeSpec, HypervisorTuning,
     MigrationId, MigrationRole, NetworkAttachmentL2, NetworkAttachmentRef, NicAddressing,
-    ObservedPowerState, RequestedPowerState, ResourceVersion, StorageAttachmentRef, VmDefinition,
-    VmId, VsockDeviceSpec,
+    ObservedPowerState, PlatformIdentity, RequestedPowerState, ResourceVersion,
+    StorageAttachmentRef, VmDefinition, VmId, VsockDeviceSpec,
 };
 use chv_controlplane_store::{
-    HypervisorSettingsRepository, HypervisorSettingsRow, MigrationRecord, NfsMountRecord,
-    NodeRepository, StorePool,
+    DesiredStateRepository, HypervisorSettingsRepository, HypervisorSettingsRow, MigrationRecord,
+    NfsMountRecord, NodeRepository, StorePool,
 };
-use chv_controlplane_types::domain::{NodeId, OperationId};
+use chv_controlplane_types::domain::{NodeId, OperationId, ResourceId};
 use chv_errors::ChvError;
 use control_plane_node_api::control_plane_node_api as proto;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -348,6 +348,7 @@ struct VmRow {
     desired_power_state: Option<String>,
     cloud_init_userdata: Option<String>,
     vsock_enabled: Option<bool>,
+    platform_uuid: Option<String>,
     hv_cpu_nested: Option<bool>,
     hv_cpu_amx: Option<bool>,
     hv_cpu_kvm_hyperv: Option<bool>,
@@ -490,6 +491,7 @@ pub(crate) async fn build_core_destination_definition(
             vds.desired_power_state,
             vds.cloud_init_userdata,
             vds.vsock_enabled,
+            vds.platform_uuid,
             v.hv_cpu_nested,
             v.hv_cpu_amx,
             v.hv_cpu_kvm_hyperv,
@@ -839,6 +841,25 @@ pub(crate) async fn build_core_destination_definition(
         _ => BTreeMap::new(),
     };
     let display_name = vm.display_name.clone().unwrap_or_else(|| vm_id.to_string());
+    let platform_uuid = match vm.platform_uuid.clone() {
+        Some(platform_uuid) => {
+            chv_common::platform::validate_platform_uuid(&platform_uuid)
+                .map_err(|reason| invalid("platform_uuid", reason))?;
+            platform_uuid
+        }
+        None => {
+            let resource_id = ResourceId::new(vm_id.to_string())
+                .map_err(|error| invalid("vm_id", error.to_string()))?;
+            DesiredStateRepository::new(pool.clone())
+                .ensure_vm_platform_uuid(&resource_id)
+                .await
+                .map_err(|error| ChvError::Internal {
+                    reason: format!("failed to ensure platform_uuid for {vm_id}: {error}"),
+                })?
+        }
+    };
+    chv_common::platform::validate_platform_serial_number(vm_id)
+        .map_err(|reason| invalid("vm_id", reason))?;
     let definition = VmDefinition {
         id: VmId::new(vm_id)?,
         name: display_name.clone(),
@@ -865,6 +886,7 @@ pub(crate) async fn build_core_destination_definition(
             .vsock_enabled
             .unwrap_or(false)
             .then_some(VsockDeviceSpec { enabled: true }),
+        platform: Some(PlatformIdentity::new(platform_uuid)),
     };
     definition.validate()?;
     cellhv_core_types::validate_migration_definition(&definition, "local").map_err(|error| {
@@ -1636,6 +1658,7 @@ pub(crate) mod tests {
                 ..Default::default()
             }),
             vsock: None,
+            platform: None,
         }
     }
 
@@ -2252,6 +2275,73 @@ pub(crate) mod tests {
         expect_core_code(
             validate_migration_operation_response(&bad_fence, &expected).unwrap_err(),
             "MIGRATION_OBSERVATION_INVALID",
+        );
+    }
+
+    #[tokio::test]
+    async fn core_destination_definition_carries_stable_platform_identity() {
+        let db = TestDb::new().await;
+        let pool = db.pool.clone();
+        let vm_id = "vm-mig-platform";
+        sqlx::query(
+            "INSERT INTO vms (vm_id, display_name, hv_memory_shared) \
+             VALUES (?, 'VM mig', 1)",
+        )
+        .bind(vm_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO vm_desired_state (vm_id, desired_generation) VALUES (?, 1)")
+            .bind(vm_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let (definition, serialized) =
+            build_core_destination_definition(&pool, vm_id, "node-b", "/kernel", "/firmware")
+                .await
+                .expect("destination definition");
+        let platform = definition
+            .platform
+            .clone()
+            .expect("destination definition must carry platform identity");
+        chv_common::platform::validate_platform_uuid(&platform.uuid).unwrap();
+        assert_eq!(platform.uuid.as_bytes()[14], b'4');
+        assert_eq!(platform.uuid.len(), 36);
+        definition.validate().unwrap();
+        let parsed = parse_core_vm_definition(serialized.as_bytes()).unwrap();
+        assert_eq!(parsed.platform, Some(platform.clone()));
+
+        let persisted: Option<String> =
+            sqlx::query_scalar("SELECT platform_uuid FROM vm_desired_state WHERE vm_id = ?")
+                .bind(vm_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(persisted.as_deref(), Some(platform.uuid.as_str()));
+
+        let (again, _) =
+            build_core_destination_definition(&pool, vm_id, "node-b", "/kernel", "/firmware")
+                .await
+                .expect("repeat destination definition");
+        assert_eq!(again.platform, Some(platform));
+
+        sqlx::query("UPDATE vm_desired_state SET platform_uuid = ? WHERE vm_id = ?")
+            .bind("550E8400-E29B-41D4-A716-446655440000")
+            .bind(vm_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error =
+            build_core_destination_definition(&pool, vm_id, "node-b", "/kernel", "/firmware")
+                .await
+                .expect_err("malformed persisted uuid must fail closed");
+        assert!(
+            matches!(
+                error,
+                ChvError::InvalidArgument { ref field, .. } if field == "platform_uuid"
+            ),
+            "unexpected error: {error:?}"
         );
     }
 }

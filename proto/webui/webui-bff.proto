@@ -157,6 +157,8 @@ message VmSummary {
   // P5-L4: desired-state generation observed by the caller; 0 when no
   // desired-state row exists.
   uint64 desired_generation = 9;
+  // #1250: read-only stable SMBIOS platform UUID; empty when unassigned.
+  string platform_uuid = 10;
 }
 
 message GetVmResponse {

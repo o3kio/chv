@@ -829,7 +829,7 @@ fn projected_vm_spec(def: &cellhv_core_types::VmDefinition) -> serde_json::Value
         .as_ref()
         .map(serde_json::to_value)
         .and_then(Result::ok);
-    serde_json::json!({
+    let mut projected = serde_json::json!({
         "name": def.name.clone(),
         "cpus": def.compute.vcpus,
         "memory_bytes": def.compute.memory_bytes,
@@ -843,7 +843,15 @@ fn projected_vm_spec(def: &cellhv_core_types::VmDefinition) -> serde_json::Value
         "desired_state": desired_state,
         "cloud_init_userdata": def.cloud_init_userdata.clone(),
         "hypervisor_overrides": hypervisor_overrides,
-    })
+    });
+    // #1250: preserve the resolved platform identity across projection and
+    // legacy-cache import; absent stays absent for old no-identity configs.
+    if let Some(platform) = &def.platform {
+        if let Ok(value) = serde_json::to_value(platform) {
+            projected["platform"] = value;
+        }
+    }
+    projected
 }
 
 fn requested_power_state_evidence(state: cellhv_core_types::RequestedPowerState) -> &'static str {
@@ -2760,6 +2768,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_tuning: None,
             vsock: None,
+            platform: None,
         }
     }
 
@@ -2806,6 +2815,50 @@ mod tests {
         assert_eq!(attachment.nics.len(), 1);
         assert_eq!(attachment.nics[0].nic_id, "nic-0");
         assert_eq!(attachment.nics[0].network_id, "net-0");
+    }
+
+    #[test]
+    fn project_vm_carries_platform_identity_only_when_present() {
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let mut definition = projected_definition("vm-platform");
+        definition.platform = Some(cellhv_core_types::PlatformIdentity {
+            uuid: uuid.to_string(),
+            oem_strings: vec!["asset-01".to_string()],
+        });
+        let mut cache = NodeCache::new("node-1");
+        cache.project_vm(
+            &definition,
+            "1700000000000".to_string(),
+            "requester".to_string(),
+        );
+        let frag = cache.get_fragment("vm", "vm-platform").unwrap();
+        let spec_json = std::str::from_utf8(&frag.spec_json).unwrap();
+        let spec = crate::spec::VmSpec::from_json(spec_json).unwrap();
+        assert_eq!(
+            spec.platform,
+            Some(cellhv_core_types::PlatformIdentity {
+                uuid: uuid.to_string(),
+                oem_strings: vec!["asset-01".to_string()],
+            })
+        );
+
+        // A pre-#1250 definition projects without a platform key so old
+        // no-identity specs remain byte-shaped like the legacy cache.
+        let mut legacy_cache = NodeCache::new("node-1");
+        legacy_cache.project_vm(
+            &projected_definition("vm-plain"),
+            "1700000000000".to_string(),
+            "requester".to_string(),
+        );
+        let frag = legacy_cache.get_fragment("vm", "vm-plain").unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&frag.spec_json).unwrap();
+        assert!(
+            raw.get("platform").is_none(),
+            "absent platform identity must stay omitted: {raw}"
+        );
+        let spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
+        assert_eq!(spec.platform, None);
     }
 
     #[test]

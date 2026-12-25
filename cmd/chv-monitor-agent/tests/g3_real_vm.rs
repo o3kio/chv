@@ -606,6 +606,7 @@ async fn g3_real_vm_guest_agent_enrolls_collects_and_revokes() {
         cloud_init_userdata: Some(guest_userdata()),
         hypervisor_overrides: None,
         vsock: None,
+        platform_identity: None,
     };
 
     checkpoint("creating vm (production adapter, seed built)");

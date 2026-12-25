@@ -1391,6 +1391,7 @@ impl CloudHypervisorCoreRuntime {
             cloud_init_userdata: definition.cloud_init_userdata.clone(),
             hypervisor_overrides: definition.hypervisor_tuning.as_ref().map(tuning_to_legacy),
             vsock,
+            platform_identity: definition.platform.clone(),
         };
 
         if let Err(e) = self.adapter.create_vm(&config, Some(op_id)).await {
@@ -5819,19 +5820,30 @@ impl CloudHypervisorCoreRuntime {
     ///
     /// When Core acceptance classified the update as `MetadataOnly` (compute
     /// unchanged; metadata may have changed or the update may be a complete
-    /// no-op), convergence is journal-only: no adapter/VMM call, no `vm.info`
-    /// read, no `vm-config.json` write and no VMM teardown. Legacy journals
-    /// that omit the classification fall back to the existing compute-update
-    /// path below.
+    /// no-op), convergence is journal-only: no compute call, no `vm.info` read
+    /// (unless a platform identity must be converged), no VMM teardown. #1250
+    /// one-time platform identity assignment (`None -> Some`) is metadata-only;
+    /// its durable platform-assignment classification (`update_vm_platform_assigned`)
+    /// governs runtime behavior: `Some(true)` requires a definition platform
+    /// and atomically rewrites only the persisted next-boot `vm-config.json`
+    /// through the adapter, never mutating a live VMM; `Some(false)` is a pure
+    /// journal no-op regardless of the definition platform; legacy journals
+    /// that omit the classification (`None`) fail closed if the definition
+    /// carries a platform identity and otherwise converge as a pure no-op,
+    /// never calling the adapter.
     ///
-    /// For compute changes the adapter owns the per-VM lifecycle lock across
-    /// inspection, persisted next-boot config convergence, and any VMM side
-    /// effect. A stopped/non-running VM persists the target compute
-    /// atomically; a running VM already at the target converges without a
-    /// VMM call; a running VM needing a live change is refused typed
-    /// (`Unsupported`) before any side effect. Ambiguous post-effect failures
-    /// map to `RuntimeFailure::Ambiguous` so the executor keeps the operation
-    /// inspect-required instead of terminally failing or blindly retrying.
+    /// For compute changes (or legacy journals without an `update_vm_effect`)
+    /// the adapter owns the per-VM lifecycle lock across inspection, persisted
+    /// next-boot config convergence, and any VMM side effect. The desired
+    /// platform identity is passed through so the adapter can atomically merge
+    /// it with the compute update into the persisted next-boot config. A
+    /// stopped/non-running VM persists the target config atomically; a
+    /// running VM already at the target converges persisted configuration
+    /// without a VMM call; a running VM needing a live compute change is
+    /// refused typed (`Unsupported`) before any side effect. Ambiguous
+    /// post-effect failures map to `RuntimeFailure::Ambiguous` so the executor
+    /// keeps the operation inspect-required instead of terminally failing or
+    /// blindly retrying.
     async fn update_vm(
         &self,
         operation: &OperationJournalEntry,
@@ -5853,11 +5865,49 @@ impl CloudHypervisorCoreRuntime {
             return Err(RuntimeFailure::InvalidRequest);
         }
         if operation.update_vm_effect == Some(cellhv_core_types::UpdateVmEffect::MetadataOnly) {
-            info!(
-                vm_id,
-                operation_id = op_id,
-                "compute-unchanged vm update converged without VMM or adapter effect"
-            );
+            match (operation.update_vm_platform_assigned, &definition.platform) {
+                (Some(true), Some(platform)) => {
+                    self.adapter
+                        .update_vm_platform_identity(vm_id, platform, Some(op_id))
+                        .await
+                        .map_err(Self::map_update_err)?;
+                    info!(
+                        vm_id,
+                        operation_id = op_id,
+                        "metadata-only vm update converged persisted platform identity for next cold boot/respawn"
+                    );
+                }
+                (Some(true), None) => {
+                    warn!(
+                        vm_id,
+                        operation_id = op_id,
+                        "metadata-only vm update claims platform assignment without a definition platform"
+                    );
+                    return Err(RuntimeFailure::InvalidRequest);
+                }
+                (Some(false), _) => {
+                    info!(
+                        vm_id,
+                        operation_id = op_id,
+                        "metadata-only vm update converged without VMM or adapter effect"
+                    );
+                }
+                (None, Some(_)) => {
+                    warn!(
+                        vm_id,
+                        operation_id = op_id,
+                        "legacy metadata-only vm update cannot carry a platform identity assignment without durable classification"
+                    );
+                    return Err(RuntimeFailure::InvalidRequest);
+                }
+                (None, None) => {
+                    info!(
+                        vm_id,
+                        operation_id = op_id,
+                        "compute-unchanged vm update converged without VMM or adapter effect"
+                    );
+                }
+            }
             return Ok(None);
         }
         let outcome = self
@@ -5866,6 +5916,7 @@ impl CloudHypervisorCoreRuntime {
                 vm_id,
                 definition.compute.vcpus,
                 definition.compute.memory_bytes,
+                definition.platform.as_ref(),
                 Some(op_id),
             )
             .await
@@ -8956,10 +9007,35 @@ impl CloudHypervisorCoreRuntime {
                 format!("source vm {} state probe failed: {error}", vm_id.as_str()),
             )),
         };
-        if let Err(error) = live_state
+        let mut preflight = live_state
             .and_then(|()| self.validate_migration_definition(&definition))
-            .and_then(|()| self.validate_source_applied_disk_spec(vm_id.as_str(), &definition))
-        {
+            .and_then(|()| self.validate_source_applied_disk_spec(vm_id.as_str(), &definition));
+        if preflight.is_ok() {
+            preflight = match self.adapter.vm_info(vm_id.as_str()).await {
+                Ok(info) => restore_marker::validate_live_platform_matches_identity(
+                    info.platform.as_ref(),
+                    vm_id.as_str(),
+                    definition.platform.as_ref(),
+                )
+                .map_err(|reason| {
+                    Self::migration_precondition(
+                        "MIGRATION_PRECONDITION_FAILED",
+                        format!(
+                            "source vm {} live platform identity mismatch: {reason}",
+                            vm_id.as_str()
+                        ),
+                    )
+                }),
+                Err(error) => Err(Self::migration_precondition(
+                    "MIGRATION_PRECONDITION_FAILED",
+                    format!(
+                        "source vm {} live platform identity probe failed: {error}",
+                        vm_id.as_str()
+                    ),
+                )),
+            };
+        }
+        if let Err(error) = preflight {
             let (code, reason) = Self::migration_error_record(&error);
             warn!(
                 vm_id = vm_id.as_str(),
@@ -10415,6 +10491,7 @@ impl CloudHypervisorCoreRuntime {
             cloud_init_userdata: definition.cloud_init_userdata.clone(),
             hypervisor_overrides: Some(overrides),
             vsock,
+            platform_identity: definition.platform.clone(),
         };
         if let Err(error) = self.adapter.create_vm(&config, Some(op_id)).await {
             let (code, reason) = Self::migration_error_record(&error);
@@ -11266,6 +11343,7 @@ mod tests {
                 ..HypervisorTuning::default()
             }),
             vsock: None,
+            platform: None,
         }
     }
 

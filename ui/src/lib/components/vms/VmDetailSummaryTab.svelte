@@ -31,6 +31,7 @@
 		nics?: AttachedNic[];
 		recentTasks?: RelatedTask[];
 		snapshotCount?: number;
+		platformUuid?: string | null;
 		description?: string | null;
 		labels?: Record<string, string>;
 	}
@@ -50,6 +51,7 @@
 		nics = [],
 		recentTasks = [],
 		snapshotCount = 0,
+		platformUuid = null,
 		description = null,
 		labels = {}
 	}: Props = $props();
@@ -152,6 +154,7 @@
 	{nics}
 	{recentTasks}
 	{snapshotCount}
+	{platformUuid}
 />
 
 <VmSummaryAttachments {volumes} {nics} />

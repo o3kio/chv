@@ -121,6 +121,7 @@ fn definition(vm_id: &str, nvols: usize, nnics: usize) -> VmDefinition {
         cloud_init_userdata: None,
         hypervisor_tuning: None,
         vsock: None,
+        platform: None,
     }
 }
 
@@ -156,6 +157,7 @@ fn entry(
         request_metadata: None,
         recovery_assessment: None,
         update_vm_effect: None,
+        update_vm_platform_assigned: None,
     }
 }
 
@@ -182,6 +184,7 @@ fn volume_entry(
         request_metadata: None,
         recovery_assessment: None,
         update_vm_effect: None,
+        update_vm_platform_assigned: None,
     }
 }
 
@@ -5066,6 +5069,227 @@ async fn update_vm_metadata_only_skips_adapter_vmm_probe_config_write_and_teardo
             .map(String::as_str),
         Some("Running")
     );
+}
+
+#[tokio::test]
+async fn update_vm_metadata_only_converges_platform_identity_without_compute_vmm_call() {
+    let h = harness(None);
+    let vm_id = "vm-update-platform-metadata-only";
+    h.adapter.seed_vm(vm_id, "Running");
+    let vm_dir = h.runtime_dir.join("vms").join(vm_id);
+    std::fs::create_dir_all(&vm_dir).unwrap();
+    let config_path = vm_config_file(&vm_dir);
+    let original_config = r#"{"cpus":1,"memory_bytes":1024}"#;
+    std::fs::write(&config_path, original_config).unwrap();
+    h.adapter.fail_next_vm_info_with(ChvError::Internal {
+        reason: "metadata-only platform convergence must not call vm_info".to_string(),
+    });
+    h.adapter.fail_next_update_compute_with(ChvError::Internal {
+        reason: "metadata-only platform convergence must not call update_vm_compute".to_string(),
+    });
+    *h.adapter.fail_delete.lock().unwrap() = true;
+
+    let identity = cellhv_core_types::PlatformIdentity {
+        uuid: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+        oem_strings: vec!["asset-01".to_string()],
+    };
+    let mut definition = update_definition(vm_id, 1, 1024);
+    definition.platform = Some(identity.clone());
+    let mut journal = entry(
+        OperationKind::UpdateVm,
+        vm_id,
+        "op-update-platform-metadata-only",
+        envelope(MutationCommand::UpdateVm { definition }),
+    );
+    journal.update_vm_effect = Some(cellhv_core_types::UpdateVmEffect::MetadataOnly);
+    journal.update_vm_platform_assigned = Some(true);
+    let result = h.runtime.execute(journal).await;
+    assert!(
+        result.is_ok(),
+        "metadata-only platform convergence must succeed: {result:?}"
+    );
+
+    assert!(h.adapter.update_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.vm_info_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        *h.adapter.update_platform_calls.lock().unwrap(),
+        vec![(vm_id.to_string(), identity.clone())]
+    );
+    // The mock adapter updates its stored next-boot config; the running state
+    // and config file are not torn down by the Core runtime.
+    assert_eq!(
+        std::fs::read_to_string(&config_path).unwrap(),
+        original_config,
+        "Core runtime delegates persisted config convergence to the adapter"
+    );
+    let vms = h.adapter.vms.lock().unwrap();
+    let config = vms.get(vm_id).expect("vm config");
+    assert_eq!(config.platform_identity, Some(identity));
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(vm_id)
+            .map(String::as_str),
+        Some("Running")
+    );
+}
+
+#[tokio::test]
+async fn update_vm_metadata_only_assigned_false_is_pure_noop_even_with_platform_identity() {
+    let h = harness(None);
+    let vm_id = "vm-update-platform-not-assigned";
+    h.adapter.seed_vm(vm_id, "Running");
+    h.adapter.fail_next_vm_info_with(ChvError::Internal {
+        reason: "metadata-only no-op must not call vm_info".to_string(),
+    });
+    h.adapter.fail_next_update_compute_with(ChvError::Internal {
+        reason: "metadata-only no-op must not call update_vm_compute".to_string(),
+    });
+    h.adapter
+        .fail_next_update_platform_with(ChvError::Internal {
+            reason: "metadata-only no-op must not call update_vm_platform_identity".to_string(),
+        });
+    *h.adapter.fail_delete.lock().unwrap() = true;
+
+    let identity = cellhv_core_types::PlatformIdentity {
+        uuid: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+        oem_strings: vec!["asset-01".to_string()],
+    };
+    let mut definition = update_definition(vm_id, 1, 1024);
+    definition.platform = Some(identity);
+    let mut journal = entry(
+        OperationKind::UpdateVm,
+        vm_id,
+        "op-update-platform-not-assigned",
+        envelope(MutationCommand::UpdateVm { definition }),
+    );
+    journal.update_vm_effect = Some(cellhv_core_types::UpdateVmEffect::MetadataOnly);
+    journal.update_vm_platform_assigned = Some(false);
+    let result = h.runtime.execute(journal).await;
+    assert!(
+        result.is_ok(),
+        "durable non-assignment metadata-only update must be a pure no-op: {result:?}"
+    );
+    assert!(h.adapter.update_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.vm_info_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.update_platform_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    let vms = h.adapter.vms.lock().unwrap();
+    let config = vms.get(vm_id).expect("vm config");
+    assert_eq!(config.platform_identity, None);
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(vm_id)
+            .map(String::as_str),
+        Some("Running")
+    );
+}
+
+#[tokio::test]
+async fn update_vm_metadata_only_assigned_true_without_platform_fails_closed() {
+    let h = harness(None);
+    let vm_id = "vm-update-platform-missing-definition";
+    h.adapter.seed_vm(vm_id, "Running");
+    h.adapter
+        .fail_next_update_platform_with(ChvError::Internal {
+            reason: "invalid metadata-only classification must not call the adapter".to_string(),
+        });
+    let definition = update_definition(vm_id, 1, 1024);
+    assert_eq!(definition.platform, None);
+    let mut journal = entry(
+        OperationKind::UpdateVm,
+        vm_id,
+        "op-update-platform-missing-definition",
+        envelope(MutationCommand::UpdateVm { definition }),
+    );
+    journal.update_vm_effect = Some(cellhv_core_types::UpdateVmEffect::MetadataOnly);
+    journal.update_vm_platform_assigned = Some(true);
+    let result = h.runtime.execute(journal).await;
+    assert_eq!(
+        result,
+        Err(RuntimeFailure::InvalidRequest),
+        "assigned:true without a definition platform must fail closed"
+    );
+    assert!(h.adapter.update_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.vm_info_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.update_platform_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn update_vm_legacy_metadata_only_with_platform_fails_closed() {
+    let h = harness(None);
+    let vm_id = "vm-update-platform-legacy-unclassified";
+    h.adapter.seed_vm(vm_id, "Running");
+    h.adapter
+        .fail_next_update_platform_with(ChvError::Internal {
+            reason: "legacy metadata-only must never call the adapter".to_string(),
+        });
+    let identity = cellhv_core_types::PlatformIdentity {
+        uuid: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+        oem_strings: vec!["asset-01".to_string()],
+    };
+    let mut definition = update_definition(vm_id, 1, 1024);
+    definition.platform = Some(identity);
+    let mut journal = entry(
+        OperationKind::UpdateVm,
+        vm_id,
+        "op-update-platform-legacy-unclassified",
+        envelope(MutationCommand::UpdateVm { definition }),
+    );
+    journal.update_vm_effect = Some(cellhv_core_types::UpdateVmEffect::MetadataOnly);
+    assert_eq!(journal.update_vm_platform_assigned, None);
+    let result = h.runtime.execute(journal).await;
+    assert_eq!(
+        result,
+        Err(RuntimeFailure::InvalidRequest),
+        "legacy metadata-only journal with a platform identity must fail closed"
+    );
+    assert!(h.adapter.update_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.vm_info_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.update_platform_calls.lock().unwrap().is_empty());
+    let vms = h.adapter.vms.lock().unwrap();
+    assert_eq!(vms.get(vm_id).expect("vm config").platform_identity, None);
+}
+
+#[tokio::test]
+async fn update_vm_compute_with_initial_platform_assignment_converges_atomically_in_mock_config() {
+    let h = harness(None);
+    let vm_id = "vm-update-compute-platform";
+    h.adapter.seed_vm(vm_id, "Stopped");
+    let identity = cellhv_core_types::PlatformIdentity {
+        uuid: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+        oem_strings: vec!["asset-01".to_string()],
+    };
+    let mut definition = update_definition(vm_id, 4, 4096);
+    definition.platform = Some(identity.clone());
+    let mut journal = entry(
+        OperationKind::UpdateVm,
+        vm_id,
+        "op-update-compute-platform",
+        envelope(MutationCommand::UpdateVm { definition }),
+    );
+    journal.update_vm_effect = Some(cellhv_core_types::UpdateVmEffect::ComputeChanged);
+    journal.update_vm_platform_assigned = Some(true);
+    let result = h.runtime.execute(journal).await;
+    assert!(
+        result.is_ok(),
+        "combined compute + initial platform assignment must converge: {result:?}"
+    );
+    assert_eq!(
+        *h.adapter.update_calls.lock().unwrap(),
+        vec![(vm_id.to_string(), 4, 4096)]
+    );
+    assert!(h.adapter.update_platform_calls.lock().unwrap().is_empty());
+    let vms = h.adapter.vms.lock().unwrap();
+    let config = vms.get(vm_id).expect("vm config");
+    assert_eq!((config.cpus, config.memory_bytes), (4, 4096));
+    assert_eq!(config.platform_identity, Some(identity));
 }
 
 #[tokio::test]

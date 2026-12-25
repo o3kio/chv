@@ -82,6 +82,7 @@ fn create_submission(vm_id: &str, op_id: &str) -> SubmitMutation {
         cloud_init_userdata: None,
         hypervisor_tuning: None,
         vsock: None,
+        platform: None,
     };
     base_submission(vm_id, op_id, MutationCommand::CreateVm { definition })
 }

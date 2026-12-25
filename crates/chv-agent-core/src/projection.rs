@@ -484,6 +484,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_tuning: None,
             vsock: None,
+            platform: None,
         }
     }
 
@@ -513,6 +514,7 @@ mod tests {
             }),
             recovery_assessment: None,
             update_vm_effect: None,
+            update_vm_platform_assigned: None,
         }
     }
 

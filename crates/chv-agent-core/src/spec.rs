@@ -62,6 +62,10 @@ pub struct VmSpec {
     /// fields (see ADR-026 and the vsock contract).
     #[serde(default)]
     pub vsock: Option<VsockSpec>,
+    /// #1250: stable CHV-owned SMBIOS platform identity carried from the CP
+    /// (UUID + optional OEM strings; the serial is the durable VM id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<cellhv_core_types::PlatformIdentity>,
 }
 
 /// The vsock device opt-in carried in a [`VmSpec`]. Mirrored by the Core
@@ -578,6 +582,14 @@ impl VmSpec {
                         .to_string(),
                 });
             }
+        }
+        if let Some(ref platform) = self.platform {
+            platform
+                .validate()
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "platform".to_string(),
+                    reason,
+                })?;
         }
         Ok(())
     }
@@ -1206,6 +1218,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform: None,
         };
         let err = spec.validate().unwrap_err();
         match err {
@@ -1232,6 +1245,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform: None,
         };
         let err = spec.validate().unwrap_err();
         match err {
@@ -1274,6 +1288,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform: None,
         };
         let err = spec.validate().unwrap_err();
         match err {

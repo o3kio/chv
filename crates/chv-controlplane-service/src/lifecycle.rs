@@ -8635,6 +8635,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                         boot_mode: spec.boot_mode,
                         desired_power_state: Some("Created".into()),
                         vsock_enabled: None,
+                        platform_uuid: Some(chv_common::platform::generate_platform_uuid()),
                         requested_unix_ms: Self::now_ms(),
                     },
                     audit.map(AdoptedAudit::insert),

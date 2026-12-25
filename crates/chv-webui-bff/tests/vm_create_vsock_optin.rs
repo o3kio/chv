@@ -378,3 +378,67 @@ async fn vm_create_rejects_non_boolean_vsock() {
     );
     assert_create_journaled_nothing(&state).await;
 }
+
+#[tokio::test]
+async fn vm_create_assigns_stable_platform_uuid_and_detail_exposes_it_read_only() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+
+    let (status, body) = create_vm(
+        &state,
+        &token,
+        r#"{"name":"vm-platform","image_ref":"/tmp/x.img"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "vm create body: {body}");
+    let vm_id = body["vm_id"]
+        .as_str()
+        .expect("create response carries vm_id")
+        .to_string();
+
+    let persisted: Option<String> =
+        sqlx::query_scalar("SELECT platform_uuid FROM vm_desired_state WHERE vm_id = ?")
+            .bind(&vm_id)
+            .fetch_one(&state.pool)
+            .await
+            .expect("query persisted platform_uuid");
+    let uuid = persisted.expect("create must persist a platform_uuid");
+    chv_common::platform::validate_platform_uuid(&uuid).expect("canonical UUIDv4");
+    assert_eq!(uuid.as_bytes()[14], b'4');
+    assert!(matches!(uuid.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
+
+    let (status, detail) = post_with_token(
+        state.clone(),
+        "/v1/vms/get",
+        &token,
+        &serde_json::json!({ "vm_id": vm_id }).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "vm detail body: {detail}");
+    assert_eq!(
+        detail["summary"]["platform_uuid"].as_str(),
+        Some(uuid.as_str()),
+        "VM detail must expose the persisted read-only guest platform UUID"
+    );
+
+    // A second create gets an independent UUID; identity is per-VM, not
+    // shared across the fleet or derived from the VM name.
+    let (status, other_body) = create_vm(
+        &state,
+        &token,
+        r#"{"name":"vm-platform-two","image_ref":"/tmp/y.img"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "second create body: {other_body}");
+    let other_vm_id = other_body["vm_id"].as_str().expect("vm_id");
+    let other_uuid: Option<String> =
+        sqlx::query_scalar("SELECT platform_uuid FROM vm_desired_state WHERE vm_id = ?")
+            .bind(other_vm_id)
+            .fetch_one(&state.pool)
+            .await
+            .expect("query second platform_uuid");
+    let other_uuid = other_uuid.expect("second create platform_uuid");
+    chv_common::platform::validate_platform_uuid(&other_uuid).expect("canonical UUIDv4");
+    assert_ne!(uuid, other_uuid, "each VM receives its own platform UUID");
+}

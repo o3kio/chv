@@ -56,6 +56,7 @@ fn submit(vm: &str, op: &str) -> SubmitMutation {
                 cloud_init_userdata: None,
                 hypervisor_tuning: None,
                 vsock: None,
+                platform: None,
             },
         },
     }
@@ -136,6 +137,7 @@ fn submit_update(
                 cloud_init_userdata: None,
                 hypervisor_tuning: None,
                 vsock: None,
+                platform: None,
             },
         },
     }
@@ -2878,6 +2880,7 @@ fn lock_subjects_for_entry_is_canonical_for_multi_subject_commands() {
         request_metadata: None,
         recovery_assessment: None,
         update_vm_effect: None,
+        update_vm_platform_assigned: None,
     };
     assert_eq!(
         lock_subjects_for_entry(&entry),
@@ -3237,6 +3240,7 @@ fn migration_runtime_failure_codes_and_lock_subjects_are_explicit() {
             request_metadata: None,
             recovery_assessment: None,
             update_vm_effect: None,
+            update_vm_platform_assigned: None,
         };
         assert_eq!(
             lock_subjects_for_entry(&entry),
@@ -3271,6 +3275,7 @@ fn migration_runtime_failure_codes_and_lock_subjects_are_explicit() {
         request_metadata: None,
         recovery_assessment: None,
         update_vm_effect: None,
+        update_vm_platform_assigned: None,
     };
     assert!(
         lock_subjects_for_entry(&cancel).is_empty(),

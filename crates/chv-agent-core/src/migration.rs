@@ -1794,6 +1794,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
         rt.create_vm("vm-1", "1", &config, Some("op-1"))
             .await
