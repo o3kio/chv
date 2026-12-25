@@ -286,6 +286,11 @@ impl MigrationReaper {
         Ok(released)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn reap_stuck_migrations_for_test(&self) -> Result<(), ChvError> {
+        self.reap_stuck_migrations().await
+    }
+
     /// Find non-terminal migrations with no progress for the stall timeout and
     /// mark them Failed.
     ///

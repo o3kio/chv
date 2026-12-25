@@ -798,7 +798,7 @@ async fn run_shared_state_machine(
 
     // The destination promotes the row to `held` on its next write acquire or
     // renewal. The CP must not mark Completed before that promotion.
-    if let Err(e) = wait_for_destination_promotion(pool, &dest_node, &prepared).await {
+    if let Err(e) = wait_for_destination_promotion(pool, None, &dest_node, &prepared).await {
         mark_needs_attention(pool, state, &e.to_string()).await?;
         return Err(e);
     }
@@ -1669,9 +1669,28 @@ async fn wait_for_cutover(
     }
 }
 
+/// Refresh a Core row's liveness while its owning executor is blocked in a
+/// bounded observation/promotion wait. Best-effort: a terminal or missing row
+/// is not resurrected, and a database error is logged so the executor still
+/// reaches its own bounded failure/park path instead of looping forever.
+async fn core_touch_wait_progress(pool: &chv_controlplane_store::StorePool, migration_id: &str) {
+    match MigrationRepository::new(pool.clone())
+        .touch_core_migration_progress(migration_id)
+        .await
+    {
+        Ok(_) => {}
+        Err(error) => warn!(
+            migration_id = %migration_id,
+            error = %error,
+            "Core executor failed to refresh migration liveness during bounded wait"
+        ),
+    }
+}
+
 /// Wait for the destination to promote every activated ticket to `held`.
 async fn wait_for_destination_promotion(
     pool: &chv_controlplane_store::StorePool,
+    progress_migration_id: Option<&str>,
     dest_node: &NodeId,
     prepared: &[PreparedTicket],
 ) -> Result<(), ChvError> {
@@ -1696,6 +1715,9 @@ async fn wait_for_destination_promotion(
         if pending.is_empty() {
             return Ok(());
         }
+        if let Some(migration_id) = progress_migration_id {
+            core_touch_wait_progress(pool, migration_id).await;
+        }
         if tokio::time::Instant::now() >= deadline {
             return Err(ChvError::Internal {
                 reason: format!(
@@ -1706,7 +1728,15 @@ async fn wait_for_destination_promotion(
                 ),
             });
         }
-        tokio::time::sleep(ACTIVATION_POLL).await;
+        // A Core wait refreshes liveness on every poll, so its poll cadence
+        // must stay below the reaper's minimum stall threshold (1s). Legacy
+        // callers keep their historical two-second cadence.
+        let poll = if progress_migration_id.is_some() {
+            CORE_OBSERVATION_POLL
+        } else {
+            ACTIVATION_POLL
+        };
+        tokio::time::sleep(poll).await;
     }
 }
 
@@ -2458,6 +2488,12 @@ where
                 ),
             ));
         }
+        // The executor still owns the row and is actively polling a valid
+        // non-terminal Core operation. Refresh only freshness so a configured
+        // stall timeout shorter than the bounded observation wait cannot let
+        // the reaper terminalize a live Core execution; a dead executor stops
+        // refreshing and is still reaped normally.
+        core_touch_wait_progress(orchestrator.store_pool(), &row.migration_id).await;
         if tokio::time::Instant::now() >= deadline {
             return Err(refusal(
                 "MIGRATION_CUTOVER_UNKNOWN",
@@ -3345,8 +3381,13 @@ pub(crate) async fn execute_core_migration(
                             reason: e.to_string(),
                         }
                     })?;
-                    if let Err(error) =
-                        wait_for_destination_promotion(pool, &dest_node, &tickets).await
+                    if let Err(error) = wait_for_destination_promotion(
+                        pool,
+                        Some(&row.migration_id),
+                        &dest_node,
+                        &tickets,
+                    )
+                    .await
                     {
                         return Err(core_park_post_send_failure(
                             pool,
@@ -3622,7 +3663,7 @@ pub(crate) async fn forward_recover_post_cutover(
         }
     }
 
-    if let Err(e) = wait_for_destination_promotion(pool, &dest_node, &tickets).await {
+    if let Err(e) = wait_for_destination_promotion(pool, None, &dest_node, &tickets).await {
         return Ok(ForwardRecovery::Refused(e.to_string()));
     }
 
@@ -6421,6 +6462,7 @@ mod tests {
         _dir: tempfile::TempDir,
         pool: StorePool,
         orchestrator: Orchestrator,
+        pattern: String,
         vm_id: String,
         operation_id: String,
         migration_id: String,
@@ -6445,6 +6487,27 @@ mod tests {
                 total_timeout_seconds: timeout_seconds,
                 ..Default::default()
             }
+        }
+
+        fn reaper(&self, stall_timeout_secs: i64) -> crate::migration_reaper::MigrationReaper {
+            crate::migration_reaper::MigrationReaper::new(
+                self.pool.clone(),
+                crate::node_client_pool::NodeClientPool::new(),
+                self.pattern.clone(),
+            )
+            .with_timeout_secs(stall_timeout_secs)
+        }
+
+        async fn age_row(&self, offset_secs: i64) {
+            sqlx::query(
+                "UPDATE migrations SET updated_at = \
+                 strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?) WHERE migration_id = ?",
+            )
+            .bind(format!("{offset_secs} seconds"))
+            .bind(&self.migration_id)
+            .execute(&self.pool)
+            .await
+            .expect("age Core migration row");
         }
 
         async fn row(&self) -> chv_controlplane_store::MigrationRecord {
@@ -6669,7 +6732,7 @@ mod tests {
         let orchestrator = Orchestrator::new(
             pool.clone(),
             chv_controlplane_store::OperationRepository::new(pool.clone()),
-            pattern,
+            pattern.clone(),
             "/kernel".to_string(),
             String::new(),
             crate::node_client_pool::NodeClientPool::new(),
@@ -6681,6 +6744,7 @@ mod tests {
             _dir: dir,
             pool,
             orchestrator,
+            pattern,
             vm_id: vm_id.to_string(),
             operation_id,
             migration_id,
@@ -7297,10 +7361,12 @@ mod tests {
             assert_eq!(retry_count, 0);
             assert_eq!(next_retry_at, None);
             assert!(completed_at.is_some());
+            let row_after = harness.row().await;
+            let mut expected = row_before.clone();
+            expected.updated_at = row_after.updated_at.clone();
             assert_eq!(
-                harness.row().await,
-                row_before,
-                "Completed Core row must remain untouched"
+                row_after, expected,
+                "Completed Core row must remain untouched apart from recovery liveness refresh"
             );
             assert_no_mutating_core_agent_calls(&harness);
             assert!(harness.source_state.observe_requests().is_empty());
@@ -7348,10 +7414,12 @@ mod tests {
             assert_eq!(retry_count, 0);
             assert_eq!(next_retry_at, None);
             assert!(completed_at.is_some());
+            let row_after = harness.row().await;
+            let mut expected = row_before.clone();
+            expected.updated_at = row_after.updated_at.clone();
             assert_eq!(
-                harness.row().await,
-                row_before,
-                "terminal Core row must not be cleaned up, rolled back, or rewritten"
+                row_after, expected,
+                "terminal Core row must not be cleaned up, rolled back, or rewritten apart from recovery liveness refresh"
             );
             assert_eq!(
                 harness.lease().await,
@@ -7363,6 +7431,286 @@ mod tests {
             assert!(harness.dest_state.observe_requests().is_empty());
             assert!(harness.source_state.status_requests().is_empty());
             assert!(harness.dest_state.status_requests().is_empty());
+        });
+    }
+
+    #[test]
+    fn core_restart_recovery_refreshes_stale_rows_before_reaper_and_converges() {
+        run_core_recovery_test(async {
+            Box::pin(async {
+                for (
+                    label,
+                    vm_id,
+                    phase,
+                    receiver_ready,
+                    send_invoked,
+                    cutover,
+                    expect_source_send,
+                ) in [
+                    (
+                        "prepared",
+                        "vm-core-stale-prepared",
+                        "Prepared",
+                        false,
+                        false,
+                        false,
+                        true,
+                    ),
+                    (
+                        "presend-transferring",
+                        "vm-core-stale-presend",
+                        "Transferring",
+                        true,
+                        false,
+                        false,
+                        true,
+                    ),
+                    (
+                        "postsend-transferring",
+                        "vm-core-stale-postsend",
+                        "Transferring",
+                        true,
+                        true,
+                        false,
+                        false,
+                    ),
+                    (
+                        "activating",
+                        "vm-core-stale-activating",
+                        "Activating",
+                        true,
+                        true,
+                        true,
+                        false,
+                    ),
+                ] {
+                    let harness = new_core_exec_harness(vm_id, phase).await;
+                    harness.prepare_ticket().await;
+                    if receiver_ready {
+                        harness.mark("receiver_ready").await;
+                    }
+                    if send_invoked {
+                        harness.mark("send_invoked").await;
+                    }
+                    if cutover {
+                        harness.mark("cutover").await;
+                    }
+                    // Seed a row older than the stall timeout so the pre-fix
+                    // recovery requeue left it immediately eligible for reaping.
+                    harness.age_row(-3600).await;
+                    let stale_before = harness.row().await;
+
+                    let report = crate::migration::MigrationRegistry::new(harness.pool.clone())
+                        .recover_after_restart()
+                        .await
+                        .expect("restart recovery");
+                    assert_eq!(report.requeued_core, 1, "{label}");
+                    let recovered = harness.row().await;
+                    let mut expected = stale_before.clone();
+                    expected.updated_at = recovered.updated_at.clone();
+                    assert_eq!(
+                        recovered, expected,
+                        "{label}: recovery must preserve Core fences/report/markers"
+                    );
+                    assert!(
+                        recovered.updated_at > stale_before.updated_at,
+                        "{label}: recovery must refresh stale Core freshness ({} -> {})",
+                        stale_before.updated_at,
+                        recovered.updated_at
+                    );
+                    let (status,): (String,) =
+                        sqlx::query_as("SELECT status FROM operations WHERE operation_id = ?")
+                            .bind(&harness.operation_id)
+                            .fetch_one(&harness.pool)
+                            .await
+                            .expect("read requeued Core operation");
+                    assert_eq!(status, "Accepted", "{label}");
+
+                    // Immediate reaper scan/cleanup after recovery must be a
+                    // no-op: no rollback, park, terminalization, cleanup,
+                    // cancel, ticket release, source send, or source resume.
+                    let reaper = harness.reaper(60);
+                    reaper
+                        .reap_stuck_migrations_for_test()
+                        .await
+                        .expect("immediate reaper scan after recovery");
+                    assert_eq!(
+                        harness.row().await,
+                        recovered,
+                        "{label}: recovered Core row must not be reaped"
+                    );
+                    let (status,): (String,) =
+                        sqlx::query_as("SELECT status FROM operations WHERE operation_id = ?")
+                            .bind(&harness.operation_id)
+                            .fetch_one(&harness.pool)
+                            .await
+                            .expect("read Core operation after reaper scan");
+                    assert_eq!(
+                        status, "Accepted",
+                        "{label}: reaper must not fail operation"
+                    );
+                    assert_eq!(
+                        harness.lease().await.state,
+                        chv_controlplane_store::LeaseState::HandoffPrepared,
+                        "{label}: reaper must not release the prepared ticket"
+                    );
+                    assert_no_mutating_core_agent_calls(&harness);
+
+                    // The normal orchestrator/executor path converges the
+                    // recovered Core migration without redispatching a
+                    // post-send source or invoking legacy cleanup.
+                    let promoter = harness.spawn_promoter();
+                    Box::pin(harness.orchestrator.tick())
+                        .await
+                        .expect("orchestrator drives recovered Core operation");
+                    promoter.abort();
+                    let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+                        operation_outcome(&harness.pool, &harness.operation_id).await;
+                    assert_eq!(status, "Succeeded", "{label}");
+                    assert_eq!(error_code, None, "{label}");
+                    assert_eq!(retry_count, 0, "{label}");
+                    assert_eq!(next_retry_at, None, "{label}");
+                    assert!(completed_at.is_some(), "{label}");
+                    let completed = harness.row().await;
+                    assert_eq!(completed.phase, "Completed", "{label}");
+                    assert_core_fences_preserved(&stale_before, &completed);
+                    if expect_source_send {
+                        assert_eq!(
+                            harness.source_state.migrate_requests().len(),
+                            1,
+                            "{label}: source send happens exactly once during recovery"
+                        );
+                    } else {
+                        assert_no_mutating_core_agent_calls(&harness);
+                    }
+                    assert!(harness.source_state.cancel_requests().is_empty());
+                    assert!(harness.dest_state.cancel_requests().is_empty());
+                    assert!(harness.source_state.resume_requests().is_empty());
+                    assert!(harness.dest_state.resume_requests().is_empty());
+                    let lease = harness.lease().await;
+                    assert_eq!(
+                        lease.state,
+                        chv_controlplane_store::LeaseState::Held,
+                        "{label}"
+                    );
+                    assert_eq!(lease.owner_node_id.as_str(), "node-b", "{label}");
+                    assert_eq!(lease.epoch, 8, "{label}");
+
+                    // A later reaper tick leaves the terminal row untouched.
+                    reaper
+                        .reap_stuck_migrations_for_test()
+                        .await
+                        .expect("reaper scan after Core convergence");
+                    assert_eq!(harness.row().await, completed, "{label}");
+                }
+            })
+            .await;
+        });
+    }
+
+    #[test]
+    fn core_executor_wait_liveness_prevents_reaper_race_under_short_stall_timeout() {
+        run_core_recovery_test(async {
+            Box::pin(async {
+                let harness = new_core_exec_harness("vm-core-wait-liveness", "Prepared").await;
+                // Keep the executor's own bounded observation timeout longer
+                // than the reaper's one-second stall threshold so this test
+                // isolates liveness refresh rather than executor timeout.
+                sqlx::query(
+                    "UPDATE operations SET correlation_id = \
+                     'source=node-a:dest=node-b:mode=shared_storage_memory:timeout=10' \
+                     WHERE operation_id = ?",
+                )
+                .bind(&harness.operation_id)
+                .execute(&harness.pool)
+                .await
+                .expect("extend Core executor timeout");
+                harness.prepare_ticket().await;
+                harness.age_row(-3600).await;
+                let stale_before = harness.row().await;
+                let report = crate::migration::MigrationRegistry::new(harness.pool.clone())
+                    .recover_after_restart()
+                    .await
+                    .expect("restart recovery");
+                assert_eq!(report.requeued_core, 1);
+
+                // Force the destination receiver-ready proof to arrive only
+                // after the reaper's configured one-second stall threshold
+                // while the Core executor is actively polling the observation.
+                let mut waiting = FakeCoreMigrationObservation::destination_default();
+                waiting.receiver_ready_at.clear();
+                harness.dest_state.set_observation(waiting);
+                let reaper = harness.reaper(1);
+
+                let promoter = harness.spawn_promoter();
+                let tick = Box::pin(harness.orchestrator.tick());
+                let driver = async {
+                    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                    while harness.dest_state.status_requests().is_empty() {
+                        assert!(
+                            tokio::time::Instant::now() < wait_deadline,
+                            "Core executor did not enter the observation wait"
+                        );
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2200)).await;
+                    reaper
+                        .reap_stuck_migrations_for_test()
+                        .await
+                        .expect("reaper scan during live Core wait");
+                    let row = harness.row().await;
+                    assert_eq!(
+                        row.phase, "Prepared",
+                        "live Core executor wait must not be reaped under a short stall timeout"
+                    );
+                    assert!(row.error_message.is_none());
+                    let (status,): (String,) =
+                        sqlx::query_as("SELECT status FROM operations WHERE operation_id = ?")
+                            .bind(&harness.operation_id)
+                            .fetch_one(&harness.pool)
+                            .await
+                            .expect("read Core operation during wait");
+                    assert_ne!(status, "Failed");
+                    // The executor legitimately dispatched the destination to
+                    // wait for receiver readiness; the reaper must not have
+                    // sent the source, rolled back, cancelled, or resumed.
+                    assert!(
+                        harness.source_state.migrate_requests().is_empty(),
+                        "reaper must not dispatch source before receiver-ready"
+                    );
+                    assert!(harness.source_state.cancel_requests().is_empty());
+                    assert!(harness.dest_state.cancel_requests().is_empty());
+                    assert!(harness.source_state.resume_requests().is_empty());
+                    assert!(harness.dest_state.resume_requests().is_empty());
+                    assert_eq!(
+                        harness.lease().await.state,
+                        chv_controlplane_store::LeaseState::HandoffPrepared
+                    );
+                    harness
+                        .dest_state
+                        .set_observation(FakeCoreMigrationObservation::destination_default());
+                };
+                let (tick_result, ()) = tokio::join!(tick, driver);
+                promoter.abort();
+                tick_result.expect("Core executor converges once receiver-ready is observed");
+
+                let completed = harness.row().await;
+                assert_eq!(completed.phase, "Completed");
+                assert_core_fences_preserved(&stale_before, &completed);
+                let (status, error_code, _, _, _, completed_at) =
+                    operation_outcome(&harness.pool, &harness.operation_id).await;
+                assert_eq!(status, "Succeeded");
+                assert_eq!(error_code, None);
+                assert!(completed_at.is_some());
+                assert_eq!(harness.source_state.migrate_requests().len(), 1);
+
+                reaper
+                    .reap_stuck_migrations_for_test()
+                    .await
+                    .expect("reaper scan after convergence");
+                assert_eq!(harness.row().await, completed);
+            })
+            .await;
         });
     }
 

@@ -543,13 +543,18 @@ impl MigrationRepository {
     /// `RolledBack`, `NeedsAttention`) whose parent operation was not finished
     /// before the crash — and returns those operations to `Accepted` so the
     /// normal orchestrator claim/dispatch path drives them through the
-    /// idempotent Core executor. The CAS predicate matches only `Running`
-    /// rows, so a second pass is a no-op; `retry_count`/`next_retry_at` and all
-    /// migration fences/markers are untouched. Legacy and unknown-lane rows
-    /// are never selected.
+    /// idempotent Core executor. In the same `BEGIN IMMEDIATE` transaction it
+    /// refreshes `updated_at` on each exact requeued Core migration row so an
+    /// immediate migration-reaper scan cannot mistake a just-recovered row for
+    /// a stalled one; there is no window where the operation is claimable while
+    /// its migration freshness is still stale. The CAS predicate matches only
+    /// `Running` rows, so a second pass is a no-op; `retry_count`/`next_retry_at`
+    /// and all migration fences/reports/markers are untouched. Legacy and
+    /// unknown-lane rows are never selected or touched.
     pub async fn requeue_running_core_migration_operations(
         &self,
     ) -> Result<Vec<String>, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
         let rows = sqlx::query_as::<_, (String,)>(
             r#"
             UPDATE operations
@@ -569,12 +574,24 @@ impl MigrationRepository {
             RETURNING operation_id
             "#,
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(operation_id,)| operation_id)
-            .collect())
+        let operation_ids: Vec<String> = rows.into_iter().map(|(id,)| id).collect();
+        for operation_id in &operation_ids {
+            sqlx::query(
+                r#"
+                UPDATE migrations
+                   SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                 WHERE operation_id = ?
+                   AND migration_lane = 'core'
+                "#,
+            )
+            .bind(operation_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(operation_ids)
     }
 
     pub async fn get(&self, migration_id: &str) -> Result<Option<MigrationRecord>, StoreError> {
@@ -1029,6 +1046,29 @@ impl MigrationRepository {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Refresh the liveness timestamp of a non-terminal Core row while its
+    /// owning executor is actively waiting on a bounded Core observation or
+    /// promotion proof. This is executor liveness, not fabricated migration
+    /// progress: terminal, legacy, and unknown-lane rows are never touched, and
+    /// a crashed or absent executor stops refreshing so the reaper still sees a
+    /// genuinely stalled row.
+    pub async fn touch_core_migration_progress(
+        &self,
+        migration_id: &str,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            r#"UPDATE migrations
+                  SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                WHERE migration_id = ?
+                  AND migration_lane = 'core'
+                  AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')"#,
+        )
+        .bind(migration_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
     }
 
     /// P7-5: durably record that the destination agent's receiver became
@@ -1913,6 +1953,60 @@ mod tests {
             SendInvocation::Marked
         );
         assert!(repo.record_cutover("legacy-markers").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn touch_core_progress_only_refreshes_non_terminal_core_rows() {
+        let test_db = TestDb::new().await;
+        let repo = MigrationRepository::new(test_db.pool.clone());
+        seed_core_migration(&test_db.pool, "core-touch", "Prepared").await;
+        seed_core_migration(&test_db.pool, "core-touch-done", "Completed").await;
+        seed_migration(
+            &test_db.pool,
+            "legacy-touch",
+            "Transferring",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        for id in ["core-touch", "core-touch-done"] {
+            sqlx::query(
+                "UPDATE migrations SET updated_at = '2026-01-01T00:00:00Z' WHERE migration_id = ?",
+            )
+            .bind(id)
+            .execute(&test_db.pool)
+            .await
+            .expect("age migration row");
+        }
+        let terminal_before = repo.get("core-touch-done").await.unwrap().unwrap();
+        let legacy_before = repo.get("legacy-touch").await.unwrap().unwrap();
+
+        assert!(repo
+            .touch_core_migration_progress("core-touch")
+            .await
+            .unwrap());
+        let core_after = repo.get("core-touch").await.unwrap().unwrap();
+        assert!(core_after.updated_at.as_str() > "2026-01-01T00:00:00Z");
+        assert_eq!(core_after.phase, "Prepared");
+        assert!(!repo
+            .touch_core_migration_progress("core-touch-done")
+            .await
+            .unwrap());
+        assert!(!repo
+            .touch_core_migration_progress("legacy-touch")
+            .await
+            .unwrap());
+        assert!(!repo
+            .touch_core_migration_progress("missing-touch")
+            .await
+            .unwrap());
+        assert_eq!(
+            repo.get("core-touch-done").await.unwrap().unwrap(),
+            terminal_before
+        );
+        assert_eq!(
+            repo.get("legacy-touch").await.unwrap().unwrap(),
+            legacy_before
+        );
     }
 
     #[tokio::test]

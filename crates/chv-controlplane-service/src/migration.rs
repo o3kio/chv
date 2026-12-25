@@ -457,8 +457,11 @@ impl MigrationRegistry {
         // `MigrateVm` operation is still `Running` claimable again by the
         // normal orchestrator path (including terminal migration rows whose
         // parent operation was not finished before the crash). This is a
-        // guarded CAS on `Running -> Accepted`; legacy and unknown-lane rows
-        // are untouched, and no Core fence/report/marker is mutated.
+        // guarded CAS on `Running -> Accepted` that also refreshes the exact
+        // Core rows' `updated_at` in the same transaction so an immediate
+        // reaper scan cannot see a just-recovered row as stalled; legacy and
+        // unknown-lane rows are untouched, and no Core fence/report/marker is
+        // mutated.
         let requeued_core = self
             .repository
             .requeue_running_core_migration_operations()
@@ -5873,8 +5876,24 @@ mod tests {
     #[tokio::test]
     async fn core_rows_are_deferred_by_restart_recovery_and_never_reconciled_as_legacy() {
         let test_db = chv_controlplane_store::test_util::TestDb::new().await;
-        let row =
+        let seeded =
             seed_core_migration_row_for_tests(&test_db.pool, "vm-core-restart", "Prepared").await;
+        // Make the Core row stale so recovery must refresh its liveness in the
+        // same transaction as the operation requeue, otherwise an immediate
+        // reaper scan would see a just-recovered row as stalled.
+        sqlx::query(
+            "UPDATE migrations SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-3600 seconds') \
+             WHERE migration_id = ?",
+        )
+        .bind(&seeded.migration_id)
+        .execute(&test_db.pool)
+        .await
+        .unwrap();
+        let row = MigrationRepository::new(test_db.pool.clone())
+            .get(&seeded.migration_id)
+            .await
+            .unwrap()
+            .unwrap();
         let legacy_id = seed_migration_row(&test_db.pool, "legacy-restart", "ConvergingDisk", -10)
             .await
             .0;
@@ -5895,9 +5914,17 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let mut expected = row.clone();
+        expected.updated_at = after.updated_at.clone();
         assert_eq!(
-            after, row,
-            "Core row must be left untouched for idempotent Core recovery"
+            after, expected,
+            "Core row fences/report/markers must remain untouched for idempotent Core recovery"
+        );
+        assert!(
+            after.updated_at > row.updated_at,
+            "requeue must refresh the stale Core migration freshness ({} -> {})",
+            row.updated_at,
+            after.updated_at
         );
         let (status, error_code, retry_count, next_retry_at, updated_by): (
             String,
