@@ -1000,6 +1000,7 @@ export type ListVmSnapshotsResponse = {
 export type CreateSnapshotRequest = {
 	vm_id: string;
 	name?: string;
+	description?: string;
 };
 
 export type CreateSnapshotResponse = {

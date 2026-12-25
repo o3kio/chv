@@ -155,11 +155,6 @@ pub async fn create_snapshot(
         .unwrap_or("")
         .to_string();
 
-    let includes_memory = payload
-        .get("includes_memory")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
     // Verify the VM exists and the caller owns it
     let mut conn = state
         .pool
@@ -204,6 +199,11 @@ pub async fn create_snapshot(
             }
         }
     };
+
+    // Memory metadata is derived from the VM's observed state at snapshot
+    // time, never from the client payload: snapshots of a running VM include
+    // guest memory and device state.
+    let includes_memory = vm_is_running;
 
     let snapshot_id = chv_common::gen_resource_id();
     ticket.set_resource(Some("snapshot"), Some(&snapshot_id));
@@ -295,12 +295,6 @@ pub async fn create_snapshot(
     state.cache.invalidate("vms:").await;
     state.cache.invalidate("overview").await;
 
-    let warning = if vm_is_running && !includes_memory {
-        Some("VM is running; snapshot may not be crash-consistent. Consider pausing the VM or including memory for a consistent snapshot.")
-    } else {
-        None
-    };
-
     Ok(Json(json!({
         "accepted": true,
         "task_id": response.task_id,
@@ -308,7 +302,7 @@ pub async fn create_snapshot(
         "vm_id": vm_id,
         "summary": format!("Snapshot '{}' creation accepted for VM {}", name, vm_id),
         "next_refresh_path": format!("/v1/tasks/{}", response.task_id),
-        "warning": warning,
+        "warning": null,
     })))
 }
 
