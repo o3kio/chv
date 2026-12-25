@@ -443,9 +443,9 @@ Restore MUST resolve the same artifacts before VM execution.
 
 Restore/snapshot comparison MUST compare normalized platform identity values
 (accepting canonical keys and legacy aliases for equality only) and MUST fail
-closed on identity mismatch or removal. Pre-existing snapshots whose
-snapshot/persisted configs retain a no-identity shape remain fail-closed; they
-are not silently rewritten to a new identity.
+closed on identity mismatch, introduction, or removal. Matching pre-existing
+no-identity snapshot/persisted pairs remain accepted unchanged; they are not
+silently rewritten to a new identity.
 
 A restore implementation that does not preserve this identity MUST state that limitation.
 

@@ -246,10 +246,10 @@ the agent atomically rewrites only the persisted next-boot `vm-config.json`
 (and retires a tracked non-running VMM so the next start respawns from it); it
 does not touch a live VMM, and the guest sees the new UUID/serial on its next
 cold boot or respawn; no running guest is retroactively changed. Pre-existing
-snapshots whose snapshot/persisted configs retain a no-identity shape remain
-fail-closed rather than being silently rewritten. New snapshots, restores, and
-migrations preserve and compare the canonical identity (legacy aliases
-normalize for comparison, but drift or removal is refused).
+matching no-identity snapshot/persisted pairs remain accepted unchanged rather
+than being silently rewritten. New snapshots, restores, and migrations preserve
+and compare the canonical identity (legacy aliases normalize for comparison, but
+drift, introduction, or removal is refused).
 
 Rollout boundary: older agents ignore the additive `platform` field in
 `VmSpec`, so control plane and agents must be upgraded together for newly
