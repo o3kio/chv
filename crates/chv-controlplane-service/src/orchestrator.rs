@@ -2086,7 +2086,12 @@ impl Orchestrator {
                     Ok(None) => {
                         let corr = row.correlation_id.as_deref().unwrap_or("");
                         let (source_node_id, dest_node_id, _) =
-                            crate::migration::MigrationConfig::from_correlation_id(corr);
+                            crate::migration::MigrationConfig::from_correlation_id(corr).map_err(
+                                |error| ChvError::InvalidArgument {
+                                    field: error.field.to_string(),
+                                    reason: error.reason,
+                                },
+                            )?;
                         if source_node_id.is_empty() || dest_node_id.is_empty() {
                             true
                         } else {
@@ -4611,7 +4616,12 @@ impl Orchestrator {
         let repo = chv_controlplane_store::MigrationRepository::new(self.pool.clone());
         let corr = row.correlation_id.as_deref().unwrap_or("");
         let (source_node_id, dest_node_id, config) =
-            crate::migration::MigrationConfig::from_correlation_id(corr);
+            crate::migration::MigrationConfig::from_correlation_id(corr).map_err(|error| {
+                ChvError::InvalidArgument {
+                    field: error.field.to_string(),
+                    reason: error.reason,
+                }
+            })?;
 
         let persisted = repo
             .get(&migration_id)
@@ -7539,7 +7549,12 @@ impl Orchestrator {
                 // Parse correlation_id to extract source, dest, and config.
                 let corr = row.correlation_id.as_deref().unwrap_or("");
                 let (source_node_id, dest_node_id, config) =
-                    crate::migration::MigrationConfig::from_correlation_id(corr);
+                    crate::migration::MigrationConfig::from_correlation_id(corr).map_err(
+                        |error| ChvError::InvalidArgument {
+                            field: error.field.to_string(),
+                            reason: error.reason,
+                        },
+                    )?;
 
                 if source_node_id.is_empty() || dest_node_id.is_empty() {
                     return Err(ChvError::InvalidArgument {
@@ -37955,6 +37970,86 @@ mod tests {
             .core_cleanup_error
             .as_deref()
             .is_some_and(|reason| reason.contains("MIGRATION_CORE_FENCE_MISMATCH")));
+    }
+
+    #[tokio::test]
+    async fn migrate_vm_malformed_persisted_tuning_fails_closed_at_dispatch() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_node(&pool, "node-b").await;
+        seed_vm(&pool, "vm-malformed-tuning", "node-a").await;
+        let operation_id = "op-malformed-tuning";
+        let correlation = "source=node-a:dest=node-b:pause_first=true:downtime_ms=0:timeout_s=120";
+        seed_migrate_vm_operation_row(
+            &pool,
+            operation_id,
+            "vm-malformed-tuning",
+            "Accepted",
+            correlation,
+        )
+        .await;
+        let row = migrate_vm_dispatch_row(operation_id, "vm-malformed-tuning", correlation);
+        let orchestrator = test_orchestrator(&pool, "/tmp/unused-malformed-tuning-{node_id}.sock");
+
+        let error = orchestrator
+            .dispatch_operation(&row)
+            .await
+            .expect_err("malformed persisted tuning must fail closed before legacy dispatch");
+        assert!(
+            matches!(&error, ChvError::InvalidArgument { field, .. } if field == "downtime_ms"),
+            "expected typed InvalidArgument for downtime_ms, got {error:?}"
+        );
+        let migration_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM migrations WHERE migration_id = ?")
+                .bind(format!("mig-{operation_id}"))
+                .fetch_one(&pool)
+                .await
+                .expect("count migration rows");
+        assert_eq!(
+            migration_rows, 0,
+            "malformed tuning must not journal or dispatch a legacy migration"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_dispatch_error_malformed_migrate_vm_tuning_fails_closed() {
+        let pool = create_test_pool().await;
+        let operation_id = "op-malformed-tuning-dispatch-error";
+        let correlation = "source=node-a:dest=node-b:pause_first=true:timeout_strategy=bogus";
+        seed_migrate_vm_operation_row(
+            &pool,
+            operation_id,
+            "vm-malformed-tuning-error",
+            "Running",
+            correlation,
+        )
+        .await;
+        let row = migrate_vm_dispatch_row(operation_id, "vm-malformed-tuning-error", correlation);
+        let orchestrator =
+            test_orchestrator(&pool, "/tmp/unused-malformed-tuning-error-{node_id}.sock");
+
+        let error = orchestrator
+            .handle_dispatch_error(
+                &row,
+                &ChvError::Internal {
+                    reason: "synthetic dispatch failure".to_string(),
+                },
+                DispatchLane::Inline,
+                false,
+            )
+            .await
+            .expect_err("malformed persisted tuning must fail closed, not enter legacy retry");
+        assert!(
+            matches!(
+                &error,
+                ChvError::InvalidArgument { field, .. } if field == "timeout_strategy"
+            ),
+            "expected typed InvalidArgument for timeout_strategy, got {error:?}"
+        );
+        let (status, _, _, retry_count, next_retry_at, _) = op_row(&pool, operation_id).await;
+        assert_eq!(status, "Running");
+        assert_eq!(retry_count, 0);
+        assert!(next_retry_at.is_none());
     }
 
     #[tokio::test]

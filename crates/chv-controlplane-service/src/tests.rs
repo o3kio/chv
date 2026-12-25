@@ -7337,7 +7337,8 @@ async fn test_lifecycle_migrate_vm_accepts_pause_first() {
         "source=node-656-a:dest=node-656-b:pause_first=true"
     );
     let (source, destination, config) =
-        crate::migration::MigrationConfig::from_correlation_id(&correlation_id);
+        crate::migration::MigrationConfig::from_correlation_id(&correlation_id)
+            .expect("persisted correlation_id must parse");
     assert_eq!(source, "node-656-a");
     assert_eq!(destination, "node-656-b");
     assert!(
@@ -7478,7 +7479,8 @@ async fn test_lifecycle_migrate_vm_freezes_explicit_tuning_for_replay() {
             .await
             .unwrap();
     assert_eq!(correlation, expected_correlation);
-    let (_, _, parsed) = crate::migration::MigrationConfig::from_correlation_id(&correlation);
+    let (_, _, parsed) = crate::migration::MigrationConfig::from_correlation_id(&correlation)
+        .expect("persisted frozen tuning correlation must parse");
     assert_eq!(
         parsed.migration_options,
         MigrationSendOptions {
@@ -7570,7 +7572,8 @@ async fn test_lifecycle_migrate_vm_accepts_shared_storage_mode() {
         correlation_id,
         "source=node-656-a:dest=node-656-b:mode=shared_storage_memory"
     );
-    let (_, _, config) = crate::migration::MigrationConfig::from_correlation_id(&correlation_id);
+    let (_, _, config) = crate::migration::MigrationConfig::from_correlation_id(&correlation_id)
+        .expect("persisted mode correlation must parse");
     assert_eq!(
         config.mode,
         crate::migration::MigrationMode::SharedStorageMemory

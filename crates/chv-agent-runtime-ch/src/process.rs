@@ -150,6 +150,77 @@ const BROADCASTER_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// VMM outcome as unknown and must not confirm a cancellation.
 const MIGRATION_VMM_TIMEOUT_SECS: u64 = 2 * 60 * 60;
 
+/// Maximum tail of `cloud-hypervisor.stderr.log` inspected after the pre-send
+/// watermark when checking for the pinned Cloud Hypervisor v53 worker-timeout
+/// diagnostic.
+const MIGRATION_STDERR_WATCH_TAIL_BYTES: u64 = 64 * 1024;
+
+/// Pre-send watch on a VM's Cloud Hypervisor stderr log.
+///
+/// Captures the log path and its byte length watermark before
+/// `vm.send-migration` is issued. A missing/unreadable log (for example an
+/// adopted VMM) yields no watch, which conservatively falls back to
+/// `MigrationSourceResumed` rather than inferring a timeout from elapsed time.
+#[derive(Debug, Clone)]
+struct MigrationStderrWatch {
+    path: PathBuf,
+    watermark: u64,
+}
+
+impl MigrationStderrWatch {
+    /// Capture the current stderr log length before issuing the send request.
+    fn capture(api_socket: &Path) -> Option<Self> {
+        let path = api_socket.parent()?.join("cloud-hypervisor.stderr.log");
+        let metadata = std::fs::metadata(&path).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        Some(Self {
+            path,
+            watermark: metadata.len(),
+        })
+    }
+
+    /// Whether bytes appended after the watermark prove the exact worker
+    /// timeout fired. Missing/truncated logs or an absent diagnostic return
+    /// `false` (conservative fallback to `MigrationSourceResumed`).
+    fn proves_worker_timeout(&self, timeout_s: u64) -> bool {
+        let Some(tail) = self.read_appended_tail() else {
+            return false;
+        };
+        tail.contains(&Self::ch_worker_timeout_diagnostic(timeout_s))
+    }
+
+    fn ch_worker_timeout_diagnostic(timeout_s: u64) -> String {
+        format!("Precopy: Timeout reached: {timeout_s}s: migration didn't converge in time")
+    }
+
+    fn read_appended_tail(&self) -> Option<String> {
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+            .open(&self.path)
+            .ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        let len = metadata.len();
+        if len < self.watermark {
+            return None;
+        }
+        let start = self
+            .watermark
+            .max(len.saturating_sub(MIGRATION_STDERR_WATCH_TAIL_BYTES));
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut buf = Vec::new();
+        file.take(MIGRATION_STDERR_WATCH_TAIL_BYTES)
+            .read_to_end(&mut buf)
+            .ok()?;
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+}
+
 /// Whether `buf` holds a complete HTTP response (status line, headers, and the
 /// body declared by `Content-Length`). Used by the migration calls: once the
 /// request has been written, an incomplete response means the VMM may still be
@@ -3804,18 +3875,23 @@ impl ProcessCloudHypervisorAdapter {
     /// succeeds. Success is the VMM exiting 0 (CH's post-migration path).
     ///
     /// Only the `vm.counters` arm below returns the typed source-resumed
-    /// proofs (`ChvError::MigrationSourceResumed` or, under `Cancel` after the
-    /// requested worker timeout elapsed, `ChvError::MigrationTimeoutCanceled`):
-    /// that read-only probe proves both that the failed worker stopped and
-    /// that Cloud Hypervisor resumed the source. A VMM that exited non-zero
-    /// proves no live sender remains, but does not prove the source is running
-    /// again, so it stays a generic `Internal` and the source agent must fail
-    /// closed.
+    /// proofs (`ChvError::MigrationSourceResumed` or, under `Cancel` when the
+    /// pinned Cloud Hypervisor v53 worker-timeout diagnostic for the exact
+    /// requested `timeout_s` was appended to the VMM stderr log after the
+    /// pre-send watermark, `ChvError::MigrationTimeoutCanceled`): that
+    /// read-only probe proves both that the failed worker stopped and that
+    /// Cloud Hypervisor resumed the source. The timeout diagnostic proves the
+    /// worker-timeout cause; elapsed client time alone is never proof because
+    /// Cloud Hypervisor starts its timeout clock later in the worker. A VMM
+    /// that exited non-zero proves no live sender remains, but does not prove
+    /// the source is running again, so it stays a generic `Internal` and the
+    /// source agent must fail closed.
     async fn wait_for_send_completion(
         &self,
         vm_id: &str,
         api_socket: &Path,
         options: &chv_common::migration_tuning::MigrationSendOptions,
+        stderr_watch: Option<&MigrationStderrWatch>,
     ) -> Result<(), ChvError> {
         let started = tokio::time::Instant::now();
         #[cfg(test)]
@@ -3829,7 +3905,6 @@ impl ProcessCloudHypervisorAdapter {
         // if it still cannot be represented, fail closed with an immediate
         // deadline rather than waiting unbounded.
         let deadline = started.checked_add(completion_timeout).unwrap_or(started);
-        let ch_timeout_at = started.checked_add(std::time::Duration::from_secs(options.timeout_s));
         loop {
             match self.vmm_exit(vm_id).await {
                 VmmExit::Exited(status) if status.success() => return Ok(()),
@@ -3860,19 +3935,31 @@ impl ProcessCloudHypervisorAdapter {
                     // VMM still runs, so Cloud Hypervisor stopped the sender
                     // and resumed the source. Only this observed proof may
                     // classify the outcome; elapsed time or a timed-out HTTP
-                    // call alone never does. Under `Cancel`, when the requested
-                    // worker timeout has elapsed, this is the typed
-                    // timeout-canceled failure; otherwise it is the existing
+                    // call alone never does. Under `Cancel`, the outcome is the
+                    // typed timeout-canceled failure only when the stderr log
+                    // appended since the pre-send watermark contains Cloud
+                    // Hypervisor v53's explicit worker-timeout diagnostic for
+                    // this exact `timeout_s`; otherwise it stays the existing
                     // explicit-failure source-resumed proof.
                     if options.timeout_strategy
                         == chv_common::migration_tuning::MigrationTimeoutStrategy::Cancel
-                        && ch_timeout_at
-                            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+                        && stderr_watch
+                            .is_some_and(|watch| watch.proves_worker_timeout(options.timeout_s))
                     {
                         return Err(ChvError::MigrationTimeoutCanceled {
                             vm_id: vm_id.to_string(),
                             timeout_s: options.timeout_s,
                         });
+                    }
+                    if options.timeout_strategy
+                        == chv_common::migration_tuning::MigrationTimeoutStrategy::Cancel
+                    {
+                        debug!(
+                            vm_id = %vm_id,
+                            timeout_s = options.timeout_s,
+                            "source resumed without an observed Cloud Hypervisor v53 worker-timeout diagnostic; \
+                             conservatively classifying as MigrationSourceResumed"
+                        );
                     }
                     return Err(ChvError::MigrationSourceResumed {
                         vm_id: vm_id.to_string(),
@@ -12699,6 +12786,9 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         );
 
         let body = options.send_migration_body(&destination_url);
+        // Capture the stderr log watermark before delivering the request so
+        // only diagnostics appended by this worker can prove a Cancel timeout.
+        let stderr_watch = MigrationStderrWatch::capture(&api_socket);
         #[cfg(test)]
         let http_send_timeout = self
             .migration_http_send_timeout_override
@@ -12747,9 +12837,10 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
 
         // Source-resume invariant: only the observed source-resumed completion
         // proofs (`MigrationSourceResumed`, or `MigrationTimeoutCanceled` when
-        // the Cancel worker timeout elapsed and `vm.counters` proved the source
-        // resumed) let the agent resume the source and clear the durable
-        // migration intent. Keep transient transport failures on `Io`,
+        // `Cancel` plus `vm.counters` source-resumed proof plus the pinned CH
+        // v53 worker-timeout diagnostic appended after the pre-send stderr
+        // watermark prove the source resumed) let the agent resume the source
+        // and clear the durable migration intent. Keep transient transport failures on `Io`,
         // `Timeout`, or `OutcomeUnknown`; HTTP refusals and VMM exits are
         // deliberately not that signal because they do not confirm the
         // source is running again. Mapping a transient failure to a
@@ -12767,7 +12858,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // CH accepted the worker spawn; the transfer itself is asynchronous.
         // Never report a successful send (and therefore a cutover) until the
         // VMM proves the worker completed.
-        self.wait_for_send_completion(vm_id, &api_socket, &options)
+        self.wait_for_send_completion(vm_id, &api_socket, &options, stderr_watch.as_ref())
             .await
     }
 
@@ -24277,6 +24368,34 @@ done
         send_body: String,
         counters: Vec<(u16, String)>,
     ) -> Arc<std::sync::Mutex<Vec<String>>> {
+        serve_send_migration_scripted(path, send_status, send_body, counters, None)
+    }
+
+    /// Variant that appends `stderr_append` to `stderr_log` when the
+    /// `vm.send-migration` request arrives, before returning 200. Models a
+    /// Cloud Hypervisor v53 worker timeout diagnostic written by the worker.
+    fn serve_send_migration_with_stderr_append(
+        path: &std::path::Path,
+        counters: Vec<(u16, String)>,
+        stderr_log: &std::path::Path,
+        stderr_append: &str,
+    ) -> Arc<std::sync::Mutex<Vec<String>>> {
+        serve_send_migration_scripted(
+            path,
+            200,
+            String::new(),
+            counters,
+            Some((stderr_log.to_path_buf(), stderr_append.to_string())),
+        )
+    }
+
+    fn serve_send_migration_scripted(
+        path: &std::path::Path,
+        send_status: u16,
+        send_body: String,
+        counters: Vec<(u16, String)>,
+        stderr_append: Option<(std::path::PathBuf, String)>,
+    ) -> Arc<std::sync::Mutex<Vec<String>>> {
         use std::io::{Read as _, Write as _};
         let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -24292,6 +24411,12 @@ done
                 let line = request.lines().next().unwrap_or("").to_string();
                 seen.lock().unwrap().push(request);
                 let (status, body) = if line.contains("vm.send-migration") {
+                    if let Some((log_path, text)) = stderr_append.as_ref() {
+                        if let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(log_path)
+                        {
+                            let _ = log.write_all(text.as_bytes());
+                        }
+                    }
                     send_response.clone()
                 } else if line.contains("vm.counters") {
                     counters.next().unwrap_or_else(|| {
@@ -24718,21 +24843,83 @@ done
         cleanup_migration_vm(&adapter, "vm-1").await;
     }
 
-    /// Issue #1247: a CH worker timeout under `Cancel` followed by an observed
-    /// `vm.counters` 200 (source resumed, VMM still running) is the typed
-    /// `MigrationTimeoutCanceled` proof, never a bare timeout classification.
+    /// Issue #1247: a `Cancel` worker timeout requires observed source-resumed
+    /// proof (`vm.counters` 200 while the VMM is alive) AND Cloud Hypervisor
+    /// v53's explicit worker-timeout diagnostic for the exact `timeout_s`
+    /// appended to the stderr log after the pre-send watermark.
     #[tokio::test]
-    async fn cancel_worker_timeout_with_observed_source_resumed_is_typed() {
+    async fn send_migration_cancel_timeout_with_diagnostic_and_source_resumed_is_typed() {
         use chv_common::migration_tuning::MigrationSendOptions;
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let sock = dir.path().join("vm.sock");
+        let stderr_log = dir.path().join("cloud-hypervisor.stderr.log");
+        std::fs::write(&stderr_log, "cloud hypervisor starting\n").unwrap();
+        let migrating = (
+            500u16,
+            r#"["Error from API","VM is currently migrating and can't be modified"]"#.to_string(),
+        );
+        let counters = vec![migrating, (200u16, "{}".to_string())];
+        let _requests = serve_send_migration_with_stderr_append(
+            &sock,
+            counters,
+            &stderr_log,
+            "Migration failed: Precopy: Timeout reached: 1s: migration didn't converge in time\n",
+        );
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        insert_migration_vm(&adapter, "vm-1", &sock, child).await;
+
+        let options = MigrationSendOptions {
+            timeout_s: 1,
+            ..MigrationSendOptions::default()
+        };
+        let err = adapter
+            .send_migration(
+                "vm-1",
+                "tcp://127.0.0.1:49152",
+                &options,
+                Some("op-cancel-timeout"),
+            )
+            .await
+            .expect_err("a cancelled worker timeout must fail the send");
+        assert!(
+            matches!(err, ChvError::MigrationTimeoutCanceled { timeout_s: 1, .. }),
+            "expected typed MigrationTimeoutCanceled, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("MIGRATION_TIMEOUT_CANCELED"),
+            "the typed reason must be explicit: {err}"
+        );
+        cleanup_migration_vm(&adapter, "vm-1").await;
+    }
+
+    /// Issue #1247: observed source-resumed proof under `Cancel` with no
+    /// explicit timeout diagnostic (even after the client-side `timeout_s`
+    /// elapsed, or after a non-timeout worker failure) must stay the existing
+    /// typed `MigrationSourceResumed`, never timeout-canceled. Elapsed client
+    /// time does not prove the Cloud Hypervisor worker timeout fired.
+    #[tokio::test]
+    async fn send_migration_cancel_without_timeout_diagnostic_is_not_timeout_canceled() {
+        use chv_common::migration_tuning::MigrationSendOptions;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let sock = dir.path().join("vm.sock");
+        let stderr_log = dir.path().join("cloud-hypervisor.stderr.log");
+        std::fs::write(&stderr_log, "cloud hypervisor starting\n").unwrap();
         let migrating = (
             500u16,
             r#"["Error from API","VM is currently migrating and can't be modified"]"#.to_string(),
         );
         let mut counters = vec![migrating; 6];
         counters.push((200u16, "{}".to_string()));
-        let _requests = serve_send_migration(&sock, counters);
+        let _requests = serve_send_migration_with_stderr_append(
+            &sock,
+            counters,
+            &stderr_log,
+            "Migration failed: destination connection reset\n",
+        );
         let child = tokio::process::Command::new("sleep")
             .arg("60")
             .spawn()
@@ -24750,21 +24937,145 @@ done
                 "vm-1",
                 "tcp://127.0.0.1:49152",
                 &options,
-                Some("op-cancel-timeout"),
+                Some("op-cancel-no-diag"),
             )
             .await
-            .expect_err("a cancelled worker timeout must fail the send");
-        assert!(
-            matches!(err, ChvError::MigrationTimeoutCanceled { timeout_s: 1, .. }),
-            "expected typed MigrationTimeoutCanceled, got {err:?}"
-        );
+            .expect_err("a resumed source must never be reported as a successful send");
         assert!(
             started.elapsed() >= std::time::Duration::from_secs(1),
-            "the Cancel timeout proof requires the requested worker timeout to elapse"
+            "the test must outlast the client timeout_s to prove elapsed time alone is not proof"
         );
         assert!(
-            err.to_string().contains("MIGRATION_TIMEOUT_CANCELED"),
-            "the typed reason must be explicit: {err}"
+            matches!(err, ChvError::MigrationSourceResumed { .. }),
+            "expected conservative MigrationSourceResumed, got {err:?}"
+        );
+        assert!(
+            !matches!(err, ChvError::MigrationTimeoutCanceled { .. }),
+            "elapsed time without the CH v53 timeout diagnostic must not classify: {err:?}"
+        );
+        cleanup_migration_vm(&adapter, "vm-1").await;
+    }
+
+    /// Issue #1247: a pre-existing timeout diagnostic at or before the
+    /// pre-send watermark is stale state, not proof for this send.
+    #[tokio::test]
+    async fn send_migration_stale_timeout_diagnostic_before_watermark_is_not_timeout_canceled() {
+        use chv_common::migration_tuning::MigrationSendOptions;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let sock = dir.path().join("vm.sock");
+        let stderr_log = dir.path().join("cloud-hypervisor.stderr.log");
+        std::fs::write(
+            &stderr_log,
+            "Migration failed: Precopy: Timeout reached: 1s: migration didn't converge in time\n",
+        )
+        .unwrap();
+        let _requests = serve_send_migration_with_stderr_append(
+            &sock,
+            vec![(200u16, "{}".to_string())],
+            &stderr_log,
+            "Migration failed: unrelated failure\n",
+        );
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        insert_migration_vm(&adapter, "vm-1", &sock, child).await;
+
+        let options = MigrationSendOptions {
+            timeout_s: 1,
+            ..MigrationSendOptions::default()
+        };
+        let err = adapter
+            .send_migration(
+                "vm-1",
+                "tcp://127.0.0.1:49152",
+                &options,
+                Some("op-stale-diag"),
+            )
+            .await
+            .expect_err("a resumed source must fail the send");
+        assert!(
+            matches!(err, ChvError::MigrationSourceResumed { .. }),
+            "a pre-watermark diagnostic must not classify timeout-canceled, got {err:?}"
+        );
+        cleanup_migration_vm(&adapter, "vm-1").await;
+    }
+
+    /// Issue #1247: a matching diagnostic shape for a different `timeout_s`
+    /// (and no diagnostic for the exact requested value) is not proof for this
+    /// send.
+    #[tokio::test]
+    async fn send_migration_timeout_diagnostic_for_mismatched_timeout_s_is_not_timeout_canceled() {
+        use chv_common::migration_tuning::MigrationSendOptions;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let sock = dir.path().join("vm.sock");
+        let stderr_log = dir.path().join("cloud-hypervisor.stderr.log");
+        std::fs::write(&stderr_log, "cloud hypervisor starting\n").unwrap();
+        let _requests = serve_send_migration_with_stderr_append(
+            &sock,
+            vec![(200u16, "{}".to_string())],
+            &stderr_log,
+            "Migration failed: Precopy: Timeout reached: 3600s: migration didn't converge in time\n",
+        );
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        insert_migration_vm(&adapter, "vm-1", &sock, child).await;
+
+        let options = MigrationSendOptions {
+            timeout_s: 1,
+            ..MigrationSendOptions::default()
+        };
+        let err = adapter
+            .send_migration(
+                "vm-1",
+                "tcp://127.0.0.1:49152",
+                &options,
+                Some("op-mismatch-diag"),
+            )
+            .await
+            .expect_err("a resumed source must fail the send");
+        assert!(
+            matches!(err, ChvError::MigrationSourceResumed { .. }),
+            "a mismatched timeout_s diagnostic must not classify timeout-canceled, got {err:?}"
+        );
+        cleanup_migration_vm(&adapter, "vm-1").await;
+    }
+
+    /// Issue #1247: adopted/missing-log VMs have no stderr watch and fall back
+    /// conservatively to `MigrationSourceResumed`.
+    #[tokio::test]
+    async fn send_migration_missing_stderr_log_falls_back_to_source_resumed() {
+        use chv_common::migration_tuning::MigrationSendOptions;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let sock = dir.path().join("vm.sock");
+        let _requests = serve_send_migration(&sock, vec![(200u16, "{}".to_string())]);
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        insert_migration_vm(&adapter, "vm-1", &sock, child).await;
+
+        let options = MigrationSendOptions {
+            timeout_s: 1,
+            ..MigrationSendOptions::default()
+        };
+        let err = adapter
+            .send_migration(
+                "vm-1",
+                "tcp://127.0.0.1:49152",
+                &options,
+                Some("op-missing-log"),
+            )
+            .await
+            .expect_err("a resumed source must fail the send");
+        assert!(
+            matches!(err, ChvError::MigrationSourceResumed { .. }),
+            "a missing stderr log must fall back to MigrationSourceResumed, got {err:?}"
         );
         cleanup_migration_vm(&adapter, "vm-1").await;
     }

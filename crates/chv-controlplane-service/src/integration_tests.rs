@@ -1285,7 +1285,8 @@ async fn test_migration_config_roundtrip_via_correlation_id() {
         config.total_timeout_seconds
     );
 
-    let (source, dest, parsed) = MigrationConfig::from_correlation_id(&correlation_id);
+    let (source, dest, parsed) = MigrationConfig::from_correlation_id(&correlation_id)
+        .expect("valid correlation_id round-trip");
     assert_eq!(source, "node-a");
     assert_eq!(dest, "node-b");
     assert_eq!(parsed.dirty_threshold_blocks, config.dirty_threshold_blocks);

@@ -312,7 +312,13 @@ impl MigrationConfig {
     /// shared_storage_memory}` key. An absent or unknown token keeps the
     /// legacy `local_precopy` default; the state machine does not branch on
     /// the mode yet.
-    pub fn from_correlation_id(corr: &str) -> (String, String, Self) {
+    ///
+    /// Issue #1247 tuning keys (`downtime_ms`, `timeout_s`,
+    /// `timeout_strategy`, `connections`) are strict: an absent key selects the
+    /// CHV default, but a present malformed, out-of-range, or unknown-strategy
+    /// token fails closed with a typed [`MigrationTuningError`] instead of
+    /// silently running replay with defaults.
+    pub fn from_correlation_id(corr: &str) -> Result<(String, String, Self), MigrationTuningError> {
         let mut source_node = String::new();
         let mut dest_node = String::new();
         let mut config = Self::default();
@@ -347,34 +353,67 @@ impl MigrationConfig {
                     config.mode = mode;
                 }
             } else if let Some(val) = part.strip_prefix("downtime_ms=") {
-                if let Ok(v) = val.parse::<u64>() {
-                    if v >= chv_common::migration_tuning::MIN_MIGRATION_DOWNTIME_MS {
-                        config.migration_options.downtime_ms = v;
-                    }
+                let parsed = val.parse::<u64>().map_err(|error| MigrationTuningError {
+                    field: "downtime_ms",
+                    reason: format!("invalid integer token {val:?}: {error}"),
+                })?;
+                if parsed < chv_common::migration_tuning::MIN_MIGRATION_DOWNTIME_MS {
+                    return Err(MigrationTuningError {
+                        field: "downtime_ms",
+                        reason: format!(
+                            "must be >= {}, got {parsed}",
+                            chv_common::migration_tuning::MIN_MIGRATION_DOWNTIME_MS
+                        ),
+                    });
                 }
+                config.migration_options.downtime_ms = parsed;
             } else if let Some(val) = part.strip_prefix("timeout_s=") {
-                if let Ok(v) = val.parse::<u64>() {
-                    if v >= chv_common::migration_tuning::MIN_MIGRATION_TIMEOUT_S {
-                        config.migration_options.timeout_s = v;
-                    }
+                let parsed = val.parse::<u64>().map_err(|error| MigrationTuningError {
+                    field: "timeout_s",
+                    reason: format!("invalid integer token {val:?}: {error}"),
+                })?;
+                if parsed < chv_common::migration_tuning::MIN_MIGRATION_TIMEOUT_S {
+                    return Err(MigrationTuningError {
+                        field: "timeout_s",
+                        reason: format!(
+                            "must be >= {}, got {parsed}",
+                            chv_common::migration_tuning::MIN_MIGRATION_TIMEOUT_S
+                        ),
+                    });
                 }
+                config.migration_options.timeout_s = parsed;
             } else if let Some(val) = part.strip_prefix("timeout_strategy=") {
-                if let Some(strategy) = MigrationTimeoutStrategy::parse(val) {
-                    config.migration_options.timeout_strategy = strategy;
-                }
+                let strategy =
+                    MigrationTimeoutStrategy::parse(val).ok_or_else(|| MigrationTuningError {
+                        field: "timeout_strategy",
+                        reason: format!(
+                            "expected Cancel or Ignore (case-insensitive), got {val:?}"
+                        ),
+                    })?;
+                config.migration_options.timeout_strategy = strategy;
             } else if let Some(val) = part.strip_prefix("connections=") {
-                if let Ok(v) = val.parse::<u32>() {
-                    if (chv_common::migration_tuning::MIN_MIGRATION_CONNECTIONS
-                        ..=chv_common::migration_tuning::MAX_MIGRATION_CONNECTIONS)
-                        .contains(&v)
-                    {
-                        config.migration_options.connections = v;
-                    }
+                let parsed = val.parse::<u32>().map_err(|error| MigrationTuningError {
+                    field: "connections",
+                    reason: format!("invalid integer token {val:?}: {error}"),
+                })?;
+                if !(chv_common::migration_tuning::MIN_MIGRATION_CONNECTIONS
+                    ..=chv_common::migration_tuning::MAX_MIGRATION_CONNECTIONS)
+                    .contains(&parsed)
+                {
+                    return Err(MigrationTuningError {
+                        field: "connections",
+                        reason: format!(
+                            "must be in {}..={}, got {parsed}",
+                            chv_common::migration_tuning::MIN_MIGRATION_CONNECTIONS,
+                            chv_common::migration_tuning::MAX_MIGRATION_CONNECTIONS
+                        ),
+                    });
                 }
+                config.migration_options.connections = parsed;
             }
         }
 
-        (source_node, dest_node, config)
+        Ok((source_node, dest_node, config))
     }
 }
 
@@ -3905,7 +3944,8 @@ mod tests {
     fn test_migration_config_from_correlation_id() {
         let corr =
             "source=node-001:dest=node-002:threshold=512:rounds=5:block_size=2097152:timeout=3600";
-        let (source, dest, config) = MigrationConfig::from_correlation_id(corr);
+        let (source, dest, config) =
+            MigrationConfig::from_correlation_id(corr).expect("valid legacy correlation");
 
         assert_eq!(source, "node-001");
         assert_eq!(dest, "node-002");
@@ -3918,7 +3958,8 @@ mod tests {
     #[test]
     fn test_migration_config_from_correlation_id_partial() {
         let corr = "source=node-a:dest=node-b";
-        let (source, dest, config) = MigrationConfig::from_correlation_id(corr);
+        let (source, dest, config) =
+            MigrationConfig::from_correlation_id(corr).expect("valid partial correlation");
 
         assert_eq!(source, "node-a");
         assert_eq!(dest, "node-b");
@@ -3935,14 +3976,17 @@ mod tests {
     /// (or absence) must mean false, never a parse error.
     #[test]
     fn test_migration_config_pause_first_from_correlation_id() {
-        let (.., config) = MigrationConfig::from_correlation_id("source=a:dest=b:pause_first=true");
+        let (.., config) = MigrationConfig::from_correlation_id("source=a:dest=b:pause_first=true")
+            .expect("pause_first=true correlation");
         assert!(config.pause_first, "pause_first=true must carry");
 
         let (.., config) =
-            MigrationConfig::from_correlation_id("source=a:dest=b:pause_first=false");
+            MigrationConfig::from_correlation_id("source=a:dest=b:pause_first=false")
+                .expect("pause_first=false correlation");
         assert!(!config.pause_first, "pause_first=false must stay off");
 
-        let (.., config) = MigrationConfig::from_correlation_id("source=a:dest=b");
+        let (.., config) =
+            MigrationConfig::from_correlation_id("source=a:dest=b").expect("absent pause_first");
         assert!(!config.pause_first, "absence must mean false (the default)");
     }
 
@@ -3973,21 +4017,25 @@ mod tests {
     #[test]
     fn test_migration_config_mode_from_correlation_id() {
         let (.., config) =
-            MigrationConfig::from_correlation_id("source=a:dest=b:mode=shared_storage_memory");
+            MigrationConfig::from_correlation_id("source=a:dest=b:mode=shared_storage_memory")
+                .expect("shared_storage_memory mode correlation");
         assert_eq!(config.mode, MigrationMode::SharedStorageMemory);
 
         let (.., config) =
-            MigrationConfig::from_correlation_id("source=a:dest=b:mode=local_precopy");
+            MigrationConfig::from_correlation_id("source=a:dest=b:mode=local_precopy")
+                .expect("local_precopy mode correlation");
         assert_eq!(config.mode, MigrationMode::LocalPrecopy);
 
-        let (.., config) = MigrationConfig::from_correlation_id("source=a:dest=b");
+        let (.., config) =
+            MigrationConfig::from_correlation_id("source=a:dest=b").expect("absent mode");
         assert_eq!(
             config.mode,
             MigrationMode::LocalPrecopy,
             "absence must default to legacy local precopy"
         );
 
-        let (.., config) = MigrationConfig::from_correlation_id("source=a:dest=b:mode=not_a_mode");
+        let (.., config) = MigrationConfig::from_correlation_id("source=a:dest=b:mode=not_a_mode")
+            .expect("unknown mode token stays lenient");
         assert_eq!(
             config.mode,
             MigrationMode::LocalPrecopy,
@@ -4220,7 +4268,8 @@ mod tests {
         );
         let (source, dest, parsed) = MigrationConfig::from_correlation_id(
             "source=node-656-a:dest=node-656-b:pause_first=true",
-        );
+        )
+        .expect("legacy default tuning correlation");
         assert_eq!(source, "node-656-a");
         assert_eq!(dest, "node-656-b");
         assert!(parsed.pause_first);
@@ -4238,18 +4287,36 @@ mod tests {
             ":downtime_ms=750:timeout_s=120:timeout_strategy=ignore:connections=4"
         );
         let corr = format!("source=node-a:dest=node-b:pause_first=true:mode=local_precopy{suffix}");
-        let (source, dest, parsed) = MigrationConfig::from_correlation_id(&corr);
+        let (source, dest, parsed) =
+            MigrationConfig::from_correlation_id(&corr).expect("valid tuning suffix must parse");
         assert_eq!(source, "node-a");
         assert_eq!(dest, "node-b");
         assert_eq!(parsed.migration_options, overridden);
         assert!(parsed.pause_first);
 
-        // Out-of-range tokens in an old/corrupt correlation fall back to the
-        // CHV defaults rather than fabricating invalid runtime policy.
-        let (_, _, fallback) = MigrationConfig::from_correlation_id(
-            "source=a:dest=b:downtime_ms=0:timeout_s=0:connections=999:timeout_strategy=bogus",
-        );
-        assert_eq!(fallback.migration_options, defaults);
+        // Present-but-malformed, out-of-range, or unknown tuning tokens fail
+        // closed on replay instead of silently changing policy to defaults.
+        for (token, expected_field) in [
+            ("downtime_ms=0", "downtime_ms"),
+            ("downtime_ms=not-a-number", "downtime_ms"),
+            ("timeout_s=0", "timeout_s"),
+            ("timeout_s=not-a-number", "timeout_s"),
+            ("timeout_strategy=bogus", "timeout_strategy"),
+            ("timeout_strategy=", "timeout_strategy"),
+            ("connections=0", "connections"),
+            ("connections=129", "connections"),
+            ("connections=not-a-number", "connections"),
+        ] {
+            let corr = format!("source=a:dest=b:{token}");
+            let error = MigrationConfig::from_correlation_id(&corr)
+                .expect_err(&format!("present tuning token {token:?} must fail closed"));
+            assert_eq!(error.field, expected_field, "token {token:?}");
+        }
+
+        // Absent tuning keys still select the CHV defaults.
+        let (_, _, absent) =
+            MigrationConfig::from_correlation_id("source=a:dest=b").expect("absent tuning keys");
+        assert_eq!(absent.migration_options, defaults);
     }
 
     /// E09: every `MigrationPhase` value maps to a stable string. A new

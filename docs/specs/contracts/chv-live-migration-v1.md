@@ -176,8 +176,10 @@ Wire and validation rules:
    frozen values ride `operations.correlation_id` as stable optional
    `:downtime_ms=...:timeout_s=...:timeout_strategy=...:connections=...`
    tokens only when non-default (default correlation strings stay
-   byte-identical; legacy/corrupt tokens fall back to CHV defaults); the
-   Core P7-5 path carries them in the durable `MigrateVm` command JSON and
+   byte-identical; absent legacy keys select the CHV defaults, while
+   present-but-malformed, out-of-range, or unknown-strategy tuning tokens fail
+   closed with a typed error instead of silently changing policy); the Core
+   P7-5 path carries them in the durable `MigrateVm` command JSON and
    correlation carrier. Replay uses the frozen values; reusing the same
    operation id with changed tuning is `CONFLICT`.
 4. **Transport timeout vs worker timeout.** Cloud Hypervisor v53
@@ -197,17 +199,31 @@ Wire and validation rules:
    source-resumed classification.
 6. **Cancel timeout proof.** A Cloud Hypervisor worker timeout under `Cancel`
    yields the typed migration failure `MIGRATION_TIMEOUT_CANCELED`
-   (`ChvError::MigrationTimeoutCanceled`) only when it is accompanied by
-   observed proof through the existing VMM lifecycle/`vm.counters` probe
-   showing the source resumed and the VMM still alive (for example,
-   `vm.counters` HTTP 200 after the requested worker timeout elapsed), and the
-   adapter emits that typed error only after such proof. The source VM remains
-   `Running`, the migration record clears its intent with reason
-   `timeout_canceled` and clears the source start fence, and the operation
-   terminates as `Failed` with the typed `MIGRATION_TIMEOUT_CANCELED` reason
-   — not `OutcomeUnknown`/`NeedsAttention`. Source-still-running is asserted
-   only from observed proof; an unproven timeout remains ambiguous/fail-closed
-   and never auto-resumes the source.
+   (`ChvError::MigrationTimeoutCanceled`) only when both of these are present:
+   (a) observed source-resumed proof through the existing VMM
+   lifecycle/`vm.counters` probe showing the source resumed and the VMM still
+   alive (`vm.counters` HTTP 200), and (b) Cloud Hypervisor v53's explicit
+   worker-timeout diagnostic for the exact requested `timeout_s`
+   (`Precopy: Timeout reached: {timeout_s}s: migration didn't converge in time`)
+   appended to `cloud-hypervisor.stderr.log` after the pre-send byte watermark
+   captured before issuing `vm.send-migration`. The adapter bounds this check
+   to a 64 KiB tail starting at `max(watermark, len - 64 KiB)`. Elapsed client
+   time alone never proves the worker timeout fired because Cloud Hypervisor
+   starts the worker timeout clock later (in `MemoryMigrationContext::new()`
+   after destination setup). If the log is missing, unreadable, shorter than
+   the watermark, or the exact diagnostic is absent (including a non-timeout
+   failure after the client deadline, a stale line before the watermark, or a
+   diagnostic for a different `timeout_s`), the adapter conservatively returns
+   the existing typed `ChvError::MigrationSourceResumed` (still definite
+   source-still-running, never timeout-canceled); this is also the fallback
+   for adopted VMs without a usable runtime log. When the typed
+   timeout-canceled failure is emitted, the source VM remains `Running`, the
+   migration record clears its intent with reason `timeout_canceled` and
+   clears the source start fence, and the operation terminates as `Failed`
+   with the typed `MIGRATION_TIMEOUT_CANCELED` reason — not
+   `OutcomeUnknown`/`NeedsAttention`. Source-still-running is asserted only
+   from observed proof; an unproven timeout remains ambiguous/fail-closed and
+   never auto-resumes the source.
 
 ## 4. Data model and invariants
 
@@ -249,11 +265,14 @@ Wire and validation rules:
 9. Placement is committed atomically with the terminal `Completed` transition.
 10. The source volume and its backing file are **not** deleted after migration.
     Cleanup is an operator action.
-11. Migration send tuning is resolved and frozen at admission (§3.4). A
-    timeout under Cloud Hypervisor's `Cancel` strategy is classified as a
-    definite source-still-running failure only from observed source-resumed
-    proof; an unproven HTTP or completion timeout stays ambiguous and
-    fail-closed.
+11. Migration send tuning is resolved and frozen at admission (§3.4);
+    present-but-malformed or out-of-range persisted tuning fails closed rather
+    than defaulting. A timeout under Cloud Hypervisor's `Cancel` strategy is
+    classified as a definite source-still-running failure only from observed
+    source-resumed proof, and `MIGRATION_TIMEOUT_CANCELED` additionally
+    requires the explicit CH v53 worker-timeout diagnostic for the exact
+    `timeout_s` appended to the VMM stderr log after the pre-send watermark.
+    An unproven HTTP or completion timeout stays ambiguous and fail-closed.
 
 ## 5. Error codes and mapping
 
@@ -290,7 +309,7 @@ Wire and validation rules:
 | `MIGRATION_DEST_UNREACHABLE` | Destination agent dial fails | `BackendUnavailable` | Bounded |
 | `MIGRATION_ACTIVATION_FAILED` | `E+1` was not activated within 60 s of cutover | `Internal` | No; `NeedsAttention`, no rollback |
 | `MIGRATION_CUTOVER_UNKNOWN` | Cutover/send/completion outcome ambiguous (including an unproven timeout) | `Conflict` (in-doubt) | No until inspected |
-| `MIGRATION_TIMEOUT_CANCELED` | Worker timeout under `Cancel` with observed source-resumed proof | `MigrationTimeoutCanceled` (operation `Failed`; source remains `Running`) | No; inspect/retry explicitly |
+| `MIGRATION_TIMEOUT_CANCELED` | Worker timeout under `Cancel` with observed source-resumed proof and the explicit CH v53 worker-timeout diagnostic for the exact `timeout_s` appended to the stderr log after the pre-send watermark | `MigrationTimeoutCanceled` (operation `Failed`; source remains `Running`) | No; inspect/retry explicitly |
 | `MIGRATION_DID_NOT_CONVERGE` | Pre-copy exceeded `max_precopy_rounds`/`max_precopy_seconds` and forcing stop-and-copy was not permitted | `DeadlineExceeded` | No; operator may retry with a higher cap |
 
 Rules: a preflight refusal maps to `FAILED_PRECONDITION` (HTTP 409) and is
@@ -300,7 +319,10 @@ the HTTP/gRPC surface, the operation row, and the retry policy without
 string-matching the message. `MIGRATION_CUTOVER_UNKNOWN` MUST NOT be mapped to
 success or to `BackendUnavailable`. A timeout alone MUST NOT be mapped to
 `MIGRATION_TIMEOUT_CANCELED` or `MIGRATION_SOURCE_RESUMED`; only observed
-source-resumed proof permits the typed source-still-running failure.
+source-resumed proof permits the typed source-still-running failure, and
+`MIGRATION_TIMEOUT_CANCELED` additionally requires the explicit CH v53
+worker-timeout diagnostic for the exact `timeout_s` appended to the stderr log
+after the pre-send watermark.
 
 ## 6. Idempotency and retries
 

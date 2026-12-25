@@ -299,13 +299,16 @@ pub enum ChvError {
     #[error("send-migration for vm {vm_id} failed: Cloud Hypervisor resumed the source VM (the receiver aborted or the transfer errored)")]
     MigrationSourceResumed { vm_id: String },
 
-    /// A `vm.send-migration` timed out under the `Cancel` strategy and the
-    /// source VM was observed running again. Unlike [`Self::Timeout`] and
-    /// [`Self::OutcomeUnknown`], this is a definite source-still-running
-    /// failure: Cloud Hypervisor stopped the transfer and left the source
-    /// authoritative, so the operation may terminate as `Failed` with this
-    /// typed reason instead of staying outcome-unknown.
-    #[error("MIGRATION_TIMEOUT_CANCELED: send-migration for vm {vm_id} timed out after {timeout_s}s under Cancel; Cloud Hypervisor stopped the transfer and the source VM remains running")]
+    /// A `vm.send-migration` worker timeout under the `Cancel` strategy was
+    /// proven by Cloud Hypervisor's explicit `timeout_s` diagnostic in the
+    /// VMM stderr log appended after the pre-send watermark, and the source VM
+    /// was observed running again through the read-only VMM lifecycle probe.
+    /// Unlike [`Self::Timeout`] and [`Self::OutcomeUnknown`], this is a
+    /// definite source-still-running failure: Cloud Hypervisor stopped the
+    /// transfer and left the source authoritative, so the operation may
+    /// terminate as `Failed` with this typed reason instead of staying
+    /// outcome-unknown. Elapsed client time alone never emits this variant.
+    #[error("MIGRATION_TIMEOUT_CANCELED: send-migration for vm {vm_id} hit the Cloud Hypervisor worker timeout for {timeout_s}s under Cancel; Cloud Hypervisor stopped the transfer and the source VM remains running")]
     MigrationTimeoutCanceled { vm_id: String, timeout_s: u64 },
 
     #[error("internal error: {reason}")]
