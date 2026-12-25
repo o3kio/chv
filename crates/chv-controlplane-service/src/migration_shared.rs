@@ -1812,7 +1812,7 @@ fn core_ms_to_rfc3339(observed_at_ms: i64) -> Result<String, ChvError> {
     Ok(chv_common::datetime::format_rfc3339(instant))
 }
 
-fn core_row_terminal_error(row: &chv_controlplane_store::MigrationRecord) -> ChvError {
+pub(crate) fn core_row_terminal_error(row: &chv_controlplane_store::MigrationRecord) -> ChvError {
     let message = row
         .error_message
         .clone()

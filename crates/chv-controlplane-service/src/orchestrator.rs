@@ -4781,15 +4781,25 @@ impl Orchestrator {
     }
 
     /// Terminalise a `MigrateVm` whose persisted correlation carries malformed,
-    /// out-of-range, or unknown #1247 tuning. The refusal is deterministic and
-    /// pre-send, so it must land as terminal `Failed/INVALID_ARGUMENT` and never
-    /// enter lane selection, legacy retry, or the reaper's requeue path.
+    /// out-of-range, or unknown #1247 tuning without masking any persisted
+    /// migration evidence.
+    ///
+    /// A missing row is a deterministic pre-send refusal (`Failed /
+    /// INVALID_ARGUMENT`). A legacy row keeps the existing retry-disposition
+    /// outcome: only `RestartPreSend` is a pre-send tuning refusal, while
+    /// `Terminal`/`InFlight` preserve `MIGRATION_NEEDS_ATTENTION` /
+    /// `MIGRATION_IN_PROGRESS`. A Core row is classified through its existing
+    /// lane/post-send rules: `Completed` stays successful, terminal rows keep
+    /// their truthful error, and non-terminal rows are parked through
+    /// `park_core_dispatch_failure` (pre-send cleanup pending vs post-send
+    /// `NeedsAttention` / `MIGRATION_CUTOVER_UNKNOWN`).
     async fn fail_malformed_migration_tuning(
         &self,
         row: &AcceptedOperationRow,
         error: chv_common::migration_tuning::MigrationTuningError,
     ) -> Result<(), ChvError> {
-        let reason = format!(
+        let migration_id = format!("mig-{}", row.operation_id);
+        let parse_reason = format!(
             "INVALID_ARGUMENT: MigrateVm {} has malformed persisted migration tuning ({}): {}",
             row.operation_id, error.field, error.reason
         );
@@ -4799,13 +4809,160 @@ impl Orchestrator {
             reason = %error.reason,
             "refusing MigrateVm with malformed persisted migration tuning"
         );
-        self.finish_core_migrate_vm_operation(
-            row,
-            OperationStatus::Failed,
-            Some("INVALID_ARGUMENT".to_string()),
-            Some(reason),
-        )
-        .await
+
+        let repo = chv_controlplane_store::MigrationRepository::new(self.pool.clone());
+        let persisted = repo
+            .get(&migration_id)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!(
+                "failed to read migration row {migration_id} while refusing malformed tuning: {e}"
+            ),
+            })?;
+        let Some(record) = persisted else {
+            return self
+                .finish_core_migrate_vm_operation(
+                    row,
+                    OperationStatus::Failed,
+                    Some("INVALID_ARGUMENT".to_string()),
+                    Some(parse_reason),
+                )
+                .await;
+        };
+
+        let lane =
+            match crate::migration_core::MigrationLane::from_persisted(&record.migration_lane) {
+                Ok(lane) => lane,
+                Err(_) => {
+                    let reason = format!(
+                        "MIGRATION_LANE_UNKNOWN: persisted migration {migration_id} lane {:?} is \
+                     unknown; refusing execution or legacy fallback ({parse_reason})",
+                        record.migration_lane
+                    );
+                    let _ = crate::migration_shared::park_core_dispatch_failure(
+                        &self.pool,
+                        &migration_id,
+                        &reason,
+                    )
+                    .await;
+                    return self
+                        .finish_core_migrate_vm_operation(
+                            row,
+                            OperationStatus::Failed,
+                            Some("MIGRATION_LANE_UNKNOWN".to_string()),
+                            Some(reason),
+                        )
+                        .await;
+                }
+            };
+
+        match lane {
+            crate::migration_core::MigrationLane::Legacy => {
+                let disposition =
+                    crate::migration::migration_retry_disposition(&self.pool, &migration_id)
+                        .await?;
+                let (code, reason) = match disposition {
+                    crate::migration::MigrationRetryDisposition::RestartPreSend => {
+                        ("INVALID_ARGUMENT", parse_reason)
+                    }
+                    crate::migration::MigrationRetryDisposition::Terminal => (
+                        "MIGRATION_NEEDS_ATTENTION",
+                        format!(
+                            "MIGRATION_NEEDS_ATTENTION: migration {migration_id} cannot be retried: \
+                             the previous attempt invoked the source send or is terminal; a new \
+                             migration must not be started automatically ({parse_reason})"
+                        ),
+                    ),
+                    crate::migration::MigrationRetryDisposition::InFlight => (
+                        "MIGRATION_IN_PROGRESS",
+                        format!(
+                            "MIGRATION_IN_PROGRESS: migration {migration_id} cannot be retried: a \
+                             non-terminal migration row already exists; recovery or the reaper \
+                             owns it ({parse_reason})"
+                        ),
+                    ),
+                };
+                self.finish_core_migrate_vm_operation(
+                    row,
+                    OperationStatus::Failed,
+                    Some(code.to_string()),
+                    Some(reason),
+                )
+                .await
+            }
+            crate::migration_core::MigrationLane::Core => {
+                if record.phase == "Completed" {
+                    info!(
+                        operation_id = %row.operation_id,
+                        migration_id = %migration_id,
+                        "malformed tuning on a Completed Core migration; preserving completed evidence"
+                    );
+                    return self
+                        .finish_core_migrate_vm_operation(
+                            row,
+                            OperationStatus::Succeeded,
+                            None,
+                            None,
+                        )
+                        .await;
+                }
+                if matches!(
+                    record.phase.as_str(),
+                    "Failed" | "RolledBack" | "NeedsAttention"
+                ) {
+                    let terminal_error = crate::migration_shared::core_row_terminal_error(&record);
+                    let code = match &terminal_error {
+                        ChvError::Precondition { code, .. } => code.clone(),
+                        _ => crate::migration::migration_error_code(&terminal_error),
+                    };
+                    let reason = terminal_error.to_string();
+                    return self
+                        .finish_core_migrate_vm_operation(
+                            row,
+                            OperationStatus::Failed,
+                            Some(code),
+                            Some(reason),
+                        )
+                        .await;
+                }
+                if crate::migration_reaper::core_post_send_boundary_reached(&record) {
+                    let reason = format!(
+                        "MIGRATION_CUTOVER_UNKNOWN: MigrateVm {} has malformed persisted migration \
+                         tuning after the Core send/receiver boundary; source resume, rollback, \
+                         cleanup, and retry are forbidden; operator inspection required \
+                         ({parse_reason})",
+                        row.operation_id
+                    );
+                    let _ = crate::migration_shared::park_core_dispatch_failure(
+                        &self.pool,
+                        &migration_id,
+                        &reason,
+                    )
+                    .await;
+                    self.finish_core_migrate_vm_operation(
+                        row,
+                        OperationStatus::Failed,
+                        Some("MIGRATION_CUTOVER_UNKNOWN".to_string()),
+                        Some(reason),
+                    )
+                    .await
+                } else {
+                    let _ = crate::migration_shared::park_core_dispatch_failure(
+                        &self.pool,
+                        &migration_id,
+                        &parse_reason,
+                    )
+                    .await;
+                    self.finish_core_migrate_vm_operation(
+                        row,
+                        OperationStatus::Failed,
+                        Some("INVALID_ARGUMENT".to_string()),
+                        Some(parse_reason),
+                    )
+                    .await
+                }
+            }
+        }
     }
 
     async fn finish_core_migrate_vm_operation(
@@ -38087,6 +38244,224 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .contains("timeout_strategy"));
+    }
+
+    #[tokio::test]
+    async fn migrate_vm_malformed_persisted_tuning_preserves_legacy_row_outcomes() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        let orchestrator = test_orchestrator(&pool, "/tmp/unused-legacy-tuning-{node_id}.sock");
+        let correlation = "source=node-a:dest=node-b:pause_first=true:downtime_ms=0";
+
+        let cases = [
+            ("Failed", None, "INVALID_ARGUMENT"),
+            ("RolledBack", None, "INVALID_ARGUMENT"),
+            (
+                "Transferring",
+                Some("2026-12-25T00:00:00Z"),
+                "MIGRATION_NEEDS_ATTENTION",
+            ),
+            ("NeedsAttention", None, "MIGRATION_NEEDS_ATTENTION"),
+            ("Completed", None, "MIGRATION_NEEDS_ATTENTION"),
+            ("Pending", None, "MIGRATION_IN_PROGRESS"),
+        ];
+        for (idx, (phase, send_invoked_at, expected_code)) in cases.into_iter().enumerate() {
+            let operation_id = format!("op-malformed-legacy-{idx}");
+            let vm_id = format!("vm-malformed-legacy-{idx}");
+            let migration_id = format!("mig-{operation_id}");
+            seed_vm(&pool, &vm_id, "node-a").await;
+            seed_migrate_vm_operation_row(&pool, &operation_id, &vm_id, "Accepted", correlation)
+                .await;
+            sqlx::query(
+                "INSERT INTO migrations (migration_id, operation_id, vm_id, source_node_id, \
+                 destination_node_id, phase, mode, send_invoked_at) \
+                 VALUES (?, ?, ?, 'node-a', 'node-b', ?, 'local_precopy', ?)",
+            )
+            .bind(&migration_id)
+            .bind(&operation_id)
+            .bind(&vm_id)
+            .bind(phase)
+            .bind(send_invoked_at)
+            .execute(&pool)
+            .await
+            .expect("insert legacy migration row");
+
+            let row = migrate_vm_dispatch_row(&operation_id, &vm_id, correlation);
+            orchestrator
+                .dispatch_operation(&row)
+                .await
+                .expect("malformed tuning with persisted legacy row must be handled in place");
+
+            let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, &operation_id).await;
+            assert_eq!(status, "Failed", "{phase}");
+            assert_eq!(error_code.as_deref(), Some(expected_code), "{phase}");
+            assert_eq!(retry_count, 0, "{phase}");
+            assert!(next_retry_at.is_none(), "{phase}");
+            assert!(completed_at.is_some(), "{phase}");
+
+            let record = chv_controlplane_store::MigrationRepository::new(pool.clone())
+                .get(&migration_id)
+                .await
+                .expect("read legacy row")
+                .expect("legacy row exists");
+            assert_eq!(record.phase, phase, "row phase must be preserved");
+            assert_eq!(
+                record.send_invoked_at.as_deref(),
+                send_invoked_at,
+                "{phase}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn migrate_vm_malformed_persisted_tuning_preserves_core_row_outcomes() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        let orchestrator = test_orchestrator(&pool, "/tmp/unused-core-tuning-{node_id}.sock");
+        let correlation = "source=node-a:dest=node-b:mode=shared_storage_memory:downtime_ms=0";
+
+        // Pre-send Core row: park with cleanup pending, operation INVALID_ARGUMENT.
+        let op_id = "op-malformed-core-pre";
+        let vm_id = "vm-malformed-core-pre";
+        seed_vm(&pool, vm_id, "node-a").await;
+        seed_migrate_vm_operation_row(&pool, op_id, vm_id, "Accepted", correlation).await;
+        let migration_id = seed_persisted_core_dispatch_row(&pool, op_id, vm_id).await;
+        let row = migrate_vm_dispatch_row(op_id, vm_id, correlation);
+        orchestrator
+            .dispatch_operation(&row)
+            .await
+            .expect("malformed tuning with pre-send Core row is parked");
+        let (status, error_code, _, _, _, completed_at) = op_row(&pool, op_id).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("INVALID_ARGUMENT"));
+        assert!(completed_at.is_some());
+        let record = chv_controlplane_store::MigrationRepository::new(pool.clone())
+            .get(&migration_id)
+            .await
+            .expect("read pre-send Core row")
+            .expect("pre-send Core row exists");
+        assert_eq!(record.phase, "NeedsAttention");
+        assert_eq!(record.core_cleanup_pending, 1);
+        assert!(record
+            .core_cleanup_error
+            .as_deref()
+            .is_some_and(|reason| reason.contains("INVALID_ARGUMENT")));
+
+        // Post-send Core row: NeedsAttention + MIGRATION_CUTOVER_UNKNOWN.
+        let op_id = "op-malformed-core-post";
+        let vm_id = "vm-malformed-core-post";
+        seed_vm(&pool, vm_id, "node-a").await;
+        seed_migrate_vm_operation_row(&pool, op_id, vm_id, "Accepted", correlation).await;
+        let migration_id = seed_persisted_core_dispatch_row(&pool, op_id, vm_id).await;
+        sqlx::query(
+            "UPDATE migrations SET phase = 'Transferring', \
+             send_invoked_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+             destination_receiver_ready_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
+             WHERE migration_id = ?",
+        )
+        .bind(&migration_id)
+        .execute(&pool)
+        .await
+        .expect("mark post-send Core row");
+        let row = migrate_vm_dispatch_row(op_id, vm_id, correlation);
+        orchestrator
+            .dispatch_operation(&row)
+            .await
+            .expect("malformed tuning with post-send Core row is parked");
+        let (status, error_code, _, _, _, completed_at) = op_row(&pool, op_id).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("MIGRATION_CUTOVER_UNKNOWN"));
+        assert!(completed_at.is_some());
+        let record = chv_controlplane_store::MigrationRepository::new(pool.clone())
+            .get(&migration_id)
+            .await
+            .expect("read post-send Core row")
+            .expect("post-send Core row exists");
+        assert_eq!(record.phase, "NeedsAttention");
+        assert_eq!(record.core_cleanup_pending, 0);
+        assert_eq!(record.core_cancel_state, "needs_attention");
+        assert!(record
+            .error_message
+            .as_deref()
+            .is_some_and(|reason| reason.contains("MIGRATION_CUTOVER_UNKNOWN")));
+
+        // Terminal NeedsAttention Core row: keep its truthful pre-existing error.
+        let op_id = "op-malformed-core-needs-attention";
+        let vm_id = "vm-malformed-core-needs-attention";
+        seed_vm(&pool, vm_id, "node-a").await;
+        seed_migrate_vm_operation_row(&pool, op_id, vm_id, "Accepted", correlation).await;
+        let migration_id = seed_persisted_core_dispatch_row(&pool, op_id, vm_id).await;
+        sqlx::query(
+            "UPDATE migrations SET phase = 'NeedsAttention', \
+             send_invoked_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+             destination_receiver_ready_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+             error_message = 'MIGRATION_CUTOVER_UNKNOWN: prior park', \
+             completed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
+             WHERE migration_id = ?",
+        )
+        .bind(&migration_id)
+        .execute(&pool)
+        .await
+        .expect("mark NeedsAttention Core row");
+        let row = migrate_vm_dispatch_row(op_id, vm_id, correlation);
+        orchestrator
+            .dispatch_operation(&row)
+            .await
+            .expect("malformed tuning must preserve NeedsAttention Core evidence");
+        let (status, error_code, error_message, _, _, completed_at) = op_row(&pool, op_id).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("MIGRATION_CUTOVER_UNKNOWN"));
+        assert!(error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("prior park"));
+        assert!(completed_at.is_some());
+        let record = chv_controlplane_store::MigrationRepository::new(pool.clone())
+            .get(&migration_id)
+            .await
+            .expect("read NeedsAttention Core row")
+            .expect("NeedsAttention Core row exists");
+        assert_eq!(record.phase, "NeedsAttention");
+        assert_eq!(
+            record.error_message.as_deref(),
+            Some("MIGRATION_CUTOVER_UNKNOWN: prior park")
+        );
+
+        // Completed Core row: preserve completion and mark the operation Succeeded.
+        let op_id = "op-malformed-core-completed";
+        let vm_id = "vm-malformed-core-completed";
+        seed_vm(&pool, vm_id, "node-a").await;
+        seed_migrate_vm_operation_row(&pool, op_id, vm_id, "Accepted", correlation).await;
+        let migration_id = seed_persisted_core_dispatch_row(&pool, op_id, vm_id).await;
+        sqlx::query(
+            "UPDATE migrations SET phase = 'Completed', \
+             send_invoked_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+             destination_receiver_ready_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+             completed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
+             WHERE migration_id = ?",
+        )
+        .bind(&migration_id)
+        .execute(&pool)
+        .await
+        .expect("mark Completed Core row");
+        let row = migrate_vm_dispatch_row(op_id, vm_id, correlation);
+        orchestrator
+            .dispatch_operation(&row)
+            .await
+            .expect("malformed tuning must preserve Completed Core evidence");
+        let (status, error_code, error_message, _, _, completed_at) = op_row(&pool, op_id).await;
+        assert_eq!(status, "Succeeded");
+        assert!(error_code.is_none());
+        assert!(error_message.is_none());
+        assert!(completed_at.is_some());
+        let record = chv_controlplane_store::MigrationRepository::new(pool.clone())
+            .get(&migration_id)
+            .await
+            .expect("read Completed Core row")
+            .expect("Completed Core row exists");
+        assert_eq!(record.phase, "Completed");
+        assert!(record.error_message.is_none());
     }
 
     #[tokio::test]
