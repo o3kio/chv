@@ -463,10 +463,11 @@ on health failure.
 **Bounded P7-6 preflight conventions and truthful limits.** Because
 `DrainNode` writes `Draining` before re-home preflight/admission runs, the
 strict P7-6 source gate allows `TenantReady` or `Draining` in desired and
-observed state (healthy, fresh, active, explicit `core-managed` authority); the
-destination is not relaxed and must remain `TenantReady`, healthy/fresh,
-schedulable, and never draining, cordoned, scheduling-paused, or in
-maintenance. CPU-baseline compatibility uses the durable
+observed state (healthy, fresh, active, explicit `core-managed` authority).
+Source scheduling-paused is allowed because pausing scheduling blocks new
+placement, not evacuation; the destination is not relaxed and must remain
+`TenantReady`, healthy/fresh, schedulable, and never draining, cordoned,
+scheduling-paused, or in maintenance. CPU-baseline compatibility uses the durable
 `node_inventory.labels` JSON key `cpu_baseline` (a non-empty canonical token of
 at most 128 ASCII characters from `[A-Za-z0-9._:+-]`) on fresh source and
 destination inventory with exact equality; missing, non-string, empty,

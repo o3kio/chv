@@ -287,7 +287,7 @@ Wire and validation rules:
 | `MIGRATION_DISK_SPEC_UNRESOLVED` | The source cannot read/parse the applied disk fragment, cannot prove `direct=true`, or a source applied data disk is missing/mismatched against the deterministic virtio-blk `serial` derived from its declared durable volume id (`storage_ref`), so the destination would expose a different guest by-id identity; fail closed instead of assuming all disks are direct or equivalent. A pre-serial source `vm-config.json` is not backfilled by stop/start or respawn and requires VM recreation/rebuild through the create path (or config regeneration with the derived serials) before retrying migration. |
 | `MIGRATION_UNSUPPORTED_NETWORK` | Any NIC is NAT, overlay/VXLAN, SR-IOV, passthrough, or otherwise not access-mode/bridged. |
 | `MIGRATION_UNSUPPORTED_NAT` | Explicit NAT refusal, kept distinct for operator clarity. |
-| `MIGRATION_CPU_INCOMPATIBLE` | Destination lacks a required CPU model/feature. |
+| `MIGRATION_CPU_INCOMPATIBLE` | Destination lacks a required CPU model/feature. For scoped P7-6 core-managed re-home only, also missing, malformed, non-string, empty, or mismatched `node_inventory.labels.cpu_baseline` evidence on fresh source or destination inventory (see §11 q2). |
 | `MIGRATION_MEMORY_NOT_SHARED` | Source or destination VM was not created with `memory.shared=true`/hugepages. |
 | `MIGRATION_DEST_PATH_MISMATCH` | Disk path or NFS export identity differs on the destination. |
 | `MIGRATION_DEST_CAPACITY` | Destination lacks vCPU/memory headroom, or the export lacks free space for snapshot/scratch needs. |

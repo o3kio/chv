@@ -134,11 +134,12 @@ bounded P7-6 `DrainNode` re-home, check 1 has a documented source exception:
 because `DrainNode` writes `Draining` before re-home preflight/admission runs,
 the source may be `TenantReady` or `Draining` in desired and observed state,
 provided it is healthy, fresh (heartbeat ≤ 15 s, inventory ≤ 45 s), an active
-member, and reports explicit `core-managed` authority; `Maintenance` and other
-lifecycle states remain refused. The destination has no exception: it must be
-`TenantReady` in desired and observed state, healthy/fresh, schedulable, and
-never scheduling-paused, cordoned, draining, or in maintenance. The ordinary
-shared/legacy lane is unchanged.
+member, and reports explicit `core-managed` authority. Source scheduling-paused
+is allowed because pausing scheduling blocks new placement, not evacuation;
+`Maintenance` and other lifecycle states remain refused. The destination has no
+exception: it must be `TenantReady` in desired and observed state,
+healthy/fresh, schedulable, and never scheduling-paused, cordoned, draining, or
+in maintenance. The ordinary shared/legacy lane is unchanged.
 
 **P7-6 CPU-baseline evidence convention.** Strict P7-6 re-home compares an
 explicit durable node-inventory label (`node_inventory.labels` JSON object key
