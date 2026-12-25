@@ -836,6 +836,48 @@ impl NodeClient {
         result
     }
 
+    /// P7-5: read-only observation of one VM's Core state on the owning node.
+    ///
+    /// Bound to the node identity inside the request; the CP re-binds the
+    /// echoed node_id/vm_id to refuse a stale or misrouted answer. This call
+    /// is side-effect-free and carries no definition payload or secrets.
+    pub async fn observe_vm_core_state(
+        &mut self,
+        node_id: &str,
+        vm_id: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+    ) -> Result<proto::ObserveVmCoreStateResponse, ChvError> {
+        let req = proto::ObserveVmCoreStateRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: requested_by.unwrap_or("control-plane").to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: String::new(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            vm_id: vm_id.to_string(),
+        };
+        let method = "observe_vm_core_state";
+        let span = tracing::info_span!("observe_vm_core_state", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.lifecycle
+                .observe_vm_core_state(with_operation_id_metadata(req, operation_id, &self.auth))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
     pub async fn apply_network_desired_state(
         &mut self,
         node_id: &str,
@@ -1614,6 +1656,54 @@ impl NodeClient {
             subject_id: subject_id.to_string(),
             generation,
             ..Default::default()
+        };
+        let method = "get_operation_status";
+        let span = tracing::info_span!("get_operation_status", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.lifecycle
+                .get_operation_status(with_operation_id_metadata(req, operation_id, &self.auth))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
+    /// P7-5: migration-aware `GetOperationStatus` read. Carries the additive
+    /// migration identity (`migration_id`, `role`) so the agent can answer
+    /// with a durable `MigrationObservation` bound to that exact identity.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_migration_operation_status(
+        &mut self,
+        node_id: &str,
+        operation_id: &str,
+        kind: proto::CoreOperationKind,
+        subject_id: &str,
+        generation: u64,
+        migration_id: &str,
+        role: proto::MigrationRole,
+        requested_by: Option<&str>,
+    ) -> Result<proto::GetOperationStatusResponse, ChvError> {
+        let req = proto::GetOperationStatusRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: requested_by.unwrap_or("control-plane").to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: generation.to_string(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            kind: kind as i32,
+            subject_id: subject_id.to_string(),
+            generation,
+            migration_id: migration_id.to_string(),
+            role: role as i32,
         };
         let method = "get_operation_status";
         let span = tracing::info_span!("get_operation_status", operation_id);
@@ -3068,6 +3158,67 @@ impl NodeClient {
         result
     }
 
+    /// P7-5: dispatch a Core-managed migration role request carrying the
+    /// additive durable fences and (destination only) canonical Core VM
+    /// definition JSON. The legacy `migrate_vm` wrapper above stays
+    /// byte-identical with empty/zero Core fields for explicit legacy rows.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn migrate_vm_core(
+        &mut self,
+        node_id: &str,
+        vm_id: &str,
+        generation: &str,
+        source_node_id: &str,
+        destination_node_id: &str,
+        config: proto::MigrationConfig,
+        operation_id: &str,
+        requested_by: Option<&str>,
+        migration_id: &str,
+        expected_placement_generation: u64,
+        handoff_epoch: u64,
+        expected_vm_version: u64,
+        role: proto::MigrationRole,
+        destination_vm_definition_json: Vec<u8>,
+    ) -> Result<proto::AckResponse, ChvError> {
+        let req = proto::MigrateVmRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: requested_by.unwrap_or("control-plane").to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: generation.to_string(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            vm_id: vm_id.to_string(),
+            source_node_id: source_node_id.to_string(),
+            destination_node_id: destination_node_id.to_string(),
+            config: Some(config),
+            migration_id: migration_id.to_string(),
+            expected_placement_generation,
+            handoff_epoch,
+            expected_vm_version,
+            role: role as i32,
+            destination_vm_definition_json,
+        };
+        let method = "migrate_vm";
+        let span = tracing::info_span!("migrate_vm", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.lifecycle
+                .migrate_vm(with_operation_id_metadata(req, operation_id, &self.auth))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
     /// Ask the source agent to abort a detached migration task (#656).
     ///
     /// The response is meaningful even on success: `cancelled == false`
@@ -3092,6 +3243,57 @@ impl NodeClient {
             operation_id: operation_id.to_string(),
             migration_id: migration_id.to_string(),
             ..Default::default()
+        };
+        let method = "cancel_migration";
+        let span = tracing::info_span!("cancel_migration", operation_id, migration_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.migration_control
+                .cancel_migration(with_operation_id_metadata(req, operation_id, &self.auth))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
+    /// P7-5: dispatch a Core-managed cancellation control carrying the
+    /// additive identity/fence fields. The legacy `cancel_migration` wrapper
+    /// above stays byte-identical for explicit legacy rows.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn cancel_migration_core(
+        &mut self,
+        node_id: &str,
+        operation_id: &str,
+        migration_id: &str,
+        vm_id: &str,
+        target_role: proto::MigrationRole,
+        expected_placement_generation: u64,
+        handoff_epoch: u64,
+        expected_vm_version: u64,
+    ) -> Result<proto::CancelMigrationResponse, ChvError> {
+        let req = proto::CancelMigrationRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: "control-plane".to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: expected_placement_generation.to_string(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            operation_id: operation_id.to_string(),
+            migration_id: migration_id.to_string(),
+            vm_id: vm_id.to_string(),
+            target_role: target_role as i32,
+            expected_placement_generation,
+            handoff_epoch,
+            expected_vm_version,
         };
         let method = "cancel_migration";
         let span = tracing::info_span!("cancel_migration", operation_id, migration_id);
@@ -3849,6 +4051,14 @@ mod tests {
                         &self,
                         _request: tonic::Request<proto::GetOperationStatusRequest>,
                     ) -> Result<tonic::Response<proto::GetOperationStatusResponse>, tonic::Status>
+                    {
+                        Err(tonic::Status::unimplemented("not exercised by this test"))
+                    }
+
+                    async fn observe_vm_core_state(
+                        &self,
+                        _request: tonic::Request<proto::ObserveVmCoreStateRequest>,
+                    ) -> Result<tonic::Response<proto::ObserveVmCoreStateResponse>, tonic::Status>
                     {
                         Err(tonic::Status::unimplemented("not exercised by this test"))
                     }

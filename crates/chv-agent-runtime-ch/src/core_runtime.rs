@@ -48,9 +48,9 @@ use cellhv_core_operations::{
     MigrationRecord, MutationCommand, OperationJournalEntry, OperationServiceError,
 };
 use cellhv_core_types::{
-    migration_cancel_operation_id, migration_operation_id, MigrationId, MigrationMode,
-    MigrationPhase, MigrationRole, ObservedPowerState, OperationKind, RequestedPowerState,
-    StorageAttachmentRef, VmDefinition, VmId,
+    canonical_request_fingerprint, migration_cancel_operation_id, migration_operation_id,
+    MigrationId, MigrationMode, MigrationPhase, MigrationRole, ObservedPowerState, OperationKind,
+    RequestedPowerState, StorageAttachmentRef, VmDefinition, VmId,
 };
 use chv_errors::ChvError;
 use chv_hypervisor_api::resources::{
@@ -1145,71 +1145,6 @@ impl CloudHypervisorCoreRuntime {
             return None;
         }
         Some(normalized)
-    }
-
-    /// Resolve `path` component-by-component while rejecting existing
-    /// symlink components. Every existing component is inspected with
-    /// `symlink_metadata` (lstat); an existing symlink (including a dangling
-    /// link or one whose target has a missing tail) fails closed instead of
-    /// being followed or lexically appended as an ordinary missing path
-    /// component. Truly absent components are appended unchanged so a missing
-    /// mount path still yields its normalized lexical path for cross-host
-    /// comparison, while seed validation separately requires an existing
-    /// regular file.
-    fn resolve_migration_path_existing_prefix(path: &Path) -> std::io::Result<PathBuf> {
-        let mut resolved = PathBuf::new();
-        let mut missing_tail = false;
-        for component in path.components() {
-            match component {
-                std::path::Component::RootDir => {
-                    resolved.push(Path::new("/"));
-                }
-                std::path::Component::CurDir | std::path::Component::ParentDir => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "migration path must be normalized",
-                    ));
-                }
-                std::path::Component::Prefix(_) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "migration path prefix is unsupported",
-                    ));
-                }
-                std::path::Component::Normal(part) => {
-                    resolved.push(part);
-                    if missing_tail {
-                        continue;
-                    }
-                    match std::fs::symlink_metadata(&resolved) {
-                        Ok(metadata) => {
-                            if metadata.file_type().is_symlink() {
-                                // Reject every existing symlink component
-                                // (including dangling targets and links whose
-                                // target tail is missing): lstat proves the
-                                // component itself is not a symlink, so a
-                                // missing tail can never substitute through a
-                                // link that may later resolve outside the
-                                // export.
-                                return Err(std::io::Error::new(
-                                    std::io::ErrorKind::InvalidInput,
-                                    format!(
-                                        "migration path component {} is a symlink",
-                                        resolved.display()
-                                    ),
-                                ));
-                            }
-                            resolved = std::fs::canonicalize(&resolved)?;
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            missing_tail = true;
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-            }
-        }
-        Ok(resolved)
     }
 
     /// Map an update-compute effector failure to the closed public-safe
@@ -6853,6 +6788,15 @@ struct CoreMigrationRequest {
     vm_id: VmId,
     receiver_url: String,
     record: MigrationRecord,
+    destination_vm_definition: Option<VmDefinition>,
+}
+
+/// Failure while loading destination staging provenance: either the authority
+/// read itself failed (pre-send authority ambiguity) or the durable provenance
+/// was missing/inconsistent with the accepted request and live VM definition.
+enum DestinationStagingError {
+    Authority(AuthorityActorError),
+    Invalid(ChvError),
 }
 
 impl CloudHypervisorCoreRuntime {
@@ -6939,275 +6883,129 @@ impl CloudHypervisorCoreRuntime {
     }
 
     /// Re-validate the live-migration storage rules against fresh local Core
-    /// desired state: every shared-memory disk must be migratable NFS raw with
-    /// O_DIRECT intent. Deterministic refusals preserve the contract code.
+    /// desired state using the one shared validator (also used by acceptance).
     fn validate_migration_definition(&self, definition: &VmDefinition) -> Result<(), ChvError> {
-        if !is_safe_resource_id(definition.id.as_str()) {
-            return Err(ChvError::InvalidArgument {
-                field: "vm_id".to_string(),
-                reason: "unsafe VM id".to_string(),
-            });
+        cellhv_core_types::validate_migration_definition(definition, &self.default_backend_class)
+    }
+
+    /// Load and verify the durable P7-5 destination staging provenance accepted
+    /// atomically with the migration operation. The returned definition is the
+    /// only source of truth for standby VMM creation, storage/NIC setup, and
+    /// activation verification on the destination lane; any missing,
+    /// mismatched, or mutated provenance fails closed as a precondition.
+    async fn verify_staged_destination_definition(
+        &self,
+        authority: &AuthorityHandle,
+        migration_id: &MigrationId,
+        vm_id: &VmId,
+        operation_id: &cellhv_core_types::OperationId,
+        request_definition: &VmDefinition,
+        live_definition: &VmDefinition,
+    ) -> Result<VmDefinition, DestinationStagingError> {
+        let staging = authority
+            .migration_destination_staging(migration_id.clone(), vm_id.clone())
+            .await
+            .map_err(DestinationStagingError::Authority)?;
+        let invalid = |reason: String| {
+            DestinationStagingError::Invalid(Self::migration_precondition(
+                "MIGRATION_DEST_CONFLICT",
+                reason,
+            ))
+        };
+        let Some(staging) = staging else {
+            return Err(invalid(format!(
+                "destination migration {migration_id} has no staged definition provenance"
+            )));
+        };
+        if staging.migration_id != *migration_id
+            || staging.vm_id != *vm_id
+            || staging.operation_id != *operation_id
+        {
+            return Err(invalid(format!(
+                "destination staging provenance for {migration_id} does not bind to the accepted migration operation"
+            )));
         }
-        for storage in &definition.storage {
-            if !is_safe_resource_id(storage.storage_ref.as_str()) {
-                return Err(ChvError::InvalidArgument {
-                    field: "storage.storage_ref".to_string(),
-                    reason: "unsafe storage id".to_string(),
-                });
-            }
-            let backend_class = storage
-                .backend_class
-                .as_deref()
-                .unwrap_or(&self.default_backend_class);
-            if backend_class != "nfs" || storage.migratable != Some(true) {
-                return Err(Self::migration_precondition(
-                    "MIGRATION_UNSUPPORTED_LOCAL_STORAGE",
-                    format!(
-                        "volume {} must be migratable nfs shared storage for live migration",
-                        storage.storage_ref
-                    ),
-                ));
-            }
-            match declared_image_type(storage.image_type.as_deref()) {
-                Ok(Some("raw")) => {}
-                Ok(Some("qcow2")) => {
-                    return Err(Self::migration_precondition(
-                        "MIGRATION_UNSUPPORTED_QCOW2",
-                        format!(
-                            "volume {} is qcow2; shared-storage live migration requires raw",
-                            storage.storage_ref
-                        ),
-                    ));
-                }
-                Ok(None) | Ok(Some(_)) => {
-                    return Err(Self::migration_precondition(
-                        "MIGRATION_UNSUPPORTED_QCOW2",
-                        format!(
-                            "volume {} has no declared raw image type for live migration",
-                            storage.storage_ref
-                        ),
-                    ));
-                }
-                Err(_) => {
-                    return Err(Self::migration_precondition(
-                        "MIGRATION_UNSUPPORTED_QCOW2",
-                        format!(
-                            "volume {} has an unsupported image type for live migration",
-                            storage.storage_ref
-                        ),
-                    ));
-                }
-            }
-            if storage.read_only {
-                return Err(Self::migration_precondition(
-                    "MIGRATION_VOLUME_READ_ONLY",
-                    format!(
-                        "volume {} is read_only; v1 has no shared read-only nfs mode",
-                        storage.storage_ref
-                    ),
-                ));
-            }
-            if storage.direct != Some(true) {
-                return Err(Self::migration_precondition(
-                    "MIGRATION_DISK_BUFFERED_IO",
-                    format!(
-                        "volume {} is buffered; shared-storage live migration requires O_DIRECT direct=true",
-                        storage.storage_ref
-                    ),
-                ));
-            }
-            let nfs_mount_path_raw = storage.nfs_mount_path.as_deref();
-            let Some(nfs_mount_path_raw) =
-                nfs_mount_path_raw.filter(|path| !path.trim().is_empty())
-            else {
-                return Err(Self::migration_precondition(
-                    "MIGRATION_DEST_PATH_MISMATCH",
-                    format!(
-                        "volume {} carries no nfs_mount_path; live migration cannot prove identical absolute paths and export identity on both hosts",
-                        storage.storage_ref
-                    ),
-                ));
-            };
-            let Some(nfs_mount_path) = Self::normalize_migration_absolute_path(nfs_mount_path_raw)
-            else {
-                return Err(Self::migration_precondition(
-                    "MIGRATION_DEST_PATH_MISMATCH",
-                    format!(
-                        "volume {} has a non-normalized or padded nfs_mount_path {nfs_mount_path_raw:?}; live migration requires an identical canonical absolute export path on both hosts",
-                        storage.storage_ref
-                    ),
-                ));
-            };
-            let nfs_fsid_raw = storage.nfs_fsid.as_deref();
-            let Some(nfs_fsid) = nfs_fsid_raw.filter(|fsid| !fsid.trim().is_empty()) else {
-                return Err(Self::migration_precondition(
-                    "MIGRATION_DEST_PATH_MISMATCH",
-                    format!(
-                        "volume {} carries no nfs_fsid; live migration cannot prove identical absolute paths and export identity on both hosts",
-                        storage.storage_ref
-                    ),
-                ));
-            };
-            if nfs_fsid != nfs_fsid.trim() {
-                return Err(Self::migration_precondition(
-                    "MIGRATION_DEST_PATH_MISMATCH",
-                    format!(
-                        "volume {} has a padded nfs_fsid {nfs_fsid:?}; live migration requires the exact shared export identity",
-                        storage.storage_ref
-                    ),
-                ));
-            }
-            if let Err(reason) = chv_hypervisor_api::resources::nfs_locator_options(
-                nfs_mount_path_raw,
-                nfs_fsid,
-                "raw",
-                true,
-            ) {
-                return Err(Self::migration_precondition(
-                    "MIGRATION_DEST_PATH_MISMATCH",
-                    format!(
-                        "volume {} has an invalid nfs export identity: {reason}",
-                        storage.storage_ref
-                    ),
-                ));
-            }
-            if let Some(seed_from_raw) = storage
-                .seed_from
-                .as_deref()
-                .filter(|seed| !seed.trim().is_empty())
-            {
-                let seed_local = |detail: String| {
-                    Self::migration_precondition(
-                        "MIGRATION_SEED_LOCAL",
-                        format!(
-                            "volume {} seed_from {seed_from_raw:?} is not a proven file on the shared nfs export {nfs_mount_path_raw:?}: {detail}",
-                            storage.storage_ref
-                        ),
-                    )
-                };
-                if seed_from_raw != seed_from_raw.trim() {
-                    return Err(seed_local(
-                        "padded path spelling is not accepted".to_string(),
-                    ));
-                }
-                let Some(seed_path) = Self::normalize_migration_absolute_path(seed_from_raw) else {
-                    return Err(seed_local(
-                        "path must be absolute and normalized (no . / .. / repeated or trailing separators)"
-                            .to_string(),
-                    ));
-                };
-                if seed_path == nfs_mount_path || !seed_path.starts_with(&nfs_mount_path) {
-                    return Err(seed_local(
-                        "path is outside the declared nfs export".to_string(),
-                    ));
-                }
-                let resolved_mount = Self::resolve_migration_path_existing_prefix(&nfs_mount_path)
-                    .map_err(|error| {
-                        seed_local(format!("nfs export path could not be resolved: {error}"))
-                    })?;
-                let resolved_seed = Self::resolve_migration_path_existing_prefix(&seed_path)
-                    .map_err(|error| {
-                        seed_local(format!("seed path could not be resolved: {error}"))
-                    })?;
-                if resolved_seed == resolved_mount || !resolved_seed.starts_with(&resolved_mount) {
-                    return Err(seed_local(
-                        "path or one of its symlink components escapes the nfs export".to_string(),
-                    ));
-                }
-                let seed_metadata = std::fs::symlink_metadata(&resolved_seed).map_err(|error| {
-                    seed_local(format!(
-                        "seed path must exist as a regular file on the shared nfs export: {error}"
-                    ))
-                })?;
-                if seed_metadata.file_type().is_symlink() || !seed_metadata.file_type().is_file() {
-                    return Err(seed_local(
-                        "seed path must resolve to a regular file on the shared nfs export"
-                            .to_string(),
-                    ));
-                }
-            }
+        if staging.state != "staged"
+            || staging.cleaned_vm_version.is_some()
+            || staging.activated_vm_version.is_some()
+            || staging.cleaned_at.is_some()
+            || staging.activated_at.is_some()
+        {
+            return Err(invalid(format!(
+                "destination staging provenance for {migration_id} is not in the activatable staged state"
+            )));
         }
-        let memory_shared = definition
-            .hypervisor_tuning
-            .as_ref()
-            .and_then(|tuning| tuning.memory_shared)
-            .unwrap_or(false);
-        let memory_hugepages = definition
-            .hypervisor_tuning
-            .as_ref()
-            .and_then(|tuning| tuning.memory_hugepages)
-            .unwrap_or(false);
-        if !memory_shared && !memory_hugepages {
-            return Err(Self::migration_precondition(
-                "MIGRATION_MEMORY_NOT_SHARED",
-                format!(
-                    "vm {} must be created with memory_shared=true (or hugepages) for live migration",
-                    definition.id.as_str()
+        let staged: VmDefinition =
+            serde_json::from_str(&staging.definition_json).map_err(|error| {
+                DestinationStagingError::Invalid(ChvError::Internal {
+                    reason: format!(
+                        "destination staging definition for {migration_id} is invalid: {error}"
+                    ),
+                })
+            })?;
+        if staged.id != *vm_id
+            || staged.resource_version != staging.staged_vm_version
+            || staged.requested_power_state != RequestedPowerState::Stopped
+            || staged.observed_power_state != ObservedPowerState::Unknown
+        {
+            return Err(invalid(format!(
+                "destination staging definition for {migration_id} is not canonical"
+            )));
+        }
+        let fingerprint = canonical_request_fingerprint(
+            &serde_json::to_value(&staged).map_err(|error| {
+                DestinationStagingError::Invalid(ChvError::Internal {
+                    reason: format!(
+                        "destination staging definition for {migration_id} could not be encoded: {error}"
+                    ),
+                })
+            })?,
+        )
+        .map_err(|error| {
+            DestinationStagingError::Invalid(ChvError::Internal {
+                reason: format!(
+                    "destination staging definition for {migration_id} could not be fingerprinted: {error}"
                 ),
-            ));
+            })
+        })?;
+        if fingerprint != staging.definition_fingerprint {
+            return Err(invalid(format!(
+                "destination staging definition fingerprint mismatch for {migration_id}"
+            )));
         }
-        for network in &definition.networks {
-            if !is_safe_resource_id(network.network_ref.as_str()) {
-                return Err(ChvError::InvalidArgument {
-                    field: "network.network_ref".to_string(),
-                    reason: "unsafe network id".to_string(),
-                });
-            }
-            let Some(l2) = network.l2.as_ref() else {
-                return Err(Self::migration_precondition(
-                    "MIGRATION_UNSUPPORTED_NETWORK",
-                    format!(
-                        "network {} uses the historical host-local CHV-DHCP topology and is not migratable",
-                        network.network_ref
-                    ),
-                ));
-            };
-            if !l2.migratable {
-                return Err(Self::migration_precondition(
-                    "MIGRATION_UNSUPPORTED_NETWORK",
-                    format!(
-                        "network {} is not migratable; live migration requires an access-mode L2 identity",
-                        network.network_ref
-                    ),
-                ));
-            }
-            if !matches!(l2.dhcp_mode.as_deref(), Some("external") | Some("none")) {
-                return Err(Self::migration_precondition(
-                    "MIGRATION_UNSUPPORTED_NETWORK",
-                    format!(
-                        "network {} uses CHV DHCP or has no explicit external/none DHCP mode; duplicate DHCP servers would result",
-                        network.network_ref
-                    ),
-                ));
-            }
-            if l2
-                .l2_segment_id
-                .as_deref()
-                .is_none_or(|value| value.trim().is_empty())
-            {
-                return Err(Self::migration_precondition(
-                    "MIGRATION_UNSUPPORTED_NETWORK",
-                    format!(
-                        "network {} declares no l2_segment_id; the broadcast domain cannot be proven identical on both hosts",
-                        network.network_ref
-                    ),
-                ));
-            }
-            if l2
-                .uplink_iface
-                .as_deref()
-                .is_none_or(|value| value.trim().is_empty())
-            {
-                return Err(Self::migration_precondition(
-                    "MIGRATION_UNSUPPORTED_NETWORK",
-                    format!(
-                        "network {} declares no uplink_iface; a migratable L2 network needs an access-mode uplink",
-                        network.network_ref
-                    ),
-                ));
-            }
+        if request_definition.id != *vm_id {
+            return Err(invalid(format!(
+                "destination request definition vm id differs from migration vm {vm_id}"
+            )));
         }
-        Ok(())
+        let mut normalized_request = request_definition.clone();
+        normalized_request.resource_version = staged.resource_version;
+        normalized_request.requested_power_state = RequestedPowerState::Stopped;
+        normalized_request.observed_power_state = ObservedPowerState::Unknown;
+        if normalized_request != staged {
+            return Err(invalid(format!(
+                "destination staging definition for {migration_id} differs from the accepted migration request"
+            )));
+        }
+        if live_definition.id != *vm_id
+            || live_definition.resource_version != staging.staged_vm_version
+        {
+            return Err(invalid(format!(
+                "staged destination VM {vm_id} version/identity disagrees with its durable staging provenance"
+            )));
+        }
+        let mut normalized_live = live_definition.clone();
+        normalized_live.observed_power_state = ObservedPowerState::Unknown;
+        let mut normalized_staged = staged.clone();
+        normalized_staged.observed_power_state = ObservedPowerState::Unknown;
+        if normalized_live != normalized_staged {
+            return Err(invalid(format!(
+                "live destination VM {vm_id} differs from its exact staged definition"
+            )));
+        }
+        self.validate_migration_definition(&staged)
+            .map_err(DestinationStagingError::Invalid)?;
+        Ok(staged)
     }
 
     /// Prove the source's *applied* disk configuration matches the live
@@ -7590,6 +7388,7 @@ impl CloudHypervisorCoreRuntime {
             expected_placement_generation,
             handoff_epoch,
             receiver_url,
+            destination_vm_definition,
         } = Self::request_command(&operation.request)?
         else {
             return Err(RuntimeFailure::InvalidRequest);
@@ -7666,6 +7465,29 @@ impl CloudHypervisorCoreRuntime {
             );
             return Err(RuntimeFailure::MigrationPreconditionFailed);
         }
+        if role != MigrationRole::Destination && destination_vm_definition.is_some() {
+            let code = RuntimeFailure::MigrationPreconditionFailed.code();
+            let reason = "destination_vm_definition_json is valid only for Core role=destination shared-storage migration".to_string();
+            warn!(
+                vm_id = vm_id.as_str(),
+                operation_id = operation.operation.id.as_str(),
+                migration_id = migration_id.as_str(),
+                role = %role,
+                code,
+                "migration request carried destination_vm_definition outside the destination role"
+            );
+            return Err(self
+                .refuse_migration_or_park(
+                    &authority,
+                    &migration_id,
+                    role,
+                    &operation.operation.id,
+                    code,
+                    reason,
+                    RuntimeFailure::MigrationPreconditionFailed,
+                )
+                .await);
+        }
         if pause_first_shared {
             let code = RuntimeFailure::MigrationPauseFirstUnsupported.code();
             let reason = "pause_first=true is not supported with mode=shared_storage_memory; use local_precopy for pause-first".to_string();
@@ -7695,6 +7517,7 @@ impl CloudHypervisorCoreRuntime {
                 vm_id,
                 receiver_url,
                 record,
+                destination_vm_definition,
             },
         ))
     }
@@ -7812,6 +7635,74 @@ impl CloudHypervisorCoreRuntime {
         reason: String,
         mapped: RuntimeFailure,
     ) -> RuntimeFailure {
+        if role == MigrationRole::Destination {
+            let pending_reason = format!(
+                "destination pre-send refusal {code} requires cleanup of staged destination resources: {reason}"
+            );
+            if let Err(error) = self
+                .record_migration_cleanup_pending(
+                    authority,
+                    migration_id,
+                    role,
+                    op_id,
+                    code,
+                    pending_reason,
+                )
+                .await
+            {
+                let (kind, detail) = Self::migration_authority_error_class(&error);
+                let attention_reason = format!(
+                    "destination pre-send cleanup_pending {code} could not be persisted ({kind}: {detail}); no cleanup performed and cancellation not consumed"
+                );
+                warn!(
+                    migration_id = migration_id.as_str(),
+                    operation_id = op_id.as_str(),
+                    code,
+                    kind,
+                    detail = %detail,
+                    "destination pre-send cleanup_pending transition failed; no destructive cleanup performed"
+                );
+                let _ = self
+                    .record_migration_attention(
+                        authority,
+                        migration_id,
+                        role,
+                        op_id,
+                        RuntimeFailure::Ambiguous.code(),
+                        attention_reason,
+                    )
+                    .await;
+                return RuntimeFailure::Ambiguous;
+            }
+            if let Err(error) = authority
+                .cleanup_migration_destination_staging(migration_id.clone(), op_id.clone())
+                .await
+            {
+                let (kind, detail) = Self::migration_authority_error_class(&error);
+                let attention_reason = format!(
+                    "destination staging cleanup failed before refusal {code} ({kind}: {detail}); record remains active cleanup_pending and requires inspection"
+                );
+                warn!(
+                    migration_id = migration_id.as_str(),
+                    operation_id = op_id.as_str(),
+                    code,
+                    kind,
+                    detail = %detail,
+                    "destination staging cleanup failed before refusal; parking active NeedsAttention cleanup_pending evidence"
+                );
+                let _ = self
+                    .record_migration_attention(
+                        authority,
+                        migration_id,
+                        role,
+                        op_id,
+                        RuntimeFailure::Ambiguous.code(),
+                        attention_reason,
+                    )
+                    .await;
+                return RuntimeFailure::Ambiguous;
+            }
+        }
         match self
             .record_migration_refusal(authority, migration_id, role, op_id, code, reason)
             .await
@@ -8214,7 +8105,9 @@ impl CloudHypervisorCoreRuntime {
     ///    cancellation;
     /// 4. consume the cancellation only after terminal finalization is proven.
     ///
-    /// With no cleanup target the direct terminal transition path is kept.
+    /// The same store-transition-first ordering applies even when no standby
+    /// cleanup target exists because destination staging cleanup is still
+    /// required.
     #[allow(clippy::too_many_arguments)]
     async fn unwind_destination_pre_send(
         &self,
@@ -8324,6 +8217,45 @@ impl CloudHypervisorCoreRuntime {
                 return RuntimeFailure::Ambiguous;
             }
 
+            if let Err(error) = authority
+                .cleanup_migration_destination_staging(migration_id.clone(), operation_id.clone())
+                .await
+            {
+                let (kind, detail) = Self::migration_authority_error_class(&error);
+                warn!(
+                    migration_id = migration_id.as_str(),
+                    operation_id = operation_id.as_str(),
+                    code = %pending_code,
+                    kind,
+                    detail = %detail,
+                    "destination staging cleanup failed after standby cleanup; parking active NeedsAttention and withholding cancellation consumption"
+                );
+                let attention_reason = format!(
+                    "destination staging cleanup failed while cleanup_pending ({pending_code}): {kind}: {detail}; cancellation not consumed and staging requires inspection"
+                );
+                if let Err(error) = self
+                    .record_migration_attention(
+                        authority,
+                        migration_id,
+                        MigrationRole::Destination,
+                        operation_id,
+                        RuntimeFailure::Ambiguous.code(),
+                        attention_reason,
+                    )
+                    .await
+                {
+                    let (kind, detail) = Self::migration_authority_error_class(&error);
+                    warn!(
+                        migration_id = migration_id.as_str(),
+                        operation_id = operation_id.as_str(),
+                        kind,
+                        detail = %detail,
+                        "staging cleanup failure attention persistence failed; record remains active cleanup_pending and non-terminal"
+                    );
+                }
+                return RuntimeFailure::Ambiguous;
+            }
+
             if let Err(error) = self
                 .finalize_destination_pre_send_transition(
                     authority,
@@ -8367,38 +8299,103 @@ impl CloudHypervisorCoreRuntime {
                 }
                 return RuntimeFailure::Ambiguous;
             }
-        } else if let Err(error) = self
-            .finalize_destination_pre_send_transition(
-                authority,
-                migration_id,
-                operation_id,
-                refusal_ref,
-                rollback_ref,
-            )
-            .await
-        {
-            let (kind, detail) = Self::migration_authority_error_class(&error);
-            warn!(
-                migration_id = migration_id.as_str(),
-                operation_id = operation_id.as_str(),
-                kind,
-                detail = %detail,
-                "destination pre-send refusal/rollback transition failed; no destructive cleanup performed"
-            );
-            let attention_reason = format!(
-                "destination pre-send terminal transition could not be persisted ({kind}: {detail}); no cleanup performed and cancellation not consumed"
-            );
-            let _ = self
-                .record_migration_attention(
+        } else {
+            if let Err(error) = self
+                .record_migration_cleanup_pending(
                     authority,
                     migration_id,
                     MigrationRole::Destination,
                     operation_id,
-                    RuntimeFailure::Ambiguous.code(),
-                    attention_reason,
+                    &pending_code,
+                    pending_reason.clone(),
                 )
-                .await;
-            return RuntimeFailure::Ambiguous;
+                .await
+            {
+                let (kind, detail) = Self::migration_authority_error_class(&error);
+                warn!(
+                    migration_id = migration_id.as_str(),
+                    operation_id = operation_id.as_str(),
+                    code = %pending_code,
+                    kind,
+                    detail = %detail,
+                    "destination pre-send cleanup_pending transition failed; no staging cleanup performed"
+                );
+                let attention_reason = format!(
+                    "destination pre-send cleanup_pending {pending_code} could not be persisted ({kind}: {detail}); no cleanup performed and cancellation not consumed"
+                );
+                let _ = self
+                    .record_migration_attention(
+                        authority,
+                        migration_id,
+                        MigrationRole::Destination,
+                        operation_id,
+                        RuntimeFailure::Ambiguous.code(),
+                        attention_reason,
+                    )
+                    .await;
+                return RuntimeFailure::Ambiguous;
+            }
+            if let Err(error) = authority
+                .cleanup_migration_destination_staging(migration_id.clone(), operation_id.clone())
+                .await
+            {
+                let (kind, detail) = Self::migration_authority_error_class(&error);
+                warn!(
+                    migration_id = migration_id.as_str(),
+                    operation_id = operation_id.as_str(),
+                    code = %pending_code,
+                    kind,
+                    detail = %detail,
+                    "destination staging cleanup failed while cleanup_pending; parking active NeedsAttention and withholding cancellation consumption"
+                );
+                let attention_reason = format!(
+                    "destination staging cleanup failed while cleanup_pending ({pending_code}): {kind}: {detail}; cancellation not consumed and staging requires inspection"
+                );
+                let _ = self
+                    .record_migration_attention(
+                        authority,
+                        migration_id,
+                        MigrationRole::Destination,
+                        operation_id,
+                        RuntimeFailure::Ambiguous.code(),
+                        attention_reason,
+                    )
+                    .await;
+                return RuntimeFailure::Ambiguous;
+            }
+            if let Err(error) = self
+                .finalize_destination_pre_send_transition(
+                    authority,
+                    migration_id,
+                    operation_id,
+                    refusal_ref,
+                    rollback_ref,
+                )
+                .await
+            {
+                let (kind, detail) = Self::migration_authority_error_class(&error);
+                warn!(
+                    migration_id = migration_id.as_str(),
+                    operation_id = operation_id.as_str(),
+                    kind,
+                    detail = %detail,
+                    "destination pre-send refusal/rollback transition failed after cleanup; parking active NeedsAttention and withholding cancellation"
+                );
+                let attention_reason = format!(
+                    "destination pre-send terminal transition could not be persisted ({kind}: {detail}); cancellation not consumed and record remains active for inspection"
+                );
+                let _ = self
+                    .record_migration_attention(
+                        authority,
+                        migration_id,
+                        MigrationRole::Destination,
+                        operation_id,
+                        RuntimeFailure::Ambiguous.code(),
+                        attention_reason,
+                    )
+                    .await;
+                return RuntimeFailure::Ambiguous;
+            }
         }
 
         if let Some(cancel_operation_id) = cancel_operation_id {
@@ -8610,6 +8607,7 @@ impl CloudHypervisorCoreRuntime {
             vm_id,
             receiver_url,
             record,
+            destination_vm_definition: _,
         } = request;
         let operation_id = operation.operation.id.clone();
         if record.terminal_at.is_some() {
@@ -9417,6 +9415,7 @@ impl CloudHypervisorCoreRuntime {
             vm_id,
             receiver_url,
             record,
+            destination_vm_definition,
         } = request;
         let operation_id = operation.operation.id.clone();
         if record.terminal_at.is_some() {
@@ -9445,7 +9444,7 @@ impl CloudHypervisorCoreRuntime {
         // cancellation as a forward completion. No cleanup or receive is ever
         // repeated.
         if record.receive_completed_at.is_some() && record.activation_observed_at.is_some() {
-            let definition = match authority.vm(vm_id.clone()).await {
+            let live_definition = match authority.vm(vm_id.clone()).await {
                 Ok(definition) => definition,
                 Err(error) => {
                     return Err(self
@@ -9460,6 +9459,62 @@ impl CloudHypervisorCoreRuntime {
                             true,
                         )
                         .await);
+                }
+            };
+            let definition = match destination_vm_definition.as_ref() {
+                None => live_definition,
+                Some(request_definition) => {
+                    match self
+                        .verify_staged_destination_definition(
+                            &authority,
+                            &migration_id,
+                            &vm_id,
+                            &operation_id,
+                            request_definition,
+                            &live_definition,
+                        )
+                        .await
+                    {
+                        Ok(staged) => staged,
+                        Err(DestinationStagingError::Authority(error)) => {
+                            return Err(self
+                                .handle_post_cutover_authority_failure(
+                                    &authority,
+                                    &migration_id,
+                                    MigrationRole::Destination,
+                                    &operation_id,
+                                    "destination forward-completion staging provenance read",
+                                    &error,
+                                    RuntimeFailure::MigrationCutoverUnknown,
+                                    true,
+                                )
+                                .await);
+                        }
+                        Err(DestinationStagingError::Invalid(error)) => {
+                            let reason = format!(
+                                "destination forward-completion staged definition verification failed: {error}"
+                            );
+                            warn!(
+                                vm_id = vm_id.as_str(),
+                                migration_id = migration_id.as_str(),
+                                operation_id = op_id,
+                                reason = %reason,
+                                "destination forward-completion staged definition verification failed; parking NeedsAttention without cleanup"
+                            );
+                            return Err(self
+                                .park_migration_needs_attention(
+                                    &authority,
+                                    &migration_id,
+                                    MigrationRole::Destination,
+                                    &operation_id,
+                                    RuntimeFailure::MigrationCutoverUnknown.code(),
+                                    reason,
+                                    RuntimeFailure::MigrationCutoverUnknown,
+                                    true,
+                                )
+                                .await);
+                        }
+                    }
                 }
             };
             if let Err(reason) = self
@@ -9713,7 +9768,7 @@ impl CloudHypervisorCoreRuntime {
             }
         }
 
-        let definition = match authority.vm(vm_id.clone()).await {
+        let live_definition = match authority.vm(vm_id.clone()).await {
             Ok(definition) => definition,
             Err(error) => {
                 return Err(self
@@ -9726,6 +9781,59 @@ impl CloudHypervisorCoreRuntime {
                         &error,
                     )
                     .await);
+            }
+        };
+        let definition = match destination_vm_definition.as_ref() {
+            None => live_definition,
+            Some(request_definition) => {
+                match self
+                    .verify_staged_destination_definition(
+                        &authority,
+                        &migration_id,
+                        &vm_id,
+                        &operation_id,
+                        request_definition,
+                        &live_definition,
+                    )
+                    .await
+                {
+                    Ok(staged) => staged,
+                    Err(DestinationStagingError::Authority(error)) => {
+                        return Err(self
+                            .early_migration_authority_failure(
+                                &authority,
+                                &migration_id,
+                                MigrationRole::Destination,
+                                &operation_id,
+                                "destination staging provenance read",
+                                &error,
+                            )
+                            .await);
+                    }
+                    Err(DestinationStagingError::Invalid(error)) => {
+                        let (code, reason) = Self::migration_error_record(&error);
+                        warn!(
+                            vm_id = vm_id.as_str(),
+                            operation_id = op_id,
+                            migration_id = migration_id.as_str(),
+                            code = %code,
+                            reason = %reason,
+                            "destination staging provenance preflight refused"
+                        );
+                        let mapped = Self::map_migration_pre_send_err(error);
+                        return Err(self
+                            .refuse_migration_or_park(
+                                &authority,
+                                &migration_id,
+                                MigrationRole::Destination,
+                                &operation_id,
+                                &code,
+                                reason,
+                                mapped,
+                            )
+                            .await);
+                    }
+                }
             }
         };
         if let Err(error) = self.validate_migration_definition(&definition) {

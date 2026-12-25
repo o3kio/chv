@@ -185,6 +185,7 @@ mod tests {
                 expected_placement_generation: version(2),
                 handoff_epoch: version(2),
                 receiver_url: receiver_url.to_owned(),
+                destination_vm_definition: None,
             },
         }
     }

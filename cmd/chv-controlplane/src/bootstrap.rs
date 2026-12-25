@@ -447,6 +447,7 @@ pub async fn build_service(
             reconciled = recovery_report.reconciled.len(),
             already_terminal = recovery_report.already_terminal,
             unresolved = recovery_report.unresolved,
+            deferred_core = recovery_report.deferred_core,
             "migration restart recovery completed"
         );
     }
@@ -584,7 +585,8 @@ pub async fn build_service(
         // shared-storage migration at preflight (fail closed). The lifecycle
         // service runs the same read-only gate before journaling so a
         // deterministic refusal is a 409 on the request.
-        .with_migration_network_cidr(migrations_network_cidr),
+        .with_migration_network_cidr(migrations_network_cidr)
+        .with_migration_boot_paths(config.kernel_path.clone(), config.firmware_path.clone()),
     );
 
     let bff_state = chv_webui_bff::AppState {

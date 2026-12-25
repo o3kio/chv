@@ -2322,6 +2322,14 @@ mod tests {
                     Err(tonic::Status::unimplemented("not exercised by this test"))
                 }
 
+                async fn observe_vm_core_state(
+                    &self,
+                    _request: tonic::Request<proto::ObserveVmCoreStateRequest>,
+                ) -> Result<tonic::Response<proto::ObserveVmCoreStateResponse>, tonic::Status>
+                {
+                    Err(tonic::Status::unimplemented("not exercised by this test"))
+                }
+
                 async fn probe_volume_artifact(
                     &self,
                     _request: tonic::Request<proto::ProbeVolumeArtifactRequest>,

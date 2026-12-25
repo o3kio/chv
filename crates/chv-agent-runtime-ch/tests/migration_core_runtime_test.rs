@@ -143,6 +143,7 @@ fn migrate_submission(
             expected_placement_generation: version(3),
             handoff_epoch: version(4),
             receiver_url: receiver_url.to_owned(),
+            destination_vm_definition: None,
         },
         &operation_id,
         &format!("key-migrate-{migration_id}-{}", role_token(role)),
@@ -3105,6 +3106,7 @@ async fn receiver_url_mode_pause_first_and_authorization_requests_fail_closed() 
             expected_placement_generation: version(3),
             handoff_epoch: version(4),
             receiver_url: bad_url.to_owned(),
+            destination_vm_definition: None,
         };
         let bad_entry = entry(OperationKind::MigrateVm, "vm-url", &op_id, command);
         assert_eq!(
@@ -3157,6 +3159,7 @@ async fn receiver_url_mode_pause_first_and_authorization_requests_fail_closed() 
         expected_placement_generation: version(3),
         handoff_epoch: version(4),
         receiver_url: RECEIVER_URL.to_owned(),
+        destination_vm_definition: None,
     };
     let mut unknown_mode = entry(OperationKind::MigrateVm, "vm-unknown-mode", &op_id, command);
     unknown_mode.request["command"]["mode"] = serde_json::json!("local_precopy");
@@ -6614,5 +6617,462 @@ async fn runtime_lifecycle_persists_observed_power_state() {
         },
     );
     h.runtime.execute(stop_without_authority).await.unwrap();
+    h.finish().await;
+}
+
+fn migrate_submission_with_definition(
+    migration_id: &str,
+    vm_id: &VmId,
+    definition: VmDefinition,
+    expected: u64,
+    receiver_url: &str,
+) -> SubmitMutation {
+    let mut submission = migrate_submission(
+        migration_id,
+        vm_id,
+        MigrationRole::Destination,
+        expected,
+        receiver_url,
+    );
+    if let MutationCommand::MigrateVm {
+        destination_vm_definition,
+        ..
+    } = &mut submission.command
+    {
+        *destination_vm_definition = Some(definition);
+    }
+    submission
+}
+
+#[tokio::test]
+async fn staged_destination_absent_vm_succeeds_using_only_staged_definition() {
+    let h = MigrationHarness::new().await;
+    let vm_id = VmId::new("vm-staged-dst").unwrap();
+    let definition = migration_definition("vm-staged-dst");
+    let destination_entry = h
+        .submit_and_claim(migrate_submission_with_definition(
+            "m-staged-dst",
+            &vm_id,
+            definition,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let migration_id = MigrationId::new("m-staged-dst").unwrap();
+    let staging = h
+        .authority
+        .migration_destination_staging(migration_id.clone(), vm_id.clone())
+        .await
+        .unwrap()
+        .expect("staged destination provenance");
+    assert_eq!(staging.state, "staged");
+    assert_eq!(staging.staged_vm_version, version(1));
+    assert!(staging.cleaned_vm_version.is_none());
+    assert!(staging.activated_vm_version.is_none());
+    assert!(!staging.definition_fingerprint.is_empty());
+
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    h.controller.activate_migration();
+    let op_id = destination_entry.operation.id.to_string();
+    assert_eq!(h.runtime.execute(destination_entry).await.unwrap(), None);
+
+    let record = h.record("m-staged-dst", MigrationRole::Destination).await;
+    assert_eq!(record.local_phase, MigrationPhase::Completed);
+    assert!(record.receiver_ready_at.is_some());
+    assert!(record.receive_started_at.is_some());
+    assert!(record.receive_completed_at.is_some());
+    assert!(record.cutover_observed_at.is_some());
+    assert!(record.activation_observed_at.is_some());
+    assert!(record.activated_at.is_some());
+    assert!(!record.active);
+    assert!(record.terminal_at.is_some());
+
+    let staging = h
+        .authority
+        .migration_destination_staging(migration_id, vm_id.clone())
+        .await
+        .unwrap()
+        .expect("activated staging provenance");
+    assert_eq!(staging.state, "activated");
+    assert!(staging.cleaned_vm_version.is_none());
+    assert!(staging.activated_vm_version.is_some());
+    assert!(staging.activated_at.is_some());
+
+    let opens = h.controller.standby_open_calls.lock().unwrap().clone();
+    assert_eq!(
+        opens,
+        vec![(
+            "vol-0".to_owned(),
+            "nfs".to_owned(),
+            "/mnt/chv-shared/vol-0.img".to_owned(),
+            Some(op_id)
+        )]
+    );
+    let log = h.controller_calls();
+    assert!(
+        !log.iter().any(|line| line.starts_with("open:")),
+        "staged destination must only use the serial-off non-writable standby seam: {log:?}"
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn staged_destination_modified_live_definition_parks_without_fallback_cleanup() {
+    let h = MigrationHarness::new().await;
+    let vm_id = VmId::new("vm-staged-tamper").unwrap();
+    let definition = migration_definition("vm-staged-tamper");
+    let destination_entry = h
+        .submit_and_claim(migrate_submission_with_definition(
+            "m-staged-tamper",
+            &vm_id,
+            definition,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let migration_id = MigrationId::new("m-staged-tamper").unwrap();
+
+    // Mutate the live staged VM definition/version after acceptance (for
+    // example via a direct Core update) so the live row no longer matches the
+    // exact staged provenance.
+    let mut updated = migration_definition("vm-staged-tamper");
+    updated.resource_version = version(2);
+    updated.compute.vcpus = 4;
+    h.authority
+        .submit(submission(
+            MutationCommand::UpdateVm {
+                definition: updated,
+            },
+            "update-staged-tamper",
+            "key-update-staged-tamper",
+            1,
+        ))
+        .await
+        .unwrap();
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    h.controller.activate_migration();
+
+    assert_eq!(
+        h.runtime.execute(destination_entry).await.unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    let record = h
+        .record("m-staged-tamper", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some(RuntimeFailure::Ambiguous.code())
+    );
+    let staging = h
+        .authority
+        .migration_destination_staging(migration_id, vm_id)
+        .await
+        .unwrap()
+        .expect("staging provenance remains");
+    assert_eq!(staging.state, "staged");
+    assert!(staging.cleaned_vm_version.is_none());
+    assert!(staging.activated_vm_version.is_none());
+    assert!(h.adapter.vms.lock().unwrap().is_empty());
+    assert!(h.migration_calls().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn staged_destination_pre_send_conflict_cleans_only_staging_and_finalizes_refusal() {
+    let h = MigrationHarness::new().await;
+    let vm_id = VmId::new("vm-staged-clean").unwrap();
+    let definition = migration_definition("vm-staged-clean");
+    let destination_entry = h
+        .submit_and_claim(migrate_submission_with_definition(
+            "m-staged-clean",
+            &vm_id,
+            definition,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let migration_id = MigrationId::new("m-staged-clean").unwrap();
+    // An unrelated preexisting local VMM is a conflict; the pre-send staging
+    // cleanup must tombstone the staged Core VM row without touching it.
+    h.adapter.seed_vm("vm-staged-clean", "Created");
+
+    assert_eq!(
+        h.runtime.execute(destination_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationDestConflict
+    );
+    let record = h.record("m-staged-clean", MigrationRole::Destination).await;
+    assert_eq!(record.local_phase, MigrationPhase::Refused);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_DEST_CONFLICT")
+    );
+    assert!(!record.active);
+    assert!(record.terminal_at.is_some());
+    assert!(record.receiver_ready_at.is_none());
+    assert!(record.send_invoked_at.is_none());
+
+    let staging = h
+        .authority
+        .migration_destination_staging(migration_id, vm_id.clone())
+        .await
+        .unwrap()
+        .expect("cleaned staging provenance");
+    assert_eq!(staging.state, "cleaned");
+    assert_eq!(staging.cleaned_vm_version, Some(version(2)));
+    assert!(staging.activated_vm_version.is_none());
+    let observed = h.authority.observe_vm_core_state(vm_id).await.unwrap();
+    assert_eq!(
+        observed.status,
+        cellhv_core_store::VmCoreStateStatus::CleanStagingTombstone
+    );
+    assert_eq!(observed.resource_version, Some(version(2)));
+    assert!(h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-staged-clean"));
+    assert!(h.migration_calls().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn staged_destination_acceptance_rejects_source_live_and_invalid_definitions() {
+    let h = MigrationHarness::new().await;
+
+    // Source role may never carry the destination definition field.
+    let source_vm = h.create_running_source("vm-staged-source").await;
+    let mut source = migrate_submission(
+        "m-staged-source-field",
+        &source_vm,
+        MigrationRole::Source,
+        2,
+        RECEIVER_URL,
+    );
+    if let MutationCommand::MigrateVm {
+        destination_vm_definition,
+        ..
+    } = &mut source.command
+    {
+        *destination_vm_definition = Some(migration_definition("vm-staged-source"));
+    }
+    let source_op = source.operation_id.clone();
+    let source_error = h.authority.submit(source).await.unwrap_err();
+    assert!(
+        matches!(
+            source_error,
+            AuthorityActorError::Service(OperationServiceError::Invalid(_))
+        ),
+        "{source_error:?}"
+    );
+    assert!(h.authority.operation(source_op).await.is_err());
+    assert!(h
+        .authority
+        .migration_record(
+            MigrationId::new("m-staged-source-field").unwrap(),
+            MigrationRole::Source,
+        )
+        .await
+        .unwrap()
+        .is_none());
+
+    // A live destination VM is a conflict for definition staging.
+    let live_vm = h.create_destination_vm("vm-staged-live").await;
+    let live_submission = migrate_submission_with_definition(
+        "m-staged-live",
+        &live_vm,
+        migration_definition("vm-staged-live"),
+        1,
+        RECEIVER_URL,
+    );
+    let error = h.authority.submit(live_submission).await.unwrap_err();
+    match error {
+        AuthorityActorError::Service(OperationServiceError::Refused { code, .. }) => {
+            assert_eq!(code, "MIGRATION_DEST_CONFLICT");
+        }
+        other => panic!("expected Refused MIGRATION_DEST_CONFLICT, got {other:?}"),
+    }
+    assert!(h
+        .authority
+        .migration_destination_staging(MigrationId::new("m-staged-live").unwrap(), live_vm,)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Absent destination requires expected_vm_version=1.
+    let absent_vm = VmId::new("vm-staged-absent-wrong-version").unwrap();
+    let wrong_version = migrate_submission_with_definition(
+        "m-staged-wrong-version",
+        &absent_vm,
+        migration_definition("vm-staged-absent-wrong-version"),
+        2,
+        RECEIVER_URL,
+    );
+    let error = h.authority.submit(wrong_version).await.unwrap_err();
+    match error {
+        AuthorityActorError::Service(OperationServiceError::Refused { code, .. }) => {
+            assert_eq!(code, "MIGRATION_DEST_CONFLICT");
+        }
+        other => panic!("expected Refused MIGRATION_DEST_CONFLICT, got {other:?}"),
+    }
+
+    // Shared-validator refusals map to typed precondition codes at acceptance.
+    let mut local = migration_definition("vm-staged-local");
+    local.storage[0].backend_class = Some("local".to_owned());
+    let local_submission = migrate_submission_with_definition(
+        "m-staged-local",
+        &VmId::new("vm-staged-local").unwrap(),
+        local,
+        1,
+        RECEIVER_URL,
+    );
+    let error = h.authority.submit(local_submission).await.unwrap_err();
+    match error {
+        AuthorityActorError::Service(OperationServiceError::Refused { code, .. }) => {
+            assert_eq!(code, "MIGRATION_UNSUPPORTED_LOCAL_STORAGE");
+        }
+        other => panic!("expected Refused MIGRATION_UNSUPPORTED_LOCAL_STORAGE, got {other:?}"),
+    }
+
+    // Destination definition vm id mismatch is a typed precondition refusal.
+    let mismatch = migrate_submission_with_definition(
+        "m-staged-id-mismatch",
+        &VmId::new("vm-staged-mismatch-request").unwrap(),
+        migration_definition("vm-staged-mismatch-definition"),
+        1,
+        RECEIVER_URL,
+    );
+    let error = h.authority.submit(mismatch).await.unwrap_err();
+    match error {
+        AuthorityActorError::Service(OperationServiceError::Refused { code, .. }) => {
+            assert_eq!(code, "MIGRATION_PRECONDITION_FAILED");
+        }
+        other => panic!("expected Refused MIGRATION_PRECONDITION_FAILED, got {other:?}"),
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn staged_destination_forward_completion_verifies_and_promotes_exact_staging() {
+    let h = MigrationHarness::new().await;
+    let vm_id = VmId::new("vm-staged-forward").unwrap();
+    let destination_entry = h
+        .submit_and_claim(migrate_submission_with_definition(
+            "m-staged-forward",
+            &vm_id,
+            migration_definition("vm-staged-forward"),
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let op_id = destination_entry.operation.id.clone();
+    let migration_id = MigrationId::new("m-staged-forward").unwrap();
+    h.authority
+        .record_migration_standby_preparing(migration_id.clone(), op_id.clone(), None)
+        .await
+        .unwrap();
+    h.authority
+        .record_migration_receiver_ready(migration_id.clone(), op_id.clone(), None)
+        .await
+        .unwrap();
+    h.authority
+        .record_migration_receive_started(migration_id.clone(), op_id.clone(), None)
+        .await
+        .unwrap();
+    h.authority
+        .record_migration_receive_completed(migration_id.clone(), op_id.clone(), None)
+        .await
+        .unwrap();
+    h.authority
+        .record_migration_activation_observed(migration_id.clone(), op_id.clone(), None)
+        .await
+        .unwrap();
+    h.adapter.seed_vm("vm-staged-forward", "Created");
+    h.controller
+        .set_standby_hint("vol-0", MockStandbyHintState::Prepared);
+
+    // Durable proofs without running activation must park NeedsAttention and
+    // must not promote or clean up the staged definition.
+    let restarted = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(
+        restarted
+            .execute(destination_entry.clone())
+            .await
+            .unwrap_err(),
+        RuntimeFailure::MigrationActivationFailed
+    );
+    let record = h
+        .record("m-staged-forward", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_ACTIVATION_FAILED")
+    );
+    let staging = h
+        .authority
+        .migration_destination_staging(migration_id.clone(), vm_id.clone())
+        .await
+        .unwrap()
+        .expect("staging provenance");
+    assert_eq!(staging.state, "staged");
+    assert!(staging.activated_vm_version.is_none());
+    assert!(staging.cleaned_vm_version.is_none());
+    let calls = h.controller_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+        "failed staged forward completion must not clean up: {calls:?}"
+    );
+    assert!(h.migration_calls().is_empty());
+
+    // Once activation is observable, replay verifies the exact staged
+    // definition, resolves NeedsAttention forward, promotes only the staged
+    // provenance row, and never repeats receive or cleanup.
+    h.controller.activate_migration();
+    h.adapter.seed_vm("vm-staged-forward", "Running");
+    let completed = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(
+        completed.execute(destination_entry.clone()).await.unwrap(),
+        None
+    );
+    let record = h
+        .record("m-staged-forward", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Completed);
+    assert!(record.activated_at.is_some());
+    assert!(record.terminal_at.is_some());
+    assert!(!record.active);
+    assert_eq!(record.resolution_completed, Some(true));
+    let staging = h
+        .authority
+        .migration_destination_staging(migration_id, vm_id.clone())
+        .await
+        .unwrap()
+        .expect("promoted staging provenance");
+    assert_eq!(staging.state, "activated");
+    assert_eq!(staging.activated_vm_version, Some(version(1)));
+    assert!(staging.activated_at.is_some());
+    assert!(staging.cleaned_vm_version.is_none());
+    assert!(h.migration_calls().is_empty());
+    let calls = h.controller_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+        "staged forward completion must not clean up: {calls:?}"
+    );
+    let observed = h.authority.observe_vm_core_state(vm_id).await.unwrap();
+    assert_eq!(observed.status, cellhv_core_store::VmCoreStateStatus::Found);
+    assert_eq!(observed.resource_version, Some(version(1)));
     h.finish().await;
 }

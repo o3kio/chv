@@ -3059,6 +3059,7 @@ fn submit_migrate(
             expected_placement_generation: ResourceVersion::new(2).unwrap(),
             handoff_epoch: ResourceVersion::new(2).unwrap(),
             receiver_url: "tcp://192.0.2.10:49152".to_owned(),
+            destination_vm_definition: None,
         },
     }
 }

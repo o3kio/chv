@@ -1005,6 +1005,12 @@ service LifecycleService {
   rpc StopNetwork(StopNetworkRequest) returns (AckResponse);
   rpc RestartNetwork(RestartNetworkRequest) returns (AckResponse);
   rpc MigrateVm(MigrateVmRequest) returns (AckResponse);
+  // P7-5 (additive): read-only Core VM state observation used by the control
+  // plane's synchronous migration preflight. Bound to the authenticated node
+  // identity; mutates no journal/VM/runtime/lease state; returns no VM
+  // definition or secrets.
+  rpc ObserveVmCoreState(ObserveVmCoreStateRequest)
+    returns (ObserveVmCoreStateResponse);
   // E08: offline local→nfs volume copy (nfs-shared-storage-spec §5.7).
   // The control plane orchestrates and journals; the agent is a carrier for
   // stord's `CopyVolume` family. Paths are node-local: the request names the
@@ -1191,6 +1197,12 @@ message MigrateVmRequest {
   uint64 handoff_epoch = 9;
   uint64 expected_vm_version = 10;
   MigrationRole role = 11;
+  // P7-5 (additive): canonical Core `VmDefinition` JSON used ONLY when
+  // role=DESTINATION and config.mode=MIGRATION_MODE_SHARED_STORAGE_MEMORY.
+  // Core validates the definition with the shared migration validator and
+  // atomically stages the destination VM row plus staging provenance with the
+  // destination migration operation. Rejected on source/legacy requests.
+  bytes destination_vm_definition_json = 12;
 }
 
 message MigrationConfig {
@@ -1388,6 +1400,35 @@ message CancelMigrationResponse {
   bool cancelled = 1;
   // "cancelled" | "not_tracked" — stable machine-readable outcome.
   string outcome = 2;
+}
+
+enum ObserveVmCoreStateStatus {
+  OBSERVE_VM_CORE_STATE_STATUS_UNSPECIFIED = 0;
+  OBSERVE_VM_CORE_STATE_STATUS_FOUND = 1;
+  OBSERVE_VM_CORE_STATE_STATUS_ABSENT = 2;
+  OBSERVE_VM_CORE_STATE_STATUS_CLEAN_STAGING_TOMBSTONE = 3;
+  OBSERVE_VM_CORE_STATE_STATUS_OBSERVATION_UNSUPPORTED = 4;
+  OBSERVE_VM_CORE_STATE_STATUS_IDENTITY_MISMATCH = 5;
+}
+
+message ObserveVmCoreStateRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string vm_id = 3;
+}
+
+message ObserveVmCoreStateResponse {
+  ResultMeta meta = 1;
+  string node_id = 2;
+  string vm_id = 3;
+  ObserveVmCoreStateStatus status = 4;
+  // Positive Core VM resource version for FOUND / CLEAN_STAGING_TOMBSTONE;
+  // zero otherwise.
+  uint64 resource_version = 5;
+  string requested_power_state = 6;
+  string observed_power_state = 7;
+  // Server-generated observation timestamp.
+  int64 observed_at_ms = 8;
 }
 
 message MigrationProgress {
@@ -1627,6 +1668,74 @@ message GetOperationStatusResponse {
   // The node that answered, for the control plane's own identity check.
   string node_id = 2;
   CoreOperationObservation operation = 3;
+  // P7-5 (additive): durable node-local migration markers/cancellations/start
+  // fence for Core migration observation. Strictly read-only; no definition
+  // payload or secrets. Present only for migration kinds.
+  MigrationObservation migration = 4;
+}
+
+enum MigrationObservationState {
+  MIGRATION_OBSERVATION_STATE_UNSPECIFIED = 0;
+  MIGRATION_OBSERVATION_STATE_AVAILABLE = 1;
+  MIGRATION_OBSERVATION_STATE_NOT_FOUND = 2;
+  MIGRATION_OBSERVATION_STATE_LEGACY_UNSUPPORTED = 3;
+  MIGRATION_OBSERVATION_STATE_IDENTITY_MISMATCH = 4;
+  MIGRATION_OBSERVATION_STATE_OBSERVATION_UNSUPPORTED = 5;
+}
+
+message MigrationCancellationObservation {
+  string operation_id = 1;
+  string migration_id = 2;
+  MigrationRole target_role = 3;
+  string target_operation_id = 4;
+  string vm_id = 5;
+  uint64 placement_generation = 6;
+  uint64 handoff_epoch = 7;
+  string requested_at = 8;
+  string consumed_at = 9;
+  string outcome = 10;
+}
+
+message MigrationStartFenceObservation {
+  string migration_id = 1;
+  MigrationRole role = 2;
+  string operation_id = 3;
+  string phase = 4;
+  string restart_class = 5;
+  string reason = 6;
+}
+
+message MigrationObservation {
+  MigrationObservationState state = 1;
+  string migration_id = 2;
+  MigrationRole role = 3;
+  string core_operation_id = 4;
+  string vm_id = 5;
+  string peer_node_id = 6;
+  uint64 placement_generation = 7;
+  uint64 handoff_epoch = 8;
+  string local_phase = 9;
+  bool active = 10;
+  bool terminal = 11;
+  string intent_recorded_at = 12;
+  string intent_cleared_at = 13;
+  string intent_clear_reason = 14;
+  string send_invoked_at = 15;
+  string receiver_ready_at = 16;
+  string receive_started_at = 17;
+  string receive_completed_at = 18;
+  string cutover_observed_at = 19;
+  string activation_observed_at = 20;
+  string activated_at = 21;
+  string refusal_code = 22;
+  string refusal_reason = 23;
+  string resolution_note = 24;
+  bool resolution_completed = 25;
+  string resolution_recorded_at = 26;
+  string terminal_at = 27;
+  bool unresolved_source_intent = 28;
+  repeated MigrationCancellationObservation cancellations = 29;
+  MigrationStartFenceObservation start_fence = 30;
 }
 
 message CoreOperationObservation {

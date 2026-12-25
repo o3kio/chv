@@ -88,18 +88,18 @@ type MigrationNicRow = (
 
 /// A volume the shared path will hand off.
 #[derive(Debug, Clone)]
-struct PlannedVolume {
-    volume_id: ResourceId,
+pub(crate) struct PlannedVolume {
+    pub(crate) volume_id: ResourceId,
 }
 
 /// Everything preflight proved and the transfer needs.
 #[derive(Debug)]
-struct SharedPlan {
-    volumes: Vec<PlannedVolume>,
+pub(crate) struct SharedPlan {
+    pub(crate) volumes: Vec<PlannedVolume>,
     /// The destination's advertised migration address (inside the CP's
     /// `[migration] network_cidr`).
-    dest_address: Ipv4Addr,
-    generation: String,
+    pub(crate) dest_address: Ipv4Addr,
+    pub(crate) generation: String,
 }
 
 /// Ports the destination agent may bind for the shared-storage receiver
@@ -850,17 +850,52 @@ async fn prepare_handoff_tickets(
         }
     };
     let mut prepared = Vec::with_capacity(leases.len());
+    let mut uniform_epoch: Option<u64> = None;
+    let mut invalid_reason: Option<String> = None;
     for lease in leases {
-        let handoff_epoch = lease.handoff_epoch.ok_or_else(|| ChvError::Internal {
-            reason: format!(
-                "MIGRATION_LEASE_CONFLICT: volume {} prepared without a handoff epoch",
+        let Some(handoff_epoch) = lease.handoff_epoch.filter(|epoch| *epoch > 0) else {
+            invalid_reason = Some(format!(
+                "volume {} prepared without a positive handoff epoch",
                 lease.volume_id
-            ),
-        })?;
+            ));
+            break;
+        };
+        if lease.state != chv_controlplane_store::LeaseState::HandoffPrepared
+            || lease.handoff_operation_id.as_deref() != Some(state.operation_id.as_str())
+        {
+            invalid_reason = Some(format!(
+                "volume {} ticket is not owned by operation {}",
+                lease.volume_id, state.operation_id
+            ));
+            break;
+        }
+        match uniform_epoch {
+            Some(expected) if expected != handoff_epoch => {
+                invalid_reason = Some(format!(
+                    "mixed handoff epochs (expected {expected}, volume {} prepared at {handoff_epoch})",
+                    lease.volume_id
+                ));
+                break;
+            }
+            Some(_) => {}
+            None => uniform_epoch = Some(handoff_epoch),
+        }
         prepared.push(PreparedTicket {
             volume_id: lease.volume_id,
             handoff_epoch,
         });
+    }
+    if let Some(reason) = invalid_reason {
+        // Defensive post-commit check: the store enforces one uniform epoch
+        // transactionally, but if a future drift ever violates it no ticket
+        // may leak past this point. Release only this operation's tickets.
+        let _ = repo
+            .release_prepared_handoffs(&state.operation_id, now_ms(), "mixed handoff epoch")
+            .await;
+        return Err(refusal(
+            "MIGRATION_LEASE_CONFLICT",
+            format!("cannot commit one uniform E+1 for every volume: {reason}"),
+        ));
     }
     Ok(prepared)
 }
@@ -922,7 +957,7 @@ pub(crate) async fn preflight_shared_request(
     .map(|_| ())
 }
 
-async fn shared_preflight_for(
+pub(crate) async fn shared_preflight_for(
     pool: &chv_controlplane_store::StorePool,
     cidr: Option<chv_config::Ipv4Cidr>,
     target: &PreflightTarget,
@@ -1675,6 +1710,1727 @@ async fn wait_for_destination_promotion(
     }
 }
 
+// ---------------------------------------------------------------------------
+// P7-5 Core-managed shared-storage migration executor.
+//
+// Drives the persisted Core lane row from synchronous preflight to atomic
+// placement completion. Every fence, definition, and durable proof is read
+// from the immutable persisted row/report or strict `GetOperationStatus`
+// migration observations; this lane never calls legacy desired-state helpers,
+// never deletes/recreates Core rows, and never re-reads live VM versions.
+// ---------------------------------------------------------------------------
+
+/// Poll cadence for durable Core migration observations.
+const CORE_OBSERVATION_POLL: Duration = Duration::from_millis(200);
+/// Default bounded wait for destination receiver readiness.
+const CORE_RECEIVER_READY_TIMEOUT: Duration = Duration::from_secs(90);
+/// Default bounded wait for cutover proof after source dispatch.
+const CORE_CUTOVER_TIMEOUT: Duration = Duration::from_secs(300);
+/// Default bounded wait for destination activation proof.
+const CORE_ACTIVATION_PROOF_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn core_wait_timeout(config: &crate::migration::MigrationConfig, default: Duration) -> Duration {
+    if config.total_timeout_seconds > 0 {
+        Duration::from_secs(u64::from(config.total_timeout_seconds))
+    } else {
+        default
+    }
+}
+
+fn core_migrate_config(
+    receiver_url: String,
+) -> control_plane_node_api::control_plane_node_api::MigrationConfig {
+    control_plane_node_api::control_plane_node_api::MigrationConfig {
+        dirty_threshold_blocks: 0,
+        max_convergence_rounds: 0,
+        block_size_bytes: 0,
+        total_timeout_seconds: 0,
+        pause_first: false,
+        volume_authorizations: Vec::new(),
+        allow_insecure_unauthenticated: false,
+        mode: control_plane_node_api::control_plane_node_api::MigrationMode::SharedStorageMemory
+            as i32,
+        receiver_url,
+    }
+}
+
+fn core_ms_to_rfc3339(observed_at_ms: i64) -> Result<String, ChvError> {
+    let nanos = i128::from(observed_at_ms)
+        .checked_mul(1_000_000)
+        .ok_or_else(|| ChvError::Internal {
+            reason: format!("Core observation timestamp {observed_at_ms} overflows"),
+        })?;
+    let instant =
+        time::OffsetDateTime::from_unix_timestamp_nanos(nanos).map_err(|e| ChvError::Internal {
+            reason: format!("Core observation timestamp {observed_at_ms} is invalid: {e}"),
+        })?;
+    Ok(chv_common::datetime::format_rfc3339(instant))
+}
+
+fn core_row_terminal_error(row: &chv_controlplane_store::MigrationRecord) -> ChvError {
+    let message = row
+        .error_message
+        .clone()
+        .unwrap_or_else(|| format!("Core migration {} ended in {}", row.migration_id, row.phase));
+    let code = message
+        .split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+        .find(|token| token.starts_with("MIGRATION_") && token.len() > "MIGRATION_".len())
+        .unwrap_or("MIGRATION_FAILED")
+        .to_string();
+    ChvError::Precondition {
+        code,
+        reason: message,
+    }
+}
+
+async fn core_refresh_row(
+    orchestrator: &Orchestrator,
+    migration_id: &str,
+) -> Result<chv_controlplane_store::MigrationRecord, ChvError> {
+    chv_controlplane_store::MigrationRepository::new(orchestrator.store_pool().clone())
+        .get(migration_id)
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("failed to read Core migration {migration_id}: {e}"),
+        })?
+        .ok_or_else(|| ChvError::Internal {
+            reason: format!("Core migration {migration_id} disappeared"),
+        })
+}
+
+async fn core_transition_phase(
+    pool: &chv_controlplane_store::StorePool,
+    migration_id: &str,
+    from_phase: &str,
+    to_phase: &str,
+    error_message: Option<&str>,
+) -> Result<bool, ChvError> {
+    let terminal = matches!(
+        to_phase,
+        "Completed" | "Failed" | "RolledBack" | "NeedsAttention"
+    );
+    let sql = if terminal {
+        r#"UPDATE migrations
+              SET phase = ?,
+                  error_message = COALESCE(?, error_message),
+                  completed_at = COALESCE(completed_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                  agent_cancel_pending = 0
+            WHERE migration_id = ?
+              AND migration_lane = 'core'
+              AND phase = ?
+              AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')"#
+            .to_string()
+    } else {
+        r#"UPDATE migrations
+              SET phase = ?,
+                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+            WHERE migration_id = ?
+              AND migration_lane = 'core'
+              AND phase = ?
+              AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')"#
+            .to_string()
+    };
+    let result = if terminal {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(to_phase)
+            .bind(error_message)
+            .bind(migration_id)
+            .bind(from_phase)
+            .execute(pool)
+            .await
+    } else {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(to_phase)
+            .bind(migration_id)
+            .bind(from_phase)
+            .execute(pool)
+            .await
+    }
+    .map_err(|e| ChvError::Internal {
+        reason: format!("failed to transition Core migration {migration_id} to {to_phase}: {e}"),
+    })?;
+    Ok(result.rows_affected() == 1)
+}
+
+async fn core_transition_cutover_to_activating(
+    pool: &chv_controlplane_store::StorePool,
+    row: &chv_controlplane_store::MigrationRecord,
+    validated: &crate::migration_core::ValidatedCoreMigrationRow,
+) -> Result<bool, ChvError> {
+    let result = sqlx::query(
+        r#"UPDATE migrations
+              SET phase = 'Activating',
+                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+            WHERE migration_id = ?
+              AND migration_lane = 'core'
+              AND mode = 'shared_storage_memory'
+              AND phase = 'Cutover'
+              AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
+              AND send_invoked_at IS NOT NULL
+              AND destination_receiver_ready_at IS NOT NULL
+              AND cutover_at IS NOT NULL
+              AND source_expected_vm_version = ?
+              AND destination_expected_vm_version = ?
+              AND core_placement_generation = ?
+              AND core_handoff_epoch = ?"#,
+    )
+    .bind(&row.migration_id)
+    .bind(validated.source_expected_vm_version as i64)
+    .bind(validated.destination_expected_vm_version as i64)
+    .bind(validated.placement_generation as i64)
+    .bind(validated.handoff_epoch as i64)
+    .execute(pool)
+    .await
+    .map_err(|e| ChvError::Internal {
+        reason: format!(
+            "failed to enter Activating for Core migration {}: {e}",
+            row.migration_id
+        ),
+    })?;
+    Ok(result.rows_affected() == 1)
+}
+
+async fn core_park_needs_attention(
+    pool: &chv_controlplane_store::StorePool,
+    migration_id: &str,
+    reason: &str,
+    cancel_state: Option<&str>,
+) -> Result<bool, ChvError> {
+    let updated = sqlx::query(
+        r#"UPDATE migrations
+              SET phase = 'NeedsAttention',
+                  error_message = COALESCE(error_message, ?),
+                  completed_at = COALESCE(completed_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                  agent_cancel_pending = 0
+            WHERE migration_id = ?
+              AND migration_lane = 'core'
+              AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')"#,
+    )
+    .bind(reason)
+    .bind(migration_id)
+    .execute(pool)
+    .await
+    .map_err(|e| ChvError::Internal {
+        reason: format!("failed to park Core migration {migration_id} NeedsAttention: {e}"),
+    })?;
+    if let Some(state) = cancel_state {
+        let repo = chv_controlplane_store::MigrationRepository::new(pool.clone());
+        if let Err(e) = repo.set_core_cancel_state(migration_id, state).await {
+            warn!(
+                migration_id = %migration_id,
+                error = %e,
+                "failed to persist Core cancel state while parking NeedsAttention"
+            );
+        }
+    }
+    Ok(updated.rows_affected() == 1)
+}
+
+/// P7-5: park a non-terminal Core row after an unexpected executor/dispatch
+/// failure. Pre-send rows get the cleanup-pending marker so the reaper's
+/// owner-scoped cleanup can prove ticket/staging absence before rollback;
+/// post-send rows are parked `NeedsAttention` without cleanup or source
+/// resume. Terminal rows are never overwritten.
+pub(crate) async fn park_core_dispatch_failure(
+    pool: &chv_controlplane_store::StorePool,
+    migration_id: &str,
+    reason: &str,
+) {
+    let repo = chv_controlplane_store::MigrationRepository::new(pool.clone());
+    let Ok(Some(fresh)) = repo.get(migration_id).await else {
+        return;
+    };
+    if chv_controlplane_store::is_terminal_phase(&fresh.phase) {
+        return;
+    }
+    if fresh.send_invoked_at.is_none() && fresh.destination_receiver_ready_at.is_none() {
+        let _ = repo.mark_core_cleanup_pending(migration_id, reason).await;
+        let _ = core_park_needs_attention(pool, migration_id, reason, None).await;
+    } else {
+        let _ =
+            core_park_needs_attention(pool, migration_id, reason, Some("needs_attention")).await;
+    }
+}
+
+async fn core_connect_node(
+    orchestrator: &Orchestrator,
+    node_id: &str,
+) -> Result<crate::node_client::NodeClient, ChvError> {
+    let endpoint = resolve_endpoint(
+        orchestrator.store_pool(),
+        orchestrator.agent_transport_config(),
+        node_id,
+    )
+    .await?;
+    orchestrator
+        .node_clients()
+        .get_or_connect(node_id, &endpoint)
+        .await
+}
+
+async fn core_observe_role(
+    orchestrator: &Orchestrator,
+    row: &chv_controlplane_store::MigrationRecord,
+    validated: &crate::migration_core::ValidatedCoreMigrationRow,
+    role: control_plane_node_api::control_plane_node_api::MigrationRole,
+) -> Result<crate::migration_core::ValidatedMigrationObservation, ChvError> {
+    orchestrator
+        .observe_core_migration_role(row, validated, role)
+        .await
+}
+
+async fn core_observe_vm(
+    orchestrator: &Orchestrator,
+    row: &chv_controlplane_store::MigrationRecord,
+    node_id: &str,
+) -> Result<control_plane_node_api::control_plane_node_api::ObserveVmCoreStateResponse, ChvError> {
+    let mut client = core_connect_node(orchestrator, node_id).await?;
+    client
+        .observe_vm_core_state(
+            node_id,
+            &row.vm_id,
+            &row.operation_id,
+            Some("control-plane"),
+        )
+        .await
+}
+
+fn core_observation_is_failure(obs: &crate::migration_core::ValidatedMigrationObservation) -> bool {
+    use cellhv_core_types::MigrationPhase;
+    use control_plane_node_api::control_plane_node_api as proto;
+    matches!(
+        obs.operation_state,
+        proto::CoreOperationState::Failed | proto::CoreOperationState::Unsupported
+    ) || matches!(
+        obs.local_phase,
+        MigrationPhase::Refused | MigrationPhase::RolledBack | MigrationPhase::NeedsAttention
+    )
+}
+
+fn core_observation_has_receiver_ready(
+    obs: &crate::migration_core::ValidatedMigrationObservation,
+) -> bool {
+    !obs.observation.receiver_ready_at.is_empty()
+}
+
+fn core_observation_has_cutover(
+    obs: &crate::migration_core::ValidatedMigrationObservation,
+) -> bool {
+    !obs.observation.cutover_observed_at.is_empty()
+}
+
+fn core_observation_has_activation(
+    obs: &crate::migration_core::ValidatedMigrationObservation,
+) -> bool {
+    !obs.observation.activation_observed_at.is_empty()
+}
+
+/// Park a failed post-send / receiver-ready Core attempt. No rollback, no
+/// cleanup, no ticket release, no source resume.
+async fn core_park_post_send_failure(
+    pool: &chv_controlplane_store::StorePool,
+    migration_id: &str,
+    reason: impl std::fmt::Display,
+) -> ChvError {
+    let reason = reason.to_string();
+    let _ = core_park_needs_attention(pool, migration_id, &reason, Some("needs_attention")).await;
+    let code = reason
+        .split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+        .find(|token| token.starts_with("MIGRATION_") && token.len() > "MIGRATION_".len())
+        .unwrap_or("MIGRATION_CUTOVER_UNKNOWN")
+        .to_string();
+    ChvError::Precondition { code, reason }
+}
+
+/// Abort a provably pre-send/pre-receiver-ready Core attempt with owner-scoped
+/// cleanup. On cleanup success the row transitions to `terminal_phase`
+/// (`RolledBack` for cancel, `Failed` for deterministic failure) and Core
+/// cancellation is confirmed only from the fresh destination observation when
+/// a cancel was requested. On cleanup failure the row is parked
+/// `NeedsAttention` with `core_cleanup_pending=1` and never claims
+/// cancellation confirmation.
+async fn core_abort_pre_send(
+    orchestrator: &Orchestrator,
+    row: &chv_controlplane_store::MigrationRecord,
+    validated: &crate::migration_core::ValidatedCoreMigrationRow,
+    reason: String,
+    terminal_phase: &str,
+    cancel_requested: bool,
+) -> ChvError {
+    use control_plane_node_api::control_plane_node_api as proto;
+    let pool = orchestrator.store_pool();
+    let repo = chv_controlplane_store::MigrationRepository::new(pool.clone());
+    let fresh = match core_refresh_row(orchestrator, &row.migration_id).await {
+        Ok(fresh) => fresh,
+        Err(e) => return e,
+    };
+    if matches!(
+        fresh.phase.as_str(),
+        "Completed" | "Failed" | "RolledBack" | "NeedsAttention"
+    ) {
+        return core_row_terminal_error(&fresh);
+    }
+    if fresh.send_invoked_at.is_some()
+        || fresh.destination_receiver_ready_at.is_some()
+        || fresh.phase == "Cutover"
+        || fresh.phase == "Activating"
+    {
+        return core_park_post_send_failure(pool, &fresh.migration_id, reason).await;
+    }
+    if cancel_requested {
+        let _ = repo
+            .set_core_cancel_state(&fresh.migration_id, "requested")
+            .await;
+    }
+    let cleanup_result: Result<String, String> = async {
+        let mut source_client = core_connect_node(orchestrator, &fresh.source_node_id)
+            .await
+            .map_err(|e| format!("source connect failed: {e}"))?;
+        let mut dest_client = core_connect_node(orchestrator, &fresh.destination_node_id)
+            .await
+            .map_err(|e| format!("destination connect failed: {e}"))?;
+        for (client, role, node_id, expected_version) in [
+            (
+                &mut source_client,
+                proto::MigrationRole::Source,
+                fresh.source_node_id.as_str(),
+                validated.source_expected_vm_version,
+            ),
+            (
+                &mut dest_client,
+                proto::MigrationRole::Destination,
+                fresh.destination_node_id.as_str(),
+                validated.destination_expected_vm_version,
+            ),
+        ] {
+            let response = client
+                .cancel_migration_core(
+                    node_id,
+                    &fresh.operation_id,
+                    &fresh.migration_id,
+                    &fresh.vm_id,
+                    role,
+                    validated.placement_generation,
+                    validated.handoff_epoch,
+                    expected_version,
+                )
+                .await
+                .map_err(|e| format!("cancel role {role:?} on {node_id} failed: {e}"))?;
+            match (response.cancelled, response.outcome.as_str()) {
+                (true, "cancelled") | (false, "not_tracked") => {}
+                (cancelled, outcome) => {
+                    return Err(format!(
+                        "cancel role {role:?} on {node_id} returned inconsistent outcome \
+                         cancelled={cancelled} outcome={outcome:?}"
+                    ))
+                }
+            }
+        }
+        let lease_repo = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone());
+        lease_repo
+            .release_prepared_handoffs(
+                &fresh.operation_id,
+                now_ms(),
+                "core migration pre-send cleanup",
+            )
+            .await
+            .map_err(|e| format!("releasing prepared handoff tickets failed: {e}"))?;
+        let live_tickets: i64 = sqlx::query_scalar(
+            r#"SELECT COUNT(*)
+                 FROM volume_lease
+                WHERE released_unix_ms IS NULL
+                  AND state = 'handoff_prepared'
+                  AND handoff_released_unix_ms IS NULL
+                  AND handoff_operation_id = ?"#,
+        )
+        .bind(&fresh.operation_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| format!("verifying prepared ticket absence failed: {e}"))?;
+        if live_tickets != 0 {
+            return Err(format!(
+                "{live_tickets} live prepared handoff ticket(s) remain owned by operation {}",
+                fresh.operation_id
+            ));
+        }
+        let dest_observation = core_observe_vm(orchestrator, &fresh, &fresh.destination_node_id)
+            .await
+            .map_err(|e| format!("destination Core VM observation failed: {e}"))?;
+        let dest_version = crate::migration_core::validate_destination_core_observation(
+            &dest_observation,
+            &fresh.operation_id,
+            &fresh.destination_node_id,
+            &fresh.vm_id,
+            now_ms(),
+        )
+        .map_err(|e| format!("destination staging/tombstone observation rejected: {e}"))?;
+        let source_observation = core_observe_vm(orchestrator, &fresh, &fresh.source_node_id)
+            .await
+            .map_err(|e| format!("source Core VM observation failed: {e}"))?;
+        crate::migration_core::validate_source_core_observation(
+            &source_observation,
+            &fresh.operation_id,
+            &fresh.source_node_id,
+            &fresh.vm_id,
+            now_ms(),
+        )
+        .map_err(|e| format!("source Core VM observation rejected: {e}"))?;
+        core_ms_to_rfc3339(dest_version.observed_at_ms).map_err(|e| e.to_string())
+    }
+    .await;
+
+    match cleanup_result {
+        Ok(observed_at) => {
+            let final_phase = if cancel_requested {
+                "RolledBack"
+            } else {
+                terminal_phase
+            };
+            let transitioned = core_transition_phase(
+                pool,
+                &fresh.migration_id,
+                &fresh.phase,
+                final_phase,
+                Some(&reason),
+            )
+            .await
+            .unwrap_or(false);
+            if transitioned {
+                let _ = repo.clear_core_cleanup_pending(&fresh.migration_id).await;
+                if cancel_requested {
+                    if let Err(e) = repo
+                        .confirm_core_cancel_from_observation(&fresh.migration_id, &observed_at)
+                        .await
+                    {
+                        warn!(
+                            migration_id = %fresh.migration_id,
+                            error = %e,
+                            "failed to confirm Core cancellation from observation"
+                        );
+                    }
+                }
+            }
+            if cancel_requested {
+                refusal("MIGRATION_CANCELLED", reason)
+            } else if let Some(code) = reason
+                .split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+                .find(|token| token.starts_with("MIGRATION_") && token.len() > "MIGRATION_".len())
+            {
+                ChvError::Precondition {
+                    code: code.to_string(),
+                    reason,
+                }
+            } else {
+                ChvError::Precondition {
+                    code: "MIGRATION_FAILED".to_string(),
+                    reason,
+                }
+            }
+        }
+        Err(cleanup_error) => {
+            let error_message = format!(
+                "{reason}; pre-send cleanup failed: {cleanup_error}; parked NeedsAttention \
+                 with core_cleanup_pending without confirming cancellation"
+            );
+            let _ = repo
+                .mark_core_cleanup_pending(&fresh.migration_id, &cleanup_error)
+                .await;
+            let cancel_state = if cancel_requested {
+                "blocked"
+            } else {
+                "needs_attention"
+            };
+            let _ = core_park_needs_attention(
+                pool,
+                &fresh.migration_id,
+                &error_message,
+                Some(cancel_state),
+            )
+            .await;
+            ChvError::Precondition {
+                code: "MIGRATION_CLEANUP_PENDING".to_string(),
+                reason: error_message,
+            }
+        }
+    }
+}
+
+/// Validate, prepare, and verify the owner-scoped uniform persisted handoff
+/// epoch for a Core row. Any mismatch releases only this operation's tickets
+/// and fails closed.
+async fn core_prepare_handoff_tickets(
+    orchestrator: &Orchestrator,
+    row: &chv_controlplane_store::MigrationRecord,
+    validated: &crate::migration_core::ValidatedCoreMigrationRow,
+) -> Result<Vec<PreparedTicket>, ChvError> {
+    let pool = orchestrator.store_pool();
+    let dest_node = NodeId::new(&row.destination_node_id).map_err(|e| ChvError::Internal {
+        reason: format!("invalid Core destination node id: {e}"),
+    })?;
+    let mut volume_ids = Vec::with_capacity(validated.definition.storage.len());
+    for storage in &validated.definition.storage {
+        let volume_id = ResourceId::new(storage.storage_ref.clone()).map_err(|e| {
+            refusal(
+                "MIGRATION_PRECONDITION_FAILED",
+                format!(
+                    "persisted destination definition has invalid volume id {:?}: {e}",
+                    storage.storage_ref
+                ),
+            )
+        })?;
+        volume_ids.push(volume_id);
+    }
+    let repo = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone());
+    let leases = match repo
+        .prepare_handoff_batch(&volume_ids, &dest_node, &row.operation_id, now_ms())
+        .await
+    {
+        Ok(leases) => leases,
+        Err(chv_controlplane_store::VolumeLeaseError::Database(e)) => {
+            return Err(ChvError::BackendUnavailable {
+                backend: "controlplane-store".to_string(),
+                reason: format!("Core volume lease batch commit failed: {e}"),
+            })
+        }
+        Err(e) => {
+            return Err(refusal(
+                "MIGRATION_LEASE_CONFLICT",
+                format!("cannot commit Core E+1 for every volume: {e}"),
+            ))
+        }
+    };
+    let mut tickets = Vec::with_capacity(leases.len());
+    let mut invalid_reason = None;
+    for lease in leases {
+        if lease.handoff_epoch != Some(validated.handoff_epoch)
+            || lease.state != chv_controlplane_store::LeaseState::HandoffPrepared
+            || lease.handoff_operation_id.as_deref() != Some(row.operation_id.as_str())
+        {
+            invalid_reason = Some(format!(
+                "volume {} ticket does not match persisted Core epoch {} / owner {}",
+                lease.volume_id, validated.handoff_epoch, row.operation_id
+            ));
+            break;
+        }
+        tickets.push(PreparedTicket {
+            volume_id: lease.volume_id,
+            handoff_epoch: validated.handoff_epoch,
+        });
+    }
+    if let Some(reason) = invalid_reason {
+        let _ = repo
+            .release_prepared_handoffs(&row.operation_id, now_ms(), "Core handoff epoch mismatch")
+            .await;
+        return Err(refusal(
+            "MIGRATION_LEASE_CONFLICT",
+            format!("cannot commit one uniform persisted E+1 for every Core volume: {reason}"),
+        ));
+    }
+    Ok(tickets)
+}
+
+fn core_tickets_from_definition(
+    validated: &crate::migration_core::ValidatedCoreMigrationRow,
+) -> Result<Vec<PreparedTicket>, ChvError> {
+    validated
+        .definition
+        .storage
+        .iter()
+        .map(|storage| {
+            ResourceId::new(storage.storage_ref.clone())
+                .map(|volume_id| PreparedTicket {
+                    volume_id,
+                    handoff_epoch: validated.handoff_epoch,
+                })
+                .map_err(|e| {
+                    refusal(
+                        "MIGRATION_PRECONDITION_FAILED",
+                        format!(
+                            "persisted destination definition has invalid volume id {:?}: {e}",
+                            storage.storage_ref
+                        ),
+                    )
+                })
+        })
+        .collect()
+}
+
+async fn core_dispatch_destination(
+    orchestrator: &Orchestrator,
+    row: &chv_controlplane_store::MigrationRecord,
+    validated: &crate::migration_core::ValidatedCoreMigrationRow,
+) -> Result<control_plane_node_api::control_plane_node_api::AckResponse, ChvError> {
+    use control_plane_node_api::control_plane_node_api as proto;
+    let mut client = core_connect_node(orchestrator, &row.destination_node_id).await?;
+    let generation = validated.placement_generation.to_string();
+    client
+        .migrate_vm_core(
+            &row.destination_node_id,
+            &row.vm_id,
+            &generation,
+            &row.source_node_id,
+            &row.destination_node_id,
+            core_migrate_config(String::new()),
+            &row.operation_id,
+            Some("control-plane"),
+            &row.migration_id,
+            validated.placement_generation,
+            validated.handoff_epoch,
+            validated.destination_expected_vm_version,
+            proto::MigrationRole::Destination,
+            validated
+                .report
+                .destination_vm_definition_json
+                .as_bytes()
+                .to_vec(),
+        )
+        .await
+        .map_err(|error| {
+            refusal(
+                "MIGRATION_DEST_UNREACHABLE",
+                format!("destination Core migrate dispatch failed: {error}"),
+            )
+        })
+}
+
+async fn core_dispatch_source(
+    orchestrator: &Orchestrator,
+    row: &chv_controlplane_store::MigrationRecord,
+    validated: &crate::migration_core::ValidatedCoreMigrationRow,
+    receiver_url: &str,
+) -> Result<control_plane_node_api::control_plane_node_api::AckResponse, ChvError> {
+    use control_plane_node_api::control_plane_node_api as proto;
+    let mut client = core_connect_node(orchestrator, &row.source_node_id).await?;
+    let generation = validated.placement_generation.to_string();
+    client
+        .migrate_vm_core(
+            &row.source_node_id,
+            &row.vm_id,
+            &generation,
+            &row.source_node_id,
+            &row.destination_node_id,
+            core_migrate_config(receiver_url.to_string()),
+            &row.operation_id,
+            Some("control-plane"),
+            &row.migration_id,
+            validated.placement_generation,
+            validated.handoff_epoch,
+            validated.source_expected_vm_version,
+            proto::MigrationRole::Source,
+            Vec::new(),
+        )
+        .await
+}
+
+/// Poll a strict Core role observation until `predicate` holds. Fail-closed:
+/// any transport/validation error or terminal/refused observation returns
+/// immediately; only a valid AVAILABLE non-terminal observation keeps the
+/// wait alive until the bounded deadline.
+async fn core_wait_for_observation<F>(
+    orchestrator: &Orchestrator,
+    row: &chv_controlplane_store::MigrationRecord,
+    validated: &crate::migration_core::ValidatedCoreMigrationRow,
+    role: control_plane_node_api::control_plane_node_api::MigrationRole,
+    timeout: Duration,
+    what: &str,
+    predicate: F,
+) -> Result<crate::migration_core::ValidatedMigrationObservation, ChvError>
+where
+    F: Fn(&crate::migration_core::ValidatedMigrationObservation) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let observation = core_observe_role(orchestrator, row, validated, role).await?;
+        if predicate(&observation) {
+            return Ok(observation);
+        }
+        if core_observation_is_failure(&observation) {
+            return Err(refusal(
+                "MIGRATION_CUTOVER_UNKNOWN",
+                format!(
+                    "{what} observed failure/refusal: operation_state={:?} local_phase={:?} code={:?} reason={:?}",
+                    observation.operation_state,
+                    observation.local_phase,
+                    observation.operation_error_code,
+                    observation.operation_error_message
+                ),
+            ));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(refusal(
+                "MIGRATION_CUTOVER_UNKNOWN",
+                format!(
+                    "{what} was not proven within {} ms (operation_state={:?} local_phase={:?})",
+                    timeout.as_millis(),
+                    observation.operation_state,
+                    observation.local_phase
+                ),
+            ));
+        }
+        tokio::time::sleep(CORE_OBSERVATION_POLL).await;
+    }
+}
+
+async fn core_wait_for_receiver_ready(
+    orchestrator: &Orchestrator,
+    row: &chv_controlplane_store::MigrationRecord,
+    validated: &crate::migration_core::ValidatedCoreMigrationRow,
+    timeout: Duration,
+) -> Result<crate::migration_core::ValidatedMigrationObservation, ChvError> {
+    core_wait_for_observation(
+        orchestrator,
+        row,
+        validated,
+        control_plane_node_api::control_plane_node_api::MigrationRole::Destination,
+        timeout,
+        "destination receiver readiness",
+        core_observation_has_receiver_ready,
+    )
+    .await
+}
+
+async fn core_wait_for_cutover_proof(
+    orchestrator: &Orchestrator,
+    row: &chv_controlplane_store::MigrationRecord,
+    validated: &crate::migration_core::ValidatedCoreMigrationRow,
+    timeout: Duration,
+) -> Result<crate::migration_core::ValidatedMigrationObservation, ChvError> {
+    core_wait_for_observation(
+        orchestrator,
+        row,
+        validated,
+        control_plane_node_api::control_plane_node_api::MigrationRole::Source,
+        timeout,
+        "source cutover observation",
+        core_observation_has_cutover,
+    )
+    .await
+}
+
+async fn core_wait_for_activation_proof(
+    orchestrator: &Orchestrator,
+    row: &chv_controlplane_store::MigrationRecord,
+    validated: &crate::migration_core::ValidatedCoreMigrationRow,
+    timeout: Duration,
+) -> Result<crate::migration_core::ValidatedMigrationObservation, ChvError> {
+    core_wait_for_observation(
+        orchestrator,
+        row,
+        validated,
+        control_plane_node_api::control_plane_node_api::MigrationRole::Destination,
+        timeout,
+        "destination activation observation",
+        core_observation_has_activation,
+    )
+    .await
+}
+
+async fn core_activate_tickets(
+    orchestrator: &Orchestrator,
+    row: &chv_controlplane_store::MigrationRecord,
+    validated: &crate::migration_core::ValidatedCoreMigrationRow,
+) -> Result<(), ChvError> {
+    let pool = orchestrator.store_pool();
+    let dest_node = NodeId::new(&row.destination_node_id).map_err(|e| ChvError::Internal {
+        reason: format!("invalid Core destination node id: {e}"),
+    })?;
+    let repo = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone());
+    for ticket in core_tickets_from_definition(validated)? {
+        let lease = repo
+            .get(&ticket.volume_id)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!(
+                    "failed to read Core lease for volume {}: {e}",
+                    ticket.volume_id
+                ),
+            })?;
+        match lease {
+            Some(lease)
+                if matches!(
+                    lease.state,
+                    chv_controlplane_store::LeaseState::Held
+                        | chv_controlplane_store::LeaseState::HandoffActive
+                ) && lease.owner_node_id == dest_node
+                    && lease.epoch == validated.handoff_epoch =>
+            {
+                continue;
+            }
+            Some(lease)
+                if lease.state == chv_controlplane_store::LeaseState::HandoffPrepared
+                    && lease.handoff_operation_id.as_deref() == Some(row.operation_id.as_str())
+                    && lease.handoff_epoch == Some(validated.handoff_epoch) => {}
+            other => {
+                return Err(refusal(
+                    "MIGRATION_ACTIVATION_FAILED",
+                    format!(
+                        "Core handoff ticket for volume {} is not activatable at persisted epoch \
+                         {} (found {:?})",
+                        ticket.volume_id,
+                        validated.handoff_epoch,
+                        other.map(|lease| (lease.state, lease.epoch, lease.owner_node_id))
+                    ),
+                ));
+            }
+        }
+        repo.activate(
+            &ticket.volume_id,
+            &dest_node,
+            validated.handoff_epoch,
+            true,
+            now_ms(),
+        )
+        .await
+        .map_err(|e| {
+            refusal(
+                "MIGRATION_ACTIVATION_FAILED",
+                format!(
+                    "volume {} at persisted Core epoch {}: {e}",
+                    ticket.volume_id, validated.handoff_epoch
+                ),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Execute the explicit Core-managed shared-storage migration lane from the
+/// persisted Core row and its immutable fences. Idempotent across CP restart
+/// at any phase: the row is re-read, durable markers decide what remains, and
+/// the source send is never dispatched twice.
+pub(crate) async fn execute_core_migration(
+    orchestrator: &Orchestrator,
+    row: &chv_controlplane_store::MigrationRecord,
+    config: &crate::migration::MigrationConfig,
+) -> Result<(), ChvError> {
+    let pool = orchestrator.store_pool();
+    let validated = match crate::migration_core::validate_persisted_core_migration_row(row) {
+        Ok(validated) => validated,
+        Err(error) => {
+            let reason = format!(
+                "MIGRATION_PRECONDITION_FAILED: persisted Core migration fence validation failed: \
+                 {error}; parked NeedsAttention without cleanup or source resume"
+            );
+            let _ = core_park_needs_attention(
+                pool,
+                &row.migration_id,
+                &reason,
+                Some("needs_attention"),
+            )
+            .await;
+            return Err(ChvError::Precondition {
+                code: match error {
+                    ChvError::Precondition { code, .. } => code,
+                    _ => "MIGRATION_PRECONDITION_FAILED".to_string(),
+                },
+                reason,
+            });
+        }
+    };
+    let cidr = match orchestrator.migration_network_cidr() {
+        Some(cidr) => cidr,
+        None => {
+            return Err(core_abort_pre_send(
+                orchestrator,
+                row,
+                &validated,
+                refusal(
+                    "MIGRATION_NETWORK_UNISOLATED",
+                    "control plane has no [migration] network_cidr; Core migration is refused",
+                )
+                .to_string(),
+                "Failed",
+                false,
+            )
+            .await)
+        }
+    };
+    let dest_address = match migration_address(pool, &row.destination_node_id, cidr, now_ms()).await
+    {
+        Ok(address) => address,
+        Err(error) => {
+            return Err(core_abort_pre_send(
+                orchestrator,
+                row,
+                &validated,
+                error.to_string(),
+                "Failed",
+                false,
+            )
+            .await)
+        }
+    };
+    let plan = SharedPlan {
+        volumes: validated
+            .definition
+            .storage
+            .iter()
+            .filter_map(|storage| ResourceId::new(storage.storage_ref.clone()).ok())
+            .map(|volume_id| PlannedVolume { volume_id })
+            .collect(),
+        dest_address,
+        generation: validated.placement_generation.to_string(),
+    };
+    let receiver_ready_timeout = core_wait_timeout(config, CORE_RECEIVER_READY_TIMEOUT);
+    let cutover_timeout = core_wait_timeout(config, CORE_CUTOVER_TIMEOUT);
+    let activation_timeout = core_wait_timeout(config, CORE_ACTIVATION_PROOF_TIMEOUT);
+    let repo = chv_controlplane_store::MigrationRepository::new(pool.clone());
+    let mut row = core_refresh_row(orchestrator, &row.migration_id).await?;
+
+    loop {
+        match row.phase.as_str() {
+            "Completed" => return Ok(()),
+            "Failed" | "RolledBack" | "NeedsAttention" => {
+                return Err(core_row_terminal_error(&row));
+            }
+            "Pending" | "PreflightPassed" => {
+                let cancel = row.cancel_requested_at.is_some()
+                    || matches!(row.core_cancel_state.as_str(), "requested" | "blocked");
+                if cancel {
+                    let error = core_abort_pre_send(
+                        orchestrator,
+                        &row,
+                        &validated,
+                        format!(
+                            "Core migration {} cancelled before prepare",
+                            row.migration_id
+                        ),
+                        "RolledBack",
+                        true,
+                    )
+                    .await;
+                    return Err(error);
+                }
+                let _tickets =
+                    match core_prepare_handoff_tickets(orchestrator, &row, &validated).await {
+                        Ok(tickets) => tickets,
+                        Err(error) => {
+                            return Err(core_abort_pre_send(
+                                orchestrator,
+                                &row,
+                                &validated,
+                                error.to_string(),
+                                "Failed",
+                                false,
+                            )
+                            .await)
+                        }
+                    };
+                if row.phase == "Pending" {
+                    let _ = core_transition_phase(
+                        pool,
+                        &row.migration_id,
+                        "Pending",
+                        "PreflightPassed",
+                        None,
+                    )
+                    .await;
+                }
+                let transitioned = core_transition_phase(
+                    pool,
+                    &row.migration_id,
+                    "PreflightPassed",
+                    "Prepared",
+                    None,
+                )
+                .await?;
+                if !transitioned {
+                    row = core_refresh_row(orchestrator, &row.migration_id).await?;
+                    continue;
+                }
+                row = core_refresh_row(orchestrator, &row.migration_id).await?;
+            }
+            "Prepared" => {
+                let receiver_ready = row.destination_receiver_ready_at.is_some();
+                if !receiver_ready {
+                    let cancel = row.cancel_requested_at.is_some()
+                        || matches!(row.core_cancel_state.as_str(), "requested" | "blocked");
+                    if cancel {
+                        return Err(core_abort_pre_send(
+                            orchestrator,
+                            &row,
+                            &validated,
+                            format!(
+                                "Core migration {} cancelled before receiver ready",
+                                row.migration_id
+                            ),
+                            "RolledBack",
+                            true,
+                        )
+                        .await);
+                    }
+                    // Guarantee replay owns the persisted uniform tickets before destination dispatch.
+                    if let Err(error) =
+                        core_prepare_handoff_tickets(orchestrator, &row, &validated).await
+                    {
+                        return Err(core_abort_pre_send(
+                            orchestrator,
+                            &row,
+                            &validated,
+                            error.to_string(),
+                            "Failed",
+                            false,
+                        )
+                        .await);
+                    }
+                    let mut dispatch_error = None;
+                    match core_dispatch_destination(orchestrator, &row, &validated).await {
+                        Ok(ack) => {
+                            if let Some(meta) = ack.result.as_ref() {
+                                if meta
+                                    .status
+                                    .eq_ignore_ascii_case(chv_common::ACK_STATUS_FAILED)
+                                {
+                                    let error = refusal(
+                                        meta.error_code
+                                            .split_whitespace()
+                                            .next()
+                                            .filter(|code| code.starts_with("MIGRATION_"))
+                                            .unwrap_or("MIGRATION_DEST_UNREACHABLE"),
+                                        format!(
+                                            "destination Core migrate refused: {} {}",
+                                            meta.error_code, meta.human_summary
+                                        ),
+                                    );
+                                    return Err(core_abort_pre_send(
+                                        orchestrator,
+                                        &row,
+                                        &validated,
+                                        error.to_string(),
+                                        "Failed",
+                                        false,
+                                    )
+                                    .await);
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            // An UNAVAILABLE/timeout ack does not prove the
+                            // destination failed: the operation may be
+                            // journaled and still becoming ready. Observe
+                            // durable role state before any pre-send cleanup;
+                            // any refusal/timeout still checks the durable
+                            // boundary in abort_pre_send and fails closed.
+                            dispatch_error = Some(error);
+                        }
+                    }
+                    let observation = match core_wait_for_receiver_ready(
+                        orchestrator,
+                        &row,
+                        &validated,
+                        receiver_ready_timeout,
+                    )
+                    .await
+                    {
+                        Ok(observation) => observation,
+                        Err(error) => {
+                            let reason = match dispatch_error {
+                                Some(dispatch_error) => {
+                                    format!("{dispatch_error}; {error}")
+                                }
+                                None => error.to_string(),
+                            };
+                            return Err(core_abort_pre_send(
+                                orchestrator,
+                                &row,
+                                &validated,
+                                reason,
+                                "Failed",
+                                false,
+                            )
+                            .await);
+                        }
+                    };
+                    if observation.observation.receiver_ready_at.is_empty() {
+                        return Err(core_abort_pre_send(
+                            orchestrator,
+                            &row,
+                            &validated,
+                            "destination receiver-ready observation omitted marker".to_string(),
+                            "Failed",
+                            false,
+                        )
+                        .await);
+                    }
+                    let marked = repo
+                        .mark_core_destination_receiver_ready(&row.migration_id)
+                        .await
+                        .map_err(|e| ChvError::Internal {
+                            reason: format!(
+                                "failed to persist Core destination receiver-ready proof: {e}"
+                            ),
+                        })?;
+                    if !marked {
+                        row = core_refresh_row(orchestrator, &row.migration_id).await?;
+                        if row.destination_receiver_ready_at.is_none() {
+                            return Err(core_abort_pre_send(
+                                orchestrator,
+                                &row,
+                                &validated,
+                                "failed to durably record Core destination receiver-ready proof"
+                                    .to_string(),
+                                "Failed",
+                                false,
+                            )
+                            .await);
+                        }
+                    } else {
+                        row = core_refresh_row(orchestrator, &row.migration_id).await?;
+                    }
+                }
+                // Recover the receiver URL. The ack from the original dispatch
+                // may be gone after restart, so an idempotent destination
+                // dispatch replay recovers the durable URL once receiver-ready.
+                let mut receiver_url = String::new();
+                if row.destination_receiver_ready_at.is_some() {
+                    let replay = core_dispatch_destination(orchestrator, &row, &validated).await;
+                    match replay {
+                        Ok(ack) => {
+                            if let Some(meta) = ack.result.as_ref() {
+                                if meta
+                                    .status
+                                    .eq_ignore_ascii_case(chv_common::ACK_STATUS_FAILED)
+                                {
+                                    return Err(core_park_post_send_failure(
+                                        pool,
+                                        &row.migration_id,
+                                        format!(
+                                            "destination receiver replay refused after receiver-ready: {} {}",
+                                            meta.error_code, meta.human_summary
+                                        ),
+                                    )
+                                    .await);
+                                }
+                                receiver_url = meta.receiver_url.clone();
+                            }
+                        }
+                        Err(error) => {
+                            return Err(core_park_post_send_failure(
+                                pool,
+                                &row.migration_id,
+                                format!(
+                                    "destination receiver URL replay failed after durable \
+                                     receiver-ready: {error}"
+                                ),
+                            )
+                            .await)
+                        }
+                    }
+                }
+                if receiver_url.is_empty() {
+                    return Err(core_park_post_send_failure(
+                        pool,
+                        &row.migration_id,
+                        "MIGRATION_DEST_UNREACHABLE: destination replay carried no receiver_url",
+                    )
+                    .await);
+                }
+                if let Err(error) = validate_receiver_url(&plan, &receiver_url) {
+                    return Err(core_park_post_send_failure(
+                        pool,
+                        &row.migration_id,
+                        format!("destination receiver_url failed validation: {error}"),
+                    )
+                    .await);
+                }
+                let transitioned = core_transition_phase(
+                    pool,
+                    &row.migration_id,
+                    "Prepared",
+                    "Transferring",
+                    None,
+                )
+                .await?;
+                if !transitioned {
+                    row = core_refresh_row(orchestrator, &row.migration_id).await?;
+                    continue;
+                }
+                row = core_refresh_row(orchestrator, &row.migration_id).await?;
+            }
+            "Transferring" => {
+                if row.send_invoked_at.is_some() {
+                    if row.cancel_requested_at.is_some()
+                        || matches!(row.core_cancel_state.as_str(), "requested" | "blocked")
+                    {
+                        return Err(core_park_post_send_failure(
+                            pool,
+                            &row.migration_id,
+                            "MIGRATION_CUTOVER_UNKNOWN: Core migration cancel requested after \
+                             durable send-invoked marker; no cleanup or rollback is permitted",
+                        )
+                        .await);
+                    }
+                    // Post-send restart: never dispatch source a second time.
+                    // Poll strict source observation for durable cutover proof.
+                    if row.destination_receiver_ready_at.is_none() {
+                        return Err(core_park_post_send_failure(
+                            pool,
+                            &row.migration_id,
+                            "MIGRATION_CUTOVER_UNKNOWN: send marker set without receiver-ready proof",
+                        )
+                        .await);
+                    }
+                    match core_wait_for_cutover_proof(
+                        orchestrator,
+                        &row,
+                        &validated,
+                        cutover_timeout,
+                    )
+                    .await
+                    {
+                        Ok(_) => {}
+                        Err(error) => {
+                            return Err(core_park_post_send_failure(
+                                pool,
+                                &row.migration_id,
+                                error.to_string(),
+                            )
+                            .await)
+                        }
+                    }
+                    let recorded =
+                        repo.record_core_cutover(&row.migration_id)
+                            .await
+                            .map_err(|e| ChvError::Internal {
+                                reason: format!("failed to record Core cutover proof: {e}"),
+                            })?;
+                    if !recorded {
+                        row = core_refresh_row(orchestrator, &row.migration_id).await?;
+                        if !matches!(row.phase.as_str(), "Cutover" | "Activating" | "Completed") {
+                            return Err(core_park_post_send_failure(
+                                pool,
+                                &row.migration_id,
+                                "failed to persist Core cutover proof",
+                            )
+                            .await);
+                        }
+                    }
+                    if row.phase == "Transferring" {
+                        let transitioned = core_transition_phase(
+                            pool,
+                            &row.migration_id,
+                            "Transferring",
+                            "Cutover",
+                            None,
+                        )
+                        .await?;
+                        if !transitioned {
+                            row = core_refresh_row(orchestrator, &row.migration_id).await?;
+                            continue;
+                        }
+                    }
+                    row = core_refresh_row(orchestrator, &row.migration_id).await?;
+                    continue;
+                }
+                if row.destination_receiver_ready_at.is_none() {
+                    // Should not happen (Prepared records receiver-ready first);
+                    // fail closed rather than dispatching the source without proof.
+                    return Err(core_abort_pre_send(
+                        orchestrator,
+                        &row,
+                        &validated,
+                        "Core Transferring reached without durable destination receiver-ready proof"
+                            .to_string(),
+                        "Failed",
+                        false,
+                    )
+                    .await);
+                }
+                let cancel = row.cancel_requested_at.is_some()
+                    || matches!(row.core_cancel_state.as_str(), "requested" | "blocked");
+                if cancel {
+                    // Receiver is durably ready: pre-send cleanup/staging
+                    // tombstone is forbidden; cancel cannot be confirmed from
+                    // ack and must park NeedsAttention.
+                    let reason = format!(
+                        "MIGRATION_CUTOVER_UNKNOWN: Core migration {} cancel requested after \
+                         durable destination receiver-ready; no cleanup or rollback is permitted",
+                        row.migration_id
+                    );
+                    let _ = repo
+                        .mark_core_cancel_needs_attention(&row.migration_id)
+                        .await;
+                    return Err(core_park_post_send_failure(pool, &row.migration_id, reason).await);
+                }
+                // Recover receiver URL from durable destination record via idempotent replay.
+                let receiver_url =
+                    match core_dispatch_destination(orchestrator, &row, &validated).await {
+                        Ok(ack) => ack
+                            .result
+                            .as_ref()
+                            .map(|meta| meta.receiver_url.clone())
+                            .unwrap_or_default(),
+                        Err(error) => {
+                            return Err(core_park_post_send_failure(
+                                pool,
+                                &row.migration_id,
+                                format!(
+                                "destination receiver URL replay failed before source send: {error}"
+                            ),
+                            )
+                            .await)
+                        }
+                    };
+                if let Err(error) = validate_receiver_url(&plan, &receiver_url) {
+                    return Err(core_park_post_send_failure(
+                        pool,
+                        &row.migration_id,
+                        format!("destination receiver_url failed validation: {error}"),
+                    )
+                    .await);
+                }
+                // Point of no return: durable send marker before source RPC.
+                match repo.mark_core_send_invoked(&row.migration_id).await {
+                    Ok(chv_controlplane_store::SendInvocation::Marked) => {}
+                    Ok(chv_controlplane_store::SendInvocation::AlreadyMarked) => {
+                        return Err(core_park_post_send_failure(
+                            pool,
+                            &row.migration_id,
+                            "MIGRATION_CUTOVER_UNKNOWN: send-invoked marker was already set; \
+                             refusing a second source dispatch",
+                        )
+                        .await);
+                    }
+                    Ok(chv_controlplane_store::SendInvocation::TerminalOrMissing) => {
+                        return Err(core_park_post_send_failure(
+                            pool,
+                            &row.migration_id,
+                            "Core migration row ended before source dispatch; refusing to send",
+                        )
+                        .await);
+                    }
+                    Err(error) => {
+                        return Err(core_park_post_send_failure(
+                            pool,
+                            &row.migration_id,
+                            format!("failed to persist Core send-invoked marker: {error}"),
+                        )
+                        .await);
+                    }
+                }
+                row = core_refresh_row(orchestrator, &row.migration_id).await?;
+                let source_result =
+                    core_dispatch_source(orchestrator, &row, &validated, &receiver_url).await;
+                match source_result {
+                    Ok(ack) => {
+                        if let Some(meta) = ack.result.as_ref() {
+                            if meta
+                                .status
+                                .eq_ignore_ascii_case(chv_common::ACK_STATUS_FAILED)
+                            {
+                                return Err(core_park_post_send_failure(
+                                    pool,
+                                    &row.migration_id,
+                                    format!(
+                                        "MIGRATION_CUTOVER_UNKNOWN: source Core send failed after \
+                                         send-invoked marker: {} {}",
+                                        meta.error_code, meta.human_summary
+                                    ),
+                                )
+                                .await);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        return Err(core_park_post_send_failure(
+                            pool,
+                            &row.migration_id,
+                            format!(
+                                "MIGRATION_CUTOVER_UNKNOWN: source Core send dispatch unknown/failed \
+                                 after send-invoked marker: {error}"
+                            ),
+                        )
+                        .await);
+                    }
+                }
+                match core_wait_for_cutover_proof(orchestrator, &row, &validated, cutover_timeout)
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(error) => {
+                        return Err(core_park_post_send_failure(
+                            pool,
+                            &row.migration_id,
+                            error.to_string(),
+                        )
+                        .await)
+                    }
+                }
+                let recorded = repo
+                    .record_core_cutover(&row.migration_id)
+                    .await
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!("failed to record Core cutover proof: {e}"),
+                    })?;
+                if !recorded {
+                    row = core_refresh_row(orchestrator, &row.migration_id).await?;
+                    if !matches!(row.phase.as_str(), "Cutover" | "Activating" | "Completed") {
+                        return Err(core_park_post_send_failure(
+                            pool,
+                            &row.migration_id,
+                            "failed to persist Core cutover proof after source dispatch",
+                        )
+                        .await);
+                    }
+                }
+                let transitioned =
+                    core_transition_phase(pool, &row.migration_id, "Transferring", "Cutover", None)
+                        .await?;
+                if !transitioned {
+                    row = core_refresh_row(orchestrator, &row.migration_id).await?;
+                    if !matches!(row.phase.as_str(), "Cutover" | "Activating" | "Completed") {
+                        return Err(core_park_post_send_failure(
+                            pool,
+                            &row.migration_id,
+                            "Core migration left Transferring before Cutover could be recorded",
+                        )
+                        .await);
+                    }
+                    continue;
+                }
+                row = core_refresh_row(orchestrator, &row.migration_id).await?;
+            }
+            "Cutover" => {
+                if row.cancel_requested_at.is_some()
+                    || matches!(row.core_cancel_state.as_str(), "requested" | "blocked")
+                {
+                    return Err(core_park_post_send_failure(
+                        pool,
+                        &row.migration_id,
+                        "MIGRATION_CUTOVER_UNKNOWN: Core migration cancel requested after \
+                         durable cutover admission; no cleanup or rollback is permitted",
+                    )
+                    .await);
+                }
+                if row.cutover_at.is_none() {
+                    let observation = match core_wait_for_cutover_proof(
+                        orchestrator,
+                        &row,
+                        &validated,
+                        cutover_timeout,
+                    )
+                    .await
+                    {
+                        Ok(observation) => observation,
+                        Err(error) => {
+                            return Err(core_park_post_send_failure(
+                                pool,
+                                &row.migration_id,
+                                error.to_string(),
+                            )
+                            .await)
+                        }
+                    };
+                    let _ = observation;
+                    let recorded =
+                        repo.record_core_cutover(&row.migration_id)
+                            .await
+                            .map_err(|e| ChvError::Internal {
+                                reason: format!("failed to record Core cutover proof: {e}"),
+                            })?;
+                    if !recorded {
+                        row = core_refresh_row(orchestrator, &row.migration_id).await?;
+                        if row.cutover_at.is_none() {
+                            return Err(core_park_post_send_failure(
+                                pool,
+                                &row.migration_id,
+                                "failed to record Core cutover marker",
+                            )
+                            .await);
+                        }
+                    } else {
+                        row = core_refresh_row(orchestrator, &row.migration_id).await?;
+                    }
+                }
+                let transitioned =
+                    core_transition_cutover_to_activating(pool, &row, &validated).await?;
+                if !transitioned {
+                    row = core_refresh_row(orchestrator, &row.migration_id).await?;
+                    if !matches!(row.phase.as_str(), "Activating" | "Completed") {
+                        return Err(core_park_post_send_failure(
+                            pool,
+                            &row.migration_id,
+                            "MIGRATION_CUTOVER_UNKNOWN: Core migration left Cutover before guarded \
+                             Activating transition; no volume was activated",
+                        )
+                        .await);
+                    }
+                    continue;
+                }
+                row = core_refresh_row(orchestrator, &row.migration_id).await?;
+            }
+            "Activating" => {
+                if row.cancel_requested_at.is_some()
+                    || matches!(row.core_cancel_state.as_str(), "requested" | "blocked")
+                {
+                    return Err(core_park_post_send_failure(
+                        pool,
+                        &row.migration_id,
+                        "MIGRATION_CUTOVER_UNKNOWN: Core migration cancel requested after \
+                         guarded Cutover->Activating transition; no cleanup or rollback is \
+                         permitted",
+                    )
+                    .await);
+                }
+                if row.send_invoked_at.is_none()
+                    || row.destination_receiver_ready_at.is_none()
+                    || row.cutover_at.is_none()
+                {
+                    return Err(core_park_post_send_failure(
+                        pool,
+                        &row.migration_id,
+                        "Core Activating entered without durable send/receiver/cutover proof",
+                    )
+                    .await);
+                }
+                if let Err(error) = core_activate_tickets(orchestrator, &row, &validated).await {
+                    return Err(core_park_post_send_failure(
+                        pool,
+                        &row.migration_id,
+                        error.to_string(),
+                    )
+                    .await);
+                }
+                if row.destination_activation_observed_at.is_none() {
+                    match core_wait_for_activation_proof(
+                        orchestrator,
+                        &row,
+                        &validated,
+                        activation_timeout,
+                    )
+                    .await
+                    {
+                        Ok(_) => {}
+                        Err(error) => {
+                            return Err(core_park_post_send_failure(
+                                pool,
+                                &row.migration_id,
+                                error.to_string(),
+                            )
+                            .await)
+                        }
+                    }
+                    let marked = repo
+                        .mark_core_destination_activation_observed(&row.migration_id)
+                        .await
+                        .map_err(|e| ChvError::Internal {
+                            reason: format!(
+                                "failed to record Core destination activation proof: {e}"
+                            ),
+                        })?;
+                    if !marked {
+                        row = core_refresh_row(orchestrator, &row.migration_id).await?;
+                        if row.destination_activation_observed_at.is_none() {
+                            return Err(core_park_post_send_failure(
+                                pool,
+                                &row.migration_id,
+                                "failed to persist Core destination activation proof",
+                            )
+                            .await);
+                        }
+                    } else {
+                        row = core_refresh_row(orchestrator, &row.migration_id).await?;
+                    }
+                }
+                if row.destination_promoted_at.is_none() {
+                    let dest_node =
+                        NodeId::new(&row.destination_node_id).map_err(|e| ChvError::Internal {
+                            reason: format!("invalid Core destination node id: {e}"),
+                        })?;
+                    let tickets = core_tickets_from_definition(&validated).map_err(|e| {
+                        ChvError::Precondition {
+                            code: "MIGRATION_ACTIVATION_FAILED".to_string(),
+                            reason: e.to_string(),
+                        }
+                    })?;
+                    if let Err(error) =
+                        wait_for_destination_promotion(pool, &dest_node, &tickets).await
+                    {
+                        return Err(core_park_post_send_failure(
+                            pool,
+                            &row.migration_id,
+                            error.to_string(),
+                        )
+                        .await);
+                    }
+                    let marked = repo
+                        .mark_core_destination_promoted(&row.migration_id)
+                        .await
+                        .map_err(|e| ChvError::Internal {
+                            reason: format!("failed to record Core destination promotion: {e}"),
+                        })?;
+                    if !marked {
+                        row = core_refresh_row(orchestrator, &row.migration_id).await?;
+                        if row.destination_promoted_at.is_none() {
+                            return Err(core_park_post_send_failure(
+                                pool,
+                                &row.migration_id,
+                                "failed to persist Core destination promotion proof",
+                            )
+                            .await);
+                        }
+                    } else {
+                        row = core_refresh_row(orchestrator, &row.migration_id).await?;
+                    }
+                }
+                let mut state = MigrationState {
+                    migration_id: row.migration_id.clone(),
+                    operation_id: row.operation_id.clone(),
+                    vm_id: row.vm_id.clone(),
+                    source_node_id: row.source_node_id.clone(),
+                    dest_node_id: row.destination_node_id.clone(),
+                    phase: crate::migration::MigrationPhase::Activating,
+                    config: config.clone(),
+                    bytes_transferred: 0,
+                    total_bytes: 0,
+                    convergence_round: 0,
+                    dirty_blocks_remaining: 0,
+                    expected_placement_generation: validated.placement_generation,
+                };
+                match complete_migration_atomically(pool, &mut state).await {
+                    Ok(()) => {
+                        notify_overlay_after_migration(
+                            pool,
+                            orchestrator.node_clients(),
+                            orchestrator.agent_transport_config(),
+                            &state,
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        return Err(core_park_post_send_failure(
+                            pool,
+                            &row.migration_id,
+                            format!("Core placement completion refused/failed: {error}"),
+                        )
+                        .await);
+                    }
+                }
+            }
+            other => {
+                let reason = format!(
+                    "MIGRATION_PRECONDITION_FAILED: Core migration {} has unsupported phase {other:?}",
+                    row.migration_id
+                );
+                let _ = core_park_needs_attention(
+                    pool,
+                    &row.migration_id,
+                    &reason,
+                    Some("needs_attention"),
+                )
+                .await;
+                return Err(ChvError::Precondition {
+                    code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                    reason,
+                });
+            }
+        }
+    }
+}
+
 /// Outcome of a post-cutover forward-recovery attempt.
 pub(crate) enum ForwardRecovery {
     /// Activation, promotion, and the atomic completion all succeeded.
@@ -2148,8 +3904,9 @@ pub(crate) async fn release_orphaned_handoff_tickets(
               AND NOT EXISTS (
                     SELECT 1 FROM migrations m
                      WHERE m.operation_id = l.handoff_operation_id
-                       AND m.phase NOT IN
-                           ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
+                       AND (m.phase NOT IN
+                                ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
+                            OR COALESCE(m.migration_lane, 'legacy') != 'legacy')
               )"#,
     )
     .fetch_all(pool)
@@ -4063,5 +5820,1446 @@ mod tests {
             MigrationRetryDisposition::InFlight,
             "recovery or the reaper owns a non-terminal pre-send row"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // P7-5: Core-lane executor / orchestrator tests
+    // ---------------------------------------------------------------------
+
+    use control_plane_node_api::control_plane_node_api as proto;
+    use std::sync::{Arc, Mutex};
+    use tokio_stream::wrappers::UnixListenerStream;
+
+    #[derive(Clone)]
+    struct FakeCoreMigrationObservation {
+        local_phase: String,
+        active: bool,
+        terminal: bool,
+        send_invoked_at: String,
+        receiver_ready_at: String,
+        receive_started_at: String,
+        receive_completed_at: String,
+        cutover_observed_at: String,
+        activation_observed_at: String,
+        activated_at: String,
+        refusal_code: String,
+        refusal_reason: String,
+        operation_state: i32,
+        operation_error_code: String,
+        operation_error_message: String,
+    }
+
+    impl FakeCoreMigrationObservation {
+        fn source_default() -> Self {
+            Self {
+                local_phase: "transferring".to_string(),
+                active: true,
+                terminal: false,
+                send_invoked_at: "2026-12-25T00:00:02Z".to_string(),
+                receiver_ready_at: String::new(),
+                receive_started_at: String::new(),
+                receive_completed_at: String::new(),
+                cutover_observed_at: "2026-12-25T00:00:03Z".to_string(),
+                activation_observed_at: String::new(),
+                activated_at: String::new(),
+                refusal_code: String::new(),
+                refusal_reason: String::new(),
+                operation_state: proto::CoreOperationState::Succeeded as i32,
+                operation_error_code: String::new(),
+                operation_error_message: String::new(),
+            }
+        }
+
+        fn destination_default() -> Self {
+            Self {
+                local_phase: "prepared".to_string(),
+                active: true,
+                terminal: false,
+                send_invoked_at: String::new(),
+                receiver_ready_at: "2026-12-25T00:00:01Z".to_string(),
+                receive_started_at: "2026-12-25T00:00:02Z".to_string(),
+                receive_completed_at: "2026-12-25T00:00:03Z".to_string(),
+                cutover_observed_at: "2026-12-25T00:00:03Z".to_string(),
+                activation_observed_at: "2026-12-25T00:00:04Z".to_string(),
+                activated_at: "2026-12-25T00:00:04Z".to_string(),
+                refusal_code: String::new(),
+                refusal_reason: String::new(),
+                operation_state: proto::CoreOperationState::Succeeded as i32,
+                operation_error_code: String::new(),
+                operation_error_message: String::new(),
+            }
+        }
+    }
+
+    struct FakeMigrateOutcome {
+        failed: bool,
+        failure_code: String,
+        failure_summary: String,
+        grpc_error: bool,
+    }
+
+    struct FakeCoreExecState {
+        node_id: String,
+        peer_node_id: String,
+        placement_generation: u64,
+        handoff_epoch: u64,
+        observed_at_ms: i64,
+        observe_status: i32,
+        observe_version: u64,
+        observe_power: String,
+        receiver_url: String,
+        migrate_outcome: Mutex<FakeMigrateOutcome>,
+        cancel_cancelled: bool,
+        cancel_outcome: String,
+        cancel_grpc_error: bool,
+        observation: Mutex<FakeCoreMigrationObservation>,
+        migrate_requests: Mutex<Vec<proto::MigrateVmRequest>>,
+        cancel_requests: Mutex<Vec<proto::CancelMigrationRequest>>,
+        observe_requests: Mutex<Vec<proto::ObserveVmCoreStateRequest>>,
+        status_requests: Mutex<Vec<proto::GetOperationStatusRequest>>,
+        resume_requests: Mutex<Vec<proto::ResumeVmRequest>>,
+    }
+
+    impl FakeCoreExecState {
+        fn source(observed_at_ms: i64) -> Arc<Self> {
+            Arc::new(Self {
+                node_id: "node-a".to_string(),
+                peer_node_id: "node-b".to_string(),
+                placement_generation: 7,
+                handoff_epoch: 8,
+                observed_at_ms,
+                observe_status: proto::ObserveVmCoreStateStatus::Found as i32,
+                observe_version: 11,
+                observe_power: "running".to_string(),
+                receiver_url: String::new(),
+                migrate_outcome: Mutex::new(FakeMigrateOutcome {
+                    failed: false,
+                    failure_code: String::new(),
+                    failure_summary: String::new(),
+                    grpc_error: false,
+                }),
+                cancel_cancelled: true,
+                cancel_outcome: "cancelled".to_string(),
+                cancel_grpc_error: false,
+                observation: Mutex::new(FakeCoreMigrationObservation::source_default()),
+                migrate_requests: Mutex::new(Vec::new()),
+                cancel_requests: Mutex::new(Vec::new()),
+                observe_requests: Mutex::new(Vec::new()),
+                status_requests: Mutex::new(Vec::new()),
+                resume_requests: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn destination(observed_at_ms: i64) -> Arc<Self> {
+            Arc::new(Self {
+                node_id: "node-b".to_string(),
+                peer_node_id: "node-a".to_string(),
+                placement_generation: 7,
+                handoff_epoch: 8,
+                observed_at_ms,
+                observe_status: proto::ObserveVmCoreStateStatus::Absent as i32,
+                observe_version: 0,
+                observe_power: String::new(),
+                receiver_url: "tcp://10.44.0.12:49152".to_string(),
+                migrate_outcome: Mutex::new(FakeMigrateOutcome {
+                    failed: false,
+                    failure_code: String::new(),
+                    failure_summary: String::new(),
+                    grpc_error: false,
+                }),
+                cancel_cancelled: true,
+                cancel_outcome: "cancelled".to_string(),
+                cancel_grpc_error: false,
+                observation: Mutex::new(FakeCoreMigrationObservation::destination_default()),
+                migrate_requests: Mutex::new(Vec::new()),
+                cancel_requests: Mutex::new(Vec::new()),
+                observe_requests: Mutex::new(Vec::new()),
+                status_requests: Mutex::new(Vec::new()),
+                resume_requests: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn set_migrate_failure(&self, code: &str, summary: &str) {
+            let mut outcome = self
+                .migrate_outcome
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            outcome.failed = true;
+            outcome.failure_code = code.to_string();
+            outcome.failure_summary = summary.to_string();
+        }
+
+        fn set_migrate_grpc_error(&self) {
+            self.migrate_outcome
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .grpc_error = true;
+        }
+
+        fn set_observation(&self, observation: FakeCoreMigrationObservation) {
+            *self.observation.lock().unwrap_or_else(|e| e.into_inner()) = observation;
+        }
+
+        fn migrate_requests(&self) -> Vec<proto::MigrateVmRequest> {
+            self.migrate_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+
+        fn cancel_requests(&self) -> Vec<proto::CancelMigrationRequest> {
+            self.cancel_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+
+        fn observe_requests(&self) -> Vec<proto::ObserveVmCoreStateRequest> {
+            self.observe_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+
+        fn status_requests(&self) -> Vec<proto::GetOperationStatusRequest> {
+            self.status_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+
+        fn resume_requests(&self) -> Vec<proto::ResumeVmRequest> {
+            self.resume_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+    }
+
+    struct FakeCoreExecAgent {
+        state: Arc<FakeCoreExecState>,
+    }
+
+    #[tonic::async_trait]
+    impl proto::migration_control_service_server::MigrationControlService for FakeCoreExecAgent {
+        async fn cancel_migration(
+            &self,
+            req: tonic::Request<proto::CancelMigrationRequest>,
+        ) -> Result<tonic::Response<proto::CancelMigrationResponse>, tonic::Status> {
+            let inner = req.into_inner();
+            self.state
+                .cancel_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(inner);
+            if self.state.cancel_grpc_error {
+                return Err(tonic::Status::unavailable(
+                    "fake Core cancel transport unavailable",
+                ));
+            }
+            Ok(tonic::Response::new(proto::CancelMigrationResponse {
+                cancelled: self.state.cancel_cancelled,
+                outcome: self.state.cancel_outcome.clone(),
+            }))
+        }
+    }
+
+    macro_rules! mock_core_exec_agent_impl {
+        ($($stub:ident($request:ty)),* $(,)?) => {
+            #[tonic::async_trait]
+            impl proto::lifecycle_service_server::LifecycleService for FakeCoreExecAgent {
+                async fn snapshot_volume(
+                    &self,
+                    _request: tonic::Request<proto::SnapshotVolumeRequest>,
+                ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                    Err(tonic::Status::unimplemented("not exercised by this test"))
+                }
+
+                async fn restore_volume(
+                    &self,
+                    _request: tonic::Request<proto::RestoreVolumeRequest>,
+                ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                    Err(tonic::Status::unimplemented("not exercised by this test"))
+                }
+
+                async fn clone_volume(
+                    &self,
+                    _request: tonic::Request<proto::CloneVolumeRequest>,
+                ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                    Err(tonic::Status::unimplemented("not exercised by this test"))
+                }
+
+                async fn ping_vmm(
+                    &self,
+                    _request: tonic::Request<proto::PingVmmRequest>,
+                ) -> Result<tonic::Response<proto::PingVmmResponse>, tonic::Status> {
+                    Err(tonic::Status::unimplemented("not exercised by this test"))
+                }
+
+                async fn migrate_vm(
+                    &self,
+                    request: tonic::Request<proto::MigrateVmRequest>,
+                ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                    let inner = request.into_inner();
+                    self.state
+                        .migrate_requests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(inner.clone());
+                    let outcome = self
+                        .state
+                        .migrate_outcome
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if outcome.grpc_error {
+                        return Err(tonic::Status::unavailable(
+                            "fake Core migrate transport unavailable",
+                        ));
+                    }
+                    let operation_id = inner
+                        .meta
+                        .as_ref()
+                        .map(|meta| meta.operation_id.clone())
+                        .unwrap_or_default();
+                    let meta = if outcome.failed {
+                        proto::ResultMeta {
+                            operation_id,
+                            status: chv_common::ACK_STATUS_FAILED.to_string(),
+                            node_observed_generation: self
+                                .state
+                                .placement_generation
+                                .to_string(),
+                            error_code: outcome.failure_code.clone(),
+                            human_summary: outcome.failure_summary.clone(),
+                            receiver_url: String::new(),
+                        }
+                    } else {
+                        proto::ResultMeta {
+                            operation_id,
+                            status: chv_common::ACK_STATUS_OK.to_string(),
+                            node_observed_generation: self
+                                .state
+                                .placement_generation
+                                .to_string(),
+                            error_code: String::new(),
+                            human_summary: "Core migrate accepted".to_string(),
+                            receiver_url: self.state.receiver_url.clone(),
+                        }
+                    };
+                    Ok(tonic::Response::new(proto::AckResponse { result: Some(meta) }))
+                }
+
+                async fn get_operation_status(
+                    &self,
+                    request: tonic::Request<proto::GetOperationStatusRequest>,
+                ) -> Result<tonic::Response<proto::GetOperationStatusResponse>, tonic::Status>
+                {
+                    let inner = request.into_inner();
+                    self.state
+                        .status_requests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(inner.clone());
+                    let external_operation_id = inner
+                        .meta
+                        .as_ref()
+                        .map(|meta| meta.operation_id.clone())
+                        .unwrap_or_default();
+                    let ids = crate::migration_core::core_operation_ids(&inner.migration_id)
+                        .map_err(|e| tonic::Status::failed_precondition(e.to_string()))?;
+                    let role_op_id = match proto::MigrationRole::try_from(inner.role) {
+                        Ok(proto::MigrationRole::Source) => ids.source.clone(),
+                        Ok(proto::MigrationRole::Destination) => ids.destination.clone(),
+                        _ => {
+                            return Err(tonic::Status::failed_precondition(
+                                "fake Core status request has no role",
+                            ))
+                        }
+                    };
+                    let observation = self
+                        .state
+                        .observation
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let migration = proto::MigrationObservation {
+                        state: proto::MigrationObservationState::Available as i32,
+                        migration_id: inner.migration_id.clone(),
+                        role: inner.role,
+                        core_operation_id: role_op_id.clone(),
+                        vm_id: inner.subject_id.clone(),
+                        peer_node_id: self.state.peer_node_id.clone(),
+                        placement_generation: self.state.placement_generation,
+                        handoff_epoch: self.state.handoff_epoch,
+                        local_phase: observation.local_phase,
+                        active: observation.active,
+                        terminal: observation.terminal,
+                        send_invoked_at: observation.send_invoked_at,
+                        receiver_ready_at: observation.receiver_ready_at,
+                        receive_started_at: observation.receive_started_at,
+                        receive_completed_at: observation.receive_completed_at,
+                        cutover_observed_at: observation.cutover_observed_at,
+                        activation_observed_at: observation.activation_observed_at,
+                        activated_at: observation.activated_at,
+                        refusal_code: observation.refusal_code,
+                        refusal_reason: observation.refusal_reason,
+                        ..Default::default()
+                    };
+                    Ok(tonic::Response::new(proto::GetOperationStatusResponse {
+                        result: Some(proto::ResultMeta {
+                            operation_id: external_operation_id.clone(),
+                            status: chv_common::ACK_STATUS_OK.to_string(),
+                            node_observed_generation: self
+                                .state
+                                .placement_generation
+                                .to_string(),
+                            error_code: String::new(),
+                            human_summary: "observed".to_string(),
+                            receiver_url: String::new(),
+                        }),
+                        node_id: self.state.node_id.clone(),
+                        operation: Some(proto::CoreOperationObservation {
+                            state: observation.operation_state,
+                            core_operation_id: role_op_id,
+                            external_operation_id,
+                            kind: inner.kind,
+                            subject_id: inner.subject_id.clone(),
+                            generation: inner.generation,
+                            error_code: observation.operation_error_code,
+                            error_message: observation.operation_error_message,
+                            ..Default::default()
+                        }),
+                        migration: Some(migration),
+                    }))
+                }
+
+                async fn observe_vm_core_state(
+                    &self,
+                    request: tonic::Request<proto::ObserveVmCoreStateRequest>,
+                ) -> Result<tonic::Response<proto::ObserveVmCoreStateResponse>, tonic::Status>
+                {
+                    let inner = request.into_inner();
+                    self.state
+                        .observe_requests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(inner.clone());
+                    let operation_id = inner
+                        .meta
+                        .as_ref()
+                        .map(|meta| meta.operation_id.clone())
+                        .unwrap_or_default();
+                    Ok(tonic::Response::new(proto::ObserveVmCoreStateResponse {
+                        meta: Some(proto::ResultMeta {
+                            operation_id,
+                            status: chv_common::ACK_STATUS_OK.to_string(),
+                            node_observed_generation: self.state.observe_version.to_string(),
+                            error_code: String::new(),
+                            human_summary: "observed".to_string(),
+                            receiver_url: String::new(),
+                        }),
+                        node_id: self.state.node_id.clone(),
+                        vm_id: inner.vm_id,
+                        status: self.state.observe_status,
+                        resource_version: self.state.observe_version,
+                        requested_power_state: self.state.observe_power.clone(),
+                        observed_power_state: self.state.observe_power.clone(),
+                        observed_at_ms: self.state.observed_at_ms,
+                    }))
+                }
+
+                async fn resume_vm(
+                    &self,
+                    request: tonic::Request<proto::ResumeVmRequest>,
+                ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                    self.state
+                        .resume_requests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(request.into_inner());
+                    Err(tonic::Status::failed_precondition(
+                        "legacy resume_vm must never be called for a Core migration",
+                    ))
+                }
+
+                async fn probe_volume_artifact(
+                    &self,
+                    _request: tonic::Request<proto::ProbeVolumeArtifactRequest>,
+                ) -> Result<tonic::Response<proto::ProbeVolumeArtifactResponse>, tonic::Status>
+                {
+                    Err(tonic::Status::unimplemented("not exercised by this test"))
+                }
+
+                async fn stat_volume_snapshot(
+                    &self,
+                    _request: tonic::Request<proto::StatVolumeSnapshotRequest>,
+                ) -> Result<tonic::Response<proto::StatVolumeSnapshotResponse>, tonic::Status>
+                {
+                    Err(tonic::Status::unimplemented("not exercised by this test"))
+                }
+
+                async fn get_volume_migration_status(
+                    &self,
+                    _request: tonic::Request<proto::GetVolumeMigrationStatusRequest>,
+                ) -> Result<
+                    tonic::Response<proto::VolumeMigrationStatusResponse>,
+                    tonic::Status,
+                > {
+                    Err(tonic::Status::unimplemented("not exercised by this test"))
+                }
+
+                async fn commit_volume_migration(
+                    &self,
+                    _request: tonic::Request<proto::CommitVolumeMigrationRequest>,
+                ) -> Result<
+                    tonic::Response<proto::CommitVolumeMigrationResponse>,
+                    tonic::Status,
+                > {
+                    Err(tonic::Status::unimplemented("not exercised by this test"))
+                }
+
+                async fn cancel_volume_migration(
+                    &self,
+                    _request: tonic::Request<proto::CancelVolumeMigrationRequest>,
+                ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                    Err(tonic::Status::unimplemented("not exercised by this test"))
+                }
+
+                async fn close_volume_migration(
+                    &self,
+                    _request: tonic::Request<proto::CloseVolumeMigrationRequest>,
+                ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                    Err(tonic::Status::unimplemented("not exercised by this test"))
+                }
+
+                async fn destroy_volume_migration(
+                    &self,
+                    _request: tonic::Request<proto::DestroyVolumeMigrationRequest>,
+                ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                    Err(tonic::Status::unimplemented("not exercised by this test"))
+                }
+
+                $(
+                    async fn $stub(
+                        &self,
+                        _request: tonic::Request<$request>,
+                    ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                        Err(tonic::Status::unimplemented("not exercised by this test"))
+                    }
+                )*
+            }
+        };
+    }
+
+    mock_core_exec_agent_impl!(
+        create_vm(proto::CreateVmRequest),
+        create_volume(proto::CreateVolumeRequest),
+        delete_volume(proto::DeleteVolumeRequest),
+        apply_network_policy(proto::ApplyNetworkPolicyRequest),
+        start_vm(proto::StartVmRequest),
+        stop_vm(proto::StopVmRequest),
+        reboot_vm(proto::RebootVmRequest),
+        delete_vm(proto::DeleteVmRequest),
+        resize_vm(proto::ResizeVmRequest),
+        pause_vm(proto::PauseVmRequest),
+        power_button_vm(proto::PowerButtonVmRequest),
+        attach_volume(proto::AttachVolumeRequest),
+        detach_volume(proto::DetachVolumeRequest),
+        resize_volume(proto::ResizeVolumeRequest),
+        delete_volume_snapshot(proto::DeleteVolumeSnapshotRequest),
+        add_disk(proto::AddDiskRequest),
+        remove_device(proto::RemoveDeviceRequest),
+        add_net(proto::AddNetRequest),
+        attach_network(proto::AttachNetworkRequest),
+        detach_network(proto::DetachNetworkRequest),
+        replace_network_attachment(proto::ReplaceNetworkAttachmentRequest),
+        resize_disk(proto::ResizeDiskRequest),
+        snapshot_vm(proto::SnapshotVmRequest),
+        restore_snapshot(proto::RestoreSnapshotRequest),
+        coredump_vm(proto::CoredumpVmRequest),
+        pause_node_scheduling(proto::PauseNodeSchedulingRequest),
+        resume_node_scheduling(proto::ResumeNodeSchedulingRequest),
+        drain_node(proto::DrainNodeRequest),
+        enter_maintenance(proto::EnterMaintenanceRequest),
+        exit_maintenance(proto::ExitMaintenanceRequest),
+        remove_node(proto::RemoveNodeRequest),
+        start_network(proto::StartNetworkRequest),
+        stop_network(proto::StopNetworkRequest),
+        restart_network(proto::RestartNetworkRequest),
+        update_overlay(proto::UpdateOverlayRequest),
+        send_gratuitous_arp(proto::SendGratuitousArpRequest),
+        resolve_inspect_required_operation(proto::ResolveInspectRequiredOperationRequest),
+        migrate_volume(proto::MigrateVolumeRequest),
+    );
+
+    fn spawn_core_exec_agent(
+        socket: &std::path::Path,
+        state: Arc<FakeCoreExecState>,
+    ) -> tokio::task::JoinHandle<()> {
+        let listener = tokio::net::UnixListener::bind(socket).expect("bind fake Core agent");
+        let incoming = UnixListenerStream::new(listener);
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(
+                    proto::lifecycle_service_server::LifecycleServiceServer::new(
+                        FakeCoreExecAgent {
+                            state: state.clone(),
+                        },
+                    ),
+                )
+                .add_service(
+                    proto::migration_control_service_server::MigrationControlServiceServer::new(
+                        FakeCoreExecAgent { state },
+                    ),
+                )
+                .serve_with_incoming(incoming)
+                .await;
+        })
+    }
+
+    struct CoreExecHarness {
+        _dir: tempfile::TempDir,
+        pool: StorePool,
+        orchestrator: Orchestrator,
+        vm_id: String,
+        operation_id: String,
+        migration_id: String,
+        report_definition_json: String,
+        source_state: Arc<FakeCoreExecState>,
+        dest_state: Arc<FakeCoreExecState>,
+        source_server: tokio::task::JoinHandle<()>,
+        dest_server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for CoreExecHarness {
+        fn drop(&mut self) {
+            self.source_server.abort();
+            self.dest_server.abort();
+        }
+    }
+
+    impl CoreExecHarness {
+        fn config(&self, timeout_seconds: u32) -> crate::migration::MigrationConfig {
+            crate::migration::MigrationConfig {
+                mode: crate::migration::MigrationMode::SharedStorageMemory,
+                total_timeout_seconds: timeout_seconds,
+                ..Default::default()
+            }
+        }
+
+        async fn row(&self) -> chv_controlplane_store::MigrationRecord {
+            chv_controlplane_store::MigrationRepository::new(self.pool.clone())
+                .get(&self.migration_id)
+                .await
+                .expect("read Core migration row")
+                .expect("Core migration row exists")
+        }
+
+        async fn mark(&self, marker: &str) {
+            let sql = match marker {
+                "receiver_ready" => {
+                    "UPDATE migrations SET destination_receiver_ready_at = \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE migration_id = ?"
+                }
+                "send_invoked" => {
+                    "UPDATE migrations SET send_invoked_at = \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE migration_id = ?"
+                }
+                "cutover" => {
+                    "UPDATE migrations SET cutover_at = \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE migration_id = ?"
+                }
+                "activation_observed" => {
+                    "UPDATE migrations SET destination_activation_observed_at = \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE migration_id = ?"
+                }
+                "promoted" => {
+                    "UPDATE migrations SET destination_promoted_at = \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE migration_id = ?"
+                }
+                other => panic!("unknown Core marker {other}"),
+            };
+            sqlx::query(sql)
+                .bind(&self.migration_id)
+                .execute(&self.pool)
+                .await
+                .expect("set Core migration marker");
+        }
+
+        async fn request_cancel(&self) {
+            sqlx::query(
+                "UPDATE migrations SET cancel_requested_at = \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'), core_cancel_state = 'requested' \
+                 WHERE migration_id = ?",
+            )
+            .bind(&self.migration_id)
+            .execute(&self.pool)
+            .await
+            .expect("request Core cancel");
+        }
+
+        async fn prepare_ticket(&self) {
+            let repo = VolumeLeaseRepository::new(self.pool.clone());
+            let volume = ResourceId::new("vol-1").expect("volume id");
+            let dest = NodeId::new("node-b").expect("node id");
+            repo.prepare_handoff_batch(
+                std::slice::from_ref(&volume),
+                &dest,
+                &self.operation_id,
+                now_ms(),
+            )
+            .await
+            .expect("prepare Core handoff ticket");
+        }
+
+        async fn lease(&self) -> chv_controlplane_store::Lease {
+            VolumeLeaseRepository::new(self.pool.clone())
+                .get(&ResourceId::new("vol-1").expect("volume id"))
+                .await
+                .expect("read lease")
+                .expect("lease exists")
+        }
+
+        fn spawn_promoter(&self) -> tokio::task::JoinHandle<()> {
+            let pool = self.pool.clone();
+            let valid_volume = ResourceId::new("vol-1").expect("volume id");
+            let dest = NodeId::new("node-b").expect("node id");
+            tokio::spawn(async move {
+                let repo = VolumeLeaseRepository::new(pool);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                loop {
+                    if let Ok(Some(lease)) = repo.get(&valid_volume).await {
+                        if lease.state == chv_controlplane_store::LeaseState::HandoffActive
+                            && lease.owner_node_id == dest
+                            && lease.epoch == 8
+                        {
+                            let _ = repo
+                                .acquire(
+                                    &valid_volume,
+                                    &dest,
+                                    "core-exec-test-promote",
+                                    LeasePurpose::Write,
+                                    now_ms(),
+                                )
+                                .await;
+                            break;
+                        }
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        }
+    }
+
+    async fn new_core_exec_harness(vm_id: &str, phase: &str) -> CoreExecHarness {
+        let pool = create_test_pool().await;
+        let operation_id = format!("MigrateVm-{vm_id}");
+        let migration_id = format!("mig-{operation_id}");
+        seed_node(&pool, "node-a", "10.44.0.11", "192.0.2.11").await;
+        seed_node(&pool, "node-b", "10.44.0.12", "192.0.2.12").await;
+        seed_vm(&pool, vm_id, "node-a", true, "Running").await;
+        sqlx::query("UPDATE vms SET placement_generation = 7 WHERE vm_id = ?")
+            .bind(vm_id)
+            .execute(&pool)
+            .await
+            .expect("set placement generation 7");
+        seed_volume(&pool, "vol-1", vm_id, "nfs", "raw", true).await;
+        let lease_repo = VolumeLeaseRepository::new(pool.clone());
+        let volume = ResourceId::new("vol-1").expect("volume id");
+        let source = NodeId::new("node-a").expect("node id");
+        for epoch in 1..=7u64 {
+            let lease = lease_repo
+                .acquire(
+                    &volume,
+                    &source,
+                    &format!("seed-core-source-{epoch}"),
+                    LeasePurpose::Write,
+                    now_ms(),
+                )
+                .await
+                .expect("seed source lease");
+            assert_eq!(lease.epoch, epoch);
+            if epoch < 7 {
+                lease_repo
+                    .release(
+                        &volume,
+                        &source,
+                        epoch,
+                        now_ms(),
+                        "advance Core test source epoch",
+                    )
+                    .await
+                    .expect("release seed source lease");
+            }
+        }
+
+        sqlx::query(
+            r#"INSERT INTO operations
+                   (operation_id, idempotency_key, resource_kind, resource_id,
+                    operation_type, status, desired_generation, correlation_id,
+                    requested_at, updated_at)
+               VALUES (?, ?, 'vm', ?, 'MigrateVm', 'Running', 7,
+                       'source=node-a:dest=node-b:mode=shared_storage_memory:timeout=2',
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+        )
+        .bind(&operation_id)
+        .bind(format!("request:{operation_id}"))
+        .bind(vm_id)
+        .execute(&pool)
+        .await
+        .expect("insert Core migration operation");
+
+        let definition = crate::migration_core::tests::core_migration_test_definition(vm_id);
+        let report_definition_json = serde_json::to_string(&definition).expect("definition json");
+        let report_json = crate::migration_core::CoreMigrationPreflightReport::new(
+            report_definition_json.clone(),
+            7,
+            11,
+            1,
+            8,
+        )
+        .to_json()
+        .expect("preflight report json");
+        let ids = crate::migration_core::core_operation_ids(&migration_id).expect("Core ids");
+        let observed_at_ms = now_ms();
+        chv_controlplane_store::MigrationRepository::new(pool.clone())
+            .create_core_migration(&chv_controlplane_store::NewCoreMigration {
+                migration_id: &migration_id,
+                operation_id: &operation_id,
+                vm_id,
+                source_node_id: "node-a",
+                destination_node_id: "node-b",
+                source_expected_vm_version: 11,
+                destination_expected_vm_version: 1,
+                placement_generation: 7,
+                handoff_epoch: 8,
+                source_core_operation_id: &ids.source,
+                destination_core_operation_id: &ids.destination,
+                cancel_source_core_operation_id: &ids.cancel_source,
+                cancel_destination_core_operation_id: &ids.cancel_destination,
+                source_observed_at_ms: observed_at_ms,
+                destination_observed_at_ms: observed_at_ms,
+                preflight_report_json: Some(&report_json),
+            })
+            .await
+            .expect("create Core migration row");
+        sqlx::query("UPDATE migrations SET phase = ? WHERE migration_id = ?")
+            .bind(phase)
+            .bind(&migration_id)
+            .execute(&pool)
+            .await
+            .expect("set initial Core phase");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pattern = dir
+            .path()
+            .join("{node_id}.sock")
+            .to_string_lossy()
+            .into_owned();
+        let source_state = FakeCoreExecState::source(observed_at_ms);
+        let dest_state = FakeCoreExecState::destination(observed_at_ms);
+        let source_server =
+            spawn_core_exec_agent(&dir.path().join("node-a.sock"), source_state.clone());
+        let dest_server =
+            spawn_core_exec_agent(&dir.path().join("node-b.sock"), dest_state.clone());
+        let orchestrator = Orchestrator::new(
+            pool.clone(),
+            chv_controlplane_store::OperationRepository::new(pool.clone()),
+            pattern,
+            "/kernel".to_string(),
+            String::new(),
+            crate::node_client_pool::NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        )
+        .with_migration_network_cidr(Some(cidr()));
+
+        CoreExecHarness {
+            _dir: dir,
+            pool,
+            orchestrator,
+            vm_id: vm_id.to_string(),
+            operation_id,
+            migration_id,
+            report_definition_json,
+            source_state,
+            dest_state,
+            source_server,
+            dest_server,
+        }
+    }
+
+    fn expect_precondition_code(err: ChvError, expected: &str) {
+        match err {
+            ChvError::Precondition { code, .. } => assert_eq!(code, expected),
+            other => panic!("expected precondition {expected}, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn core_executor_happy_path_dispatches_once_and_completes_placement() {
+        let harness = new_core_exec_harness("vm-core-happy", "PreflightPassed").await;
+        let row = harness.row().await;
+        let promoter = harness.spawn_promoter();
+        let result = execute_core_migration(&harness.orchestrator, &row, &harness.config(5)).await;
+        promoter.abort();
+        result.expect("Core migration happy path completes");
+
+        let row = harness.row().await;
+        assert_eq!(row.phase, "Completed");
+        assert_eq!(row.migration_lane, "core");
+        assert_eq!(row.error_message, None);
+        assert_eq!(row.core_cleanup_pending, 0);
+        assert_eq!(row.core_cancel_state, "none");
+        assert!(row.send_invoked_at.is_some());
+        assert!(row.destination_receiver_ready_at.is_some());
+        assert!(row.cutover_at.is_some());
+        assert!(row.destination_activation_observed_at.is_some());
+        assert!(row.destination_promoted_at.is_some());
+
+        let (node_id, placement_generation): (String, i64) =
+            sqlx::query_as("SELECT node_id, placement_generation FROM vms WHERE vm_id = ?")
+                .bind(&harness.vm_id)
+                .fetch_one(&harness.pool)
+                .await
+                .expect("read VM placement");
+        assert_eq!(node_id, "node-b");
+        assert_eq!(placement_generation, 8);
+        let target_node_id: String =
+            sqlx::query_scalar("SELECT target_node_id FROM vm_desired_state WHERE vm_id = ?")
+                .bind(&harness.vm_id)
+                .fetch_one(&harness.pool)
+                .await
+                .expect("read desired target");
+        assert_eq!(target_node_id, "node-b");
+
+        let lease = harness.lease().await;
+        assert_eq!(lease.state, chv_controlplane_store::LeaseState::Held);
+        assert_eq!(lease.owner_node_id.as_str(), "node-b");
+        assert_eq!(lease.epoch, 8);
+
+        let destination_requests = harness.dest_state.migrate_requests();
+        assert!(!destination_requests.is_empty());
+        let destination_request = destination_requests.last().expect("destination request");
+        assert_eq!(
+            destination_request
+                .meta
+                .as_ref()
+                .map(|meta| meta.operation_id.as_str()),
+            Some(harness.operation_id.as_str())
+        );
+        assert_eq!(
+            destination_request
+                .meta
+                .as_ref()
+                .map(|meta| meta.desired_state_version.as_str()),
+            Some("7")
+        );
+        assert_eq!(destination_request.migration_id, harness.migration_id);
+        assert_eq!(destination_request.vm_id, harness.vm_id);
+        assert_eq!(destination_request.source_node_id, "node-a");
+        assert_eq!(destination_request.destination_node_id, "node-b");
+        assert_eq!(destination_request.expected_placement_generation, 7);
+        assert_eq!(destination_request.handoff_epoch, 8);
+        assert_eq!(destination_request.expected_vm_version, 1);
+        assert_eq!(
+            destination_request.role,
+            proto::MigrationRole::Destination as i32
+        );
+        let destination_config = destination_request.config.as_ref().expect("config");
+        assert_eq!(
+            destination_config.mode,
+            proto::MigrationMode::SharedStorageMemory as i32
+        );
+        assert!(destination_config.receiver_url.is_empty());
+        assert!(!destination_config.pause_first);
+        assert!(destination_config.volume_authorizations.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<cellhv_core_types::VmDefinition>(
+                &destination_request.destination_vm_definition_json
+            )
+            .expect("canonical destination definition"),
+            serde_json::from_str::<cellhv_core_types::VmDefinition>(
+                &harness.report_definition_json
+            )
+            .expect("expected definition")
+        );
+
+        let source_requests = harness.source_state.migrate_requests();
+        assert_eq!(
+            source_requests.len(),
+            1,
+            "source send is dispatched exactly once"
+        );
+        let source_request = &source_requests[0];
+        assert_eq!(
+            source_request
+                .meta
+                .as_ref()
+                .map(|meta| meta.operation_id.as_str()),
+            Some(harness.operation_id.as_str())
+        );
+        assert_eq!(
+            source_request
+                .meta
+                .as_ref()
+                .map(|meta| meta.desired_state_version.as_str()),
+            Some("7")
+        );
+        assert_eq!(source_request.expected_vm_version, 11);
+        assert_eq!(source_request.role, proto::MigrationRole::Source as i32);
+        assert!(source_request.destination_vm_definition_json.is_empty());
+        let source_config = source_request.config.as_ref().expect("config");
+        assert_eq!(source_config.receiver_url, "tcp://10.44.0.12:49152");
+        assert_eq!(
+            source_config.mode,
+            proto::MigrationMode::SharedStorageMemory as i32
+        );
+        assert!(!source_config.pause_first);
+        assert!(source_config.volume_authorizations.is_empty());
+
+        assert!(harness.source_state.resume_requests().is_empty());
+        assert!(harness.dest_state.resume_requests().is_empty());
+        let status_requests = harness.source_state.status_requests();
+        assert!(!status_requests.is_empty());
+        assert!(status_requests.iter().all(|req| {
+            req.migration_id == harness.migration_id
+                && req.role == proto::MigrationRole::Source as i32
+                && req.generation == 7
+                && req.kind == proto::CoreOperationKind::MigrateVmSource as i32
+        }));
+    }
+
+    #[tokio::test]
+    async fn core_executor_restart_reuses_persisted_fences_markers_and_never_redispatches_source() {
+        // Restart at Prepared: the persisted row/ticket is reused, never recreated.
+        let harness = new_core_exec_harness("vm-core-restart-prepared", "Prepared").await;
+        harness.prepare_ticket().await;
+        let lease_id_before: i64 = sqlx::query_scalar(
+            "SELECT lease_id FROM volume_lease WHERE volume_id = 'vol-1' AND released_unix_ms IS NULL",
+        )
+        .fetch_one(&harness.pool)
+        .await
+        .expect("read lease id");
+        let row = harness.row().await;
+        let promoter = harness.spawn_promoter();
+        execute_core_migration(&harness.orchestrator, &row, &harness.config(5))
+            .await
+            .expect("restart at Prepared completes");
+        promoter.abort();
+        let lease_id_after: i64 = sqlx::query_scalar(
+            "SELECT lease_id FROM volume_lease WHERE volume_id = 'vol-1' AND released_unix_ms IS NULL",
+        )
+        .fetch_one(&harness.pool)
+        .await
+        .expect("read lease id");
+        assert_eq!(
+            lease_id_before, lease_id_after,
+            "restart at Prepared reuses the persisted handoff ticket"
+        );
+        assert_eq!(harness.source_state.migrate_requests().len(), 1);
+        assert_eq!(harness.row().await.phase, "Completed");
+
+        // Restart post-send at Transferring: durable send marker forbids a
+        // second source send; strict observation supplies cutover proof.
+        let harness = new_core_exec_harness("vm-core-restart-post-send", "Transferring").await;
+        harness.prepare_ticket().await;
+        harness.mark("receiver_ready").await;
+        harness.mark("send_invoked").await;
+        let row = harness.row().await;
+        let promoter = harness.spawn_promoter();
+        execute_core_migration(&harness.orchestrator, &row, &harness.config(5))
+            .await
+            .expect("post-send restart completes forward");
+        promoter.abort();
+        assert!(
+            harness.source_state.migrate_requests().is_empty(),
+            "post-send restart must never dispatch the source again"
+        );
+        assert!(harness.dest_state.migrate_requests().is_empty());
+        let row = harness.row().await;
+        assert_eq!(row.phase, "Completed");
+        assert!(row.cutover_at.is_some());
+        assert!(row.destination_promoted_at.is_some());
+
+        // Restart at Activating: activation/promotion/atomic completion only,
+        // with no role migrate rerun.
+        let harness = new_core_exec_harness("vm-core-restart-activating", "Activating").await;
+        harness.prepare_ticket().await;
+        harness.mark("receiver_ready").await;
+        harness.mark("send_invoked").await;
+        harness.mark("cutover").await;
+        let row = harness.row().await;
+        let promoter = harness.spawn_promoter();
+        execute_core_migration(&harness.orchestrator, &row, &harness.config(5))
+            .await
+            .expect("restart at Activating completes forward");
+        promoter.abort();
+        assert!(harness.source_state.migrate_requests().is_empty());
+        assert!(harness.dest_state.migrate_requests().is_empty());
+        let row = harness.row().await;
+        assert_eq!(row.phase, "Completed");
+        assert!(row.destination_activation_observed_at.is_some());
+        assert!(row.destination_promoted_at.is_some());
+        assert_eq!(
+            harness.lease().await.state,
+            chv_controlplane_store::LeaseState::Held
+        );
+
+        // Restart at placement commit: every proof is already durable and the
+        // destination holds the promoted grant; only atomic placement remains.
+        let harness = new_core_exec_harness("vm-core-restart-placement", "Activating").await;
+        harness.prepare_ticket().await;
+        harness.mark("receiver_ready").await;
+        harness.mark("send_invoked").await;
+        harness.mark("cutover").await;
+        harness.mark("activation_observed").await;
+        harness.mark("promoted").await;
+        let lease_repo = VolumeLeaseRepository::new(harness.pool.clone());
+        let volume = ResourceId::new("vol-1").expect("volume id");
+        let dest = NodeId::new("node-b").expect("node id");
+        lease_repo
+            .activate(&volume, &dest, 8, true, now_ms())
+            .await
+            .expect("activate seeded ticket");
+        lease_repo
+            .acquire(
+                &volume,
+                &dest,
+                "promote-seed",
+                LeasePurpose::Write,
+                now_ms(),
+            )
+            .await
+            .expect("promote seeded ticket");
+        let row = harness.row().await;
+        execute_core_migration(&harness.orchestrator, &row, &harness.config(5))
+            .await
+            .expect("restart at placement commit completes");
+        assert!(harness.source_state.migrate_requests().is_empty());
+        assert!(harness.dest_state.migrate_requests().is_empty());
+        assert!(harness.source_state.status_requests().is_empty());
+        assert!(harness.dest_state.status_requests().is_empty());
+        assert_eq!(harness.row().await.phase, "Completed");
+        let (node_id, generation): (String, i64) =
+            sqlx::query_as("SELECT node_id, placement_generation FROM vms WHERE vm_id = ?")
+                .bind(&harness.vm_id)
+                .fetch_one(&harness.pool)
+                .await
+                .expect("read placement");
+        assert_eq!(node_id, "node-b");
+        assert_eq!(generation, 8);
+    }
+
+    #[tokio::test]
+    async fn core_executor_destination_failure_pre_cutover_releases_tickets_and_confirms_cleanup() {
+        let harness = new_core_exec_harness("vm-core-dest-fail", "Prepared").await;
+        harness.prepare_ticket().await;
+        harness
+            .dest_state
+            .set_migrate_failure("MIGRATION_DEST_CONFLICT", "destination staging refused");
+        let row = harness.row().await;
+        let err = execute_core_migration(&harness.orchestrator, &row, &harness.config(2))
+            .await
+            .expect_err("destination ack refusal aborts pre-cutover");
+        expect_precondition_code(err, "MIGRATION_DEST_CONFLICT");
+
+        let row = harness.row().await;
+        assert_eq!(row.phase, "Failed");
+        assert_eq!(row.core_cleanup_pending, 0);
+        assert_eq!(row.core_cleanup_error, None);
+        assert_eq!(row.core_cancel_state, "none");
+        assert_eq!(row.send_invoked_at, None);
+        assert_eq!(row.destination_receiver_ready_at, None);
+        assert!(row.completed_at.is_some());
+        assert!(row
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("MIGRATION_DEST_CONFLICT")));
+
+        assert!(harness.source_state.migrate_requests().is_empty());
+        assert_eq!(harness.dest_state.migrate_requests().len(), 1);
+        for (state, role, expected_version) in [
+            (&harness.source_state, proto::MigrationRole::Source, 11),
+            (&harness.dest_state, proto::MigrationRole::Destination, 1),
+        ] {
+            let cancels = state.cancel_requests();
+            assert_eq!(cancels.len(), 1, "{role:?}");
+            let cancel = &cancels[0];
+            assert_eq!(cancel.node_id, state.node_id);
+            assert_eq!(cancel.operation_id, harness.operation_id);
+            assert_eq!(
+                cancel.meta.as_ref().map(|meta| meta.operation_id.as_str()),
+                Some(harness.operation_id.as_str())
+            );
+            assert_eq!(cancel.migration_id, harness.migration_id);
+            assert_eq!(cancel.vm_id, harness.vm_id);
+            assert_eq!(cancel.target_role, role as i32);
+            assert_eq!(cancel.expected_placement_generation, 7);
+            assert_eq!(cancel.handoff_epoch, 8);
+            assert_eq!(cancel.expected_vm_version, expected_version);
+            assert_eq!(state.observe_requests().len(), 1);
+            assert!(state.resume_requests().is_empty());
+        }
+
+        let lease = harness.lease().await;
+        assert_eq!(lease.state, chv_controlplane_store::LeaseState::Held);
+        assert_eq!(lease.owner_node_id.as_str(), "node-a");
+        assert_eq!(lease.epoch, 7);
+        assert_eq!(lease.handoff_destination_node_id, None);
+        assert!(lease.handoff_released_unix_ms.is_some());
+
+        // A terminal failed Core row is never re-dispatched.
+        let source_calls = harness.source_state.migrate_requests().len();
+        let dest_calls = harness.dest_state.migrate_requests().len();
+        let err = execute_core_migration(&harness.orchestrator, &row, &harness.config(2))
+            .await
+            .expect_err("terminal Core row refuses replay");
+        expect_precondition_code(err, "MIGRATION_DEST_CONFLICT");
+        assert_eq!(harness.source_state.migrate_requests().len(), source_calls);
+        assert_eq!(harness.dest_state.migrate_requests().len(), dest_calls);
+
+        // Destination observation failure (no durable receiver-ready proof)
+        // also aborts pre-cutover with owner-scoped cleanup.
+        let harness = new_core_exec_harness("vm-core-dest-observe-fail", "Prepared").await;
+        harness.prepare_ticket().await;
+        harness
+            .dest_state
+            .set_observation(FakeCoreMigrationObservation {
+                local_phase: "refused".to_string(),
+                active: false,
+                terminal: false,
+                receiver_ready_at: String::new(),
+                activation_observed_at: String::new(),
+                activated_at: String::new(),
+                receive_started_at: String::new(),
+                receive_completed_at: String::new(),
+                cutover_observed_at: String::new(),
+                refusal_code: "MIGRATION_DEST_CONFLICT".to_string(),
+                refusal_reason: "destination staging conflict".to_string(),
+                operation_state: proto::CoreOperationState::Failed as i32,
+                operation_error_code: "MIGRATION_DEST_CONFLICT".to_string(),
+                operation_error_message: "destination staging conflict".to_string(),
+                ..FakeCoreMigrationObservation::destination_default()
+            });
+        let row = harness.row().await;
+        let err = execute_core_migration(&harness.orchestrator, &row, &harness.config(2))
+            .await
+            .expect_err("destination refused observation aborts pre-cutover");
+        expect_precondition_code(err, "MIGRATION_CUTOVER_UNKNOWN");
+        let row = harness.row().await;
+        assert_eq!(row.phase, "Failed");
+        assert_eq!(row.core_cleanup_pending, 0);
+        assert_eq!(row.destination_receiver_ready_at, None);
+        assert!(harness.source_state.migrate_requests().is_empty());
+        assert_eq!(harness.source_state.cancel_requests().len(), 1);
+        assert_eq!(harness.dest_state.cancel_requests().len(), 1);
+        let lease = harness.lease().await;
+        assert_eq!(lease.state, chv_controlplane_store::LeaseState::Held);
+        assert_eq!(lease.handoff_destination_node_id, None);
+    }
+
+    #[tokio::test]
+    async fn core_executor_source_send_failure_and_unknown_park_needs_attention_without_cleanup() {
+        for grpc_error in [false, true] {
+            let vm_id = if grpc_error {
+                "vm-core-source-unknown"
+            } else {
+                "vm-core-source-failed"
+            };
+            let harness = new_core_exec_harness(vm_id, "Prepared").await;
+            harness.prepare_ticket().await;
+            if grpc_error {
+                harness.source_state.set_migrate_grpc_error();
+            } else {
+                harness
+                    .source_state
+                    .set_migrate_failure("MIGRATION_SOURCE_UNREACHABLE", "source send refused");
+            }
+            let row = harness.row().await;
+            let err = execute_core_migration(&harness.orchestrator, &row, &harness.config(2))
+                .await
+                .expect_err("source send failure after send marker is ambiguous");
+            expect_precondition_code(err, "MIGRATION_CUTOVER_UNKNOWN");
+
+            let row = harness.row().await;
+            assert_eq!(row.phase, "NeedsAttention");
+            assert_eq!(row.core_cancel_state, "needs_attention");
+            assert_eq!(row.core_cleanup_pending, 0);
+            assert_eq!(row.core_cleanup_error, None);
+            assert!(row.send_invoked_at.is_some());
+            assert!(row.destination_receiver_ready_at.is_some());
+            assert_eq!(row.cutover_at, None);
+            assert!(row.core_cancel_observed_at.is_none());
+
+            assert_eq!(harness.source_state.migrate_requests().len(), 1);
+            assert!(harness.source_state.cancel_requests().is_empty());
+            assert!(harness.dest_state.cancel_requests().is_empty());
+            assert!(harness.source_state.observe_requests().is_empty());
+            assert!(harness.dest_state.observe_requests().is_empty());
+            assert!(harness.source_state.resume_requests().is_empty());
+            assert!(harness.dest_state.resume_requests().is_empty());
+            let lease = harness.lease().await;
+            assert_eq!(
+                lease.state,
+                chv_controlplane_store::LeaseState::HandoffPrepared
+            );
+            assert_eq!(
+                lease.handoff_operation_id.as_deref(),
+                Some(harness.operation_id.as_str())
+            );
+            assert_eq!(lease.handoff_released_unix_ms, None);
+
+            // Re-running is terminal: no second source dispatch, no cleanup.
+            let err = execute_core_migration(&harness.orchestrator, &row, &harness.config(2))
+                .await
+                .expect_err("NeedsAttention Core row is terminal");
+            expect_precondition_code(err, "MIGRATION_CUTOVER_UNKNOWN");
+            assert_eq!(harness.source_state.migrate_requests().len(), 1);
+            assert!(harness.source_state.cancel_requests().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn core_executor_cancel_respects_durable_pre_send_and_post_boundary_proof() {
+        // Cancel before receiver-ready/send: provably pre-send, owner-scoped
+        // cleanup runs and cancellation is confirmed only from observation.
+        let harness = new_core_exec_harness("vm-core-cancel-presend", "Prepared").await;
+        harness.prepare_ticket().await;
+        harness.request_cancel().await;
+        let row = harness.row().await;
+        let err = execute_core_migration(&harness.orchestrator, &row, &harness.config(2))
+            .await
+            .expect_err("pre-send cancel rolls back");
+        expect_precondition_code(err, "MIGRATION_CANCELLED");
+        let row = harness.row().await;
+        assert_eq!(row.phase, "RolledBack");
+        assert_eq!(row.core_cancel_state, "confirmed");
+        assert!(row.cancel_requested_at.is_some());
+        assert_eq!(row.core_cleanup_pending, 0);
+        assert_eq!(row.core_cleanup_error, None);
+        let expected_observed = core_ms_to_rfc3339(harness.dest_state.observed_at_ms)
+            .expect("format observed timestamp");
+        assert_eq!(
+            row.core_cancel_observed_at.as_deref(),
+            Some(expected_observed.as_str())
+        );
+        assert!(harness.source_state.migrate_requests().is_empty());
+        assert!(harness.dest_state.migrate_requests().is_empty());
+        assert_eq!(harness.source_state.cancel_requests().len(), 1);
+        assert_eq!(harness.dest_state.cancel_requests().len(), 1);
+        let source_cancel = &harness.source_state.cancel_requests()[0];
+        assert_eq!(source_cancel.operation_id, harness.operation_id);
+        assert_eq!(
+            source_cancel
+                .meta
+                .as_ref()
+                .map(|meta| meta.operation_id.as_str()),
+            Some(harness.operation_id.as_str())
+        );
+        assert_eq!(source_cancel.expected_vm_version, 11);
+        let dest_cancel = &harness.dest_state.cancel_requests()[0];
+        assert_eq!(dest_cancel.operation_id, harness.operation_id);
+        assert_eq!(dest_cancel.expected_vm_version, 1);
+        let lease = harness.lease().await;
+        assert_eq!(lease.state, chv_controlplane_store::LeaseState::Held);
+        assert_eq!(lease.handoff_destination_node_id, None);
+        assert!(lease.handoff_released_unix_ms.is_some());
+
+        // Cancel after durable receiver-ready: cleanup/tombstone is forbidden;
+        // the row parks NeedsAttention without confirming cancellation.
+        for (vm_id, after_send) in [
+            ("vm-core-cancel-receiver-ready", false),
+            ("vm-core-cancel-post-send", true),
+        ] {
+            let harness = new_core_exec_harness(vm_id, "Transferring").await;
+            harness.prepare_ticket().await;
+            harness.mark("receiver_ready").await;
+            if after_send {
+                harness.mark("send_invoked").await;
+            }
+            harness.request_cancel().await;
+            let row = harness.row().await;
+            let err = execute_core_migration(&harness.orchestrator, &row, &harness.config(2))
+                .await
+                .expect_err("post-boundary cancel parks NeedsAttention");
+            expect_precondition_code(err, "MIGRATION_CUTOVER_UNKNOWN");
+            let row = harness.row().await;
+            assert_eq!(row.phase, "NeedsAttention", "{vm_id}");
+            assert_eq!(row.core_cancel_state, "needs_attention", "{vm_id}");
+            assert!(row.cancel_requested_at.is_some(), "{vm_id}");
+            assert!(row.core_cancel_observed_at.is_none(), "{vm_id}");
+            assert_eq!(row.core_cleanup_pending, 0, "{vm_id}");
+            assert!(
+                harness.source_state.migrate_requests().is_empty(),
+                "{vm_id}"
+            );
+            assert!(harness.dest_state.migrate_requests().is_empty(), "{vm_id}");
+            assert!(harness.source_state.cancel_requests().is_empty(), "{vm_id}");
+            assert!(harness.dest_state.cancel_requests().is_empty(), "{vm_id}");
+            assert!(
+                harness.source_state.observe_requests().is_empty(),
+                "{vm_id}"
+            );
+            assert!(harness.dest_state.observe_requests().is_empty(), "{vm_id}");
+            let lease = harness.lease().await;
+            assert_eq!(
+                lease.state,
+                chv_controlplane_store::LeaseState::HandoffPrepared,
+                "{vm_id}"
+            );
+            assert_eq!(lease.handoff_released_unix_ms, None, "{vm_id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn core_executor_placement_conflict_stale_generation_parks_without_overwriting_placement()
+    {
+        let harness = new_core_exec_harness("vm-core-stale-placement", "Prepared").await;
+        harness.prepare_ticket().await;
+        sqlx::query("UPDATE vms SET placement_generation = 8 WHERE vm_id = ?")
+            .bind(&harness.vm_id)
+            .execute(&harness.pool)
+            .await
+            .expect("simulate concurrent placement mutation");
+        let row = harness.row().await;
+        let promoter = harness.spawn_promoter();
+        let err = execute_core_migration(&harness.orchestrator, &row, &harness.config(5))
+            .await
+            .expect_err("stale placement generation refuses completion");
+        promoter.abort();
+        expect_precondition_code(err, "MIGRATION_CUTOVER_UNKNOWN");
+        let row = harness.row().await;
+        assert_eq!(row.phase, "NeedsAttention");
+        assert!(row.destination_promoted_at.is_some());
+        assert!(row
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("Core placement completion refused")));
+        assert_eq!(row.core_cancel_state, "needs_attention");
+        let (node_id, placement_generation): (String, i64) =
+            sqlx::query_as("SELECT node_id, placement_generation FROM vms WHERE vm_id = ?")
+                .bind(&harness.vm_id)
+                .fetch_one(&harness.pool)
+                .await
+                .expect("read placement");
+        assert_eq!(node_id, "node-a");
+        assert_eq!(placement_generation, 8);
+        let target_node_id: String =
+            sqlx::query_scalar("SELECT target_node_id FROM vm_desired_state WHERE vm_id = ?")
+                .bind(&harness.vm_id)
+                .fetch_one(&harness.pool)
+                .await
+                .expect("read desired target");
+        assert_eq!(target_node_id, "node-a");
+        // Post-send ambiguity is never rolled back; the destination remains
+        // the activated lease holder at the persisted epoch.
+        let lease = harness.lease().await;
+        assert_eq!(lease.state, chv_controlplane_store::LeaseState::Held);
+        assert_eq!(lease.owner_node_id.as_str(), "node-b");
+        assert_eq!(lease.epoch, 8);
     }
 }

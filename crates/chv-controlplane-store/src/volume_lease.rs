@@ -1041,6 +1041,7 @@ impl VolumeLeaseRepository {
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
         let mut prepared = Vec::with_capacity(volume_ids.len());
+        let mut uniform_epoch: Option<u64> = None;
         for volume_id in volume_ids {
             ensure_parents(&mut tx, volume_id, node_id).await?;
             ensure_not_deleting(&mut tx, volume_id).await?;
@@ -1065,7 +1066,33 @@ impl VolumeLeaseRepository {
                     .await?
                 }
             };
-            prepared.push(lease.reported());
+            let ticket = lease.reported();
+            let epoch = ticket
+                .handoff_epoch
+                .ok_or_else(|| VolumeLeaseError::Invalid {
+                    reason: format!(
+                    "MIGRATION_LEASE_CONFLICT: volume {volume_id} prepared without a handoff epoch"
+                ),
+                })?;
+            if epoch == 0 {
+                return Err(VolumeLeaseError::Invalid {
+                    reason: format!(
+                        "MIGRATION_LEASE_CONFLICT: volume {volume_id} prepared without a positive handoff epoch"
+                    ),
+                });
+            }
+            match uniform_epoch {
+                Some(expected) if expected != epoch => {
+                    return Err(VolumeLeaseError::Invalid {
+                        reason: format!(
+                            "MIGRATION_LEASE_CONFLICT: mixed handoff epochs (expected {expected}, volume {volume_id} prepared at {epoch}); rolling back the whole batch"
+                        ),
+                    });
+                }
+                Some(_) => {}
+                None => uniform_epoch = Some(epoch),
+            }
+            prepared.push(ticket);
         }
         tx.commit().await?;
         Ok(prepared)
@@ -1665,6 +1692,155 @@ impl VolumeLeaseRepository {
         }
         tx.commit().await?;
         Ok(true)
+    }
+
+    /// P7-5: read-only preflight proving the current source claims on all
+    /// attached volumes can produce one uniform positive `E+1` handoff epoch.
+    ///
+    /// Runs in a read transaction and mutates nothing. It mirrors the
+    /// admission rules of [`Self::prepare_handoff_batch`] so a mismatch,
+    /// unavailable source claim, fenced/suspect lease, or a ticket owned by a
+    /// different operation refuses synchronously before any migration row,
+    /// ticket, or dispatch exists. The persisted epoch is then enforced
+    /// transactionally by `prepare_handoff_batch` and the service's defensive
+    /// post-commit check.
+    pub async fn preflight_uniform_handoff(
+        &self,
+        volume_ids: &[ResourceId],
+        source_node_id: &NodeId,
+        destination_node_id: &NodeId,
+        operation_id: Option<&str>,
+    ) -> Result<u64, VolumeLeaseError> {
+        if volume_ids.is_empty() {
+            // A diskless VM has no lease row to fence; E+1 from base epoch 0
+            // is 1. The persisted fence stays positive and uniform.
+            return Ok(1);
+        }
+        if source_node_id == destination_node_id {
+            return Err(VolumeLeaseError::Invalid {
+                reason: "handoff destination must differ from the current holder".into(),
+            });
+        }
+        let mut tx = self.pool.begin_with("BEGIN;").await?;
+        let mut uniform: Option<u64> = None;
+        for volume_id in volume_ids {
+            ensure_parents(&mut tx, volume_id, destination_node_id).await?;
+            ensure_not_deleting(&mut tx, volume_id).await?;
+            let Some(lease) = load_live(&mut tx, volume_id.as_str()).await? else {
+                return Err(VolumeLeaseError::Invalid {
+                    reason: format!(
+                        "MIGRATION_LEASE_CONFLICT: handoff_prepare requires a live source claim on volume {volume_id}"
+                    ),
+                });
+            };
+            match lease.state {
+                LeaseState::Fenced => {
+                    return Err(VolumeLeaseError::Fenced {
+                        volume_id: volume_id.to_string(),
+                        holder: lease.owner_node_id.to_string(),
+                        epoch: lease.epoch,
+                    });
+                }
+                LeaseState::Suspect => {
+                    return Err(VolumeLeaseError::Suspect {
+                        volume_id: volume_id.to_string(),
+                        holder: lease.owner_node_id.to_string(),
+                        epoch: lease.epoch,
+                    });
+                }
+                LeaseState::HandoffActive => {
+                    return Err(VolumeLeaseError::Held {
+                        volume_id: volume_id.to_string(),
+                        holder: lease.owner_node_id.to_string(),
+                        epoch: lease.epoch,
+                    });
+                }
+                LeaseState::Held => {
+                    if lease.owner_node_id != *source_node_id {
+                        return Err(VolumeLeaseError::Held {
+                            volume_id: volume_id.to_string(),
+                            holder: lease.owner_node_id.to_string(),
+                            epoch: lease.epoch,
+                        });
+                    }
+                    let next = epoch_ceiling(&mut tx, volume_id.as_str())
+                        .await?
+                        .saturating_add(1);
+                    let next = u64::try_from(next).map_err(|_| VolumeLeaseError::Corrupt {
+                        reason: "epoch counter overflowed".into(),
+                    })?;
+                    if next == 0 {
+                        return Err(VolumeLeaseError::Invalid {
+                            reason: format!(
+                                "MIGRATION_LEASE_CONFLICT: volume {volume_id} has no positive E+1"
+                            ),
+                        });
+                    }
+                    match uniform {
+                        Some(expected) if expected != next => {
+                            return Err(VolumeLeaseError::Invalid {
+                                reason: format!(
+                                    "MIGRATION_LEASE_CONFLICT: mixed handoff epochs (expected {expected}, volume {volume_id} would prepare at {next})"
+                                ),
+                            });
+                        }
+                        Some(_) => {}
+                        None => uniform = Some(next),
+                    }
+                }
+                LeaseState::HandoffPrepared => {
+                    if lease.owner_node_id != *source_node_id {
+                        return Err(VolumeLeaseError::Held {
+                            volume_id: volume_id.to_string(),
+                            holder: lease.owner_node_id.to_string(),
+                            epoch: lease.epoch,
+                        });
+                    }
+                    if lease.handoff_released_unix_ms.is_some()
+                        || lease.handoff_destination_node_id.as_ref() != Some(destination_node_id)
+                    {
+                        return Err(VolumeLeaseError::Held {
+                            volume_id: volume_id.to_string(),
+                            holder: lease.owner_node_id.to_string(),
+                            epoch: lease.epoch,
+                        });
+                    }
+                    match lease.handoff_operation_id.as_deref() {
+                        Some(owner) if operation_id != Some(owner) => {
+                            return Err(VolumeLeaseError::Held {
+                                volume_id: volume_id.to_string(),
+                                holder: lease.owner_node_id.to_string(),
+                                epoch: lease.epoch,
+                            });
+                        }
+                        _ => {}
+                    }
+                    let epoch = lease
+                        .handoff_epoch
+                        .filter(|epoch| *epoch > 0)
+                        .ok_or_else(|| VolumeLeaseError::Invalid {
+                            reason: format!(
+                                "MIGRATION_LEASE_CONFLICT: volume {volume_id} has no positive prepared handoff epoch"
+                            ),
+                        })?;
+                    match uniform {
+                        Some(expected) if expected != epoch => {
+                            return Err(VolumeLeaseError::Invalid {
+                                reason: format!(
+                                    "MIGRATION_LEASE_CONFLICT: mixed handoff epochs (expected {expected}, volume {volume_id} prepared at {epoch})"
+                                ),
+                            });
+                        }
+                        Some(_) => {}
+                        None => uniform = Some(epoch),
+                    }
+                }
+            }
+        }
+        tx.commit().await?;
+        uniform.ok_or_else(|| VolumeLeaseError::Invalid {
+            reason: "MIGRATION_LEASE_CONFLICT: no uniform handoff epoch was established".into(),
+        })
     }
 
     /// The live claim for a volume, or `None` when the volume is `free`

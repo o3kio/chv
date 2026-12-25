@@ -1976,6 +1976,13 @@ mod fabric_dispatch {
         ) -> Result<tonic::Response<proto::GetOperationStatusResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented(""))
         }
+
+        async fn observe_vm_core_state(
+            &self,
+            _request: tonic::Request<proto::ObserveVmCoreStateRequest>,
+        ) -> Result<tonic::Response<proto::ObserveVmCoreStateResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
     }
 
     /// Seed a two-node fabric cluster: identities, endpoints (via direct SQL,

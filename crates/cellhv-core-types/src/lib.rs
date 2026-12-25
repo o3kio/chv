@@ -3,7 +3,7 @@
 //! These types intentionally contain no control-plane, cloud-platform, provider,
 //! protocol, or Cloud Hypervisor implementation details.
 
-use chv_errors::ChvError;
+pub use chv_errors::ChvError;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -381,6 +381,384 @@ pub enum MigrationRestartClass {
     PreCutover,
     /// Destination observed receive/cutover completion.
     PostCutoverObserved,
+}
+
+/// One shared migration-definition validator used by both Core acceptance and
+/// the runtime. Every shared-storage memory migration definition must be raw,
+/// NFS, migratable, writable, O_DIRECT, carry one exact canonical export
+/// identity, share memory/hugepages, and use migratable access-mode L2
+/// networks. Refusals preserve the normative contract codes.
+pub fn validate_migration_definition(
+    definition: &VmDefinition,
+    default_backend_class: &str,
+) -> Result<(), ChvError> {
+    fn precondition(code: &str, reason: impl Into<String>) -> ChvError {
+        ChvError::Precondition {
+            code: code.to_string(),
+            reason: reason.into(),
+        }
+    }
+    fn declared_image_type(value: Option<&str>) -> Result<Option<&'static str>, ChvError> {
+        value
+            .map(|declared| match declared.to_ascii_lowercase().as_str() {
+                "raw" => Ok("raw"),
+                "qcow2" => Ok("qcow2"),
+                other => Err(ChvError::InvalidArgument {
+                    field: "storage.image_type".to_string(),
+                    reason: format!("must be raw or qcow2, got '{other}'"),
+                }),
+            })
+            .transpose()
+    }
+    fn validate_nfs_identity(mount_path: &str, fsid: &str, image_type: &str) -> Result<(), String> {
+        if mount_path.trim().is_empty() {
+            return Err("nfs.mount_path must not be empty".to_string());
+        }
+        if !std::path::Path::new(mount_path).is_absolute() {
+            return Err(format!(
+                "nfs.mount_path must be an absolute path, got '{mount_path}'"
+            ));
+        }
+        if fsid.trim().is_empty() {
+            return Err("nfs.fsid must not be empty".to_string());
+        }
+        match image_type {
+            "raw" | "qcow2" => Ok(()),
+            other => Err(format!(
+                "nfs.image_type must be raw or qcow2, got '{other}'"
+            )),
+        }
+    }
+    fn normalize_absolute_path(value: &str) -> Option<std::path::PathBuf> {
+        if value.is_empty()
+            || value != value.trim()
+            || value.contains('\0')
+            || value.contains('\\')
+            || !std::path::Path::new(value).is_absolute()
+        {
+            return None;
+        }
+        let mut normalized = std::path::PathBuf::from("/");
+        for component in std::path::Path::new(value).components() {
+            match component {
+                std::path::Component::RootDir => {}
+                std::path::Component::Normal(part) => normalized.push(part),
+                std::path::Component::CurDir
+                | std::path::Component::ParentDir
+                | std::path::Component::Prefix(_) => return None,
+            }
+        }
+        if normalized.to_string_lossy() != value {
+            return None;
+        }
+        Some(normalized)
+    }
+    fn resolve_existing_prefix(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+        let mut resolved = std::path::PathBuf::new();
+        let mut missing_tail = false;
+        for component in path.components() {
+            match component {
+                std::path::Component::RootDir => resolved.push(std::path::Path::new("/")),
+                std::path::Component::CurDir | std::path::Component::ParentDir => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "migration path must be normalized",
+                    ));
+                }
+                std::path::Component::Prefix(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "migration path prefix is unsupported",
+                    ));
+                }
+                std::path::Component::Normal(part) => {
+                    resolved.push(part);
+                    if missing_tail {
+                        continue;
+                    }
+                    match std::fs::symlink_metadata(&resolved) {
+                        Ok(metadata) => {
+                            if metadata.file_type().is_symlink() {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    format!(
+                                        "migration path component {} is a symlink",
+                                        resolved.display()
+                                    ),
+                                ));
+                            }
+                            resolved = std::fs::canonicalize(&resolved)?;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            missing_tail = true;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+        }
+        Ok(resolved)
+    }
+    if !chv_common::is_safe_id(definition.id.as_str()) {
+        return Err(ChvError::InvalidArgument {
+            field: "vm_id".to_string(),
+            reason: "unsafe VM id".to_string(),
+        });
+    }
+    for storage in &definition.storage {
+        if !chv_common::is_safe_id(storage.storage_ref.as_str()) {
+            return Err(ChvError::InvalidArgument {
+                field: "storage.storage_ref".to_string(),
+                reason: "unsafe storage id".to_string(),
+            });
+        }
+        let backend_class = storage
+            .backend_class
+            .as_deref()
+            .unwrap_or(default_backend_class);
+        if backend_class != "nfs" || storage.migratable != Some(true) {
+            return Err(precondition(
+                "MIGRATION_UNSUPPORTED_LOCAL_STORAGE",
+                format!(
+                    "volume {} must be migratable nfs shared storage for live migration",
+                    storage.storage_ref
+                ),
+            ));
+        }
+        match declared_image_type(storage.image_type.as_deref()) {
+            Ok(Some("raw")) => {}
+            Ok(Some("qcow2")) => {
+                return Err(precondition(
+                    "MIGRATION_UNSUPPORTED_QCOW2",
+                    format!(
+                        "volume {} is qcow2; shared-storage live migration requires raw",
+                        storage.storage_ref
+                    ),
+                ));
+            }
+            Ok(None) | Ok(Some(_)) => {
+                return Err(precondition(
+                    "MIGRATION_UNSUPPORTED_QCOW2",
+                    format!(
+                        "volume {} has no declared raw image type for live migration",
+                        storage.storage_ref
+                    ),
+                ));
+            }
+            Err(_) => {
+                return Err(precondition(
+                    "MIGRATION_UNSUPPORTED_QCOW2",
+                    format!(
+                        "volume {} has an unsupported image type for live migration",
+                        storage.storage_ref
+                    ),
+                ));
+            }
+        }
+        if storage.read_only {
+            return Err(precondition(
+                "MIGRATION_VOLUME_READ_ONLY",
+                format!(
+                    "volume {} is read_only; v1 has no shared read-only nfs mode",
+                    storage.storage_ref
+                ),
+            ));
+        }
+        if storage.direct != Some(true) {
+            return Err(precondition(
+                "MIGRATION_DISK_BUFFERED_IO",
+                format!(
+                    "volume {} is buffered; shared-storage live migration requires O_DIRECT direct=true",
+                    storage.storage_ref
+                ),
+            ));
+        }
+        let Some(nfs_mount_path_raw) = storage
+            .nfs_mount_path
+            .as_deref()
+            .filter(|path| !path.trim().is_empty())
+        else {
+            return Err(precondition(
+                "MIGRATION_DEST_PATH_MISMATCH",
+                format!(
+                    "volume {} carries no nfs_mount_path; live migration cannot prove identical absolute paths and export identity on both hosts",
+                    storage.storage_ref
+                ),
+            ));
+        };
+        let Some(nfs_mount_path) = normalize_absolute_path(nfs_mount_path_raw) else {
+            return Err(precondition(
+                "MIGRATION_DEST_PATH_MISMATCH",
+                format!(
+                    "volume {} has a non-normalized or padded nfs_mount_path {nfs_mount_path_raw:?}; live migration requires an identical canonical absolute export path on both hosts",
+                    storage.storage_ref
+                ),
+            ));
+        };
+        let Some(nfs_fsid) = storage
+            .nfs_fsid
+            .as_deref()
+            .filter(|fsid| !fsid.trim().is_empty())
+        else {
+            return Err(precondition(
+                "MIGRATION_DEST_PATH_MISMATCH",
+                format!(
+                    "volume {} carries no nfs_fsid; live migration cannot prove identical absolute paths and export identity on both hosts",
+                    storage.storage_ref
+                ),
+            ));
+        };
+        if nfs_fsid != nfs_fsid.trim() {
+            return Err(precondition(
+                "MIGRATION_DEST_PATH_MISMATCH",
+                format!(
+                    "volume {} has a padded nfs_fsid {nfs_fsid:?}; live migration requires the exact shared export identity",
+                    storage.storage_ref
+                ),
+            ));
+        }
+        if let Err(reason) = validate_nfs_identity(nfs_mount_path_raw, nfs_fsid, "raw") {
+            return Err(precondition(
+                "MIGRATION_DEST_PATH_MISMATCH",
+                format!(
+                    "volume {} has an invalid nfs export identity: {reason}",
+                    storage.storage_ref
+                ),
+            ));
+        }
+        if let Some(seed_from_raw) = storage
+            .seed_from
+            .as_deref()
+            .filter(|seed| !seed.trim().is_empty())
+        {
+            let seed_local = |detail: String| {
+                precondition(
+                    "MIGRATION_SEED_LOCAL",
+                    format!(
+                        "volume {} seed_from {seed_from_raw:?} is not a proven file on the shared nfs export {nfs_mount_path_raw:?}: {detail}",
+                        storage.storage_ref
+                    ),
+                )
+            };
+            if seed_from_raw != seed_from_raw.trim() {
+                return Err(seed_local(
+                    "padded path spelling is not accepted".to_string(),
+                ));
+            }
+            let Some(seed_path) = normalize_absolute_path(seed_from_raw) else {
+                return Err(seed_local(
+                    "path must be absolute and normalized (no . / .. / repeated or trailing separators)"
+                        .to_string(),
+                ));
+            };
+            if seed_path == nfs_mount_path || !seed_path.starts_with(&nfs_mount_path) {
+                return Err(seed_local(
+                    "path is outside the declared nfs export".to_string(),
+                ));
+            }
+            let resolved_mount = resolve_existing_prefix(&nfs_mount_path).map_err(|error| {
+                seed_local(format!("nfs export path could not be resolved: {error}"))
+            })?;
+            let resolved_seed = resolve_existing_prefix(&seed_path)
+                .map_err(|error| seed_local(format!("seed path could not be resolved: {error}")))?;
+            if resolved_seed == resolved_mount || !resolved_seed.starts_with(&resolved_mount) {
+                return Err(seed_local(
+                    "path or one of its symlink components escapes the nfs export".to_string(),
+                ));
+            }
+            let seed_metadata = std::fs::symlink_metadata(&resolved_seed).map_err(|error| {
+                seed_local(format!(
+                    "seed path must exist as a regular file on the shared nfs export: {error}"
+                ))
+            })?;
+            if seed_metadata.file_type().is_symlink() || !seed_metadata.file_type().is_file() {
+                return Err(seed_local(
+                    "seed path must resolve to a regular file on the shared nfs export".to_string(),
+                ));
+            }
+        }
+    }
+    let memory_shared = definition
+        .hypervisor_tuning
+        .as_ref()
+        .and_then(|tuning| tuning.memory_shared)
+        .unwrap_or(false);
+    let memory_hugepages = definition
+        .hypervisor_tuning
+        .as_ref()
+        .and_then(|tuning| tuning.memory_hugepages)
+        .unwrap_or(false);
+    if !memory_shared && !memory_hugepages {
+        return Err(precondition(
+            "MIGRATION_MEMORY_NOT_SHARED",
+            format!(
+                "vm {} must be created with memory_shared=true (or hugepages) for live migration",
+                definition.id.as_str()
+            ),
+        ));
+    }
+    for network in &definition.networks {
+        if !chv_common::is_safe_id(network.network_ref.as_str()) {
+            return Err(ChvError::InvalidArgument {
+                field: "network.network_ref".to_string(),
+                reason: "unsafe network id".to_string(),
+            });
+        }
+        let Some(l2) = network.l2.as_ref() else {
+            return Err(precondition(
+                "MIGRATION_UNSUPPORTED_NETWORK",
+                format!(
+                    "network {} uses the historical host-local CHV-DHCP topology and is not migratable",
+                    network.network_ref
+                ),
+            ));
+        };
+        if !l2.migratable {
+            return Err(precondition(
+                "MIGRATION_UNSUPPORTED_NETWORK",
+                format!(
+                    "network {} is not migratable; live migration requires an access-mode L2 identity",
+                    network.network_ref
+                ),
+            ));
+        }
+        if !matches!(l2.dhcp_mode.as_deref(), Some("external") | Some("none")) {
+            return Err(precondition(
+                "MIGRATION_UNSUPPORTED_NETWORK",
+                format!(
+                    "network {} uses CHV DHCP or has no explicit external/none DHCP mode; duplicate DHCP servers would result",
+                    network.network_ref
+                ),
+            ));
+        }
+        if l2
+            .l2_segment_id
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            return Err(precondition(
+                "MIGRATION_UNSUPPORTED_NETWORK",
+                format!(
+                    "network {} declares no l2_segment_id; the broadcast domain cannot be proven identical on both hosts",
+                    network.network_ref
+                ),
+            ));
+        }
+        if l2
+            .uplink_iface
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            return Err(precondition(
+                "MIGRATION_UNSUPPORTED_NETWORK",
+                format!(
+                    "network {} declares no uplink_iface; a migratable L2 network needs an access-mode uplink",
+                    network.network_ref
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Deterministic operation id binding for one node-local migration role.

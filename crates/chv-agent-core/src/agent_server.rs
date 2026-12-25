@@ -3691,6 +3691,80 @@ async fn core_terminal_failure_details(
     }
 }
 
+fn migration_role_proto(role: cellhv_core_types::MigrationRole) -> proto::MigrationRole {
+    match role {
+        cellhv_core_types::MigrationRole::Source => proto::MigrationRole::Source,
+        cellhv_core_types::MigrationRole::Destination => proto::MigrationRole::Destination,
+    }
+}
+
+fn migration_observation_from_inspection(
+    migration_id: &cellhv_core_types::MigrationId,
+    role: cellhv_core_types::MigrationRole,
+    inspection: &cellhv_core_operations::MigrationInspection,
+) -> proto::MigrationObservation {
+    let record = &inspection.status.record;
+    proto::MigrationObservation {
+        state: proto::MigrationObservationState::Available as i32,
+        migration_id: migration_id.as_str().to_string(),
+        role: migration_role_proto(role) as i32,
+        core_operation_id: record.operation_id.as_str().to_string(),
+        vm_id: record.vm_id.as_str().to_string(),
+        peer_node_id: record.peer_node_id.as_str().to_string(),
+        placement_generation: record.placement_generation.get(),
+        handoff_epoch: record.handoff_epoch.get(),
+        local_phase: record.local_phase.as_str().to_string(),
+        active: record.active,
+        terminal: record.terminal_at.is_some(),
+        intent_recorded_at: record.intent_recorded_at.clone().unwrap_or_default(),
+        intent_cleared_at: record.intent_cleared_at.clone().unwrap_or_default(),
+        intent_clear_reason: record.intent_clear_reason.clone().unwrap_or_default(),
+        send_invoked_at: record.send_invoked_at.clone().unwrap_or_default(),
+        receiver_ready_at: record.receiver_ready_at.clone().unwrap_or_default(),
+        receive_started_at: record.receive_started_at.clone().unwrap_or_default(),
+        receive_completed_at: record.receive_completed_at.clone().unwrap_or_default(),
+        cutover_observed_at: record.cutover_observed_at.clone().unwrap_or_default(),
+        activation_observed_at: record.activation_observed_at.clone().unwrap_or_default(),
+        activated_at: record.activated_at.clone().unwrap_or_default(),
+        refusal_code: record.refusal_code.clone().unwrap_or_default(),
+        refusal_reason: record.refusal_reason.clone().unwrap_or_default(),
+        resolution_note: record.resolution_note.clone().unwrap_or_default(),
+        resolution_completed: record.resolution_completed.unwrap_or(false),
+        resolution_recorded_at: record.resolution_recorded_at.clone().unwrap_or_default(),
+        terminal_at: record.terminal_at.clone().unwrap_or_default(),
+        unresolved_source_intent: record.has_unresolved_source_intent(),
+        cancellations: inspection
+            .cancellations
+            .iter()
+            .map(|cancel| proto::MigrationCancellationObservation {
+                operation_id: cancel.operation_id.as_str().to_string(),
+                migration_id: cancel.migration_id.as_str().to_string(),
+                target_role: migration_role_proto(cancel.target_role) as i32,
+                target_operation_id: cancel.target_operation_id.as_str().to_string(),
+                vm_id: cancel.vm_id.as_str().to_string(),
+                placement_generation: cancel.placement_generation.get(),
+                handoff_epoch: cancel.handoff_epoch.get(),
+                requested_at: cancel.requested_at.clone(),
+                consumed_at: cancel.consumed_at.clone().unwrap_or_default(),
+                outcome: cancel
+                    .outcome
+                    .map(|outcome| outcome.as_str().to_string())
+                    .unwrap_or_default(),
+            })
+            .collect(),
+        start_fence: inspection.start_fence.as_ref().map(|fence| {
+            proto::MigrationStartFenceObservation {
+                migration_id: fence.migration_id.as_str().to_string(),
+                role: migration_role_proto(fence.role) as i32,
+                operation_id: fence.operation_id.as_str().to_string(),
+                phase: fence.phase.as_str().to_string(),
+                restart_class: format!("{:?}", fence.restart_class).to_ascii_lowercase(),
+                reason: fence.reason.to_string(),
+            }
+        }),
+    }
+}
+
 /// Extract the terminal failure code/reason from an already-read journal row.
 ///
 /// This is the single extraction used by both the terminal ack path and the
@@ -9937,6 +10011,155 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         }))
     }
 
+    /// P7-5: read-only Core VM state observation for the control plane's
+    /// synchronous migration preflight. Bound to this agent's enrolled node
+    /// identity; mutates no journal/VM/runtime/lease state and returns no
+    /// definition JSON or secrets.
+    async fn observe_vm_core_state(
+        &self,
+        req: Request<proto::ObserveVmCoreStateRequest>,
+    ) -> Result<Response<proto::ObserveVmCoreStateResponse>, Status> {
+        let inner = req.into_inner();
+        let meta = inner
+            .meta
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        cellhv_core_types::OperationId::new(&meta.operation_id)
+            .map_err(|e| Status::invalid_argument(format!("invalid operation_id: {e}")))?;
+        let agent_node_id = self.cache.lock().await.node_id.clone();
+        let response = |status: proto::ObserveVmCoreStateStatus,
+                        resource_version: u64,
+                        requested_power_state: String,
+                        observed_power_state: String| {
+            proto::ObserveVmCoreStateResponse {
+                meta: Some(proto::ResultMeta {
+                    operation_id: meta.operation_id.clone(),
+                    status: "ok".to_string(),
+                    node_observed_generation: String::new(),
+                    error_code: String::new(),
+                    human_summary: "core vm state observed".to_string(),
+                    receiver_url: String::new(),
+                }),
+                node_id: agent_node_id.clone(),
+                vm_id: inner.vm_id.clone(),
+                status: status as i32,
+                resource_version,
+                requested_power_state,
+                observed_power_state,
+                observed_at_ms: chv_common::now_unix_ms().max(1),
+            }
+        };
+        // Authenticated-node binding is checked before payload parsing: a
+        // misaddressed observation is an identity mismatch, never a side effect
+        // or a request-shaped error that could obscure routing confusion.
+        if inner.node_id != agent_node_id || meta.target_node_id != agent_node_id {
+            return Ok(Response::new(response(
+                proto::ObserveVmCoreStateStatus::IdentityMismatch,
+                0,
+                String::new(),
+                String::new(),
+            )));
+        }
+        let vm_id = cellhv_core_types::VmId::new(&inner.vm_id)
+            .map_err(|e| Status::invalid_argument(format!("invalid vm_id: {e}")))?;
+        // Read-only capability routing: a node with no Core authority (legacy
+        // bootstrap or not-yet-attached Core authority) answers the typed
+        // OBSERVATION_UNSUPPORTED success, never gRPC UNAVAILABLE. A
+        // contradictory legacy-mode-with-authority pairing still fails closed,
+        // exactly like the migration control lane.
+        let authority = match self.authority_mode {
+            AgentAuthorityMode::Legacy => {
+                if self.core_authority.is_some() {
+                    return Err(migration_authority_mismatch("observe_vm_core_state"));
+                }
+                return Ok(Response::new(response(
+                    proto::ObserveVmCoreStateStatus::ObservationUnsupported,
+                    0,
+                    String::new(),
+                    String::new(),
+                )));
+            }
+            AgentAuthorityMode::CoreManaged | AgentAuthorityMode::CoreNative => {
+                match self.core_authority.as_ref() {
+                    Some(authority) => authority.clone(),
+                    None => {
+                        return Ok(Response::new(response(
+                            proto::ObserveVmCoreStateStatus::ObservationUnsupported,
+                            0,
+                            String::new(),
+                            String::new(),
+                        )));
+                    }
+                }
+            }
+        };
+        let observed = authority
+            .observe_vm_core_state(vm_id.clone())
+            .await
+            .map_err(|error| {
+                Status::unavailable(format!("core vm observation read failed: {error}"))
+            })?;
+        if observed.vm_id != vm_id {
+            return Ok(Response::new(response(
+                proto::ObserveVmCoreStateStatus::IdentityMismatch,
+                0,
+                String::new(),
+                String::new(),
+            )));
+        }
+        let status = match observed.status {
+            cellhv_core_operations::VmCoreStateStatus::Found => {
+                proto::ObserveVmCoreStateStatus::Found
+            }
+            cellhv_core_operations::VmCoreStateStatus::Absent => {
+                proto::ObserveVmCoreStateStatus::Absent
+            }
+            cellhv_core_operations::VmCoreStateStatus::CleanStagingTombstone => {
+                proto::ObserveVmCoreStateStatus::CleanStagingTombstone
+            }
+        };
+        let resource_version = observed.resource_version.map(|v| v.get()).unwrap_or(0);
+        match status {
+            proto::ObserveVmCoreStateStatus::Found
+            | proto::ObserveVmCoreStateStatus::CleanStagingTombstone
+                if resource_version == 0 =>
+            {
+                return Err(Status::unavailable(
+                    "core vm observation returned an existing VM without a positive resource version",
+                ));
+            }
+            proto::ObserveVmCoreStateStatus::Absent if resource_version != 0 => {
+                return Err(Status::unavailable(
+                    "core vm observation returned an absent VM with a resource version",
+                ));
+            }
+            _ => {}
+        }
+        let requested_power_state = match observed.requested_power_state {
+            Some(cellhv_core_types::RequestedPowerState::Running) => "running",
+            Some(cellhv_core_types::RequestedPowerState::Stopped) => "stopped",
+            Some(cellhv_core_types::RequestedPowerState::Paused) => "paused",
+            None => "",
+        }
+        .to_string();
+        let observed_power_state = match observed.observed_power_state {
+            Some(cellhv_core_types::ObservedPowerState::Unknown) => "unknown",
+            Some(cellhv_core_types::ObservedPowerState::Created) => "created",
+            Some(cellhv_core_types::ObservedPowerState::Running) => "running",
+            Some(cellhv_core_types::ObservedPowerState::Stopped) => "stopped",
+            Some(cellhv_core_types::ObservedPowerState::Paused) => "paused",
+            Some(cellhv_core_types::ObservedPowerState::Failed) => "failed",
+            None => "",
+        }
+        .to_string();
+        Ok(Response::new(response(
+            status,
+            resource_version,
+            requested_power_state,
+            observed_power_state,
+        )))
+    }
+
     /// #947: read-only observation of a core-managed execution operation's
     /// journal state (`SnapshotVolume`/`CloneVolume`/`SnapshotVm`).
     ///
@@ -9983,6 +10206,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             Status::invalid_argument(format!("unknown core operation kind {}", inner.kind))
         })?;
         let mut migration_derived: Option<cellhv_core_types::OperationId> = None;
+        let mut migration_observation_request: Option<(
+            cellhv_core_types::MigrationId,
+            cellhv_core_types::MigrationRole,
+        )> = None;
         let migration_role_for_status =
             |raw: i32,
              expected: Option<cellhv_core_types::MigrationRole>,
@@ -10123,6 +10350,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     &migration_id,
                     role,
                 )?);
+                migration_observation_request = Some((migration_id.clone(), role));
                 (
                     cellhv_core_types::OperationKind::MigrateVm,
                     cellhv_core_types::OperationSubject::Vm(vm_id),
@@ -10141,6 +10369,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     &migration_id,
                     role,
                 )?);
+                migration_observation_request = Some((migration_id.clone(), role));
                 (
                     cellhv_core_types::OperationKind::MigrateVm,
                     cellhv_core_types::OperationSubject::Vm(vm_id),
@@ -10155,6 +10384,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     &migration_id,
                     target_role,
                 )?);
+                migration_observation_request = Some((migration_id.clone(), target_role));
                 (
                     cellhv_core_types::OperationKind::CancelMigration,
                     cellhv_core_types::OperationSubject::Vm(vm_id),
@@ -10204,7 +10434,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         let response = |state: proto::CoreOperationState,
                         error_code: String,
                         error_message: String,
-                        recovery_assessment: String| {
+                        recovery_assessment: String,
+                        migration: Option<proto::MigrationObservation>| {
             proto::GetOperationStatusResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
@@ -10226,7 +10457,18 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     error_message,
                     recovery_assessment,
                 }),
+                migration,
             }
+        };
+        let migration_unavailable = |state: proto::MigrationObservationState| {
+            migration_observation_request
+                .as_ref()
+                .map(|(migration_id, role)| proto::MigrationObservation {
+                    state: state as i32,
+                    migration_id: migration_id.as_str().to_string(),
+                    role: migration_role_proto(*role) as i32,
+                    ..Default::default()
+                })
         };
 
         // Inverse of the legacy-effectors fail-closed rule: a Core journal
@@ -10237,7 +10479,75 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 String::new(),
                 String::new(),
                 String::new(),
+                migration_unavailable(proto::MigrationObservationState::LegacyUnsupported),
             )));
+        };
+
+        // P7-5: durable migration observation is strictly read-only and
+        // identity-bound to (kind, subject_id, generation, migration_id, role).
+        // It is computed from the same durable record and inspection view the
+        // runtime uses, never from transport status.
+        let migration_observation: Option<proto::MigrationObservation> =
+            match migration_observation_request.as_ref() {
+                None => None,
+                Some((migration_id, role)) => {
+                    match authority
+                        .inspect_migration(migration_id.clone(), *role)
+                        .await
+                    {
+                        Err(error) => {
+                            return Err(Status::unavailable(format!(
+                                "core migration observation read failed: {error}"
+                            )));
+                        }
+                        Ok(None) => {
+                            migration_unavailable(proto::MigrationObservationState::NotFound)
+                        }
+                        Ok(Some(inspection)) => {
+                            let record = &inspection.status.record;
+                            let subject_matches = inner.subject_id == record.vm_id.as_str();
+                            let role_identity_matches = match kind {
+                                proto::CoreOperationKind::CancelMigration => {
+                                    record.role == *role
+                                        && record.migration_id == *migration_id
+                                        && cellhv_core_types::migration_operation_id(
+                                            migration_id,
+                                            *role,
+                                        )
+                                        .is_ok_and(|expected| record.operation_id == expected)
+                                }
+                                _ => {
+                                    record.role == *role
+                                        && record.migration_id == *migration_id
+                                        && record.operation_id == derived
+                                }
+                            };
+                            if !subject_matches || !role_identity_matches {
+                                migration_unavailable(
+                                    proto::MigrationObservationState::IdentityMismatch,
+                                )
+                            } else {
+                                Some(migration_observation_from_inspection(
+                                    migration_id,
+                                    *role,
+                                    &inspection,
+                                ))
+                            }
+                        }
+                    }
+                }
+            };
+
+        // A mismatch inside the durable migration view is fail-closed: strip
+        // every marker field so markers from one record can never be reported
+        // under another request identity.
+        let migration_identity_mismatch = migration_observation.as_ref().is_some_and(|migration| {
+            migration.state == proto::MigrationObservationState::IdentityMismatch as i32
+        });
+        let migration_observation = if migration_identity_mismatch {
+            migration_unavailable(proto::MigrationObservationState::IdentityMismatch)
+        } else {
+            migration_observation
         };
 
         let entry = match authority.operation(derived.clone()).await {
@@ -10245,11 +10555,30 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             Err(cellhv_core_operations::AuthorityActorError::Service(err))
                 if err.class() == cellhv_core_operations::ErrorClass::NotFound =>
             {
+                // Without the journal row the generation/external-id binding
+                // cannot be verified; fail closed instead of reporting durable
+                // markers as available under an unbound identity.
+                let migration = if migration_identity_mismatch {
+                    migration_unavailable(proto::MigrationObservationState::IdentityMismatch)
+                } else {
+                    match migration_observation {
+                        Some(migration)
+                            if migration.state
+                                == proto::MigrationObservationState::Available as i32 =>
+                        {
+                            migration_unavailable(
+                                proto::MigrationObservationState::IdentityMismatch,
+                            )
+                        }
+                        other => other,
+                    }
+                };
                 return Ok(Response::new(response(
                     proto::CoreOperationState::NotFound,
                     String::new(),
                     String::new(),
                     String::new(),
+                    migration,
                 )));
             }
             Err(error) => {
@@ -10285,6 +10614,16 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 String::new(),
                 String::new(),
                 String::new(),
+                migration_unavailable(proto::MigrationObservationState::IdentityMismatch),
+            )));
+        }
+        if migration_identity_mismatch {
+            return Ok(Response::new(response(
+                proto::CoreOperationState::IdentityMismatch,
+                String::new(),
+                String::new(),
+                String::new(),
+                migration_unavailable(proto::MigrationObservationState::IdentityMismatch),
             )));
         }
 
@@ -10329,6 +10668,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             error_code,
             error_message,
             recovery_assessment,
+            migration_observation,
         )))
     }
 }
@@ -22558,6 +22898,10 @@ mod tests {
             "observe_volume_generation",
             "storage-side-effect-free generation backfill observation (agent cache only)",
         ),
+        (
+            "observe_vm_core_state",
+            "read-only Core VM state observation for P7-5 migration preflight (no journal/VM/runtime mutation)",
+        ),
         ("stat_volume_snapshot", "read-only snapshot existence probe"),
         ("probe_volume_artifact", "read-only volume artifact probe"),
         ("ping_vmm", "read-only VMM liveness probe"),
@@ -24825,6 +25169,7 @@ mod tests {
                             .unwrap(),
                         handoff_epoch: cellhv_core_types::ResourceVersion::new(4).unwrap(),
                         receiver_url: "tcp://10.0.0.2:49152".to_owned(),
+                        destination_vm_definition: None,
                     },
                 )
             }
@@ -29440,6 +29785,7 @@ mod tests {
             handoff_epoch: 4,
             expected_vm_version,
             role: role as i32,
+            destination_vm_definition_json: Vec::new(),
         }
     }
 
@@ -31382,6 +31728,448 @@ mod tests {
         );
         authority.shutdown().await.unwrap();
         join.join().await.unwrap();
+    }
+
+    fn observe_core_state_request(
+        node_id: &str,
+        vm_id: &str,
+        target_node_id: &str,
+    ) -> proto::ObserveVmCoreStateRequest {
+        let mut meta = lifecycle_meta("op-observe-core-state", "1");
+        meta.target_node_id = target_node_id.to_owned();
+        proto::ObserveVmCoreStateRequest {
+            meta: Some(meta),
+            node_id: node_id.to_owned(),
+            vm_id: vm_id.to_owned(),
+        }
+    }
+
+    async fn observe_core_state(
+        server: &AgentServer,
+        request: proto::ObserveVmCoreStateRequest,
+    ) -> Result<proto::ObserveVmCoreStateResponse, Status> {
+        proto::lifecycle_service_server::LifecycleService::observe_vm_core_state(
+            server,
+            Request::new(request),
+        )
+        .await
+        .map(tonic::Response::into_inner)
+    }
+
+    fn staged_destination_definition(vm_id: &str) -> cellhv_core_types::VmDefinition {
+        cellhv_core_types::VmDefinition {
+            id: cellhv_core_types::VmId::new(vm_id).unwrap(),
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
+            name: format!("{vm_id}-guest"),
+            boot: cellhv_core_types::BootSpec::new("/kernel").unwrap(),
+            compute: cellhv_core_types::ComputeSpec::new(2, 1024).unwrap(),
+            storage: vec![cellhv_core_types::StorageAttachmentRef {
+                attachment_id: "vol-0".to_owned(),
+                storage_ref: "vol-0".to_owned(),
+                read_only: false,
+                size_bytes: None,
+                seed_from: None,
+                backend_class: Some("nfs".to_owned()),
+                nfs_mount_path: Some("/mnt/chv-shared".to_owned()),
+                nfs_fsid: Some("0x5f3a1c2b0000000a".to_owned()),
+                image_type: Some("raw".to_owned()),
+                migratable: Some(true),
+                direct: Some(true),
+                locator: None,
+            }],
+            networks: vec![],
+            requested_power_state: cellhv_core_types::RequestedPowerState::Stopped,
+            observed_power_state: cellhv_core_types::ObservedPowerState::Unknown,
+            resource_version: cellhv_core_types::ResourceVersion::ONE,
+            cloud_init_userdata: None,
+            hypervisor_tuning: Some(cellhv_core_types::HypervisorTuning {
+                memory_shared: Some(true),
+                ..cellhv_core_types::HypervisorTuning::default()
+            }),
+            vsock: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn observe_vm_core_state_is_identity_bound_read_only_and_reports_typed_states() {
+        let (server, authority, _dir, join) = shim_server().await;
+
+        // Identity binding precedes payload parsing: a misaddressed request with
+        // an unsafe vm_id is IDENTITY_MISMATCH, not InvalidArgument.
+        let wrong_node = observe_core_state(
+            &server,
+            observe_core_state_request("node-2", "bad/vm id", "node-2"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wrong_node.status,
+            proto::ObserveVmCoreStateStatus::IdentityMismatch as i32
+        );
+        assert_eq!(wrong_node.node_id, "node-1");
+        assert_eq!(wrong_node.resource_version, 0);
+        assert!(wrong_node.observed_at_ms > 0);
+        let wrong_target = observe_core_state(
+            &server,
+            observe_core_state_request("node-1", "vm-observe-wrong-target", "node-2"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wrong_target.status,
+            proto::ObserveVmCoreStateStatus::IdentityMismatch as i32
+        );
+
+        // Absent VM: typed ABSENT with zero version and no power state.
+        let absent = observe_core_state(
+            &server,
+            observe_core_state_request("node-1", "vm-observe-absent", "node-1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(absent.meta.as_ref().unwrap().status, "ok");
+        assert_eq!(
+            absent.meta.as_ref().unwrap().operation_id,
+            "op-observe-core-state"
+        );
+        assert_eq!(absent.vm_id, "vm-observe-absent");
+        assert_eq!(
+            absent.status,
+            proto::ObserveVmCoreStateStatus::Absent as i32
+        );
+        assert_eq!(absent.resource_version, 0);
+        assert!(absent.requested_power_state.is_empty());
+        assert!(absent.observed_power_state.is_empty());
+        assert!(absent.observed_at_ms > 0);
+
+        // Found live VM: positive resource version, requested/observed power,
+        // and no definition payload or secrets in the wire response.
+        let found_version = ensure_status_vm(&authority, "vm-observe-found", true).await;
+        let vm_id = cellhv_core_types::VmId::new("vm-observe-found").unwrap();
+        let before = authority.vm(vm_id.clone()).await.unwrap();
+        let found = observe_core_state(
+            &server,
+            observe_core_state_request("node-1", "vm-observe-found", "node-1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.status, proto::ObserveVmCoreStateStatus::Found as i32);
+        assert_eq!(found.resource_version, found_version.get());
+        assert_eq!(found.requested_power_state, "running");
+        assert_eq!(found.observed_power_state, "running");
+        let after = authority.vm(vm_id).await.unwrap();
+        assert_eq!(before, after, "observation must not mutate the VM row");
+
+        // Staged destination cleanup leaves a clean staging tombstone: positive
+        // version for CLEAN_STAGING_TOMBSTONE, never a live FOUND row.
+        let tomb_vm = "vm-observe-tombstone";
+        let tomb_vm_id = cellhv_core_types::VmId::new(tomb_vm).unwrap();
+        let migration_id = cellhv_core_types::MigrationId::new("mig-observe-tomb").unwrap();
+        let op_id = cellhv_core_types::migration_operation_id(
+            &migration_id,
+            cellhv_core_types::MigrationRole::Destination,
+        )
+        .unwrap();
+        authority
+            .submit(cellhv_core_operations::SubmitMutation {
+                operation_id: op_id.clone(),
+                idempotency_scope: format!("observe-tests/{tomb_vm}"),
+                idempotency_key: cellhv_core_types::IdempotencyKey::new(format!(
+                    "observe-tomb-{tomb_vm}"
+                ))
+                .unwrap(),
+                expected_vm_version: Some(cellhv_core_types::ResourceVersion::ONE),
+                metadata: cellhv_core_types::OperationRequestMetadata {
+                    requested_by: "test-requester".to_owned(),
+                    external_operation_id: "op-observe-tombstone-migrate".to_owned(),
+                    request_unix_ms: 1,
+                    legacy_generation: None,
+                },
+                command: cellhv_core_operations::MutationCommand::MigrateVm {
+                    migration_id: migration_id.clone(),
+                    vm_id: tomb_vm_id.clone(),
+                    role: cellhv_core_types::MigrationRole::Destination,
+                    peer_node_id: cellhv_core_types::HostId::new("peer-node-2").unwrap(),
+                    mode: cellhv_core_types::MigrationMode::SharedStorageMemory,
+                    expected_placement_generation: cellhv_core_types::ResourceVersion::new(3)
+                        .unwrap(),
+                    handoff_epoch: cellhv_core_types::ResourceVersion::new(4).unwrap(),
+                    receiver_url: "tcp://10.0.0.2:49152".to_owned(),
+                    destination_vm_definition: Some(staged_destination_definition(tomb_vm)),
+                },
+            })
+            .await
+            .unwrap();
+        let _token = claim_status_row(&authority, &op_id, "attempt-observe-tomb").await;
+        authority
+            .cleanup_migration_destination_staging(migration_id, op_id)
+            .await
+            .unwrap();
+        let tombstone = observe_core_state(
+            &server,
+            observe_core_state_request("node-1", tomb_vm, "node-1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tombstone.status,
+            proto::ObserveVmCoreStateStatus::CleanStagingTombstone as i32
+        );
+        assert_eq!(tombstone.resource_version, 2);
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn observe_vm_core_state_reports_observation_unsupported_without_authority() {
+        let legacy_no_authority = test_server().with_authority_mode(AgentAuthorityMode::Legacy);
+        let response = observe_core_state(
+            &legacy_no_authority,
+            observe_core_state_request("node-1", "vm-legacy", "node-1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            response.status,
+            proto::ObserveVmCoreStateStatus::ObservationUnsupported as i32
+        );
+        assert_eq!(response.resource_version, 0);
+        assert!(response
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.status == "ok"));
+
+        let core_without_authority = test_server();
+        let response = observe_core_state(
+            &core_without_authority,
+            observe_core_state_request("node-1", "vm-bootstrap", "node-1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            response.status,
+            proto::ObserveVmCoreStateStatus::ObservationUnsupported as i32
+        );
+
+        let (legacy_with_authority, authority, _dir, join) = shim_server().await;
+        let legacy_with_authority =
+            legacy_with_authority.with_authority_mode(AgentAuthorityMode::Legacy);
+        let error = observe_core_state(
+            &legacy_with_authority,
+            observe_core_state_request("node-1", "vm-mismatch-mode", "node-1"),
+        )
+        .await
+        .expect_err("legacy routing with attached Core authority must fail closed");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn migration_status_observation_is_identity_bound_and_exposes_durable_markers() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let node = "node-1";
+        let source_version = ensure_status_vm(&authority, "vm-mig-obs", true).await;
+        let op_id = submit_migration_status_row(
+            &authority,
+            node,
+            proto::CoreOperationKind::MigrateVmSource,
+            "vm-mig-obs",
+            "op-mig-obs",
+            3,
+            "mig-obs",
+            proto::MigrationRole::Source,
+            source_version,
+        )
+        .await;
+        let token = claim_status_row(&authority, &op_id, "attempt-mig-obs").await;
+        let migration_id = cellhv_core_types::MigrationId::new("mig-obs").unwrap();
+        authority
+            .record_migration_source_intent(migration_id.clone(), op_id.clone(), Some(token))
+            .await
+            .unwrap();
+        let cancel_id = cellhv_core_types::migration_cancel_operation_id(
+            &migration_id,
+            cellhv_core_types::MigrationRole::Source,
+        )
+        .unwrap();
+        submit_status_row_raw(
+            &authority,
+            cancel_id,
+            cellhv_core_operations::MutationCommand::CancelMigration {
+                migration_id: migration_id.clone(),
+                vm_id: cellhv_core_types::VmId::new("vm-mig-obs").unwrap(),
+                target_role: cellhv_core_types::MigrationRole::Source,
+                target_operation_id: op_id.clone(),
+                expected_placement_generation: cellhv_core_types::ResourceVersion::new(3).unwrap(),
+                handoff_epoch: cellhv_core_types::ResourceVersion::new(4).unwrap(),
+            },
+            Some(source_version),
+            "op-mig-obs-cancel",
+            Some(5),
+            "mig-obs-cancel",
+        )
+        .await;
+
+        let response = observe_core_status(
+            &server,
+            core_migration_status_request(
+                "op-mig-obs",
+                proto::CoreOperationKind::MigrateVmSource,
+                "vm-mig-obs",
+                3,
+                "mig-obs",
+                proto::MigrationRole::Source,
+            ),
+        )
+        .await
+        .unwrap();
+        let migration = response.migration.as_ref().expect("migration observation");
+        assert_eq!(
+            migration.state,
+            proto::MigrationObservationState::Available as i32
+        );
+        assert_eq!(migration.migration_id, "mig-obs");
+        assert_eq!(migration.role, proto::MigrationRole::Source as i32);
+        assert_eq!(migration.core_operation_id, "migration:mig-obs:source");
+        assert_eq!(migration.vm_id, "vm-mig-obs");
+        assert!(migration.active);
+        assert!(!migration.terminal);
+        assert!(!migration.intent_recorded_at.is_empty());
+        assert_eq!(migration.cancellations.len(), 1);
+        assert_eq!(
+            migration.cancellations[0].target_role,
+            proto::MigrationRole::Source as i32
+        );
+        assert_eq!(
+            migration.cancellations[0].target_operation_id,
+            "migration:mig-obs:source"
+        );
+        assert!(migration.cancellations[0].consumed_at.is_empty());
+        let fence = migration.start_fence.as_ref().expect("start fence");
+        assert_eq!(fence.migration_id, "mig-obs");
+        assert_eq!(fence.role, proto::MigrationRole::Source as i32);
+        assert_eq!(fence.operation_id, "migration:mig-obs:source");
+
+        // Missing durable migration record is NOT_FOUND, distinct from an
+        // available record and never a transport failure.
+        let missing = observe_core_status(
+            &server,
+            core_migration_status_request(
+                "op-mig-missing",
+                proto::CoreOperationKind::MigrateVmSource,
+                "vm-mig-obs",
+                3,
+                "mig-missing",
+                proto::MigrationRole::Source,
+            ),
+        )
+        .await
+        .unwrap();
+        let missing_migration = missing.migration.expect("migration observation");
+        assert_eq!(
+            missing_migration.state,
+            proto::MigrationObservationState::NotFound as i32
+        );
+
+        // Wrong subject identity strips durable markers and reports
+        // IDENTITY_MISMATCH on both views.
+        let subject_mismatch = observe_core_status(
+            &server,
+            core_migration_status_request(
+                "op-mig-obs",
+                proto::CoreOperationKind::MigrateVmSource,
+                "vm-other",
+                3,
+                "mig-obs",
+                proto::MigrationRole::Source,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            observed_operation(subject_mismatch.clone()).state,
+            proto::CoreOperationState::IdentityMismatch as i32
+        );
+        let mismatch = subject_mismatch.migration.expect("migration observation");
+        assert_eq!(
+            mismatch.state,
+            proto::MigrationObservationState::IdentityMismatch as i32
+        );
+        assert!(mismatch.local_phase.is_empty());
+        assert!(mismatch.cancellations.is_empty());
+        assert!(mismatch.start_fence.is_none());
+
+        // Cancel status for the source target role observes the same durable
+        // source record and its cancellation marker.
+        let cancel_status = observe_core_status(
+            &server,
+            core_migration_status_request(
+                "op-mig-obs-cancel",
+                proto::CoreOperationKind::CancelMigration,
+                "vm-mig-obs",
+                5,
+                "mig-obs",
+                proto::MigrationRole::Source,
+            ),
+        )
+        .await
+        .unwrap();
+        let cancel_observation = cancel_status.migration.expect("migration observation");
+        assert_eq!(
+            cancel_observation.state,
+            proto::MigrationObservationState::Available as i32
+        );
+        assert_eq!(cancel_observation.cancellations.len(), 1);
+
+        // A role with no durable migration record is NOT_FOUND.
+        let absent_role = observe_core_status(
+            &server,
+            core_migration_status_request(
+                "op-mig-obs-dst",
+                proto::CoreOperationKind::MigrateVmDestination,
+                "vm-mig-obs",
+                3,
+                "mig-obs",
+                proto::MigrationRole::Destination,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            absent_role.migration.expect("migration observation").state,
+            proto::MigrationObservationState::NotFound as i32
+        );
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+
+        // A node without Core authority answers typed LEGACY_UNSUPPORTED, not
+        // a transport error, for migration status observation.
+        let legacy = test_server().with_authority_mode(AgentAuthorityMode::Legacy);
+        let legacy_response = observe_core_status(
+            &legacy,
+            core_migration_status_request(
+                "op-mig-obs",
+                proto::CoreOperationKind::MigrateVmSource,
+                "vm-mig-obs",
+                3,
+                "mig-obs",
+                proto::MigrationRole::Source,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            legacy_response
+                .migration
+                .expect("migration observation")
+                .state,
+            proto::MigrationObservationState::LegacyUnsupported as i32
+        );
     }
 }
 
