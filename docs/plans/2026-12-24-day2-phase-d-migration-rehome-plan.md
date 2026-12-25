@@ -78,13 +78,14 @@ and CP migration `0107_node_feature_capabilities.sql`.
 
 | Branch | Core migration | CP migration |
 |---|---|---|
-| P7-5 | `0018_migration_destination_staging.sql` for staging ownership/cleanup state; never edit `0017`. | `0108_core_managed_migration_orchestration.sql` for CP lane/fences/observation/cancel links; never edit `0107`. |
+| P7-5 | **Actual outcome (2026-12-25):** `0018_migration_destination_staging.sql` for staging ownership/cleanup state, pinned in `tests/fixtures/immutable-migrations.sha256`; never edited `0017`. No extra Core migrations. | **Actual outcome (2026-12-25):** `0108_core_managed_migration_orchestration.sql` for CP lane/fences/observation/cancel links, pinned in `tests/fixtures/immutable-migrations.sha256`; never edited `0107`. No extra CP migrations. |
 | P7-6 | None expected: reuse existing Core migration records/operations; if truly required, next is `0019` after P7-5's outcome and must be recorded before use. | `0109_node_rehome_plans.sql` for durable re-home plan/entries; never edit `0108`. |
 | O3/O4 | none | none |
 
 If implementation evidence requires a migration beyond this table, stop and
 update this plan before adding it. Update this table with the actual outcome
-before opening each PR.
+before opening each PR. P7-5 used exactly the two reserved additive migrations
+above and added no others.
 
 ## 2. P7-5 design rulings (handover §4.1-4.4)
 
@@ -324,5 +325,5 @@ For each implementation branch:
 | Date | Track/WP | Outcome | PR / issue | Notes |
 |---|---|---|---|---|
 | 2026-12-24 | T0 plan | Plan recorded against `origin/main` `cd84777e`; O2c/outcomes already merged | — | Next slots Core 0018 / CP 0108 |
-| 2026-12-24 | T1 P7-5 | Pending | #871 / #1050 row 5 | — |
+| 2026-12-25 | T1 P7-5 | Implemented and validated on the explicit Core lane; review loop `NO FINDINGS` after fixes; PR opening (number/URL recorded in follow-up commit) | #871 / #1050 row 5 | Additive proto `ObserveVmCoreState`, `MigrateVmRequest.destination_vm_definition_json = 12`, `GetOperationStatusResponse.migration = 4`; Core `0018_migration_destination_staging.sql` and CP `0108_core_managed_migration_orchestration.sql` only (both pinned). CP lane/authority-selected fail-closed admission with synchronous read-only preflight and atomic accepted/fences (no Pending window, no silent legacy fallback), uniform-epoch tickets and staging dispatch, durable observation/receiver-ready/cutover/activation proof, guarded placement CAS, owner-scoped pre-send cleanup/tombstone, restart requeue + liveness refresh, lane-aware cancel/reaper and legacy-isolated orphan sweep; legacy shared state machine unchanged. Validation: `cargo nextest run --workspace --no-fail-fast` 6740 passed/33 skipped on latest fix commit `2697b1c0`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo fmt --all -- --check`; `cargo test --workspace --doc`; `python3 -B -m unittest tests/test_migrations_immutable.py` 15 tests OK; `make docs-check` OK; `cargo build --workspace` OK with clean regeneration tree; `git diff --check origin/main..HEAD` clean; forbidden closing-keyword grep clean; `buf` unavailable in PATH. Non-claims: no KVM/lab/release qualification, no HA/auto-failover/self-healing/E09, no legacy authority deletion, #1050 remains OPEN/NO-GO, row 5 not closed, P7-6 drain/re-home pending. PR based on `main` (not stacked). |
 | 2026-12-24 | T2 P7-6 | Pending | #1050 row 6 / #871 | Stacked on T1 |
