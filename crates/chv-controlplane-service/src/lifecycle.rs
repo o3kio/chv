@@ -852,7 +852,7 @@ pub struct LifecycleServiceImplementation {
 /// so the handlers serialize across service clones/instances.
 static NODE_CONTROL_SERIAL: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
-fn node_control_serial_lock() -> &'static tokio::sync::Mutex<()> {
+pub(crate) fn node_control_serial_lock() -> &'static tokio::sync::Mutex<()> {
     NODE_CONTROL_SERIAL.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
@@ -1211,6 +1211,15 @@ struct PersistedCoreMigrationReplayRequest<'a> {
     row: &'a chv_controlplane_store::MigrationRecord,
 }
 
+/// Durable result of one P7-5 Core migration admission, reused by the P7-6
+/// re-home service to bind a plan entry to the exact persisted fences.
+#[derive(Debug, Clone)]
+pub(crate) struct RehomeCoreAdmissionOutcome {
+    pub operation_id: OperationId,
+    pub migration_id: String,
+    pub destination_node_id: String,
+}
+
 impl LifecycleServiceImplementation {
     pub fn new(
         node_repo: NodeRepository,
@@ -1303,11 +1312,23 @@ impl LifecycleServiceImplementation {
         self
     }
 
-    fn now_ms() -> i64 {
+    pub(crate) fn now_ms() -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64
+    }
+
+    pub(crate) fn rehome_pool(&self) -> chv_controlplane_store::StorePool {
+        self.operation_repo.pool().clone()
+    }
+
+    pub(crate) fn rehome_node_repo(&self) -> NodeRepository {
+        self.node_repo.clone()
+    }
+
+    pub(crate) fn rehome_migration_network_cidr(&self) -> Option<chv_config::Ipv4Cidr> {
+        self.migration_network_cidr
     }
 
     /// #990: override the artifact probe (tests).
@@ -1381,14 +1402,14 @@ impl LifecycleServiceImplementation {
         })
     }
 
-    fn meta_from_request(
+    pub(crate) fn meta_from_request(
         &self,
         meta: Option<proto::RequestMeta>,
     ) -> Result<proto::RequestMeta, ControlPlaneServiceError> {
         meta.ok_or_else(|| ControlPlaneServiceError::InvalidArgument("missing meta".into()))
     }
 
-    fn normalize_requested_by(meta: &proto::RequestMeta) -> Option<String> {
+    pub(crate) fn normalize_requested_by(meta: &proto::RequestMeta) -> Option<String> {
         if meta.requested_by.is_empty() {
             None
         } else {
@@ -1396,7 +1417,7 @@ impl LifecycleServiceImplementation {
         }
     }
 
-    fn desired_generation_from_meta(
+    pub(crate) fn desired_generation_from_meta(
         meta: &proto::RequestMeta,
     ) -> Result<Generation, ControlPlaneServiceError> {
         if meta.desired_state_version.is_empty() {
@@ -1409,7 +1430,7 @@ impl LifecycleServiceImplementation {
         })
     }
 
-    fn ok_ack(operation_id: &OperationId, summary: &str) -> proto::AckResponse {
+    pub(crate) fn ok_ack(operation_id: &OperationId, summary: &str) -> proto::AckResponse {
         proto::AckResponse {
             result: Some(proto::ResultMeta {
                 operation_id: operation_id.to_string(),
@@ -1460,7 +1481,7 @@ impl LifecycleServiceImplementation {
 
     /// Operation id for an idempotent no-op acknowledgement that journals no
     /// new operation (already-draining / already-removed).
-    fn synthetic_operation_id(
+    pub(crate) fn synthetic_operation_id(
         operation_type: &str,
     ) -> Result<OperationId, ControlPlaneServiceError> {
         OperationId::new(format!(
@@ -1471,7 +1492,7 @@ impl LifecycleServiceImplementation {
         .map_err(|e| ControlPlaneServiceError::Internal(format!("invalid operation_id: {}", e)))
     }
 
-    fn parse_node_id(s: String) -> Result<NodeId, ControlPlaneServiceError> {
+    pub(crate) fn parse_node_id(s: String) -> Result<NodeId, ControlPlaneServiceError> {
         let node_id = NodeId::new(s).map_err(|e| {
             ControlPlaneServiceError::InvalidArgument(format!("invalid node_id: {}", e))
         })?;
@@ -1490,7 +1511,7 @@ impl LifecycleServiceImplementation {
         Ok(node_id)
     }
 
-    fn parse_vm_id(s: String) -> Result<ResourceId, ControlPlaneServiceError> {
+    pub(crate) fn parse_vm_id(s: String) -> Result<ResourceId, ControlPlaneServiceError> {
         ResourceId::new(s)
             .map_err(|e| ControlPlaneServiceError::InvalidArgument(format!("invalid vm_id: {}", e)))
     }
@@ -4359,7 +4380,9 @@ impl LifecycleServiceImplementation {
         classes
     }
 
-    fn resource_id_from_node_id(node_id: &NodeId) -> Result<ResourceId, ControlPlaneServiceError> {
+    pub(crate) fn resource_id_from_node_id(
+        node_id: &NodeId,
+    ) -> Result<ResourceId, ControlPlaneServiceError> {
         ResourceId::new(node_id.as_str())
             .map_err(|e| ControlPlaneServiceError::Internal(format!("invalid resource_id: {}", e)))
     }
@@ -4512,7 +4535,7 @@ impl LifecycleServiceImplementation {
         }
     }
 
-    fn cluster_refusal(
+    pub(crate) fn cluster_refusal(
         status: u16,
         code: &str,
         message: impl Into<String>,
@@ -4526,7 +4549,7 @@ impl LifecycleServiceImplementation {
 
     /// Load a node that is not tombstoned. A missing or removed row is the
     /// typed `NODE_NOT_FOUND` contract refusal (404).
-    async fn require_live_node(
+    pub(crate) async fn require_live_node(
         &self,
         node_id: &NodeId,
     ) -> Result<NodeLifecycleRow, ControlPlaneServiceError> {
@@ -4564,7 +4587,7 @@ impl LifecycleServiceImplementation {
     /// `Running` observation still needs a stop intent, and desired-Running
     /// with a currently `Stopped` runtime must be pinned to Stopped before the
     /// node is removed.
-    fn workload_may_run(row: &NodeWorkloadRow) -> bool {
+    pub(crate) fn workload_may_run(row: &NodeWorkloadRow) -> bool {
         let desired_stopped = row
             .desired_power_state
             .as_deref()
@@ -4701,7 +4724,7 @@ impl LifecycleServiceImplementation {
     /// Reserving at INSERT makes the stop strictly newer than every operation
     /// committed before it; a fixed-key replay returns that original reserved
     /// generation instead of allocating another one.
-    async fn journal_workload_stop(
+    pub(crate) async fn journal_workload_stop(
         &self,
         node_id: &NodeId,
         vm_id: &str,
@@ -4815,7 +4838,7 @@ impl LifecycleServiceImplementation {
     /// active row or a legacy retryable failure (anything except
     /// `Failed/NODE_REMOVED`) transitions, and exactly one `OperationFailed`
     /// event is appended for a real transition.
-    async fn fail_node_control_operation(
+    pub(crate) async fn fail_node_control_operation(
         &self,
         operation_id: &OperationId,
         code: &str,
@@ -4866,7 +4889,7 @@ impl LifecycleServiceImplementation {
     /// `Failed` row orphaned. Under the node-control serialization lock this
     /// atomically reuses the newest retryable row for the same node/control
     /// (or inserts a fresh one when only strict terminal history exists).
-    async fn create_operation_and_emit_node_control(
+    pub(crate) async fn create_operation_and_emit_node_control(
         &self,
         operation_type: &str,
         node_id: NodeId,
@@ -6124,7 +6147,7 @@ impl LifecycleServiceImplementation {
     /// stale retryable sibling row for the same node/control is reconciled so
     /// fresh-id retries cannot leave an orphaned `Pending`/legacy row behind.
     #[allow(clippy::too_many_arguments)]
-    async fn persist_intent_and_succeed_node_control_adopted<F, Fut, E, G, GFut, GE>(
+    pub(crate) async fn persist_intent_and_succeed_node_control_adopted<F, Fut, E, G, GFut, GE>(
         &self,
         operation_type: &str,
         node_id: &NodeId,
@@ -6193,6 +6216,81 @@ impl LifecycleServiceImplementation {
                 Err(err)
             }
         }
+    }
+
+    /// Persist a synchronous node-control intent and its adopted audit row
+    /// without completing the operation. P7-6 drain uses this so the new
+    /// DrainNode operation is terminalized only after per-VM admission/stop
+    /// processing actually succeeds. Persistence failures fail the operation
+    /// truthfully with `INTENT_PERSISTENCE_FAILED`.
+    pub(crate) async fn persist_node_control_intent_adopted<F, Fut, E>(
+        &self,
+        operation_id: &OperationId,
+        audit: Option<&AdoptedAudit<'_>>,
+        persist: F,
+    ) -> Result<(), ControlPlaneServiceError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), E>>,
+        E: Into<ControlPlaneServiceError>,
+    {
+        if self
+            .operation_failed_with_code(operation_id, "NODE_REMOVED")
+            .await?
+        {
+            return Err(Self::node_removed_during_admission());
+        }
+        match persist().await {
+            Ok(()) => {
+                if let Some(audit) = audit {
+                    audit.mark_committed();
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let err = e.into();
+                self.fail_node_control_operation(
+                    operation_id,
+                    "INTENT_PERSISTENCE_FAILED",
+                    &err.to_string(),
+                )
+                .await?;
+                if self
+                    .operation_failed_with_code(operation_id, "NODE_REMOVED")
+                    .await?
+                {
+                    return Err(Self::node_removed_during_admission());
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) async fn complete_rehome_node_control_operation(
+        &self,
+        operation_type: &str,
+        node_id: &NodeId,
+        operation_id: &OperationId,
+    ) -> Result<(), ControlPlaneServiceError> {
+        self.complete_node_control_after_applied_state(operation_type, node_id, operation_id)
+            .await
+    }
+
+    pub(crate) async fn fail_rehome_node_control_operation(
+        &self,
+        operation_id: &OperationId,
+        code: &str,
+        message: &str,
+    ) -> Result<(), ControlPlaneServiceError> {
+        self.fail_node_control_operation(operation_id, code, message)
+            .await?;
+        if self
+            .operation_failed_with_code(operation_id, "NODE_REMOVED")
+            .await?
+        {
+            return Err(Self::node_removed_during_admission());
+        }
+        Ok(())
     }
 
     fn is_node_control_retryable_status(status: &str, error_code: Option<&str>) -> bool {
@@ -6268,7 +6366,7 @@ impl LifecycleServiceImplementation {
     /// resolve the ack operation id. The ack prefers the newest recorded row
     /// of any status (including strict terminal rows such as `Rejected` or
     /// `Failed/NODE_REMOVED`, which are never rewritten) over a synthetic id.
-    async fn complete_already_applied_node_control_operations(
+    pub(crate) async fn complete_already_applied_node_control_operations(
         &self,
         operation_type: &str,
         node_id: &NodeId,
@@ -6331,7 +6429,7 @@ impl LifecycleServiceImplementation {
     /// (including legacy `Failed` rows) are terminalized `Failed/NODE_REMOVED`
     /// rather than `DRAIN_BLOCKED`, no DRAIN_BLOCKED event is emitted, and the
     /// removed-node refusal (404 `NODE_NOT_FOUND`) is returned.
-    async fn fail_all_retryable_node_control_operations(
+    pub(crate) async fn fail_all_retryable_node_control_operations(
         &self,
         operation_type: &str,
         node_id: &NodeId,
@@ -6360,7 +6458,7 @@ impl LifecycleServiceImplementation {
         Ok(())
     }
 
-    async fn fail_requested_or_recorded_node_control_operation(
+    pub(crate) async fn fail_requested_or_recorded_node_control_operation(
         &self,
         operation_type: &str,
         node_id: &NodeId,
@@ -8319,7 +8417,7 @@ impl LifecycleServiceImplementation {
         Ok(())
     }
 
-    fn map_core_migration_preflight_error(error: ChvError) -> ControlPlaneServiceError {
+    pub(crate) fn map_core_migration_preflight_error(error: ChvError) -> ControlPlaneServiceError {
         match error {
             ChvError::Precondition { code, reason } => ControlPlaneServiceError::ClusterApi {
                 status: 409,
@@ -8334,7 +8432,7 @@ impl LifecycleServiceImplementation {
         }
     }
 
-    async fn observe_core_vm_state_preflight(
+    pub(crate) async fn observe_core_vm_state_preflight(
         &self,
         node_id: &str,
         vm_id: &str,
@@ -8503,6 +8601,195 @@ impl LifecycleServiceImplementation {
             }
         }
         Ok(())
+    }
+
+    /// Shared P7-5 Core fresh-migration admission used by both public
+    /// `migrate_vm` and the P7-6 re-home driver. Runs the same preflight,
+    /// observation, fence, and atomic acceptance sequence and returns the
+    /// exact persisted fences for re-home binding.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn admit_rehome_core_migration(
+        &self,
+        meta: &proto::RequestMeta,
+        node_id: NodeId,
+        vm_id: &ResourceId,
+        source_node_id: &str,
+        destination_node_id: &str,
+        operation_id: OperationId,
+        correlation_id: String,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<RehomeCoreAdmissionOutcome, ControlPlaneServiceError> {
+        let migration_id = format!("mig-{}", operation_id);
+        let operation_ids = crate::migration_core::core_operation_ids(&migration_id)
+            .map_err(Self::map_core_migration_preflight_error)?;
+
+        let plan = crate::migration_shared::shared_preflight_for(
+            self.operation_repo.pool(),
+            self.migration_network_cidr,
+            &crate::migration_shared::PreflightTarget {
+                vm_id: vm_id.as_str().to_string(),
+                source_node_id: source_node_id.to_string(),
+                dest_node_id: destination_node_id.to_string(),
+            },
+        )
+        .await
+        .map_err(Self::map_core_migration_preflight_error)?;
+
+        let active: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM migrations WHERE vm_id = ? \
+             AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention') \
+             AND migration_id != ?",
+        )
+        .bind(vm_id.as_str())
+        .bind(&migration_id)
+        .fetch_optional(self.operation_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to check active migrations for vm {}: {e}",
+                vm_id
+            ))
+        })?;
+        if active.is_some() {
+            return Err(Self::map_core_migration_preflight_error(
+                ChvError::Precondition {
+                    code: "MIGRATION_IN_PROGRESS".to_string(),
+                    reason: format!("vm {vm_id} already has a non-terminal migration"),
+                },
+            ));
+        }
+
+        let placement_generation: Option<i64> =
+            sqlx::query_scalar("SELECT placement_generation FROM vms WHERE vm_id = ?")
+                .bind(vm_id.as_str())
+                .fetch_optional(self.operation_repo.pool())
+                .await
+                .map_err(|e| {
+                    ControlPlaneServiceError::Internal(format!(
+                        "failed to read placement generation for vm {}: {e}",
+                        vm_id
+                    ))
+                })?;
+        let placement_generation =
+            placement_generation
+                .filter(|value| *value > 0)
+                .ok_or_else(|| {
+                    Self::map_core_migration_preflight_error(ChvError::Precondition {
+                        code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                        reason: format!(
+                            "vm {vm_id} has no positive durable placement generation for Core \
+                         migration"
+                        ),
+                    })
+                })?;
+
+        let source_observe_id =
+            format!("migrate-preflight-source-{}", chv_common::gen_resource_id());
+        let destination_observe_id = format!(
+            "migrate-preflight-destination-{}",
+            chv_common::gen_resource_id()
+        );
+        let source_observation = self
+            .observe_core_vm_state_preflight(source_node_id, vm_id.as_str(), &source_observe_id)
+            .await?;
+        let destination_observation = self
+            .observe_core_vm_state_preflight(
+                destination_node_id,
+                vm_id.as_str(),
+                &destination_observe_id,
+            )
+            .await?;
+        let now_ms = Self::now_ms();
+        let source_version = crate::migration_core::validate_source_core_observation(
+            &source_observation,
+            &source_observe_id,
+            source_node_id,
+            vm_id.as_str(),
+            now_ms,
+        )
+        .map_err(Self::map_core_migration_preflight_error)?;
+        let destination_version = crate::migration_core::validate_destination_core_observation(
+            &destination_observation,
+            &destination_observe_id,
+            destination_node_id,
+            vm_id.as_str(),
+            now_ms,
+        )
+        .map_err(Self::map_core_migration_preflight_error)?;
+
+        let volume_ids: Vec<ResourceId> = plan
+            .volumes
+            .iter()
+            .map(|volume| volume.volume_id.clone())
+            .collect();
+        let source_node = NodeId::new(source_node_id.to_string()).map_err(|e| {
+            ControlPlaneServiceError::InvalidArgument(format!("invalid source node id: {e}"))
+        })?;
+        let destination_node = NodeId::new(destination_node_id.to_string()).map_err(|e| {
+            ControlPlaneServiceError::InvalidArgument(format!("invalid destination node id: {e}"))
+        })?;
+        let handoff_epoch = VolumeLeaseRepository::new(self.operation_repo.pool().clone())
+            .preflight_uniform_handoff(&volume_ids, &source_node, &destination_node, None)
+            .await
+            .map_err(|error| {
+                Self::map_core_migration_preflight_error(ChvError::Precondition {
+                    code: "MIGRATION_LEASE_CONFLICT".to_string(),
+                    reason: format!(
+                        "cannot establish one uniform positive handoff epoch for every volume: \
+                         {error}"
+                    ),
+                })
+            })?;
+
+        let (definition, definition_json) =
+            crate::migration_core::build_core_destination_definition(
+                self.operation_repo.pool(),
+                vm_id.as_str(),
+                destination_node_id,
+                &self.migration_kernel_path,
+                &self.migration_firmware_path,
+            )
+            .await
+            .map_err(Self::map_core_migration_preflight_error)?;
+        if definition.id.as_str() != vm_id.as_str() {
+            return Err(Self::map_core_migration_preflight_error(
+                ChvError::Precondition {
+                    code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                    reason: "canonical destination definition VM id mismatch".to_string(),
+                },
+            ));
+        }
+        let report = crate::migration_core::CoreMigrationPreflightReport::new(
+            definition_json,
+            placement_generation as u64,
+            source_version.expected_vm_version,
+            destination_version.expected_vm_version,
+            handoff_epoch,
+        );
+        let report_json = report
+            .to_json()
+            .map_err(Self::map_core_migration_preflight_error)?;
+        self.create_and_accept_core_migration(
+            meta,
+            node_id,
+            vm_id,
+            source_node_id,
+            destination_node_id,
+            operation_id.clone(),
+            correlation_id,
+            &report,
+            report_json,
+            &operation_ids,
+            source_version.observed_at_ms,
+            destination_version.observed_at_ms,
+            audit,
+        )
+        .await?;
+        Ok(RehomeCoreAdmissionOutcome {
+            operation_id,
+            migration_id,
+            destination_node_id: destination_node_id.to_string(),
+        })
     }
 
     async fn accept_persisted_core_migration_replay(
@@ -10834,6 +11121,19 @@ impl LifecycleService for LifecycleServiceImplementation {
             ));
         }
 
+        let authority_mode = self.node_repo.get_authority_mode(&node_id).await?;
+        if authority_mode.as_deref() == Some(AUTHORITY_MODE_CORE_MANAGED) {
+            return crate::node_rehome::handle_core_managed_drain(
+                self,
+                &meta,
+                &node_id,
+                &lifecycle,
+                request.allow_workload_stop,
+                audit,
+            )
+            .await;
+        }
+
         // Drain is level-triggered: a retry on an already-Draining node must
         // re-derive progress from current evidence and reconcile missing stop
         // intents instead of returning a no-op success.
@@ -10967,6 +11267,36 @@ impl LifecycleService for LifecycleServiceImplementation {
         let _node_control_guard = node_control_serial_lock().lock().await;
         let lifecycle = self.require_live_node(&node_id).await?;
 
+        let authority_mode = self.node_repo.get_authority_mode(&node_id).await?;
+        let core_managed = authority_mode.as_deref() == Some(AUTHORITY_MODE_CORE_MANAGED);
+        if core_managed {
+            let activity = chv_controlplane_store::NodeRehomeRepository::new(self.rehome_pool())
+                .inspect_node_activity(node_id.as_str())
+                .await?;
+            if activity.blocks_maintenance_entry() {
+                let detail = activity
+                    .unresolved_plan
+                    .as_ref()
+                    .map(|plan| format!("unresolved re-home plan {}", plan.plan_id))
+                    .or_else(|| {
+                        let ids = &activity.non_terminal_migration_ids;
+                        (!ids.is_empty())
+                            .then(|| format!("non-terminal migration(s) {}", ids.join(", ")))
+                    })
+                    .unwrap_or_else(|| {
+                        "unresolved re-home entry or migration activity".to_string()
+                    });
+                return Err(Self::cluster_refusal(
+                    409,
+                    "DRAIN_BLOCKED",
+                    format!(
+                        "node {} cannot enter maintenance while {detail}; cancel or resolve the re-home plan/migration explicitly",
+                        node_id
+                    ),
+                ));
+            }
+        }
+
         if lifecycle.desired_state.eq_ignore_ascii_case("Maintenance") {
             // The node is already in Maintenance, but the required membership
             // projection must still be applied/verified before this retry can
@@ -11033,34 +11363,98 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.persist_intent_and_succeed_node_control_adopted(
-            "EnterMaintenance",
-            &node_id,
-            &operation_id,
-            audit,
-            || async {
-                self.node_repo
-                    .set_state_preserving_policy(
-                        &NodeStatePatchInput {
-                            node_id: node_id.clone(),
-                            desired_state: NodeState::Maintenance,
-                            desired_generation,
-                            requested_by: Self::normalize_requested_by(&meta),
-                            updated_by: None,
-                            state_reason: Some(request.reason.clone()),
-                            requested_unix_ms: Self::now_ms(),
-                        },
-                        audit.map(AdoptedAudit::insert),
-                    )
-                    .await
-            },
-            || async {
-                self.node_repo
-                    .set_membership_state(&node_id, "maintenance", Self::now_ms())
-                    .await
-            },
-        )
-        .await?;
+        if core_managed {
+            // Core-managed maintenance entry records the force flag and reason
+            // in service-generated, allowlisted audit metadata atomically with
+            // the state mutation. The gRPC request audit row remains the
+            // server adapter's direct evidence for this RPC.
+            let audit_row = crate::node_rehome::rehome_audit(
+                "node_rehome.maintenance_entered",
+                node_id.as_str(),
+                Some(operation_id.as_str()),
+                Some(serde_json::json!({
+                    "node_id": node_id.as_str(),
+                    "operation_id": operation_id.as_str(),
+                    "desired_state": "Maintenance",
+                    "force": request.force,
+                    "reason": request.reason,
+                    "generation": desired_generation.get(),
+                })),
+                chv_controlplane_store::AUDIT_OUTCOME_SUCCESS,
+            );
+            let local_committed = std::sync::atomic::AtomicBool::new(false);
+            let local_adopted = AdoptedAudit::new(&audit_row, &local_committed);
+            self.persist_node_control_intent_adopted(
+                &operation_id,
+                Some(&local_adopted),
+                || async {
+                    self.node_repo
+                        .set_state_preserving_policy(
+                            &NodeStatePatchInput {
+                                node_id: node_id.clone(),
+                                desired_state: NodeState::Maintenance,
+                                desired_generation,
+                                requested_by: Self::normalize_requested_by(&meta),
+                                updated_by: None,
+                                state_reason: Some(request.reason.clone()),
+                                requested_unix_ms: Self::now_ms(),
+                            },
+                            Some(&audit_row),
+                        )
+                        .await
+                },
+            )
+            .await?;
+            if let Err(err) = self
+                .node_repo
+                .set_membership_state(&node_id, "maintenance", Self::now_ms())
+                .await
+            {
+                let err: ControlPlaneServiceError = err.into();
+                self.fail_node_control_operation(
+                    &operation_id,
+                    "INTENT_PERSISTENCE_FAILED",
+                    &err.to_string(),
+                )
+                .await?;
+                return Err(err);
+            }
+            self.complete_rehome_node_control_operation(
+                "EnterMaintenance",
+                &node_id,
+                &operation_id,
+            )
+            .await?;
+        } else {
+            self.persist_intent_and_succeed_node_control_adopted(
+                "EnterMaintenance",
+                &node_id,
+                &operation_id,
+                audit,
+                || async {
+                    self.node_repo
+                        .set_state_preserving_policy(
+                            &NodeStatePatchInput {
+                                node_id: node_id.clone(),
+                                desired_state: NodeState::Maintenance,
+                                desired_generation,
+                                requested_by: Self::normalize_requested_by(&meta),
+                                updated_by: None,
+                                state_reason: Some(request.reason.clone()),
+                                requested_unix_ms: Self::now_ms(),
+                            },
+                            audit.map(AdoptedAudit::insert),
+                        )
+                        .await
+                },
+                || async {
+                    self.node_repo
+                        .set_membership_state(&node_id, "maintenance", Self::now_ms())
+                        .await
+                },
+            )
+            .await?;
+        }
 
         Ok(Self::ok_ack(&operation_id, "enter maintenance accepted"))
     }
@@ -12817,164 +13211,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                         ControlPlaneServiceError::Internal(format!("invalid operation_id: {e}"))
                     })?,
             };
-            let migration_id = format!("mig-{}", operation_id);
-            let operation_ids = crate::migration_core::core_operation_ids(&migration_id)
-                .map_err(Self::map_core_migration_preflight_error)?;
-
-            let plan = crate::migration_shared::shared_preflight_for(
-                self.operation_repo.pool(),
-                self.migration_network_cidr,
-                &crate::migration_shared::PreflightTarget {
-                    vm_id: vm_id.as_str().to_string(),
-                    source_node_id: request.source_node_id.clone(),
-                    dest_node_id: request.destination_node_id.clone(),
-                },
-            )
-            .await
-            .map_err(Self::map_core_migration_preflight_error)?;
-
-            let active: Option<i64> = sqlx::query_scalar(
-                "SELECT 1 FROM migrations WHERE vm_id = ? \
-                 AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention') \
-                 AND migration_id != ?",
-            )
-            .bind(vm_id.as_str())
-            .bind(&migration_id)
-            .fetch_optional(self.operation_repo.pool())
-            .await
-            .map_err(|e| {
-                ControlPlaneServiceError::Internal(format!(
-                    "failed to check active migrations for vm {}: {e}",
-                    vm_id
-                ))
-            })?;
-            if active.is_some() {
-                return Err(Self::map_core_migration_preflight_error(
-                    ChvError::Precondition {
-                        code: "MIGRATION_IN_PROGRESS".to_string(),
-                        reason: format!("vm {vm_id} already has a non-terminal migration"),
-                    },
-                ));
-            }
-
-            let placement_generation: Option<i64> =
-                sqlx::query_scalar("SELECT placement_generation FROM vms WHERE vm_id = ?")
-                    .bind(vm_id.as_str())
-                    .fetch_optional(self.operation_repo.pool())
-                    .await
-                    .map_err(|e| {
-                        ControlPlaneServiceError::Internal(format!(
-                            "failed to read placement generation for vm {}: {e}",
-                            vm_id
-                        ))
-                    })?;
-            let placement_generation =
-                placement_generation
-                    .filter(|value| *value > 0)
-                    .ok_or_else(|| {
-                        Self::map_core_migration_preflight_error(ChvError::Precondition {
-                            code: "MIGRATION_PRECONDITION_FAILED".to_string(),
-                            reason: format!(
-                                "vm {vm_id} has no positive durable placement generation for Core \
-                             migration"
-                            ),
-                        })
-                    })?;
-
-            let source_observe_id =
-                format!("migrate-preflight-source-{}", chv_common::gen_resource_id());
-            let destination_observe_id = format!(
-                "migrate-preflight-destination-{}",
-                chv_common::gen_resource_id()
-            );
-            let source_observation = self
-                .observe_core_vm_state_preflight(
-                    &request.source_node_id,
-                    vm_id.as_str(),
-                    &source_observe_id,
-                )
-                .await?;
-            let destination_observation = self
-                .observe_core_vm_state_preflight(
-                    &request.destination_node_id,
-                    vm_id.as_str(),
-                    &destination_observe_id,
-                )
-                .await?;
-            let now_ms = Self::now_ms();
-            let source_version = crate::migration_core::validate_source_core_observation(
-                &source_observation,
-                &source_observe_id,
-                &request.source_node_id,
-                vm_id.as_str(),
-                now_ms,
-            )
-            .map_err(Self::map_core_migration_preflight_error)?;
-            let destination_version = crate::migration_core::validate_destination_core_observation(
-                &destination_observation,
-                &destination_observe_id,
-                &request.destination_node_id,
-                vm_id.as_str(),
-                now_ms,
-            )
-            .map_err(Self::map_core_migration_preflight_error)?;
-
-            let volume_ids: Vec<ResourceId> = plan
-                .volumes
-                .iter()
-                .map(|volume| volume.volume_id.clone())
-                .collect();
-            let source_node = NodeId::new(request.source_node_id.clone()).map_err(|e| {
-                ControlPlaneServiceError::InvalidArgument(format!("invalid source node id: {e}"))
-            })?;
-            let destination_node =
-                NodeId::new(request.destination_node_id.clone()).map_err(|e| {
-                    ControlPlaneServiceError::InvalidArgument(format!(
-                        "invalid destination node id: {e}"
-                    ))
-                })?;
-            let handoff_epoch = VolumeLeaseRepository::new(self.operation_repo.pool().clone())
-                .preflight_uniform_handoff(&volume_ids, &source_node, &destination_node, None)
-                .await
-                .map_err(|error| {
-                    Self::map_core_migration_preflight_error(ChvError::Precondition {
-                        code: "MIGRATION_LEASE_CONFLICT".to_string(),
-                        reason: format!(
-                            "cannot establish one uniform positive handoff epoch for every volume: \
-                             {error}"
-                        ),
-                    })
-                })?;
-
-            let (definition, definition_json) =
-                crate::migration_core::build_core_destination_definition(
-                    self.operation_repo.pool(),
-                    vm_id.as_str(),
-                    &request.destination_node_id,
-                    &self.migration_kernel_path,
-                    &self.migration_firmware_path,
-                )
-                .await
-                .map_err(Self::map_core_migration_preflight_error)?;
-            if definition.id.as_str() != vm_id.as_str() {
-                return Err(Self::map_core_migration_preflight_error(
-                    ChvError::Precondition {
-                        code: "MIGRATION_PRECONDITION_FAILED".to_string(),
-                        reason: "canonical destination definition VM id mismatch".to_string(),
-                    },
-                ));
-            }
-            let report = crate::migration_core::CoreMigrationPreflightReport::new(
-                definition_json,
-                placement_generation as u64,
-                source_version.expected_vm_version,
-                destination_version.expected_vm_version,
-                handoff_epoch,
-            );
-            let report_json = report
-                .to_json()
-                .map_err(Self::map_core_migration_preflight_error)?;
-            self.create_and_accept_core_migration(
+            self.admit_rehome_core_migration(
                 &meta,
                 node_id,
                 &vm_id,
@@ -12982,11 +13219,6 @@ impl LifecycleService for LifecycleServiceImplementation {
                 &request.destination_node_id,
                 operation_id.clone(),
                 correlation_id,
-                &report,
-                report_json,
-                &operation_ids,
-                source_version.observed_at_ms,
-                destination_version.observed_at_ms,
                 audit,
             )
             .await?;

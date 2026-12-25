@@ -30,6 +30,7 @@ mod network_attachment;
 mod node_client;
 mod node_client_pool;
 pub mod node_endpoint;
+pub mod node_rehome;
 mod node_rehome_preflight;
 mod orchestrator;
 pub mod overlay;
@@ -74,6 +75,7 @@ pub use migration_reaper::MigrationReaper;
 pub use netbox_projection_worker::NetboxProjectionWorker;
 pub use node_client::NodeClient;
 pub use node_client_pool::NodeClientPool;
+pub use node_rehome::{NodeRehomeService, NodeRehomeTickReport};
 pub use orchestrator::Orchestrator;
 pub use overlay::OverlayManager;
 pub use peer_identity::{
@@ -98,6 +100,9 @@ mod tests;
 
 #[cfg(test)]
 mod node_rehome_preflight_tests;
+
+#[cfg(test)]
+mod node_rehome_tests;
 
 #[cfg(test)]
 mod server_audit_tests;
