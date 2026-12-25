@@ -1996,6 +1996,18 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         )
     }
 
+    /// P7-5: `ObserveVmCoreState` is a control-plane → agent read-only
+    /// observation used by migration preflight; the CP-side lifecycle shim
+    /// stays closed.
+    async fn observe_vm_core_state(
+        &self,
+        _request: Request<proto::ObserveVmCoreStateRequest>,
+    ) -> Result<Response<proto::ObserveVmCoreStateResponse>, Status> {
+        Err(tonic::Status::unimplemented(
+            "observe_vm_core_state is dispatched control-plane to agent",
+        ))
+    }
+
     /// E08: the offline volume copy is dispatched control-plane → agent
     /// (`MigrateVolume` on the node channel). There is no agent→control-plane
     /// caller of this surface; the orchestration/journal slice lands the

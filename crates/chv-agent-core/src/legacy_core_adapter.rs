@@ -79,6 +79,8 @@ pub struct CoreMigrateVmInput {
     pub expected_placement_generation: u64,
     pub handoff_epoch: u64,
     pub expected_vm_version: u64,
+    /// P7-5 destination-only canonical `VmDefinition` JSON bytes.
+    pub destination_vm_definition_json: Vec<u8>,
 }
 
 /// Core-managed cancellation fields carried by a `CancelMigrationRequest`.
@@ -556,6 +558,7 @@ pub fn adapt_core_migrate_vm_request(
         expected_placement_generation: request.expected_placement_generation,
         handoff_epoch: request.handoff_epoch,
         expected_vm_version: request.expected_vm_version,
+        destination_vm_definition_json: request.destination_vm_definition_json.clone(),
     };
     adapt_core_migrate_vm(&meta, &request.node_id, input)
 }
@@ -696,6 +699,36 @@ pub fn adapt_core_migrate_vm(
         }
     };
 
+    let destination_vm_definition = if input.destination_vm_definition_json.is_empty() {
+        None
+    } else {
+        if role != MigrationRole::Destination {
+            return invalid(
+                "destination_vm_definition_json",
+                "is valid only for Core role=destination shared-storage memory migration",
+            );
+        }
+        let definition: VmDefinition =
+            serde_json::from_slice(&input.destination_vm_definition_json).map_err(|error| {
+                ChvError::InvalidArgument {
+                    field: "destination_vm_definition_json".to_owned(),
+                    reason: format!("must be canonical VmDefinition JSON: {error}"),
+                }
+            })?;
+        if definition.id != vm_id {
+            return invalid(
+                "destination_vm_definition_json",
+                "definition vm id must match request vm_id",
+            );
+        }
+        definition.validate()?;
+        cellhv_core_types::validate_migration_definition(
+            &definition,
+            chv_hypervisor_api::resources::DEFAULT_BACKEND_CLASS,
+        )?;
+        Some(definition)
+    };
+
     let operation_id = migration_operation_id(&migration_id, role)?;
     if operation_id
         .as_str()
@@ -746,6 +779,7 @@ pub fn adapt_core_migrate_vm(
         expected_placement_generation,
         handoff_epoch,
         receiver_url,
+        destination_vm_definition,
     };
     let submission = SubmitMutation {
         operation_id,
@@ -5415,6 +5449,7 @@ mod tests {
             expected_placement_generation: 4,
             handoff_epoch: 5,
             expected_vm_version: 2,
+            destination_vm_definition_json: Vec::new(),
         }
     }
 
@@ -5455,6 +5490,7 @@ mod tests {
                 expected_placement_generation: version(4),
                 handoff_epoch: version(5),
                 receiver_url: "tcp://10.0.0.2:49152".into(),
+                destination_vm_definition: None,
             }
         );
         assert_eq!(intent.submission.expected_vm_version, Some(version(2)));
@@ -5506,6 +5542,7 @@ mod tests {
                 expected_placement_generation: version(4),
                 handoff_epoch: version(5),
                 receiver_url: "tcp://10.0.0.9:49200".into(),
+                destination_vm_definition: None,
             }
         );
 
@@ -5807,6 +5844,7 @@ mod tests {
             handoff_epoch: 5,
             expected_vm_version: 2,
             role: proto::MigrationRole::Source as i32,
+            destination_vm_definition_json: Vec::new(),
         };
         let intent = adapt_core_migrate_vm_request(&request, None).unwrap();
         assert_eq!(
@@ -5846,6 +5884,217 @@ mod tests {
         assert_eq!(
             cancel_intent.submission.metadata.external_operation_id,
             "op-migrate-original"
+        );
+    }
+
+    fn valid_migration_destination_definition(vm_id: &str) -> VmDefinition {
+        VmDefinition {
+            id: VmId::new(vm_id).unwrap(),
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
+            name: format!("{vm_id}-guest"),
+            boot: BootSpec::new("/kernel").unwrap(),
+            compute: ComputeSpec::new(2, 1024).unwrap(),
+            storage: vec![StorageAttachmentRef {
+                attachment_id: "vol-0".to_owned(),
+                storage_ref: "vol-0".to_owned(),
+                read_only: false,
+                size_bytes: None,
+                seed_from: None,
+                backend_class: Some("nfs".to_owned()),
+                nfs_mount_path: Some("/mnt/chv-shared".to_owned()),
+                nfs_fsid: Some("0x5f3a1c2b0000000a".to_owned()),
+                image_type: Some("raw".to_owned()),
+                migratable: Some(true),
+                direct: Some(true),
+                locator: None,
+            }],
+            networks: vec![],
+            requested_power_state: RequestedPowerState::Stopped,
+            observed_power_state: ObservedPowerState::Unknown,
+            resource_version: ResourceVersion::ONE,
+            cloud_init_userdata: None,
+            hypervisor_tuning: Some(HypervisorTuning {
+                memory_shared: Some(true),
+                ..HypervisorTuning::default()
+            }),
+            vsock: None,
+        }
+    }
+
+    fn migrate_destination_input_with_definition(definition: &VmDefinition) -> CoreMigrateVmInput {
+        let mut input = migrate_input(proto::MigrationRole::Destination);
+        input.vm_id = definition.id.as_str().to_owned();
+        input.receiver_url.clear();
+        input.destination_receiver_url = Some("tcp://10.0.0.9:49200".into());
+        input.destination_vm_definition_json = serde_json::to_vec(definition).unwrap();
+        input
+    }
+
+    #[test]
+    fn migrate_destination_validates_and_carries_the_staged_vm_definition() {
+        let definition = valid_migration_destination_definition("vm-1");
+        let input = migrate_destination_input_with_definition(&definition);
+        let intent = adapt_core_migrate_vm(&destination_meta(), "node-b", input)
+            .expect("valid destination definition must adapt");
+        let MutationCommand::MigrateVm {
+            destination_vm_definition,
+            ..
+        } = intent.submission.command
+        else {
+            panic!("expected MigrateVm command");
+        };
+        assert_eq!(destination_vm_definition, Some(definition));
+
+        // Malformed JSON, id mismatch, and VmDefinition::validate failures all
+        // refuse at the adapter boundary before journaling.
+        let mut malformed = migrate_input(proto::MigrationRole::Destination);
+        malformed.receiver_url.clear();
+        malformed.destination_receiver_url = Some("tcp://10.0.0.9:49200".into());
+        malformed.destination_vm_definition_json = b"not-json".to_vec();
+        let error = adapt_core_migrate_vm(&destination_meta(), "node-b", malformed)
+            .expect_err("malformed definition JSON must refuse");
+        assert!(
+            matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "destination_vm_definition_json"),
+            "{error:?}"
+        );
+
+        let wrong_id = valid_migration_destination_definition("vm-other");
+        let mut wrong_id_input = migrate_destination_input_with_definition(&wrong_id);
+        wrong_id_input.vm_id = "vm-1".to_owned();
+        let error = adapt_core_migrate_vm(&destination_meta(), "node-b", wrong_id_input)
+            .expect_err("definition vm id mismatch must refuse");
+        assert!(
+            matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "destination_vm_definition_json"),
+            "{error:?}"
+        );
+
+        let mut invalid = valid_migration_destination_definition("vm-1");
+        invalid.name = String::new();
+        let error = adapt_core_migrate_vm(
+            &destination_meta(),
+            "node-b",
+            migrate_destination_input_with_definition(&invalid),
+        )
+        .expect_err("invalid VmDefinition must refuse");
+        assert!(
+            matches!(error, ChvError::InvalidArgument { ref field, ref reason } if field == "destination_vm_definition_json" && reason.contains("vm.name")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn migrate_destination_enforces_every_shared_migration_definition_refusal() {
+        type DefinitionMutation = Box<dyn Fn(&mut VmDefinition)>;
+        let cases: Vec<(&str, DefinitionMutation)> = vec![
+            (
+                "local storage",
+                Box::new(|definition| {
+                    definition.storage[0].backend_class = Some("local".to_owned());
+                }),
+            ),
+            (
+                "qcow2 image",
+                Box::new(|definition| {
+                    definition.storage[0].image_type = Some("qcow2".to_owned());
+                }),
+            ),
+            (
+                "read-only volume",
+                Box::new(|definition| {
+                    definition.storage[0].read_only = true;
+                }),
+            ),
+            (
+                "buffered io",
+                Box::new(|definition| {
+                    definition.storage[0].direct = Some(false);
+                }),
+            ),
+            (
+                "export path identity",
+                Box::new(|definition| {
+                    definition.storage[0].nfs_mount_path = Some("/mnt/chv-shared/".to_owned());
+                }),
+            ),
+            (
+                "seed outside export",
+                Box::new(|definition| {
+                    definition.storage[0].seed_from = Some("/outside/seed.img".to_owned());
+                }),
+            ),
+            (
+                "memory not shared",
+                Box::new(|definition| {
+                    definition.hypervisor_tuning = None;
+                }),
+            ),
+            (
+                "unsupported network",
+                Box::new(|definition| {
+                    definition.networks.push(NetworkAttachmentRef {
+                        attachment_id: "nic-0".to_owned(),
+                        network_ref: "net-0".to_owned(),
+                        mac_address: Some("02:00:00:00:00:11".to_owned()),
+                        addressing: None,
+                        firewall_policy_json: None,
+                        l2: None,
+                    });
+                }),
+            ),
+        ];
+        for (label, mutate) in cases {
+            let mut definition = valid_migration_destination_definition("vm-1");
+            mutate(&mut definition);
+            let error = adapt_core_migrate_vm(
+                &destination_meta(),
+                "node-b",
+                migrate_destination_input_with_definition(&definition),
+            )
+            .expect_err(label);
+            assert!(
+                matches!(error, ChvError::Precondition { ref code, .. } if code.starts_with("MIGRATION_")),
+                "{label}: {error:?}"
+            );
+        }
+
+        // Unsafe storage ids are InvalidArgument, not a semantic precondition.
+        let mut unsafe_id = valid_migration_destination_definition("vm-1");
+        unsafe_id.storage[0].storage_ref = "../escape".to_owned();
+        let error = adapt_core_migrate_vm(
+            &destination_meta(),
+            "node-b",
+            migrate_destination_input_with_definition(&unsafe_id),
+        )
+        .expect_err("unsafe storage id must refuse");
+        assert!(
+            matches!(error, ChvError::InvalidArgument { ref field, ref reason } if field == "destination_vm_definition_json" && reason.contains("storage.storage_ref")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn migrate_source_and_unqualified_roles_reject_destination_definition_field() {
+        let definition = valid_migration_destination_definition("vm-1");
+        let json = serde_json::to_vec(&definition).unwrap();
+
+        let mut source = migrate_input(proto::MigrationRole::Source);
+        source.destination_vm_definition_json = json.clone();
+        let error = adapt_core_migrate_vm(&meta(), "node-a", source)
+            .expect_err("source role must reject destination definition");
+        assert!(
+            matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "destination_vm_definition_json"),
+            "{error:?}"
+        );
+
+        let mut unspecified = migrate_input(proto::MigrationRole::Unspecified);
+        unspecified.destination_vm_definition_json = json;
+        let error = adapt_core_migrate_vm(&meta(), "node-a", unspecified)
+            .expect_err("unspecified role must reject destination definition");
+        assert!(
+            matches!(error, ChvError::InvalidArgument { .. }),
+            "{error:?}"
         );
     }
 }

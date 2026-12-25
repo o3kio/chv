@@ -351,11 +351,26 @@ pub struct MigrationRecoveryReport {
     /// disappeared mid-pass). A row that still exists remains non-terminal for
     /// the reaper/operator; the pass never guesses a terminal state.
     pub unresolved: usize,
+    /// P7-5: Core-lane rows left non-terminal for the idempotent Core
+    /// executor/orchestrator to resume from their immutable fences and durable
+    /// markers. Startup recovery never terminalizes, rolls back, or forward-
+    /// recovers a Core row through legacy helpers.
+    pub deferred_core: usize,
+    /// P7-5: parent `MigrateVm` operations of Core migration rows that were
+    /// still `Running` at startup and were returned to `Accepted` for the
+    /// normal orchestrator claim/dispatch path to drive through the idempotent
+    /// Core executor. Includes terminal Core migration rows whose parent
+    /// operation was not finished before the crash.
+    pub requeued_core: usize,
 }
 
 impl MigrationRecoveryReport {
     pub fn is_empty(&self) -> bool {
-        self.reconciled.is_empty() && self.already_terminal == 0 && self.unresolved == 0
+        self.reconciled.is_empty()
+            && self.already_terminal == 0
+            && self.unresolved == 0
+            && self.deferred_core == 0
+            && self.requeued_core == 0
     }
 }
 
@@ -432,13 +447,59 @@ impl MigrationRegistry {
                 }
                 ReconcileRowOutcome::AlreadyTerminal => report.already_terminal += 1,
                 ReconcileRowOutcome::Unresolved => report.unresolved += 1,
+                ReconcileRowOutcome::DeferredCore => report.deferred_core += 1,
             }
+        }
+
+        // P7-5: a Core row is driven only by the idempotent Core executor from
+        // its immutable fences and durable markers. Startup recovery runs
+        // before workers start, so:
+        //   * `Running` parent `MigrateVm` operations of Core rows are CAS-
+        //     requeued to `Accepted` (including terminal migration rows whose
+        //     parent operation was not finished before the crash);
+        //   * every exact Core row whose parent operation is claimable or
+        //     recoverable (`Accepted`, `Running`, or defensively
+        //     `RetryPending`) has `updated_at` refreshed so admitted-but-
+        //     unclaimed rows and repeated crashes between requeue and claim
+        //     stay fresh for the next orchestrator tick.
+        // Both happen in one `BEGIN IMMEDIATE` transaction, so there is no
+        // window where an operation is claimable while its migration freshness
+        // is stale and an immediate reaper scan cannot see a just-recovered row
+        // as stalled. Only `Running -> Accepted` changes operation status;
+        // legacy and unknown-lane rows are untouched, and no Core
+        // fence/report/marker/retry counter is mutated.
+        let core_recovery = self
+            .repository
+            .recover_core_migration_operations_after_restart()
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!("failed to recover Core migration operations: {e}"),
+            })?;
+        report.requeued_core = core_recovery.requeued_operation_ids.len();
+        if !core_recovery.requeued_operation_ids.is_empty() {
+            tracing::warn!(
+                count = core_recovery.requeued_operation_ids.len(),
+                refreshed_core_rows = core_recovery.refreshed_core_rows,
+                operation_ids = ?core_recovery.requeued_operation_ids,
+                "restart recovery requeued Running Core migration operations to Accepted for \
+                 idempotent Core execution"
+            );
+        }
+        if core_recovery.refreshed_core_rows > 0 {
+            tracing::info!(
+                refreshed_core_rows = core_recovery.refreshed_core_rows,
+                requeued = core_recovery.requeued_operation_ids.len(),
+                "restart recovery refreshed Core migration freshness for claimable/recoverable \
+                 operations"
+            );
         }
 
         // Review follow-up: a release that failed during a rollback leaves a
         // prepared ticket no owner will ever reclaim (the row is terminal and
-        // is never rescanned). Sweep every ticket named by a terminal or
-        // missing migration now, before any new attempt can collide with it.
+        // is never rescanned). Sweep every ticket named by a terminal legacy
+        // migration (or a missing row) now, before any new attempt can collide
+        // with it. Core/unknown-lane rows are excluded: Core ticket cleanup is
+        // owner-scoped on the Core lane and never runs through legacy sweeps.
         let released =
             crate::migration_shared::release_orphaned_handoff_tickets(self.repository.pool()).await;
         if released > 0 {
@@ -455,6 +516,36 @@ impl MigrationRegistry {
         &self,
         mut row: MigrationRecord,
     ) -> Result<ReconcileRowOutcome, ChvError> {
+        // P7-5: branch on the persisted lane before any legacy recovery.
+        // Core rows are resumed idempotently by `execute_core_migration` from
+        // their immutable fences and durable markers, so startup recovery must
+        // leave them non-terminal (never run legacy phase-only rollback,
+        // `forward_recover_post_cutover`, or `release_stale_handoff_tickets`).
+        // Unknown lanes fail closed untouched.
+        match crate::migration_core::MigrationLane::from_persisted(&row.migration_lane) {
+            Ok(crate::migration_core::MigrationLane::Core) => {
+                tracing::warn!(
+                    migration_id = %row.migration_id,
+                    operation_id = %row.operation_id,
+                    phase = %row.phase,
+                    "Core migration row left non-terminal for idempotent Core recovery; \
+                     legacy restart reconciliation skipped"
+                );
+                return Ok(ReconcileRowOutcome::DeferredCore);
+            }
+            Ok(crate::migration_core::MigrationLane::Legacy) => {}
+            Err(error) => {
+                tracing::warn!(
+                    migration_id = %row.migration_id,
+                    operation_id = %row.operation_id,
+                    lane = %row.migration_lane,
+                    error = %error,
+                    "migration row has an unknown lane; refusing legacy restart recovery"
+                );
+                return Ok(ReconcileRowOutcome::Unresolved);
+            }
+        }
+
         // D-CL2 hard rule 7: a shared migration interrupted after cutover may
         // already have moved the only writer to the destination. Recovery must
         // finish activation and placement forward before any terminal mapping;
@@ -613,6 +704,7 @@ enum ReconcileRowOutcome {
     Reconciled(RecoveredMigration),
     AlreadyTerminal,
     Unresolved,
+    DeferredCore,
 }
 
 /// Deterministic terminal mapping for a non-terminal phase observed at
@@ -2007,10 +2099,12 @@ pub(crate) async fn update_migration_phase(
                    completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                    agent_cancel_pending = CASE
                        WHEN ? = 'Completed' THEN 0
-                       WHEN ? IN ('Failed', 'RolledBack') THEN 1
+                       WHEN ? IN ('Failed', 'RolledBack')
+                            AND migration_lane = 'legacy' THEN 1
                        ELSE agent_cancel_pending
                    END
                WHERE migration_id = ?
+                 AND migration_lane = 'legacy'
                  AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')"#,
         )
         .bind(phase.as_str())
@@ -2028,6 +2122,7 @@ pub(crate) async fn update_migration_phase(
             r#"UPDATE migrations
                SET phase = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
                WHERE migration_id = ?
+                 AND migration_lane = 'legacy'
                  AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')"#,
         )
         .bind(phase.as_str())
@@ -2140,94 +2235,192 @@ pub async fn request_migration_cancel_with_audit(
             reason: format!("failed to begin migration cancel transaction for {migration_id}: {e}"),
         })?;
 
-    // Look up current phase and existing flag in one read inside the tx.
-    let row: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT phase, cancel_requested_at FROM migrations WHERE migration_id = ?")
-            .bind(migration_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| ChvError::Internal {
-                reason: format!("failed to look up migration {migration_id} for cancel: {e}"),
-            })?;
+    // Look up current phase, lane, cancel state, and durable boundary markers
+    // in one read inside the tx.
+    #[derive(sqlx::FromRow)]
+    struct CancelLookupRow {
+        phase: String,
+        cancel_requested_at: Option<String>,
+        migration_lane: String,
+        core_cancel_state: String,
+        send_invoked_at: Option<String>,
+        destination_receiver_ready_at: Option<String>,
+    }
+    let row: Option<CancelLookupRow> = sqlx::query_as(
+        "SELECT phase, cancel_requested_at, migration_lane, core_cancel_state, \
+                send_invoked_at, destination_receiver_ready_at \
+           FROM migrations WHERE migration_id = ?",
+    )
+    .bind(migration_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| ChvError::Internal {
+        reason: format!("failed to look up migration {migration_id} for cancel: {e}"),
+    })?;
 
     let repo = chv_controlplane_store::MigrationRepository::new(pool.clone());
     let outcome = match row {
         None => CancelMigrationOutcome::NotFound,
-        Some((phase, existing_flag)) => {
-            // Once terminal, cancel is meaningless — do not flip the flag. A
-            // `Failed`/`RolledBack` row, however, may still have a detached source
-            // agent task: queue the agent-side cancel so an operator-initiated
-            // cancel of an already-terminal migration can still abort it (#656).
-            if matches!(
+        Some(CancelLookupRow {
+            phase,
+            cancel_requested_at: existing_flag,
+            migration_lane,
+            core_cancel_state,
+            send_invoked_at,
+            destination_receiver_ready_at,
+        }) => {
+            let lane = crate::migration_core::MigrationLane::from_persisted(&migration_lane)
+                .map_err(|error| ChvError::Precondition {
+                    code: "MIGRATION_LANE_UNKNOWN".to_string(),
+                    reason: format!(
+                        "migration {migration_id} has unknown persisted lane \
+                         {migration_lane:?}; refusing cancel: {error}"
+                    ),
+                })?;
+            let terminal = matches!(
                 phase.as_str(),
                 "Completed" | "Failed" | "RolledBack" | "NeedsAttention"
-            ) {
-                // `Failed`/`RolledBack` may still have a detached agent task to abort.
-                // `NeedsAttention` is post-send ambiguity: the runbook forbids aborting
-                // a possibly-live receiver, so it never queues an agent cancel.
-                if matches!(phase.as_str(), "Failed" | "RolledBack") {
-                    repo.mark_agent_cancel_pending_in_tx(&mut tx, migration_id)
+            );
+            match lane {
+                crate::migration_core::MigrationLane::Legacy => {
+                    // Once terminal, cancel is meaningless — do not flip the flag. A
+                    // `Failed`/`RolledBack` row, however, may still have a detached source
+                    // agent task: queue the agent-side cancel so an operator-initiated
+                    // cancel of an already-terminal migration can still abort it (#656).
+                    if terminal {
+                        if matches!(phase.as_str(), "Failed" | "RolledBack") {
+                            repo.mark_agent_cancel_pending_in_tx(&mut tx, migration_id)
+                                .await
+                                .map_err(|e| ChvError::Internal {
+                                    reason: format!(
+                                        "failed to queue agent cancel for terminal migration {migration_id}: {e}"
+                                    ),
+                                })?;
+                        }
+                        CancelMigrationOutcome::AlreadyTerminal
+                    } else if existing_flag.is_some() {
+                        CancelMigrationOutcome::AlreadyRequested
+                    } else {
+                        // Set the flag. The phase guard in WHERE is belt-and-suspenders against a
+                        // race where the migration completed between the SELECT above and this UPDATE.
+                        let affected = sqlx::query(
+                            r#"UPDATE migrations
+                                  SET cancel_requested_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                                WHERE migration_id = ?
+                                  AND migration_lane = 'legacy'
+                                  AND cancel_requested_at IS NULL
+                                  AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')"#,
+                        )
+                        .bind(migration_id)
+                        .execute(&mut *tx)
                         .await
                         .map_err(|e| ChvError::Internal {
-                            reason: format!(
-                                "failed to queue agent cancel for terminal migration {migration_id}: {e}"
-                            ),
-                        })?;
-                }
-                CancelMigrationOutcome::AlreadyTerminal
-            } else if existing_flag.is_some() {
-                CancelMigrationOutcome::AlreadyRequested
-            } else {
-                // Set the flag. The phase guard in WHERE is belt-and-suspenders against a
-                // race where the migration completed between the SELECT above and this UPDATE.
-                let affected = sqlx::query(
-                    r#"UPDATE migrations
-                          SET cancel_requested_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-                        WHERE migration_id = ?
-                          AND cancel_requested_at IS NULL
-                          AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')"#,
-                )
-                .bind(migration_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| ChvError::Internal {
-                    reason: format!("failed to set cancel flag for {migration_id}: {e}"),
-                })?
-                .rows_affected();
+                            reason: format!("failed to set cancel flag for {migration_id}: {e}"),
+                        })?
+                        .rows_affected();
 
-                if affected == 0 {
-                    // Race: another writer set the flag, or migration reached terminal
-                    // phase. Re-read inside the same transaction for a precise outcome.
-                    let phase_now: Option<String> =
-                        sqlx::query_scalar("SELECT phase FROM migrations WHERE migration_id = ?")
+                        if affected == 0 {
+                            // Race: another writer set the flag, or migration reached terminal
+                            // phase. Re-read inside the same transaction for a precise outcome.
+                            let phase_now: Option<String> = sqlx::query_scalar(
+                                "SELECT phase FROM migrations WHERE migration_id = ?",
+                            )
                             .bind(migration_id)
                             .fetch_optional(&mut *tx)
                             .await
                             .map_err(|e| ChvError::Internal {
                                 reason: format!("failed to recheck phase after cancel race: {e}"),
                             })?;
-                    match phase_now.as_deref() {
-                        Some("Failed") | Some("RolledBack") => {
-                            // We lost the race to a terminal transition that may have been
-                            // written by an older/agent-reported path. Queue the
-                            // agent-side cancel here too instead of assuming it happened.
-                            repo.mark_agent_cancel_pending_in_tx(&mut tx, migration_id)
-                                .await
-                                .map_err(|e| ChvError::Internal {
-                                    reason: format!(
-                                        "failed to queue agent cancel after terminal race for {migration_id}: {e}"
-                                    ),
-                                })?;
-                            CancelMigrationOutcome::AlreadyTerminal
+                            match phase_now.as_deref() {
+                                Some("Failed") | Some("RolledBack") => {
+                                    // We lost the race to a terminal transition that may have been
+                                    // written by an older/agent-reported path. Queue the
+                                    // agent-side cancel here too instead of assuming it happened.
+                                    repo.mark_agent_cancel_pending_in_tx(&mut tx, migration_id)
+                                        .await
+                                        .map_err(|e| ChvError::Internal {
+                                            reason: format!(
+                                                "failed to queue agent cancel after terminal race for {migration_id}: {e}"
+                                            ),
+                                        })?;
+                                    CancelMigrationOutcome::AlreadyTerminal
+                                }
+                                Some("Completed") | Some("NeedsAttention") => {
+                                    CancelMigrationOutcome::AlreadyTerminal
+                                }
+                                Some(_) => CancelMigrationOutcome::AlreadyRequested,
+                                None => CancelMigrationOutcome::NotFound,
+                            }
+                        } else {
+                            CancelMigrationOutcome::Requested
                         }
-                        Some("Completed") | Some("NeedsAttention") => {
-                            CancelMigrationOutcome::AlreadyTerminal
-                        }
-                        Some(_) => CancelMigrationOutcome::AlreadyRequested,
-                        None => CancelMigrationOutcome::NotFound,
                     }
-                } else {
-                    CancelMigrationOutcome::Requested
+                }
+                crate::migration_core::MigrationLane::Core => {
+                    // P7-5: Core cancellation never queues the legacy detached-task
+                    // marker and never confirms from an ack here. Pre-send/pre-
+                    // receiver-ready cancellation enters `requested` for the Core
+                    // cleanup drain; once send or durable receiver-ready is reached
+                    // it is parked `needs_attention` and can never roll back/confirm.
+                    if terminal {
+                        CancelMigrationOutcome::AlreadyTerminal
+                    } else if existing_flag.is_some()
+                        || !matches!(core_cancel_state.as_str(), "none")
+                    {
+                        CancelMigrationOutcome::AlreadyRequested
+                    } else {
+                        let boundary_reached = send_invoked_at.is_some()
+                            || destination_receiver_ready_at.is_some()
+                            || matches!(phase.as_str(), "Cutover" | "Activating");
+                        let next_state = if boundary_reached {
+                            "needs_attention"
+                        } else {
+                            "requested"
+                        };
+                        let affected = sqlx::query(
+                            r#"UPDATE migrations
+                                  SET cancel_requested_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                                      core_cancel_state = ?
+                                WHERE migration_id = ?
+                                  AND migration_lane = 'core'
+                                  AND cancel_requested_at IS NULL
+                                  AND core_cancel_state = 'none'
+                                  AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')"#,
+                        )
+                        .bind(next_state)
+                        .bind(migration_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| ChvError::Internal {
+                            reason: format!(
+                                "failed to set Core cancel state for {migration_id}: {e}"
+                            ),
+                        })?
+                        .rows_affected();
+                        if affected == 0 {
+                            let phase_now: Option<String> = sqlx::query_scalar(
+                                "SELECT phase FROM migrations WHERE migration_id = ?",
+                            )
+                            .bind(migration_id)
+                            .fetch_optional(&mut *tx)
+                            .await
+                            .map_err(|e| ChvError::Internal {
+                                reason: format!(
+                                    "failed to recheck Core phase after cancel race: {e}"
+                                ),
+                            })?;
+                            match phase_now.as_deref() {
+                                Some("Completed")
+                                | Some("Failed")
+                                | Some("RolledBack")
+                                | Some("NeedsAttention") => CancelMigrationOutcome::AlreadyTerminal,
+                                Some(_) => CancelMigrationOutcome::AlreadyRequested,
+                                None => CancelMigrationOutcome::NotFound,
+                            }
+                        } else {
+                            CancelMigrationOutcome::Requested
+                        }
+                    }
                 }
             }
         }
@@ -2548,7 +2741,8 @@ pub async fn update_migration_progress(
     // `wait_for_cutover` apply its bounded deadline, so a destination
     // `Completed` still advances the row.
     let shared_row: Option<SharedMigrationRow> = sqlx::query_as(
-        r#"SELECT mode, phase, send_invoked_at, source_node_id, destination_node_id
+        r#"SELECT mode, phase, send_invoked_at, source_node_id, destination_node_id,
+                  migration_lane
            FROM migrations
            WHERE vm_id = ? AND operation_id = ?
            ORDER BY started_at DESC
@@ -2562,10 +2756,41 @@ pub async fn update_migration_progress(
         reason: format!("failed to classify migration progress report: {e}"),
     })?;
 
+    // P7-5: legacy progress reports may only ever mutate legacy rows. Core
+    // rows are driven exclusively by durable Core markers and strict
+    // observation; unknown lanes fail closed. Dropping with Ok avoids a poison
+    // pill while guaranteeing no legacy `SharedTerminal::AgentCancel` or phase
+    // write can touch Core state.
+    if let Some((_, stored_phase, _, _, _, migration_lane)) = shared_row.as_ref() {
+        if migration_lane != "legacy" {
+            metrics::counter!(
+                chv_observability::CHV_MIGRATION_PROGRESS_DROPPED_TOTAL,
+                "stored_phase" => stored_phase.clone(),
+                "reported_phase" => phase_str,
+            )
+            .increment(1);
+            warn!(
+                vm_id = %vm_id,
+                operation_id = %operation_id,
+                migration_lane = %migration_lane,
+                stored_phase = %stored_phase,
+                reported_phase = %phase_str,
+                "dropped legacy progress report for a non-legacy migration lane"
+            );
+            return Ok(());
+        }
+    }
+
     let mut effective_phase = phase_str;
     let mut shared_terminal = SharedTerminal::None;
-    if let Some((Some(mode), stored_phase, send_invoked_at, source_node_id, _destination_node_id)) =
-        shared_row.as_ref()
+    if let Some((
+        Some(mode),
+        stored_phase,
+        send_invoked_at,
+        source_node_id,
+        _destination_node_id,
+        _migration_lane,
+    )) = shared_row.as_ref()
     {
         if mode == "shared_storage_memory"
             && !chv_controlplane_store::is_terminal_phase(stored_phase)
@@ -2635,7 +2860,7 @@ pub async fn update_migration_progress(
             // first and never overwrites a more specific one.
             let role = if shared_row
                 .as_ref()
-                .is_some_and(|(_, _, _, source, _)| source == node_id)
+                .is_some_and(|(_, _, _, source, _, _)| source == node_id)
             {
                 "source"
             } else {
@@ -2688,6 +2913,7 @@ pub async fn update_migration_progress(
                updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
                {}
            WHERE vm_id = ? AND operation_id = ?
+             AND migration_lane = 'legacy'
              AND (source_node_id = ? OR destination_node_id = ?)
              AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')"#,
         completed_at_clause
@@ -3051,6 +3277,11 @@ pub(crate) async fn complete_migration_atomically(
         reason: format!("failed to begin transaction for migration completion: {e}"),
     })?;
 
+    let expected_placement_generation = i64::try_from(state.expected_placement_generation)
+        .map_err(|e| ChvError::Internal {
+            reason: format!("invalid expected placement generation: {e}"),
+        })?;
+
     // Only the current non-terminal owner may complete the migration. A
     // reaper/operator/recovery terminal transition (or a queued agent cancel)
     // means another actor ended control-plane ownership; resurrecting the row
@@ -3058,6 +3289,12 @@ pub(crate) async fn complete_migration_atomically(
     // `Completed` row is idempotent success: the source agent reports
     // `Completed` *before* the control plane resumes placement, so this path
     // must still move `vm_desired_state` to the destination.
+    //
+    // P7-5: Core rows additionally require their persisted immutable fences,
+    // exact placement generation, and every durable Core proof marker
+    // (receiver-ready, send-invoked, cutover, activation observed, destination
+    // promoted) with no pending/cancelled state. Unknown lanes fail closed;
+    // the legacy predicate is unchanged.
     let updated = sqlx::query(
         r#"UPDATE migrations
            SET phase = 'Completed',
@@ -3065,15 +3302,70 @@ pub(crate) async fn complete_migration_atomically(
                completed_at = COALESCE(completed_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
            WHERE migration_id = ?
              AND phase NOT IN ('Failed', 'RolledBack', 'NeedsAttention')
-             AND agent_cancel_pending = 0"#,
+             AND agent_cancel_pending = 0
+             AND (
+                   migration_lane = 'legacy'
+                OR (
+                       migration_lane = 'core'
+                   AND mode = 'shared_storage_memory'
+                   AND phase IN ('Activating', 'Completed')
+                   AND vm_id = ?
+                   AND destination_node_id = ?
+                   AND send_invoked_at IS NOT NULL
+                   AND destination_receiver_ready_at IS NOT NULL
+                   AND cutover_at IS NOT NULL
+                   AND destination_activation_observed_at IS NOT NULL
+                   AND destination_promoted_at IS NOT NULL
+                   AND source_expected_vm_version > 0
+                   AND destination_expected_vm_version > 0
+                   AND core_placement_generation = ?
+                   AND core_handoff_epoch > 0
+                   AND source_core_operation_id IS NOT NULL
+                   AND destination_core_operation_id IS NOT NULL
+                   AND cancel_source_core_operation_id IS NOT NULL
+                   AND cancel_destination_core_operation_id IS NOT NULL
+                   AND preflight_report_json IS NOT NULL
+                   AND core_cancel_state = 'none'
+                   AND cancel_requested_at IS NULL
+                )
+             )"#,
     )
     .bind(&state.migration_id)
+    .bind(&state.vm_id)
+    .bind(&state.dest_node_id)
+    .bind(expected_placement_generation)
     .execute(&mut *tx)
     .await
     .map_err(|e| ChvError::Internal {
         reason: format!("failed to mark migration completed: {e}"),
     })?;
     if updated.rows_affected() != 1 {
+        let lane: Option<String> =
+            sqlx::query_scalar("SELECT migration_lane FROM migrations WHERE migration_id = ?")
+                .bind(&state.migration_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .unwrap_or(None);
+        if lane.as_deref() == Some("core") {
+            return Err(ChvError::Precondition {
+                code: "MIGRATION_CORE_FENCE_MISMATCH".to_string(),
+                reason: format!(
+                    "Core migration {} cannot Complete: persisted lane/markers/fences, \
+                     placement generation, or cancellation state do not satisfy Core \
+                     completion guards",
+                    state.migration_id
+                ),
+            });
+        }
+        if lane.is_some() && lane.as_deref() != Some("legacy") {
+            return Err(ChvError::Precondition {
+                code: "MIGRATION_LANE_UNKNOWN".to_string(),
+                reason: format!(
+                    "migration {} has unknown persisted lane {:?}; refusing completion",
+                    state.migration_id, lane
+                ),
+            });
+        }
         return Err(ChvError::Internal {
             reason: format!(
                 "migration {} is no longer owned by this task (terminal or cancel pending); refusing to mark it Completed",
@@ -3136,7 +3428,14 @@ pub(crate) async fn complete_migration_atomically(
 
 /// E09: the stored shape a shared-mode progress report is classified against:
 /// `(mode, phase, send_invoked_at, source_node_id, destination_node_id)`.
-type SharedMigrationRow = (Option<String>, String, Option<String>, String, String);
+type SharedMigrationRow = (
+    Option<String>,
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+);
 
 /// E09: the durable phase outcome of one shared-mode progress report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5513,5 +5812,685 @@ mod tests {
         .expect("read migration");
         assert_eq!(phase, "Activating");
         assert_eq!(bytes, 0, "a dropped report must not mutate the row");
+    }
+    // ---------------------------------------------------------------------------
+    // P7-5 Core migration recovery/cancel/progress/completion lane tests.
+    // ---------------------------------------------------------------------------
+
+    async fn seed_core_migration_row_for_tests(
+        pool: &StorePool,
+        vm_id: &str,
+        phase: &str,
+    ) -> MigrationRecord {
+        let fixture = crate::migration_core::tests::core_migration_test_row(vm_id);
+        sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES (?, ?)")
+            .bind(vm_id)
+            .bind(vm_id)
+            .execute(pool)
+            .await
+            .expect("insert core vm");
+        sqlx::query(
+            r#"INSERT INTO operations
+               (operation_id, idempotency_key, resource_kind, resource_id,
+                operation_type, status, requested_at)
+           VALUES (?, ?, 'vm', ?, 'MigrateVm', 'Running',
+                   strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))"#,
+        )
+        .bind(&fixture.operation_id)
+        .bind(format!("idem-{vm_id}"))
+        .bind(vm_id)
+        .execute(pool)
+        .await
+        .expect("insert core operation");
+
+        let repo = MigrationRepository::new(pool.clone());
+        repo.create_core_migration(&chv_controlplane_store::NewCoreMigration {
+            migration_id: &fixture.migration_id,
+            operation_id: &fixture.operation_id,
+            vm_id,
+            source_node_id: &fixture.source_node_id,
+            destination_node_id: &fixture.destination_node_id,
+            source_expected_vm_version: fixture.source_expected_vm_version.unwrap() as u64,
+            destination_expected_vm_version: fixture.destination_expected_vm_version.unwrap()
+                as u64,
+            placement_generation: fixture.core_placement_generation.unwrap() as u64,
+            handoff_epoch: fixture.core_handoff_epoch.unwrap() as u64,
+            source_core_operation_id: fixture.source_core_operation_id.as_deref().unwrap(),
+            destination_core_operation_id: fixture
+                .destination_core_operation_id
+                .as_deref()
+                .unwrap(),
+            cancel_source_core_operation_id: fixture
+                .cancel_source_core_operation_id
+                .as_deref()
+                .unwrap(),
+            cancel_destination_core_operation_id: fixture
+                .cancel_destination_core_operation_id
+                .as_deref()
+                .unwrap(),
+            source_observed_at_ms: fixture.source_observed_at_ms.unwrap(),
+            destination_observed_at_ms: fixture.destination_observed_at_ms.unwrap(),
+            preflight_report_json: fixture.preflight_report_json.as_deref(),
+        })
+        .await
+        .expect("insert core migration");
+        if phase != "PreflightPassed" {
+            sqlx::query("UPDATE migrations SET phase = ? WHERE migration_id = ?")
+                .bind(phase)
+                .bind(&fixture.migration_id)
+                .execute(pool)
+                .await
+                .expect("set core phase");
+        }
+        repo.get(&fixture.migration_id)
+            .await
+            .expect("read core migration")
+            .expect("core migration exists")
+    }
+
+    #[tokio::test]
+    async fn core_rows_are_deferred_by_restart_recovery_and_never_reconciled_as_legacy() {
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let seeded =
+            seed_core_migration_row_for_tests(&test_db.pool, "vm-core-restart", "Prepared").await;
+        // Make the Core row stale so recovery must refresh its liveness in the
+        // same transaction as the operation requeue, otherwise an immediate
+        // reaper scan would see a just-recovered row as stalled.
+        sqlx::query(
+            "UPDATE migrations SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-3600 seconds') \
+             WHERE migration_id = ?",
+        )
+        .bind(&seeded.migration_id)
+        .execute(&test_db.pool)
+        .await
+        .unwrap();
+        let row = MigrationRepository::new(test_db.pool.clone())
+            .get(&seeded.migration_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let legacy_id = seed_migration_row(&test_db.pool, "legacy-restart", "ConvergingDisk", -10)
+            .await
+            .0;
+
+        let registry = MigrationRegistry::new(test_db.pool.clone());
+        let report = registry
+            .recover_after_restart()
+            .await
+            .expect("restart recovery");
+        assert_eq!(report.deferred_core, 1);
+        assert_eq!(report.requeued_core, 1);
+        assert_eq!(report.reconciled.len(), 1);
+        assert_eq!(report.reconciled[0].migration_id, legacy_id);
+        assert!(!report.is_empty());
+
+        let after = MigrationRepository::new(test_db.pool.clone())
+            .get(&row.migration_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut expected = row.clone();
+        expected.updated_at = after.updated_at.clone();
+        assert_eq!(
+            after, expected,
+            "Core row fences/report/markers must remain untouched for idempotent Core recovery"
+        );
+        assert!(
+            after.updated_at > row.updated_at,
+            "requeue must refresh the stale Core migration freshness ({} -> {})",
+            row.updated_at,
+            after.updated_at
+        );
+        let (status, error_code, retry_count, next_retry_at, updated_by): (
+            String,
+            Option<String>,
+            i64,
+            Option<String>,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT status, error_code, retry_count, next_retry_at, updated_by \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(&row.operation_id)
+        .fetch_one(&test_db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            status, "Accepted",
+            "Core parent operation must be requeued for the orchestrator claim path"
+        );
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0, "requeue must not consume retry accounting");
+        assert_eq!(next_retry_at, None);
+        assert_eq!(updated_by.as_deref(), Some("migration_registry"));
+        // Every Core fence remains intact.
+        let fences: (String, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT migration_lane, source_expected_vm_version, destination_expected_vm_version, \
+                core_placement_generation, core_handoff_epoch \
+           FROM migrations WHERE migration_id = ?",
+        )
+        .bind(&row.migration_id)
+        .fetch_one(&test_db.pool)
+        .await
+        .unwrap();
+        assert_eq!(fences.0, "core");
+        assert_eq!(fences.1, 11);
+        assert_eq!(fences.2, 1);
+        assert_eq!(fences.3, 7);
+        assert_eq!(fences.4, 8);
+
+        let second = MigrationRegistry::new(test_db.pool.clone())
+            .recover_after_restart()
+            .await
+            .unwrap();
+        assert_eq!(
+            second.deferred_core, 1,
+            "Core row stays deferred across restart"
+        );
+        assert_eq!(
+            second.requeued_core, 0,
+            "an already-Accepted Core operation must not be requeued again"
+        );
+        assert_eq!(second.reconciled.len(), 0);
+        let (status_after, error_code_after): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+                .bind(&row.operation_id)
+                .fetch_one(&test_db.pool)
+                .await
+                .unwrap();
+        assert_eq!(status_after, "Accepted");
+        assert_eq!(error_code_after, None);
+    }
+
+    #[tokio::test]
+    async fn restart_recovery_requeues_only_running_core_migrate_vm_operations() {
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let pool = &test_db.pool;
+
+        // Terminal Core rows whose parent MigrateVm operation was not finished
+        // before the crash must still be claimable so the executor can either
+        // converge the operation to Succeeded or fail it truthfully.
+        let core_completed =
+            seed_core_migration_row_for_tests(pool, "vm-core-recovery-completed", "Completed")
+                .await;
+        let core_failed =
+            seed_core_migration_row_for_tests(pool, "vm-core-recovery-failed", "Failed").await;
+
+        // A legacy row (even terminal, with a Running MigrateVm parent) is
+        // never selected by the Core requeue guard.
+        sqlx::query(
+            "INSERT INTO vms (vm_id, display_name) VALUES ('vm-legacy-done', 'vm-legacy-done')",
+        )
+        .execute(pool)
+        .await
+        .expect("insert legacy vm");
+        sqlx::query(
+            r#"INSERT INTO operations
+                   (operation_id, idempotency_key, resource_kind, resource_id,
+                    operation_type, status, requested_at)
+               VALUES ('MigrateVm-legacy-done', 'idem-legacy-done', 'vm', 'vm-legacy-done',
+                       'MigrateVm', 'Running', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))"#,
+        )
+        .execute(pool)
+        .await
+        .expect("insert legacy operation");
+        sqlx::query(
+            r#"INSERT INTO migrations
+                   (migration_id, operation_id, vm_id, source_node_id,
+                    destination_node_id, phase, started_at, updated_at)
+               VALUES ('mig-MigrateVm-legacy-done', 'MigrateVm-legacy-done', 'vm-legacy-done',
+                       'node-a', 'node-b', 'Completed',
+                       strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-60 seconds'),
+                       strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))"#,
+        )
+        .execute(pool)
+        .await
+        .expect("insert legacy migration");
+
+        // An unknown-lane row fails closed: recovery neither reconciles it as
+        // legacy nor requeues a Core operation for it, even when the parent
+        // MigrateVm operation is Running and the row is non-terminal.
+        sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ('vm-unknown-recovery', 'vm-unknown-recovery')")
+            .execute(pool)
+            .await
+            .expect("insert unknown-lane vm");
+        sqlx::query(
+            r#"INSERT INTO operations
+                   (operation_id, idempotency_key, resource_kind, resource_id,
+                    operation_type, status, requested_at)
+               VALUES ('MigrateVm-unknown-recovery', 'idem-unknown-recovery', 'vm',
+                       'vm-unknown-recovery', 'MigrateVm', 'Running',
+                       strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))"#,
+        )
+        .execute(pool)
+        .await
+        .expect("insert unknown-lane operation");
+        let mut conn = pool.acquire().await.expect("acquire SQLite connection");
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(&mut *conn)
+            .await
+            .expect("disable CHECK constraints for raw unknown-lane row");
+        sqlx::query(
+            r#"INSERT INTO migrations
+                   (migration_id, operation_id, vm_id, source_node_id,
+                    destination_node_id, phase, started_at, updated_at,
+                    migration_lane)
+               VALUES ('mig-MigrateVm-unknown-recovery', 'MigrateVm-unknown-recovery',
+                       'vm-unknown-recovery', 'node-a', 'node-b', 'Transferring',
+                       strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-60 seconds'),
+                       strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), 'mystery')"#,
+        )
+        .execute(&mut *conn)
+        .await
+        .expect("insert raw unknown-lane migration");
+        sqlx::query("PRAGMA ignore_check_constraints = OFF")
+            .execute(&mut *conn)
+            .await
+            .expect("restore CHECK constraints after raw unknown-lane row");
+        drop(conn);
+
+        let legacy_before = MigrationRepository::new(pool.clone())
+            .get("mig-MigrateVm-legacy-done")
+            .await
+            .unwrap()
+            .expect("legacy row");
+        let unknown_before = MigrationRepository::new(pool.clone())
+            .get("mig-MigrateVm-unknown-recovery")
+            .await
+            .unwrap()
+            .expect("unknown-lane row");
+
+        let report = MigrationRegistry::new(pool.clone())
+            .recover_after_restart()
+            .await
+            .expect("restart recovery");
+        assert_eq!(report.requeued_core, 2);
+        assert_eq!(report.deferred_core, 0);
+        assert_eq!(report.unresolved, 1);
+
+        for row in [&core_completed, &core_failed] {
+            let status: String =
+                sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+                    .bind(&row.operation_id)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert_eq!(status, "Accepted", "{}", row.operation_id);
+        }
+        for (operation_id, expected_status) in [
+            ("MigrateVm-legacy-done", "Running"),
+            ("MigrateVm-unknown-recovery", "Running"),
+        ] {
+            let status: String =
+                sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+                    .bind(operation_id)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                status, expected_status,
+                "non-Core row must not be requeued: {operation_id}"
+            );
+        }
+        assert_eq!(
+            MigrationRepository::new(pool.clone())
+                .get("mig-MigrateVm-legacy-done")
+                .await
+                .unwrap()
+                .expect("legacy row after recovery"),
+            legacy_before
+        );
+        assert_eq!(
+            MigrationRepository::new(pool.clone())
+                .get("mig-MigrateVm-unknown-recovery")
+                .await
+                .unwrap()
+                .expect("unknown-lane row after recovery"),
+            unknown_before
+        );
+
+        let second = MigrationRegistry::new(pool.clone())
+            .recover_after_restart()
+            .await
+            .expect("second restart recovery");
+        assert_eq!(second.requeued_core, 0);
+        assert_eq!(second.unresolved, 1);
+    }
+
+    #[tokio::test]
+    async fn core_cancel_is_requested_pre_send_and_parks_post_boundary_without_legacy_queue() {
+        for (label, phase, send_at, receiver_at, expected_state) in [
+            ("pre-send", "Prepared", None, None, "requested"),
+            (
+                "post-send",
+                "Transferring",
+                Some("2026-12-25T00:00:01Z"),
+                None,
+                "needs_attention",
+            ),
+            (
+                "receiver-ready",
+                "Prepared",
+                None,
+                Some("2026-12-25T00:00:01Z"),
+                "needs_attention",
+            ),
+            ("cutover", "Cutover", None, None, "needs_attention"),
+            ("activating", "Activating", None, None, "needs_attention"),
+        ] {
+            let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+            let row = seed_core_migration_row_for_tests(
+                &test_db.pool,
+                &format!("vm-core-cancel-{label}"),
+                phase,
+            )
+            .await;
+            if send_at.is_some() || receiver_at.is_some() {
+                sqlx::query(
+                    "UPDATE migrations SET send_invoked_at = ?, destination_receiver_ready_at = ? \
+                 WHERE migration_id = ?",
+                )
+                .bind(send_at)
+                .bind(receiver_at)
+                .bind(&row.migration_id)
+                .execute(&test_db.pool)
+                .await
+                .unwrap();
+            }
+            assert_eq!(
+                request_migration_cancel(&test_db.pool, &row.migration_id)
+                    .await
+                    .unwrap(),
+                CancelMigrationOutcome::Requested,
+                "{label}"
+            );
+            let stored: (String, Option<String>, i64) = sqlx::query_as(
+                "SELECT core_cancel_state, cancel_requested_at, agent_cancel_pending \
+             FROM migrations WHERE migration_id = ?",
+            )
+            .bind(&row.migration_id)
+            .fetch_one(&test_db.pool)
+            .await
+            .unwrap();
+            assert_eq!(stored.0, expected_state, "{label}");
+            assert!(stored.1.is_some(), "{label}");
+            assert_eq!(
+                stored.2, 0,
+                "{label}: Core cancel must never queue legacy agent cancellation"
+            );
+            assert_eq!(
+                request_migration_cancel(&test_db.pool, &row.migration_id)
+                    .await
+                    .unwrap(),
+                CancelMigrationOutcome::AlreadyRequested,
+                "{label}: repeated cancel must be idempotent"
+            );
+        }
+
+        // Terminal Core rows are a no-op and never queue legacy cancellation.
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let row =
+            seed_core_migration_row_for_tests(&test_db.pool, "vm-core-cancel-terminal", "Failed")
+                .await;
+        assert_eq!(
+            request_migration_cancel(&test_db.pool, &row.migration_id)
+                .await
+                .unwrap(),
+            CancelMigrationOutcome::AlreadyTerminal
+        );
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT agent_cancel_pending FROM migrations WHERE migration_id = ?",
+        )
+        .bind(&row.migration_id)
+        .fetch_one(&test_db.pool)
+        .await
+        .unwrap();
+        assert_eq!(pending, 0);
+    }
+
+    #[tokio::test]
+    async fn progress_reports_cannot_mutate_core_rows_while_legacy_shared_regression_stays_green() {
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let core =
+            seed_core_migration_row_for_tests(&test_db.pool, "vm-core-progress", "Transferring")
+                .await;
+        update_migration_progress(
+            &test_db.pool,
+            "node-b",
+            &core.vm_id,
+            &core.operation_id,
+            proto::MigrationPhase::Failed as i32,
+            1,
+            2,
+            0,
+            0,
+        )
+        .await
+        .expect("legacy report for Core row is acknowledged and dropped");
+        let after = MigrationRepository::new(test_db.pool.clone())
+            .get(&core.migration_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after, core,
+            "Core row must remain governed by durable markers/strict observation"
+        );
+
+        // Explicit legacy shared regression: the unchanged legacy progress path
+        // still translates reports for legacy rows.
+        let (migration_id, operation_id, vm_id) =
+            seed_shared_migration(&test_db.pool, "legacy-regression", "Transferring", true).await;
+        update_migration_progress(
+            &test_db.pool,
+            "node-b",
+            &vm_id,
+            &operation_id,
+            proto::MigrationPhase::Completed as i32,
+            4096,
+            8192,
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+        let phase: String =
+            sqlx::query_scalar("SELECT phase FROM migrations WHERE migration_id = ?")
+                .bind(&migration_id)
+                .fetch_one(&test_db.pool)
+                .await
+                .unwrap();
+        assert_eq!(phase, "Cutover");
+    }
+
+    async fn seed_ready_core_completion(pool: &StorePool, vm_id: &str) -> MigrationRecord {
+        let row = seed_core_migration_row_for_tests(pool, vm_id, "Activating").await;
+        sqlx::query(
+            "UPDATE migrations
+                SET send_invoked_at = '2026-12-25T00:00:01Z',
+                    destination_receiver_ready_at = '2026-12-25T00:00:01Z',
+                    cutover_at = '2026-12-25T00:00:02Z',
+                    destination_activation_observed_at = '2026-12-25T00:00:03Z',
+                    destination_promoted_at = '2026-12-25T00:00:04Z'
+              WHERE migration_id = ?",
+        )
+        .bind(&row.migration_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        for node in ["node-a", "node-b"] {
+            sqlx::query(
+                "INSERT OR IGNORE INTO nodes (node_id, hostname, display_name) VALUES (?, ?, ?)",
+            )
+            .bind(node)
+            .bind(node)
+            .bind(node)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO vm_desired_state (vm_id, desired_generation, target_node_id) \
+             VALUES (?, 1, 'node-a')",
+        )
+        .bind(vm_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE vms SET node_id = 'node-a', placement_generation = ? WHERE vm_id = ?")
+            .bind(row.core_placement_generation.unwrap())
+            .bind(vm_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        row
+    }
+
+    #[tokio::test]
+    async fn core_completion_requires_all_markers_fences_and_matching_placement_generation() {
+        // Success: atomic completion moves placement exactly once and requires
+        // every durable Core proof.
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let row = seed_ready_core_completion(&test_db.pool, "vm-core-complete-ok").await;
+        let mut state = migration_state_for("vm-core-complete-ok");
+        state.migration_id = row.migration_id.clone();
+        state.operation_id = row.operation_id.clone();
+        state.dest_node_id = row.destination_node_id.clone();
+        state.expected_placement_generation = row.core_placement_generation.unwrap() as u64;
+        complete_migration_atomically(&test_db.pool, &mut state)
+            .await
+            .expect("valid Core completion");
+        assert_eq!(state.phase, MigrationPhase::Completed);
+        let (phase, node_id, generation, target): (String, String, i64, String) = sqlx::query_as(
+            "SELECT m.phase, v.node_id, v.placement_generation, d.target_node_id \
+           FROM migrations m JOIN vms v ON v.vm_id = m.vm_id \
+           JOIN vm_desired_state d ON d.vm_id = m.vm_id WHERE m.migration_id = ?",
+        )
+        .bind(&row.migration_id)
+        .fetch_one(&test_db.pool)
+        .await
+        .unwrap();
+        assert_eq!(phase, "Completed");
+        assert_eq!(node_id, "node-b");
+        assert_eq!(target, "node-b");
+        assert_eq!(generation, row.core_placement_generation.unwrap() + 1);
+
+        // Each missing proof/cancel/fence condition refuses and rolls back.
+        let mutations: [(&str, &'static str); 7] = [
+        (
+            "destination_receiver_ready_at = NULL",
+            "UPDATE migrations SET destination_receiver_ready_at = NULL WHERE migration_id = ?",
+        ),
+        (
+            "send_invoked_at = NULL",
+            "UPDATE migrations SET send_invoked_at = NULL WHERE migration_id = ?",
+        ),
+        (
+            "cutover_at = NULL",
+            "UPDATE migrations SET cutover_at = NULL WHERE migration_id = ?",
+        ),
+        (
+            "destination_activation_observed_at = NULL",
+            "UPDATE migrations SET destination_activation_observed_at = NULL WHERE migration_id = ?",
+        ),
+        (
+            "destination_promoted_at = NULL",
+            "UPDATE migrations SET destination_promoted_at = NULL WHERE migration_id = ?",
+        ),
+        (
+            "core_cancel_state = 'requested'",
+            "UPDATE migrations SET core_cancel_state = 'requested' WHERE migration_id = ?",
+        ),
+        (
+            "cancel_requested_at = '2026-12-25T00:00:05Z'",
+            "UPDATE migrations SET cancel_requested_at = '2026-12-25T00:00:05Z' WHERE migration_id = ?",
+        ),
+    ];
+        for (idx, (mutation, sql)) in mutations.into_iter().enumerate() {
+            let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+            let vm_id = format!("vm-core-complete-refuse-{idx}");
+            let row = seed_ready_core_completion(&test_db.pool, &vm_id).await;
+            sqlx::query(sql)
+                .bind(&row.migration_id)
+                .execute(&test_db.pool)
+                .await
+                .unwrap();
+            let mut state = migration_state_for(&vm_id);
+            state.migration_id = row.migration_id.clone();
+            state.operation_id = row.operation_id.clone();
+            state.dest_node_id = row.destination_node_id.clone();
+            state.expected_placement_generation = row.core_placement_generation.unwrap() as u64;
+            let err = complete_migration_atomically(&test_db.pool, &mut state)
+                .await
+                .expect_err("incomplete Core proof must refuse completion");
+            match err {
+                ChvError::Precondition { code, .. } => {
+                    assert_eq!(code, "MIGRATION_CORE_FENCE_MISMATCH", "{mutation}")
+                }
+                other => panic!("expected fence mismatch for {mutation}, got {other:?}"),
+            }
+            let (phase, node_id, target): (String, String, String) = sqlx::query_as(
+                "SELECT m.phase, v.node_id, d.target_node_id \
+               FROM migrations m JOIN vms v ON v.vm_id = m.vm_id \
+               JOIN vm_desired_state d ON d.vm_id = m.vm_id WHERE m.migration_id = ?",
+            )
+            .bind(&row.migration_id)
+            .fetch_one(&test_db.pool)
+            .await
+            .unwrap();
+            assert_eq!(phase, "Activating", "{mutation}");
+            assert_eq!(node_id, "node-a", "{mutation}");
+            assert_eq!(target, "node-a", "{mutation}");
+            assert_eq!(state.phase, MigrationPhase::Pending);
+        }
+
+        // Persisted placement fence mismatching the executor expectation refuses.
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let row = seed_ready_core_completion(&test_db.pool, "vm-core-complete-fence").await;
+        let mut state = migration_state_for("vm-core-complete-fence");
+        state.migration_id = row.migration_id.clone();
+        state.operation_id = row.operation_id.clone();
+        state.dest_node_id = row.destination_node_id.clone();
+        state.expected_placement_generation = row.core_placement_generation.unwrap() as u64 + 1;
+        let err = complete_migration_atomically(&test_db.pool, &mut state)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ChvError::Precondition { code, .. } if code == "MIGRATION_CORE_FENCE_MISMATCH")
+        );
+
+        // A concurrent placement bump between the SQL guard and commit_placement_on
+        // surfaces as StaleGeneration and rolls back the row update too.
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let row = seed_ready_core_completion(&test_db.pool, "vm-core-complete-stale").await;
+        sqlx::query(
+            "UPDATE vms SET placement_generation = placement_generation + 1 WHERE vm_id = ?",
+        )
+        .bind(&row.vm_id)
+        .execute(&test_db.pool)
+        .await
+        .unwrap();
+        let mut state = migration_state_for("vm-core-complete-stale");
+        state.migration_id = row.migration_id.clone();
+        state.operation_id = row.operation_id.clone();
+        state.dest_node_id = row.destination_node_id.clone();
+        state.expected_placement_generation = row.core_placement_generation.unwrap() as u64;
+        let err = complete_migration_atomically(&test_db.pool, &mut state)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ChvError::StaleGeneration { .. }),
+            "got {err:?}"
+        );
+        let (phase, target): (String, String) = sqlx::query_as(
+            "SELECT m.phase, d.target_node_id FROM migrations m \
+         JOIN vm_desired_state d ON d.vm_id = m.vm_id WHERE m.migration_id = ?",
+        )
+        .bind(&row.migration_id)
+        .fetch_one(&test_db.pool)
+        .await
+        .unwrap();
+        assert_eq!(phase, "Activating");
+        assert_eq!(target, "node-a");
     }
 }

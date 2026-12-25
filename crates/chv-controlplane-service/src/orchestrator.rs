@@ -891,7 +891,7 @@ pub(crate) async fn resolve_nfs_mount_record(
 /// registry's canonical `(server, export_path)` identity selects the
 /// target node's `node_nfs_mounts` row; its informational mount path is
 /// never consulted. Errors keep the existing NFS code prefixes.
-async fn resolve_linked_nfs_mount_record(
+pub(crate) async fn resolve_linked_nfs_mount_record(
     pool: &StorePool,
     export_ref: &str,
     node_id: &str,
@@ -2066,6 +2066,51 @@ impl Orchestrator {
         // the reaper, not to a second state machine.
         if row.operation_type == "MigrateVm" {
             let migration_id = format!("mig-{}", row.operation_id);
+            // P7-5: Core and unknown lanes never enter the legacy retry
+            // classification or generic bounded-retry arm. A Core row is owned
+            // by its persisted row/markers (a failed dispatch leaves durable
+            // evidence and is retried idempotently from that row, never
+            // recreated); a Core-capable request with a missing row fails
+            // closed in dispatch rather than silently falling into legacy.
+            let core_or_unknown_lane =
+                match chv_controlplane_store::MigrationRepository::new(self.pool.clone())
+                    .get(&migration_id)
+                    .await
+                {
+                    Ok(Some(record)) => match crate::migration_core::MigrationLane::from_persisted(
+                        &record.migration_lane,
+                    ) {
+                        Ok(crate::migration_core::MigrationLane::Core) | Err(_) => true,
+                        Ok(crate::migration_core::MigrationLane::Legacy) => false,
+                    },
+                    Ok(None) => {
+                        let corr = row.correlation_id.as_deref().unwrap_or("");
+                        let (source_node_id, dest_node_id, _) =
+                            crate::migration::MigrationConfig::from_correlation_id(corr);
+                        if source_node_id.is_empty() || dest_node_id.is_empty() {
+                            true
+                        } else {
+                            !matches!(
+                                crate::migration_core::select_migration_lane(
+                                    &self.pool,
+                                    &source_node_id,
+                                    &dest_node_id,
+                                )
+                                .await,
+                                Ok(crate::migration_core::MigrationLane::Legacy)
+                            )
+                        }
+                    }
+                    Err(_) => true,
+                };
+            if core_or_unknown_lane {
+                info!(
+                    operation_id = %row.operation_id,
+                    "Core/unknown-lane MigrateVm dispatch failure stays on its durable Core \
+                     path; refusing legacy retry classification"
+                );
+                return Ok(());
+            }
             match crate::migration::migration_retry_disposition(&self.pool, &migration_id).await {
                 Ok(crate::migration::MigrationRetryDisposition::RestartPreSend) => {}
                 Ok(disposition) => {
@@ -4548,6 +4593,217 @@ impl Orchestrator {
             .await
     }
 
+    /// P7-5: drive a persisted Core `MigrateVm` from its immutable Core
+    /// migration row. Returns `Ok(true)` when the operation was handled here
+    /// (Core lane, unknown lane, or a Core-capable request whose Core row is
+    /// missing failed closed with durable operation evidence). Returns
+    /// `Ok(false)` only when the persisted row is explicitly legacy or both
+    /// nodes are legacy/missing, leaving the unchanged legacy path to run.
+    ///
+    /// A Core row is never deleted/recreated on retry and live VM versions are
+    /// never re-read: `execute_core_migration` validates and reuses the
+    /// persisted fences and durable markers.
+    async fn dispatch_core_migrate_vm_if_persisted(
+        &self,
+        row: &AcceptedOperationRow,
+    ) -> Result<bool, ChvError> {
+        let migration_id = format!("mig-{}", row.operation_id);
+        let repo = chv_controlplane_store::MigrationRepository::new(self.pool.clone());
+        let corr = row.correlation_id.as_deref().unwrap_or("");
+        let (source_node_id, dest_node_id, config) =
+            crate::migration::MigrationConfig::from_correlation_id(corr);
+
+        let persisted = repo
+            .get(&migration_id)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!("failed to read migration row {migration_id}: {e}"),
+            })?;
+        let (record, lane) = match persisted {
+            Some(record) => {
+                let lane = match crate::migration_core::MigrationLane::from_persisted(
+                    &record.migration_lane,
+                ) {
+                    Ok(lane) => lane,
+                    Err(_error) => {
+                        let reason = format!(
+                            "MIGRATION_LANE_UNKNOWN: persisted migration {migration_id} lane {:?} \
+                             is unknown; refusing execution or legacy fallback",
+                            record.migration_lane
+                        );
+                        let _ = crate::migration_shared::park_core_dispatch_failure(
+                            &self.pool,
+                            &migration_id,
+                            &reason,
+                        )
+                        .await;
+                        self.finish_core_migrate_vm_operation(
+                            row,
+                            OperationStatus::Failed,
+                            Some("MIGRATION_LANE_UNKNOWN".to_string()),
+                            Some(reason),
+                        )
+                        .await?;
+                        return Ok(true);
+                    }
+                };
+                match lane {
+                    crate::migration_core::MigrationLane::Legacy => return Ok(false),
+                    crate::migration_core::MigrationLane::Core => (record, lane),
+                }
+            }
+            None => {
+                if source_node_id.is_empty() || dest_node_id.is_empty() {
+                    let reason = format!(
+                        "MIGRATION_PRECONDITION_FAILED: MigrateVm operation {} has no persisted \
+                         migration row and its correlation_id lacks source/dest; refusing to \
+                         enter the legacy lane",
+                        row.operation_id
+                    );
+                    self.finish_core_migrate_vm_operation(
+                        row,
+                        OperationStatus::Failed,
+                        Some("MIGRATION_PRECONDITION_FAILED".to_string()),
+                        Some(reason),
+                    )
+                    .await?;
+                    return Ok(true);
+                }
+                match crate::migration_core::select_migration_lane(
+                    &self.pool,
+                    &source_node_id,
+                    &dest_node_id,
+                )
+                .await
+                {
+                    Ok(crate::migration_core::MigrationLane::Legacy) => return Ok(false),
+                    Ok(crate::migration_core::MigrationLane::Core) => {
+                        let reason = format!(
+                            "MIGRATION_CORE_ROW_MISSING: Core-managed migration {} has no \
+                             persisted Core row with immutable fences; refusing silent legacy \
+                             execution",
+                            migration_id
+                        );
+                        self.finish_core_migrate_vm_operation(
+                            row,
+                            OperationStatus::Failed,
+                            Some("MIGRATION_CORE_ROW_MISSING".to_string()),
+                            Some(reason),
+                        )
+                        .await?;
+                        return Ok(true);
+                    }
+                    Err(error) => {
+                        let code = crate::migration::migration_error_code(&error);
+                        let reason = format!(
+                            "{code}: MigrateVm {} refused lane selection before any dispatch: {error}",
+                            migration_id
+                        );
+                        self.finish_core_migrate_vm_operation(
+                            row,
+                            OperationStatus::Failed,
+                            Some(code),
+                            Some(reason),
+                        )
+                        .await?;
+                        return Ok(true);
+                    }
+                }
+            }
+        };
+        debug_assert_eq!(lane, crate::migration_core::MigrationLane::Core);
+
+        // The persisted Core row is the authority for source/destination and
+        // all fences. Correlation only supplies the timeout tuning; a mismatch
+        // with the persisted row or a non-shared mode is a fence refusal.
+        if source_node_id != record.source_node_id
+            || dest_node_id != record.destination_node_id
+            || config.mode != crate::migration::MigrationMode::SharedStorageMemory
+        {
+            let reason = format!(
+                "MIGRATION_CORE_FENCE_MISMATCH: MigrateVm {} correlation identity/mode does not \
+                 match its persisted Core row; refusing dispatch",
+                record.migration_id
+            );
+            let _ = crate::migration_shared::park_core_dispatch_failure(
+                &self.pool,
+                &record.migration_id,
+                &reason,
+            )
+            .await;
+            self.finish_core_migrate_vm_operation(
+                row,
+                OperationStatus::Failed,
+                Some("MIGRATION_CORE_FENCE_MISMATCH".to_string()),
+                Some(reason),
+            )
+            .await?;
+            return Ok(true);
+        }
+
+        let result = crate::migration_shared::execute_core_migration(self, &record, &config).await;
+        match result {
+            Ok(()) => {
+                self.finish_core_migrate_vm_operation(row, OperationStatus::Succeeded, None, None)
+                    .await?;
+            }
+            Err(error) => {
+                let code = crate::migration::migration_error_code(&error);
+                let reason = error.to_string();
+                crate::migration_shared::park_core_dispatch_failure(
+                    &self.pool,
+                    &record.migration_id,
+                    &reason,
+                )
+                .await;
+                self.finish_core_migrate_vm_operation(
+                    row,
+                    OperationStatus::Failed,
+                    Some(code),
+                    Some(reason),
+                )
+                .await?;
+            }
+        }
+        Ok(true)
+    }
+
+    async fn finish_core_migrate_vm_operation(
+        &self,
+        row: &AcceptedOperationRow,
+        status: OperationStatus,
+        error_code: Option<String>,
+        error_message: Option<String>,
+    ) -> Result<(), ChvError> {
+        let status_update = OperationStatusUpdateInput {
+            operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
+                ChvError::Internal {
+                    reason: format!("invalid operation_id: {e}"),
+                }
+            })?,
+            status,
+            error_code,
+            error_message,
+            observed_generation: None,
+            updated_by: Some("orchestrator".into()),
+            updated_unix_ms: now_unix_ms(),
+        };
+        let applied = self
+            .complete_terminal_and_clear_snapshot_intent(
+                row,
+                &status_update,
+                TerminalStatusGuard::ActiveOnly,
+            )
+            .await?;
+        if !applied {
+            info!(
+                operation_id = %row.operation_id,
+                "Core MigrateVm operation was already terminal; leaving its state untouched"
+            );
+        }
+        Ok(())
+    }
+
     /// Inline dispatch with a phase marker for Core-managed copy rows:
     /// `copy_send_started` remains false for every pre-send failure (removed
     /// node, schedulability, authority resolution, endpoint resolution,
@@ -4598,6 +4854,19 @@ impl Orchestrator {
                 &row.operation_id,
             )
             .await;
+        }
+
+        // P7-5: MigrateVm branches on the persisted migration lane BEFORE any
+        // generic node/removed-node/schedulability/endpoint/generation/retry
+        // path. A Core row is driven from its immutable persisted fences and
+        // durable markers (never deleted/recreated, never re-reading live VM
+        // versions); a Core-capable request whose row is missing and any
+        // unknown lane fail closed with durable operation evidence instead of
+        // silently entering the legacy lane.
+        if row.operation_type == "MigrateVm"
+            && self.dispatch_core_migrate_vm_if_persisted(row).await?
+        {
+            return Ok(());
         }
 
         // cluster-1.0 E08 attach/start guards (D-E08-6): an active copy owns
@@ -8321,6 +8590,79 @@ impl Orchestrator {
             "terminal core operation observed in the node journal; reconciling the control-plane operation"
         );
         Ok(applied)
+    }
+
+    /// P7-5: strictly observe one role of a persisted Core-managed migration.
+    ///
+    /// Reads the durable role journal through `GetOperationStatus` with the
+    /// persisted migration identity/fences and validates the response with
+    /// [`crate::migration_core::validate_migration_operation_response`]. Any
+    /// identity/fence mismatch, unsupported/not-found status, transport error,
+    /// or malformed marker is returned as an error and is never proof of
+    /// receiver-ready, cutover, or activation. This path is migration-aware and
+    /// separate from the generic execution-journal observation
+    /// [`Self::observe_core_operation_status`].
+    pub(crate) async fn observe_core_migration_role(
+        &self,
+        row: &chv_controlplane_store::MigrationRecord,
+        validated: &crate::migration_core::ValidatedCoreMigrationRow,
+        role: control_plane_node_api::control_plane_node_api::MigrationRole,
+    ) -> Result<crate::migration_core::ValidatedMigrationObservation, ChvError> {
+        use control_plane_node_api::control_plane_node_api as proto;
+        let (node_id, peer_node_id, kind, role_op_id) = match role {
+            proto::MigrationRole::Source => (
+                row.source_node_id.as_str(),
+                row.destination_node_id.as_str(),
+                proto::CoreOperationKind::MigrateVmSource,
+                validated.operation_ids.source.as_str(),
+            ),
+            proto::MigrationRole::Destination => (
+                row.destination_node_id.as_str(),
+                row.source_node_id.as_str(),
+                proto::CoreOperationKind::MigrateVmDestination,
+                validated.operation_ids.destination.as_str(),
+            ),
+            proto::MigrationRole::Unspecified => {
+                return Err(ChvError::Precondition {
+                    code: "MIGRATION_OBSERVATION_INVALID".to_string(),
+                    reason: "Core migration role observation requested with UNSPECIFIED role"
+                        .to_string(),
+                })
+            }
+        };
+        let node_repo = NodeRepository::new(self.pool.clone());
+        let resolved = resolve_node_endpoint(&node_repo, &self.agent_transport, node_id).await?;
+        let mut client = self
+            .node_client_pool
+            .get_or_connect(node_id, &resolved)
+            .await?;
+        let response = client
+            .get_migration_operation_status(
+                node_id,
+                &row.operation_id,
+                kind,
+                &row.vm_id,
+                validated.placement_generation,
+                &row.migration_id,
+                role,
+                Some("control-plane"),
+            )
+            .await?;
+        let expectation = crate::migration_core::MigrationObservationExpectation {
+            node_id,
+            operation_id: &row.operation_id,
+            kind,
+            subject_id: &row.vm_id,
+            generation: validated.placement_generation,
+            migration_id: &row.migration_id,
+            role,
+            peer_node_id,
+            migration_core_operation_id: role_op_id,
+            journal_core_operation_id: role_op_id,
+            placement_generation: validated.placement_generation,
+            handoff_epoch: validated.handoff_epoch,
+        };
+        crate::migration_core::validate_migration_operation_response(&response, &expectation)
     }
 
     /// #947: read the node's Core journal for one execution operation and
@@ -21181,7 +21523,15 @@ mod tests {
                     error_message: configured.error_message.clone(),
                     recovery_assessment: configured.recovery_assessment.clone(),
                 }),
+                migration: None,
             }))
+        }
+
+        async fn observe_vm_core_state(
+            &self,
+            _request: tonic::Request<proto::ObserveVmCoreStateRequest>,
+        ) -> Result<tonic::Response<proto::ObserveVmCoreStateResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
         }
 
         async fn snapshot_volume(
@@ -37368,5 +37718,310 @@ mod tests {
                 case.needle
             );
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // P7-5: Core MigrateVm orchestrator fail-closed / no-legacy-fallback
+    // ---------------------------------------------------------------------
+
+    async fn seed_migrate_vm_operation_row(
+        pool: &StorePool,
+        operation_id: &str,
+        vm_id: &str,
+        status: &str,
+        correlation_id: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO operations (operation_id, idempotency_key, resource_kind, \
+             resource_id, operation_type, status, desired_generation, correlation_id, \
+             requested_at, updated_at) \
+             VALUES (?, ?, 'vm', ?, 'MigrateVm', ?, 7, ?, \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(operation_id)
+        .bind(format!("request:{operation_id}"))
+        .bind(vm_id)
+        .bind(status)
+        .bind(correlation_id)
+        .execute(pool)
+        .await
+        .expect("insert MigrateVm operation row");
+    }
+
+    fn migrate_vm_dispatch_row(
+        operation_id: &str,
+        vm_id: &str,
+        correlation_id: &str,
+    ) -> AcceptedOperationRow {
+        AcceptedOperationRow {
+            operation_id: operation_id.to_string(),
+            idempotency_key: format!("request:{operation_id}"),
+            operation_type: "MigrateVm".to_string(),
+            resource_kind: "vm".to_string(),
+            resource_id: vm_id.to_string(),
+            desired_generation: Some(7),
+            expected_generation: None,
+            node_id: Some("node-a".to_string()),
+            correlation_id: Some(correlation_id.to_string()),
+            volume_storage_class: None,
+            volume_capacity_bytes: None,
+            volume_image_type: None,
+            volume_migratable: None,
+            volume_kind: None,
+            volume_owner_id: None,
+            export_ref: None,
+            volume_attached_vm_id: None,
+            volume_desired_generation: None,
+            volume_resize_to_bytes: None,
+            volume_resize_operation_id: None,
+        }
+    }
+
+    async fn seed_persisted_core_dispatch_row(
+        pool: &StorePool,
+        operation_id: &str,
+        vm_id: &str,
+    ) -> String {
+        let migration_id = format!("mig-{operation_id}");
+        let ids = crate::migration_core::core_operation_ids(&migration_id)
+            .expect("deterministic Core operation ids");
+        let observed = now_unix_ms();
+        chv_controlplane_store::MigrationRepository::new(pool.clone())
+            .create_core_migration(&chv_controlplane_store::NewCoreMigration {
+                migration_id: &migration_id,
+                operation_id,
+                vm_id,
+                source_node_id: "node-a",
+                destination_node_id: "node-b",
+                source_expected_vm_version: 11,
+                destination_expected_vm_version: 1,
+                placement_generation: 7,
+                handoff_epoch: 8,
+                source_core_operation_id: &ids.source,
+                destination_core_operation_id: &ids.destination,
+                cancel_source_core_operation_id: &ids.cancel_source,
+                cancel_destination_core_operation_id: &ids.cancel_destination,
+                source_observed_at_ms: observed,
+                destination_observed_at_ms: observed,
+                preflight_report_json: Some("{}"),
+            })
+            .await
+            .expect("insert Core migration row");
+        migration_id
+    }
+
+    #[tokio::test]
+    async fn migrate_vm_core_authority_without_persisted_row_fails_closed_no_legacy_dispatch() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_node(&pool, "node-b").await;
+        set_node_authority(&pool, "node-a", "core-managed").await;
+        set_node_authority(&pool, "node-b", "core-managed").await;
+        seed_vm(&pool, "vm-core-missing", "node-a").await;
+        let operation_id = "op-core-missing";
+        let correlation = "source=node-a:dest=node-b:mode=shared_storage_memory";
+        seed_migrate_vm_operation_row(
+            &pool,
+            operation_id,
+            "vm-core-missing",
+            "Accepted",
+            correlation,
+        )
+        .await;
+        let row = migrate_vm_dispatch_row(operation_id, "vm-core-missing", correlation);
+        let orchestrator = test_orchestrator(&pool, "/tmp/unused-core-missing-{node_id}.sock");
+
+        orchestrator
+            .dispatch_operation(&row)
+            .await
+            .expect("missing Core row is journaled as a terminal Core failure");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, operation_id).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("MIGRATION_CORE_ROW_MISSING"));
+        assert_eq!(retry_count, 0);
+        assert!(next_retry_at.is_none());
+        assert!(completed_at.is_some());
+        assert!(error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("refusing silent legacy execution"));
+        let migration_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM migrations WHERE migration_id = ?")
+                .bind(format!("mig-{operation_id}"))
+                .fetch_one(&pool)
+                .await
+                .expect("count migration rows");
+        assert_eq!(
+            migration_rows, 0,
+            "missing Core row fails closed without creating a legacy row"
+        );
+    }
+
+    #[tokio::test]
+    async fn migrate_vm_mixed_authority_without_persisted_row_refuses_lane_selection() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_node(&pool, "node-b").await;
+        set_node_authority(&pool, "node-a", "core-managed").await;
+        set_node_authority(&pool, "node-b", "legacy").await;
+        seed_vm(&pool, "vm-core-mixed", "node-a").await;
+        let operation_id = "op-core-mixed";
+        let correlation = "source=node-a:dest=node-b:mode=shared_storage_memory";
+        seed_migrate_vm_operation_row(
+            &pool,
+            operation_id,
+            "vm-core-mixed",
+            "Accepted",
+            correlation,
+        )
+        .await;
+        let row = migrate_vm_dispatch_row(operation_id, "vm-core-mixed", correlation);
+        let orchestrator = test_orchestrator(&pool, "/tmp/unused-core-mixed-{node_id}.sock");
+
+        orchestrator
+            .dispatch_operation(&row)
+            .await
+            .expect("mixed authority fails closed without legacy fallback");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, operation_id).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(
+            error_code.as_deref(),
+            Some("MIGRATION_AUTHORITY_MODE_MISMATCH")
+        );
+        assert_eq!(retry_count, 0);
+        assert!(next_retry_at.is_none());
+        assert!(completed_at.is_some());
+        assert!(error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("never fall back to the legacy lane"));
+    }
+
+    #[tokio::test]
+    async fn migrate_vm_persisted_core_row_identity_mismatch_parks_and_never_uses_legacy() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_node(&pool, "node-b").await;
+        set_node_authority(&pool, "node-a", "core-managed").await;
+        set_node_authority(&pool, "node-b", "core-managed").await;
+        seed_vm(&pool, "vm-core-fence", "node-a").await;
+        let operation_id = "op-core-fence";
+        // Correlation claims the wrong destination for the persisted Core row.
+        let correlation = "source=node-a:dest=node-c:mode=shared_storage_memory";
+        seed_migrate_vm_operation_row(
+            &pool,
+            operation_id,
+            "vm-core-fence",
+            "Accepted",
+            correlation,
+        )
+        .await;
+        let migration_id =
+            seed_persisted_core_dispatch_row(&pool, operation_id, "vm-core-fence").await;
+        let row = migrate_vm_dispatch_row(operation_id, "vm-core-fence", correlation);
+        let orchestrator = test_orchestrator(&pool, "/tmp/unused-core-fence-{node_id}.sock");
+
+        orchestrator
+            .dispatch_operation(&row)
+            .await
+            .expect("Core fence mismatch is journaled as failure");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, operation_id).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("MIGRATION_CORE_FENCE_MISMATCH"));
+        assert_eq!(retry_count, 0);
+        assert!(next_retry_at.is_none());
+        assert!(completed_at.is_some());
+        assert!(error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("refusing dispatch"));
+
+        let record = chv_controlplane_store::MigrationRepository::new(pool.clone())
+            .get(&migration_id)
+            .await
+            .expect("read Core row")
+            .expect("Core row exists");
+        assert_eq!(record.migration_lane, "core");
+        assert_eq!(record.phase, "NeedsAttention");
+        assert_eq!(record.core_cleanup_pending, 1);
+        assert!(record
+            .core_cleanup_error
+            .as_deref()
+            .is_some_and(|reason| reason.contains("MIGRATION_CORE_FENCE_MISMATCH")));
+    }
+
+    #[tokio::test]
+    async fn handle_dispatch_error_core_and_mixed_lane_migrate_vm_never_enters_legacy_retry() {
+        // Persisted Core row: the Core guard returns Ok without retry mutation.
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_node(&pool, "node-b").await;
+        set_node_authority(&pool, "node-a", "core-managed").await;
+        set_node_authority(&pool, "node-b", "core-managed").await;
+        seed_vm(&pool, "vm-core-error", "node-a").await;
+        let operation_id = "op-core-error";
+        let correlation = "source=node-a:dest=node-b:mode=shared_storage_memory";
+        seed_migrate_vm_operation_row(&pool, operation_id, "vm-core-error", "Running", correlation)
+            .await;
+        seed_persisted_core_dispatch_row(&pool, operation_id, "vm-core-error").await;
+        let row = migrate_vm_dispatch_row(operation_id, "vm-core-error", correlation);
+        let orchestrator = test_orchestrator(&pool, "/tmp/unused-core-error-{node_id}.sock");
+        orchestrator
+            .handle_dispatch_error(
+                &row,
+                &ChvError::Internal {
+                    reason: "synthetic Core dispatch failure".to_string(),
+                },
+                DispatchLane::Inline,
+                false,
+            )
+            .await
+            .expect("Core dispatch error is never legacy-classified");
+        let (status, _, _, retry_count, next_retry_at, _) = op_row(&pool, operation_id).await;
+        assert_eq!(status, "Running");
+        assert_eq!(retry_count, 0);
+        assert!(next_retry_at.is_none());
+
+        // Missing Core row under Core authority: never falls back to legacy retry.
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_node(&pool, "node-b").await;
+        set_node_authority(&pool, "node-a", "core-managed").await;
+        set_node_authority(&pool, "node-b", "core-managed").await;
+        seed_vm(&pool, "vm-core-missing-error", "node-a").await;
+        let operation_id = "op-core-missing-error";
+        seed_migrate_vm_operation_row(
+            &pool,
+            operation_id,
+            "vm-core-missing-error",
+            "Running",
+            correlation,
+        )
+        .await;
+        let row = migrate_vm_dispatch_row(operation_id, "vm-core-missing-error", correlation);
+        let orchestrator =
+            test_orchestrator(&pool, "/tmp/unused-core-missing-error-{node_id}.sock");
+        orchestrator
+            .handle_dispatch_error(
+                &row,
+                &ChvError::Internal {
+                    reason: "synthetic missing-row failure".to_string(),
+                },
+                DispatchLane::Inline,
+                false,
+            )
+            .await
+            .expect("missing Core row is never legacy-classified");
+        let (status, _, _, retry_count, next_retry_at, _) = op_row(&pool, operation_id).await;
+        assert_eq!(status, "Running");
+        assert_eq!(retry_count, 0);
+        assert!(next_retry_at.is_none());
     }
 }

@@ -1,5 +1,9 @@
 use crate::audit_outbox::{enqueue_adopted_row, AuditOutboxInsert};
+use crate::events::{EventAppendInput, EventRepository};
 use crate::generation::allocate_generation;
+use crate::migrations::{
+    insert_core_migration_in_tx, load_core_fence_in_tx, verify_core_fence, NewCoreMigration,
+};
 use crate::observed_state::{
     legacy_volume_attachment_observation_in, vm_is_delete_tombstone_in,
     volume_vm_authoritative_clear_generation_in, volume_vm_placement_node_in,
@@ -1106,6 +1110,49 @@ WHERE vm_id = $1
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdoptedAcceptance {
     pub accepted: bool,
+    pub enqueued: bool,
+}
+
+/// Input for the P7-5 atomic Core-managed migration admission.
+///
+/// The operation row is journaled directly as `Accepted` together with the
+/// immutable Core migration row/fences, its `OperationStarted` event, and the
+/// adopted audit row in one `BEGIN IMMEDIATE`. `idempotency_key` is `Some`
+/// when the caller supplied a fixed key (`request:<token>` or an explicit
+/// numeric generation key); `None` means the key is derived from the
+/// generation allocated inside this transaction.
+#[derive(Clone)]
+pub struct CoreMigrationOperationInput {
+    pub operation_id: OperationId,
+    pub resource_kind: ResourceKind,
+    pub resource_id: Option<ResourceId>,
+    pub operation_type: String,
+    pub requested_by: Option<String>,
+    pub updated_by: Option<String>,
+    pub correlation_id: Option<String>,
+    pub requested_unix_ms: i64,
+    pub dispatch_node_id: Option<String>,
+    pub admission_node_id: String,
+    pub desired_generation: Option<Generation>,
+    pub idempotency_key: Option<String>,
+    pub idempotency_discriminator: Option<String>,
+    pub event: Option<EventAppendInput>,
+    pub accepted_unix_ms: i64,
+}
+
+pub struct CoreMigrationAdmission<'a> {
+    pub input: CoreMigrationOperationInput,
+    pub audit: Option<&'a AuditOutboxInsert>,
+    pub core: &'a NewCoreMigration<'a>,
+}
+
+/// Outcome of the atomic Core migration admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreMigrationAcceptance {
+    pub operation_id: OperationId,
+    pub desired_generation: Generation,
+    pub status: OperationStatus,
+    pub created: bool,
     pub enqueued: bool,
 }
 
@@ -4103,6 +4150,158 @@ impl OperationRepository {
         Ok(AdoptedAcceptance {
             accepted: true,
             enqueued: true,
+        })
+    }
+
+    /// P7-5: atomically journal and accept a Core-managed migration operation.
+    ///
+    /// The operation row is inserted directly as `Accepted`, together with the
+    /// immutable Core migration row/fences, exactly one `OperationStarted`
+    /// event, and the adopted audit row, inside one `BEGIN IMMEDIATE`
+    /// transaction. There is no `Pending` window and no accepted-without-Core-
+    /// row gap. Replays validate the persisted operation identity and Core
+    /// fences and write nothing (no event, no audit, no status rewrite); a
+    /// mismatched request or fence set is a typed fail-closed conflict.
+    pub async fn create_and_accept_core_migration(
+        &self,
+        admission: CoreMigrationAdmission<'_>,
+    ) -> Result<CoreMigrationAcceptance, StoreError> {
+        let CoreMigrationAdmission { input, audit, core } = admission;
+        if core.operation_id != input.operation_id.as_str() {
+            return Err(StoreError::InvalidConfiguration {
+                reason: "Core migration operation_id must match the accepted operation".to_string(),
+            });
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+
+        let resource_id_raw = input.resource_id.as_ref().map(ResourceId::as_str);
+        let derived_key = |generation: Generation| {
+            let base = match input.idempotency_discriminator.as_deref() {
+                Some(discriminator) => format!(
+                    "{}:{}:{}:{}:{}",
+                    input.operation_type,
+                    input.admission_node_id,
+                    resource_id_raw.unwrap_or(""),
+                    generation,
+                    discriminator
+                ),
+                None => format!(
+                    "{}:{}:{}:{}",
+                    input.operation_type,
+                    input.admission_node_id,
+                    resource_id_raw.unwrap_or(""),
+                    generation
+                ),
+            };
+            base
+        };
+
+        let maybe_key = match (&input.idempotency_key, input.desired_generation) {
+            (Some(key), _) => Some(key.clone()),
+            (None, Some(generation)) => Some(derived_key(generation)),
+            (None, None) => None,
+        };
+
+        // Resolve both uniqueness dimensions before INSERT: an existing
+        // operation id must not fall through as a raw SQLite PRIMARY KEY
+        // violation, and an existing idempotency key is a replay even when
+        // the incoming operation id was freshly generated.
+        if let Some(row) =
+            select_core_migration_replay_by_id(&mut tx, input.operation_id.as_str()).await?
+        {
+            let acceptance = replay_core_migration_admission(
+                &mut tx,
+                row,
+                &input,
+                core,
+                &derived_key,
+                maybe_key.as_deref(),
+            )
+            .await?;
+            tx.rollback().await?;
+            return Ok(acceptance);
+        }
+        if let Some(key) = maybe_key.as_deref() {
+            if let Some(row) = select_core_migration_replay_by_key(&mut tx, key).await? {
+                let acceptance = replay_core_migration_admission(
+                    &mut tx,
+                    row,
+                    &input,
+                    core,
+                    &derived_key,
+                    Some(key),
+                )
+                .await?;
+                tx.rollback().await?;
+                return Ok(acceptance);
+            }
+        }
+
+        let desired_generation = match input.desired_generation {
+            Some(generation) => generation,
+            None => allocate_generation(&mut tx).await?,
+        };
+        let idempotency_key = match maybe_key {
+            Some(key) => key,
+            None => derived_key(desired_generation),
+        };
+
+        let insert = sqlx::query(INSERT_OPERATION_SQL)
+            .bind(input.operation_id.as_str())
+            .bind(&idempotency_key)
+            .bind(input.resource_kind.as_str())
+            .bind(resource_id_raw)
+            .bind(&input.operation_type)
+            .bind(OperationStatus::Accepted.as_str())
+            .bind(&input.requested_by)
+            .bind(&input.updated_by)
+            .bind(Some(generation_to_i64(desired_generation)?))
+            .bind(None::<i64>)
+            .bind(&input.correlation_id)
+            .bind(&input.dispatch_node_id)
+            .bind(input.requested_unix_ms)
+            .bind(Some(input.admission_node_id.as_str()))
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| {
+                if error
+                    .as_database_error()
+                    .is_some_and(|db| db.is_unique_violation())
+                {
+                    StoreError::Conflict {
+                        entity: "operation",
+                        id: input.operation_id.to_string(),
+                        reason: "MIGRATION_CORE_FENCE_MISMATCH: operation identity already exists"
+                            .to_string(),
+                    }
+                } else {
+                    StoreError::Database(error)
+                }
+            })?;
+
+        if insert.rows_affected() == 0 {
+            return Err(StoreError::NotFound {
+                entity: "node",
+                id: input.admission_node_id,
+            });
+        }
+
+        insert_core_migration_in_tx(&mut tx, core).await?;
+        if let Some(event) = input.event.as_ref() {
+            EventRepository::new(self.pool.clone())
+                .append_on_tx(&mut tx, event)
+                .await?;
+        }
+        if let Some(audit) = audit {
+            enqueue_adopted_row(&mut tx, audit).await?;
+        }
+        tx.commit().await?;
+        Ok(CoreMigrationAcceptance {
+            operation_id: input.operation_id,
+            desired_generation,
+            status: OperationStatus::Accepted,
+            created: true,
+            enqueued: audit.is_some(),
         })
     }
 
@@ -8136,6 +8335,55 @@ fn generation_to_i64(generation: Generation) -> Result<i64, StoreError> {
     })
 }
 
+/// Full operation row used to validate a Core migration admission replay.
+#[derive(Debug, sqlx::FromRow)]
+struct CoreMigrationReplayRow {
+    operation_id: String,
+    idempotency_key: String,
+    resource_kind: String,
+    resource_id: Option<String>,
+    operation_type: String,
+    status: String,
+    requested_by: Option<String>,
+    updated_by: Option<String>,
+    desired_generation: Option<i64>,
+    correlation_id: Option<String>,
+    dispatch_node_id: Option<String>,
+}
+
+const SELECT_CORE_MIGRATION_REPLAY_SQL: &str = "SELECT operation_id, idempotency_key, \
+        resource_kind, resource_id, operation_type, status, requested_by, updated_by, \
+        desired_generation, correlation_id, dispatch_node_id \
+ FROM operations ";
+
+async fn select_core_migration_replay_by_key(
+    conn: &mut SqliteConnection,
+    idempotency_key: &str,
+) -> Result<Option<CoreMigrationReplayRow>, StoreError> {
+    Ok(
+        sqlx::query_as::<_, CoreMigrationReplayRow>(sqlx::AssertSqlSafe(format!(
+            "{SELECT_CORE_MIGRATION_REPLAY_SQL}WHERE idempotency_key = ?"
+        )))
+        .bind(idempotency_key)
+        .fetch_optional(conn)
+        .await?,
+    )
+}
+
+async fn select_core_migration_replay_by_id(
+    conn: &mut SqliteConnection,
+    operation_id: &str,
+) -> Result<Option<CoreMigrationReplayRow>, StoreError> {
+    Ok(
+        sqlx::query_as::<_, CoreMigrationReplayRow>(sqlx::AssertSqlSafe(format!(
+            "{SELECT_CORE_MIGRATION_REPLAY_SQL}WHERE operation_id = ?"
+        )))
+        .bind(operation_id)
+        .fetch_optional(conn)
+        .await?,
+    )
+}
+
 /// Look up a recorded operation by idempotency key inside the allocator's
 /// transaction (#972). The final column is the caller-observed
 /// `expected_generation` journaled by the snapshot-delete and DeleteVolume
@@ -8162,6 +8410,144 @@ async fn select_operation_by_key(
     .bind(idempotency_key)
     .fetch_optional(conn)
     .await?)
+}
+
+/// Validate a replay of a Core-managed migration admission against the
+/// persisted operation identity, request metadata, and immutable Core fences.
+/// Writes nothing; a mismatch is a typed conflict.
+async fn replay_core_migration_admission<F>(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    row: CoreMigrationReplayRow,
+    input: &CoreMigrationOperationInput,
+    core: &NewCoreMigration<'_>,
+    derived_key: &F,
+    looked_up_key: Option<&str>,
+) -> Result<CoreMigrationAcceptance, StoreError>
+where
+    F: Fn(Generation) -> String,
+{
+    let conflict = |reason: &str| StoreError::Conflict {
+        entity: "operation",
+        id: row.operation_id.clone(),
+        reason: format!("MIGRATION_CORE_FENCE_MISMATCH: {reason}"),
+    };
+    let requested_resource = input.resource_id.as_ref().map(ResourceId::as_str);
+    if row.operation_id != input.operation_id.as_str() {
+        return Err(conflict(
+            "idempotency key already names a different operation id",
+        ));
+    }
+    if let Some(looked_up_key) = looked_up_key {
+        if row.idempotency_key != looked_up_key {
+            return Err(conflict(
+                "replayed operation has a different idempotency key",
+            ));
+        }
+    }
+    if row.resource_kind != input.resource_kind.as_str()
+        || row.operation_type != input.operation_type
+        || row.resource_id.as_deref() != requested_resource
+    {
+        return Err(conflict(
+            "existing operation is a different request type/resource",
+        ));
+    }
+    if row.requested_by != input.requested_by || row.updated_by != input.updated_by {
+        return Err(conflict(
+            "existing operation carries a different requested_by/updated_by",
+        ));
+    }
+    if row.correlation_id != input.correlation_id {
+        return Err(conflict(
+            "existing operation carries a different migration configuration",
+        ));
+    }
+    if row.dispatch_node_id != input.dispatch_node_id {
+        return Err(conflict(
+            "existing operation carries a different dispatch node",
+        ));
+    }
+    let generation_raw =
+        row.desired_generation
+            .ok_or_else(|| StoreError::InvalidConfiguration {
+                reason: format!(
+                    "Core migration operation {} has no recorded desired_generation",
+                    row.operation_id
+                ),
+            })?;
+    let generation_value =
+        u64::try_from(generation_raw).map_err(|_| StoreError::InvalidConfiguration {
+            reason: format!(
+                "Core migration operation {} has negative desired_generation {generation_raw}",
+                row.operation_id
+            ),
+        })?;
+    let recorded_generation = Generation::new(generation_value);
+    if let Some(expected) = input.desired_generation {
+        if expected != recorded_generation {
+            return Err(conflict(
+                "existing operation carries a different desired_generation",
+            ));
+        }
+    }
+    let expected_key = match input.idempotency_key.as_deref() {
+        Some(key) => key.to_string(),
+        None => derived_key(recorded_generation),
+    };
+    if row.idempotency_key != expected_key {
+        return Err(conflict(
+            "replayed operation does not match the request idempotency key",
+        ));
+    }
+    let fence = load_core_fence_in_tx(tx, core.migration_id).await?;
+    let Some(fence) = fence else {
+        return Err(StoreError::Conflict {
+            entity: "migration",
+            id: core.migration_id.to_string(),
+            reason: "MIGRATION_CORE_ROW_MISSING: accepted operation has no durable Core \
+                     migration row"
+                .to_string(),
+        });
+    };
+    verify_core_fence(&fence, core)?;
+    // A Core row must carry the complete lane/mode/fence contract even if a
+    // bug or manual edit bypassed the insert path.
+    if fence.migration_lane != "core"
+        || fence.source_expected_vm_version.is_none_or(|v| v <= 0)
+        || fence.destination_expected_vm_version.is_none_or(|v| v <= 0)
+        || fence.core_placement_generation.is_none_or(|v| v <= 0)
+        || fence.core_handoff_epoch.is_none_or(|v| v <= 0)
+        || fence.source_core_operation_id.is_none()
+        || fence.destination_core_operation_id.is_none()
+        || fence.cancel_source_core_operation_id.is_none()
+        || fence.cancel_destination_core_operation_id.is_none()
+    {
+        return Err(conflict(
+            "persisted Core migration row lacks required lane/fence fields",
+        ));
+    }
+    if row.status == "Pending" {
+        return Err(conflict(
+            "Core migration operation is still Pending; refusing to fabricate acceptance",
+        ));
+    }
+    let status: OperationStatus =
+        row.status
+            .parse()
+            .map_err(|e: _| StoreError::InvalidConfiguration {
+                reason: format!("invalid operation status in database: {e}"),
+            })?;
+    Ok(CoreMigrationAcceptance {
+        operation_id: OperationId::new(row.operation_id).map_err(|e| {
+            StoreError::InvalidConfiguration {
+                reason: e.to_string(),
+            }
+        })?,
+        desired_generation: recorded_generation,
+        status,
+        created: false,
+        enqueued: false,
+    })
 }
 
 type NodeControlReuseRow = (

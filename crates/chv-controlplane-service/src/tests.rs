@@ -34899,3 +34899,683 @@ async fn online_nic_attach_journaled_row_cannot_be_replayed_on_offline_path_afte
         "refused offline replay must not mutate desired NIC state"
     );
 }
+
+// ---------------------------------------------------------------------------
+// P7-5 Core-managed shared-storage migration admission/replay/refusal tests.
+// ---------------------------------------------------------------------------
+
+struct FakeCorePreflightState {
+    node_id: String,
+    status: i32,
+    version: u64,
+    power: String,
+    observed_at_ms: i64,
+    observe_calls: std::sync::atomic::AtomicUsize,
+}
+
+struct FakeCorePreflightAgent {
+    state: Arc<FakeCorePreflightState>,
+}
+
+macro_rules! fake_core_preflight_agent_impl {
+    ($($stub:ident($request:ty)),* $(,)?) => {
+        #[tonic::async_trait]
+        impl proto::lifecycle_service_server::LifecycleService for FakeCorePreflightAgent {
+            async fn observe_vm_core_state(
+                &self,
+                request: tonic::Request<proto::ObserveVmCoreStateRequest>,
+            ) -> Result<tonic::Response<proto::ObserveVmCoreStateResponse>, tonic::Status>
+            {
+                self.state
+                    .observe_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let inner = request.into_inner();
+                let operation_id = inner
+                    .meta
+                    .as_ref()
+                    .map(|meta| meta.operation_id.clone())
+                    .unwrap_or_default();
+                Ok(tonic::Response::new(proto::ObserveVmCoreStateResponse {
+                    meta: Some(proto::ResultMeta {
+                        operation_id,
+                        status: chv_common::ACK_STATUS_OK.to_string(),
+                        node_observed_generation: self.state.version.to_string(),
+                        error_code: String::new(),
+                        human_summary: "observed".to_string(),
+                        receiver_url: String::new(),
+                    }),
+                    node_id: self.state.node_id.clone(),
+                    vm_id: inner.vm_id,
+                    status: self.state.status,
+                    resource_version: self.state.version,
+                    requested_power_state: self.state.power.clone(),
+                    observed_power_state: self.state.power.clone(),
+                    observed_at_ms: self.state.observed_at_ms,
+                }))
+            }
+
+            async fn snapshot_volume(
+                &self,
+                _request: tonic::Request<proto::SnapshotVolumeRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+            async fn restore_volume(
+                &self,
+                _request: tonic::Request<proto::RestoreVolumeRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+            async fn clone_volume(
+                &self,
+                _request: tonic::Request<proto::CloneVolumeRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+            async fn ping_vmm(
+                &self,
+                _request: tonic::Request<proto::PingVmmRequest>,
+            ) -> Result<tonic::Response<proto::PingVmmResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+            async fn get_operation_status(
+                &self,
+                _request: tonic::Request<proto::GetOperationStatusRequest>,
+            ) -> Result<tonic::Response<proto::GetOperationStatusResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+            async fn probe_volume_artifact(
+                &self,
+                _request: tonic::Request<proto::ProbeVolumeArtifactRequest>,
+            ) -> Result<tonic::Response<proto::ProbeVolumeArtifactResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+            async fn stat_volume_snapshot(
+                &self,
+                _request: tonic::Request<proto::StatVolumeSnapshotRequest>,
+            ) -> Result<tonic::Response<proto::StatVolumeSnapshotResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+            async fn get_volume_migration_status(
+                &self,
+                _request: tonic::Request<proto::GetVolumeMigrationStatusRequest>,
+            ) -> Result<
+                tonic::Response<proto::VolumeMigrationStatusResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+            async fn commit_volume_migration(
+                &self,
+                _request: tonic::Request<proto::CommitVolumeMigrationRequest>,
+            ) -> Result<
+                tonic::Response<proto::CommitVolumeMigrationResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+            async fn cancel_volume_migration(
+                &self,
+                _request: tonic::Request<proto::CancelVolumeMigrationRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+            async fn close_volume_migration(
+                &self,
+                _request: tonic::Request<proto::CloseVolumeMigrationRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+            async fn destroy_volume_migration(
+                &self,
+                _request: tonic::Request<proto::DestroyVolumeMigrationRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+            $(
+                async fn $stub(
+                    &self,
+                    _request: tonic::Request<$request>,
+                ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                    Err(tonic::Status::unimplemented("not exercised by this test"))
+                }
+            )*
+        }
+    };
+}
+
+fake_core_preflight_agent_impl!(
+    create_vm(proto::CreateVmRequest),
+    create_volume(proto::CreateVolumeRequest),
+    delete_volume(proto::DeleteVolumeRequest),
+    apply_network_policy(proto::ApplyNetworkPolicyRequest),
+    start_vm(proto::StartVmRequest),
+    stop_vm(proto::StopVmRequest),
+    reboot_vm(proto::RebootVmRequest),
+    delete_vm(proto::DeleteVmRequest),
+    resize_vm(proto::ResizeVmRequest),
+    pause_vm(proto::PauseVmRequest),
+    resume_vm(proto::ResumeVmRequest),
+    power_button_vm(proto::PowerButtonVmRequest),
+    attach_volume(proto::AttachVolumeRequest),
+    detach_volume(proto::DetachVolumeRequest),
+    resize_volume(proto::ResizeVolumeRequest),
+    delete_volume_snapshot(proto::DeleteVolumeSnapshotRequest),
+    add_disk(proto::AddDiskRequest),
+    remove_device(proto::RemoveDeviceRequest),
+    add_net(proto::AddNetRequest),
+    attach_network(proto::AttachNetworkRequest),
+    detach_network(proto::DetachNetworkRequest),
+    replace_network_attachment(proto::ReplaceNetworkAttachmentRequest),
+    resize_disk(proto::ResizeDiskRequest),
+    snapshot_vm(proto::SnapshotVmRequest),
+    restore_snapshot(proto::RestoreSnapshotRequest),
+    coredump_vm(proto::CoredumpVmRequest),
+    pause_node_scheduling(proto::PauseNodeSchedulingRequest),
+    resume_node_scheduling(proto::ResumeNodeSchedulingRequest),
+    drain_node(proto::DrainNodeRequest),
+    enter_maintenance(proto::EnterMaintenanceRequest),
+    exit_maintenance(proto::ExitMaintenanceRequest),
+    remove_node(proto::RemoveNodeRequest),
+    start_network(proto::StartNetworkRequest),
+    stop_network(proto::StopNetworkRequest),
+    restart_network(proto::RestartNetworkRequest),
+    migrate_vm(proto::MigrateVmRequest),
+    update_overlay(proto::UpdateOverlayRequest),
+    send_gratuitous_arp(proto::SendGratuitousArpRequest),
+    resolve_inspect_required_operation(proto::ResolveInspectRequiredOperationRequest),
+    migrate_volume(proto::MigrateVolumeRequest),
+);
+
+fn spawn_fake_core_preflight_agent(
+    socket: &std::path::Path,
+    state: Arc<FakeCorePreflightState>,
+) -> tokio::task::JoinHandle<()> {
+    let listener = tokio::net::UnixListener::bind(socket).expect("bind fake preflight agent");
+    let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
+    tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(
+                proto::lifecycle_service_server::LifecycleServiceServer::new(
+                    FakeCorePreflightAgent { state },
+                ),
+            )
+            .serve_with_incoming(incoming)
+            .await;
+    })
+}
+
+async fn seed_core_migration_admission_fixture(
+    pool: &StorePool,
+    source_status: proto::ObserveVmCoreStateStatus,
+    dest_status: proto::ObserveVmCoreStateStatus,
+    with_source_lease: bool,
+) -> (
+    super::lifecycle::LifecycleServiceImplementation,
+    Arc<FakeCorePreflightState>,
+    Arc<FakeCorePreflightState>,
+    tempfile::TempDir,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    seed_migration_fixture(pool, "node-656-a").await;
+    seed_e09_shared_admission_fixture(pool).await;
+    for node in ["node-656-a", "node-656-b"] {
+        sqlx::query("UPDATE node_inventory SET authority_mode = 'core-managed' WHERE node_id = ?")
+            .bind(node)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    if with_source_lease {
+        chv_controlplane_store::VolumeLeaseRepository::new(pool.clone())
+            .acquire(
+                &chv_controlplane_types::domain::ResourceId::new("vol-656").unwrap(),
+                &NodeId::new("node-656-a").unwrap(),
+                "pre-core-source-lease",
+                chv_controlplane_store::LeasePurpose::Write,
+                chv_common::now_unix_ms(),
+            )
+            .await
+            .expect("source lease");
+    }
+    let observed_at_ms = chv_common::now_unix_ms();
+    let source_state = Arc::new(FakeCorePreflightState {
+        node_id: "node-656-a".to_string(),
+        status: source_status as i32,
+        version: 11,
+        power: "running".to_string(),
+        observed_at_ms,
+        observe_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let dest_state = Arc::new(FakeCorePreflightState {
+        node_id: "node-656-b".to_string(),
+        status: dest_status as i32,
+        version: 0,
+        power: String::new(),
+        observed_at_ms,
+        observe_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pattern = dir
+        .path()
+        .join("{node_id}.sock")
+        .to_string_lossy()
+        .into_owned();
+    let source_server =
+        spawn_fake_core_preflight_agent(&dir.path().join("node-656-a.sock"), source_state.clone());
+    let dest_server =
+        spawn_fake_core_preflight_agent(&dir.path().join("node-656-b.sock"), dest_state.clone());
+    let service = lifecycle_service_for_migration_test(pool)
+        .with_migration_network_cidr(Some("10.44.0.0/24".parse().unwrap()))
+        .with_node_egress(NodeClientPool::new(), pattern);
+    (
+        service,
+        source_state,
+        dest_state,
+        dir,
+        source_server,
+        dest_server,
+    )
+}
+
+fn core_migrate_vm_request(operation_id: &str) -> proto::MigrateVmRequest {
+    let mut request = migrate_vm_request(
+        "node-656-a",
+        Some(proto::MigrationConfig {
+            mode: proto::MigrationMode::SharedStorageMemory as i32,
+            ..Default::default()
+        }),
+    );
+    request.meta.as_mut().unwrap().operation_id = operation_id.to_string();
+    request
+}
+
+#[tokio::test]
+async fn core_migration_admission_is_atomic_and_idempotent_replay_skips_live_observation() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let (service, source_state, dest_state, _dir, source_server, dest_server) =
+        seed_core_migration_admission_fixture(
+            &pool,
+            proto::ObserveVmCoreStateStatus::Found,
+            proto::ObserveVmCoreStateStatus::Absent,
+            true,
+        )
+        .await;
+
+    let ack = service
+        .migrate_vm(core_migrate_vm_request("core-admit"), None)
+        .await
+        .expect("Core migration must be admitted atomically");
+    let operation_id = ack
+        .result
+        .as_ref()
+        .expect("ack result")
+        .operation_id
+        .clone();
+    assert!(operation_id.starts_with("MigrateVm-"));
+    let migration_id = format!("mig-{operation_id}");
+
+    // No Pending window: operation and Core row commit in one transaction.
+    let (status, desired_generation, correlation): (String, Option<i64>, Option<String>) =
+        sqlx::query_as(
+            "SELECT status, desired_generation, correlation_id FROM operations \
+             WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "Accepted");
+    assert_eq!(desired_generation, Some(1));
+    assert_eq!(
+        correlation.as_deref(),
+        Some("source=node-656-a:dest=node-656-b:mode=shared_storage_memory")
+    );
+    let pending_ops: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE operation_type = 'MigrateVm' AND status = 'Pending'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pending_ops, 0, "no accepted-without-dispatch gap may exist");
+
+    let row = chv_controlplane_store::MigrationRepository::new(pool.clone())
+        .get(&migration_id)
+        .await
+        .unwrap()
+        .expect("Core migration row");
+    assert_eq!(row.migration_lane, "core");
+    assert_eq!(row.mode, "shared_storage_memory");
+    assert_eq!(row.phase, "PreflightPassed");
+    assert_eq!(row.source_expected_vm_version, Some(11));
+    assert_eq!(row.destination_expected_vm_version, Some(1));
+    assert_eq!(row.core_placement_generation, Some(1));
+    assert_eq!(row.core_handoff_epoch, Some(2));
+    assert!(row.preflight_report_json.is_some());
+    let ids = crate::migration_core::core_operation_ids(&migration_id).unwrap();
+    assert_eq!(
+        row.source_core_operation_id.as_deref(),
+        Some(ids.source.as_str())
+    );
+    assert_eq!(
+        row.destination_core_operation_id.as_deref(),
+        Some(ids.destination.as_str())
+    );
+    assert_eq!(
+        row.cancel_source_core_operation_id.as_deref(),
+        Some(ids.cancel_source.as_str())
+    );
+    assert_eq!(
+        row.cancel_destination_core_operation_id.as_deref(),
+        Some(ids.cancel_destination.as_str())
+    );
+    assert_eq!(
+        source_state
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        dest_state
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // Replay returns the same operation and never re-observes live versions.
+    let replay_ack = service
+        .migrate_vm(core_migrate_vm_request("core-admit"), None)
+        .await
+        .expect("Core replay");
+    assert_eq!(
+        replay_ack.result.as_ref().map(|r| r.operation_id.as_str()),
+        Some(operation_id.as_str())
+    );
+    assert_eq!(
+        source_state
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "replay must reuse persisted fences, not re-observe live Core state"
+    );
+    assert_eq!(
+        dest_state
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM operations WHERE operation_type = 'MigrateVm'), \
+                (SELECT COUNT(*) FROM migrations)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        counts,
+        (1, 1),
+        "replay must not duplicate operation/migration rows"
+    );
+    let replayed = chv_controlplane_store::MigrationRepository::new(pool.clone())
+        .get(&migration_id)
+        .await
+        .unwrap()
+        .expect("Core row still present");
+    assert_eq!(
+        replayed, row,
+        "replay must not recreate or mutate Core fences"
+    );
+
+    // A changed replay identity (a genuinely different non-self destination)
+    // is refused by persisted Core fence validation before any live
+    // observation or state mutation.
+    let mut changed = core_migrate_vm_request("core-admit");
+    changed.vm_id = "vm-656".to_string();
+    changed.destination_node_id = "node-656-c".to_string();
+    let err = service.migrate_vm(changed, None).await.unwrap_err();
+    match err {
+        ControlPlaneServiceError::Conflict(message) => assert!(
+            message.contains("MIGRATION_CORE_FENCE_MISMATCH"),
+            "changed replay identity must be refused by Core fence validation: {message}"
+        ),
+        other => panic!(
+            "changed replay identity must fail with MIGRATION_CORE_FENCE_MISMATCH, got {other:?}"
+        ),
+    }
+    assert_eq!(
+        source_state
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "refused replay must not re-observe live Core state"
+    );
+    assert_eq!(
+        dest_state
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "refused replay must not observe the changed destination"
+    );
+    let (operation_status, operation_correlation, operation_error): (
+        String,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT status, correlation_id, error_code FROM operations WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(operation_status, "Accepted");
+    assert_eq!(
+        operation_correlation.as_deref(),
+        Some("source=node-656-a:dest=node-656-b:mode=shared_storage_memory")
+    );
+    assert_eq!(operation_error, None);
+    let after_refusal = chv_controlplane_store::MigrationRepository::new(pool.clone())
+        .get(&migration_id)
+        .await
+        .unwrap()
+        .expect("Core row still present after refused replay");
+    assert_eq!(
+        after_refusal, row,
+        "refused replay must not recreate or mutate Core fences"
+    );
+    assert_eq!(
+        after_refusal.source_expected_vm_version,
+        row.source_expected_vm_version
+    );
+    assert_eq!(
+        after_refusal.destination_expected_vm_version,
+        row.destination_expected_vm_version
+    );
+    assert_eq!(
+        after_refusal.core_placement_generation,
+        row.core_placement_generation
+    );
+    assert_eq!(after_refusal.core_handoff_epoch, row.core_handoff_epoch);
+    let counts_after_refusal: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM operations WHERE operation_type = 'MigrateVm'), \
+                (SELECT COUNT(*) FROM migrations)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counts_after_refusal, (1, 1));
+
+    source_server.abort();
+    dest_server.abort();
+}
+
+#[tokio::test]
+async fn core_migration_synchronous_refusals_journal_nothing_and_never_use_legacy_lane() {
+    // 1) Missing Source lease is a synchronous 409 and journals nothing.
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let (service, _source_state, _dest_state, _dir, source_server, dest_server) =
+        seed_core_migration_admission_fixture(
+            &pool,
+            proto::ObserveVmCoreStateStatus::Found,
+            proto::ObserveVmCoreStateStatus::Absent,
+            false,
+        )
+        .await;
+    let err = service
+        .migrate_vm(core_migrate_vm_request("core-no-lease"), None)
+        .await
+        .expect_err("Core preflight requires a uniform source lease");
+    match err {
+        ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+            assert_eq!(status, 409);
+            assert_eq!(code, "MIGRATION_LEASE_CONFLICT");
+        }
+        other => panic!("expected MIGRATION_LEASE_CONFLICT, got {other:?}"),
+    }
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM operations), (SELECT COUNT(*) FROM migrations)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        counts,
+        (0, 0),
+        "synchronous Core refusal must journal nothing"
+    );
+    // Core lane rejects local_precopy/pause-first without falling back.
+    let mut local = core_migrate_vm_request("core-local");
+    local.config.as_mut().unwrap().mode = proto::MigrationMode::LocalPrecopy as i32;
+    local.config.as_mut().unwrap().pause_first = true;
+    let err = service
+        .migrate_vm(local, None)
+        .await
+        .expect_err("Core lane must refuse local_precopy");
+    match err {
+        ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+            assert_eq!(status, 409);
+            assert_eq!(code, "MIGRATION_PRECONDITION_FAILED");
+        }
+        other => panic!("expected Core local_precopy refusal, got {other:?}"),
+    }
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM operations), (SELECT COUNT(*) FROM migrations)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (0, 0));
+    source_server.abort();
+    dest_server.abort();
+
+    // 2) Destination live/conflict refusal journals nothing.
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let (service, _s, _d, _dir, source_server, dest_server) =
+        seed_core_migration_admission_fixture(
+            &pool,
+            proto::ObserveVmCoreStateStatus::Found,
+            proto::ObserveVmCoreStateStatus::Found,
+            true,
+        )
+        .await;
+    let err = service
+        .migrate_vm(core_migrate_vm_request("core-dest-conflict"), None)
+        .await
+        .expect_err("destination conflict must refuse");
+    match err {
+        ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+            assert_eq!(status, 409);
+            assert_eq!(code, "MIGRATION_DEST_CONFLICT");
+        }
+        other => panic!("expected MIGRATION_DEST_CONFLICT, got {other:?}"),
+    }
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM operations), (SELECT COUNT(*) FROM migrations)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (0, 0));
+    source_server.abort();
+    dest_server.abort();
+
+    // 3) Mixed authority modes refuse synchronously with no silent fallback.
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_migration_fixture(&pool, "node-656-a").await;
+    seed_e09_shared_admission_fixture(&pool).await;
+    sqlx::query("UPDATE node_inventory SET authority_mode = 'core-managed' WHERE node_id = ?")
+        .bind("node-656-a")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE node_inventory SET authority_mode = 'legacy' WHERE node_id = ?")
+        .bind("node-656-b")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let service = lifecycle_service_for_migration_test(&pool)
+        .with_migration_network_cidr(Some("10.44.0.0/24".parse().unwrap()));
+    let err = service
+        .migrate_vm(core_migrate_vm_request("core-mixed"), None)
+        .await
+        .expect_err("mixed authority must refuse");
+    match err {
+        ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+            assert_eq!(status, 409);
+            assert_eq!(code, "MIGRATION_AUTHORITY_MODE_MISMATCH");
+        }
+        other => panic!("expected MIGRATION_AUTHORITY_MODE_MISMATCH, got {other:?}"),
+    }
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM operations), (SELECT COUNT(*) FROM migrations)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (0, 0));
+}
+
+#[tokio::test]
+async fn explicit_legacy_authority_keeps_legacy_shared_admission_unchanged() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_migration_fixture(&pool, "node-656-a").await;
+    seed_e09_shared_admission_fixture(&pool).await;
+    for node in ["node-656-a", "node-656-b"] {
+        sqlx::query("UPDATE node_inventory SET authority_mode = 'legacy' WHERE node_id = ?")
+            .bind(node)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let service = lifecycle_service_for_migration_test(&pool)
+        .with_migration_network_cidr(Some("10.44.0.0/24".parse().unwrap()));
+    service
+        .migrate_vm(core_migrate_vm_request("legacy-shared"), None)
+        .await
+        .expect("explicit legacy shared admission must remain accepted");
+    let operation_id: String = sqlx::query_scalar(
+        "SELECT operation_id FROM operations WHERE operation_type = 'MigrateVm'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let migration_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        migration_rows, 0,
+        "legacy shared admission stays on the unchanged operation-only admission path"
+    );
+    // The legacy lane is selected at the persisted-operation boundary, not a
+    // Core row.
+    assert!(operation_id.starts_with("MigrateVm-"));
+}

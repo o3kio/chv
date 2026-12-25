@@ -12,8 +12,9 @@ pub use authority_actor::{
 use cellhv_core_store::{AcceptOperation, CoreStore, RecoveryAssessmentRecord};
 pub use cellhv_core_store::{
     Acceptance, AcceptedOperation, AssessmentDisposition, HostRecord, LatestCreateState,
-    MigrationCancellation, MigrationCancellationOutcome, MigrationDisposition, MigrationRecord,
-    MigrationStartFence, OperationJournalEntry, RecoveryClassification, RecoveryDisposition,
+    MigrationCancellation, MigrationCancellationOutcome, MigrationDestinationStaging,
+    MigrationDisposition, MigrationRecord, MigrationStartFence, OperationJournalEntry,
+    RecoveryClassification, RecoveryDisposition,
 };
 use cellhv_core_types::{
     canonical_request_fingerprint, parse_migration_receiver_url, HostId, IdempotencyKey,
@@ -323,6 +324,9 @@ pub enum MutationCommand {
         /// CP-committed activation handoff epoch (E+1).
         handoff_epoch: ResourceVersion,
         receiver_url: String,
+        /// P7-5 destination-only canonical staged definition; absent preserves
+        /// the existing pre-existing-VM P7-4 destination behavior.
+        destination_vm_definition: Option<VmDefinition>,
     },
     /// Idempotent journal-only migration cancellation control. It performs no
     /// hypervisor effect itself: acceptance writes a dispatch-scoped durable
@@ -765,6 +769,17 @@ const STORE_MIGRATION_REFUSAL_CODES: &[&str] = &[
     "ATTACH_VM_STATE_UNOBSERVED",
     "ATTACH_ATTACHMENT_CONFLICT",
     "ATTACH_LEGACY_ID_FORBIDDEN",
+    "MIGRATION_UNSUPPORTED_LOCAL_STORAGE",
+    "MIGRATION_UNSUPPORTED_QCOW2",
+    "MIGRATION_VOLUME_READ_ONLY",
+    "MIGRATION_DISK_BUFFERED_IO",
+    "MIGRATION_DEST_PATH_MISMATCH",
+    "MIGRATION_SEED_LOCAL",
+    "MIGRATION_MEMORY_NOT_SHARED",
+    "MIGRATION_UNSUPPORTED_NETWORK",
+    "MIGRATION_DEST_CONFLICT",
+    "MIGRATION_IN_PROGRESS",
+    "MIGRATION_VM_UNHEALTHY",
 ];
 
 fn map_migration_store_error(error: cellhv_core_store::StoreError) -> OperationServiceError {
@@ -786,12 +801,23 @@ fn map_migration_store_error(error: cellhv_core_store::StoreError) -> OperationS
     }
 }
 
+fn map_migration_definition_error(error: cellhv_core_types::ChvError) -> OperationServiceError {
+    match error {
+        cellhv_core_types::ChvError::Precondition { code, reason } => {
+            OperationServiceError::Refused { code, reason }
+        }
+        other => OperationServiceError::Invalid(other.to_string()),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegacyMigrationState {
     pub source: String,
     pub checksum: String,
     pub cutover: bool,
 }
+
+pub use cellhv_core_store::{VmCoreStateObservation, VmCoreStateStatus};
 
 pub struct OperationService {
     store: CoreStore,
@@ -910,6 +936,7 @@ impl OperationService {
             max_attempts: DEFAULT_MAX_ATTEMPTS,
         };
         if let Some(migration) = migration_accept_for_command(&submission.command) {
+            let active_vm_id = submission.command.vm_id().cloned();
             return self
                 .store
                 .accept_migration_operation(&cellhv_core_store::AcceptMigration {
@@ -921,7 +948,22 @@ impl OperationService {
                     expected_vm_version: submission.expected_vm_version,
                     migration,
                 })
-                .map_err(map_migration_store_error);
+                .map_err(|error| match error {
+                    cellhv_core_store::StoreError::Conflict {
+                        kind: "migration",
+                        id,
+                    } => OperationServiceError::Refused {
+                        code: "MIGRATION_IN_PROGRESS".to_owned(),
+                        reason: format!(
+                            "vm {} already has active migration {id}",
+                            active_vm_id
+                                .as_ref()
+                                .map(VmId::as_str)
+                                .unwrap_or("<unknown>")
+                        ),
+                    },
+                    other => map_migration_store_error(other),
+                });
         }
         self.store
             .accept_operation(&AcceptOperation {
@@ -948,6 +990,37 @@ impl OperationService {
         };
         let entry = self.store.operation_entry(&record.operation_id)?;
         Ok(Some(MigrationStatus { record, entry }))
+    }
+
+    /// Read-only Core VM state observation for CP migration preflight.
+    pub fn observe_vm_core_state(
+        &self,
+        vm_id: &VmId,
+    ) -> Result<cellhv_core_store::VmCoreStateObservation> {
+        Ok(self.store.observe_vm_core_state(vm_id)?)
+    }
+
+    /// Read-only lookup of durable destination staging provenance for a
+    /// Core-managed migration.
+    pub fn migration_destination_staging(
+        &self,
+        migration_id: &MigrationId,
+        vm_id: &VmId,
+    ) -> Result<Option<MigrationDestinationStaging>> {
+        Ok(self
+            .store
+            .migration_destination_staging(migration_id, vm_id)?)
+    }
+
+    /// Controlled pre-send tombstone cleanup of a staging-owned destination VM.
+    pub(crate) fn cleanup_migration_destination_staging(
+        &mut self,
+        migration_id: &MigrationId,
+        operation_id: &OperationId,
+    ) -> Result<MigrationRecord> {
+        self.store
+            .cleanup_migration_destination_staging(migration_id, operation_id)
+            .map_err(map_migration_store_error)
     }
 
     pub fn migration_record(
@@ -2078,6 +2151,7 @@ impl OperationService {
                 expected_placement_generation,
                 handoff_epoch,
                 receiver_url,
+                destination_vm_definition,
             } => {
                 validate_migration_role(*role)?;
                 validate_migration_mode(*mode)?;
@@ -2089,6 +2163,65 @@ impl OperationService {
                     handoff_epoch,
                     receiver_url,
                 )?;
+                if let Some(definition) = destination_vm_definition {
+                    if *role != MigrationRole::Destination {
+                        return Err(OperationServiceError::Invalid(
+                            "destination_vm_definition_json is valid only for Core role=destination shared-storage migration".to_owned(),
+                        ));
+                    }
+                    if definition.id != *vm_id {
+                        return Err(OperationServiceError::Refused {
+                            code: "MIGRATION_PRECONDITION_FAILED".to_owned(),
+                            reason:
+                                "destination_vm_definition_json vm id differs from migration vm_id"
+                                    .to_owned(),
+                        });
+                    }
+                    cellhv_core_types::validate_migration_definition(definition, "local")
+                        .map_err(map_migration_definition_error)?;
+                    if let Some(active) = self.store.active_migration_for_vm(vm_id)? {
+                        return Err(OperationServiceError::Refused {
+                            code: "MIGRATION_IN_PROGRESS".to_owned(),
+                            reason: format!(
+                                "vm {vm_id} already has active migration {} ({})",
+                                active.migration_id, active.role
+                            ),
+                        });
+                    }
+                    let observed = self.store.observe_vm_core_state(vm_id)?;
+                    match observed.status {
+                        cellhv_core_store::VmCoreStateStatus::Absent => {
+                            if expected.get() != 1 {
+                                return Err(OperationServiceError::Refused {
+                                    code: "MIGRATION_DEST_CONFLICT".to_owned(),
+                                    reason: format!(
+                                        "absent destination {vm_id} requires expected_vm_version=1, got {}",
+                                        expected.get()
+                                    ),
+                                });
+                            }
+                        }
+                        cellhv_core_store::VmCoreStateStatus::CleanStagingTombstone => {
+                            if observed.resource_version != Some(expected) {
+                                return Err(OperationServiceError::Refused {
+                                    code: "MIGRATION_DEST_CONFLICT".to_owned(),
+                                    reason: format!(
+                                        "staging-owned destination tombstone {vm_id} version mismatch"
+                                    ),
+                                });
+                            }
+                        }
+                        cellhv_core_store::VmCoreStateStatus::Found => {
+                            return Err(OperationServiceError::Refused {
+                                code: "MIGRATION_DEST_CONFLICT".to_owned(),
+                                reason: format!(
+                                    "destination vm {vm_id} already exists or is not a clean staging tombstone"
+                                ),
+                            });
+                        }
+                    }
+                    return Ok(None);
+                }
                 let current = self.store.get_vm(vm_id)?;
                 if current.resource_version != expected {
                     return Err(cellhv_core_store::StoreError::StaleVersion {
@@ -2284,6 +2417,7 @@ fn migration_accept_for_command(
             expected_placement_generation,
             handoff_epoch,
             receiver_url,
+            destination_vm_definition,
         } => Some(cellhv_core_store::MigrationAccept::Migrate {
             migration_id,
             vm_id,
@@ -2293,6 +2427,7 @@ fn migration_accept_for_command(
             placement_generation: *expected_placement_generation,
             handoff_epoch: *handoff_epoch,
             receiver_url,
+            destination_definition: destination_vm_definition.as_ref(),
         }),
         MutationCommand::CancelMigration {
             migration_id,
@@ -3134,6 +3269,7 @@ fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
                     expected_placement_generation,
                     handoff_epoch,
                     receiver_url,
+                    destination_vm_definition,
                 } => {
                     validate_migration_role(*role)?;
                     validate_migration_mode(*mode)?;
@@ -3151,6 +3287,21 @@ fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
                                 "expected_vm_version must fit the signed journal column".to_owned(),
                             ));
                         }
+                    }
+                    if let Some(definition) = destination_vm_definition {
+                        if *role != MigrationRole::Destination {
+                            return Err(OperationServiceError::Invalid(
+                                "destination_vm_definition_json is valid only for Core role=destination shared-storage migration".to_owned(),
+                            ));
+                        }
+                        if definition.id != *vm_id {
+                            return Err(OperationServiceError::Refused {
+                                code: "MIGRATION_PRECONDITION_FAILED".to_owned(),
+                                reason: "destination_vm_definition_json vm id differs from migration vm_id".to_owned(),
+                            });
+                        }
+                        cellhv_core_types::validate_migration_definition(definition, "local")
+                            .map_err(map_migration_definition_error)?;
                     }
                 }
                 MutationCommand::CancelMigration {
@@ -7809,6 +7960,7 @@ mod tests {
             expected_placement_generation: version(placement),
             handoff_epoch: version(handoff),
             receiver_url: "tcp://10.0.0.2:49152".to_owned(),
+            destination_vm_definition: None,
         }
     }
 

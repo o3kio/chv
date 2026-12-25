@@ -7,10 +7,11 @@
 
 use crate::{
     AcceptedOperation, AttemptToken, ClaimResult, CompletionResult, HostRecord, LatestCreateState,
-    MigrationCancellation, MigrationCancellationOutcome, MigrationInspection, MigrationPhase,
-    MigrationRecord, MigrationRestartClass, MigrationStartFence, MigrationStatus,
-    OperationJournalEntry, OperationService, OperationServiceError, RequeueCreateSubmission,
-    RestartOperation, SubmitMutation, TerminalOutcome,
+    MigrationCancellation, MigrationCancellationOutcome, MigrationDestinationStaging,
+    MigrationInspection, MigrationPhase, MigrationRecord, MigrationRestartClass,
+    MigrationStartFence, MigrationStatus, OperationJournalEntry, OperationService,
+    OperationServiceError, RequeueCreateSubmission, RestartOperation, SubmitMutation,
+    TerminalOutcome,
 };
 use async_channel::Sender;
 use cellhv_core_types::{
@@ -47,6 +48,7 @@ enum Request {
     RequeueFailedCreate(Box<RequeueCreateSubmission>, Reply<AcceptedOperation>),
     Operation(OperationId, Reply<OperationJournalEntry>),
     Vm(VmId, Reply<VmDefinition>),
+    ObserveVmCoreState(VmId, Reply<cellhv_core_store::VmCoreStateObservation>),
     Vms(Reply<Vec<VmDefinition>>),
     Operations(Reply<Vec<OperationJournalEntry>>),
     EventsAfter(u64, u32, Reply<Vec<OperationEvent>>),
@@ -91,6 +93,11 @@ enum Request {
     SourceMigrationIntentForVm(VmId, Reply<Option<MigrationRecord>>),
     UnresolvedSourceMigrationIntent(VmId, Reply<bool>),
     PreparedDestinationMigrationForVm(VmId, Reply<Option<MigrationRecord>>),
+    MigrationDestinationStaging(
+        MigrationId,
+        VmId,
+        Reply<Option<MigrationDestinationStaging>>,
+    ),
     MigrationStartFence(VmId, Reply<Option<MigrationStartFence>>),
     MigrationCancellationsForTarget(OperationId, Reply<Vec<MigrationCancellation>>),
     MigrationCancellation(OperationId, Reply<Option<MigrationCancellation>>),
@@ -186,6 +193,7 @@ enum Request {
         String,
         Reply<MigrationRecord>,
     ),
+    CleanupMigrationDestinationStaging(MigrationId, OperationId, Reply<MigrationRecord>),
     RecordMigrationNeedsAttention(
         MigrationId,
         MigrationRole,
@@ -299,6 +307,20 @@ impl AuthorityHandle {
     pub async fn vm(&self, id: VmId) -> Result<VmDefinition> {
         let (reply, receive) = oneshot::channel();
         Self::send(&self.sender, Request::Vm(id, reply), receive).await
+    }
+
+    /// Read-only Core VM state observation for CP migration preflight.
+    pub async fn observe_vm_core_state(
+        &self,
+        vm_id: VmId,
+    ) -> Result<cellhv_core_store::VmCoreStateObservation> {
+        let (reply, receive) = oneshot::channel();
+        Self::send(
+            &self.sender,
+            Request::ObserveVmCoreState(vm_id, reply),
+            receive,
+        )
+        .await
     }
 
     pub async fn vms(&self) -> Result<Vec<VmDefinition>> {
@@ -973,6 +995,34 @@ impl AuthorityHandle {
         .await
     }
 
+    pub async fn migration_destination_staging(
+        &self,
+        migration_id: MigrationId,
+        vm_id: VmId,
+    ) -> Result<Option<MigrationDestinationStaging>> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::MigrationDestinationStaging(migration_id, vm_id, reply),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn cleanup_migration_destination_staging(
+        &self,
+        migration_id: MigrationId,
+        operation_id: OperationId,
+    ) -> Result<MigrationRecord> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::CleanupMigrationDestinationStaging(migration_id, operation_id, reply),
+            receive,
+        )
+        .await
+    }
+
     pub async fn record_migration_needs_attention(
         &self,
         migration_id: MigrationId,
@@ -1110,6 +1160,9 @@ impl AuthorityActor {
                         Request::Vm(id, reply) => {
                             let _ = reply.send(service.vm(&id));
                         }
+                        Request::ObserveVmCoreState(vm_id, reply) => {
+                            let _ = reply.send(service.observe_vm_core_state(&vm_id));
+                        }
                         Request::Vms(reply) => {
                             let _ = reply.send(service.vms());
                         }
@@ -1200,6 +1253,10 @@ impl AuthorityActor {
                         Request::PreparedDestinationMigrationForVm(vm_id, reply) => {
                             let _ =
                                 reply.send(service.prepared_destination_migration_for_vm(&vm_id));
+                        }
+                        Request::MigrationDestinationStaging(migration_id, vm_id, reply) => {
+                            let _ = reply
+                                .send(service.migration_destination_staging(&migration_id, &vm_id));
                         }
                         Request::MigrationStartFence(vm_id, reply) => {
                             let _ = reply.send(service.migration_start_fence_for_vm(&vm_id));
@@ -1412,6 +1469,16 @@ impl AuthorityActor {
                                 &operation_id,
                                 &code,
                                 &reason,
+                            ));
+                        }
+                        Request::CleanupMigrationDestinationStaging(
+                            migration_id,
+                            operation_id,
+                            reply,
+                        ) => {
+                            let _ = reply.send(service.cleanup_migration_destination_staging(
+                                &migration_id,
+                                &operation_id,
                             ));
                         }
                         Request::RecordMigrationNeedsAttention(
