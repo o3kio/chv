@@ -144,6 +144,10 @@ fn migrate_submission(
             handoff_epoch: version(4),
             receiver_url: receiver_url.to_owned(),
             destination_vm_definition: None,
+            downtime_ms: None,
+            timeout_s: None,
+            timeout_strategy: None,
+            connections: None,
         },
         &operation_id,
         &format!("key-migrate-{migration_id}-{}", role_token(role)),
@@ -1008,6 +1012,216 @@ async fn typed_migration_source_resumed_clears_the_only_post_send_fence() {
         h.adapter.start_calls.lock().unwrap().as_slice(),
         ["vm-a".to_owned()]
     );
+    h.finish().await;
+}
+
+/// Issue #1247: the Core runtime resolves the persisted tuning options and
+/// forwards them to the adapter; invalid persisted values fail closed before
+/// any send.
+#[tokio::test]
+async fn core_runtime_forwards_resolved_migration_tuning_and_rejects_invalid() {
+    use chv_common::migration_tuning::{MigrationSendOptions, MigrationTimeoutStrategy};
+
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_running_source("vm-tuning-forward").await;
+    let mut submission = migrate_submission(
+        "m-tuning-forward",
+        &vm_id,
+        MigrationRole::Source,
+        2,
+        RECEIVER_URL,
+    );
+    let MutationCommand::MigrateVm {
+        downtime_ms,
+        timeout_s,
+        timeout_strategy,
+        connections,
+        ..
+    } = &mut submission.command
+    else {
+        panic!("expected MigrateVm");
+    };
+    *downtime_ms = Some(750);
+    *timeout_s = Some(120);
+    *timeout_strategy = Some(MigrationTimeoutStrategy::Ignore);
+    *connections = Some(4);
+    *h.adapter.migration_outcome_unknown.lock().unwrap() = true;
+    let source_entry = h.submit_and_claim(submission).await;
+    assert_eq!(
+        h.runtime.execute(source_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationCutoverUnknown
+    );
+    assert_eq!(
+        h.adapter.migration_send_options.lock().unwrap().as_slice(),
+        &[MigrationSendOptions {
+            downtime_ms: 750,
+            timeout_s: 120,
+            timeout_strategy: MigrationTimeoutStrategy::Ignore,
+            connections: 4,
+        }],
+        "persisted non-default tuning must reach the adapter unchanged"
+    );
+
+    // Absent legacy fields resolve to the CHV-owned defaults.
+    *h.adapter.migration_outcome_unknown.lock().unwrap() = true;
+    let default_vm = h.create_running_source("vm-tuning-default").await;
+    let default_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-tuning-default",
+            &default_vm,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(default_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationCutoverUnknown
+    );
+    {
+        let recorded = h.adapter.migration_send_options.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[1], MigrationSendOptions::default());
+    }
+
+    // A raw persisted command with an invalid value is refused before any
+    // controller or adapter effect; because an active durable record exists,
+    // the runtime parks it NeedsAttention (non-terminal fail-closed) instead
+    // of fabricating a terminal refusal.
+    let bad_vm = h.create_running_source("vm-tuning-invalid").await;
+    let mut bad_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-tuning-invalid",
+            &bad_vm,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    bad_entry.request["command"]["downtime_ms"] = serde_json::json!(0);
+    let calls_before = h.migration_calls().len();
+    assert_eq!(
+        h.runtime.execute(bad_entry).await.unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    assert_eq!(
+        h.migration_calls().len(),
+        calls_before,
+        "invalid persisted tuning must not reach the adapter"
+    );
+    let bad_record = h.record("m-tuning-invalid", MigrationRole::Source).await;
+    assert_eq!(bad_record.local_phase, MigrationPhase::NeedsAttention);
+    h.finish().await;
+}
+
+/// Issue #1247: a CH worker timeout under `Cancel` that is accompanied by
+/// observed source-resumed proof (the mock represents the adapter's typed
+/// post-proof error) is a terminal typed `MigrationTimeoutCanceled` failure,
+/// not `OutcomeUnknown`/NeedsAttention, and the source fence is cleared.
+#[tokio::test]
+async fn typed_timeout_canceled_proof_persists_durable_failure_and_clears_source_fence() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_running_source("vm-timeout-canceled").await;
+    *h.adapter.migration_timeout_canceled.lock().unwrap() = true;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-timeout-canceled",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(source_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationTimeoutCanceled
+    );
+    let record = h.record("m-timeout-canceled", MigrationRole::Source).await;
+    assert_eq!(record.local_phase, MigrationPhase::RolledBack);
+    assert_eq!(
+        record.intent_clear_reason.as_deref(),
+        Some("timeout_canceled")
+    );
+    assert!(record.intent_cleared_at.is_some());
+    assert!(record.terminal_at.is_some());
+    assert!(record.send_invoked_at.is_some());
+    assert!(!record.active);
+    assert!(h
+        .authority
+        .migration_start_fence(vm_id.clone())
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(h.migration_calls().len(), 1);
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        h.authority
+            .vm(vm_id.clone())
+            .await
+            .unwrap()
+            .observed_power_state,
+        ObservedPowerState::Running
+    );
+    // The proof clears the post-send fence: an explicit StartVm is admitted.
+    let operation_entry = h
+        .runtime
+        .execute(entry(
+            OperationKind::StartVm,
+            "vm-timeout-canceled",
+            "op-start-after-timeout-canceled",
+            MutationCommand::StartVm {
+                vm_id: vm_id.clone(),
+            },
+        ))
+        .await;
+    assert_eq!(operation_entry.unwrap(), None);
+    h.finish().await;
+}
+
+/// Issue #1247: a bare send timeout (`Timeout`/`OutcomeUnknown`) without
+/// observed source-resumed proof must stay ambiguous/fail-closed in
+/// `NeedsAttention` and must never clear the source fence as a timeout proof.
+#[tokio::test]
+async fn bare_send_timeout_without_source_resumed_proof_stays_ambiguous() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_running_source("vm-timeout-ambiguous").await;
+    *h.adapter.migration_timeout.lock().unwrap() = true;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-timeout-ambiguous",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(source_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationCutoverUnknown
+    );
+    let record = h.record("m-timeout-ambiguous", MigrationRole::Source).await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_CUTOVER_UNKNOWN")
+    );
+    assert!(record.intent_cleared_at.is_none());
+    assert!(record.intent_clear_reason.is_none());
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    let fence = h
+        .authority
+        .migration_start_fence(vm_id.clone())
+        .await
+        .unwrap()
+        .expect("ambiguous post-send timeout must keep the source fence closed");
+    assert_eq!(
+        fence.restart_class,
+        MigrationRestartClass::SendInvokedAmbiguous
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
     h.finish().await;
 }
 
@@ -3257,6 +3471,10 @@ async fn receiver_url_mode_pause_first_and_authorization_requests_fail_closed() 
             handoff_epoch: version(4),
             receiver_url: bad_url.to_owned(),
             destination_vm_definition: None,
+            downtime_ms: None,
+            timeout_s: None,
+            timeout_strategy: None,
+            connections: None,
         };
         let bad_entry = entry(OperationKind::MigrateVm, "vm-url", &op_id, command);
         assert_eq!(
@@ -3310,6 +3528,10 @@ async fn receiver_url_mode_pause_first_and_authorization_requests_fail_closed() 
         handoff_epoch: version(4),
         receiver_url: RECEIVER_URL.to_owned(),
         destination_vm_definition: None,
+        downtime_ms: None,
+        timeout_s: None,
+        timeout_strategy: None,
+        connections: None,
     };
     let mut unknown_mode = entry(OperationKind::MigrateVm, "vm-unknown-mode", &op_id, command);
     unknown_mode.request["command"]["mode"] = serde_json::json!("local_precopy");

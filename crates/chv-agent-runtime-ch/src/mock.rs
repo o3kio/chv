@@ -1182,6 +1182,13 @@ pub struct MockCloudHypervisorAdapter {
     /// bounded wait expiring while the VMM transfer may still run. Used to
     /// pin the transfer-window seal (fail-closed cancellation) end to end.
     pub migration_timeout: Arc<Mutex<bool>>,
+    /// When true, `send_migration` returns the definite Cancel-timeout
+    /// `ChvError::MigrationTimeoutCanceled` while leaving the source VM
+    /// Running. Used to pin the terminal typed-failure source-availability
+    /// outcome (#1247).
+    pub migration_timeout_canceled: Arc<Mutex<bool>>,
+    /// Resolved CHV send options recorded by `send_migration` in call order.
+    pub migration_send_options: Arc<Mutex<Vec<chv_common::migration_tuning::MigrationSendOptions>>>,
     /// When true, `send_migration`/`receive_migration` return
     /// `ChvError::OutcomeUnknown` without touching the VM, modelling a VMM
     /// reply lost after the request was delivered. Must seal exactly like a
@@ -2223,15 +2230,23 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         &self,
         vm_id: &str,
         destination_url: &str,
+        options: &chv_common::migration_tuning::MigrationSendOptions,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
         self.migration_calls.lock().unwrap().push(format!(
             "send:{vm_id}:{destination_url}:{}",
             operation_id.unwrap_or("-")
         ));
+        self.migration_send_options.lock().unwrap().push(*options);
         if std::mem::take(&mut *self.migration_send_park.lock().unwrap()) {
             self.migration_send_started.notify_one();
             self.migration_send_release.notified().await;
+        }
+        if *self.migration_timeout_canceled.lock().unwrap() {
+            return Err(ChvError::MigrationTimeoutCanceled {
+                vm_id: vm_id.to_string(),
+                timeout_s: options.timeout_s,
+            });
         }
         if *self.migration_timeout.lock().unwrap() {
             return Err(ChvError::Timeout {

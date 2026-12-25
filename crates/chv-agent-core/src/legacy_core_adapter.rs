@@ -74,6 +74,12 @@ pub struct CoreMigrateVmInput {
     /// destination role it must be empty: the destination must not accept a
     /// caller-chosen bind/redirect endpoint.
     pub receiver_url: String,
+    /// Issue #1247: optional raw prototype tuning scalars carried from the
+    /// additive proto fields. Absent values default to CHV-owned v53 policy.
+    pub downtime_ms: Option<u64>,
+    pub timeout_s: Option<u64>,
+    pub timeout_strategy: Option<i32>,
+    pub connections: Option<u32>,
     /// Trusted locally-bound destination receiver URL (destination role only).
     pub destination_receiver_url: Option<String>,
     pub expected_placement_generation: u64,
@@ -526,6 +532,48 @@ fn build_vm_intent(
     })
 }
 
+/// Parse and validate the additive proto migration tuning (#1247).
+///
+/// Absent optional fields select the CHV-owned v53 defaults; explicit zero,
+/// out-of-range values, or an unknown enum value fail closed with a typed
+/// `InvalidArgument`.
+pub fn migration_send_options_from_proto(
+    config: Option<&proto::MigrationConfig>,
+) -> Result<chv_common::migration_tuning::MigrationSendOptions, ChvError> {
+    use chv_common::migration_tuning::{MigrationSendOptions, MigrationTimeoutStrategy};
+    let Some(config) = config else {
+        return Ok(MigrationSendOptions::default());
+    };
+    let timeout_strategy = match config.timeout_strategy {
+        None => None,
+        Some(value) if value == proto::MigrationTimeoutStrategy::Unspecified as i32 => None,
+        Some(value) if value == proto::MigrationTimeoutStrategy::Cancel as i32 => {
+            Some(MigrationTimeoutStrategy::Cancel)
+        }
+        Some(value) if value == proto::MigrationTimeoutStrategy::Ignore as i32 => {
+            Some(MigrationTimeoutStrategy::Ignore)
+        }
+        Some(other) => {
+            return Err(ChvError::InvalidArgument {
+                field: "config.timeout_strategy".to_owned(),
+                reason: format!(
+                    "unknown migration timeout_strategy {other}: expected CANCEL or IGNORE"
+                ),
+            });
+        }
+    };
+    MigrationSendOptions::resolve_optional(
+        config.downtime_ms,
+        config.timeout_s,
+        timeout_strategy,
+        config.connections,
+    )
+    .map_err(|error| ChvError::InvalidArgument {
+        field: format!("config.{}", error.field),
+        reason: error.reason,
+    })
+}
+
 /// Translate a Core-managed `MigrateVmRequest` into a journalable Core
 /// `MigrateVm` submission.
 ///
@@ -554,6 +602,10 @@ pub fn adapt_core_migrate_vm_request(
         receiver_url: config
             .map(|config| config.receiver_url.clone())
             .unwrap_or_default(),
+        downtime_ms: config.and_then(|config| config.downtime_ms),
+        timeout_s: config.and_then(|config| config.timeout_s),
+        timeout_strategy: config.and_then(|config| config.timeout_strategy),
+        connections: config.and_then(|config| config.connections),
         destination_receiver_url: destination_receiver_url.map(str::to_owned),
         expected_placement_generation: request.expected_placement_generation,
         handoff_epoch: request.handoff_epoch,
@@ -699,6 +751,52 @@ pub fn adapt_core_migrate_vm(
         }
     };
 
+    let resolved_options = chv_common::migration_tuning::MigrationSendOptions::resolve_optional(
+        input.downtime_ms,
+        input.timeout_s,
+        input
+            .timeout_strategy
+            .map(|value| match value {
+                x if x == proto::MigrationTimeoutStrategy::Unspecified as i32 => Ok(None),
+                x if x == proto::MigrationTimeoutStrategy::Cancel as i32 => Ok(Some(
+                    chv_common::migration_tuning::MigrationTimeoutStrategy::Cancel,
+                )),
+                x if x == proto::MigrationTimeoutStrategy::Ignore as i32 => Ok(Some(
+                    chv_common::migration_tuning::MigrationTimeoutStrategy::Ignore,
+                )),
+                other => Err(ChvError::InvalidArgument {
+                    field: "config.timeout_strategy".to_owned(),
+                    reason: format!(
+                        "unknown migration timeout_strategy {other}: expected CANCEL or IGNORE"
+                    ),
+                }),
+            })
+            .transpose()?
+            .flatten(),
+        input.connections,
+    )
+    .map_err(|error| ChvError::InvalidArgument {
+        field: format!("config.{}", error.field),
+        reason: error.reason,
+    })?;
+    resolved_options
+        .validate_for_destination_url(&receiver_url)
+        .map_err(|error| ChvError::InvalidArgument {
+            field: format!("config.{}", error.field),
+            reason: error.reason,
+        })?;
+    let (downtime_ms, timeout_s, timeout_strategy, connections) =
+        if resolved_options == chv_common::migration_tuning::MigrationSendOptions::default() {
+            (None, None, None, None)
+        } else {
+            (
+                Some(resolved_options.downtime_ms),
+                Some(resolved_options.timeout_s),
+                Some(resolved_options.timeout_strategy),
+                Some(resolved_options.connections),
+            )
+        };
+
     let destination_vm_definition = if input.destination_vm_definition_json.is_empty() {
         None
     } else {
@@ -780,6 +878,10 @@ pub fn adapt_core_migrate_vm(
         handoff_epoch,
         receiver_url,
         destination_vm_definition,
+        downtime_ms,
+        timeout_s,
+        timeout_strategy,
+        connections,
     };
     let submission = SubmitMutation {
         operation_id,
@@ -5445,6 +5547,10 @@ mod tests {
             pause_first: false,
             volume_authorization_count: 0,
             receiver_url: "tcp://10.0.0.2:49152".into(),
+            downtime_ms: None,
+            timeout_s: None,
+            timeout_strategy: None,
+            connections: None,
             destination_receiver_url: None,
             expected_placement_generation: 4,
             handoff_epoch: 5,
@@ -5491,6 +5597,10 @@ mod tests {
                 handoff_epoch: version(5),
                 receiver_url: "tcp://10.0.0.2:49152".into(),
                 destination_vm_definition: None,
+                downtime_ms: None,
+                timeout_s: None,
+                timeout_strategy: None,
+                connections: None,
             }
         );
         assert_eq!(intent.submission.expected_vm_version, Some(version(2)));
@@ -5512,6 +5622,186 @@ mod tests {
         let again =
             adapt_core_migrate_vm(&meta(), "node-a", input).expect("identical retry must adapt");
         assert_eq!(intent, again, "retry must be byte-identical for replay");
+    }
+
+    /// Issue #1247: explicit non-default tuning is carried into the Core
+    /// command; CHV defaults stay `None` so legacy canonical JSON and
+    /// fingerprints remain byte-identical. Raw invalid values fail closed
+    /// before journaling.
+    #[test]
+    fn migrate_source_carries_explicit_tuning_and_defaults_stay_none() {
+        use chv_common::migration_tuning::MigrationTimeoutStrategy;
+
+        let mut explicit = migrate_input(proto::MigrationRole::Source);
+        explicit.downtime_ms = Some(750);
+        explicit.timeout_s = Some(120);
+        explicit.timeout_strategy = Some(proto::MigrationTimeoutStrategy::Ignore as i32);
+        explicit.connections = Some(4);
+        let intent = adapt_core_migrate_vm(&meta(), "node-a", explicit)
+            .expect("valid explicit tuning must adapt");
+        let MutationCommand::MigrateVm {
+            downtime_ms,
+            timeout_s,
+            timeout_strategy,
+            connections,
+            ..
+        } = intent.submission.command
+        else {
+            panic!("expected MigrateVm");
+        };
+        assert_eq!(downtime_ms, Some(750));
+        assert_eq!(timeout_s, Some(120));
+        assert_eq!(timeout_strategy, Some(MigrationTimeoutStrategy::Ignore));
+        assert_eq!(connections, Some(4));
+
+        // Explicit CHV defaults resolve identically to an absent legacy
+        // request and are stored as None to preserve canonical fingerprints.
+        let mut defaults = migrate_input(proto::MigrationRole::Source);
+        defaults.downtime_ms = Some(300);
+        defaults.timeout_s = Some(3600);
+        defaults.timeout_strategy = Some(proto::MigrationTimeoutStrategy::Cancel as i32);
+        defaults.connections = Some(1);
+        let intent = adapt_core_migrate_vm(&meta(), "node-a", defaults)
+            .expect("explicit CHV defaults must adapt");
+        let MutationCommand::MigrateVm {
+            downtime_ms,
+            timeout_s,
+            timeout_strategy,
+            connections,
+            ..
+        } = intent.submission.command
+        else {
+            panic!("expected MigrateVm");
+        };
+        assert_eq!(
+            (downtime_ms, timeout_s, timeout_strategy, connections),
+            (None, None, None, None)
+        );
+
+        for (label, mutate) in [
+            (
+                "zero downtime",
+                (|input: &mut CoreMigrateVmInput| input.downtime_ms = Some(0))
+                    as fn(&mut CoreMigrateVmInput),
+            ),
+            ("zero timeout", |input: &mut CoreMigrateVmInput| {
+                input.timeout_s = Some(0)
+            }),
+            ("zero connections", |input: &mut CoreMigrateVmInput| {
+                input.connections = Some(0)
+            }),
+            ("too many connections", |input: &mut CoreMigrateVmInput| {
+                input.connections = Some(129)
+            }),
+            ("unknown strategy", |input: &mut CoreMigrateVmInput| {
+                input.timeout_strategy = Some(99)
+            }),
+        ] {
+            let mut input = migrate_input(proto::MigrationRole::Source);
+            mutate(&mut input);
+            let error = adapt_core_migrate_vm(&meta(), "node-a", input)
+                .expect_err(&format!("{label} must be refused"));
+            assert!(
+                matches!(
+                    error,
+                    ChvError::InvalidArgument { ref field, .. }
+                        if field.starts_with("config.")
+                ),
+                "{label} must be InvalidArgument naming config tuning, got {error:?}"
+            );
+        }
+
+        // The Core admission path only permits tcp:// receiver URLs, so a
+        // unix URL with multiple connections is refused before journaling
+        // (the adapter independently refuses connections > 1 for unix URLs
+        // before any HTTP call).
+        let mut unix_multi = migrate_input(proto::MigrationRole::Source);
+        unix_multi.receiver_url = "unix:/run/chv/mig.sock".into();
+        unix_multi.connections = Some(2);
+        let error = adapt_core_migrate_vm(&meta(), "node-a", unix_multi)
+            .expect_err("unix multi-connect must be refused");
+        assert!(
+            matches!(
+                error,
+                ChvError::InvalidArgument { .. } | ChvError::Precondition { .. }
+            ),
+            "unix multi-connect must be refused fail-closed, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn migration_send_options_from_proto_defaults_and_rejects_invalid() {
+        use chv_common::migration_tuning::{MigrationSendOptions, MigrationTimeoutStrategy};
+
+        assert_eq!(
+            migration_send_options_from_proto(None).unwrap(),
+            MigrationSendOptions::default()
+        );
+        let absent = proto::MigrationConfig::default();
+        assert_eq!(
+            migration_send_options_from_proto(Some(&absent)).unwrap(),
+            MigrationSendOptions::default()
+        );
+        let explicit = proto::MigrationConfig {
+            downtime_ms: Some(750),
+            timeout_s: Some(120),
+            timeout_strategy: Some(proto::MigrationTimeoutStrategy::Ignore as i32),
+            connections: Some(4),
+            ..Default::default()
+        };
+        assert_eq!(
+            migration_send_options_from_proto(Some(&explicit)).unwrap(),
+            MigrationSendOptions {
+                downtime_ms: 750,
+                timeout_s: 120,
+                timeout_strategy: MigrationTimeoutStrategy::Ignore,
+                connections: 4,
+            }
+        );
+        for (label, config) in [
+            (
+                "zero downtime",
+                proto::MigrationConfig {
+                    downtime_ms: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "zero timeout",
+                proto::MigrationConfig {
+                    timeout_s: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "zero connections",
+                proto::MigrationConfig {
+                    connections: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "too many connections",
+                proto::MigrationConfig {
+                    connections: Some(129),
+                    ..Default::default()
+                },
+            ),
+            (
+                "unknown strategy",
+                proto::MigrationConfig {
+                    timeout_strategy: Some(99),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let error = migration_send_options_from_proto(Some(&config))
+                .expect_err(&format!("{label} must be refused"));
+            assert!(
+                matches!(error, ChvError::InvalidArgument { .. }),
+                "{label} must be InvalidArgument, got {error:?}"
+            );
+        }
     }
 
     #[test]
@@ -5543,6 +5833,10 @@ mod tests {
                 handoff_epoch: version(5),
                 receiver_url: "tcp://10.0.0.9:49200".into(),
                 destination_vm_definition: None,
+                downtime_ms: None,
+                timeout_s: None,
+                timeout_strategy: None,
+                connections: None,
             }
         );
 

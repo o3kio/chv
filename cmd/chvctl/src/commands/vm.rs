@@ -104,6 +104,14 @@ pub enum VmCommands {
         /// flag fails closed without sending a request.
         #[arg(long)]
         pause_first: bool,
+        /// Optional advanced CHV v53 migration maximum downtime in
+        /// milliseconds (>= 1; default 300 when omitted).
+        #[arg(long, value_name = "MS")]
+        downtime_ms: Option<u64>,
+        /// Optional advanced CHV v53 migration timeout in seconds
+        /// (>= 1; default 3600 when omitted; timeout_strategy is Cancel).
+        #[arg(long, value_name = "SECONDS")]
+        timeout_s: Option<u64>,
     },
     /// Update a VM's display name, description or labels
     ///
@@ -720,14 +728,26 @@ pub async fn execute_with_confirmation(
             vm_id,
             to,
             pause_first,
+            downtime_ms,
+            timeout_s,
         } => {
             crate::commands::require_pause_first(pause_first)?;
-            let body = json!({
+            let mut body = json!({
                 "vm_id": vm_id,
                 "action": "migrate",
                 "target_node_id": to,
                 "pause_first": pause_first,
             });
+            // Issue #1247: validate optional advanced tuning with the same
+            // shared rules as CP/BFF; omit absent keys so the request body
+            // stays byte-identical to the pre-#1247 shape.
+            crate::commands::validate_migration_tuning(downtime_ms, timeout_s)?;
+            if let Some(ms) = downtime_ms {
+                body["downtime_ms"] = json!(ms);
+            }
+            if let Some(secs) = timeout_s {
+                body["timeout_s"] = json!(secs);
+            }
             client.post("/v1/vms/mutate", &body).await?;
             output::print_status(format, format!("VM {vm_id} migrating to node {to}."));
         }

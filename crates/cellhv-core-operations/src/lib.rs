@@ -327,6 +327,18 @@ pub enum MutationCommand {
         /// P7-5 destination-only canonical staged definition; absent preserves
         /// the existing pre-existing-VM P7-4 destination behavior.
         destination_vm_definition: Option<VmDefinition>,
+        /// Issue #1247: explicit Cloud Hypervisor v53 migration tuning. Absent
+        /// fields default to CHV-owned v53 values and are omitted from the
+        /// canonical request JSON so pre-#1247 records/fingerprints remain
+        /// byte-compatible; explicit values are frozen into the journal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        downtime_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_s: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_strategy: Option<cellhv_core_types::MigrationTimeoutStrategy>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connections: Option<u32>,
     },
     /// Idempotent journal-only migration cancellation control. It performs no
     /// hypervisor effect itself: acceptance writes a dispatch-scoped durable
@@ -1173,6 +1185,16 @@ impl OperationService {
         Ok(self
             .store
             .record_migration_source_resumed(migration_id, operation_id)?)
+    }
+
+    pub(crate) fn record_migration_timeout_canceled(
+        &mut self,
+        migration_id: &MigrationId,
+        operation_id: &OperationId,
+    ) -> Result<MigrationRecord> {
+        Ok(self
+            .store
+            .record_migration_timeout_canceled(migration_id, operation_id)?)
     }
 
     pub(crate) fn clear_migration_source_intent_pre_send(
@@ -2152,6 +2174,10 @@ impl OperationService {
                 handoff_epoch,
                 receiver_url,
                 destination_vm_definition,
+                downtime_ms,
+                timeout_s,
+                timeout_strategy,
+                connections,
             } => {
                 validate_migration_role(*role)?;
                 validate_migration_mode(*mode)?;
@@ -2161,6 +2187,13 @@ impl OperationService {
                     peer_node_id,
                     expected_placement_generation,
                     handoff_epoch,
+                    receiver_url,
+                )?;
+                validate_migration_tuning(
+                    *downtime_ms,
+                    *timeout_s,
+                    *timeout_strategy,
+                    *connections,
                     receiver_url,
                 )?;
                 if let Some(definition) = destination_vm_definition {
@@ -2404,6 +2437,26 @@ fn validate_migration_fields(
     Ok(())
 }
 
+fn validate_migration_tuning(
+    downtime_ms: Option<u64>,
+    timeout_s: Option<u64>,
+    timeout_strategy: Option<cellhv_core_types::MigrationTimeoutStrategy>,
+    connections: Option<u32>,
+    receiver_url: &str,
+) -> Result<()> {
+    let options = cellhv_core_types::MigrationSendOptions::resolve_optional(
+        downtime_ms,
+        timeout_s,
+        timeout_strategy,
+        connections,
+    )
+    .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+    options
+        .validate_for_destination_url(receiver_url)
+        .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+    Ok(())
+}
+
 fn migration_accept_for_command(
     command: &MutationCommand,
 ) -> Option<cellhv_core_store::MigrationAccept<'_>> {
@@ -2418,6 +2471,7 @@ fn migration_accept_for_command(
             handoff_epoch,
             receiver_url,
             destination_vm_definition,
+            ..
         } => Some(cellhv_core_store::MigrationAccept::Migrate {
             migration_id,
             vm_id,
@@ -3270,6 +3324,10 @@ fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
                     handoff_epoch,
                     receiver_url,
                     destination_vm_definition,
+                    downtime_ms,
+                    timeout_s,
+                    timeout_strategy,
+                    connections,
                 } => {
                     validate_migration_role(*role)?;
                     validate_migration_mode(*mode)?;
@@ -3279,6 +3337,13 @@ fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
                         peer_node_id,
                         expected_placement_generation,
                         handoff_epoch,
+                        receiver_url,
+                    )?;
+                    validate_migration_tuning(
+                        *downtime_ms,
+                        *timeout_s,
+                        *timeout_strategy,
+                        *connections,
                         receiver_url,
                     )?;
                     if let Some(version) = submission.expected_vm_version {
@@ -7961,6 +8026,10 @@ mod tests {
             handoff_epoch: version(handoff),
             receiver_url: "tcp://10.0.0.2:49152".to_owned(),
             destination_vm_definition: None,
+            downtime_ms: None,
+            timeout_s: None,
+            timeout_strategy: None,
+            connections: None,
         }
     }
 

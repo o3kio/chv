@@ -1092,10 +1092,11 @@ mod tests {
             &self,
             vm_id: &str,
             destination_url: &str,
+            options: &chv_common::migration_tuning::MigrationSendOptions,
             operation_id: Option<&str>,
         ) -> Result<(), ChvError> {
             self.inner
-                .send_migration(vm_id, destination_url, operation_id)
+                .send_migration(vm_id, destination_url, options, operation_id)
                 .await
         }
 

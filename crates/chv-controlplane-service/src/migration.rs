@@ -8,6 +8,9 @@ use crate::node_endpoint::resolve_node_endpoint;
 use chv_common::migration_auth::{
     MigrationTokenCodec, DEFAULT_MIGRATION_TOKEN_TTL, MAX_MIGRATION_TOKEN_TTL,
 };
+use chv_common::migration_tuning::{
+    MigrationSendOptions, MigrationTimeoutStrategy, MigrationTuningError,
+};
 use chv_config::AgentTransportConfig;
 use chv_controlplane_store::{
     InterruptedMigrationOutcome, InterruptedMigrationUpdate, MigrationRecord, MigrationRepository,
@@ -186,6 +189,10 @@ pub struct MigrationConfig {
     /// E09 (ADR-033): the migration mode. Carried in the correlation_id as
     /// `:mode=<token>`; an absent suffix defaults to legacy local precopy.
     pub mode: MigrationMode,
+    /// Issue #1247: explicit Cloud Hypervisor v53 send tuning. Carried in the
+    /// correlation_id only when it differs from CHV defaults so legacy
+    /// correlation strings stay byte-identical.
+    pub migration_options: MigrationSendOptions,
 }
 
 impl Default for MigrationConfig {
@@ -198,15 +205,51 @@ impl Default for MigrationConfig {
             timeout_multiplier: 1.0,
             pause_first: false,
             mode: MigrationMode::LocalPrecopy,
+            migration_options: MigrationSendOptions::default(),
         }
     }
 }
 
 impl MigrationConfig {
+    /// Parse and validate the additive proto tuning fields (#1247). Absent
+    /// optional fields select CHV-owned v53 defaults; explicit zero,
+    /// out-of-range scalars, or an unknown timeout strategy fail closed.
+    pub fn tuning_from_proto(
+        proto: &proto::MigrationConfig,
+    ) -> Result<MigrationSendOptions, MigrationTuningError> {
+        let timeout_strategy = match proto.timeout_strategy {
+            None => None,
+            Some(value) if value == proto::MigrationTimeoutStrategy::Unspecified as i32 => None,
+            Some(value) if value == proto::MigrationTimeoutStrategy::Cancel as i32 => {
+                Some(MigrationTimeoutStrategy::Cancel)
+            }
+            Some(value) if value == proto::MigrationTimeoutStrategy::Ignore as i32 => {
+                Some(MigrationTimeoutStrategy::Ignore)
+            }
+            Some(other) => {
+                return Err(chv_common::migration_tuning::MigrationTuningError {
+                    field: "timeout_strategy",
+                    reason: format!(
+                        "unknown migration timeout_strategy {other}: expected \
+                         MIGRATION_TIMEOUT_STRATEGY_CANCEL or MIGRATION_TIMEOUT_STRATEGY_IGNORE"
+                    ),
+                })
+            }
+        };
+        let options = MigrationSendOptions::resolve_optional(
+            proto.downtime_ms,
+            proto.timeout_s,
+            timeout_strategy,
+            proto.connections,
+        )?;
+        options.validate_for_destination_url(&proto.receiver_url)?;
+        Ok(options)
+    }
+
     /// Parse from proto message.
-    pub fn from_proto(proto: &proto::MigrationConfig) -> Self {
+    pub fn from_proto(proto: &proto::MigrationConfig) -> Result<Self, MigrationTuningError> {
         let defaults = Self::default();
-        Self {
+        Ok(Self {
             dirty_threshold_blocks: if proto.dirty_threshold_blocks > 0 {
                 proto.dirty_threshold_blocks
             } else {
@@ -226,7 +269,8 @@ impl MigrationConfig {
             timeout_multiplier: defaults.timeout_multiplier,
             pause_first: proto.pause_first,
             mode: MigrationMode::from_proto(proto.mode).unwrap_or_default(),
-        }
+            migration_options: Self::tuning_from_proto(proto)?,
+        })
     }
 
     /// Convert to proto message.
@@ -242,6 +286,13 @@ impl MigrationConfig {
             allow_insecure_unauthenticated: false,
             mode: self.mode.to_proto(),
             receiver_url: String::new(),
+            downtime_ms: Some(self.migration_options.downtime_ms),
+            timeout_s: Some(self.migration_options.timeout_s),
+            timeout_strategy: Some(match self.migration_options.timeout_strategy {
+                MigrationTimeoutStrategy::Cancel => proto::MigrationTimeoutStrategy::Cancel as i32,
+                MigrationTimeoutStrategy::Ignore => proto::MigrationTimeoutStrategy::Ignore as i32,
+            }),
+            connections: Some(self.migration_options.connections),
         }
     }
 
@@ -295,11 +346,63 @@ impl MigrationConfig {
                 if let Some(mode) = MigrationMode::parse(val) {
                     config.mode = mode;
                 }
+            } else if let Some(val) = part.strip_prefix("downtime_ms=") {
+                if let Ok(v) = val.parse::<u64>() {
+                    if v >= chv_common::migration_tuning::MIN_MIGRATION_DOWNTIME_MS {
+                        config.migration_options.downtime_ms = v;
+                    }
+                }
+            } else if let Some(val) = part.strip_prefix("timeout_s=") {
+                if let Ok(v) = val.parse::<u64>() {
+                    if v >= chv_common::migration_tuning::MIN_MIGRATION_TIMEOUT_S {
+                        config.migration_options.timeout_s = v;
+                    }
+                }
+            } else if let Some(val) = part.strip_prefix("timeout_strategy=") {
+                if let Some(strategy) = MigrationTimeoutStrategy::parse(val) {
+                    config.migration_options.timeout_strategy = strategy;
+                }
+            } else if let Some(val) = part.strip_prefix("connections=") {
+                if let Ok(v) = val.parse::<u32>() {
+                    if (chv_common::migration_tuning::MIN_MIGRATION_CONNECTIONS
+                        ..=chv_common::migration_tuning::MAX_MIGRATION_CONNECTIONS)
+                        .contains(&v)
+                    {
+                        config.migration_options.connections = v;
+                    }
+                }
             }
         }
 
         (source_node, dest_node, config)
     }
+}
+
+/// Encode only non-default CHV migration tuning keys for the correlation_id.
+///
+/// Omitted/default requests produce an empty suffix so pre-#1247 correlation
+/// strings and replay equality stay byte-identical. Non-default values are
+/// written in a stable order and round-trip through
+/// [`MigrationConfig::from_correlation_id`].
+pub fn correlation_tuning_suffix(options: &MigrationSendOptions) -> String {
+    let defaults = MigrationSendOptions::chv_defaults();
+    let mut suffix = String::new();
+    if options.downtime_ms != defaults.downtime_ms {
+        suffix.push_str(&format!(":downtime_ms={}", options.downtime_ms));
+    }
+    if options.timeout_s != defaults.timeout_s {
+        suffix.push_str(&format!(":timeout_s={}", options.timeout_s));
+    }
+    if options.timeout_strategy != defaults.timeout_strategy {
+        suffix.push_str(&format!(
+            ":timeout_strategy={}",
+            options.timeout_strategy.as_str().to_ascii_lowercase()
+        ));
+    }
+    if options.connections != defaults.connections {
+        suffix.push_str(&format!(":connections={}", options.connections));
+    }
+    suffix
 }
 
 /// Tracks the current state of a live migration.
@@ -3904,8 +4007,10 @@ mod tests {
             allow_insecure_unauthenticated: false,
             mode: proto::MigrationMode::SharedStorageMemory as i32,
             receiver_url: "tcp://10.0.0.5:49152".to_string(),
+            ..Default::default()
         };
-        let config = MigrationConfig::from_proto(&proto_config);
+        let config = MigrationConfig::from_proto(&proto_config)
+            .expect("matching proto tuning fields must be accepted");
 
         assert_eq!(config.dirty_threshold_blocks, 2048);
         assert_eq!(config.max_convergence_rounds, 15);
@@ -3926,8 +4031,10 @@ mod tests {
             allow_insecure_unauthenticated: false,
             mode: proto::MigrationMode::Unspecified as i32,
             receiver_url: String::new(),
+            ..Default::default()
         };
-        let config = MigrationConfig::from_proto(&proto_config);
+        let config = MigrationConfig::from_proto(&proto_config)
+            .expect("absent tuning fields must select CHV defaults");
         let defaults = MigrationConfig::default();
 
         assert_eq!(
@@ -3963,7 +4070,8 @@ mod tests {
         );
         assert_eq!(decoded.receiver_url, "tcp://10.0.0.9:49160");
 
-        let config = MigrationConfig::from_proto(&decoded);
+        let config = MigrationConfig::from_proto(&decoded)
+            .expect("absent additive tuning fields must default");
         assert_eq!(config.mode, MigrationMode::SharedStorageMemory);
         let out = config.to_proto();
         assert_eq!(out.mode, proto::MigrationMode::SharedStorageMemory as i32);
@@ -3971,6 +4079,177 @@ mod tests {
             out.receiver_url, "",
             "receiver_url is a transient dispatch field, not persisted config"
         );
+    }
+
+    #[test]
+    fn test_migration_config_proto_tuning_defaults_and_overrides_round_trip() {
+        use prost::Message;
+
+        let absent = proto::MigrationConfig {
+            pause_first: true,
+            ..Default::default()
+        };
+        let config = MigrationConfig::from_proto(&absent).expect("absent tuning defaults");
+        assert_eq!(
+            config.migration_options,
+            chv_common::migration_tuning::MigrationSendOptions::default()
+        );
+        assert_eq!(
+            config.migration_options,
+            chv_common::migration_tuning::MigrationSendOptions {
+                downtime_ms: 300,
+                timeout_s: 3600,
+                timeout_strategy: chv_common::migration_tuning::MigrationTimeoutStrategy::Cancel,
+                connections: 1,
+            }
+        );
+
+        let explicit = proto::MigrationConfig {
+            downtime_ms: Some(750),
+            timeout_s: Some(120),
+            timeout_strategy: Some(proto::MigrationTimeoutStrategy::Ignore as i32),
+            connections: Some(4),
+            ..Default::default()
+        };
+        let encoded = explicit.encode_to_vec();
+        let decoded = proto::MigrationConfig::decode(encoded.as_slice()).expect("decode");
+        let parsed = MigrationConfig::from_proto(&decoded).expect("valid tuning");
+        assert_eq!(
+            parsed.migration_options,
+            chv_common::migration_tuning::MigrationSendOptions {
+                downtime_ms: 750,
+                timeout_s: 120,
+                timeout_strategy: chv_common::migration_tuning::MigrationTimeoutStrategy::Ignore,
+                connections: 4,
+            }
+        );
+
+        let out = parsed.to_proto();
+        assert_eq!(out.downtime_ms, Some(750));
+        assert_eq!(out.timeout_s, Some(120));
+        assert_eq!(
+            out.timeout_strategy,
+            Some(proto::MigrationTimeoutStrategy::Ignore as i32)
+        );
+        assert_eq!(out.connections, Some(4));
+        let round_trip = MigrationConfig::from_proto(&out).expect("to_proto round trip");
+        assert_eq!(round_trip.migration_options, parsed.migration_options);
+
+        // UNSPECIFIED is the additive wire default and selects Cancel.
+        let unspecified = proto::MigrationConfig {
+            timeout_strategy: Some(proto::MigrationTimeoutStrategy::Unspecified as i32),
+            ..Default::default()
+        };
+        assert_eq!(
+            MigrationConfig::from_proto(&unspecified)
+                .expect("UNSPECIFIED defaults")
+                .migration_options
+                .timeout_strategy,
+            chv_common::migration_tuning::MigrationTimeoutStrategy::Cancel
+        );
+    }
+
+    #[test]
+    fn test_migration_config_proto_tuning_rejects_invalid_values() {
+        use chv_common::migration_tuning::MigrationTuningError;
+
+        for (label, proto_config) in [
+            (
+                "zero downtime",
+                proto::MigrationConfig {
+                    downtime_ms: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "zero timeout",
+                proto::MigrationConfig {
+                    timeout_s: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "zero connections",
+                proto::MigrationConfig {
+                    connections: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "too many connections",
+                proto::MigrationConfig {
+                    connections: Some(129),
+                    ..Default::default()
+                },
+            ),
+            (
+                "unknown strategy",
+                proto::MigrationConfig {
+                    timeout_strategy: Some(99),
+                    ..Default::default()
+                },
+            ),
+            (
+                "unix endpoint with multiple connections",
+                proto::MigrationConfig {
+                    receiver_url: "unix:/run/chv/mig.sock".into(),
+                    connections: Some(2),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let error = MigrationConfig::from_proto(&proto_config)
+                .expect_err(&format!("{label} must be refused"));
+            let MigrationTuningError { field, .. } = error;
+            assert!(matches!(
+                field,
+                "downtime_ms" | "timeout_s" | "connections" | "timeout_strategy"
+            ));
+        }
+    }
+
+    #[test]
+    fn test_migration_config_tuning_correlation_suffix_preserves_legacy_and_round_trips() {
+        use chv_common::migration_tuning::{MigrationSendOptions, MigrationTimeoutStrategy};
+
+        let defaults = MigrationSendOptions::default();
+        assert_eq!(
+            correlation_tuning_suffix(&defaults),
+            "",
+            "default tuning must keep pre-#1247 correlation strings byte-identical"
+        );
+        let (source, dest, parsed) = MigrationConfig::from_correlation_id(
+            "source=node-656-a:dest=node-656-b:pause_first=true",
+        );
+        assert_eq!(source, "node-656-a");
+        assert_eq!(dest, "node-656-b");
+        assert!(parsed.pause_first);
+        assert_eq!(parsed.migration_options, defaults);
+
+        let overridden = MigrationSendOptions {
+            downtime_ms: 750,
+            timeout_s: 120,
+            timeout_strategy: MigrationTimeoutStrategy::Ignore,
+            connections: 4,
+        };
+        let suffix = correlation_tuning_suffix(&overridden);
+        assert_eq!(
+            suffix,
+            ":downtime_ms=750:timeout_s=120:timeout_strategy=ignore:connections=4"
+        );
+        let corr = format!("source=node-a:dest=node-b:pause_first=true:mode=local_precopy{suffix}");
+        let (source, dest, parsed) = MigrationConfig::from_correlation_id(&corr);
+        assert_eq!(source, "node-a");
+        assert_eq!(dest, "node-b");
+        assert_eq!(parsed.migration_options, overridden);
+        assert!(parsed.pause_first);
+
+        // Out-of-range tokens in an old/corrupt correlation fall back to the
+        // CHV defaults rather than fabricating invalid runtime policy.
+        let (_, _, fallback) = MigrationConfig::from_correlation_id(
+            "source=a:dest=b:downtime_ms=0:timeout_s=0:connections=999:timeout_strategy=bogus",
+        );
+        assert_eq!(fallback.migration_options, defaults);
     }
 
     /// E09: every `MigrationPhase` value maps to a stable string. A new

@@ -116,6 +116,42 @@ pub trait MutationService: Send + Sync {
             .await
     }
 
+    /// Mode-aware migration with the request's audit-outbox ticket and the
+    /// optional advanced CHV v53 send tuning (#1247).
+    ///
+    /// `downtime_ms` and `timeout_s` are additive optional overrides. `None`
+    /// preserves the exact pre-#1247 path (the CHV-owned defaults are applied
+    /// downstream). The default implementation rejects explicit tuning for
+    /// adapters that do not model it, so a test double or alternate adapter
+    /// can never silently drop an operator-supplied value.
+    #[allow(clippy::too_many_arguments)]
+    async fn migrate_vm_with_mode_and_audit_and_tuning(
+        &self,
+        vm_id: String,
+        target_node_id: String,
+        pause_first: bool,
+        mode: Option<String>,
+        downtime_ms: Option<u64>,
+        timeout_s: Option<u64>,
+        requested_by: String,
+        audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        if downtime_ms.is_some() || timeout_s.is_some() {
+            return Err(BffError::BadRequest(
+                "migration tuning is not supported by this mutation adapter".into(),
+            ));
+        }
+        self.migrate_vm_with_mode_and_audit(
+            vm_id,
+            target_node_id,
+            pause_first,
+            mode,
+            requested_by,
+            audit,
+        )
+        .await
+    }
+
     async fn snapshot_vm(
         &self,
         vm_id: String,

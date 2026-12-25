@@ -3093,6 +3093,23 @@ async fn dispatch_create_redrive(
     })
 }
 
+/// Parse and validate the additive proto tuning fields (#1247).
+///
+/// Absent fields default to CHV-owned v53 values; an explicit zero,
+/// out-of-range scalar, or unknown enum value fails closed.
+fn migration_send_options_from_proto(
+    config: Option<&proto::MigrationConfig>,
+) -> Result<chv_common::migration_tuning::MigrationSendOptions, String> {
+    crate::legacy_core_adapter::migration_send_options_from_proto(config).map_err(|error| {
+        match error {
+            chv_errors::ChvError::InvalidArgument { field, reason } => {
+                format!("invalid migration tuning ({field}): {reason}")
+            }
+            other => other.to_string(),
+        }
+    })
+}
+
 /// Maps a core-operation submit error into a gRPC [`Status`] for the legacy
 /// lifecycle handlers.
 ///
@@ -3119,6 +3136,7 @@ fn build_source_disk_config(
     dest_host: &str,
     stord_socket: std::path::PathBuf,
     allow_insecure_unauthenticated: bool,
+    migration_options: chv_common::migration_tuning::MigrationSendOptions,
 ) -> crate::migration::DiskPrecopyConfig {
     let shared_storage = config
         .is_some_and(|config| config.mode == proto::MigrationMode::SharedStorageMemory as i32);
@@ -3149,6 +3167,7 @@ fn build_source_disk_config(
         // Issue #394 Option C: the operator's opt-in stop-the-world mode is
         // a local-pre-copy concept; shared mode is never pause-first.
         pause_first: !shared_storage && config.is_some_and(|config| config.pause_first),
+        migration_options,
     }
 }
 
@@ -8916,6 +8935,11 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        // Issue #1247: validate explicit migration tuning (or default it for
+        // legacy requests) before any migration work, including before the
+        // Core route adapts the request.
+        let migration_options = migration_send_options_from_proto(inner.config.as_ref())
+            .map_err(Status::invalid_argument)?;
         if let Some(authority) = self.migration_route_authority("migrate_vm")? {
             return self.migrate_vm_core(&authority, &inner).await;
         }
@@ -8961,6 +8985,13 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     &dest_host,
                     inner.config.as_ref(),
                 );
+                // Issue #1247: refuse an unsupported tuning/destination
+                // combination before any disk pre-copy or send-migration work.
+                migration_options
+                    .validate_for_destination_url(&destination_url)
+                    .map_err(|error| {
+                        Status::invalid_argument(format!("invalid migration tuning: {error}"))
+                    })?;
 
                 // Build the cache-derived candidate volume list. Shared-
                 // storage mode ignores it (see build_source_disk_config):
@@ -9009,6 +9040,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     &dest_host,
                     self.stord_socket.clone(),
                     allow_insecure_unauthenticated,
+                    migration_options,
                 );
 
                 // E09 B1/H6: source-side guards before any transfer starts.
@@ -25244,6 +25276,10 @@ mod tests {
                         handoff_epoch: cellhv_core_types::ResourceVersion::new(4).unwrap(),
                         receiver_url: "tcp://10.0.0.2:49152".to_owned(),
                         destination_vm_definition: None,
+                        downtime_ms: None,
+                        timeout_s: None,
+                        timeout_strategy: None,
+                        connections: None,
                     },
                 )
             }
@@ -29794,6 +29830,7 @@ mod tests {
             "10.0.0.2",
             std::path::PathBuf::from("/run/chv/stord/api.sock"),
             true,
+            chv_common::migration_tuning::MigrationSendOptions::default(),
         );
         assert!(
             built.volumes.is_empty(),
@@ -29820,6 +29857,7 @@ mod tests {
             "10.0.0.2",
             std::path::PathBuf::from("/run/chv/stord/api.sock"),
             false,
+            chv_common::migration_tuning::MigrationSendOptions::default(),
         );
         assert_eq!(built.volumes.len(), 1);
         assert_eq!(built.volume_authorizations.len(), 1);
@@ -31972,6 +32010,10 @@ mod tests {
                     handoff_epoch: cellhv_core_types::ResourceVersion::new(4).unwrap(),
                     receiver_url: "tcp://10.0.0.2:49152".to_owned(),
                     destination_vm_definition: Some(staged_destination_definition(tomb_vm)),
+                    downtime_ms: None,
+                    timeout_s: None,
+                    timeout_strategy: None,
+                    connections: None,
                 },
             })
             .await

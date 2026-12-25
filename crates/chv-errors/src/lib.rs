@@ -299,6 +299,15 @@ pub enum ChvError {
     #[error("send-migration for vm {vm_id} failed: Cloud Hypervisor resumed the source VM (the receiver aborted or the transfer errored)")]
     MigrationSourceResumed { vm_id: String },
 
+    /// A `vm.send-migration` timed out under the `Cancel` strategy and the
+    /// source VM was observed running again. Unlike [`Self::Timeout`] and
+    /// [`Self::OutcomeUnknown`], this is a definite source-still-running
+    /// failure: Cloud Hypervisor stopped the transfer and left the source
+    /// authoritative, so the operation may terminate as `Failed` with this
+    /// typed reason instead of staying outcome-unknown.
+    #[error("MIGRATION_TIMEOUT_CANCELED: send-migration for vm {vm_id} timed out after {timeout_s}s under Cancel; Cloud Hypervisor stopped the transfer and the source VM remains running")]
+    MigrationTimeoutCanceled { vm_id: String, timeout_s: u64 },
+
     #[error("internal error: {reason}")]
     Internal { reason: String },
 }
@@ -391,6 +400,10 @@ impl ErrorCode {
     /// was sent with `mode=shared_storage_memory`. Request-validation
     /// refusal; the legacy `local_precopy` gate keeps its existing 400.
     pub const MIGRATION_PAUSE_FIRST_UNSUPPORTED: &str = "MIGRATION_PAUSE_FIRST_UNSUPPORTED";
+    /// Issue #1247: a send-migration timed out under `Cancel` and the source
+    /// was confirmed running again. Definite terminal failure, not
+    /// `OUTCOME_UNKNOWN`.
+    pub const MIGRATION_TIMEOUT_CANCELED: &str = "MIGRATION_TIMEOUT_CANCELED";
     pub const CONTROL_PLANE_UNAVAILABLE: &str = "CONTROL_PLANE_UNAVAILABLE";
     pub const IO: &str = "IO_ERROR";
     pub const TIMEOUT: &str = "TIMEOUT";
@@ -461,6 +474,7 @@ impl ChvError {
             ChvError::Timeout { .. } => ErrorCode::TIMEOUT,
             ChvError::OutcomeUnknown { .. } => ErrorCode::OUTCOME_UNKNOWN,
             ChvError::MigrationSourceResumed { .. } => ErrorCode::INTERNAL,
+            ChvError::MigrationTimeoutCanceled { .. } => ErrorCode::MIGRATION_TIMEOUT_CANCELED,
             ChvError::Internal { .. } => ErrorCode::INTERNAL,
         }
     }
@@ -675,6 +689,12 @@ impl From<ChvError> for tonic::Status {
                 tonic::Status::deadline_exceeded(format!("{operation} timed out after {secs}s"))
             }
             ChvError::OutcomeUnknown { .. } => tonic::Status::internal("operation outcome unknown"),
+            ChvError::MigrationTimeoutCanceled { vm_id, timeout_s } => {
+                tonic::Status::internal(format!(
+                    "{}: send-migration for vm {vm_id} timed out after {timeout_s}s under Cancel; source VM remains running",
+                    ErrorCode::MIGRATION_TIMEOUT_CANCELED
+                ))
+            }
             ChvError::Io { .. }
             | ChvError::MigrationSourceResumed { .. }
             | ChvError::Internal { .. } => tonic::Status::internal("internal error"),

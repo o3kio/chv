@@ -39,10 +39,12 @@ use sqlx::sqlite::SqlitePoolOptions;
 use tower::ServiceExt;
 
 /// Records every `migrate_vm` call as `(vm_id, target_node_id,
-/// pause_first)`; every other mutation is unreachable in these tests.
+/// pause_first)` plus the optional CHV v53 tuning; every other mutation is
+/// unreachable in these tests.
 #[derive(Default)]
 struct RecordingMutations {
     migrate_calls: Mutex<Vec<(String, String, bool)>>,
+    tuning_calls: Mutex<Vec<(Option<u64>, Option<u64>)>>,
 }
 
 #[async_trait]
@@ -74,6 +76,31 @@ impl MutationService for RecordingMutations {
             vm_id,
             summary: "recorded".to_string(),
         })
+    }
+    async fn migrate_vm_with_mode_and_audit_and_tuning(
+        &self,
+        vm_id: String,
+        target_node_id: String,
+        pause_first: bool,
+        mode: Option<String>,
+        downtime_ms: Option<u64>,
+        timeout_s: Option<u64>,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        self.tuning_calls
+            .lock()
+            .unwrap()
+            .push((downtime_ms, timeout_s));
+        self.migrate_vm_with_mode_and_audit(
+            vm_id,
+            target_node_id,
+            pause_first,
+            mode,
+            requested_by,
+            audit,
+        )
+        .await
     }
     async fn snapshot_vm(
         &self,
@@ -399,4 +426,131 @@ async fn false_pause_first_is_rejected_as_live_migration() {
         mutations.migrate_calls.lock().unwrap().is_empty(),
         "the mutation service must not run on a live request"
     );
+}
+
+#[tokio::test]
+async fn optional_migration_tuning_is_forwarded_when_present() {
+    let mutations = Arc::new(RecordingMutations::default());
+    let state = build_state(mutations.clone()).await;
+    let token = seed_operator_and_vm(&state).await;
+
+    let (status, body) = send_migrate(
+        state.clone(),
+        &token,
+        serde_json::json!({
+            "vm_id": "vm-1",
+            "action": "migrate",
+            "target_node_id": "n-2",
+            "pause_first": true,
+            "downtime_ms": 750,
+            "timeout_s": 120,
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "valid tuning must be accepted: {body}"
+    );
+    assert_eq!(
+        mutations.tuning_calls.lock().unwrap().as_slice(),
+        [(Some(750), Some(120))],
+        "explicit tuning must forward unchanged"
+    );
+    assert_eq!(
+        mutations.migrate_calls.lock().unwrap().as_slice(),
+        [("vm-1".to_string(), "n-2".to_string(), true)]
+    );
+}
+
+#[tokio::test]
+async fn absent_or_null_migration_tuning_preserves_default_path() {
+    for body in [
+        serde_json::json!({
+            "vm_id": "vm-1",
+            "action": "migrate",
+            "target_node_id": "n-2",
+            "pause_first": true,
+        }),
+        serde_json::json!({
+            "vm_id": "vm-1",
+            "action": "migrate",
+            "target_node_id": "n-2",
+            "pause_first": true,
+            "downtime_ms": null,
+            "timeout_s": null,
+        }),
+    ] {
+        let mutations = Arc::new(RecordingMutations::default());
+        let state = build_state(mutations.clone()).await;
+        let token = seed_operator_and_vm(&state).await;
+
+        let (status, response) = send_migrate(state.clone(), &token, body).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "omitted/null tuning must preserve existing behavior: {response}"
+        );
+        assert_eq!(
+            mutations.tuning_calls.lock().unwrap().as_slice(),
+            [(None, None)],
+            "omitted/null tuning must reach the adapter as None (CHV defaults)"
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_migration_tuning_is_rejected_before_dispatch() {
+    for (label, body, expected_field) in [
+        (
+            "zero downtime",
+            serde_json::json!({"vm_id":"vm-1","action":"migrate","target_node_id":"n-2","pause_first":true,"downtime_ms":0}),
+            "downtime_ms",
+        ),
+        (
+            "zero timeout",
+            serde_json::json!({"vm_id":"vm-1","action":"migrate","target_node_id":"n-2","pause_first":true,"timeout_s":0}),
+            "timeout_s",
+        ),
+        (
+            "string downtime",
+            serde_json::json!({"vm_id":"vm-1","action":"migrate","target_node_id":"n-2","pause_first":true,"downtime_ms":"300"}),
+            "downtime_ms",
+        ),
+        (
+            "negative timeout",
+            serde_json::json!({"vm_id":"vm-1","action":"migrate","target_node_id":"n-2","pause_first":true,"timeout_s":-1}),
+            "timeout_s",
+        ),
+        (
+            "fractional timeout",
+            serde_json::json!({"vm_id":"vm-1","action":"migrate","target_node_id":"n-2","pause_first":true,"timeout_s":1.5}),
+            "timeout_s",
+        ),
+    ] {
+        let mutations = Arc::new(RecordingMutations::default());
+        let state = build_state(mutations.clone()).await;
+        let token = seed_operator_and_vm(&state).await;
+
+        let (status, response) = send_migrate(state.clone(), &token, body).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{label} must be a 400 before dispatch: {label}: {response}"
+        );
+        assert!(
+            response["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(expected_field)),
+            "{label} rejection must name {expected_field}: {response}"
+        );
+        assert!(
+            mutations.tuning_calls.lock().unwrap().is_empty(),
+            "{label} must never reach the mutation adapter"
+        );
+        assert!(
+            mutations.migrate_calls.lock().unwrap().is_empty(),
+            "{label} must not dispatch a migration"
+        );
+    }
 }

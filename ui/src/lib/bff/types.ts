@@ -408,6 +408,10 @@ export type MutateVmRequest = {
 	force: boolean;
 	target_node_id?: string;
 	pause_first?: boolean;
+	// Issue #1247: optional advanced CHV v53 migration send tuning. Omitted
+	// values preserve the pre-#1247 request and select the CHV-owned defaults.
+	downtime_ms?: number;
+	timeout_s?: number;
 };
 
 export type MutateVmResponse = {

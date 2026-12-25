@@ -338,6 +338,32 @@ impl MutationService for RecordingMutations {
             ))),
         }
     }
+    async fn migrate_vm_with_mode_and_audit_and_tuning(
+        &self,
+        vm_id: String,
+        target_node_id: String,
+        pause_first: bool,
+        mode: Option<String>,
+        downtime_ms: Option<u64>,
+        timeout_s: Option<u64>,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        if downtime_ms.is_some() || timeout_s.is_some() {
+            self.record(format!(
+                "migrate_tuning:downtime_ms={downtime_ms:?}:timeout_s={timeout_s:?}"
+            ));
+        }
+        self.migrate_vm_with_mode_and_audit(
+            vm_id,
+            target_node_id,
+            pause_first,
+            mode,
+            requested_by,
+            audit,
+        )
+        .await
+    }
     async fn snapshot_vm(
         &self,
         vm_id: String,
@@ -3693,6 +3719,8 @@ async fn vm_migrate_row() {
             vm_id: "vm-1".to_string(),
             to: "n-2".to_string(),
             pause_first: true,
+            downtime_ms: None,
+            timeout_s: None,
         },
         &OutputFormat::Json,
     )
@@ -3718,6 +3746,8 @@ async fn vm_migrate_without_pause_first_is_rejected_locally() {
             vm_id: "vm-1".to_string(),
             to: "n-2".to_string(),
             pause_first: false,
+            downtime_ms: None,
+            timeout_s: None,
         },
         &OutputFormat::Json,
     )
@@ -3753,6 +3783,8 @@ async fn vm_migrate_pause_first_row() {
             vm_id: "vm-1".to_string(),
             to: "n-2".to_string(),
             pause_first: true,
+            downtime_ms: None,
+            timeout_s: None,
         },
         &OutputFormat::Json,
     )
@@ -3760,6 +3792,127 @@ async fn vm_migrate_pause_first_row() {
     .expect("chvctl vm migrate --pause-first against POST /v1/vms/mutate");
     h.mutations
         .assert_recorded("migrate_vm:vm-1:n-2:pause_first");
+}
+
+/// Issue #1247: `chvctl vm migrate` forwards optional advanced tuning fields
+/// on the existing migrate body while leaving all other behavior unchanged.
+#[tokio::test]
+async fn vm_migrate_tuning_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    let token = h.seed_jwt_as("operator").await;
+
+    vm::execute(
+        &h.client(Some(token)),
+        vm::VmCommands::Migrate {
+            vm_id: "vm-1".to_string(),
+            to: "n-2".to_string(),
+            pause_first: true,
+            downtime_ms: Some(750),
+            timeout_s: Some(120),
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm migrate --pause-first with tuning");
+    h.mutations
+        .assert_recorded("migrate_vm:vm-1:n-2:pause_first");
+    h.mutations
+        .assert_recorded("migrate_tuning:downtime_ms=Some(750):timeout_s=Some(120)");
+    let bodies = h.request_bodies("POST", "/v1/vms/mutate");
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["downtime_ms"], serde_json::json!(750));
+    assert_eq!(bodies[0]["timeout_s"], serde_json::json!(120));
+}
+
+/// Issue #1247: omitted tuning flags preserve the pre-#1247 request body
+/// shape (keys absent, not zero/defaulted).
+#[tokio::test]
+async fn vm_migrate_omitted_tuning_leaves_body_unchanged() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    let token = h.seed_jwt_as("operator").await;
+
+    vm::execute(
+        &h.client(Some(token)),
+        vm::VmCommands::Migrate {
+            vm_id: "vm-1".to_string(),
+            to: "n-2".to_string(),
+            pause_first: true,
+            downtime_ms: None,
+            timeout_s: None,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm migrate --pause-first without tuning");
+    let bodies = h.request_bodies("POST", "/v1/vms/mutate");
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        !bodies[0].as_object().unwrap().contains_key("downtime_ms"),
+        "omitted downtime_ms must not be synthesized: {}",
+        bodies[0]
+    );
+    assert!(
+        !bodies[0].as_object().unwrap().contains_key("timeout_s"),
+        "omitted timeout_s must not be synthesized: {}",
+        bodies[0]
+    );
+    assert!(
+        !h.mutations
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("migrate_tuning:")),
+        "omitted tuning must not be forwarded as explicit tuning: {:?}",
+        h.mutations.calls()
+    );
+}
+
+/// Issue #1247: invalid tuning is rejected locally before any HTTP request or
+/// mutation dispatch.
+#[tokio::test]
+async fn vm_migrate_invalid_tuning_is_rejected_locally() {
+    for (label, downtime_ms, timeout_s) in [
+        ("zero downtime", Some(0), None),
+        ("zero timeout", None, Some(0)),
+    ] {
+        let h = Harness::start().await;
+        h.seed_node().await;
+        h.seed_vm("vm-1").await;
+        let token = h.seed_jwt_as("operator").await;
+
+        let err = vm::execute(
+            &h.client(Some(token)),
+            vm::VmCommands::Migrate {
+                vm_id: "vm-1".to_string(),
+                to: "n-2".to_string(),
+                pause_first: true,
+                downtime_ms,
+                timeout_s,
+            },
+            &OutputFormat::Json,
+        )
+        .await
+        .expect_err(label);
+        match err {
+            CliError::Usage(msg) => assert!(
+                msg.contains("invalid migration tuning"),
+                "{label} rejection must explain tuning: {msg}"
+            ),
+            other => panic!("{label}: expected a usage error, got {other:?}"),
+        }
+        assert!(
+            h.request_bodies("POST", "/v1/vms/mutate").is_empty(),
+            "{label}: invalid tuning must issue no HTTP request"
+        );
+        assert!(
+            h.mutations.calls().is_empty(),
+            "{label}: invalid tuning must not dispatch a mutation: {:?}",
+            h.mutations.calls()
+        );
+    }
 }
 
 /// `chvctl vm resize` — GREEN (`cpu_count` / `memory_bytes` field names).
@@ -6138,6 +6291,8 @@ async fn migrate_start_row() {
             target_node: "n-2".to_string(),
             mode: None,
             pause_first: true,
+            downtime_ms: None,
+            timeout_s: None,
         },
         &OutputFormat::Json,
     )
@@ -6145,6 +6300,85 @@ async fn migrate_start_row() {
     .expect("chvctl migrate start --pause-first against POST /v1/vms/mutate");
     h.mutations
         .assert_recorded("migrate_vm:vm-1:n-2:pause_first");
+}
+
+/// Issue #1247: `chvctl migrate start` exposes the same optional tuning flags
+/// and forwards them on the existing vm-mutate migrate body.
+#[tokio::test]
+async fn migrate_start_tuning_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    let token = h.seed_jwt_as("operator").await;
+
+    migrate::execute(
+        &h.client(Some(token)),
+        migrate::MigrateCommands::Start {
+            vm_id: "vm-1".to_string(),
+            target_node: "n-2".to_string(),
+            mode: None,
+            pause_first: true,
+            downtime_ms: Some(900),
+            timeout_s: Some(180),
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl migrate start --pause-first with tuning");
+    h.mutations
+        .assert_recorded("migrate_vm:vm-1:n-2:pause_first");
+    h.mutations
+        .assert_recorded("migrate_tuning:downtime_ms=Some(900):timeout_s=Some(180)");
+    let bodies = h.request_bodies("POST", "/v1/vms/mutate");
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["downtime_ms"], serde_json::json!(900));
+    assert_eq!(bodies[0]["timeout_s"], serde_json::json!(180));
+}
+
+/// Issue #1247: `chvctl migrate start` rejects invalid tuning locally before
+/// any HTTP request or mutation dispatch.
+#[tokio::test]
+async fn migrate_start_invalid_tuning_is_rejected_locally() {
+    for (label, downtime_ms, timeout_s) in [
+        ("zero downtime", Some(0), None),
+        ("zero timeout", None, Some(0)),
+    ] {
+        let h = Harness::start().await;
+        h.seed_node().await;
+        h.seed_vm("vm-1").await;
+        let token = h.seed_jwt_as("operator").await;
+
+        let err = migrate::execute(
+            &h.client(Some(token)),
+            migrate::MigrateCommands::Start {
+                vm_id: "vm-1".to_string(),
+                target_node: "n-2".to_string(),
+                mode: None,
+                pause_first: true,
+                downtime_ms,
+                timeout_s,
+            },
+            &OutputFormat::Json,
+        )
+        .await
+        .expect_err(label);
+        match err {
+            CliError::Usage(msg) => assert!(
+                msg.contains("invalid migration tuning"),
+                "{label} rejection must explain tuning: {msg}"
+            ),
+            other => panic!("{label}: expected a usage error, got {other:?}"),
+        }
+        assert!(
+            h.request_bodies("POST", "/v1/vms/mutate").is_empty(),
+            "{label}: invalid tuning must issue no HTTP request"
+        );
+        assert!(
+            h.mutations.calls().is_empty(),
+            "{label}: invalid tuning must not dispatch a mutation: {:?}",
+            h.mutations.calls()
+        );
+    }
 }
 
 /// E09: shared-storage mode is carried on the same vm-mutate action, does
@@ -6163,6 +6397,8 @@ async fn migrate_start_shared_storage_row() {
             target_node: "n-2".to_string(),
             mode: Some("shared_storage_memory".to_string()),
             pause_first: false,
+            downtime_ms: None,
+            timeout_s: None,
         },
         &OutputFormat::Json,
     )
@@ -6188,6 +6424,8 @@ async fn migrate_start_shared_storage_with_pause_first_is_rejected_locally() {
             target_node: "n-2".to_string(),
             mode: Some("shared_storage_memory".to_string()),
             pause_first: true,
+            downtime_ms: None,
+            timeout_s: None,
         },
         &OutputFormat::Json,
     )
@@ -6223,6 +6461,8 @@ async fn migrate_start_without_pause_first_is_rejected_locally() {
             target_node: "n-2".to_string(),
             mode: None,
             pause_first: false,
+            downtime_ms: None,
+            timeout_s: None,
         },
         &OutputFormat::Json,
     )

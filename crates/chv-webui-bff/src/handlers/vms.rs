@@ -2703,13 +2703,42 @@ pub async fn mutate_vm(
                     .into(),
             ));
         }
+        // Issue #1247: optional advanced CHV v53 send tuning. Absent/null
+        // preserves the pre-#1247 request; a present value must be an
+        // integer within the shared CHV range (zero and wrong JSON types are
+        // rejected before dispatch rather than coerced).
+        let downtime_ms = match payload.get("downtime_ms") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_u64().ok_or_else(|| {
+                BffError::BadRequest(
+                    "downtime_ms for migrate action must be a non-negative integer".into(),
+                )
+            })?),
+        };
+        let timeout_s = match payload.get("timeout_s") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_u64().ok_or_else(|| {
+                BffError::BadRequest(
+                    "timeout_s for migrate action must be a non-negative integer".into(),
+                )
+            })?),
+        };
+        chv_common::migration_tuning::MigrationSendOptions::resolve_optional(
+            downtime_ms,
+            timeout_s,
+            None,
+            None,
+        )
+        .map_err(|error| BffError::BadRequest(format!("invalid migration tuning: {error}")))?;
         state
             .mutations
-            .migrate_vm_with_mode_and_audit(
+            .migrate_vm_with_mode_and_audit_and_tuning(
                 vm_id,
                 target_node_id,
                 pause_first,
                 mode,
+                downtime_ms,
+                timeout_s,
                 claims.sub,
                 ticket.as_ref(),
             )

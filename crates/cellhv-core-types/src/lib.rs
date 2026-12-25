@@ -3,6 +3,12 @@
 //! These types intentionally contain no control-plane, cloud-platform, provider,
 //! protocol, or Cloud Hypervisor implementation details.
 
+pub use chv_common::migration_tuning::{
+    MigrationSendOptions, MigrationTimeoutStrategy, MigrationTuningError,
+    DEFAULT_MIGRATION_CONNECTIONS, DEFAULT_MIGRATION_DOWNTIME_MS, DEFAULT_MIGRATION_TIMEOUT_S,
+    MAX_MIGRATION_CONNECTIONS, MIN_MIGRATION_CONNECTIONS, MIN_MIGRATION_DOWNTIME_MS,
+    MIN_MIGRATION_TIMEOUT_S,
+};
 pub use chv_errors::ChvError;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};

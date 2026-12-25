@@ -154,6 +154,12 @@ pub enum RuntimeFailure {
     /// source. Clears source intent only under explicit proof/recovery rules;
     /// never an implicit source-start authorization.
     MigrationSourceResumed,
+    /// Issue #1247: a send-migration timed out under CHV's `Cancel` strategy
+    /// and Cloud Hypervisor stopped the transfer and left the source running.
+    /// Definite source-still-running outcome: already proven safe by the
+    /// runtime, so the executor records a terminal `Failed` operation with this
+    /// typed code instead of `OutcomeUnknown`/NeedsAttention.
+    MigrationTimeoutCanceled,
     /// Contract §5.1 refusals added so the runtime never collapses an
     /// explicit preflight/guard failure into a generic precondition code.
     MigrationDiskSpecUnresolved,
@@ -250,6 +256,7 @@ impl RuntimeFailure {
             Self::MigrationCutoverUnknown => "MIGRATION_CUTOVER_UNKNOWN",
             Self::MigrationActivationFailed => "MIGRATION_ACTIVATION_FAILED",
             Self::MigrationSourceResumed => "MIGRATION_SOURCE_RESUMED",
+            Self::MigrationTimeoutCanceled => "MIGRATION_TIMEOUT_CANCELED",
             Self::MigrationDiskSpecUnresolved => "MIGRATION_DISK_SPEC_UNRESOLVED",
             Self::MigrationUnsupportedNat => "MIGRATION_UNSUPPORTED_NAT",
             Self::MigrationCpuIncompatible => "MIGRATION_CPU_INCOMPATIBLE",

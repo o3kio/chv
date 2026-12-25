@@ -416,6 +416,8 @@ pub struct DiskPrecopyConfig {
     /// instead of only at final sync. Downtime equals the full transfer;
     /// correctness by construction.
     pub pause_first: bool,
+    /// Issue #1247: explicit Cloud Hypervisor v53 send-migration tuning.
+    pub migration_options: chv_common::migration_tuning::MigrationSendOptions,
 }
 
 /// A callback type for reporting migration progress to the control plane.
@@ -438,9 +440,10 @@ where
 
 /// Tracks whether this migration paused the source VM so that pre-send
 /// failure/cancellation paths can best-effort resume it before returning the
-/// error. After `send_migration` is invoked, only the typed CH-resumed
-/// recovery path may call the guard, through the dedicated always-confirming
-/// method.
+/// error. After `send_migration` is invoked, only the typed source-resumed
+/// proof (`MigrationSourceResumed` or the post-proof
+/// `MigrationTimeoutCanceled`) may call the guard, through the dedicated
+/// always-confirming method.
 ///
 /// A VM left paused by a failed migration would otherwise never recover: the
 /// reconciler's `start_vm` treats `Paused` as already-running, so this guard
@@ -917,9 +920,10 @@ pub(crate) async fn trigger_disk_migration_with_admission_retry(
 /// Once the VM has been paused for the final disk sync, every pre-send
 /// failure or cancellation path best-effort resumes it before returning the
 /// error. After `send_migration` is invoked the fail-closed policy applies:
-/// only the typed CH-resumed signal plus a confirmed follow-up resume permits
-/// source recovery, so a failed migration may deliberately leave the VM paused
-/// for operator review rather than race a possibly-live sender.
+/// only the typed source-resumed proof (`MigrationSourceResumed` or the
+/// post-proof `MigrationTimeoutCanceled`) plus a confirmed follow-up resume
+/// permits source recovery, so a failed migration may deliberately leave the
+/// VM paused for operator review rather than race a possibly-live sender.
 #[allow(clippy::too_many_arguments)]
 pub async fn source_migration_with_disk_precopy(
     vm_runtime: VmRuntime,
@@ -1108,6 +1112,7 @@ pub async fn source_migration_with_disk_precopy(
         &operation_id,
         &node_id,
         &destination_url,
+        &disk_config.migration_options,
         progress_reporter.as_ref(),
         &mut pause_guard,
         &transfer,
@@ -1134,6 +1139,7 @@ async fn send_memory_migration(
     operation_id: &str,
     node_id: &str,
     destination_url: &str,
+    migration_options: &chv_common::migration_tuning::MigrationSendOptions,
     progress_reporter: Option<&ProgressReporter>,
     pause_guard: &mut PausedVmGuard,
     transfer: &TransferWindow,
@@ -1214,7 +1220,12 @@ async fn send_memory_migration(
     }
 
     let send_result = vm_runtime
-        .send_migration(vm_id, destination_url, Some(operation_id))
+        .send_migration(
+            vm_id,
+            destination_url,
+            migration_options,
+            Some(operation_id),
+        )
         .await;
     // A post-send error is not proof that the sender stopped. Seal the
     // transfer window for every error except the typed CH-resumed signal so
@@ -1324,15 +1335,19 @@ fn is_outcome_unknown(error: &ChvError) -> bool {
 /// Whether a failed source-side `send-migration` carries positive proof that
 /// the sender stopped and Cloud Hypervisor resumed the source.
 ///
-/// Only the typed `MigrationSourceResumed` qualifies. Every other error is
-/// unproven for source recovery: timeouts, lost replies, transport errors,
-/// and backend failures may leave a live sender, while a generic `Internal`
-/// can be an HTTP refusal or a non-zero VMM exit; neither proves the source is
+/// Only the typed `MigrationSourceResumed` and the definite `Cancel`
+/// timeout `MigrationTimeoutCanceled` qualify. Every other error is unproven
+/// for source recovery: generic timeouts, lost replies, transport errors, and
+/// backend failures may leave a live sender, while a generic `Internal` can be
+/// an HTTP refusal or a non-zero VMM exit; neither proves the source is
 /// running again, and a VMM exit does not prove the destination received no
-/// state. This is the one proof that may release the transfer window and the
-/// durable single-writer intent.
+/// state. These are the only proofs that may release the transfer window and
+/// the durable single-writer intent.
 fn send_failure_proves_sender_stopped_and_source_running(error: &ChvError) -> bool {
-    matches!(error, ChvError::MigrationSourceResumed { .. })
+    matches!(
+        error,
+        ChvError::MigrationSourceResumed { .. } | ChvError::MigrationTimeoutCanceled { .. }
+    )
 }
 
 /// Whether a failed source-side `send-migration` is safe to recover by
@@ -1352,8 +1367,8 @@ fn send_transfer_may_remain_live(error: &ChvError) -> bool {
 /// Apply the send-failure policy to the paused source VM.
 ///
 /// Returns `true` only when the source is confirmed running again and the
-/// caller may clear the durable intent. The typed CH-resumed signal is the
-/// only error that reaches the dedicated always-confirming resume path; the
+/// caller may clear the durable intent. Only the typed CH-resumed/timeout-
+/// canceled proof errors reach the dedicated always-confirming resume path; the
 /// agent must independently confirm the source is running even when its guard
 /// never paused it. Every other outcome returns `false` without attempting
 /// source recovery, so a possibly-live memory sender is never resumed
@@ -1563,6 +1578,7 @@ mod tests {
             stord_socket: std::path::PathBuf::from("/run/chv/stord.sock"),
             dest_stord_endpoint: "http://10.0.0.5:50052".to_string(),
             pause_first: false,
+            migration_options: chv_common::migration_tuning::MigrationSendOptions::default(),
             volume_authorizations: std::collections::HashMap::new(),
             allow_insecure_unauthenticated: false,
             volumes: vec![
@@ -1590,6 +1606,7 @@ mod tests {
             stord_socket: std::path::PathBuf::from("/run/chv/stord.sock"),
             dest_stord_endpoint: "http://10.0.0.5:50052".to_string(),
             pause_first: false,
+            migration_options: chv_common::migration_tuning::MigrationSendOptions::default(),
             volume_authorizations: std::collections::HashMap::new(),
             allow_insecure_unauthenticated: false,
             volumes: vec![],
@@ -2126,6 +2143,15 @@ mod tests {
                 vm_id: "vm-1".to_string(),
             }
         ));
+        // Issue #1247: `MigrationTimeoutCanceled` is emitted by the adapter
+        // only after observed source-resumed proof, so it is the same definite
+        // source-still-running class as `MigrationSourceResumed`.
+        assert!(source_should_resume_after_send_failure(
+            &ChvError::MigrationTimeoutCanceled {
+                vm_id: "vm-1".to_string(),
+                timeout_s: 3600,
+            }
+        ));
     }
 
     /// Regression: a transient transport error after `send-migration` was
@@ -2199,6 +2225,13 @@ mod tests {
         };
         assert!(!send_transfer_may_remain_live(&resumed));
         assert!(source_should_resume_after_send_failure(&resumed));
+
+        let timeout_canceled = ChvError::MigrationTimeoutCanceled {
+            vm_id: "vm-1".to_string(),
+            timeout_s: 3600,
+        };
+        assert!(!send_transfer_may_remain_live(&timeout_canceled));
+        assert!(source_should_resume_after_send_failure(&timeout_canceled));
     }
 
     /// The fail-closed branch must hold when applied to a real paused VM, not
@@ -2336,6 +2369,7 @@ mod tests {
                 "op-1",
                 "node-1",
                 "tcp://127.0.0.1:1",
+                &chv_common::migration_tuning::MigrationSendOptions::default(),
                 None,
                 &mut guard,
                 &transfer,
@@ -2504,6 +2538,7 @@ mod tests {
             "op-1",
             "node-1",
             "tcp://127.0.0.1:1",
+            &chv_common::migration_tuning::MigrationSendOptions::default(),
             None,
             &mut guard,
             &transfer,
@@ -2535,6 +2570,7 @@ mod tests {
             "op-1",
             "node-1",
             "tcp://127.0.0.1:1",
+            &chv_common::migration_tuning::MigrationSendOptions::default(),
             None,
             &mut guard,
             &transfer,
@@ -2575,6 +2611,7 @@ mod tests {
             "op-1",
             "node-1",
             "tcp://127.0.0.1:1",
+            &chv_common::migration_tuning::MigrationSendOptions::default(),
             None,
             &mut guard,
             &transfer,
@@ -2619,6 +2656,7 @@ mod tests {
             "op-1",
             "node-1",
             "tcp://127.0.0.1:1",
+            &chv_common::migration_tuning::MigrationSendOptions::default(),
             None,
             &mut guard,
             &transfer,
@@ -2664,6 +2702,7 @@ mod tests {
             "op-1",
             "node-1",
             "tcp://127.0.0.1:1",
+            &chv_common::migration_tuning::MigrationSendOptions::default(),
             None,
             &mut guard,
             &transfer,
@@ -2752,6 +2791,7 @@ mod tests {
             "op-1",
             "node-1",
             "tcp://127.0.0.1:1",
+            &chv_common::migration_tuning::MigrationSendOptions::default(),
             None,
             &mut guard,
             &transfer,
@@ -2811,6 +2851,7 @@ mod tests {
             "op-1",
             "node-1",
             "tcp://127.0.0.1:1",
+            &chv_common::migration_tuning::MigrationSendOptions::default(),
             None,
             &mut guard,
             &transfer,
@@ -2870,6 +2911,7 @@ mod tests {
             "op-1",
             "node-1",
             "tcp://127.0.0.1:1",
+            &chv_common::migration_tuning::MigrationSendOptions::default(),
             None,
             &mut guard,
             &transfer,
@@ -2930,6 +2972,7 @@ mod tests {
             "op-1",
             "node-1",
             "tcp://127.0.0.1:1",
+            &chv_common::migration_tuning::MigrationSendOptions::default(),
             None,
             &mut guard,
             &transfer,
@@ -2974,6 +3017,7 @@ mod tests {
             "op-1",
             "node-1",
             "tcp://127.0.0.1:1",
+            &chv_common::migration_tuning::MigrationSendOptions::default(),
             None,
             &mut guard,
             &transfer,
@@ -3022,6 +3066,7 @@ mod tests {
             "op-1",
             "node-1",
             "tcp://127.0.0.1:1",
+            &chv_common::migration_tuning::MigrationSendOptions::default(),
             None,
             &mut guard,
             &transfer,
