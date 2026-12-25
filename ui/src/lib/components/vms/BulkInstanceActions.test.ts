@@ -383,7 +383,8 @@ describe('BulkInstanceActionDialog', () => {
 		const warning = screen.getByTestId('bulk-dialog-warning').textContent ?? '';
 		expect(warning).toMatch(/same explicit snapshot name/i);
 		expect(warning).toMatch(/not available until its task completes/i);
-		expect(warning).toMatch(/may not be crash-consistent/i);
+		expect(warning).toMatch(/include guest memory and device state/i);
+		expect(warning).not.toMatch(/crash-consistent/i);
 		expect(warning).toMatch(/unselected instances/i);
 		expect(screen.getByTestId('bulk-snapshot-name-error').textContent).toContain(
 			'Snapshot name is required'

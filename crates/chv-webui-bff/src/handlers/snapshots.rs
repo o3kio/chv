@@ -1,7 +1,9 @@
 use axum::{extract::State, response::Json};
 use serde_json::{json, Value};
 
-use super::power_state::{explicit_observed_power, is_authority_state, is_running_power_state};
+use super::power_state::{
+    explicit_observed_power, is_authority_state, is_live_power_state, is_running_power_state,
+};
 use crate::audit::{commit_adopted_mutation, AuditTicket};
 use crate::auth::BearerToken;
 use crate::router::AppState;
@@ -33,6 +35,26 @@ enum SnapshotDispatchFailure {
     /// still materialize the artifact, so the row is kept — marked `failed` —
     /// as the only discoverable pointer to that path for cleanup.
     Ambiguous,
+}
+
+/// Resolve whether a snapshot created now includes guest memory/device state.
+///
+/// Authority `Failed`/`Pending` wins over stale observations; otherwise an
+/// explicit observed power state wins, and without one a legacy unknown-health
+/// projection stays conservative (includes memory). Paused and other live VMM
+/// states include memory even though restore's running-state gate differs.
+fn snapshot_includes_memory(
+    runtime_status: Option<&str>,
+    health_status: Option<&str>,
+    observed_power_state: Option<&str>,
+) -> bool {
+    if is_authority_state(runtime_status) {
+        return false;
+    }
+    match explicit_observed_power(observed_power_state) {
+        Some(observed) => is_live_power_state(observed),
+        None => health_status == Some("Unknown") || runtime_status.is_some_and(is_live_power_state),
+    }
 }
 
 fn classify_snapshot_dispatch_failure(error: &BffError) -> SnapshotDispatchFailure {
@@ -90,6 +112,9 @@ pub async fn list_vm_snapshots(
         .await
         .map_err(|e| BffError::Internal(format!("db connection: {e}")))?;
     super::vms::require_vm_owner(&mut conn, vm_id, &claims.sub, claims.role == "admin").await?;
+    // Do not hold a connection across the snapshot query; a single-connection
+    // pool would otherwise self-block.
+    drop(conn);
 
     let rows = sqlx::query_as::<_, SnapshotRow>(
         r#"
@@ -155,11 +180,6 @@ pub async fn create_snapshot(
         .unwrap_or("")
         .to_string();
 
-    let includes_memory = payload
-        .get("includes_memory")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
     // Verify the VM exists and the caller owns it
     let mut conn = state
         .pool
@@ -171,7 +191,8 @@ pub async fn create_snapshot(
     // writes; a single-connection pool would otherwise self-block.
     drop(conn);
 
-    // Check VM power state for quiescence advisory
+    // Derive snapshot memory metadata from the VM's observed state at
+    // snapshot time, never from the client payload.
     let (runtime_status, health_status, observed_power_state): (
         Option<String>,
         Option<String>,
@@ -186,24 +207,11 @@ pub async fn create_snapshot(
     .map_err(|e| BffError::Internal(format!("failed to get vm power state: {}", e)))?
     .unwrap_or((None, None, None));
 
-    // Authority Failed/Pending wins over stale explicit observation.
-    // Otherwise an explicit observed power state wins; without one a legacy
-    // unknown health is conservatively treated as running for the advisory.
-    let vm_is_running = if is_authority_state(runtime_status.as_deref()) {
-        runtime_status
-            .as_deref()
-            .is_some_and(is_running_power_state)
-    } else {
-        match explicit_observed_power(observed_power_state.as_deref()) {
-            Some(observed) => is_running_power_state(observed),
-            None => {
-                health_status.as_deref() == Some("Unknown")
-                    || runtime_status
-                        .as_deref()
-                        .is_some_and(is_running_power_state)
-            }
-        }
-    };
+    let includes_memory = snapshot_includes_memory(
+        runtime_status.as_deref(),
+        health_status.as_deref(),
+        observed_power_state.as_deref(),
+    );
 
     let snapshot_id = chv_common::gen_resource_id();
     ticket.set_resource(Some("snapshot"), Some(&snapshot_id));
@@ -295,12 +303,6 @@ pub async fn create_snapshot(
     state.cache.invalidate("vms:").await;
     state.cache.invalidate("overview").await;
 
-    let warning = if vm_is_running && !includes_memory {
-        Some("VM is running; snapshot may not be crash-consistent. Consider pausing the VM or including memory for a consistent snapshot.")
-    } else {
-        None
-    };
-
     Ok(Json(json!({
         "accepted": true,
         "task_id": response.task_id,
@@ -308,7 +310,7 @@ pub async fn create_snapshot(
         "vm_id": vm_id,
         "summary": format!("Snapshot '{}' creation accepted for VM {}", name, vm_id),
         "next_refresh_path": format!("/v1/tasks/{}", response.task_id),
-        "warning": warning,
+        "warning": null,
     })))
 }
 
@@ -826,7 +828,7 @@ mod tests {
     use super::{
         classify_snapshot_dispatch_failure, parse_expected_generation,
         reconcile_failed_snapshot_dispatch, remove_snapshot_artifact_path, snapshot_artifact_path,
-        snapshot_artifact_path_for_restore, SnapshotDispatchFailure,
+        snapshot_artifact_path_for_restore, snapshot_includes_memory, SnapshotDispatchFailure,
     };
     use crate::BffError;
     use serde_json::json;
@@ -1240,6 +1242,43 @@ mod tests {
                 ),
                 other => panic!("expected BadRequest, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn snapshot_includes_memory_tracks_live_observed_state_and_precedence() {
+        // Live observed states (including paused) include memory.
+        for (runtime, health, observed) in [
+            (Some("Running"), Some("Healthy"), None),
+            (Some("Paused"), Some("Healthy"), None),
+            (Some("Stopped"), Some("Healthy"), Some("Paused")),
+            (Some("Stopped"), Some("Healthy"), Some("Running")),
+            (Some("Stopped"), Some("Healthy"), Some("Starting")),
+            (Some("Stopped"), Some("Healthy"), Some("Resuming")),
+            // Legacy unknown-health projection stays conservative.
+            (Some("Stopped"), Some("Unknown"), None),
+            (None, Some("Unknown"), None),
+        ] {
+            assert!(
+                snapshot_includes_memory(runtime, health, observed),
+                "{runtime:?}/{health:?}/{observed:?} must include memory"
+            );
+        }
+
+        // Stopped observations and authority Failed/Pending exclude memory
+        // even when a stale explicit observation claims a live state.
+        for (runtime, health, observed) in [
+            (Some("Stopped"), Some("Healthy"), Some("Stopped")),
+            (Some("Stopped"), Some("Healthy"), None),
+            (Some("Failed"), Some("Healthy"), Some("Running")),
+            (Some("Pending"), Some("Healthy"), Some("Paused")),
+            (Some("Failed"), Some("Unknown"), None),
+            (Some("Pending"), Some("Unknown"), None),
+        ] {
+            assert!(
+                !snapshot_includes_memory(runtime, health, observed),
+                "{runtime:?}/{health:?}/{observed:?} must not include memory"
+            );
         }
     }
 

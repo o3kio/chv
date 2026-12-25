@@ -5,7 +5,7 @@
 	import { getStoredToken } from '#lib/api/client.ts';
 	import { toast } from '#lib/stores/toast.svelte.ts';
 	import { mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
-	import { Camera, MemoryStick, LoaderCircle } from 'lucide-svelte';
+	import { Camera, LoaderCircle } from 'lucide-svelte';
 
 	interface Props {
 		open: boolean;
@@ -17,7 +17,6 @@
 
 	let createName = $state('');
 	let createDescription = $state('');
-	let createIncludesMemory = $state(false);
 	let createSubmitting = $state(false);
 
 	async function handleCreate() {
@@ -29,7 +28,15 @@
 		try {
 			const token = getStoredToken() ?? undefined;
 			await mutateWithRefresh(
-				() => createSnapshot({ vm_id: vmId, name: createName.trim() }, token),
+				() =>
+					createSnapshot(
+						{
+							vm_id: vmId,
+							name: createName.trim(),
+							description: createDescription.trim()
+						},
+						token
+					),
 				{
 					patterns: ['vms:'],
 					throwOnRefreshFailure: true,
@@ -49,7 +56,6 @@
 			open = false;
 			createName = '';
 			createDescription = '';
-			createIncludesMemory = false;
 		} catch {
 			// Error already toasted by mutateWithRefresh
 		} finally {
@@ -86,11 +92,9 @@
 				class="form-input"
 			></textarea>
 		</div>
-		<label class="flex items-center gap-2 text-sm text-ink cursor-pointer">
-			<input type="checkbox" bind:checked={createIncludesMemory} class="rounded-sm border-line" />
-			<MemoryStick size={14} />
-			Include memory state
-		</label>
+		<p class="snapshot-note">
+			VM snapshots include guest memory and device state; there is no memory-less snapshot option.
+		</p>
 	</div>
 	{#snippet footer()}
 		<Button type="button" variant="secondary" size="sm" onclick={() => (open = false)}>
@@ -150,32 +154,11 @@
 		gap: 1rem;
 	}
 
-	.flex {
-		display: flex;
-	}
-
-	.items-center {
-		align-items: center;
-	}
-
-	.gap-2 {
-		gap: 0.5rem;
-	}
-
-	.cursor-pointer {
-		cursor: pointer;
-	}
-
-	.text-sm {
+	.snapshot-note {
+		margin: 0;
 		font-size: var(--chv-text-sm);
-	}
-
-	.text-ink {
-		color: var(--shell-text);
-	}
-
-	.border-line {
-		border-color: var(--shell-line);
+		line-height: 1.4;
+		color: var(--shell-text-muted);
 	}
 
 	.animate-spin {

@@ -4,12 +4,14 @@
     reason = "integration test code"
 )]
 
-//! Route-level contract tests for `POST /v1/vms/snapshots/restore`.
+//! Route-level contract tests for `POST /v1/vms/snapshots/restore` and
+//! `POST /v1/vms/snapshots/create`.
 //!
 //! Pins optional `expected_generation` parsing/forwarding, rejection of
-//! malformed or unrepresentable generations before dispatch, and typed
+//! malformed or unrepresentable generations before dispatch, typed
 //! mutation-service error propagation (`Conflict` -> 409, `BadRequest` -> 400
-//! rather than being masked as a 500).
+//! rather than being masked as a 500), and server-side derivation of snapshot
+//! memory metadata from VM state.
 
 use std::sync::{Arc, Mutex};
 
@@ -87,11 +89,20 @@ impl MutationService for RecordingMutations {
     }
     async fn snapshot_vm(
         &self,
-        _vm_id: String,
-        _destination: String,
-        _requested_by: String,
+        vm_id: String,
+        destination: String,
+        requested_by: String,
     ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
-        unreachable!("no VM snapshots in these tests")
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("snapshot:{vm_id}:{destination}:{requested_by}"));
+        Ok(chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse {
+            accepted: true,
+            task_id: "snapshot-vm".to_string(),
+            vm_id,
+            summary: "snapshot accepted".to_string(),
+        })
     }
     async fn restore_snapshot(
         &self,
@@ -296,8 +307,9 @@ async fn seed_snapshot(state: &AppState) -> String {
     .await
     .expect("seed observed state");
     sqlx::query(
-        "INSERT INTO vm_snapshots (snapshot_id, vm_id, name, snapshot_path, status) \
-         VALUES ('snap-1', 'vm-snap-1', 'snap-1', ?, 'ready')",
+        "INSERT INTO vm_snapshots \
+         (snapshot_id, vm_id, name, description, snapshot_path, status) \
+         VALUES ('snap-1', 'vm-snap-1', 'snap-1', 'seeded snapshot', ?, 'ready')",
     )
     .bind(SNAPSHOT_PATH)
     .execute(&state.pool)
@@ -306,15 +318,52 @@ async fn seed_snapshot(state: &AppState) -> String {
     token
 }
 
-async fn post_restore(
+/// Seed a VM with a hex id (the create route validates vm_id as hex) owned by
+/// the operator, with the given observed power state.
+async fn seed_creatable_vm(
+    state: &AppState,
+    runtime_status: &str,
+    health_status: Option<&str>,
+    observed_power_state: Option<&str>,
+) -> String {
+    let token = seed_jwt_as(state, "operator").await;
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('n-1', 'h-1', 'Node 1')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed node");
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name, owner_id) \
+         VALUES ('abc123', 'n-1', 'abc123', 'u-operator')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed vm");
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, health_status, observed_power_state) \
+         VALUES ('abc123', 1, ?, ?, ?)",
+    )
+    .bind(runtime_status)
+    .bind(health_status)
+    .bind(observed_power_state)
+    .execute(&state.pool)
+    .await
+    .expect("seed observed state");
+    token
+}
+
+async fn post_json(
     state: AppState,
+    uri: &str,
     token: &str,
     body: serde_json::Value,
 ) -> (StatusCode, serde_json::Value) {
     let app = chv_webui_bff::bff_router(state.clone()).with_state(state);
     let req = Request::builder()
         .method("POST")
-        .uri("/v1/vms/snapshots/restore")
+        .uri(uri)
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
@@ -330,6 +379,121 @@ async fn post_restore(
         serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
     };
     (status, body)
+}
+
+async fn post_restore(
+    state: AppState,
+    token: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    post_json(state, "/v1/vms/snapshots/restore", token, body).await
+}
+
+async fn post_create(
+    state: AppState,
+    token: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    post_json(state, "/v1/vms/snapshots/create", token, body).await
+}
+
+#[tokio::test]
+async fn vm_snapshot_create_derives_memory_metadata_from_vm_state() {
+    for (
+        runtime_status,
+        health_status,
+        observed_power,
+        client_includes_memory,
+        expected_includes_memory,
+    ) in [
+        ("Running", Some("Healthy"), None, false, 1_i64),
+        ("Paused", Some("Healthy"), None, false, 1_i64),
+        ("Stopped", Some("Healthy"), Some("Paused"), false, 1_i64),
+        ("Stopped", Some("Healthy"), Some("Running"), false, 1_i64),
+        ("Stopped", Some("Healthy"), Some("Stopped"), true, 0_i64),
+        ("Failed", Some("Healthy"), Some("Running"), true, 0_i64),
+        ("Pending", Some("Healthy"), Some("Paused"), true, 0_i64),
+        ("Stopped", Some("Unknown"), None, false, 1_i64),
+    ] {
+        let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+        let state = build_state(mutations.clone()).await;
+        let token = seed_creatable_vm(&state, runtime_status, health_status, observed_power).await;
+
+        let (status, response) = post_create(
+            state.clone(),
+            &token,
+            serde_json::json!({
+                "vm_id": "abc123",
+                "name": "checkpoint",
+                "description": "before upgrade",
+                "includes_memory": client_includes_memory
+            }),
+        )
+        .await;
+
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{runtime_status}/{health_status:?}/{observed_power:?}: {response}"
+        );
+        assert_eq!(response["accepted"], serde_json::json!(true));
+        assert!(
+            response["warning"].is_null(),
+            "server must not emit a memory-exclusion warning: {response}"
+        );
+        let snapshot_id = response["snapshot_id"]
+            .as_str()
+            .expect("snapshot create returns minted snapshot_id");
+        let (description, includes_memory): (String, i64) = sqlx::query_as(
+            "SELECT description, includes_memory FROM vm_snapshots WHERE snapshot_id = ?",
+        )
+        .bind(snapshot_id)
+        .fetch_one(&state.pool)
+        .await
+        .expect("snapshot row exists");
+        assert_eq!(description, "before upgrade");
+        assert_eq!(
+            includes_memory, expected_includes_memory,
+            "{runtime_status}/{health_status:?}/{observed_power:?}: includes_memory must come from VM state, not the client payload"
+        );
+        assert_eq!(
+            mutations.calls().len(),
+            1,
+            "{runtime_status}/{health_status:?}/{observed_power:?}: snapshot must dispatch once"
+        );
+        assert!(
+            mutations.calls()[0].starts_with("snapshot:abc123:"),
+            "unexpected mutation call: {:?}",
+            mutations.calls()
+        );
+    }
+}
+
+#[tokio::test]
+async fn vm_snapshot_list_returns_description() {
+    let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+    let state = build_state(mutations).await;
+    let token = seed_snapshot(&state).await;
+
+    let (status, response) = post_json(
+        state,
+        "/v1/vms/snapshots",
+        &token,
+        serde_json::json!({ "vm_id": "vm-snap-1" }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let items = response["items"]
+        .as_array()
+        .expect("snapshot list returns items array");
+    assert_eq!(items.len(), 1, "{response}");
+    assert_eq!(items[0]["snapshot_id"], serde_json::json!("snap-1"));
+    assert_eq!(
+        items[0]["description"],
+        serde_json::json!("seeded snapshot"),
+        "list response must include the snapshot description: {response}"
+    );
 }
 
 #[tokio::test]

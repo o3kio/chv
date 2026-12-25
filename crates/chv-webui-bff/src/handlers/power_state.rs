@@ -29,6 +29,16 @@ pub(super) fn is_running_power_state(status: &str) -> bool {
     )
 }
 
+/// Observed states whose live VMM still owns guest memory and device state.
+/// `Paused` is included here even though the restore gate only refuses the
+/// running states: a paused VM still produces a memory-bearing snapshot.
+pub(super) fn is_live_power_state(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "running" | "starting" | "resuming" | "paused"
+    )
+}
+
 /// States quiescent enough to accept a compute resize.
 pub(super) fn is_quiescent_for_resize(status: &str) -> bool {
     matches!(
@@ -48,7 +58,7 @@ pub(super) fn is_volume_freeing_state(status: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{explicit_observed_power, is_authority_state};
+    use super::{explicit_observed_power, is_authority_state, is_live_power_state};
 
     #[test]
     fn explicit_observed_power_treats_empty_and_unknown_as_absent() {
@@ -69,5 +79,20 @@ mod tests {
         assert!(!is_authority_state(Some("Stopped")));
         assert!(!is_authority_state(Some("failed")));
         assert!(!is_authority_state(None));
+    }
+
+    #[test]
+    fn live_power_states_include_paused_but_not_stopped_or_authority() {
+        for live in ["Running", "starting", " Resuming ", "Paused", "paused"] {
+            assert!(is_live_power_state(live), "{live:?} must be live");
+        }
+        for not_live in [
+            "Stopped", "Created", "Shutdown", "Failed", "Pending", "unknown",
+        ] {
+            assert!(
+                !is_live_power_state(not_live),
+                "{not_live:?} must not be live"
+            );
+        }
     }
 }

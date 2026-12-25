@@ -987,6 +987,7 @@ export type VmSnapshotItem = {
 	snapshot_id: string;
 	vm_id: string;
 	name: string;
+	description: string;
 	created_at: string;
 	size_bytes: number;
 	status: string;
@@ -1000,6 +1001,7 @@ export type ListVmSnapshotsResponse = {
 export type CreateSnapshotRequest = {
 	vm_id: string;
 	name?: string;
+	description?: string;
 };
 
 export type CreateSnapshotResponse = {

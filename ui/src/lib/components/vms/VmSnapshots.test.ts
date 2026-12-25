@@ -26,10 +26,39 @@ const SNAPSHOT = {
 	snapshot_id: 'snap-1',
 	vm_id: 'vm-1',
 	name: 'pre-upgrade',
+	description: 'before upgrade',
 	created_at: '2026-12-11T00:00:00Z',
 	size_bytes: 1024,
 	status: 'ready'
 };
+
+describe('VmSnapshots list rendering', () => {
+	afterEach(() => {
+		cleanup();
+	});
+
+	it('renders snapshot descriptions and handles an empty description gracefully', () => {
+		render(VmSnapshots, {
+			props: {
+				vmId: 'vm-1',
+				snapshots: [
+					SNAPSHOT,
+					{
+						...SNAPSHOT,
+						snapshot_id: 'snap-2',
+						name: 'nightly',
+						description: ''
+					}
+				]
+			}
+		});
+
+		expect(screen.getByRole('columnheader', { name: 'Description' })).toBeTruthy();
+		const rows = screen.getAllByTestId('inventory-row');
+		expect(within(rows[0]!).getByText('before upgrade')).toBeTruthy();
+		expect(within(rows[1]!).getByLabelText('No description').textContent).toBe('—');
+	});
+});
 
 describe('VmSnapshots delete synchronous contract', () => {
 	beforeEach(() => {
@@ -243,13 +272,57 @@ describe('VmSnapshots mutation success refresh hooks', () => {
 
 		await waitFor(() =>
 			expect(createSnapshot).toHaveBeenCalledWith(
-				{ vm_id: 'vm-1', name: 'pre-upgrade' },
+				{ vm_id: 'vm-1', name: 'pre-upgrade', description: '' },
 				'test-token'
 			)
 		);
 		await waitFor(() => expect(onRefreshSnapshots).toHaveBeenCalledTimes(1));
 		expect(liveState.invalidateAndRefresh).toHaveBeenCalledTimes(1);
 		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	});
+
+	it('sends the trimmed description and never a client-controlled includes_memory flag', async () => {
+		vi.mocked(createSnapshot).mockResolvedValue({
+			accepted: true,
+			task_id: 'task-create-1',
+			snapshot_id: 'snap-2',
+			vm_id: 'vm-1',
+			summary: "Snapshot 'pre-upgrade' creation accepted for VM vm-1",
+			next_refresh_path: '/v1/tasks/task-create-1'
+		});
+		const onRefreshSnapshots = vi.fn().mockResolvedValue(undefined);
+		render(VmSnapshots, {
+			props: { vmId: 'vm-1', snapshots: [SNAPSHOT], onRefreshSnapshots }
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: /Create Snapshot/ }));
+		const dialog = await screen.findByRole('dialog', { name: 'Create Snapshot' });
+		expect(within(dialog).queryByRole('checkbox')).toBeNull();
+		expect(within(dialog).queryByText(/include memory state/i)).toBeNull();
+		expect(
+			within(dialog).getByText(
+				'VM snapshots include guest memory and device state; there is no memory-less snapshot option.'
+			)
+		).toBeTruthy();
+		await fireEvent.input(within(dialog).getByLabelText('Name'), {
+			target: { value: '  pre-upgrade  ' }
+		});
+		await fireEvent.input(within(dialog).getByLabelText('Description'), {
+			target: { value: '  before upgrade checkpoint  ' }
+		});
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Create Snapshot' }));
+
+		await waitFor(() => expect(createSnapshot).toHaveBeenCalledTimes(1));
+		const [request, token] = vi.mocked(createSnapshot).mock.calls[0]!;
+		expect(token).toBe('test-token');
+		expect(request).toEqual({
+			vm_id: 'vm-1',
+			name: 'pre-upgrade',
+			description: 'before upgrade checkpoint'
+		});
+		expect(Object.keys(request).sort()).toEqual(['description', 'name', 'vm_id']);
+		expect('includes_memory' in request).toBe(false);
+		await waitFor(() => expect(onRefreshSnapshots).toHaveBeenCalledTimes(1));
 	});
 
 	it('keeps the create dialog open and skips onCreated when refresh fails', async () => {

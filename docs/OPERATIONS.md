@@ -313,13 +313,15 @@ both send the VM mutate action `restart`.
   legacy-only.
 - `chvctl vm snapshot list <vm_id>` — list snapshots via `POST
   /v1/vms/snapshots` (`{"vm_id": ...}`). Table columns: `snapshot_id`, `name`,
-  `status`, `size_bytes`, `includes_memory`, `created_at`.
+  `description`, `status`, `size_bytes`, `includes_memory`, `created_at`.
 - `chvctl vm snapshot create <vm_id> --name <name> [--description <text>]
-  [--includes-memory] [--wait [--timeout <seconds>]]` — create a snapshot via
-  `POST /v1/vms/snapshots/create`. The response carries `task_id` and
-  `snapshot_id`; a running-VM advisory `warning` (when memory is not included)
-  is printed to status output (stderr for json/yaml). Without `--wait`, the
-  accept line names the task id and does not claim the snapshot exists yet.
+  [--wait [--timeout <seconds>]]` — create a snapshot via
+  `POST /v1/vms/snapshots/create`. There is no client `includes_memory` option:
+  the BFF derives `includes_memory` from the VM's observed power state
+  (including paused live VMs) and returns no running-VM memory-exclusion
+  warning. The response carries `task_id` and `snapshot_id`; status lines go to
+  stderr for json/yaml. Without `--wait`, the accept line names the task id and
+  does not claim the snapshot exists yet.
 - `chvctl vm snapshot restore <snapshot_id> [--expected-generation <n>]
   [--wait [--timeout <seconds>]]` — restore via `POST
   /v1/vms/snapshots/restore` (`{"snapshot_id": ...}` plus

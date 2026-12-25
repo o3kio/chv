@@ -477,6 +477,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/design/row-16-volume-resize.md`, and `docs/OPERATIONS.md`.
 
 ### Fixed
+- **Snapshot descriptions and truthful memory metadata (Refs #1245).** The
+  snapshot create dialog now sends descriptions, and the WebUI plus
+  `chvctl vm snapshot list` display them. Removed the misleading "Include
+  memory state" UI toggle and `chvctl --includes-memory` flag. The BFF now
+  derives `includes_memory` from observed VM state (including paused/live VMs)
+  and no longer emits the running-VM memory-exclusion warning.
 - **Core-managed VM status truthfulness (#799).** Added the additive
   `VmStateReport.observed_power_state` field and nullable
   `vm_observed_state.observed_power_state` column. Core-managed agents now

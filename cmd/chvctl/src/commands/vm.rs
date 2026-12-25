@@ -367,9 +367,6 @@ pub enum VmSnapshotCommands {
         /// Optional snapshot description
         #[arg(long)]
         description: Option<String>,
-        /// Include memory in the snapshot (advisor: running VM snapshots)
-        #[arg(long)]
-        includes_memory: bool,
         /// Wait for the snapshot creation task to reach a terminal status
         #[arg(long)]
         wait: bool,
@@ -1379,6 +1376,7 @@ async fn execute_snapshot(
                 &[
                     "snapshot_id",
                     "name",
+                    "description",
                     "status",
                     "size_bytes",
                     "includes_memory",
@@ -1391,7 +1389,6 @@ async fn execute_snapshot(
             vm_id,
             name,
             description,
-            includes_memory,
             wait,
             timeout,
         } => {
@@ -1403,7 +1400,6 @@ async fn execute_snapshot(
             let mut body = json!({
                 "vm_id": vm_id,
                 "name": name,
-                "includes_memory": includes_memory,
             });
             if let Some(description) = description {
                 body["description"] = json!(description);
