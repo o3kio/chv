@@ -10,11 +10,12 @@ Worktree/branch for this plan:
 `/tmp/opencode/chv-next-plan` on
 `docs/2026-12-25-ch-v53-next-phase-plan`.
 
-**In-flight coordination:** open PRs `#1264` (coredump docs) and `#1265`
-(snapshot dialog/CLI/BFF) are unrelated and do not touch migration tuning or
-disk serial identity. Local unmerged P7-6 branches still reserve Core migration
-`0019` and CP migration `0109`; this phase adds **no migration and no schema
-change**. Do not create or edit Core/CP migration files in either lane.
+**In-flight coordination:** local unmerged P7-6 branches allocate CP migration
+`0109`; Core migration `0019` remains the next slot only if P7-6 actually
+allocates it. This phase adds **no migration and no schema change**. Do not
+create or edit Core/CP migration files in either lane. (The previously open
+`#1264`/`#1265` are unrelated to migration tuning or disk serial identity and
+merged before implementation branches were opened.)
 
 This document is a plan only. It changes no product code, proto, migration,
 release asset, qualification claim, or runtime state.
@@ -23,7 +24,7 @@ release asset, qualification claim, or runtime state.
 
 | Lane | Issue | Scope | Branch | Worktree | PR base |
 |---|---|---|---|---|---|
-| L1 | `#1247` | Explicit v53 `downtime_ms`, `timeout_s`, `timeout_strategy`, `connections` through adapter/runtime/proto/CP/BFF/CLI; CHV-owned defaults and cancel-timeout semantics | `feat/1247-migration-tuning` | `/tmp/opencode/chv-1247` | `main` (no stacking) |
+| L1 | `#1247` | Explicit v53 `downtime_ms`, `timeout_s`, `timeout_strategy`, `connections` through adapter/runtime/proto/CP (all four) and optional BFF/CLI advanced `downtime_ms`/`timeout_s`; CHV-owned defaults and observed source-resumed timeout semantics | `feat/1247-migration-tuning` | `/tmp/opencode/chv-1247` | `main` (no stacking) |
 | L2 | `#1251` | Deterministic ≤20-byte virtio-blk serial derived from durable CHV volume id, in create and live add-disk payloads, restore/migration comparison, and VM disk UI | `feat/1251-disk-serial` | `/tmp/opencode/chv-1251` | `main` (no stacking) |
 
 Both lanes can run in parallel. They are independent capabilities, but both
@@ -63,8 +64,9 @@ generated-code conflict by rebasing and **regenerating** (never hand-editing
 **Goal:** every `vm.send-migration` request carries all four CH v53 tuning
 fields with explicit CHV-owned values, validated before any HTTP call, and
 carried from the control-plane request through proto/persistence to the runtime;
-a `Cancel` timeout is a definite source-still-running outcome, not
-outcome-unknown.
+a CH worker timeout under `Cancel` is classified as source-still-running only
+after observed `MigrationSourceResumed` proof (bare HTTP/completion timeout
+stays ambiguous/fail-closed).
 
 ### 3.1 Required implementation shape
 
@@ -88,13 +90,22 @@ outcome-unknown.
      runtime always serialize all four keys alongside `destination_url` (exact
      JSON tested, including defaults and overrides).
    - Validate ranges/strategy/`unix:` restriction before connecting/sending.
-   - Use a CHV HTTP migration timeout derived safely from the requested
-     `timeout_s` (do not cut a legitimate transfer early; keep bounded transport
-     timeout semantics explicit and documented) and map a timed-out send under
-     `Cancel` into the existing migration phase machine as a definite
-     source-still-running outcome with a typed failure reason rather than
-     `OutcomeUnknown`. Preserve existing safe source-resume/cutover proofs for
-     success, explicit failures, and ambiguous outcomes.
+   - Keep the adapter HTTP send timeout bounded and **distinct** from the
+     CH worker-side `timeout_s` (Cloud Hypervisor's `vm.send-migration` returns
+     after spawning the migration worker; `timeout_s` cancels during precopy
+     and the worker resumes the source). A timed-out HTTP send or completion
+     wait is ambiguous and must not be classified as a definite
+     source-still-running outcome by itself.
+   - Derive the completion wait deadline from `timeout_s` plus bounded grace
+     (or cap `timeout_s`) and document alignment with the control plane's
+     existing `MigrationConfig.total_timeout_seconds`/phase timeouts.
+   - Classify source-still-running only from observed proof through the
+     existing VMM lifecycle/`vm.counters` probe (`MigrationSourceResumed`): a
+     CH worker timeout under `Cancel` that is followed by observed
+     source-resumed proof yields the typed migration failure; an unproven
+     timeout remains ambiguous/fail-closed. Preserve existing safe
+     source-resume/cutover proofs for success, explicit failures, and ambiguous
+     outcomes.
 3. **Proto/CP/Core carry-through.**
    - Add additive proto fields (e.g. an optional migration-tuning message or
      validated scalar fields) to the migration request; old peers/legacy
@@ -147,8 +158,10 @@ outcome-unknown.
   `timeout_s`, `timeout_strategy`, `connections`; all four always present.
 - Out-of-range/invalid strategy and `connections > 1` with `unix:` refused
   before any HTTP request.
-- Timeout with `Cancel` (injected/mock CH) leaves source VM Running and yields
-  operation failure with typed reason, not `OutcomeUnknown`.
+- CH worker timeout under `Cancel` followed by observed source-resumed proof
+  (injected/mock CH VMM lifecycle/`vm.counters`) leaves source VM Running and
+  yields operation failure with typed reason, not `OutcomeUnknown`; a bare
+  HTTP/completion timeout without proof remains ambiguous/fail-closed.
 - Proto encode/decode/additive-default tests and CP admission validation tests.
 - Replay/retry preserves options; legacy request shapes default to CHV values.
 - BFF/CLI validation/default tests; contract doc updated.
@@ -198,8 +211,12 @@ VM hardware/disks UI.
      existing shape, or give it a fixed documented non-colliding marker; do not
      derive it from a volume id).
    - Persist `serial` in `vm-config.json` so VMM respawn keeps the same guest
-     identity. Do not claim legacy-on-disk values change without a cold boot;
-     document that existing VMs get the serial on the next cold boot/apply.
+     identity. Do not claim stop/start, respawn, or cold boot backfills
+     pre-serial persisted configs: `respawn_vmm` replays `vm-config.json`
+     verbatim. Document that pre-serial configs require VM recreation/rebuild
+     through the create path or explicit config regeneration with derived
+     serials before serial-aware attach/migration; serial-aware operations
+     fail closed on pre-serial configs.
 3. **Live add-disk / online attach.**
    - Add serial support to `AddDiskParams` and `add_disk_body`; pass the durable
      volume id through legacy `AddDisk` (additive field or existing contract
@@ -209,14 +226,15 @@ VM hardware/disks UI.
    - Ensure hot-added disk persistence (`persist_hot_added_disk`) includes the
      serial so VMM respawn/restore preserves identity.
 4. **Restore/migration config comparison.**
-   - Update `restore_marker.rs` disk normalization/comparison to accept and
-     compare `serial` with the CH v53 20-byte limit; mismatches are definition
-     mismatches, not silently ignored. Keep pre-serial persisted configs
-     backward compatible where the same legacy definition lacks it, and
-     document the cold-boot upgrade behavior. Add tests for matching,
-     mismatched, oversized, and legacy-absent serials.
+   - `restore_marker.rs` already normalizes and strictly compares disk `serial`
+     with the 20-byte limit, including 20/21-byte tests. Strengthen it rather
+     than re-adding that surface: reject empty/non-ASCII/control-byte serials,
+     ensure mismatch handling is typed/fail-closed, and add legacy-absent
+     compatibility tests where appropriate.
    - Check migration target config/definition carries the same serial as source
-     for the same volume; fail closed on mismatch.
+     for the same volume; fail closed on mismatch, and ensure a pre-serial
+     source config is refused with truthful recreation/config-regeneration
+     remediation rather than a false cold-boot claim.
 5. **BFF/UI.**
    - Include the derived serial in the VM detail attached-volume payload
      (derive server-side from the authoritative volume id; do not trust browser
@@ -228,16 +246,24 @@ VM hardware/disks UI.
 
 ### 4.2 Expected owned files
 
-- `crates/chv-hypervisor-api/src/lib.rs` (shared serial helper + `VmDiskConfig`/
-  `AddDiskParams` serial fields)
+- `crates/chv-hypervisor-api/src/lib.rs` and `boot_image.rs` (shared serial
+  helper + `VmDiskConfig`/`AddDiskParams` serial fields and compile-required
+  construction/tests)
 - `crates/chv-agent-runtime-ch/src/process.rs` (create payload, add-disk body,
-  persistence, payload tests)
+  persistence, live replay/observation, payload tests)
 - `crates/chv-agent-runtime-ch/src/core_runtime.rs` (Core create/online attach
   disk construction and migration destination config)
-- `crates/chv-agent-core/src/agent_server.rs` (legacy runtime disk construction
-  and AddDisk request serial/volume id plumbing)
-- `crates/chv-agent-runtime-ch/src/restore_marker.rs` (disk serial normalize/
-  compare)
+- `crates/chv-agent-core/src/agent_server.rs` and
+  `crates/chv-agent-core/src/reconcile.rs` (legacy/Core-managed disk
+  construction, reconcile path, AddDisk request serial/volume id plumbing)
+- `crates/chv-agent-runtime-ch/src/restore_marker.rs` (disk serial strengthen
+  normalize/compare tests)
+- `crates/chv-errors/src/lib.rs` and `crates/cellhv-core-executor/src/lib.rs`
+  only if a typed live serial-mismatch refusal needs new error code/mapping
+- Compile-required fixture updates if shared struct literals change (for
+  example `cmd/chv-agent/src/monitoring.rs`,
+  `cmd/chv-monitor-agent/tests/g3/g4/g4b/g5_real_vm.rs`, other in-tree
+  fixture literals)
 - `proto/controlplane/control-plane-node.proto` only if an additive volume id
   carrier is required for live AddDisk (coordinate with L1 proto hunks)
 - `crates/chv-webui-bff/src/handlers/vms.rs` (attach serial to attached-volume
@@ -281,9 +307,10 @@ VM hardware/disks UI.
   Mitigation: durable volume-id derivation, collision-resistant documented
   encoding, exact payload/restore tests, no attachment-id instability, and
   explicit upgrade/cold-boot documentation.
-- Non-claims: no claim that pre-existing running guests gain by-id links before
-  cold boot; no filesystem/guest-side udev configuration; no new disk detach/
-  attach API; guest proof only as recorded in PR evidence.
+- Non-claims: no claim that pre-existing guests/configs gain by-id links
+  without recreation/rebuild or explicit config regeneration; no
+  filesystem/guest-side udev configuration; no new disk detach/attach API;
+  guest proof only as recorded in PR evidence.
 - Rollback: revert the lane; `vm-config.json` containing serial is additive and
   older code either ignores/retains it, with restore compatibility tested; no
   schema migration is involved.
@@ -297,8 +324,9 @@ VM hardware/disks UI.
   smuggling a new side effect behind Core authority.
 - **`#1250` SMBIOS identity:** deferred. Persisting an assigned UUID/identity
   across create/restore/migration likely needs durable CP/Core desired-state
-  storage while local unmerged P7-6 branches reserve Core `0019`/CP `0109`;
-  coordinate the migration slot and boot-model design first.
+  storage while local unmerged P7-6 branches allocate CP `0109` (Core `0019`
+  remains next only if P7-6 actually allocates it); coordinate the migration
+  slot and boot-model design first.
 - **`#1253` direct_kernel:** deferred. It is a cross-cutting artifact-set,
   image-import, cmdline validation, restore/migration digest, and BFF/CLI design
   slice; needs its own bounded plan.
