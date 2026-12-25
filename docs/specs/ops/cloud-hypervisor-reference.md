@@ -116,7 +116,7 @@ Available as soon as cloud-hypervisor starts, on the Unix socket from `--api-soc
 | Pause VM | `/vm.pause` | N/A | N/A | VM booted |
 | Resume VM | `/vm.resume` | N/A | N/A | VM paused |
 | Snapshot VM | `/vm.snapshot` | `VmSnapshotConfig` | N/A | **VM paused** |
-| Coredump VM | `/vm.coredump` | `VmCoredumpData` | N/A | **VM paused** (x86_64 + guest_debug only) |
+| Coredump VM | `/vm.coredump` | `VmCoredumpData` | N/A | **Not supported by the pinned v53.0 build** — upstream requires x86_64, a paused VM, and a VMM built with `guest_debug`, which the pinned binary lacks (see note 8); intentionally not exposed via BFF/CLI/UI, and the legacy agent handler fails closed in core-managed mode |
 | Restore VM | `/vm.restore` | `RestoreConfig` | N/A | Created but not booted |
 | Resize VM | `/vm.resize` | `VmResize` | N/A | VM booted |
 | Resize disk (available in the pinned v53.0 — added upstream v50.0, #7476; sent by the legacy `resize_disk` / attached-volume `resize_volume` paths — core-managed B3 step 1 offline attached resize grows storage without hot-plugging and never calls this endpoint; ADR-053 O2a implements a Core online path behind a default-false internal gate that calls this via `adapter.resize_disk` only after durable storage growth and authority recheck, where the agent does not advertise `online-volume-resize` and CP/BFF require the owning node's exact durable capability report (additive CP migration `0107_node_feature_capabilities.sql`), no UI/CLI, and no live-KVM qualification; default online resize remains refused; this endpoint is unit-tested against a fake VMM rather than live-KVM-qualified; `VmResizeDisk` body is `{"id":"<disk_id>","desired_size":<bytes>}` per the pinned v53.0 OpenAPI) | `/vm.resize-disk` | `VmResizeDisk` | N/A | VM created |
@@ -227,4 +227,14 @@ The CHV agent uses direct HTTP requests; operators can use `ch-remote` for manua
 5. `--api-socket` creates the Unix socket used by ch-remote and the CHV agent.
 6. **Snapshots require the VM to be paused first** (`/vm.pause` then `/vm.snapshot`).
 7. **Restore requires the VM to be in Created-but-not-booted state** (`/vm.restore`).
-8. VM coredump is x86_64-only and requires the `guest_debug` feature.
+8. **VM coredump is not supported by the pinned v53.0 binary.** Upstream
+   `/vm.coredump` requires x86_64, a paused VM, and a VMM built with the
+   `guest_debug` feature. Verified on 2026-12-25 against
+   `/usr/local/bin/cloud-hypervisor` (v53.0, sha256
+   `448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc`):
+   a temporary `--api-socket` VMM started with no VM booted answered
+   `/api/v1/vmm.ping` with `"features":["io_uring","kvm","mshv"]` — no
+   `guest_debug`. CHV therefore treats `vm.coredump` / `CoredumpVm` as
+   unsupported: it is intentionally not exposed via BFF, CLI, or UI, and the
+   legacy `coredump_vm` agent handler fails closed (`unimplemented`) in
+   core-managed mode.
