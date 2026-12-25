@@ -136,6 +136,95 @@ path and export identity for every volume; destination capacity; network
 identity and tap pre-creation feasibility; **unconditional** migration-network
 isolation (D-CL7); and the absence of another in-flight migration for the VM.
 
+### 3.4 Cloud Hypervisor v53 migration send tuning (#1247)
+
+CHV sends **explicit** migration tuning on every `vm.send-migration` call.
+The defaults below are CHV-owned policy pinned to Cloud Hypervisor v53
+semantics, not implicit upstream defaults: every request body MUST serialize
+all four tuning keys alongside `destination_url`, including defaults and in a
+stable order.
+
+| Field | CHV default | Valid values | Semantics |
+|---|---|---|---|
+| `downtime_ms` | `300` | integer `>= 1` | Maximum downtime target, milliseconds. |
+| `timeout_s` | `3600` | integer `>= 1` | Worker-side migration timeout, seconds. |
+| `timeout_strategy` | `Cancel` | `Cancel` or `Ignore` | `Cancel` cancels the transfer on timeout and leaves the source authoritative/running; `Ignore` continues. |
+| `connections` | `1` | integer `1..=128` | Parallel migration TCP connections. `> 1` MUST be refused for `unix:` destination URLs before any connect or HTTP call. |
+
+Default request body:
+
+```json
+{"destination_url":"tcp:10.0.0.2:49152","downtime_ms":300,"timeout_s":3600,"timeout_strategy":"Cancel","connections":1}
+```
+
+Wire and validation rules:
+
+1. The gRPC carrier adds optional fields to `MigrationConfig`:
+   `downtime_ms = 10`, `timeout_s = 11`, `timeout_strategy = 12`
+   (`MIGRATION_TIMEOUT_STRATEGY_UNSPECIFIED = 0`, `CANCEL = 1`, `IGNORE = 2`),
+   and `connections = 13`. They are additive: absent fields, legacy requests,
+   and old peers select the CHV-owned defaults above. An explicit zero,
+   out-of-range value, or unknown strategy value fails closed.
+2. The BFF `MutateVmRequest` adds optional `downtime_ms = 6` and
+   `timeout_s = 7`; `chvctl vm migrate` and `chvctl migrate start` expose
+   `--downtime-ms` and `--timeout-s`. Omitting them preserves the pre-#1247
+   request shape and default behavior. BFF and CP remain the
+   validation/authorization/audit authorities.
+3. The CP validates tuning at admission **before journaling** and freezes the
+   resolved options in the durable request/correlation carrier used for
+   dispatch and replay, with no DB migration. For the legacy E09 path the
+   frozen values ride `operations.correlation_id` as stable optional
+   `:downtime_ms=...:timeout_s=...:timeout_strategy=...:connections=...`
+   tokens only when non-default (default correlation strings stay
+   byte-identical; absent legacy keys select the CHV defaults, while
+   present-but-malformed, out-of-range, or unknown-strategy tuning tokens fail
+   closed with a typed error instead of silently changing policy); the Core
+   P7-5 path carries them in the durable `MigrateVm` command JSON and
+   correlation carrier. Replay uses the frozen values; reusing the same
+   operation id with changed tuning is `CONFLICT`.
+4. **Transport timeout vs worker timeout.** Cloud Hypervisor v53
+   `vm.send-migration` returns after spawning the asynchronous migration
+   worker. The adapter's HTTP send timeout is a fixed bounded transport guard
+   (currently 2 h) and is **distinct** from the worker-side `timeout_s`. A
+   timed-out HTTP send or lost reply is ambiguous: the request may have
+   reached the VMM and the worker may still be running, so it MUST NOT by
+   itself be classified as definite source-still-running.
+5. **Completion wait.** The adapter waits for the worker's terminal state
+   using a deadline derived from `timeout_s` plus bounded grace (currently
+   `min(timeout_s, 7 days) + 60 s`), replacing the former fixed 2 h completion
+   wait. The CP's `MigrationConfig.total_timeout_seconds` and phase timeouts
+   remain the outer migration deadline. If the completion deadline expires
+   without observed proof, the outcome is ambiguous/fail-closed
+   (`MIGRATION_CUTOVER_UNKNOWN` / `NeedsAttention`), never a definite
+   source-resumed classification.
+6. **Cancel timeout proof.** A Cloud Hypervisor worker timeout under `Cancel`
+   yields the typed migration failure `MIGRATION_TIMEOUT_CANCELED`
+   (`ChvError::MigrationTimeoutCanceled`) only when both of these are present:
+   (a) observed source-resumed proof through the existing VMM
+   lifecycle/`vm.counters` probe showing the source resumed and the VMM still
+   alive (`vm.counters` HTTP 200), and (b) Cloud Hypervisor v53's explicit
+   worker-timeout diagnostic for the exact requested `timeout_s`
+   (`Precopy: Timeout reached: {timeout_s}s: migration didn't converge in time`)
+   appended to `cloud-hypervisor.stderr.log` after the pre-send byte watermark
+   captured before issuing `vm.send-migration`. The adapter bounds this check
+   to a 64 KiB tail starting at `max(watermark, len - 64 KiB)`. Elapsed client
+   time alone never proves the worker timeout fired because Cloud Hypervisor
+   starts the worker timeout clock later (in `MemoryMigrationContext::new()`
+   after destination setup). If the log is missing, unreadable, shorter than
+   the watermark, or the exact diagnostic is absent (including a non-timeout
+   failure after the client deadline, a stale line before the watermark, or a
+   diagnostic for a different `timeout_s`), the adapter conservatively returns
+   the existing typed `ChvError::MigrationSourceResumed` (still definite
+   source-still-running, never timeout-canceled); this is also the fallback
+   for adopted VMs without a usable runtime log. When the typed
+   timeout-canceled failure is emitted, the source VM remains `Running`, the
+   migration record clears its intent with reason `timeout_canceled` and
+   clears the source start fence, and the operation terminates as `Failed`
+   with the typed `MIGRATION_TIMEOUT_CANCELED` reason — not
+   `OutcomeUnknown`/`NeedsAttention`. Source-still-running is asserted only
+   from observed proof; an unproven timeout remains ambiguous/fail-closed and
+   never auto-resumes the source.
+
 ## 4. Data model and invariants
 
 1. Migration mode is durable on the migration row. A row without a mode is a
@@ -176,6 +265,14 @@ isolation (D-CL7); and the absence of another in-flight migration for the VM.
 9. Placement is committed atomically with the terminal `Completed` transition.
 10. The source volume and its backing file are **not** deleted after migration.
     Cleanup is an operator action.
+11. Migration send tuning is resolved and frozen at admission (§3.4);
+    present-but-malformed or out-of-range persisted tuning fails closed rather
+    than defaulting. A timeout under Cloud Hypervisor's `Cancel` strategy is
+    classified as a definite source-still-running failure only from observed
+    source-resumed proof, and `MIGRATION_TIMEOUT_CANCELED` additionally
+    requires the explicit CH v53 worker-timeout diagnostic for the exact
+    `timeout_s` appended to the VMM stderr log after the pre-send watermark.
+    An unproven HTTP or completion timeout stays ambiguous and fail-closed.
 
 ## 5. Error codes and mapping
 
@@ -211,7 +308,8 @@ isolation (D-CL7); and the absence of another in-flight migration for the VM.
 | `MIGRATION_SOURCE_UNREACHABLE` | Source agent dial fails | `BackendUnavailable` | Bounded |
 | `MIGRATION_DEST_UNREACHABLE` | Destination agent dial fails | `BackendUnavailable` | Bounded |
 | `MIGRATION_ACTIVATION_FAILED` | `E+1` was not activated within 60 s of cutover | `Internal` | No; `NeedsAttention`, no rollback |
-| `MIGRATION_CUTOVER_UNKNOWN` | Cutover outcome ambiguous | `Conflict` (in-doubt) | No until inspected |
+| `MIGRATION_CUTOVER_UNKNOWN` | Cutover/send/completion outcome ambiguous (including an unproven timeout) | `Conflict` (in-doubt) | No until inspected |
+| `MIGRATION_TIMEOUT_CANCELED` | Worker timeout under `Cancel` with observed source-resumed proof and the explicit CH v53 worker-timeout diagnostic for the exact `timeout_s` appended to the stderr log after the pre-send watermark | `MigrationTimeoutCanceled` (operation `Failed`; source remains `Running`) | No; inspect/retry explicitly |
 | `MIGRATION_DID_NOT_CONVERGE` | Pre-copy exceeded `max_precopy_rounds`/`max_precopy_seconds` and forcing stop-and-copy was not permitted | `DeadlineExceeded` | No; operator may retry with a higher cap |
 
 Rules: a preflight refusal maps to `FAILED_PRECONDITION` (HTTP 409) and is
@@ -219,15 +317,21 @@ never retried by the reaper. The implementation carries every §5.1 refusal as
 `ChvError::Precondition { code, reason }`, so the contract code survives into
 the HTTP/gRPC surface, the operation row, and the retry policy without
 string-matching the message. `MIGRATION_CUTOVER_UNKNOWN` MUST NOT be mapped to
-success or to `BackendUnavailable`.
+success or to `BackendUnavailable`. A timeout alone MUST NOT be mapped to
+`MIGRATION_TIMEOUT_CANCELED` or `MIGRATION_SOURCE_RESUMED`; only observed
+source-resumed proof permits the typed source-still-running failure, and
+`MIGRATION_TIMEOUT_CANCELED` additionally requires the explicit CH v53
+worker-timeout diagnostic for the exact `timeout_s` appended to the stderr log
+after the pre-send watermark.
 
 ## 6. Idempotency and retries
 
 1. `operation_id` keys the migration row and the agent-side detached task, as
    with the existing pause-first path. Replaying the same `operation_id`
    returns the same `migration_id`.
-2. Reusing an `operation_id` with a different source/destination/mode is
-   `CONFLICT`.
+2. Reusing an `operation_id` with a different source/destination/mode or
+   different resolved migration tuning is `CONFLICT`; replay uses the frozen
+   tuning values rather than silently changing policy.
 3. Preflight is free of side effects and MAY be retried freely.
 4. The migration itself MUST NOT be retried automatically. A failed
    migration requires operator review; the reaper terminalises stale rows and
@@ -240,6 +344,9 @@ success or to `BackendUnavailable`.
    `operation_id`.
 6. Agent-side cancellation follows the existing `CancelMigration` RPC;
    `not_tracked` counts as success.
+7. Legacy requests and old peers without tuning fields default to the
+   CHV-owned values in §3.4 at admission; the resolved values are then frozen
+   for retries/replay through the existing durable carrier.
 
 ## 7. Compatibility and versioning
 
@@ -255,6 +362,13 @@ success or to `BackendUnavailable`.
    pause-first path and is not redefined.
 5. Migration rows created by a newer CP with an unknown `mode` are refused on
    downgrade, not reinterpreted.
+6. The §3.4 tuning fields are additive proto/BFF fields. Absent fields,
+   legacy callers, and old peers continue to default to CHV-owned v53 values;
+   explicit zero/out-of-range values and unknown strategy values fail closed.
+7. Non-default tuning is carried in existing durable fields
+   (`operations.correlation_id` on the legacy path, the `MigrateVm` command
+   JSON plus correlation on the Core path) so no schema/DB migration is
+   required and replay does not drift from the admitted policy.
 
 ## 8. Security
 

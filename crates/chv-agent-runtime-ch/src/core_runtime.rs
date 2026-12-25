@@ -926,6 +926,7 @@ impl CloudHypervisorCoreRuntime {
                 Self::migration_failure_for_code(&code).unwrap_or(RuntimeFailure::Conflict)
             }
             ChvError::MigrationSourceResumed { .. } => RuntimeFailure::MigrationSourceResumed,
+            ChvError::MigrationTimeoutCanceled { .. } => RuntimeFailure::MigrationTimeoutCanceled,
             ChvError::SnapshotInUse { .. } => RuntimeFailure::SnapshotInUse,
             ChvError::VolumeInUse { .. } => RuntimeFailure::VolumeInUse,
             ChvError::CloneCapacity { .. } | ChvError::ResourceExhausted { .. } => {
@@ -985,6 +986,7 @@ impl CloudHypervisorCoreRuntime {
             "MIGRATION_CUTOVER_UNKNOWN" => Some(RuntimeFailure::MigrationCutoverUnknown),
             "MIGRATION_ACTIVATION_FAILED" => Some(RuntimeFailure::MigrationActivationFailed),
             "MIGRATION_SOURCE_RESUMED" => Some(RuntimeFailure::MigrationSourceResumed),
+            "MIGRATION_TIMEOUT_CANCELED" => Some(RuntimeFailure::MigrationTimeoutCanceled),
             "MIGRATION_DISK_SPEC_UNRESOLVED" => Some(RuntimeFailure::MigrationDiskSpecUnresolved),
             "MIGRATION_UNSUPPORTED_NAT" => Some(RuntimeFailure::MigrationUnsupportedNat),
             "MIGRATION_CPU_INCOMPATIBLE" => Some(RuntimeFailure::MigrationCpuIncompatible),
@@ -6799,6 +6801,7 @@ struct CoreMigrationRequest {
     receiver_url: String,
     record: MigrationRecord,
     destination_vm_definition: Option<VmDefinition>,
+    send_options: chv_common::migration_tuning::MigrationSendOptions,
 }
 
 /// Failure while loading destination staging provenance: either the authority
@@ -6868,6 +6871,9 @@ impl CloudHypervisorCoreRuntime {
                 .map_or("MIGRATION_PRECONDITION_FAILED", |failure| failure.code()),
             ChvError::MigrationSourceResumed { .. } => {
                 RuntimeFailure::MigrationSourceResumed.code()
+            }
+            ChvError::MigrationTimeoutCanceled { .. } => {
+                RuntimeFailure::MigrationTimeoutCanceled.code()
             }
             ChvError::Timeout { .. } | ChvError::OutcomeUnknown { .. } => {
                 RuntimeFailure::MigrationPreconditionFailed.code()
@@ -7429,6 +7435,10 @@ impl CloudHypervisorCoreRuntime {
             handoff_epoch,
             receiver_url,
             destination_vm_definition,
+            downtime_ms,
+            timeout_s,
+            timeout_strategy,
+            connections,
         } = Self::request_command(&operation.request)?
         else {
             return Err(RuntimeFailure::InvalidRequest);
@@ -7461,6 +7471,34 @@ impl CloudHypervisorCoreRuntime {
             return Err(RuntimeFailure::InvalidRequest);
         }
         Self::validate_migration_receiver_url_strict(&receiver_url)?;
+        let send_options = chv_common::migration_tuning::MigrationSendOptions::resolve_optional(
+            downtime_ms,
+            timeout_s,
+            timeout_strategy,
+            connections,
+        )
+        .map_err(|error| {
+            warn!(
+                vm_id = vm_id.as_str(),
+                operation_id = operation.operation.id.as_str(),
+                migration_id = migration_id.as_str(),
+                error = %error,
+                "refusing migration operation with invalid persisted send-tuning options"
+            );
+            RuntimeFailure::InvalidRequest
+        })?;
+        send_options
+            .validate_for_destination_url(&receiver_url)
+            .map_err(|error| {
+                warn!(
+                    vm_id = vm_id.as_str(),
+                    operation_id = operation.operation.id.as_str(),
+                    migration_id = migration_id.as_str(),
+                    error = %error,
+                    "refusing migration operation with unsupported destination/tuning combination"
+                );
+                RuntimeFailure::InvalidRequest
+            })?;
         let authority = self.require_migration_authority()?;
         let record = match authority
             .migration_record_by_operation(operation.operation.id.clone())
@@ -7558,6 +7596,7 @@ impl CloudHypervisorCoreRuntime {
                 receiver_url,
                 record,
                 destination_vm_definition,
+                send_options,
             },
         ))
     }
@@ -8571,11 +8610,12 @@ impl CloudHypervisorCoreRuntime {
     }
 
     fn source_requested_failure(record: &MigrationRecord) -> RuntimeFailure {
-        if record.role == MigrationRole::Source
-            && record.send_invoked_at.is_some()
-            && record.intent_clear_reason.as_deref() == Some("source_resumed")
-        {
-            return RuntimeFailure::MigrationSourceResumed;
+        if record.role == MigrationRole::Source && record.send_invoked_at.is_some() {
+            match record.intent_clear_reason.as_deref() {
+                Some("source_resumed") => return RuntimeFailure::MigrationSourceResumed,
+                Some("timeout_canceled") => return RuntimeFailure::MigrationTimeoutCanceled,
+                _ => {}
+            }
         }
         let mapped = record
             .refusal_code
@@ -8648,6 +8688,7 @@ impl CloudHypervisorCoreRuntime {
             receiver_url,
             record,
             destination_vm_definition: _,
+            send_options,
         } = request;
         let operation_id = operation.operation.id.clone();
         if record.terminal_at.is_some() {
@@ -9101,7 +9142,12 @@ impl CloudHypervisorCoreRuntime {
         let send_op_id = op_id.to_string();
         let send_result = match tokio::spawn(async move {
             send_adapter
-                .send_migration(&send_vm_id, &send_receiver_url, Some(&send_op_id))
+                .send_migration(
+                    &send_vm_id,
+                    &send_receiver_url,
+                    &send_options,
+                    Some(&send_op_id),
+                )
                 .await
         })
         .await
@@ -9276,6 +9322,78 @@ impl CloudHypervisorCoreRuntime {
                 self.persist_observed_power_state(vm_id.as_str(), ObservedPowerState::Running)
                     .await;
                 Err(RuntimeFailure::MigrationSourceResumed)
+            }
+            Err(ChvError::MigrationTimeoutCanceled { .. }) => {
+                // Issue #1247: a timeout under CHV's `Cancel` strategy is a
+                // definite source-still-running outcome. Cloud Hypervisor
+                // stopped the transfer and resumed the source; consume pending
+                // cancellation and persist the distinct durable proof exactly
+                // like the source-resumed proof before returning the typed
+                // terminal failure (never OutcomeUnknown/NeedsAttention).
+                self.run_migration_completed_cancellation_gate().await;
+                if let Err(error) = self
+                    .consume_pending_cancellation_authority(
+                        &authority,
+                        &operation_id,
+                        MigrationCancellationOutcome::NeedsAttention,
+                    )
+                    .await
+                {
+                    let (kind, detail) = Self::migration_authority_error_class(&error);
+                    warn!(
+                        migration_id = migration_id.as_str(),
+                        operation_id = op_id,
+                        kind,
+                        detail = %detail,
+                        "typed timeout-canceled source proof received but pending cancellation consumption failed; keeping the source fence closed"
+                    );
+                    let failure = RuntimeFailure::Ambiguous;
+                    return Err(self
+                        .park_migration_needs_attention(
+                            &authority,
+                            &migration_id,
+                            MigrationRole::Source,
+                            &operation_id,
+                            failure.code(),
+                            format!(
+                                "typed timeout-canceled source proof received but pending cancellation consumption failed ({kind}): {detail}; source fence remains closed and operator inspection is required"
+                            ),
+                            failure,
+                            false,
+                        )
+                        .await);
+                }
+                if let Err(error) = authority
+                    .record_migration_timeout_canceled(migration_id.clone(), operation_id.clone())
+                    .await
+                {
+                    let (kind, detail) = Self::migration_authority_error_class(&error);
+                    warn!(
+                        migration_id = migration_id.as_str(),
+                        operation_id = op_id,
+                        kind,
+                        detail = %detail,
+                        "typed timeout-canceled source proof could not be persisted; keeping the fence closed"
+                    );
+                    let failure = RuntimeFailure::Ambiguous;
+                    return Err(self
+                        .park_migration_needs_attention(
+                            &authority,
+                            &migration_id,
+                            MigrationRole::Source,
+                            &operation_id,
+                            failure.code(),
+                            format!(
+                                "typed timeout-canceled source proof could not be persisted ({kind}): {detail}; keeping the source fence closed and source unresumed"
+                            ),
+                            failure,
+                            false,
+                        )
+                        .await);
+                }
+                self.persist_observed_power_state(vm_id.as_str(), ObservedPowerState::Running)
+                    .await;
+                Err(RuntimeFailure::MigrationTimeoutCanceled)
             }
             Err(error) => {
                 let failure = RuntimeFailure::MigrationCutoverUnknown;
@@ -9456,6 +9574,7 @@ impl CloudHypervisorCoreRuntime {
             receiver_url,
             record,
             destination_vm_definition,
+            send_options: _,
         } = request;
         let operation_id = operation.operation.id.clone();
         if record.terminal_at.is_some() {
@@ -11499,6 +11618,10 @@ mod tests {
             (
                 "MIGRATION_SOURCE_RESUMED",
                 RuntimeFailure::MigrationSourceResumed,
+            ),
+            (
+                "MIGRATION_TIMEOUT_CANCELED",
+                RuntimeFailure::MigrationTimeoutCanceled,
             ),
             (
                 "MIGRATION_DID_NOT_CONVERGE",

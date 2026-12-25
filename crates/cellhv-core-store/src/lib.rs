@@ -2333,6 +2333,55 @@ impl CoreStore {
         Ok(updated)
     }
 
+    /// Records the typed `MIGRATION_TIMEOUT_CANCELED` proof that a
+    /// `vm.send-migration` timed out under Cloud Hypervisor's `Cancel`
+    /// strategy and the hypervisor resumed the source, leaving it
+    /// authoritative. Like [`Self::record_migration_source_resumed`], only an
+    /// active transferring pre-cutover source with unresolved intent qualifies;
+    /// the distinct `intent_clear_reason` preserves the typed timeout reason on
+    /// replay without a schema change.
+    pub fn record_migration_timeout_canceled(
+        &mut self,
+        migration_id: &MigrationId,
+        operation_id: &OperationId,
+    ) -> Result<MigrationRecord> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = require_migration_record(&tx, migration_id, MigrationRole::Source)?;
+        require_migration_operation_binding(&tx, &record, operation_id, None)?;
+        if !record.active
+            || record.terminal_at.is_some()
+            || record.local_phase != MigrationPhase::Transferring
+            || record.send_invoked_at.is_none()
+            || record.cutover_observed_at.is_some()
+            || record.activation_observed_at.is_some()
+            || record.activated_at.is_some()
+            || record.intent_recorded_at.is_none()
+            || record.intent_cleared_at.is_some()
+        {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!(
+                    "{migration_id} (timeout-canceled source proof requires an active transferring pre-cutover source with unresolved intent)"
+                ),
+            });
+        }
+        let changed = tx.execute(
+            "UPDATE migration_records SET intent_cleared_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),intent_clear_reason='timeout_canceled',local_phase='rolled_back',active=0,terminal_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?1 AND role='source' AND active=1 AND terminal_at IS NULL AND local_phase='transferring' AND send_invoked_at IS NOT NULL AND cutover_observed_at IS NULL AND activation_observed_at IS NULL AND activated_at IS NULL AND intent_recorded_at IS NOT NULL AND intent_cleared_at IS NULL",
+            [migration_id.as_str()],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!("{migration_id} (timeout-canceled source transition raced)"),
+            });
+        }
+        let updated = require_migration_record(&tx, migration_id, MigrationRole::Source)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
     /// Clears a source intent only when send was provably never invoked and
     /// the record is still in an active pre-send `accepted`/`prepared` phase.
     /// Active `cleanup_pending` and `needs_attention` records must use their

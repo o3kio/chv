@@ -85,6 +85,47 @@ pub struct MigrationRecord {
     pub core_cancel_observed_at: Option<String>,
 }
 
+impl MigrationRecord {
+    /// True once any durable post-send boundary proof exists on this Core
+    /// row. `Cutover`/`Activating` and any unexpected phase are fail-closed
+    /// post-send even when a marker is somehow missing.
+    ///
+    /// This is shared by the reaper and dispatch parking so both apply the
+    /// exact same pre-send vs post-send classification.
+    pub fn core_post_send_boundary_reached(&self) -> bool {
+        !(self.send_invoked_at.is_none()
+            && self.destination_receiver_ready_at.is_none()
+            && self.cutover_at.is_none()
+            && self.destination_activation_observed_at.is_none()
+            && self.destination_promoted_at.is_none()
+            && matches!(
+                self.phase.as_str(),
+                "Pending" | "PreflightPassed" | "Prepared" | "Transferring"
+            ))
+    }
+}
+
+/// Outcome of atomically classifying and parking a Core dispatch failure.
+///
+/// Every row-bearing variant carries the fresh row observed inside the
+/// transaction so callers derive operation status/code from what was actually
+/// persisted, never from a stale pre-park snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreDispatchParkOutcome {
+    /// No migration row exists for the id.
+    Missing,
+    /// The row is not on the Core lane and was left untouched.
+    Unchanged(MigrationRecord),
+    /// The row was already terminal and was left untouched.
+    Terminal(MigrationRecord),
+    /// The non-terminal pre-send Core row is now `NeedsAttention` with
+    /// `core_cleanup_pending=1`.
+    ParkedPreSend(MigrationRecord),
+    /// The non-terminal post-send Core row is now `NeedsAttention` with
+    /// `core_cancel_state='needs_attention'` and no cleanup marker.
+    ParkedPostSend(MigrationRecord),
+}
+
 /// Result of restart recovery for persisted Core migration operations.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CoreMigrationRecoveryOutcome {
@@ -305,6 +346,43 @@ fn validate_new_core_migration(input: &NewCoreMigration<'_>) -> Result<(), Store
         }
     }
     Ok(())
+}
+
+const SELECT_MIGRATION_RECORD_SQL: &str = r#"
+    SELECT migration_id, operation_id, vm_id, source_node_id,
+           destination_node_id, phase, started_at, updated_at,
+           completed_at, error_message, cancel_requested_at,
+           reaper_resume_state, interrupted_from_phase, interrupted_at,
+           agent_cancel_pending, agent_cancel_confirmed_at,
+           agent_cancel_attempts, agent_cancel_last_error,
+           mode, cutover_at, blackout_guest_ms,
+           blackout_clock_verified, preflight_report_json,
+           intent_recorded_at, send_invoked_at,
+           migration_lane,
+           source_expected_vm_version, destination_expected_vm_version,
+           core_placement_generation, core_handoff_epoch,
+           source_core_operation_id, destination_core_operation_id,
+           cancel_source_core_operation_id,
+           cancel_destination_core_operation_id,
+           source_observed_at_ms, destination_observed_at_ms,
+           destination_receiver_ready_at,
+           destination_activation_observed_at,
+           destination_promoted_at,
+           core_cleanup_pending, core_cleanup_error,
+           core_cancel_state, core_cancel_observed_at
+    FROM migrations
+    WHERE migration_id = ?
+    "#;
+
+async fn fetch_migration_record_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    migration_id: &str,
+) -> Result<Option<MigrationRecord>, StoreError> {
+    let row = sqlx::query_as::<_, MigrationRecord>(SELECT_MIGRATION_RECORD_SQL)
+        .bind(migration_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(row)
 }
 
 const INSERT_CORE_MIGRATION_SQL: &str = r#"INSERT INTO migrations (
@@ -624,37 +702,154 @@ impl MigrationRepository {
     }
 
     pub async fn get(&self, migration_id: &str) -> Result<Option<MigrationRecord>, StoreError> {
-        let row = sqlx::query_as::<_, MigrationRecord>(
-            r#"
-            SELECT migration_id, operation_id, vm_id, source_node_id,
-                   destination_node_id, phase, started_at, updated_at,
-                   completed_at, error_message, cancel_requested_at,
-                   reaper_resume_state, interrupted_from_phase, interrupted_at,
-                   agent_cancel_pending, agent_cancel_confirmed_at,
-                   agent_cancel_attempts, agent_cancel_last_error,
-                   mode, cutover_at, blackout_guest_ms,
-                   blackout_clock_verified, preflight_report_json,
-                   intent_recorded_at, send_invoked_at,
-                   migration_lane,
-                   source_expected_vm_version, destination_expected_vm_version,
-                   core_placement_generation, core_handoff_epoch,
-                   source_core_operation_id, destination_core_operation_id,
-                   cancel_source_core_operation_id,
-                   cancel_destination_core_operation_id,
-                   source_observed_at_ms, destination_observed_at_ms,
-                   destination_receiver_ready_at,
-                   destination_activation_observed_at,
-                   destination_promoted_at,
-                   core_cleanup_pending, core_cleanup_error,
-                   core_cancel_state, core_cancel_observed_at
-            FROM migrations
-            WHERE migration_id = ?
-            "#,
-        )
-        .bind(migration_id)
-        .fetch_optional(&self.pool)
-        .await?;
+        let row = sqlx::query_as::<_, MigrationRecord>(SELECT_MIGRATION_RECORD_SQL)
+            .bind(migration_id)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(row)
+    }
+
+    /// Read a migration row inside the caller's `BEGIN IMMEDIATE`
+    /// transaction so classification and the following write cannot observe
+    /// two different versions of the row.
+    pub async fn get_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        migration_id: &str,
+    ) -> Result<Option<MigrationRecord>, StoreError> {
+        fetch_migration_record_in_tx(tx, migration_id).await
+    }
+
+    /// Atomically classify and park a non-terminal Core dispatch failure.
+    ///
+    /// Pre-send rows get `core_cleanup_pending=1`; post-send rows get
+    /// `core_cancel_state='needs_attention'` and never a cleanup marker.
+    /// Terminal/unknown-lane rows are left untouched. The returned fresh row
+    /// identifies the actual outcome.
+    pub async fn park_core_dispatch_failure(
+        &self,
+        migration_id: &str,
+        pre_send_reason: &str,
+        post_send_reason: &str,
+    ) -> Result<CoreDispatchParkOutcome, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        let outcome = self
+            .park_core_dispatch_failure_in_tx(
+                &mut tx,
+                migration_id,
+                pre_send_reason,
+                post_send_reason,
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(outcome)
+    }
+
+    /// Transactional form of [`Self::park_core_dispatch_failure`] used when
+    /// the parent operation terminal write must commit atomically with the
+    /// row classification/park.
+    pub async fn park_core_dispatch_failure_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        migration_id: &str,
+        pre_send_reason: &str,
+        post_send_reason: &str,
+    ) -> Result<CoreDispatchParkOutcome, StoreError> {
+        let Some(fresh) = fetch_migration_record_in_tx(tx, migration_id).await? else {
+            return Ok(CoreDispatchParkOutcome::Missing);
+        };
+        if fresh.migration_lane != "core" {
+            return Ok(CoreDispatchParkOutcome::Unchanged(fresh));
+        }
+        if is_terminal_phase(&fresh.phase) {
+            return Ok(CoreDispatchParkOutcome::Terminal(fresh));
+        }
+
+        let post_send = fresh.core_post_send_boundary_reached();
+        let updated = if post_send {
+            sqlx::query(
+                r#"UPDATE migrations
+                      SET phase = 'NeedsAttention',
+                          error_message = COALESCE(error_message, ?),
+                          completed_at = COALESCE(
+                              completed_at,
+                              strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                          ),
+                          updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                          agent_cancel_pending = 0,
+                          core_cleanup_pending = 0,
+                          core_cleanup_error = NULL,
+                          core_cancel_state = CASE
+                              WHEN core_cancel_state = 'confirmed' THEN 'confirmed'
+                              ELSE 'needs_attention'
+                          END
+                    WHERE migration_id = ?
+                      AND migration_lane = 'core'
+                      AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
+                      AND (
+                            send_invoked_at IS NOT NULL
+                         OR destination_receiver_ready_at IS NOT NULL
+                         OR cutover_at IS NOT NULL
+                         OR destination_activation_observed_at IS NOT NULL
+                         OR destination_promoted_at IS NOT NULL
+                         OR phase NOT IN (
+                                'Pending', 'PreflightPassed', 'Prepared', 'Transferring'
+                            )
+                      )"#,
+            )
+            .bind(post_send_reason)
+            .bind(migration_id)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected()
+                == 1
+        } else {
+            sqlx::query(
+                r#"UPDATE migrations
+                      SET phase = 'NeedsAttention',
+                          error_message = COALESCE(error_message, ?),
+                          completed_at = COALESCE(
+                              completed_at,
+                              strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                          ),
+                          updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                          agent_cancel_pending = 0,
+                          core_cleanup_pending = 1,
+                          core_cleanup_error = ?
+                    WHERE migration_id = ?
+                      AND migration_lane = 'core'
+                      AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
+                      AND phase IN ('Pending', 'PreflightPassed', 'Prepared', 'Transferring')
+                      AND send_invoked_at IS NULL
+                      AND destination_receiver_ready_at IS NULL
+                      AND cutover_at IS NULL
+                      AND destination_activation_observed_at IS NULL
+                      AND destination_promoted_at IS NULL"#,
+            )
+            .bind(pre_send_reason)
+            .bind(pre_send_reason)
+            .bind(migration_id)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected()
+                == 1
+        };
+
+        let Some(current) = fetch_migration_record_in_tx(tx, migration_id).await? else {
+            return Ok(CoreDispatchParkOutcome::Missing);
+        };
+        if !updated {
+            return Ok(if is_terminal_phase(&current.phase) {
+                CoreDispatchParkOutcome::Terminal(current)
+            } else {
+                CoreDispatchParkOutcome::Unchanged(current)
+            });
+        }
+        Ok(if post_send {
+            CoreDispatchParkOutcome::ParkedPostSend(current)
+        } else {
+            CoreDispatchParkOutcome::ParkedPreSend(current)
+        })
     }
 
     /// Record a non-terminal migration as interrupted by a control-plane
@@ -1179,8 +1374,8 @@ impl MigrationRepository {
     }
 
     /// Park an owner-scoped pre-send cleanup failure. Refuses to record the
-    /// marker once the source send or destination receiver-ready proof exists:
-    /// post-send cleanup is forbidden.
+    /// marker once any post-send boundary proof exists: post-send cleanup is
+    /// forbidden.
     pub async fn mark_core_cleanup_pending(
         &self,
         migration_id: &str,
@@ -1193,8 +1388,15 @@ impl MigrationRepository {
                       updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
                 WHERE migration_id = ?
                   AND migration_lane = 'core'
+                  AND phase IN (
+                        'Pending', 'PreflightPassed', 'Prepared', 'Transferring',
+                        'Failed', 'RolledBack', 'NeedsAttention'
+                  )
                   AND send_invoked_at IS NULL
-                  AND destination_receiver_ready_at IS NULL"#,
+                  AND destination_receiver_ready_at IS NULL
+                  AND cutover_at IS NULL
+                  AND destination_activation_observed_at IS NULL
+                  AND destination_promoted_at IS NULL"#,
         )
         .bind(error)
         .bind(migration_id)
@@ -2392,6 +2594,26 @@ mod tests {
             .unwrap());
         assert!(!repo
             .clear_core_cleanup_pending("core-cleanup")
+            .await
+            .unwrap());
+        assert!(repo.list_core_cleanup_pending(10).await.unwrap().is_empty());
+
+        // Every pre-send boundary proof is checked, not only send/receiver.
+        seed_core_migration(&test_db.pool, "core-cleanup-cutover-at", "Prepared").await;
+        sqlx::query(
+            "UPDATE migrations SET cutover_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
+             WHERE migration_id = 'core-cleanup-cutover-at'",
+        )
+        .execute(&test_db.pool)
+        .await
+        .expect("set cutover marker");
+        assert!(!repo
+            .mark_core_cleanup_pending("core-cleanup-cutover-at", "late cutover marker")
+            .await
+            .unwrap());
+        seed_core_migration(&test_db.pool, "core-cleanup-cutover-phase", "Cutover").await;
+        assert!(!repo
+            .mark_core_cleanup_pending("core-cleanup-cutover-phase", "late cutover phase")
             .await
             .unwrap());
         assert!(repo.list_core_cleanup_pending(10).await.unwrap().is_empty());

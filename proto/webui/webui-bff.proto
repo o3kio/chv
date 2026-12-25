@@ -172,6 +172,10 @@ message MutateVmRequest {
   // opt-in stop-the-world mode (defaults false).
   string target_node_id = 4;
   bool pause_first = 5;
+  // Issue #1247: optional advanced CHV v53 migration send tuning. Absent
+  // values select the CHV-owned defaults and preserve the pre-#1247 API.
+  optional uint64 downtime_ms = 6;
+  optional uint64 timeout_s = 7;
 }
 
 message MutateVmResponse {

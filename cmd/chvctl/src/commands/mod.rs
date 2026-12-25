@@ -30,6 +30,23 @@ pub(crate) fn require_pause_first(pause_first: bool) -> Result<(), CliError> {
     }
 }
 
+/// Issue #1247: validate optional advanced CHV v53 migration send tuning with
+/// the shared CHV rules before any HTTP request. `None` means omitted and is
+/// valid (downstream applies the CHV-owned defaults); `Some(0)` is refused.
+pub(crate) fn validate_migration_tuning(
+    downtime_ms: Option<u64>,
+    timeout_s: Option<u64>,
+) -> Result<(), CliError> {
+    chv_common::migration_tuning::MigrationSendOptions::resolve_optional(
+        downtime_ms,
+        timeout_s,
+        None,
+        None,
+    )
+    .map(|_| ())
+    .map_err(|error| CliError::Usage(format!("invalid migration tuning: {error}")))
+}
+
 /// Compute a bounded-wait deadline without risking an `Instant` overflow
 /// panic. An out-of-range `--timeout` is a local usage error; callers that
 /// must not send requests for it validate before any POST.

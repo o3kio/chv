@@ -3060,6 +3060,10 @@ fn submit_migrate(
             handoff_epoch: ResourceVersion::new(2).unwrap(),
             receiver_url: "tcp://192.0.2.10:49152".to_owned(),
             destination_vm_definition: None,
+            downtime_ms: None,
+            timeout_s: None,
+            timeout_strategy: None,
+            connections: None,
         },
     }
 }
@@ -3156,6 +3160,10 @@ fn migration_runtime_failure_codes_and_lock_subjects_are_explicit() {
         (
             RuntimeFailure::MigrationSourceResumed,
             "MIGRATION_SOURCE_RESUMED",
+        ),
+        (
+            RuntimeFailure::MigrationTimeoutCanceled,
+            "MIGRATION_TIMEOUT_CANCELED",
         ),
         (
             RuntimeFailure::MigrationDiskSpecUnresolved,
@@ -3328,6 +3336,78 @@ async fn migration_deterministic_refusal_is_terminal_failed_with_contract_code()
             .iter()
             .all(|failure| failure.operation_id.as_ref() != Some(&operation_id)),
         "a deterministic pre-send refusal is terminal Failed, not ambiguous/inspect-required"
+    );
+    stop(f).await;
+}
+
+/// Issue #1247: a typed `MigrationTimeoutCanceled` outcome is a definite
+/// source-still-running failure. The executor must terminalise it as `Failed`
+/// with the typed `MIGRATION_TIMEOUT_CANCELED` code (never
+/// `InspectRequired`/`OutcomeUnknown`), because the runtime only emits it after
+/// observed source-resumed proof.
+#[tokio::test]
+async fn migration_timeout_canceled_is_terminal_failed_with_typed_code() {
+    struct TimeoutCanceledMigration;
+    #[async_trait]
+    impl CoreVmRuntime for TimeoutCanceledMigration {
+        async fn execute(
+            &self,
+            entry: OperationJournalEntry,
+        ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
+            if entry.operation.kind == OperationKind::MigrateVm {
+                Err(RuntimeFailure::MigrationTimeoutCanceled)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+    let f = fixture();
+    f.authority
+        .submit(submit("vm-1", "create-1"))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_migrate(
+            "vm-1",
+            "mig-timeout-canceled",
+            cellhv_core_types::MigrationRole::Destination,
+            1,
+        ))
+        .await
+        .unwrap();
+    let migration_id = cellhv_core_types::MigrationId::new("mig-timeout-canceled").unwrap();
+    let operation_id = cellhv_core_types::migration_operation_id(
+        &migration_id,
+        cellhv_core_types::MigrationRole::Destination,
+    )
+    .unwrap();
+    let executor = JournalExecutor::start(
+        f.execution.clone(),
+        Arc::new(TimeoutCanceledMigration),
+        1,
+        4,
+    )
+    .unwrap();
+    executor.scan_ready().await.unwrap();
+    let report = executor.shutdown().await.unwrap();
+    assert_eq!(report.completed, 2, "create and migrate both completed");
+    let entry = f.authority.operation(operation_id.clone()).await.unwrap();
+    assert_eq!(entry.operation.status, OperationStatus::Failed);
+    assert_eq!(
+        entry
+            .error
+            .as_ref()
+            .and_then(|error| error.get("code"))
+            .and_then(serde_json::Value::as_str),
+        Some("MIGRATION_TIMEOUT_CANCELED"),
+        "the typed timeout-canceled code must survive the executor boundary"
+    );
+    assert!(
+        report
+            .failures
+            .iter()
+            .all(|failure| failure.operation_id.as_ref() != Some(&operation_id)),
+        "a proven timeout-canceled outcome is terminal Failed, not inspect-required"
     );
     stop(f).await;
 }

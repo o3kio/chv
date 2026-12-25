@@ -186,6 +186,10 @@ mod tests {
                 handoff_epoch: version(2),
                 receiver_url: receiver_url.to_owned(),
                 destination_vm_definition: None,
+                downtime_ms: None,
+                timeout_s: None,
+                timeout_strategy: None,
+                connections: None,
             },
         }
     }

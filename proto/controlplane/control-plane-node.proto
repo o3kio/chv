@@ -1238,6 +1238,23 @@ message MigrationConfig {
   // agent's ack and forwarded to the source for the memory stream. Empty =
   // legacy: the source falls back to `DEFAULT_MIGRATION_PORT`.
   string receiver_url = 9;
+  // Issue #1247 (additive): explicit Cloud Hypervisor v53 migration send
+  // tuning. Absent fields default to CHV-owned policy values (downtime_ms =
+  // 300, timeout_s = 3600, timeout_strategy = CANCEL, connections = 1);
+  // explicit zero/out-of-range/unknown values fail closed at admission.
+  optional uint64 downtime_ms = 10;
+  optional uint64 timeout_s = 11;
+  optional MigrationTimeoutStrategy timeout_strategy = 12;
+  optional uint32 connections = 13;
+}
+
+// Issue #1247: Cloud Hypervisor v53 migration timeout strategy. The default
+// is CANCEL: a timeout cancels the transfer and keeps the source VM
+// authoritative/running. UNSPECIFIED keeps the CHV default (CANCEL).
+enum MigrationTimeoutStrategy {
+  MIGRATION_TIMEOUT_STRATEGY_UNSPECIFIED = 0;
+  MIGRATION_TIMEOUT_STRATEGY_CANCEL = 1;
+  MIGRATION_TIMEOUT_STRATEGY_IGNORE = 2;
 }
 
 // E09 (ADR-033 D-CL2): the migration data path.

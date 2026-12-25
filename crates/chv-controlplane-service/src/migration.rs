@@ -8,6 +8,9 @@ use crate::node_endpoint::resolve_node_endpoint;
 use chv_common::migration_auth::{
     MigrationTokenCodec, DEFAULT_MIGRATION_TOKEN_TTL, MAX_MIGRATION_TOKEN_TTL,
 };
+use chv_common::migration_tuning::{
+    MigrationSendOptions, MigrationTimeoutStrategy, MigrationTuningError,
+};
 use chv_config::AgentTransportConfig;
 use chv_controlplane_store::{
     InterruptedMigrationOutcome, InterruptedMigrationUpdate, MigrationRecord, MigrationRepository,
@@ -132,8 +135,9 @@ impl MigrationMode {
     }
 
     /// Parse the correlation_id token. An unknown token is ignored so the
-    /// absent/legacy default applies, matching the other lenient keys in
-    /// the correlation format.
+    /// absent/legacy default applies, matching the pre-#1247 lenient keys
+    /// (`pause_first`, `mode`) in the correlation format. Issue #1247 tuning
+    /// keys are strict and fail closed via [`MigrationTuningError`].
     pub fn parse(token: &str) -> Option<Self> {
         match token {
             "local_precopy" => Some(Self::LocalPrecopy),
@@ -186,6 +190,10 @@ pub struct MigrationConfig {
     /// E09 (ADR-033): the migration mode. Carried in the correlation_id as
     /// `:mode=<token>`; an absent suffix defaults to legacy local precopy.
     pub mode: MigrationMode,
+    /// Issue #1247: explicit Cloud Hypervisor v53 send tuning. Carried in the
+    /// correlation_id only when it differs from CHV defaults so legacy
+    /// correlation strings stay byte-identical.
+    pub migration_options: MigrationSendOptions,
 }
 
 impl Default for MigrationConfig {
@@ -198,15 +206,51 @@ impl Default for MigrationConfig {
             timeout_multiplier: 1.0,
             pause_first: false,
             mode: MigrationMode::LocalPrecopy,
+            migration_options: MigrationSendOptions::default(),
         }
     }
 }
 
 impl MigrationConfig {
+    /// Parse and validate the additive proto tuning fields (#1247). Absent
+    /// optional fields select CHV-owned v53 defaults; explicit zero,
+    /// out-of-range scalars, or an unknown timeout strategy fail closed.
+    pub fn tuning_from_proto(
+        proto: &proto::MigrationConfig,
+    ) -> Result<MigrationSendOptions, MigrationTuningError> {
+        let timeout_strategy = match proto.timeout_strategy {
+            None => None,
+            Some(value) if value == proto::MigrationTimeoutStrategy::Unspecified as i32 => None,
+            Some(value) if value == proto::MigrationTimeoutStrategy::Cancel as i32 => {
+                Some(MigrationTimeoutStrategy::Cancel)
+            }
+            Some(value) if value == proto::MigrationTimeoutStrategy::Ignore as i32 => {
+                Some(MigrationTimeoutStrategy::Ignore)
+            }
+            Some(other) => {
+                return Err(chv_common::migration_tuning::MigrationTuningError {
+                    field: "timeout_strategy",
+                    reason: format!(
+                        "unknown migration timeout_strategy {other}: expected \
+                         MIGRATION_TIMEOUT_STRATEGY_CANCEL or MIGRATION_TIMEOUT_STRATEGY_IGNORE"
+                    ),
+                })
+            }
+        };
+        let options = MigrationSendOptions::resolve_optional(
+            proto.downtime_ms,
+            proto.timeout_s,
+            timeout_strategy,
+            proto.connections,
+        )?;
+        options.validate_for_destination_url(&proto.receiver_url)?;
+        Ok(options)
+    }
+
     /// Parse from proto message.
-    pub fn from_proto(proto: &proto::MigrationConfig) -> Self {
+    pub fn from_proto(proto: &proto::MigrationConfig) -> Result<Self, MigrationTuningError> {
         let defaults = Self::default();
-        Self {
+        Ok(Self {
             dirty_threshold_blocks: if proto.dirty_threshold_blocks > 0 {
                 proto.dirty_threshold_blocks
             } else {
@@ -226,7 +270,8 @@ impl MigrationConfig {
             timeout_multiplier: defaults.timeout_multiplier,
             pause_first: proto.pause_first,
             mode: MigrationMode::from_proto(proto.mode).unwrap_or_default(),
-        }
+            migration_options: Self::tuning_from_proto(proto)?,
+        })
     }
 
     /// Convert to proto message.
@@ -242,6 +287,13 @@ impl MigrationConfig {
             allow_insecure_unauthenticated: false,
             mode: self.mode.to_proto(),
             receiver_url: String::new(),
+            downtime_ms: Some(self.migration_options.downtime_ms),
+            timeout_s: Some(self.migration_options.timeout_s),
+            timeout_strategy: Some(match self.migration_options.timeout_strategy {
+                MigrationTimeoutStrategy::Cancel => proto::MigrationTimeoutStrategy::Cancel as i32,
+                MigrationTimeoutStrategy::Ignore => proto::MigrationTimeoutStrategy::Ignore as i32,
+            }),
+            connections: Some(self.migration_options.connections),
         }
     }
 
@@ -249,8 +301,9 @@ impl MigrationConfig {
     /// `source={source_node_id}:dest={dest_node_id}:threshold={N}:rounds={N}:block_size={N}:timeout={N}:timeout_multiplier={F}`
     ///
     /// Issue #394 Option C adds an optional `pause_first=true` key (any
-    /// other value means false — the format's other keys are equally
-    /// lenient with unparseable values). Without the key the mode is off:
+    /// other value means false — the pre-#1247 correlation keys are lenient
+    /// with unparseable values; the #1247 tuning keys are strict and fail
+    /// closed via [`MigrationTuningError`]). Without the key the mode is off:
     /// the correlation_id is the ONLY carrier from the RPC's
     /// `MigrationConfig` to the migration state machine, so a dropped key
     /// would silently downgrade an operator's stop-the-world request to
@@ -261,7 +314,13 @@ impl MigrationConfig {
     /// shared_storage_memory}` key. An absent or unknown token keeps the
     /// legacy `local_precopy` default; the state machine does not branch on
     /// the mode yet.
-    pub fn from_correlation_id(corr: &str) -> (String, String, Self) {
+    ///
+    /// Issue #1247 tuning keys (`downtime_ms`, `timeout_s`,
+    /// `timeout_strategy`, `connections`) are strict: an absent key selects the
+    /// CHV default, but a present malformed, out-of-range, or unknown-strategy
+    /// token fails closed with a typed [`MigrationTuningError`] instead of
+    /// silently running replay with defaults.
+    pub fn from_correlation_id(corr: &str) -> Result<(String, String, Self), MigrationTuningError> {
         let mut source_node = String::new();
         let mut dest_node = String::new();
         let mut config = Self::default();
@@ -295,11 +354,96 @@ impl MigrationConfig {
                 if let Some(mode) = MigrationMode::parse(val) {
                     config.mode = mode;
                 }
+            } else if let Some(val) = part.strip_prefix("downtime_ms=") {
+                let parsed = val.parse::<u64>().map_err(|error| MigrationTuningError {
+                    field: "downtime_ms",
+                    reason: format!("invalid integer token {val:?}: {error}"),
+                })?;
+                if parsed < chv_common::migration_tuning::MIN_MIGRATION_DOWNTIME_MS {
+                    return Err(MigrationTuningError {
+                        field: "downtime_ms",
+                        reason: format!(
+                            "must be >= {}, got {parsed}",
+                            chv_common::migration_tuning::MIN_MIGRATION_DOWNTIME_MS
+                        ),
+                    });
+                }
+                config.migration_options.downtime_ms = parsed;
+            } else if let Some(val) = part.strip_prefix("timeout_s=") {
+                let parsed = val.parse::<u64>().map_err(|error| MigrationTuningError {
+                    field: "timeout_s",
+                    reason: format!("invalid integer token {val:?}: {error}"),
+                })?;
+                if parsed < chv_common::migration_tuning::MIN_MIGRATION_TIMEOUT_S {
+                    return Err(MigrationTuningError {
+                        field: "timeout_s",
+                        reason: format!(
+                            "must be >= {}, got {parsed}",
+                            chv_common::migration_tuning::MIN_MIGRATION_TIMEOUT_S
+                        ),
+                    });
+                }
+                config.migration_options.timeout_s = parsed;
+            } else if let Some(val) = part.strip_prefix("timeout_strategy=") {
+                let strategy =
+                    MigrationTimeoutStrategy::parse(val).ok_or_else(|| MigrationTuningError {
+                        field: "timeout_strategy",
+                        reason: format!(
+                            "expected Cancel or Ignore (case-insensitive), got {val:?}"
+                        ),
+                    })?;
+                config.migration_options.timeout_strategy = strategy;
+            } else if let Some(val) = part.strip_prefix("connections=") {
+                let parsed = val.parse::<u32>().map_err(|error| MigrationTuningError {
+                    field: "connections",
+                    reason: format!("invalid integer token {val:?}: {error}"),
+                })?;
+                if !(chv_common::migration_tuning::MIN_MIGRATION_CONNECTIONS
+                    ..=chv_common::migration_tuning::MAX_MIGRATION_CONNECTIONS)
+                    .contains(&parsed)
+                {
+                    return Err(MigrationTuningError {
+                        field: "connections",
+                        reason: format!(
+                            "must be in {}..={}, got {parsed}",
+                            chv_common::migration_tuning::MIN_MIGRATION_CONNECTIONS,
+                            chv_common::migration_tuning::MAX_MIGRATION_CONNECTIONS
+                        ),
+                    });
+                }
+                config.migration_options.connections = parsed;
             }
         }
 
-        (source_node, dest_node, config)
+        Ok((source_node, dest_node, config))
     }
+}
+
+/// Encode only non-default CHV migration tuning keys for the correlation_id.
+///
+/// Omitted/default requests produce an empty suffix so pre-#1247 correlation
+/// strings and replay equality stay byte-identical. Non-default values are
+/// written in a stable order and round-trip through
+/// [`MigrationConfig::from_correlation_id`].
+pub fn correlation_tuning_suffix(options: &MigrationSendOptions) -> String {
+    let defaults = MigrationSendOptions::chv_defaults();
+    let mut suffix = String::new();
+    if options.downtime_ms != defaults.downtime_ms {
+        suffix.push_str(&format!(":downtime_ms={}", options.downtime_ms));
+    }
+    if options.timeout_s != defaults.timeout_s {
+        suffix.push_str(&format!(":timeout_s={}", options.timeout_s));
+    }
+    if options.timeout_strategy != defaults.timeout_strategy {
+        suffix.push_str(&format!(
+            ":timeout_strategy={}",
+            options.timeout_strategy.as_str().to_ascii_lowercase()
+        ));
+    }
+    if options.connections != defaults.connections {
+        suffix.push_str(&format!(":connections={}", options.connections));
+    }
+    suffix
 }
 
 /// Tracks the current state of a live migration.
@@ -2587,7 +2731,10 @@ pub(crate) enum MigrationRetryDisposition {
 pub(crate) fn migration_error_code(err: &ChvError) -> String {
     let text = err.to_string();
     text.split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
-        .find(|token| token.starts_with("MIGRATION_") && token.len() > "MIGRATION_".len())
+        .find(|token| {
+            (token.starts_with("MIGRATION_") && token.len() > "MIGRATION_".len())
+                || *token == "INVALID_ARGUMENT"
+        })
         .unwrap_or("MIGRATION_FAILED")
         .to_string()
 }
@@ -2626,11 +2773,30 @@ pub(crate) async fn migration_retry_disposition(
     pool: &StorePool,
     migration_id: &str,
 ) -> Result<MigrationRetryDisposition, ChvError> {
+    let mut conn = pool.acquire().await.map_err(|e| ChvError::Internal {
+        reason: format!("failed to acquire connection for migration retry: {e}"),
+    })?;
+    migration_retry_disposition_on(&mut conn, migration_id).await
+}
+
+/// Transactional form of [`migration_retry_disposition`] so classification
+/// and the following operation terminal write observe the same row version.
+pub(crate) async fn migration_retry_disposition_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    migration_id: &str,
+) -> Result<MigrationRetryDisposition, ChvError> {
+    migration_retry_disposition_on(&mut *tx, migration_id).await
+}
+
+async fn migration_retry_disposition_on(
+    conn: &mut sqlx::SqliteConnection,
+    migration_id: &str,
+) -> Result<MigrationRetryDisposition, ChvError> {
     let row: Option<(String, Option<String>, String)> = sqlx::query_as(
         "SELECT phase, send_invoked_at, operation_id FROM migrations WHERE migration_id = ?",
     )
     .bind(migration_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(|e| ChvError::Internal {
         reason: format!("failed to read migration row for retry: {e}"),
@@ -2652,7 +2818,7 @@ pub(crate) async fn migration_retry_disposition(
         let error_code: Option<String> =
             sqlx::query_scalar("SELECT error_code FROM operations WHERE operation_id = ?")
                 .bind(&operation_id)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *conn)
                 .await
                 .map_err(|e| ChvError::Internal {
                     reason: format!("failed to read the migration retry cause: {e}"),
@@ -3802,7 +3968,8 @@ mod tests {
     fn test_migration_config_from_correlation_id() {
         let corr =
             "source=node-001:dest=node-002:threshold=512:rounds=5:block_size=2097152:timeout=3600";
-        let (source, dest, config) = MigrationConfig::from_correlation_id(corr);
+        let (source, dest, config) =
+            MigrationConfig::from_correlation_id(corr).expect("valid legacy correlation");
 
         assert_eq!(source, "node-001");
         assert_eq!(dest, "node-002");
@@ -3815,7 +3982,8 @@ mod tests {
     #[test]
     fn test_migration_config_from_correlation_id_partial() {
         let corr = "source=node-a:dest=node-b";
-        let (source, dest, config) = MigrationConfig::from_correlation_id(corr);
+        let (source, dest, config) =
+            MigrationConfig::from_correlation_id(corr).expect("valid partial correlation");
 
         assert_eq!(source, "node-a");
         assert_eq!(dest, "node-b");
@@ -3832,14 +4000,17 @@ mod tests {
     /// (or absence) must mean false, never a parse error.
     #[test]
     fn test_migration_config_pause_first_from_correlation_id() {
-        let (.., config) = MigrationConfig::from_correlation_id("source=a:dest=b:pause_first=true");
+        let (.., config) = MigrationConfig::from_correlation_id("source=a:dest=b:pause_first=true")
+            .expect("pause_first=true correlation");
         assert!(config.pause_first, "pause_first=true must carry");
 
         let (.., config) =
-            MigrationConfig::from_correlation_id("source=a:dest=b:pause_first=false");
+            MigrationConfig::from_correlation_id("source=a:dest=b:pause_first=false")
+                .expect("pause_first=false correlation");
         assert!(!config.pause_first, "pause_first=false must stay off");
 
-        let (.., config) = MigrationConfig::from_correlation_id("source=a:dest=b");
+        let (.., config) =
+            MigrationConfig::from_correlation_id("source=a:dest=b").expect("absent pause_first");
         assert!(!config.pause_first, "absence must mean false (the default)");
     }
 
@@ -3863,6 +4034,12 @@ mod tests {
             reason: "database is locked".to_string(),
         };
         assert_eq!(migration_error_code(&generic), "MIGRATION_FAILED");
+
+        let invalid_tuning = ChvError::Precondition {
+            code: "INVALID_ARGUMENT".to_string(),
+            reason: "malformed persisted migration tuning".to_string(),
+        };
+        assert_eq!(migration_error_code(&invalid_tuning), "INVALID_ARGUMENT");
     }
 
     /// E09 (ADR-033): the mode token rides the correlation_id and an absent
@@ -3870,21 +4047,25 @@ mod tests {
     #[test]
     fn test_migration_config_mode_from_correlation_id() {
         let (.., config) =
-            MigrationConfig::from_correlation_id("source=a:dest=b:mode=shared_storage_memory");
+            MigrationConfig::from_correlation_id("source=a:dest=b:mode=shared_storage_memory")
+                .expect("shared_storage_memory mode correlation");
         assert_eq!(config.mode, MigrationMode::SharedStorageMemory);
 
         let (.., config) =
-            MigrationConfig::from_correlation_id("source=a:dest=b:mode=local_precopy");
+            MigrationConfig::from_correlation_id("source=a:dest=b:mode=local_precopy")
+                .expect("local_precopy mode correlation");
         assert_eq!(config.mode, MigrationMode::LocalPrecopy);
 
-        let (.., config) = MigrationConfig::from_correlation_id("source=a:dest=b");
+        let (.., config) =
+            MigrationConfig::from_correlation_id("source=a:dest=b").expect("absent mode");
         assert_eq!(
             config.mode,
             MigrationMode::LocalPrecopy,
             "absence must default to legacy local precopy"
         );
 
-        let (.., config) = MigrationConfig::from_correlation_id("source=a:dest=b:mode=not_a_mode");
+        let (.., config) = MigrationConfig::from_correlation_id("source=a:dest=b:mode=not_a_mode")
+            .expect("unknown mode token stays lenient");
         assert_eq!(
             config.mode,
             MigrationMode::LocalPrecopy,
@@ -3904,8 +4085,10 @@ mod tests {
             allow_insecure_unauthenticated: false,
             mode: proto::MigrationMode::SharedStorageMemory as i32,
             receiver_url: "tcp://10.0.0.5:49152".to_string(),
+            ..Default::default()
         };
-        let config = MigrationConfig::from_proto(&proto_config);
+        let config = MigrationConfig::from_proto(&proto_config)
+            .expect("matching proto tuning fields must be accepted");
 
         assert_eq!(config.dirty_threshold_blocks, 2048);
         assert_eq!(config.max_convergence_rounds, 15);
@@ -3926,8 +4109,10 @@ mod tests {
             allow_insecure_unauthenticated: false,
             mode: proto::MigrationMode::Unspecified as i32,
             receiver_url: String::new(),
+            ..Default::default()
         };
-        let config = MigrationConfig::from_proto(&proto_config);
+        let config = MigrationConfig::from_proto(&proto_config)
+            .expect("absent tuning fields must select CHV defaults");
         let defaults = MigrationConfig::default();
 
         assert_eq!(
@@ -3963,7 +4148,8 @@ mod tests {
         );
         assert_eq!(decoded.receiver_url, "tcp://10.0.0.9:49160");
 
-        let config = MigrationConfig::from_proto(&decoded);
+        let config = MigrationConfig::from_proto(&decoded)
+            .expect("absent additive tuning fields must default");
         assert_eq!(config.mode, MigrationMode::SharedStorageMemory);
         let out = config.to_proto();
         assert_eq!(out.mode, proto::MigrationMode::SharedStorageMemory as i32);
@@ -3971,6 +4157,196 @@ mod tests {
             out.receiver_url, "",
             "receiver_url is a transient dispatch field, not persisted config"
         );
+    }
+
+    #[test]
+    fn test_migration_config_proto_tuning_defaults_and_overrides_round_trip() {
+        use prost::Message;
+
+        let absent = proto::MigrationConfig {
+            pause_first: true,
+            ..Default::default()
+        };
+        let config = MigrationConfig::from_proto(&absent).expect("absent tuning defaults");
+        assert_eq!(
+            config.migration_options,
+            chv_common::migration_tuning::MigrationSendOptions::default()
+        );
+        assert_eq!(
+            config.migration_options,
+            chv_common::migration_tuning::MigrationSendOptions {
+                downtime_ms: 300,
+                timeout_s: 3600,
+                timeout_strategy: chv_common::migration_tuning::MigrationTimeoutStrategy::Cancel,
+                connections: 1,
+            }
+        );
+
+        let explicit = proto::MigrationConfig {
+            downtime_ms: Some(750),
+            timeout_s: Some(120),
+            timeout_strategy: Some(proto::MigrationTimeoutStrategy::Ignore as i32),
+            connections: Some(4),
+            ..Default::default()
+        };
+        let encoded = explicit.encode_to_vec();
+        let decoded = proto::MigrationConfig::decode(encoded.as_slice()).expect("decode");
+        let parsed = MigrationConfig::from_proto(&decoded).expect("valid tuning");
+        assert_eq!(
+            parsed.migration_options,
+            chv_common::migration_tuning::MigrationSendOptions {
+                downtime_ms: 750,
+                timeout_s: 120,
+                timeout_strategy: chv_common::migration_tuning::MigrationTimeoutStrategy::Ignore,
+                connections: 4,
+            }
+        );
+
+        let out = parsed.to_proto();
+        assert_eq!(out.downtime_ms, Some(750));
+        assert_eq!(out.timeout_s, Some(120));
+        assert_eq!(
+            out.timeout_strategy,
+            Some(proto::MigrationTimeoutStrategy::Ignore as i32)
+        );
+        assert_eq!(out.connections, Some(4));
+        let round_trip = MigrationConfig::from_proto(&out).expect("to_proto round trip");
+        assert_eq!(round_trip.migration_options, parsed.migration_options);
+
+        // UNSPECIFIED is the additive wire default and selects Cancel.
+        let unspecified = proto::MigrationConfig {
+            timeout_strategy: Some(proto::MigrationTimeoutStrategy::Unspecified as i32),
+            ..Default::default()
+        };
+        assert_eq!(
+            MigrationConfig::from_proto(&unspecified)
+                .expect("UNSPECIFIED defaults")
+                .migration_options
+                .timeout_strategy,
+            chv_common::migration_tuning::MigrationTimeoutStrategy::Cancel
+        );
+    }
+
+    #[test]
+    fn test_migration_config_proto_tuning_rejects_invalid_values() {
+        use chv_common::migration_tuning::MigrationTuningError;
+
+        for (label, proto_config) in [
+            (
+                "zero downtime",
+                proto::MigrationConfig {
+                    downtime_ms: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "zero timeout",
+                proto::MigrationConfig {
+                    timeout_s: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "zero connections",
+                proto::MigrationConfig {
+                    connections: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "too many connections",
+                proto::MigrationConfig {
+                    connections: Some(129),
+                    ..Default::default()
+                },
+            ),
+            (
+                "unknown strategy",
+                proto::MigrationConfig {
+                    timeout_strategy: Some(99),
+                    ..Default::default()
+                },
+            ),
+            (
+                "unix endpoint with multiple connections",
+                proto::MigrationConfig {
+                    receiver_url: "unix:/run/chv/mig.sock".into(),
+                    connections: Some(2),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let error = MigrationConfig::from_proto(&proto_config)
+                .expect_err(&format!("{label} must be refused"));
+            let MigrationTuningError { field, .. } = error;
+            assert!(matches!(
+                field,
+                "downtime_ms" | "timeout_s" | "connections" | "timeout_strategy"
+            ));
+        }
+    }
+
+    #[test]
+    fn test_migration_config_tuning_correlation_suffix_preserves_legacy_and_round_trips() {
+        use chv_common::migration_tuning::{MigrationSendOptions, MigrationTimeoutStrategy};
+
+        let defaults = MigrationSendOptions::default();
+        assert_eq!(
+            correlation_tuning_suffix(&defaults),
+            "",
+            "default tuning must keep pre-#1247 correlation strings byte-identical"
+        );
+        let (source, dest, parsed) = MigrationConfig::from_correlation_id(
+            "source=node-656-a:dest=node-656-b:pause_first=true",
+        )
+        .expect("legacy default tuning correlation");
+        assert_eq!(source, "node-656-a");
+        assert_eq!(dest, "node-656-b");
+        assert!(parsed.pause_first);
+        assert_eq!(parsed.migration_options, defaults);
+
+        let overridden = MigrationSendOptions {
+            downtime_ms: 750,
+            timeout_s: 120,
+            timeout_strategy: MigrationTimeoutStrategy::Ignore,
+            connections: 4,
+        };
+        let suffix = correlation_tuning_suffix(&overridden);
+        assert_eq!(
+            suffix,
+            ":downtime_ms=750:timeout_s=120:timeout_strategy=ignore:connections=4"
+        );
+        let corr = format!("source=node-a:dest=node-b:pause_first=true:mode=local_precopy{suffix}");
+        let (source, dest, parsed) =
+            MigrationConfig::from_correlation_id(&corr).expect("valid tuning suffix must parse");
+        assert_eq!(source, "node-a");
+        assert_eq!(dest, "node-b");
+        assert_eq!(parsed.migration_options, overridden);
+        assert!(parsed.pause_first);
+
+        // Present-but-malformed, out-of-range, or unknown tuning tokens fail
+        // closed on replay instead of silently changing policy to defaults.
+        for (token, expected_field) in [
+            ("downtime_ms=0", "downtime_ms"),
+            ("downtime_ms=not-a-number", "downtime_ms"),
+            ("timeout_s=0", "timeout_s"),
+            ("timeout_s=not-a-number", "timeout_s"),
+            ("timeout_strategy=bogus", "timeout_strategy"),
+            ("timeout_strategy=", "timeout_strategy"),
+            ("connections=0", "connections"),
+            ("connections=129", "connections"),
+            ("connections=not-a-number", "connections"),
+        ] {
+            let corr = format!("source=a:dest=b:{token}");
+            let error = MigrationConfig::from_correlation_id(&corr)
+                .expect_err(&format!("present tuning token {token:?} must fail closed"));
+            assert_eq!(error.field, expected_field, "token {token:?}");
+        }
+
+        // Absent tuning keys still select the CHV defaults.
+        let (_, _, absent) =
+            MigrationConfig::from_correlation_id("source=a:dest=b").expect("absent tuning keys");
+        assert_eq!(absent.migration_options, defaults);
     }
 
     /// E09: every `MigrationPhase` value maps to a stable string. A new

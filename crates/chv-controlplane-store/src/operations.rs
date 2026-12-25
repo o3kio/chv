@@ -4329,6 +4329,32 @@ impl OperationRepository {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Transactional form of [`Self::complete_if_active`] used when a
+    /// migration-row classification/park and the parent operation terminal
+    /// write must commit atomically. Terminal rows are still never rewritten.
+    pub async fn complete_if_active_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        input: &OperationStatusUpdateInput,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(COMPLETE_OPERATION_IF_ACTIVE_SQL)
+            .bind(input.operation_id.as_str())
+            .bind(input.status.as_str())
+            .bind(&input.error_code)
+            .bind(&input.error_message)
+            .bind(
+                input
+                    .observed_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(&input.updated_by)
+            .bind(input.updated_unix_ms)
+            .execute(&mut **tx)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// #988 round 2: write a terminal operation status and clear the volume
     /// snapshot marker that operation owns in ONE `BEGIN IMMEDIATE`
     /// transaction.

@@ -1769,8 +1769,10 @@ fn core_wait_timeout(config: &crate::migration::MigrationConfig, default: Durati
 
 fn core_migrate_config(
     receiver_url: String,
+    options: &chv_common::migration_tuning::MigrationSendOptions,
 ) -> control_plane_node_api::control_plane_node_api::MigrationConfig {
-    control_plane_node_api::control_plane_node_api::MigrationConfig {
+    use control_plane_node_api::control_plane_node_api as proto;
+    proto::MigrationConfig {
         dirty_threshold_blocks: 0,
         max_convergence_rounds: 0,
         block_size_bytes: 0,
@@ -1778,9 +1780,22 @@ fn core_migrate_config(
         pause_first: false,
         volume_authorizations: Vec::new(),
         allow_insecure_unauthenticated: false,
-        mode: control_plane_node_api::control_plane_node_api::MigrationMode::SharedStorageMemory
-            as i32,
+        mode: proto::MigrationMode::SharedStorageMemory as i32,
         receiver_url,
+        // Issue #1247: dispatch the resolved/frozen CHV v53 send tuning from
+        // the durable correlation_id carrier; both roles carry the same
+        // frozen policy so replay cannot drift.
+        downtime_ms: Some(options.downtime_ms),
+        timeout_s: Some(options.timeout_s),
+        timeout_strategy: Some(match options.timeout_strategy {
+            chv_common::migration_tuning::MigrationTimeoutStrategy::Cancel => {
+                proto::MigrationTimeoutStrategy::Cancel as i32
+            }
+            chv_common::migration_tuning::MigrationTimeoutStrategy::Ignore => {
+                proto::MigrationTimeoutStrategy::Ignore as i32
+            }
+        }),
+        connections: Some(options.connections),
     }
 }
 
@@ -1797,20 +1812,29 @@ fn core_ms_to_rfc3339(observed_at_ms: i64) -> Result<String, ChvError> {
     Ok(chv_common::datetime::format_rfc3339(instant))
 }
 
-fn core_row_terminal_error(row: &chv_controlplane_store::MigrationRecord) -> ChvError {
+pub(crate) fn core_row_terminal_error(row: &chv_controlplane_store::MigrationRecord) -> ChvError {
     let message = row
         .error_message
         .clone()
         .unwrap_or_else(|| format!("Core migration {} ended in {}", row.migration_id, row.phase));
     let code = message
         .split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
-        .find(|token| token.starts_with("MIGRATION_") && token.len() > "MIGRATION_".len())
+        .find(|token| {
+            (token.starts_with("MIGRATION_") && token.len() > "MIGRATION_".len())
+                || *token == "INVALID_ARGUMENT"
+        })
         .unwrap_or("MIGRATION_FAILED")
         .to_string();
-    ChvError::Precondition {
-        code,
-        reason: message,
-    }
+    // `Precondition` renders as `{code}: {reason}`. Persisted row messages
+    // already carry the leading code; strip it so round-tripping a terminal
+    // Core row does not duplicate the prefix (e.g. `INVALID_ARGUMENT:
+    // INVALID_ARGUMENT: ...`).
+    let prefix = format!("{code}: ");
+    let reason = message
+        .strip_prefix(&prefix)
+        .unwrap_or(&message)
+        .to_string();
+    ChvError::Precondition { code, reason }
 }
 
 async fn core_refresh_row(
@@ -1959,29 +1983,23 @@ async fn core_park_needs_attention(
 }
 
 /// P7-5: park a non-terminal Core row after an unexpected executor/dispatch
-/// failure. Pre-send rows get the cleanup-pending marker so the reaper's
-/// owner-scoped cleanup can prove ticket/staging absence before rollback;
-/// post-send rows are parked `NeedsAttention` without cleanup or source
-/// resume. Terminal rows are never overwritten.
+/// failure. The repository atomically re-reads and classifies the fresh row
+/// with the same post-send boundary rule as the reaper. Pre-send rows get the
+/// cleanup-pending marker so the reaper's owner-scoped cleanup can prove
+/// ticket/staging absence before rollback; post-send rows are parked
+/// `NeedsAttention` with `core_cancel_state='needs_attention'`, no cleanup
+/// marker, and no source resume. Terminal rows are never overwritten.
 pub(crate) async fn park_core_dispatch_failure(
     pool: &chv_controlplane_store::StorePool,
     migration_id: &str,
     reason: &str,
-) {
+) -> Result<chv_controlplane_store::CoreDispatchParkOutcome, ChvError> {
     let repo = chv_controlplane_store::MigrationRepository::new(pool.clone());
-    let Ok(Some(fresh)) = repo.get(migration_id).await else {
-        return;
-    };
-    if chv_controlplane_store::is_terminal_phase(&fresh.phase) {
-        return;
-    }
-    if fresh.send_invoked_at.is_none() && fresh.destination_receiver_ready_at.is_none() {
-        let _ = repo.mark_core_cleanup_pending(migration_id, reason).await;
-        let _ = core_park_needs_attention(pool, migration_id, reason, None).await;
-    } else {
-        let _ =
-            core_park_needs_attention(pool, migration_id, reason, Some("needs_attention")).await;
-    }
+    repo.park_core_dispatch_failure(migration_id, reason, reason)
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("failed to park Core migration {migration_id}: {e}"),
+        })
 }
 
 async fn core_connect_node(
@@ -2391,6 +2409,7 @@ async fn core_dispatch_destination(
     orchestrator: &Orchestrator,
     row: &chv_controlplane_store::MigrationRecord,
     validated: &crate::migration_core::ValidatedCoreMigrationRow,
+    options: &chv_common::migration_tuning::MigrationSendOptions,
 ) -> Result<control_plane_node_api::control_plane_node_api::AckResponse, ChvError> {
     use control_plane_node_api::control_plane_node_api as proto;
     let mut client = core_connect_node(orchestrator, &row.destination_node_id).await?;
@@ -2402,7 +2421,7 @@ async fn core_dispatch_destination(
             &generation,
             &row.source_node_id,
             &row.destination_node_id,
-            core_migrate_config(String::new()),
+            core_migrate_config(String::new(), options),
             &row.operation_id,
             Some("control-plane"),
             &row.migration_id,
@@ -2430,6 +2449,7 @@ async fn core_dispatch_source(
     row: &chv_controlplane_store::MigrationRecord,
     validated: &crate::migration_core::ValidatedCoreMigrationRow,
     receiver_url: &str,
+    options: &chv_common::migration_tuning::MigrationSendOptions,
 ) -> Result<control_plane_node_api::control_plane_node_api::AckResponse, ChvError> {
     use control_plane_node_api::control_plane_node_api as proto;
     let mut client = core_connect_node(orchestrator, &row.source_node_id).await?;
@@ -2441,7 +2461,7 @@ async fn core_dispatch_source(
             &generation,
             &row.source_node_id,
             &row.destination_node_id,
-            core_migrate_config(receiver_url.to_string()),
+            core_migrate_config(receiver_url.to_string(), options),
             &row.operation_id,
             Some("control-plane"),
             &row.migration_id,
@@ -2812,7 +2832,14 @@ pub(crate) async fn execute_core_migration(
                         .await);
                     }
                     let mut dispatch_error = None;
-                    match core_dispatch_destination(orchestrator, &row, &validated).await {
+                    match core_dispatch_destination(
+                        orchestrator,
+                        &row,
+                        &validated,
+                        &config.migration_options,
+                    )
+                    .await
+                    {
                         Ok(ack) => {
                             if let Some(meta) = ack.result.as_ref() {
                                 if meta
@@ -2921,7 +2948,13 @@ pub(crate) async fn execute_core_migration(
                 // dispatch replay recovers the durable URL once receiver-ready.
                 let mut receiver_url = String::new();
                 if row.destination_receiver_ready_at.is_some() {
-                    let replay = core_dispatch_destination(orchestrator, &row, &validated).await;
+                    let replay = core_dispatch_destination(
+                        orchestrator,
+                        &row,
+                        &validated,
+                        &config.migration_options,
+                    )
+                    .await;
                     match replay {
                         Ok(ack) => {
                             if let Some(meta) = ack.result.as_ref() {
@@ -3091,24 +3124,30 @@ pub(crate) async fn execute_core_migration(
                     return Err(core_park_post_send_failure(pool, &row.migration_id, reason).await);
                 }
                 // Recover receiver URL from durable destination record via idempotent replay.
-                let receiver_url =
-                    match core_dispatch_destination(orchestrator, &row, &validated).await {
-                        Ok(ack) => ack
-                            .result
-                            .as_ref()
-                            .map(|meta| meta.receiver_url.clone())
-                            .unwrap_or_default(),
-                        Err(error) => {
-                            return Err(core_park_post_send_failure(
-                                pool,
-                                &row.migration_id,
-                                format!(
+                let receiver_url = match core_dispatch_destination(
+                    orchestrator,
+                    &row,
+                    &validated,
+                    &config.migration_options,
+                )
+                .await
+                {
+                    Ok(ack) => ack
+                        .result
+                        .as_ref()
+                        .map(|meta| meta.receiver_url.clone())
+                        .unwrap_or_default(),
+                    Err(error) => {
+                        return Err(core_park_post_send_failure(
+                            pool,
+                            &row.migration_id,
+                            format!(
                                 "destination receiver URL replay failed before source send: {error}"
                             ),
-                            )
-                            .await)
-                        }
-                    };
+                        )
+                        .await)
+                    }
+                };
                 if let Err(error) = validate_receiver_url(&plan, &receiver_url) {
                     return Err(core_park_post_send_failure(
                         pool,
@@ -3147,8 +3186,14 @@ pub(crate) async fn execute_core_migration(
                     }
                 }
                 row = core_refresh_row(orchestrator, &row.migration_id).await?;
-                let source_result =
-                    core_dispatch_source(orchestrator, &row, &validated, &receiver_url).await;
+                let source_result = core_dispatch_source(
+                    orchestrator,
+                    &row,
+                    &validated,
+                    &receiver_url,
+                    &config.migration_options,
+                )
+                .await;
                 match source_result {
                     Ok(ack) => {
                         if let Some(meta) = ack.result.as_ref() {
@@ -4250,6 +4295,43 @@ mod tests {
             dirty_blocks_remaining: 0,
             expected_placement_generation: 0,
         }
+    }
+
+    #[test]
+    fn core_migrate_config_carries_receiver_url_and_all_four_tuning_fields() {
+        use chv_common::migration_tuning::{MigrationSendOptions, MigrationTimeoutStrategy};
+        use control_plane_node_api::control_plane_node_api as proto;
+
+        let defaults = MigrationSendOptions::default();
+        let config = core_migrate_config("tcp://10.0.0.2:49152".to_string(), &defaults);
+        assert_eq!(config.receiver_url, "tcp://10.0.0.2:49152");
+        assert_eq!(
+            config.mode,
+            proto::MigrationMode::SharedStorageMemory as i32
+        );
+        assert_eq!(config.downtime_ms, Some(300));
+        assert_eq!(config.timeout_s, Some(3600));
+        assert_eq!(
+            config.timeout_strategy,
+            Some(proto::MigrationTimeoutStrategy::Cancel as i32)
+        );
+        assert_eq!(config.connections, Some(1));
+
+        let overridden = MigrationSendOptions {
+            downtime_ms: 750,
+            timeout_s: 120,
+            timeout_strategy: MigrationTimeoutStrategy::Ignore,
+            connections: 4,
+        };
+        let config = core_migrate_config(String::new(), &overridden);
+        assert_eq!(config.receiver_url, "");
+        assert_eq!(config.downtime_ms, Some(750));
+        assert_eq!(config.timeout_s, Some(120));
+        assert_eq!(
+            config.timeout_strategy,
+            Some(proto::MigrationTimeoutStrategy::Ignore as i32)
+        );
+        assert_eq!(config.connections, Some(4));
     }
 
     async fn seed_node(pool: &StorePool, node_id: &str, advertise: &str, management: &str) {

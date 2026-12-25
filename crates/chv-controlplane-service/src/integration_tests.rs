@@ -414,6 +414,7 @@ async fn test_disk_convergence_dirty_block_decrease() {
             timeout_multiplier: 1.0,
             pause_first: false,
             mode: MigrationMode::LocalPrecopy,
+            migration_options: chv_common::migration_tuning::MigrationSendOptions::default(),
         },
         bytes_transferred: 0,
         total_bytes: 0,
@@ -952,6 +953,7 @@ async fn test_performance_baseline_block_streaming_throughput() {
             timeout_multiplier: 1.0,
             pause_first: false,
             mode: MigrationMode::LocalPrecopy,
+            migration_options: chv_common::migration_tuning::MigrationSendOptions::default(),
         },
         bytes_transferred: 0,
         total_bytes: 0,
@@ -1272,6 +1274,7 @@ async fn test_migration_config_roundtrip_via_correlation_id() {
         timeout_multiplier: 1.0,
         pause_first: false,
         mode: MigrationMode::LocalPrecopy,
+        migration_options: chv_common::migration_tuning::MigrationSendOptions::default(),
     };
 
     let correlation_id = format!(
@@ -1282,7 +1285,8 @@ async fn test_migration_config_roundtrip_via_correlation_id() {
         config.total_timeout_seconds
     );
 
-    let (source, dest, parsed) = MigrationConfig::from_correlation_id(&correlation_id);
+    let (source, dest, parsed) = MigrationConfig::from_correlation_id(&correlation_id)
+        .expect("valid correlation_id round-trip");
     assert_eq!(source, "node-a");
     assert_eq!(dest, "node-b");
     assert_eq!(parsed.dirty_threshold_blocks, config.dirty_threshold_blocks);

@@ -12532,6 +12532,20 @@ impl LifecycleService for LifecycleServiceImplementation {
                  MIGRATION_MODE_LOCAL_PRECOPY or MIGRATION_MODE_SHARED_STORAGE_MEMORY"
             )));
         }
+        // Issue #1247: validate explicit CHV v53 migration send tuning (or
+        // default it for legacy/old-peer requests) at admission, before any
+        // operation is journaled or replayed. Explicit zero/out-of-range
+        // values and unknown strategies fail closed.
+        let migration_options = match request.config.as_ref() {
+            Some(config) => crate::migration::MigrationConfig::tuning_from_proto(config),
+            None => Ok(chv_common::migration_tuning::MigrationSendOptions::default()),
+        }
+        .map_err(|error| {
+            ControlPlaneServiceError::InvalidArgument(format!("invalid migration tuning: {error}"))
+        })?;
+        migration_options.validate().map_err(|error| {
+            ControlPlaneServiceError::InvalidArgument(format!("invalid migration tuning: {error}"))
+        })?;
         let pause_first = request.config.as_ref().is_some_and(|c| c.pause_first);
         let shared_storage = mode_value == proto::MigrationMode::SharedStorageMemory as i32;
         if shared_storage {
@@ -12663,12 +12677,17 @@ impl LifecycleService for LifecycleServiceImplementation {
         let mode_suffix = crate::migration::MigrationMode::from_proto(mode_value)
             .map(|mode| format!(":mode={}", mode.as_str()))
             .unwrap_or_default();
+        // Persist non-default tuning in the durable correlation_id carrier so
+        // retries/replay freeze the admitted values. Default tuning produces
+        // an empty suffix and preserves pre-#1247 correlation strings exactly.
+        let tuning_suffix = crate::migration::correlation_tuning_suffix(&migration_options);
         let correlation_id = format!(
-            "source={}:dest={}{}{}",
+            "source={}:dest={}{}{}{}",
             request.source_node_id,
             request.destination_node_id,
             if pause_first { ":pause_first=true" } else { "" },
             mode_suffix,
+            tuning_suffix,
         );
         // Resolve the request's durable idempotency key before any live
         // preflight: caller-supplied tokens use the fixed `request:<token>`

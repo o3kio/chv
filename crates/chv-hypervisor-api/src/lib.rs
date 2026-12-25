@@ -855,11 +855,17 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
 
     // --- Migration ---
     /// Initiate sending VM memory/state to a destination.
-    /// Calls PUT /api/v1/vm.send-migration with {"destination_url": "tcp://{host}:{port}"}
+    ///
+    /// Calls `PUT /api/v1/vm.send-migration` with `destination_url` plus the
+    /// four explicit Cloud Hypervisor v53 tuning fields from `options`
+    /// (`downtime_ms`, `timeout_s`, `timeout_strategy`, `connections`).
+    /// Implementations must validate the options and endpoint restrictions
+    /// before connecting or issuing the HTTP request.
     async fn send_migration(
         &self,
         vm_id: &str,
         destination_url: &str,
+        options: &chv_common::migration_tuning::MigrationSendOptions,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError>;
 

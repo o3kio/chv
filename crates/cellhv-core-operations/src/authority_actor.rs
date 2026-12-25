@@ -121,6 +121,7 @@ enum Request {
         Reply<MigrationRecord>,
     ),
     RecordMigrationSourceResumed(MigrationId, OperationId, Reply<MigrationRecord>),
+    RecordMigrationTimeoutCanceled(MigrationId, OperationId, Reply<MigrationRecord>),
     ClearMigrationSourceIntentPreSend(MigrationId, OperationId, String, Reply<MigrationRecord>),
     RecordMigrationStandbyPreparing(
         MigrationId,
@@ -773,6 +774,22 @@ impl AuthorityHandle {
         .await
     }
 
+    /// Records the typed `MIGRATION_TIMEOUT_CANCELED` proof that CH canceled
+    /// the timed-out transfer under `Cancel` and left the source running.
+    pub async fn record_migration_timeout_canceled(
+        &self,
+        migration_id: MigrationId,
+        operation_id: OperationId,
+    ) -> Result<MigrationRecord> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::RecordMigrationTimeoutCanceled(migration_id, operation_id, reply),
+            receive,
+        )
+        .await
+    }
+
     pub async fn clear_migration_source_intent_pre_send(
         &self,
         migration_id: MigrationId,
@@ -1316,6 +1333,17 @@ impl AuthorityActor {
                                 service
                                     .record_migration_source_resumed(&migration_id, &operation_id),
                             );
+                        }
+                        Request::RecordMigrationTimeoutCanceled(
+                            migration_id,
+                            operation_id,
+                            reply,
+                        ) => {
+                            let _ =
+                                reply.send(service.record_migration_timeout_canceled(
+                                    &migration_id,
+                                    &operation_id,
+                                ));
                         }
                         Request::ClearMigrationSourceIntentPreSend(
                             migration_id,

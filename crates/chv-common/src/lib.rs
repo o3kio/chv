@@ -126,6 +126,7 @@ pub mod datetime;
 pub mod firewall;
 pub mod hypervisor;
 pub mod migration_auth;
+pub mod migration_tuning;
 
 pub use clock::{Clock, ManualClock, SystemClock};
 

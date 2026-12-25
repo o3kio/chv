@@ -7337,13 +7337,204 @@ async fn test_lifecycle_migrate_vm_accepts_pause_first() {
         "source=node-656-a:dest=node-656-b:pause_first=true"
     );
     let (source, destination, config) =
-        crate::migration::MigrationConfig::from_correlation_id(&correlation_id);
+        crate::migration::MigrationConfig::from_correlation_id(&correlation_id)
+            .expect("persisted correlation_id must parse");
     assert_eq!(source, "node-656-a");
     assert_eq!(destination, "node-656-b");
     assert!(
         config.pause_first,
         "the persisted correlation id must round-trip pause_first=true"
     );
+}
+
+/// Issue #1247: explicit CHV v53 tuning is validated at CP admission before
+/// any operation or migration row is journaled. Zero/out-of-range values and
+/// unknown strategies fail closed rather than being coerced to defaults.
+#[tokio::test]
+async fn test_lifecycle_migrate_vm_rejects_invalid_tuning_before_journaling() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let service = lifecycle_service_for_migration_test(&pool);
+
+    for (label, config, field) in [
+        (
+            "zero downtime",
+            proto::MigrationConfig {
+                pause_first: true,
+                downtime_ms: Some(0),
+                ..Default::default()
+            },
+            "downtime_ms",
+        ),
+        (
+            "zero timeout",
+            proto::MigrationConfig {
+                pause_first: true,
+                timeout_s: Some(0),
+                ..Default::default()
+            },
+            "timeout_s",
+        ),
+        (
+            "zero connections",
+            proto::MigrationConfig {
+                pause_first: true,
+                connections: Some(0),
+                ..Default::default()
+            },
+            "connections",
+        ),
+        (
+            "too many connections",
+            proto::MigrationConfig {
+                pause_first: true,
+                connections: Some(129),
+                ..Default::default()
+            },
+            "connections",
+        ),
+        (
+            "unknown strategy",
+            proto::MigrationConfig {
+                pause_first: true,
+                timeout_strategy: Some(99),
+                ..Default::default()
+            },
+            "timeout_strategy",
+        ),
+    ] {
+        let err = service
+            .migrate_vm(migrate_vm_request("node-656-a", Some(config)), None)
+            .await
+            .expect_err(label);
+        match err {
+            ControlPlaneServiceError::InvalidArgument(msg) => {
+                assert!(
+                    msg.contains("invalid migration tuning"),
+                    "{label} must name the tuning admission refusal: {msg}"
+                );
+                assert!(
+                    msg.contains(field),
+                    "{label} refusal must identify {field}: {msg}"
+                );
+            }
+            other => panic!("expected InvalidArgument for {label}, got {other:?}"),
+        }
+    }
+
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM operations), (SELECT COUNT(*) FROM migrations)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        counts,
+        (0, 0),
+        "invalid tuning must be refused before any operation or migration is journaled"
+    );
+}
+
+/// Issue #1247: explicit tuning is admitted, frozen into the durable
+/// correlation_id carrier, and replayed without rewriting it. Reusing the
+/// same operation id with different tuning is refused as a different
+/// migration configuration.
+#[tokio::test]
+async fn test_lifecycle_migrate_vm_freezes_explicit_tuning_for_replay() {
+    use chv_common::migration_tuning::{MigrationSendOptions, MigrationTimeoutStrategy};
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_migration_fixture(&pool, "node-656-a").await;
+    let service = lifecycle_service_for_migration_test(&pool);
+
+    let mut request = migrate_vm_request(
+        "node-656-a",
+        Some(proto::MigrationConfig {
+            pause_first: true,
+            downtime_ms: Some(750),
+            timeout_s: Some(120),
+            timeout_strategy: Some(proto::MigrationTimeoutStrategy::Ignore as i32),
+            connections: Some(4),
+            ..Default::default()
+        }),
+    );
+    request.meta.as_mut().unwrap().operation_id = "tuning-freeze-token".into();
+    let ack = service
+        .migrate_vm(request.clone(), None)
+        .await
+        .expect("explicit valid tuning must be admitted");
+    let operation_id = ack
+        .result
+        .as_ref()
+        .expect("ack result")
+        .operation_id
+        .clone();
+
+    let expected_correlation = "source=node-656-a:dest=node-656-b:pause_first=true:downtime_ms=750:timeout_s=120:timeout_strategy=ignore:connections=4";
+    let correlation: String =
+        sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+            .bind(&operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(correlation, expected_correlation);
+    let (_, _, parsed) = crate::migration::MigrationConfig::from_correlation_id(&correlation)
+        .expect("persisted frozen tuning correlation must parse");
+    assert_eq!(
+        parsed.migration_options,
+        MigrationSendOptions {
+            downtime_ms: 750,
+            timeout_s: 120,
+            timeout_strategy: MigrationTimeoutStrategy::Ignore,
+            connections: 4,
+        }
+    );
+
+    let replay_ack = service
+        .migrate_vm(request.clone(), None)
+        .await
+        .expect("same replay with frozen tuning must succeed");
+    assert_eq!(
+        replay_ack.result.as_ref().map(|r| r.operation_id.as_str()),
+        Some(operation_id.as_str())
+    );
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1, "replay must not journal a second operation");
+    let persisted: String =
+        sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+            .bind(&operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        persisted, expected_correlation,
+        "replay must not rewrite the frozen tuning carrier"
+    );
+
+    let mut changed = request;
+    changed.config.as_mut().unwrap().downtime_ms = Some(999);
+    let err = service
+        .migrate_vm(changed, None)
+        .await
+        .expect_err("different tuning on the same operation id must conflict");
+    match err {
+        ControlPlaneServiceError::Conflict(msg) => assert!(
+            msg.contains("different migration configuration"),
+            "unexpected conflict: {msg}"
+        ),
+        other => panic!("expected Conflict for changed tuning on replay, got {other:?}"),
+    }
+    let persisted_after: String =
+        sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+            .bind(&operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(persisted_after, expected_correlation);
 }
 
 /// E09 (ADR-033 §3): `shared_storage_memory` is admitted without
@@ -7381,7 +7572,8 @@ async fn test_lifecycle_migrate_vm_accepts_shared_storage_mode() {
         correlation_id,
         "source=node-656-a:dest=node-656-b:mode=shared_storage_memory"
     );
-    let (_, _, config) = crate::migration::MigrationConfig::from_correlation_id(&correlation_id);
+    let (_, _, config) = crate::migration::MigrationConfig::from_correlation_id(&correlation_id)
+        .expect("persisted mode correlation must parse");
     assert_eq!(
         config.mode,
         crate::migration::MigrationMode::SharedStorageMemory
@@ -35411,6 +35603,88 @@ async fn core_migration_admission_is_atomic_and_idempotent_replay_skips_live_obs
 
     source_server.abort();
     dest_server.abort();
+}
+
+/// Issue #1247: Core-lane admission accepts explicit tuning, persists the
+/// frozen values in the durable correlation_id carrier, and replays the same
+/// operation without rewriting them.
+#[tokio::test]
+async fn core_migration_admission_freezes_explicit_tuning_for_replay() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let (service, _source_state, _dest_state, _dir, source_server, dest_server) =
+        seed_core_migration_admission_fixture(
+            &pool,
+            proto::ObserveVmCoreStateStatus::Found,
+            proto::ObserveVmCoreStateStatus::Absent,
+            true,
+        )
+        .await;
+
+    let mut request = core_migrate_vm_request("core-tuning");
+    request.config = Some(proto::MigrationConfig {
+        mode: proto::MigrationMode::SharedStorageMemory as i32,
+        downtime_ms: Some(900),
+        timeout_s: Some(180),
+        timeout_strategy: Some(proto::MigrationTimeoutStrategy::Ignore as i32),
+        connections: Some(2),
+        ..Default::default()
+    });
+    let ack = service
+        .migrate_vm(request.clone(), None)
+        .await
+        .expect("Core migration with explicit tuning must be admitted");
+    let operation_id = ack
+        .result
+        .as_ref()
+        .expect("ack result")
+        .operation_id
+        .clone();
+    let migration_id = format!("mig-{operation_id}");
+
+    let expected_correlation = "source=node-656-a:dest=node-656-b:mode=shared_storage_memory:downtime_ms=900:timeout_s=180:timeout_strategy=ignore:connections=2";
+    let correlation: String =
+        sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+            .bind(&operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(correlation, expected_correlation);
+
+    let replay_ack = service
+        .migrate_vm(request, None)
+        .await
+        .expect("Core replay with same tuning must succeed");
+    assert_eq!(
+        replay_ack.result.as_ref().map(|r| r.operation_id.as_str()),
+        Some(operation_id.as_str())
+    );
+    let persisted: String =
+        sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+            .bind(&operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        persisted, expected_correlation,
+        "Core replay must preserve the frozen tuning carrier"
+    );
+    let row = chv_controlplane_store::MigrationRepository::new(pool.clone())
+        .get(&migration_id)
+        .await
+        .unwrap()
+        .expect("Core migration row");
+    assert_eq!(row.migration_lane, "core");
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM operations), (SELECT COUNT(*) FROM migrations)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (1, 1));
+
+    drop(source_server);
+    drop(dest_server);
 }
 
 #[tokio::test]

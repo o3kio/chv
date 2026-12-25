@@ -347,6 +347,42 @@ impl ControlPlaneMutationService {
         requested_by: String,
         audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<MutateVmResponse, BffError> {
+        self.migrate_vm_mode_aware_with_tuning(
+            vm_id,
+            target_node_id,
+            pause_first,
+            mode,
+            None,
+            None,
+            requested_by,
+            audit,
+        )
+        .await
+    }
+
+    /// Issue #1247: mode-aware BFF migrate gate with optional advanced CHV
+    /// v53 send tuning. Omitted values stay absent on the wire so CP admission
+    /// resolves the CHV-owned defaults; explicit values are validated here
+    /// too and fail closed before any VM lookup or lifecycle dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn migrate_vm_mode_aware_with_tuning(
+        &self,
+        vm_id: String,
+        target_node_id: String,
+        pause_first: bool,
+        mode: Option<proto::MigrationMode>,
+        downtime_ms: Option<u64>,
+        timeout_s: Option<u64>,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        chv_common::migration_tuning::MigrationSendOptions::resolve_optional(
+            downtime_ms,
+            timeout_s,
+            None,
+            None,
+        )
+        .map_err(|error| BffError::BadRequest(format!("invalid migration tuning: {error}")))?;
         let mut insert = None;
         let coupling = build_coupling(audit, &mut insert);
         let mode_value = mode.map(|mode| mode as i32).unwrap_or(0);
@@ -410,10 +446,8 @@ impl ControlPlaneMutationService {
                     source_node_id: source_node_id.clone(),
                     destination_node_id: target_node_id,
                     // Issue #394 Option C: the operator's opt-in
-                    // stop-the-world mode. The tuning fields stay 0
-                    // ("use stord's defaults") — pause_first is the only
-                    // field the agent currently reads. E09 adds the mode as
-                    // an additive carrier.
+                    // stop-the-world mode. E09 adds the mode as an additive
+                    // carrier; #1247 adds the optional tuning fields below.
                     config: Some(proto::MigrationConfig {
                         dirty_threshold_blocks: 0,
                         max_convergence_rounds: 0,
@@ -426,6 +460,13 @@ impl ControlPlaneMutationService {
                         allow_insecure_unauthenticated: false,
                         mode: mode_value,
                         receiver_url: String::new(),
+                        // Issue #1247: additive optional advanced tuning. The
+                        // resolved CHV defaults are applied by CP admission
+                        // and always serialized by the runtime adapter.
+                        downtime_ms,
+                        timeout_s,
+                        timeout_strategy: None,
+                        connections: None,
                     }),
                     ..Default::default()
                 },
@@ -2494,6 +2535,42 @@ impl MutationService for ControlPlaneMutationService {
         .await
     }
 
+    /// Issue #1247: mode-aware migration with optional advanced tuning.
+    #[allow(clippy::too_many_arguments)]
+    async fn migrate_vm_with_mode_and_audit_and_tuning(
+        &self,
+        vm_id: String,
+        target_node_id: String,
+        pause_first: bool,
+        mode: Option<String>,
+        downtime_ms: Option<u64>,
+        timeout_s: Option<u64>,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        let mode = match mode.as_deref().map(str::trim) {
+            None | Some("") | Some("local_precopy") => None,
+            Some("shared_storage_memory") => Some(proto::MigrationMode::SharedStorageMemory),
+            Some(other) => {
+                return Err(BffError::BadRequest(format!(
+                    "unknown migration mode '{other}': expected local_precopy or \
+                     shared_storage_memory"
+                )))
+            }
+        };
+        self.migrate_vm_mode_aware_with_tuning(
+            vm_id,
+            target_node_id,
+            pause_first,
+            mode,
+            downtime_ms,
+            timeout_s,
+            requested_by,
+            audit,
+        )
+        .await
+    }
+
     async fn snapshot_vm(
         &self,
         vm_id: String,
@@ -3901,6 +3978,99 @@ mod tests {
             request.config.as_ref().expect("config").mode,
             proto::MigrationMode::Unspecified as i32,
             "the legacy path must not carry a mode"
+        );
+    }
+
+    /// Issue #1247: explicit valid tuning is forwarded to the lifecycle
+    /// request; invalid tuning fails closed before VM lookup or dispatch.
+    #[tokio::test]
+    async fn migrate_vm_forwards_explicit_tuning_and_rejects_invalid_locally() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-656', 'host', 'host')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vms (vm_id, display_name, node_id) VALUES ('vm-656', 'vm-656', 'node-656')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let migrate_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = ControlPlaneMutationService::new(
+            pool,
+            std::sync::Arc::new(RecordingLifecycle {
+                attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                migrate_calls: migrate_calls.clone(),
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_error: None,
+                attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                replace_network_attachment_calls: std::sync::Arc::new(std::sync::Mutex::new(
+                    Vec::new(),
+                )),
+            }),
+        );
+
+        service
+            .migrate_vm_mode_aware_with_tuning(
+                "vm-656".to_string(),
+                "node-656-b".to_string(),
+                true,
+                None,
+                Some(750),
+                Some(120),
+                "test-user".to_string(),
+                None,
+            )
+            .await
+            .expect("explicit valid tuning must be forwarded");
+        {
+            let calls = migrate_calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            let config = calls[0].config.as_ref().expect("config");
+            assert_eq!(config.downtime_ms, Some(750));
+            assert_eq!(config.timeout_s, Some(120));
+            assert_eq!(config.timeout_strategy, None);
+            assert_eq!(config.connections, None);
+            assert_eq!(
+                config.mode,
+                proto::MigrationMode::Unspecified as i32,
+                "legacy mode must stay absent"
+            );
+        }
+
+        for (label, downtime_ms, timeout_s) in [
+            ("zero downtime", Some(0), None),
+            ("zero timeout", None, Some(0)),
+        ] {
+            let err = service
+                .migrate_vm_mode_aware_with_tuning(
+                    "missing-vm".to_string(),
+                    "node-656-b".to_string(),
+                    true,
+                    None,
+                    downtime_ms,
+                    timeout_s,
+                    "test-user".to_string(),
+                    None,
+                )
+                .await
+                .expect_err(label);
+            assert!(
+                matches!(err, BffError::BadRequest(ref message) if message.contains("invalid migration tuning")),
+                "{label} must be rejected as bad request: {err:?}"
+            );
+        }
+        assert_eq!(
+            migrate_calls.lock().unwrap().len(),
+            1,
+            "invalid tuning must not dispatch or look up a VM"
         );
     }
 

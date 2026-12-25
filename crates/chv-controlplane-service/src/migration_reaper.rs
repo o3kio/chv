@@ -3320,16 +3320,8 @@ fn core_cancel_boundary_reached(record: &MigrationRecord) -> bool {
 /// `Cutover`/`Activating` are fail-closed post-send even if a marker is
 /// somehow missing; any unexpected non-terminal phase is also treated as
 /// post-send rather than as rollback-safe.
-fn core_post_send_boundary_reached(record: &MigrationRecord) -> bool {
-    !(record.send_invoked_at.is_none()
-        && record.destination_receiver_ready_at.is_none()
-        && record.cutover_at.is_none()
-        && record.destination_activation_observed_at.is_none()
-        && record.destination_promoted_at.is_none()
-        && matches!(
-            record.phase.as_str(),
-            "Pending" | "PreflightPassed" | "Prepared" | "Transferring"
-        ))
+pub(crate) fn core_post_send_boundary_reached(record: &MigrationRecord) -> bool {
+    record.core_post_send_boundary_reached()
 }
 
 /// Validate the immutable Core fence/identity set persisted on a `core` row
