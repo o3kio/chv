@@ -290,6 +290,8 @@ export type VmSummary = {
 	desired_power_state?: string;
 	/** P5-L4: control-plane desired-state generation; 0 when no desired-state row exists. */
 	desired_generation?: number;
+	/** #1250: read-only stable SMBIOS platform UUID; null/undefined when unassigned. */
+	platform_uuid?: string | null;
 	/** #799: the observed power state; null when there is no real observation. */
 	observed_power_state?: string | null;
 	/** #799: where `power_state` came from. */

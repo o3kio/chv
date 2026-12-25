@@ -1391,6 +1391,7 @@ impl CloudHypervisorCoreRuntime {
             cloud_init_userdata: definition.cloud_init_userdata.clone(),
             hypervisor_overrides: definition.hypervisor_tuning.as_ref().map(tuning_to_legacy),
             vsock,
+            platform_identity: definition.platform.clone(),
         };
 
         if let Err(e) = self.adapter.create_vm(&config, Some(op_id)).await {
@@ -5819,10 +5820,13 @@ impl CloudHypervisorCoreRuntime {
     ///
     /// When Core acceptance classified the update as `MetadataOnly` (compute
     /// unchanged; metadata may have changed or the update may be a complete
-    /// no-op), convergence is journal-only: no adapter/VMM call, no `vm.info`
-    /// read, no `vm-config.json` write and no VMM teardown. Legacy journals
-    /// that omit the classification fall back to the existing compute-update
-    /// path below.
+    /// no-op), convergence is journal-only: no compute call, no `vm.info` read
+    /// (unless a platform identity must be converged), no VMM teardown. #1250
+    /// one-time platform identity assignment (`None -> Some`) is metadata-only;
+    /// it atomically rewrites only the persisted next-boot `vm-config.json`
+    /// through the adapter, never mutating a live VMM. Legacy journals that
+    /// omit the classification fall back to the existing compute-update path
+    /// below.
     ///
     /// For compute changes the adapter owns the per-VM lifecycle lock across
     /// inspection, persisted next-boot config convergence, and any VMM side
@@ -5853,11 +5857,23 @@ impl CloudHypervisorCoreRuntime {
             return Err(RuntimeFailure::InvalidRequest);
         }
         if operation.update_vm_effect == Some(cellhv_core_types::UpdateVmEffect::MetadataOnly) {
-            info!(
-                vm_id,
-                operation_id = op_id,
-                "compute-unchanged vm update converged without VMM or adapter effect"
-            );
+            if let Some(platform) = &definition.platform {
+                self.adapter
+                    .update_vm_platform_identity(vm_id, platform, Some(op_id))
+                    .await
+                    .map_err(Self::map_update_err)?;
+                info!(
+                    vm_id,
+                    operation_id = op_id,
+                    "metadata-only vm update converged persisted platform identity for next cold boot/respawn"
+                );
+            } else {
+                info!(
+                    vm_id,
+                    operation_id = op_id,
+                    "compute-unchanged vm update converged without VMM or adapter effect"
+                );
+            }
             return Ok(None);
         }
         let outcome = self
@@ -10415,6 +10431,7 @@ impl CloudHypervisorCoreRuntime {
             cloud_init_userdata: definition.cloud_init_userdata.clone(),
             hypervisor_overrides: Some(overrides),
             vsock,
+            platform_identity: definition.platform.clone(),
         };
         if let Err(error) = self.adapter.create_vm(&config, Some(op_id)).await {
             let (code, reason) = Self::migration_error_record(&error);
@@ -11266,6 +11283,7 @@ mod tests {
                 ..HypervisorTuning::default()
             }),
             vsock: None,
+            platform: None,
         }
     }
 

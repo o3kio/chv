@@ -5976,6 +5976,138 @@ mod tests {
         .is_err());
     }
 
+    /// #1250: snapshot-vs-persisted comparison stays strict for the stable
+    /// SMBIOS identity while accepting legacy Cloud Hypervisor key aliases.
+    #[test]
+    fn platform_identity_restore_comparison_accepts_aliases_and_refuses_drift() {
+        let (_dir, vm_dir) = config_vm_fixture();
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let mut old_persisted = base_persisted(&vm_dir);
+        let old_snapshot = full_ch_default_config(&vm_dir);
+        // Pre-#1250 persisted/snapshot configs carry no platform identity and
+        // must still compare equal exactly as before.
+        assert!(
+            old_persisted.get("platform").is_none(),
+            "old persisted fixture must not have platform identity"
+        );
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&old_snapshot, &old_persisted, &vm_dir),
+            Ok(())
+        );
+
+        let mut persisted = old_persisted.clone();
+        persisted["platform"] = json!({
+            "system_uuid": uuid,
+            "system_serial_number": "vm-platform",
+            "oem_strings": ["asset-01"],
+            "kvm_hyperv": true,
+        });
+        let mut snapshot = old_snapshot.clone();
+        snapshot["platform"] = json!({
+            "system_uuid": uuid,
+            "system_serial_number": "vm-platform",
+            "oem_strings": ["asset-01"],
+        });
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&snapshot, &persisted, &vm_dir),
+            Ok(()),
+            "persisted legacy kvm_hyperv may coexist with the canonical identity"
+        );
+
+        // Deprecated Cloud Hypervisor aliases normalize to the same canonical
+        // keys for exact comparison.
+        let mut aliased_snapshot = old_snapshot.clone();
+        aliased_snapshot["platform"] = json!({
+            "uuid": uuid,
+            "serial_number": "vm-platform",
+            "smbios_oem_strings": ["asset-01"],
+        });
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&aliased_snapshot, &persisted, &vm_dir),
+            Ok(()),
+            "legacy aliases in a restored config must map to canonical keys"
+        );
+
+        // Multiple aliases for one canonical field are refused.
+        let mut duplicate_alias = old_snapshot.clone();
+        duplicate_alias["platform"] = json!({
+            "system_uuid": uuid,
+            "uuid": uuid,
+            "system_serial_number": "vm-platform",
+        });
+        assert!(
+            validate_snapshot_config_against_persisted(&duplicate_alias, &persisted, &vm_dir)
+                .is_err()
+        );
+
+        for (label, platform) in [
+            (
+                "uuid drift",
+                json!({
+                    "system_uuid": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+                    "system_serial_number": "vm-platform",
+                    "oem_strings": ["asset-01"],
+                }),
+            ),
+            (
+                "serial drift",
+                json!({
+                    "system_uuid": uuid,
+                    "system_serial_number": "vm-other",
+                    "oem_strings": ["asset-01"],
+                }),
+            ),
+            (
+                "oem drift",
+                json!({
+                    "system_uuid": uuid,
+                    "system_serial_number": "vm-platform",
+                    "oem_strings": ["asset-02"],
+                }),
+            ),
+            ("missing identity", json!({ "kvm_hyperv": true })),
+        ] {
+            let mut drifted = old_snapshot.clone();
+            drifted["platform"] = platform;
+            assert!(
+                validate_snapshot_config_against_persisted(&drifted, &persisted, &vm_dir).is_err(),
+                "{label} must be refused, not normalized away"
+            );
+        }
+
+        // A restored snapshot cannot introduce a kvm_hyperv key (it is only
+        // tolerated in legacy persisted configs), nor inject identity into an
+        // old no-identity persisted config.
+        let mut snapshot_kvm = old_snapshot.clone();
+        snapshot_kvm["platform"] = json!({
+            "system_uuid": uuid,
+            "system_serial_number": "vm-platform",
+            "oem_strings": ["asset-01"],
+            "kvm_hyperv": true,
+        });
+        assert!(
+            validate_snapshot_config_against_persisted(&snapshot_kvm, &persisted, &vm_dir).is_err()
+        );
+        let mut fresh_identity_snapshot = old_snapshot;
+        fresh_identity_snapshot["platform"] = json!({
+            "system_uuid": uuid,
+            "system_serial_number": "vm-platform",
+        });
+        assert!(validate_snapshot_config_against_persisted(
+            &fresh_identity_snapshot,
+            &old_persisted,
+            &vm_dir
+        )
+        .is_err());
+        old_persisted["platform"] = json!({ "kvm_hyperv": true });
+        assert!(validate_snapshot_config_against_persisted(
+            &fresh_identity_snapshot,
+            &old_persisted,
+            &vm_dir
+        )
+        .is_err());
+    }
+
     #[test]
     fn debug_console_cpus_and_memory_defaults_are_strict() {
         let (_dir, vm_dir) = config_vm_fixture();

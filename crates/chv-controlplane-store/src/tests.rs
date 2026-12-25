@@ -2467,6 +2467,7 @@ async fn test_upsert_vm_rejects_stale_generation() {
         boot_mode: None,
         desired_power_state: Some("on".to_string()),
         vsock_enabled: None,
+        platform_uuid: None,
         requested_unix_ms: 1000,
     };
 
@@ -2513,6 +2514,7 @@ async fn test_upsert_vm_accepts_newer_generation() {
         boot_mode: None,
         desired_power_state: Some("on".to_string()),
         vsock_enabled: None,
+        platform_uuid: None,
         requested_unix_ms: 1000,
     };
 
@@ -2556,6 +2558,7 @@ async fn test_upsert_vm_accepts_same_generation_idempotent() {
         boot_mode: None,
         desired_power_state: Some("on".to_string()),
         vsock_enabled: None,
+        platform_uuid: None,
         requested_unix_ms: 1000,
     };
 
@@ -2590,6 +2593,7 @@ async fn test_upsert_vm_audit_is_atomic_with_the_desired_state_write() {
         boot_mode: None,
         desired_power_state: Some("on".to_string()),
         vsock_enabled: None,
+        platform_uuid: None,
         requested_unix_ms: 1000,
     };
     repo.upsert_vm(&input, None).await.unwrap();
@@ -2698,6 +2702,7 @@ async fn test_upsert_vm_audit_commit_failure_rolls_back_the_desired_state_write(
         boot_mode: None,
         desired_power_state: Some("on".to_string()),
         vsock_enabled: None,
+        platform_uuid: None,
         requested_unix_ms: 1000,
     };
     repo.upsert_vm(&input, None).await.unwrap();
@@ -5328,6 +5333,7 @@ async fn test_set_vm_resources_stale_vs_not_found() {
         boot_mode: None,
         desired_power_state: Some("on".to_string()),
         vsock_enabled: None,
+        platform_uuid: None,
         requested_unix_ms: 1000,
     };
     repo.upsert_vm(&vm_input, None).await.unwrap();
@@ -5395,6 +5401,7 @@ async fn test_set_vm_metadata_atomic_cas_clear_and_tombstone() {
             boot_mode: None,
             desired_power_state: Some("Running".into()),
             vsock_enabled: None,
+            platform_uuid: None,
             requested_unix_ms: 1_000,
         },
         None,
@@ -5612,6 +5619,7 @@ async fn test_vm_fragment_reconcile_preserves_operator_metadata() {
         boot_mode: None,
         desired_power_state: Some("Running".into()),
         vsock_enabled: None,
+        platform_uuid: None,
         requested_unix_ms: generation as i64 * 1_000,
     };
     repo.upsert_vm(&fragment(1), None).await.unwrap();
@@ -7350,6 +7358,7 @@ async fn test_upsert_vm_vsock_opt_in_defaults_off_and_is_preserved_by_unspecifie
         boot_mode: None,
         desired_power_state: Some("Running".to_string()),
         vsock_enabled: None,
+        platform_uuid: None,
         requested_unix_ms: 1000,
     };
 
@@ -22737,13 +22746,13 @@ async fn migration_0105_clean_populated_upgrade_preserves_rows_and_enforces_uniq
 
     crate::run_migrations(&pool, None)
         .await
-        .expect("clean populated pre-0105 database must upgrade through 0108");
+        .expect("clean populated pre-0105 database must upgrade through 0110");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        108
+        110
     );
     let indexes: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master \
@@ -22853,5 +22862,260 @@ async fn migration_0105_post_preflight_duplicate_insert_reports_conflict_and_sta
     assert_eq!(
         rows, 2,
         "conflicting rows must be preserved for operator resolution"
+    );
+}
+
+fn platform_desired_state_input(vm_id: &str, platform_uuid: Option<&str>) -> VmDesiredStateInput {
+    VmDesiredStateInput {
+        vm_id: ResourceId::new(vm_id).unwrap(),
+        node_id: None,
+        display_name: format!("VM {vm_id}"),
+        tenant_id: None,
+        placement_policy: None,
+        desired_generation: Generation::new(1),
+        desired_status: Some("Running".to_string()),
+        requested_by: Some("tester".to_string()),
+        updated_by: Some("tester".to_string()),
+        target_node_id: None,
+        cpu_count: Some(2),
+        memory_bytes: Some(1024),
+        image_ref: Some("/kernel".to_string()),
+        boot_mode: None,
+        desired_power_state: Some("Running".to_string()),
+        vsock_enabled: None,
+        platform_uuid: platform_uuid.map(str::to_string),
+        requested_unix_ms: 1000,
+    }
+}
+
+#[tokio::test]
+async fn test_vm_platform_uuid_upsert_validates_and_never_overwrites() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    let vm_id = "vm-platform-preserve";
+
+    for invalid in [
+        "550E8400-E29B-41D4-A716-446655440000",
+        "550e8400e29b41d4a716446655440000",
+        "not-a-uuid",
+    ] {
+        let error = repo
+            .upsert_vm(&platform_desired_state_input(vm_id, Some(invalid)), None)
+            .await
+            .expect_err("invalid platform_uuid must be refused");
+        assert!(
+            matches!(error, StoreError::InvalidConfiguration { .. }),
+            "unexpected error for {invalid:?}: {error:?}"
+        );
+    }
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vm_desired_state WHERE vm_id = ?")
+        .bind(vm_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "validation failure must not insert a row");
+
+    let first = "550e8400-e29b-41d4-a716-446655440000";
+    let other = "6ba7b810-9dad-41d1-80b4-00c04fd430c8";
+    repo.upsert_vm(&platform_desired_state_input(vm_id, Some(first)), None)
+        .await
+        .unwrap();
+
+    let mut without = platform_desired_state_input(vm_id, None);
+    without.desired_generation = Generation::new(2);
+    repo.upsert_vm(&without, None).await.unwrap();
+    let persisted: Option<String> =
+        sqlx::query_scalar("SELECT platform_uuid FROM vm_desired_state WHERE vm_id = ?")
+            .bind(vm_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(persisted.as_deref(), Some(first));
+
+    let mut changed = platform_desired_state_input(vm_id, Some(other));
+    changed.desired_generation = Generation::new(3);
+    repo.upsert_vm(&changed, None).await.unwrap();
+    let persisted: Option<String> =
+        sqlx::query_scalar("SELECT platform_uuid FROM vm_desired_state WHERE vm_id = ?")
+            .bind(vm_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        persisted.as_deref(),
+        Some(first),
+        "a persisted platform UUID must never be regenerated or overwritten"
+    );
+    assert_eq!(
+        repo.ensure_vm_platform_uuid(&ResourceId::new(vm_id).unwrap())
+            .await
+            .unwrap(),
+        first
+    );
+}
+
+#[tokio::test]
+async fn test_ensure_vm_platform_uuid_assigns_once_and_rejects_bad_storage() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    let vm_id = "vm-platform-ensure";
+
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES (?, 'VM ensure')")
+        .bind(vm_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state (vm_id, desired_generation, platform_uuid) \
+         VALUES (?, 1, NULL)",
+    )
+    .bind(vm_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let resource_id = ResourceId::new(vm_id).unwrap();
+    let assigned = repo.ensure_vm_platform_uuid(&resource_id).await.unwrap();
+    chv_common::platform::validate_platform_uuid(&assigned).unwrap();
+    assert_eq!(assigned.as_bytes()[14], b'4');
+    assert!(matches!(assigned.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
+    assert_eq!(
+        repo.ensure_vm_platform_uuid(&resource_id).await.unwrap(),
+        assigned,
+        "repeated ensure must return the same persisted UUID"
+    );
+
+    let missing = ResourceId::new("vm-platform-missing").unwrap();
+    assert!(matches!(
+        repo.ensure_vm_platform_uuid(&missing).await,
+        Err(StoreError::NotFound {
+            entity: "vm_desired_state",
+            ..
+        })
+    ));
+
+    // The migration CHECK only bounds length; a malformed 36-byte stored
+    // value must still fail closed rather than reach dispatch.
+    sqlx::query("UPDATE vm_desired_state SET platform_uuid = ? WHERE vm_id = ?")
+        .bind("550E8400-E29B-41D4-A716-446655440000")
+        .bind(vm_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.ensure_vm_platform_uuid(&resource_id).await,
+        Err(StoreError::InvalidConfiguration { .. })
+    ));
+}
+
+#[tokio::test]
+async fn test_migration_0110_backfills_existing_vm_platform_uuids_once() {
+    use std::str::FromStr as _;
+
+    fn migration_version(entry: &std::fs::DirEntry) -> Option<u64> {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .split('_')
+            .next()
+            .and_then(|prefix| prefix.parse().ok())
+    }
+
+    let source = crate::migrations_path(None).into_owned();
+    let staging = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(&source).unwrap() {
+        let entry = entry.unwrap();
+        let Some(version) = migration_version(&entry) else {
+            continue;
+        };
+        if version < 110 {
+            std::fs::copy(entry.path(), staging.path().join(entry.file_name())).unwrap();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("platform-0110.db").display());
+    let options = sqlx::sqlite::SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::migrate::Migrator::new(staging.path())
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    let pre_row: Option<String> =
+        sqlx::query_scalar("SELECT platform_uuid FROM vm_desired_state LIMIT 1")
+            .fetch_optional(&pool)
+            .await
+            .unwrap_or(None);
+    assert!(
+        pre_row.is_none(),
+        "pre-0110 schema must not have platform_uuid"
+    );
+
+    for vm_id in ["vm-pre-a", "vm-pre-b"] {
+        sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES (?, ?)")
+            .bind(vm_id)
+            .bind(vm_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO vm_desired_state (vm_id, desired_generation) VALUES (?, 1)")
+            .bind(vm_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    crate::migrator(None)
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    let rows: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT vm_id, platform_uuid FROM vm_desired_state ORDER BY vm_id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 2);
+    let mut uuids = Vec::new();
+    for (vm_id, uuid) in &rows {
+        let uuid = uuid
+            .as_deref()
+            .unwrap_or_else(|| panic!("missing backfill for {vm_id}"));
+        chv_common::platform::validate_platform_uuid(uuid).unwrap();
+        assert_eq!(uuid.as_bytes()[14], b'4', "{vm_id}: {uuid}");
+        assert!(
+            matches!(uuid.as_bytes()[19], b'8' | b'9' | b'a' | b'b'),
+            "{vm_id}: {uuid}"
+        );
+        uuids.push(uuid.to_string());
+    }
+    assert_ne!(uuids[0], uuids[1], "each row must receive a fresh UUID");
+
+    crate::migrator(None)
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    let after: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT vm_id, platform_uuid FROM vm_desired_state ORDER BY vm_id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        after, rows,
+        "a repeat migration run must not regenerate UUIDs"
     );
 }

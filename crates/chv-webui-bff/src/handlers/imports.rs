@@ -214,15 +214,16 @@ pub async fn import_vm(
     // its boot volume_id are new, so there is no prior intent to order
     // against; generations are scoped per resource and later mutations
     // reserve from the durable sequence.
-    // Insert VM desired state
+    // Insert VM desired state. #1250: assign the stable platform UUID once.
+    let platform_uuid = chv_common::platform::generate_platform_uuid();
     let insert_vds = sqlx::query(
         r#"
         INSERT INTO vm_desired_state (
             vm_id, desired_generation, desired_status, desired_power_state,
             requested_by, target_node_id, cpu_count, memory_bytes, image_ref,
-            requested_at, updated_at
+            platform_uuid, requested_at, updated_at
         )
-        VALUES (?, 1, 'Pending', 'Running', ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        VALUES (?, 1, 'Pending', 'Running', ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))
         "#,
     )
     .bind(&vm_id)
@@ -231,6 +232,7 @@ pub async fn import_vm(
     .bind(1i64)
     .bind(512i64 * 1024i64 * 1024i64)
     .bind(&disk_path_str)
+    .bind(&platform_uuid)
     .execute(&mut *tx)
     .await;
 

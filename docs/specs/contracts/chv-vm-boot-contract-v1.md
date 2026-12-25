@@ -402,9 +402,23 @@ The authoritative VM definition includes:
 - boot contract version;
 - boot mode;
 - firmware digest or boot-set digest;
-- direct-kernel command line when applicable.
+- direct-kernel command line when applicable;
+- the optional stable platform identity (`system_uuid` and optional
+  `oem_strings`; `system_serial_number` is the durable VM id).
 
 VMM respawn MUST reconstruct the same logical boot payload.
+
+The stable platform identity is metadata-only when added to an existing VM
+definition: it does not mutate a live VMM and becomes guest-visible on the next
+cold boot or respawn. The control plane backfills `vm_desired_state.platform_uuid`
+once with a canonical RFC-4122 v4 UUID (CP migration `0110_vm_platform_identity.sql`),
+and dispatch/migration preserves that persisted UUID rather than regenerating
+it. Cloud Hypervisor `/vm.create` emits the canonical v53 `platform` keys
+`system_uuid`, `system_serial_number` (the CHV VM id), and optional
+`oem_strings`; legacy `uuid`/`serial_number` aliases are not emitted. A
+pre-#1250 no-identity definition preserves its payload shape (only optional
+`kvm_hyperv`). Agents must be upgraded with the control plane for new VMs to
+receive identity; older agents ignore the additive field.
 
 `chv-agent` restart MUST NOT choose a different local artifact because it is newer.
 
@@ -422,9 +436,16 @@ The preserved identity includes:
 - boot contract version;
 - boot mode;
 - firmware digest or boot-set digest;
-- direct-kernel command line.
+- direct-kernel command line;
+- the stable platform identity when present.
 
 Restore MUST resolve the same artifacts before VM execution.
+
+Restore/snapshot comparison MUST compare normalized platform identity values
+(accepting canonical keys and legacy aliases for equality only) and MUST fail
+closed on identity mismatch or removal. Pre-existing snapshots whose
+snapshot/persisted configs retain a no-identity shape remain fail-closed; they
+are not silently rewritten to a new identity.
 
 A restore implementation that does not preserve this identity MUST state that limitation.
 
@@ -435,6 +456,9 @@ Before accepting VM execution, the destination node MUST resolve every required 
 The destination MUST verify the same digests as the source definition.
 
 The destination MUST NOT substitute its configured default firmware or kernel.
+
+The destination definition MUST carry the same stable platform identity as the
+source; migration MUST NOT regenerate or drop it.
 
 Artifact prefetch MAY happen before migration cutover.
 

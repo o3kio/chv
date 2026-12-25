@@ -9,6 +9,9 @@ pub use chv_common::migration_tuning::{
     MAX_MIGRATION_CONNECTIONS, MIN_MIGRATION_CONNECTIONS, MIN_MIGRATION_DOWNTIME_MS,
     MIN_MIGRATION_TIMEOUT_S,
 };
+pub use chv_common::platform::{
+    generate_platform_uuid, validate_platform_identity_transition, PlatformIdentity,
+};
 pub use chv_errors::ChvError;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
@@ -1601,6 +1604,11 @@ pub struct VmDefinition {
     /// at every Core boundary, mirroring the legacy spec boundary's
     /// check (pinned by the cross-boundary parity tests).
     pub vsock: Option<VsockDeviceSpec>,
+    /// #1250: stable CHV-owned SMBIOS platform identity. Optional so
+    /// pre-change journals parse unchanged; existing VMs may transition
+    /// `None -> Some` exactly once at dispatch, and once set it is immutable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<PlatformIdentity>,
 }
 
 /// Core mirror of the vsock device opt-in (see [`VmDefinition::vsock`]).
@@ -1746,6 +1754,8 @@ struct RawVmDefinition {
     hypervisor_tuning: Option<HypervisorTuning>,
     #[serde(default)]
     vsock: Option<VsockDeviceSpec>,
+    #[serde(default)]
+    platform: Option<PlatformIdentity>,
 }
 
 impl TryFrom<RawVmDefinition> for VmDefinition {
@@ -1768,6 +1778,7 @@ impl TryFrom<RawVmDefinition> for VmDefinition {
             cloud_init_userdata: raw.cloud_init_userdata,
             hypervisor_tuning: raw.hypervisor_tuning,
             vsock: raw.vsock,
+            platform: raw.platform,
         };
         value.validate()?;
         Ok(value)
@@ -1849,6 +1860,14 @@ impl VmDefinition {
                         .to_string(),
                 });
             }
+        }
+        if let Some(platform) = &self.platform {
+            platform
+                .validate_with_vm_id(self.id.as_str())
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "vm.platform".to_string(),
+                    reason,
+                })?;
         }
         Ok(())
     }
@@ -2479,6 +2498,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_tuning: None,
             vsock: None,
+            platform: None,
         };
         let encoded = serde_json::to_string(&definition).unwrap();
         let decoded: VmDefinition = serde_json::from_str(&encoded).unwrap();
@@ -2737,6 +2757,7 @@ mod tests {
                 ..Default::default()
             }),
             vsock: None,
+            platform: None,
         };
         let encoded = serde_json::to_string(&definition).unwrap();
         let decoded: VmDefinition = serde_json::from_str(&encoded).unwrap();
@@ -2967,6 +2988,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_tuning: None,
             vsock: None,
+            platform: None,
         };
         definition.hypervisor_tuning = Some(HypervisorTuning {
             serial_mode: Some("Hero".to_string()),
@@ -3064,6 +3086,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_tuning: None,
             vsock: None,
+            platform: None,
         };
 
         // Same MAC across different networks is still a duplicate.
@@ -4102,5 +4125,87 @@ mod tests {
         let mut safe = BTreeMap::new();
         safe.insert("app.kubernetes.io/name".to_string(), "web-01".to_string());
         assert!(validate_vm_labels(&safe).is_ok());
+    }
+
+    #[test]
+    fn vm_platform_identity_is_serde_additive_and_validated() {
+        let base = serde_json::json!({
+            "id": "vm-1", "name": "test",
+            "boot": {"kernel": "kernel-ref", "firmware": null, "initial_disk": null},
+            "compute": {"vcpus": 2, "memory_bytes": 1024},
+            "storage": [], "networks": [],
+            "requested_power_state": "stopped",
+            "observed_power_state": "unknown", "resource_version": 1
+        });
+        let parsed: VmDefinition =
+            serde_json::from_value(base.clone()).expect("pre-identity journal must parse");
+        assert_eq!(parsed.platform, None);
+        let reserialized = serde_json::to_value(&parsed).unwrap();
+        assert!(
+            reserialized.get("platform").is_none(),
+            "absent identity must stay omitted from serialized definition bytes"
+        );
+
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let mut with_platform = base.clone();
+        with_platform["platform"] = serde_json::json!({
+            "uuid": uuid,
+            "oem_strings": ["asset-01", "rack-2"]
+        });
+        let parsed: VmDefinition =
+            serde_json::from_value(with_platform.clone()).expect("valid identity must parse");
+        assert_eq!(
+            parsed.platform,
+            Some(PlatformIdentity {
+                uuid: uuid.to_string(),
+                oem_strings: vec!["asset-01".to_string(), "rack-2".to_string()],
+            })
+        );
+        parsed.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["platform"],
+            with_platform["platform"]
+        );
+
+        let mut no_oem = base.clone();
+        no_oem["platform"] = serde_json::json!({"uuid": uuid});
+        let parsed: VmDefinition = serde_json::from_value(no_oem).expect("oem_strings defaults");
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(serialized["platform"], serde_json::json!({"uuid": uuid}));
+        assert!(
+            serialized["platform"].get("oem_strings").is_none(),
+            "empty oem_strings must be omitted"
+        );
+
+        for (label, platform) in [
+            (
+                "uppercase uuid",
+                serde_json::json!({"uuid": "550E8400-E29B-41D4-A716-446655440000"}),
+            ),
+            (
+                "unknown platform key",
+                serde_json::json!({"uuid": uuid, "bogus": true}),
+            ),
+            (
+                "empty oem string",
+                serde_json::json!({"uuid": uuid, "oem_strings": [""]}),
+            ),
+            (
+                "too many oem strings",
+                serde_json::json!({"uuid": uuid, "oem_strings": ["x","x","x","x","x","x","x","x","x"]}),
+            ),
+            (
+                "control oem string",
+                serde_json::json!({"uuid": uuid, "oem_strings": ["bad\nvalue"]}),
+            ),
+        ] {
+            let mut candidate = base.clone();
+            candidate["platform"] = platform;
+            let result = serde_json::from_value::<VmDefinition>(candidate);
+            assert!(
+                result.is_err(),
+                "{label} must be rejected at the Core definition boundary"
+            );
+        }
     }
 }

@@ -4936,6 +4936,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             cloud_init_userdata: vm_spec.cloud_init_userdata.clone(),
             hypervisor_overrides: vm_spec.hypervisor_overrides.clone(),
             vsock,
+            platform_identity: vm_spec.platform.clone(),
         };
         if let Err(e) = self
             .vm_runtime
@@ -14690,6 +14691,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
         runtime
             .create_vm("vm-1", "1", &config, Some("op-1"))
@@ -14769,6 +14771,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
         server
             .vm_runtime
@@ -17218,6 +17221,7 @@ mod tests {
                     cloud_init_userdata: None,
                     hypervisor_tuning: None,
                     vsock: None,
+                    platform: None,
                 },
             },
         };
@@ -20455,6 +20459,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
         runtime.create_vm("vm-1", "1", &config, None).await.unwrap();
         runtime.stop_vm("vm-1", false, None).await.unwrap();
@@ -23854,6 +23859,7 @@ mod tests {
                         cloud_init_userdata: None,
                         hypervisor_tuning: None,
                         vsock: None,
+                        platform: None,
                     },
                 },
             })
@@ -24046,6 +24052,7 @@ mod tests {
                         cloud_init_userdata: None,
                         hypervisor_tuning: None,
                         vsock: None,
+                        platform: None,
                     },
                 },
             })
@@ -24260,6 +24267,7 @@ mod tests {
                         cloud_init_userdata: None,
                         hypervisor_tuning: None,
                         vsock: None,
+                        platform: None,
                     },
                 },
             })
@@ -25186,6 +25194,7 @@ mod tests {
                         cloud_init_userdata: None,
                         hypervisor_tuning: None,
                         vsock: None,
+                        platform: None,
                     },
                 },
             })
@@ -25577,6 +25586,7 @@ mod tests {
                             cloud_init_userdata: None,
                             hypervisor_tuning: None,
                             vsock: None,
+                            platform: None,
                         },
                     },
                 )
@@ -27810,6 +27820,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_tuning: None,
             vsock: None,
+            platform: None,
         };
         let metadata = |external_operation_id: &str| cellhv_core_types::OperationRequestMetadata {
             requested_by: "cp".to_owned(),
@@ -31901,6 +31912,7 @@ mod tests {
                 ..cellhv_core_types::HypervisorTuning::default()
             }),
             vsock: None,
+            platform: None,
         }
     }
 

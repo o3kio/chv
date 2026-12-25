@@ -2113,6 +2113,7 @@ async fn prepare_vm_resources(
             cloud_init_userdata: vm_spec.cloud_init_userdata.clone(),
             hypervisor_overrides: vm_spec.hypervisor_overrides.clone(),
             vsock,
+            platform_identity: vm_spec.platform.clone(),
         },
         prepared,
     ))
@@ -7042,6 +7043,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
         runtime
             .create_vm("vm-orphan", "1", &config, None)
@@ -7082,6 +7084,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
         runtime
             .create_vm("vm-drain-1", "1", &config1, None)
@@ -7101,6 +7104,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
         runtime
             .create_vm("vm-drain-2", "1", &config2, None)
@@ -7197,6 +7201,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
         runtime
             .create_vm("vm-already", "1", &config, None)
@@ -7263,6 +7268,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
         runtime.create_vm("vm-1", "1", &config, None).await.unwrap();
         runtime.stop_vm("vm-1", false, None).await.unwrap();
@@ -7312,6 +7318,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
         runtime.create_vm("vm-1", "1", &config, None).await.unwrap();
         runtime.stop_vm("vm-1", false, None).await.unwrap();
@@ -7375,6 +7382,7 @@ mod tests {
                 cloud_init_userdata: None,
                 hypervisor_overrides: None,
                 vsock: None,
+                platform_identity: None,
             };
             runtime.create_vm("vm-1", "1", &config, None).await.unwrap();
             runtime.stop_vm("vm-1", false, None).await.unwrap();
@@ -7586,6 +7594,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
         runtime.create_vm("vm-1", "1", &config, None).await.unwrap();
         runtime.stop_vm("vm-1", false, None).await.unwrap();
@@ -8102,6 +8111,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
         runtime
             .create_vm("vm-flip", "1", &config, None)
@@ -8152,6 +8162,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
         runtime
             .create_vm("vm-1", "1", &config, None)
@@ -8254,6 +8265,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
         runtime
             .create_vm("vm-bad", "1", &config, None)

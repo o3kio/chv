@@ -10322,6 +10322,7 @@ impl Orchestrator {
                 vds.desired_power_state,
                 vds.cloud_init_userdata,
                 vds.vsock_enabled,
+                vds.platform_uuid,
                 vds.target_node_id,
                 v.hv_cpu_nested,
                 v.hv_cpu_amx,
@@ -10855,6 +10856,37 @@ impl Orchestrator {
             );
         }
 
+        let platform_uuid = match vm_row.platform_uuid.clone() {
+            Some(platform_uuid) => {
+                chv_common::platform::validate_platform_uuid(&platform_uuid).map_err(|reason| {
+                    ChvError::InvalidArgument {
+                        field: "platform_uuid".to_string(),
+                        reason,
+                    }
+                })?;
+                platform_uuid
+            }
+            None => {
+                let resource_id =
+                    ResourceId::new(vm_id.to_string()).map_err(|e| ChvError::InvalidArgument {
+                        field: "vm_id".to_string(),
+                        reason: e.to_string(),
+                    })?;
+                chv_controlplane_store::DesiredStateRepository::new(self.pool.clone())
+                    .ensure_vm_platform_uuid(&resource_id)
+                    .await
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!("failed to ensure platform_uuid for {vm_id}: {e}"),
+                    })?
+            }
+        };
+        chv_common::platform::validate_platform_serial_number(vm_id).map_err(|reason| {
+            ChvError::InvalidArgument {
+                field: "vm_id".to_string(),
+                reason,
+            }
+        })?;
+
         let labels: std::collections::BTreeMap<String, String> = match vm_row.labels.as_deref() {
             Some(raw) if !raw.trim().is_empty() => {
                 serde_json::from_str(raw).map_err(|e| ChvError::Internal {
@@ -10892,6 +10924,7 @@ impl Orchestrator {
                 .vsock_enabled
                 .unwrap_or(false)
                 .then_some(AgentVsockSpec { enabled: true }),
+            platform: Some(chv_common::platform::PlatformIdentity::new(platform_uuid)),
         };
 
         serde_json::to_string(&spec).map_err(|e| ChvError::Internal {
@@ -11080,6 +11113,9 @@ struct VmDesiredStateRow {
     cloud_init_userdata: Option<String>,
     /// G5 vsock device opt-in (NOT NULL, 0 = off, from 0062).
     vsock_enabled: Option<bool>,
+    /// #1250: stable SMBIOS platform UUID (backfilled by migration 0110;
+    /// ensured at dispatch if NULL).
+    platform_uuid: Option<String>,
     /// E07.2b: the node the VM is placed on — the node whose fresh `nfs`
     /// facts shape every `nfs` disk's export identity.
     target_node_id: Option<String>,
@@ -11184,6 +11220,10 @@ struct AgentVmSpec {
     /// OMITTED when the VM did not opt in.
     #[serde(skip_serializing_if = "Option::is_none")]
     vsock: Option<AgentVsockSpec>,
+    /// #1250: stable platform identity (UUID + optional OEM strings; the
+    /// agent/runtime uses the durable VM id as the SMBIOS serial).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    platform: Option<chv_common::platform::PlatformIdentity>,
 }
 
 /// The wire mirror of the agent-side `VsockSpec` opt-in marker.
@@ -14392,6 +14432,88 @@ mod tests {
         assert!(
             spec.get("vsock").is_none(),
             "no opt-in, no key — the spec stays byte-shaped like a pre-G5 one: {spec}"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_agent_vm_spec_assigns_and_preserves_stable_platform_identity() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-platform", "node-a").await;
+        let orchestrator = Orchestrator::new(
+            pool.clone(),
+            OperationRepository::new(pool.clone()),
+            String::new(),
+            "/kernel".to_string(),
+            String::new(),
+            NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        );
+
+        let spec_json = orchestrator
+            .build_agent_vm_spec("vm-platform")
+            .await
+            .expect("build agent vm spec");
+        let spec: serde_json::Value = serde_json::from_str(&spec_json).expect("spec json");
+        let uuid = spec["platform"]["uuid"]
+            .as_str()
+            .expect("platform.uuid must ride the agent spec")
+            .to_string();
+        chv_common::platform::validate_platform_uuid(&uuid).unwrap();
+        assert_eq!(uuid.as_bytes()[14], b'4');
+        assert!(
+            spec["platform"].get("oem_strings").is_none(),
+            "empty OEM strings stay omitted: {spec}"
+        );
+        let persisted: Option<String> = sqlx::query_scalar(
+            "SELECT platform_uuid FROM vm_desired_state WHERE vm_id = 'vm-platform'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(persisted.as_deref(), Some(uuid.as_str()));
+
+        let spec_json = orchestrator
+            .build_agent_vm_spec("vm-platform")
+            .await
+            .expect("rebuild agent vm spec");
+        let spec: serde_json::Value = serde_json::from_str(&spec_json).expect("spec json");
+        assert_eq!(
+            spec["platform"]["uuid"].as_str(),
+            Some(uuid.as_str()),
+            "dispatch must reuse the persisted platform UUID"
+        );
+
+        // A persisted value is authoritative even if it differs from what
+        // ensure would generate; drift is only refused when malformed.
+        let explicit = "6ba7b810-9dad-41d1-80b4-00c04fd430c8";
+        sqlx::query("UPDATE vm_desired_state SET platform_uuid = ? WHERE vm_id = 'vm-platform'")
+            .bind(explicit)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let spec_json = orchestrator
+            .build_agent_vm_spec("vm-platform")
+            .await
+            .expect("build with explicit persisted uuid");
+        let spec: serde_json::Value = serde_json::from_str(&spec_json).expect("spec json");
+        assert_eq!(spec["platform"]["uuid"].as_str(), Some(explicit));
+
+        sqlx::query("UPDATE vm_desired_state SET platform_uuid = ? WHERE vm_id = 'vm-platform'")
+            .bind("550E8400-E29B-41D4-A716-446655440000")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = orchestrator
+            .build_agent_vm_spec("vm-platform")
+            .await
+            .expect_err("malformed persisted uuid must fail closed");
+        assert!(
+            matches!(
+                error,
+                ChvError::InvalidArgument { ref field, .. } if field == "platform_uuid"
+            ),
+            "unexpected error: {error:?}"
         );
     }
 

@@ -83,6 +83,7 @@ fn definition(vm_id: &str) -> VmDefinition {
         cloud_init_userdata: None,
         hypervisor_tuning: None,
         vsock: None,
+        platform: None,
     }
 }
 

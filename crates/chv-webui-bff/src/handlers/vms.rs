@@ -472,6 +472,7 @@ pub async fn get_vm(
                  WHEN vds.memory_bytes >= 1048576 THEN printf('%.1f MiB', CAST(vds.memory_bytes AS REAL)/1048576.0)
                  WHEN vds.memory_bytes >= 1024 THEN printf('%.1f KiB', CAST(vds.memory_bytes AS REAL)/1024.0)
                  ELSE printf('%d B', vds.memory_bytes) END AS memory,
+            vds.platform_uuid AS platform_uuid,
             COALESCE(snapshot_counts.snapshot_count, 0) AS snapshot_count
         FROM live_vms v
         LEFT JOIN vm_desired_state vds ON v.vm_id = vds.vm_id
@@ -652,6 +653,8 @@ pub async fn get_vm(
                     "attached_volumes": volumes_json,
                     "attached_nics": nics_json,
                     "snapshot_count": r.snapshot_count,
+                    // #1250: read-only stable SMBIOS platform UUID.
+                    "platform_uuid": r.platform_uuid,
                 }
             })))
         }
@@ -1290,11 +1293,13 @@ pub async fn create_vm(
     // #972: initial resource creation writes generation 1. The vm_id is new,
     // so there is no prior intent to order against; generations are scoped
     // per resource and later mutations reserve from the durable sequence.
-    // Insert VM desired state
+    // Insert VM desired state. #1250: the stable SMBIOS platform UUID is
+    // assigned once by the server at create time.
+    let platform_uuid = chv_common::platform::generate_platform_uuid();
     sqlx::query(
         r#"
-        INSERT INTO vm_desired_state (vm_id, desired_generation, desired_status, desired_power_state, requested_by, target_node_id, cpu_count, memory_bytes, image_ref, cloud_init_userdata, vsock_enabled, requested_at, updated_at)
-        VALUES (?, 1, 'Pending', 'Running', ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        INSERT INTO vm_desired_state (vm_id, desired_generation, desired_status, desired_power_state, requested_by, target_node_id, cpu_count, memory_bytes, image_ref, cloud_init_userdata, vsock_enabled, platform_uuid, requested_at, updated_at)
+        VALUES (?, 1, 'Pending', 'Running', ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))
         "#,
     )
     .bind(&vm_id)
@@ -1305,6 +1310,7 @@ pub async fn create_vm(
     .bind(&image_ref)
     .bind(&cloud_init_userdata)
     .bind(vsock_enabled)
+    .bind(&platform_uuid)
     .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to insert vm_desired_state: {}", e)))?;
@@ -3004,6 +3010,7 @@ struct VmSummaryRow {
     health: String,
     cpu: String,
     memory: String,
+    platform_uuid: Option<String>,
     snapshot_count: i32,
 }
 

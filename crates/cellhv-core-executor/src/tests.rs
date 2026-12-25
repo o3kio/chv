@@ -56,6 +56,7 @@ fn submit(vm: &str, op: &str) -> SubmitMutation {
                 cloud_init_userdata: None,
                 hypervisor_tuning: None,
                 vsock: None,
+                platform: None,
             },
         },
     }
@@ -136,6 +137,7 @@ fn submit_update(
                 cloud_init_userdata: None,
                 hypervisor_tuning: None,
                 vsock: None,
+                platform: None,
             },
         },
     }

@@ -1340,6 +1340,13 @@ pub struct MockCloudHypervisorAdapter {
     /// test can assert the runtime reached the adapter seam even when the
     /// adapter refuses the update before any state change.
     pub update_calls: Arc<Mutex<Vec<(String, u32, u64)>>>,
+    /// Platform-identity convergence calls `(vm_id, identity)` in call order
+    /// (#1250 metadata-only update).
+    pub update_platform_calls: Arc<Mutex<Vec<(String, chv_common::platform::PlatformIdentity)>>>,
+    /// A typed one-shot `update_vm_platform_identity` failure. Consumed on
+    /// use; lets a test pin error propagation from the identity convergence
+    /// seam.
+    pub next_update_platform_error: Arc<Mutex<Option<ChvError>>>,
     /// VM ids passed to `vm_info`, in call order. Lets metadata-only update
     /// tests prove the runtime never probes the VMM.
     pub vm_info_calls: Arc<Mutex<Vec<String>>>,
@@ -1486,6 +1493,11 @@ impl MockCloudHypervisorAdapter {
         *self.next_update_compute_error.lock().unwrap() = Some(error);
     }
 
+    /// Arm a one-shot typed `update_vm_platform_identity` failure.
+    pub fn fail_next_update_platform_with(&self, error: ChvError) {
+        *self.next_update_platform_error.lock().unwrap() = Some(error);
+    }
+
     /// Arm a one-shot typed legacy `resize_vm` failure.
     pub fn fail_next_resize_with(&self, error: ChvError) {
         *self.next_resize_error.lock().unwrap() = Some(error);
@@ -1564,6 +1576,7 @@ impl MockCloudHypervisorAdapter {
                 cloud_init_userdata: None,
                 hypervisor_overrides: None,
                 vsock: None,
+                platform_identity: None,
             });
         self.vm_states
             .lock()
@@ -1853,6 +1866,30 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             .apply()
             .await
             .map_err(LiveVmNetworkAttachMutationError::Failed)
+    }
+
+    async fn update_vm_platform_identity(
+        &self,
+        vm_id: &str,
+        platform: &chv_common::platform::PlatformIdentity,
+        _operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        self.update_platform_calls
+            .lock()
+            .unwrap()
+            .push((vm_id.to_string(), platform.clone()));
+        if let Some(error) = self.next_update_platform_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        let mut map = self.vms.lock().unwrap();
+        let config = map.get_mut(vm_id).ok_or_else(|| ChvError::NotFound {
+            resource: "vm".to_string(),
+            id: vm_id.to_string(),
+        })?;
+        // The mock has no separate persisted config, so record convergence on
+        // the stored next-boot config without changing the live state.
+        config.platform_identity = Some(platform.clone());
+        Ok(())
     }
 
     async fn update_vm_compute(
@@ -2178,6 +2215,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
                 cloud_init_userdata: None,
                 hypervisor_overrides: None,
                 vsock: None,
+                platform_identity: None,
             });
         self.vm_states
             .lock()

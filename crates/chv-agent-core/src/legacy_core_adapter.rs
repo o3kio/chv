@@ -1130,6 +1130,11 @@ pub fn adapt_legacy_vm_update(
     reject_immutable_update_changes(current, &converted, display_name_present)?;
     let mut definition = current.clone();
     definition.compute = converted.compute;
+    // #1250: permit the one-time identity assignment (`None -> Some`);
+    // reject_immutable_update_changes has already refused removal/drift.
+    if current.platform.is_none() {
+        definition.platform = converted.platform.clone();
+    }
     // Metadata is tri-state on the legacy wire: omitted fields preserve the
     // stored value, an explicit description `null` clears it, and an explicit
     // labels map (including `{}`) replaces the stored map. Compute and metadata
@@ -1238,6 +1243,14 @@ fn reject_immutable_update_changes(
     }
     if converted.vsock != current.vsock {
         return reject("vsock").map(|_| ());
+    }
+    if cellhv_core_types::validate_platform_identity_transition(
+        current.platform.as_ref(),
+        converted.platform.as_ref(),
+    )
+    .is_err()
+    {
+        return reject("platform").map(|_| ());
     }
     Ok(())
 }
@@ -2454,6 +2467,7 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
     // enabled:false double negative before we get here; the definition
     // validator re-checks it — defense in depth at the Core boundary).
     let vsock = spec.vsock.map(|v| VsockDeviceSpec { enabled: v.enabled });
+    let platform = spec.platform;
     // An empty (or whitespace) seed path is semantically absent — the
     // executor treats it that way, and normalizing here keeps the durable
     // definition free of Some("") sentinel values that older validators
@@ -2598,6 +2612,7 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
         cloud_init_userdata: spec.cloud_init_userdata,
         hypervisor_tuning,
         vsock,
+        platform,
     };
     definition.validate()?;
     Ok(definition)
@@ -2853,6 +2868,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform: None,
         }
     }
 
@@ -3330,6 +3346,143 @@ mod tests {
 
         let definition = convert_create_spec("vm-plain", minimal_spec()).expect("conversion");
         assert_eq!(definition.vsock, None);
+    }
+
+    #[test]
+    fn platform_identity_maps_to_the_core_mirror_and_is_validated() {
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let mut spec = minimal_spec();
+        spec.platform = Some(cellhv_core_types::PlatformIdentity::new(uuid));
+        let definition = convert_create_spec("vm-platform", spec.clone()).expect("valid platform");
+        assert_eq!(
+            definition.platform,
+            Some(cellhv_core_types::PlatformIdentity::new(uuid))
+        );
+        assert!(
+            serde_json::to_value(&definition).unwrap()["platform"]
+                .get("oem_strings")
+                .is_none(),
+            "empty OEM strings stay omitted"
+        );
+
+        let mut with_oem = minimal_spec();
+        with_oem.platform = Some(cellhv_core_types::PlatformIdentity {
+            uuid: uuid.to_string(),
+            oem_strings: vec!["asset-01".to_string()],
+        });
+        let definition = convert_create_spec("vm-platform-oem", with_oem)
+            .expect("valid platform with OEM string");
+        assert_eq!(
+            definition.platform.unwrap().oem_strings,
+            vec!["asset-01".to_string()]
+        );
+
+        let mut invalid_uuid = minimal_spec();
+        invalid_uuid.platform = Some(cellhv_core_types::PlatformIdentity::new(
+            "550E8400-E29B-41D4-A716-446655440000",
+        ));
+        assert!(matches!(
+            convert_create_spec("vm-platform", invalid_uuid),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "platform"
+        ));
+
+        let mut invalid_oem = minimal_spec();
+        invalid_oem.platform = Some(cellhv_core_types::PlatformIdentity {
+            uuid: uuid.to_string(),
+            oem_strings: vec!["bad\nvalue".to_string()],
+        });
+        assert!(matches!(
+            convert_create_spec("vm-platform", invalid_oem),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "platform"
+        ));
+
+        // The legacy spec boundary refuses the same malformed identity.
+        let mut invalid_spec = minimal_spec();
+        invalid_spec.platform = Some(cellhv_core_types::PlatformIdentity::new("not-a-uuid"));
+        assert!(matches!(
+            invalid_spec.validate(),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "platform"
+        ));
+    }
+
+    #[test]
+    fn update_platform_identity_is_one_time_and_immutable() {
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let other = "6ba7b810-9dad-41d1-80b4-00c04fd430c8";
+        let current = current_definition();
+        assert_eq!(current.platform, None);
+
+        let mut assign_spec = minimal_spec();
+        assign_spec.platform = Some(cellhv_core_types::PlatformIdentity::new(uuid));
+        let assigned = adapt_legacy_vm_update(
+            &meta(),
+            "node-a",
+            "vm-a",
+            assign_spec.clone(),
+            &current,
+            version(1),
+        )
+        .expect("None -> Some must be accepted");
+        let MutationCommand::UpdateVm { definition, .. } = &assigned.submission.command else {
+            panic!("expected update command")
+        };
+        assert_eq!(
+            definition.platform,
+            Some(cellhv_core_types::PlatformIdentity::new(uuid))
+        );
+
+        // Same identity on a later update remains accepted and stable.
+        let same = adapt_legacy_vm_update(
+            &meta(),
+            "node-a",
+            "vm-a",
+            assign_spec,
+            definition,
+            version(2),
+        )
+        .expect("unchanged identity must stay accepted");
+        let MutationCommand::UpdateVm {
+            definition: same_def,
+            ..
+        } = &same.submission.command
+        else {
+            panic!("expected update command")
+        };
+        assert_eq!(
+            same_def.platform,
+            Some(cellhv_core_types::PlatformIdentity::new(uuid))
+        );
+
+        // Once assigned, removal and drift are rejected.
+        let no_platform = adapt_legacy_vm_update(
+            &meta(),
+            "node-a",
+            "vm-a",
+            minimal_spec(),
+            definition,
+            version(2),
+        )
+        .expect_err("removal must be refused");
+        assert!(matches!(
+            no_platform,
+            ChvError::InvalidArgument { ref field, .. } if field == "platform"
+        ));
+
+        let mut drift_spec = minimal_spec();
+        drift_spec.platform = Some(cellhv_core_types::PlatformIdentity::new(other));
+        let drift = adapt_legacy_vm_update(
+            &meta(),
+            "node-a",
+            "vm-a",
+            drift_spec,
+            definition,
+            version(2),
+        )
+        .expect_err("drift must be refused");
+        assert!(matches!(
+            drift,
+            ChvError::InvalidArgument { ref field, .. } if field == "platform"
+        ));
     }
 
     #[test]
@@ -6214,6 +6367,7 @@ mod tests {
                 ..HypervisorTuning::default()
             }),
             vsock: None,
+            platform: None,
         }
     }
 

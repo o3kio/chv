@@ -9244,6 +9244,7 @@ mod tests {
             cloud_init_userdata: None,
             hypervisor_tuning: None,
             vsock: None,
+            platform: None,
         }
     }
     fn operation(id: &str, fingerprint: &str) -> Operation {
@@ -23361,6 +23362,7 @@ mod tests {
                 ..HypervisorTuning::default()
             }),
             vsock: None,
+            platform: None,
         }
     }
 

@@ -7,8 +7,8 @@
 use cellhv_core_operations::{MigrationDisposition, OperationService, OperationServiceError};
 use cellhv_core_types::{
     BootSpec, ComputeSpec, HostId, HostIdentity, NetworkAttachmentL2, NetworkAttachmentRef,
-    ObservedPowerState, RequestedPowerState, ResourceVersion, StorageAttachmentRef, VmDefinition,
-    VmId, VsockDeviceSpec,
+    ObservedPowerState, PlatformIdentity, RequestedPowerState, ResourceVersion,
+    StorageAttachmentRef, VmDefinition, VmId, VsockDeviceSpec,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -331,6 +331,7 @@ fn convert_vm(
         });
     }
     validate_attachment_projection(id, &storage, &networks, observed)?;
+    let platform = spec.platform;
     let definition = VmDefinition {
         id: VmId::new(id.to_owned()).map_err(|error| malformed(&error.to_string()))?,
 
@@ -353,6 +354,7 @@ fn convert_vm(
         cloud_init_userdata: spec.cloud_init_userdata,
         hypervisor_tuning,
         vsock,
+        platform,
     };
     definition
         .validate()
@@ -706,6 +708,10 @@ struct LegacyVmSpec {
     /// path. Carried one-to-one into the Core definition.
     #[serde(default)]
     vsock: Option<VsockDeviceSpec>,
+    /// #1250: stable platform identity carried one-to-one into Core. Declared
+    /// because `deny_unknown_fields` would otherwise reject post-#1250 caches.
+    #[serde(default)]
+    platform: Option<PlatformIdentity>,
 }
 fn running() -> String {
     "Running".to_owned()
@@ -1189,6 +1195,42 @@ mod tests {
 
         // The double negative never crosses the import boundary.
         spec["vsock"] = json!({ "enabled": false });
+        value["vm_fragments"]["vm-a"]["spec_json"] = json!(serde_json::to_vec(&spec).unwrap());
+        assert!(plan(&serde_json::to_vec(&value).unwrap()).is_err());
+    }
+
+    #[test]
+    fn platform_identity_imports_and_pre_identity_caches_stay_unidentified() {
+        let plain = plan(&source("1")).unwrap();
+        assert_eq!(plain.definitions()[0].platform, None);
+
+        let mut value: serde_json::Value = serde_json::from_slice(&source("1")).unwrap();
+        let mut spec: serde_json::Value = serde_json::from_slice(
+            &value["vm_fragments"]["vm-a"]["spec_json"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u8)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        spec["platform"] = json!({ "uuid": uuid, "oem_strings": ["asset-01"] });
+        value["vm_fragments"]["vm-a"]["spec_json"] = json!(serde_json::to_vec(&spec).unwrap());
+        let import = plan(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            import.definitions()[0].platform,
+            Some(PlatformIdentity {
+                uuid: uuid.to_string(),
+                oem_strings: vec!["asset-01".to_string()],
+            })
+        );
+
+        spec["platform"] = json!({ "uuid": "not-a-uuid" });
+        value["vm_fragments"]["vm-a"]["spec_json"] = json!(serde_json::to_vec(&spec).unwrap());
+        assert!(plan(&serde_json::to_vec(&value).unwrap()).is_err());
+
+        spec["platform"] = json!({ "uuid": uuid, "unknown": true });
         value["vm_fragments"]["vm-a"]["spec_json"] = json!(serde_json::to_vec(&spec).unwrap());
         assert!(plan(&serde_json::to_vec(&value).unwrap()).is_err());
     }

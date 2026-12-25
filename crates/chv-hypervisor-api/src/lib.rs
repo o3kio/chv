@@ -135,6 +135,10 @@ pub struct VmConfig {
     /// the VMM proxies guest connections to, owned by the node agent —
     /// never a VMM API or control socket.
     pub vsock: Option<VmVsockConfig>,
+    /// #1250: stable CHV-owned SMBIOS platform identity emitted into
+    /// `vm-config.json` and the CH `platform` create payload. `None` preserves
+    /// the pre-change payload shape (optional `kvm_hyperv` only).
+    pub platform_identity: Option<chv_common::platform::PlatformIdentity>,
 }
 
 /// The virtio-vsock device contract (cloud-hypervisor `VsockConfig`:
@@ -631,6 +635,32 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
     ) -> Result<ComputeUpdateOutcome, ChvError> {
         Err(ChvError::Unimplemented {
             reason: "compute update is unsupported by this hypervisor adapter".to_string(),
+        })
+    }
+
+    /// Converge the persisted next-boot platform identity without mutating a
+    /// live VMM.
+    ///
+    /// #1250: assigning the stable SMBIOS identity to an existing VM is a
+    /// metadata-only Core update. The adapter owns the per-VM lifecycle lock
+    /// and atomically rewrites only the persisted `vm-config.json` platform
+    /// fields for the next cold boot/respawn. A running guest is never
+    /// changed: for a tracked non-running VMM the adapter retires that VMM
+    /// after the durable rewrite so the next start respawns from the updated
+    /// payload instead of `/vm.boot`ing stale config. Missing persisted
+    /// config (the VM was never materialized on this node) is a no-op; a
+    /// malformed persisted payload fails closed.
+    ///
+    /// The default fails closed as `Unimplemented`.
+    async fn update_vm_platform_identity(
+        &self,
+        _vm_id: &str,
+        _platform: &chv_common::platform::PlatformIdentity,
+        _operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        Err(ChvError::Unimplemented {
+            reason: "platform identity update is unsupported by this hypervisor adapter"
+                .to_string(),
         })
     }
 

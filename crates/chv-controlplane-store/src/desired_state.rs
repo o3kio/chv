@@ -47,7 +47,8 @@ INSERT INTO vm_desired_state (
     desired_power_state,
     vsock_enabled,
     requested_at,
-    updated_at
+    updated_at,
+    platform_uuid
 )
 VALUES (
     $1,
@@ -63,7 +64,8 @@ VALUES (
     $11,
     COALESCE($12, 0),
     strftime('%Y-%m-%dT%H:%M:%SZ', $13 / 1000.0, 'unixepoch'),
-    strftime('%Y-%m-%dT%H:%M:%SZ', $13 / 1000.0, 'unixepoch')
+    strftime('%Y-%m-%dT%H:%M:%SZ', $13 / 1000.0, 'unixepoch'),
+    $14
 )
 ON CONFLICT (vm_id) DO UPDATE SET
     desired_generation = EXCLUDED.desired_generation,
@@ -78,8 +80,17 @@ ON CONFLICT (vm_id) DO UPDATE SET
     desired_power_state = EXCLUDED.desired_power_state,
     vsock_enabled = COALESCE($12, vm_desired_state.vsock_enabled),
     requested_at = EXCLUDED.requested_at,
-    updated_at = EXCLUDED.updated_at
+    updated_at = EXCLUDED.updated_at,
+    -- #1250: identity is assigned once and never regenerated/client-overwritable.
+    platform_uuid = COALESCE(vm_desired_state.platform_uuid, EXCLUDED.platform_uuid)
 WHERE vm_desired_state.desired_generation <= EXCLUDED.desired_generation
+"#;
+
+const ENSURE_VM_PLATFORM_UUID_SQL: &str = r#"
+UPDATE vm_desired_state
+SET platform_uuid = COALESCE(platform_uuid, $2)
+WHERE vm_id = $1
+RETURNING platform_uuid
 "#;
 
 const UPSERT_VOLUME_SQL: &str = r#"
@@ -678,6 +689,13 @@ impl DesiredStateRepository {
         input: &VmDesiredStateInput,
         audit: Option<&AuditOutboxInsert>,
     ) -> Result<(), StoreError> {
+        if let Some(platform_uuid) = input.platform_uuid.as_deref() {
+            chv_common::platform::validate_platform_uuid(platform_uuid).map_err(|reason| {
+                StoreError::InvalidConfiguration {
+                    reason: format!("invalid platform_uuid: {reason}"),
+                }
+            })?;
+        }
         let mut tx = self.pool.begin().await?;
         let generation = generation_to_i64(input.desired_generation)?;
 
@@ -705,6 +723,7 @@ impl DesiredStateRepository {
             .bind(&input.desired_power_state)
             .bind(input.vsock_enabled)
             .bind(input.requested_unix_ms)
+            .bind(input.platform_uuid.as_deref())
             .execute(&mut *tx)
             .await?;
 
@@ -721,6 +740,28 @@ impl DesiredStateRepository {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Return the VM's persisted platform UUID, assigning a fresh RFC-4122 v4
+    /// UUID atomically when the row predates migration 0110 or was inserted
+    /// directly with a NULL value. A persisted value is never regenerated.
+    pub async fn ensure_vm_platform_uuid(&self, vm_id: &ResourceId) -> Result<String, StoreError> {
+        let candidate = chv_common::platform::generate_platform_uuid();
+        let persisted: Option<String> = sqlx::query_scalar(ENSURE_VM_PLATFORM_UUID_SQL)
+            .bind(vm_id.as_str())
+            .bind(&candidate)
+            .fetch_optional(&self.pool)
+            .await?;
+        let persisted = persisted.ok_or_else(|| StoreError::NotFound {
+            entity: "vm_desired_state",
+            id: vm_id.to_string(),
+        })?;
+        chv_common::platform::validate_platform_uuid(&persisted).map_err(|reason| {
+            StoreError::InvalidConfiguration {
+                reason: format!("stored vm_desired_state.platform_uuid is invalid: {reason}"),
+            }
+        })?;
+        Ok(persisted)
     }
 
     /// Persist a VM power-state intent fragment.
@@ -2286,6 +2327,10 @@ pub struct VmDesiredStateInput {
     /// value (the COALESCE in the upsert) so callers that do not carry
     /// the field cannot silently strip a VM's device intent.
     pub vsock_enabled: Option<bool>,
+    /// #1250: server-assigned stable SMBIOS platform UUID. `None` preserves
+    /// an existing persisted value and leaves a new row NULL for
+    /// [`DesiredStateRepository::ensure_vm_platform_uuid`] to fill at dispatch.
+    pub platform_uuid: Option<String>,
     pub requested_unix_ms: i64,
 }
 

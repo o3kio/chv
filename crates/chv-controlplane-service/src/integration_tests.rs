@@ -130,6 +130,7 @@ impl TestCluster {
                     boot_mode: None,
                     desired_power_state: Some("Running".to_string()),
                     vsock_enabled: None,
+                    platform_uuid: None,
                     requested_unix_ms: 1000,
                 },
                 None,

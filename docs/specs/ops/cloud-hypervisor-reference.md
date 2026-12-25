@@ -58,7 +58,7 @@ cloud-hypervisor [OPTIONS]
 | Flag | Description | Default |
 |------|-------------|---------|
 | `--cpus <cpus>` | `boot=<boot_vcpus>,max=<max_vcpus>,topology=<t>:<c>:<d>:<p>,kvm_hyperv=on\|off,max_phys_bits=<n>,affinity=<list>,features=<list>` | `boot=1,max_phys_bits=46` |
-| `--platform <platform>` | `num_pci_segments=<n>,iommu_segments=<list>,serial_number=<sn>,uuid=<uuid>,oem_strings=<list>` | |
+| `--platform <platform>` | `num_pci_segments=<n>,iommu_segments=<list>,serial_number=<sn>,uuid=<uuid>,oem_strings=<list>` (the v53 REST API `PlatformConfig` uses the canonical keys `system_serial_number`, `system_uuid`, and `oem_strings`; CHV emits only those canonical keys) | |
 | `--memory <memory>` | `size=<size>,mergeable=on\|off,shared=on\|off,hugepages=on\|off,hugepage_size=<size>,hotplug_method=acpi\|virtio-mem,hotplug_size=<size>,hotplugged_size=<size>,prefault=on\|off,thp=on\|off` | `size=512M` |
 | `--memory-zone <zone>` | Per-zone: `size=<size>,file=<path>,shared=on\|off,hugepages=on\|off,host_numa_node=<id>,id=<id>,hotplug_size=<size>,prefault=on\|off` (repeatable) | |
 | `--firmware <firmware>` | Path to firmware (architecture-specific load, e.g. CLOUDHV.fd) | |
@@ -204,6 +204,58 @@ the child — a half-created VM is never left running). Before the create call
 the agent waits up to 10 s for the API socket to appear and persists the VMM
 pid plus the exact `vm.create` payload, so adoption and respawn can recover a
 VM whose agent died between spawn and create.
+
+### Stable SMBIOS platform identity (#1250)
+
+CHV owns one stable SMBIOS platform identity per VM. The control plane stores
+the canonical lowercase RFC-4122 v4 `system_uuid` in
+`vm_desired_state.platform_uuid` (CP migration
+`0110_vm_platform_identity.sql` adds the nullable column and backfills every
+existing row once). BFF/gRPC create paths assign the UUID at create time, and
+dispatch/migration guarantees an existing row receives one exactly once; a
+persisted UUID is never regenerated or overwritten by later upserts.
+
+The identity travels through the control-plane agent spec, Core
+`VmDefinition.platform`, agent `VmSpec.platform`, cache projection, migration
+destination definitions, and `vm-config.json`. When present, the agent emits a
+single `platform` object in the `/vm.create` payload using the canonical v53
+REST API keys:
+
+```json
+{
+  "platform": {
+    "system_uuid": "<canonical lowercase UUID>",
+    "system_serial_number": "<chv vm_id>",
+    "oem_strings": ["<optional printable ASCII string>"]
+  }
+}
+```
+
+`system_serial_number` is always the durable CHV VM id (`1..=64` printable
+ASCII bytes, no controls/NUL). `oem_strings` is optional, at most 8 entries of
+`1..=64` printable ASCII bytes each, and is omitted when empty. CHV never
+emits the legacy REST aliases `uuid` or `serial_number`. An existing
+`platform.kvm_hyperv` setting is merged into the same `platform` object rather
+than overwriting it; when a VM has no platform identity (pre-#1250 state), the
+create payload keeps its pre-change bytes and contains only the optional
+`kvm_hyperv` shape.
+
+Identity applies to guest-visible SMBIOS at VM creation/cold boot or VMM
+respawn. Assigning identity to an existing VM is a metadata-only Core update:
+the agent atomically rewrites only the persisted next-boot `vm-config.json`
+(and retires a tracked non-running VMM so the next start respawns from it); it
+does not touch a live VMM, and the guest sees the new UUID/serial on its next
+cold boot or respawn; no running guest is retroactively changed. Pre-existing
+snapshots whose snapshot/persisted configs retain a no-identity shape remain
+fail-closed rather than being silently rewritten. New snapshots, restores, and
+migrations preserve and compare the canonical identity (legacy aliases
+normalize for comparison, but drift or removal is refused).
+
+Rollout boundary: older agents ignore the additive `platform` field in
+`VmSpec`, so control plane and agents must be upgraded together for newly
+created VMs to receive identity. This change does not claim or perform an
+agent rollout, and live guest qualification of `dmidecode -s system-uuid` /
+`dmidecode -s system-serial-number` remains a separate KVM qualification step.
 
 **Serial console:** the shipped default serial mode is **Socket**, not tty —
 the `vm.create` payload carries

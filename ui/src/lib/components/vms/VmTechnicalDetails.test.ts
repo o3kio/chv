@@ -130,6 +130,30 @@ describe('VmTechnicalDetails recorded failures', () => {
 	});
 });
 
+describe('VmTechnicalDetails guest platform UUID', () => {
+	afterEach(() => cleanup());
+
+	it('shows the read-only guest platform UUID as plain text', () => {
+		render(VmTechnicalDetails, {
+			props: {
+				vmId: 'vm-047',
+				platformUuid: '550e8400-e29b-41d4-a716-446655440000'
+			}
+		});
+
+		const uuid = screen.getByText('550e8400-e29b-41d4-a716-446655440000');
+		expect(uuid).toBeTruthy();
+		expect(uuid.querySelector('input')).toBeNull();
+	});
+
+	it('reports a missing guest platform UUID honestly', () => {
+		render(VmTechnicalDetails, { props: { vmId: 'vm-047' } });
+
+		const label = screen.getByText('Guest platform UUID');
+		expect(label.parentElement?.textContent).toContain('Not available');
+	});
+});
+
 describe('VmTechnicalDetails volume serial', () => {
 	afterEach(() => cleanup());
 

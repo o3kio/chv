@@ -76,6 +76,7 @@ fn migration_definition(vm_id: &str) -> VmDefinition {
             ..HypervisorTuning::default()
         }),
         vsock: None,
+        platform: None,
     }
 }
 

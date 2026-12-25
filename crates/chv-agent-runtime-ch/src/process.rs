@@ -4313,6 +4313,14 @@ impl ProcessCloudHypervisorAdapter {
                 });
             }
         }
+        if let Some(ref platform) = config.platform_identity {
+            platform
+                .validate_with_vm_id(&config.vm_id)
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "platform_identity".to_string(),
+                    reason,
+                })?;
+        }
         if let Some(ref vsock) = config.vsock {
             // The pinned cloud-hypervisor v53.0 contract: guest CIDs
             // start at 3 (0–2 reserved); the socket must live in an
@@ -4453,7 +4461,17 @@ fn build_vm_create_payload(
     config: &VmConfig,
     seed_iso_path: Option<&std::path::Path>,
     vm_runtime_dir: &std::path::Path,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, ChvError> {
+    // #1250: validate the identity and VM-id serial before mutating the
+    // payload so an invalid identity can never reach a partial/config payload.
+    if let Some(platform) = &config.platform_identity {
+        platform
+            .validate_with_vm_id(&config.vm_id)
+            .map_err(|reason| ChvError::InvalidArgument {
+                field: "platform_identity".to_string(),
+                reason,
+            })?;
+    }
     let mut disks_json = Vec::new();
     for disk in &config.disks {
         let mut disk_obj = serde_json::Map::new();
@@ -4572,8 +4590,31 @@ fn build_vm_create_payload(
         "console": { "mode": console_mode },
     });
 
+    // #1250: merge the stable platform identity and legacy kvm_hyperv into
+    // one canonical Cloud Hypervisor v53 `platform` object. When no identity
+    // is configured, preserve the pre-change payload shape exactly.
+    let mut platform_config = serde_json::Map::new();
     if let Some(true) = hv.and_then(|h| h.cpu_kvm_hyperv) {
-        vm_config_json["platform"] = serde_json::json!({ "kvm_hyperv": true });
+        platform_config.insert("kvm_hyperv".into(), serde_json::Value::Bool(true));
+    }
+    if let Some(identity) = &config.platform_identity {
+        platform_config.insert(
+            "system_uuid".into(),
+            serde_json::Value::String(identity.uuid.clone()),
+        );
+        platform_config.insert(
+            "system_serial_number".into(),
+            serde_json::Value::String(config.vm_id.clone()),
+        );
+        if !identity.oem_strings.is_empty() {
+            platform_config.insert(
+                "oem_strings".into(),
+                serde_json::json!(identity.oem_strings),
+            );
+        }
+    }
+    if !platform_config.is_empty() {
+        vm_config_json["platform"] = serde_json::Value::Object(platform_config);
     }
     if let Some(v) = hv.and_then(|h| h.iommu) {
         vm_config_json["iommu"] = serde_json::json!(v);
@@ -4617,7 +4658,7 @@ fn build_vm_create_payload(
             "socket": vsock.socket_path.to_string_lossy(),
         });
     }
-    vm_config_json
+    Ok(vm_config_json)
 }
 
 /// The live disk format Cloud Hypervisor reports in `vm.info`, resolved to
@@ -5792,6 +5833,268 @@ where
         });
     }
     Ok(())
+}
+
+/// Return whether the persisted payload already carries exactly the canonical
+/// platform identity for `vm_id` (and no legacy aliases). Any unrecognized or
+/// malformed `platform` shape returns `false` so the rewrite fails closed or
+/// normalizes it; a non-object `platform` is an error.
+fn persisted_platform_matches_identity(
+    payload: &serde_json::Value,
+    vm_id: &str,
+    identity: &chv_common::platform::PlatformIdentity,
+) -> Result<bool, ChvError> {
+    let Some(platform) = payload.get("platform") else {
+        return Ok(false);
+    };
+    let object = platform.as_object().ok_or_else(|| ChvError::Internal {
+        reason: "persisted vm-config payload platform is not an object".to_string(),
+    })?;
+    if object.contains_key("uuid")
+        || object.contains_key("serial_number")
+        || object.contains_key("smbios_oem_strings")
+    {
+        return Ok(false);
+    }
+    let uuid_matches = object
+        .get("system_uuid")
+        .and_then(serde_json::Value::as_str)
+        == Some(identity.uuid.as_str());
+    let serial_matches = object
+        .get("system_serial_number")
+        .and_then(serde_json::Value::as_str)
+        == Some(vm_id);
+    let oem_matches = if identity.oem_strings.is_empty() {
+        !object.contains_key("oem_strings")
+    } else {
+        object
+            .get("oem_strings")
+            .and_then(serde_json::Value::as_array)
+            .map(|entries| {
+                entries.len() == identity.oem_strings.len()
+                    && entries
+                        .iter()
+                        .zip(&identity.oem_strings)
+                        .all(|(value, expected)| value.as_str() == Some(expected.as_str()))
+            })
+            .unwrap_or(false)
+    };
+    Ok(uuid_matches && serial_matches && oem_matches)
+}
+
+/// Return whether the live `vm.info` config already carries the target
+/// platform identity. Used to skip retiring a quiescent VMM when a metadata
+/// update did not change the guest-visible platform identity.
+fn live_platform_matches_identity(
+    info: &serde_json::Value,
+    vm_id: &str,
+    identity: &chv_common::platform::PlatformIdentity,
+) -> bool {
+    let Some(platform) = info.pointer("/config/platform") else {
+        return false;
+    };
+    let Some(object) = platform.as_object() else {
+        return false;
+    };
+    let uuid = object
+        .get("system_uuid")
+        .or_else(|| object.get("uuid"))
+        .and_then(serde_json::Value::as_str);
+    let serial = object
+        .get("system_serial_number")
+        .or_else(|| object.get("serial_number"))
+        .and_then(serde_json::Value::as_str);
+    if uuid != Some(identity.uuid.as_str()) || serial != Some(vm_id) {
+        return false;
+    }
+    let oem = object
+        .get("oem_strings")
+        .or_else(|| object.get("smbios_oem_strings"));
+    if identity.oem_strings.is_empty() {
+        match oem {
+            None | Some(serde_json::Value::Null) => true,
+            Some(serde_json::Value::Array(items)) => items.is_empty(),
+            Some(_) => false,
+        }
+    } else {
+        oem.and_then(serde_json::Value::as_array)
+            .map(|entries| {
+                entries.len() == identity.oem_strings.len()
+                    && entries
+                        .iter()
+                        .zip(&identity.oem_strings)
+                        .all(|(value, expected)| value.as_str() == Some(expected.as_str()))
+            })
+            .unwrap_or(false)
+    }
+}
+
+/// Merge the canonical #1250 platform identity into a persisted
+/// `vm.create` payload while preserving unrelated platform keys (notably
+/// `kvm_hyperv`) and every other top-level field. Returns whether the payload
+/// changed. Legacy `uuid`/`serial_number` aliases are removed so CHV never
+/// replays them.
+fn rewrite_persisted_platform_payload(
+    payload: &mut serde_json::Value,
+    vm_id: &str,
+    identity: &chv_common::platform::PlatformIdentity,
+) -> Result<bool, ChvError> {
+    identity
+        .validate_with_vm_id(vm_id)
+        .map_err(|reason| ChvError::InvalidArgument {
+            field: "platform_identity".to_string(),
+            reason,
+        })?;
+    if persisted_platform_matches_identity(payload, vm_id, identity)? {
+        return Ok(false);
+    }
+    let object = payload.as_object_mut().ok_or_else(|| ChvError::Internal {
+        reason: "persisted vm-config payload is not a JSON object".to_string(),
+    })?;
+    let platform_value = object
+        .entry("platform".to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    let platform = platform_value
+        .as_object_mut()
+        .ok_or_else(|| ChvError::Internal {
+            reason: "persisted vm-config payload platform is not an object".to_string(),
+        })?;
+    platform.remove("uuid");
+    platform.remove("serial_number");
+    platform.remove("smbios_oem_strings");
+    platform.insert(
+        "system_uuid".to_string(),
+        serde_json::Value::String(identity.uuid.clone()),
+    );
+    platform.insert(
+        "system_serial_number".to_string(),
+        serde_json::Value::String(vm_id.to_string()),
+    );
+    if identity.oem_strings.is_empty() {
+        platform.remove("oem_strings");
+    } else {
+        platform.insert(
+            "oem_strings".to_string(),
+            serde_json::json!(identity.oem_strings),
+        );
+    }
+    Ok(true)
+}
+
+/// Atomically converge the persisted `vm-config.json` platform identity for
+/// the next cold boot/respawn without disturbing a running VMM. Returns
+/// `Ok(false)` when there is no persisted config to update or the payload
+/// already matches the canonical identity.
+fn update_persisted_platform_config(
+    vm_dir: &Path,
+    vm_id: &str,
+    identity: &chv_common::platform::PlatformIdentity,
+) -> Result<bool, ChvError> {
+    update_persisted_platform_config_with_writer(vm_dir, vm_id, identity, |path, payload| {
+        write_vm_config_atomically(path, payload)
+    })
+}
+
+/// Writer-injectable form of [`update_persisted_platform_config`] for tests
+/// that need to model a pre-rename or post-rename durability failure.
+fn update_persisted_platform_config_with_writer<W>(
+    vm_dir: &Path,
+    vm_id: &str,
+    identity: &chv_common::platform::PlatformIdentity,
+    mut write_config: W,
+) -> Result<bool, ChvError>
+where
+    W: FnMut(&Path, &str) -> Result<(), AtomicWriteError>,
+{
+    identity
+        .validate_with_vm_id(vm_id)
+        .map_err(|reason| ChvError::InvalidArgument {
+            field: "platform_identity".to_string(),
+            reason,
+        })?;
+    let path = vm_config_file(vm_dir);
+    let body = match std::fs::read_to_string(&path) {
+        Ok(body) => body,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot update persisted platform identity: {} is unreadable: {error}",
+                    path.display()
+                ),
+            });
+        }
+    };
+    let mut payload: serde_json::Value =
+        serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot update persisted platform identity: {} is unparseable: {error}",
+                path.display()
+            ),
+        })?;
+    if !rewrite_persisted_platform_payload(&mut payload, vm_id, identity)? {
+        return Ok(false);
+    }
+    let serialized = serde_json::to_string(&payload).map_err(|error| ChvError::Internal {
+        reason: format!("cannot serialize updated vm-config payload: {error}"),
+    })?;
+    let intended: serde_json::Value =
+        serde_json::from_str(&serialized).map_err(|error| ChvError::Internal {
+            reason: format!("updated vm-config payload does not reparse: {error}"),
+        })?;
+    if !persisted_platform_matches_identity(&intended, vm_id, identity)? {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "updated vm-config payload for {} does not carry the target platform identity",
+                path.display()
+            ),
+        });
+    }
+    match write_config(&path, &serialized) {
+        Ok(()) => {}
+        Err(AtomicWriteError::BeforeRename(error)) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist platform identity to {}: {error}",
+                    path.display()
+                ),
+            });
+        }
+        Err(AtomicWriteError::AfterRename(error)) => {
+            return Err(ChvError::OutcomeUnknown {
+                operation: "vm.update-platform-identity".to_string(),
+                reason: format!(
+                    "persisted vm-config {} was renamed but durability is uncertain: {error}",
+                    path.display()
+                ),
+            });
+        }
+    }
+    let readback = std::fs::read_to_string(&path).map_err(|error| ChvError::OutcomeUnknown {
+        operation: "vm.update-platform-identity".to_string(),
+        reason: format!(
+            "updated vm-config {} could not be read back after rename: {error}",
+            path.display()
+        ),
+    })?;
+    let readback_payload: serde_json::Value =
+        serde_json::from_str(&readback).map_err(|error| ChvError::OutcomeUnknown {
+            operation: "vm.update-platform-identity".to_string(),
+            reason: format!(
+                "updated vm-config {} could not be reparsed after rename: {error}",
+                path.display()
+            ),
+        })?;
+    if !persisted_platform_matches_identity(&readback_payload, vm_id, identity)? {
+        return Err(ChvError::OutcomeUnknown {
+            operation: "vm.update-platform-identity".to_string(),
+            reason: format!(
+                "updated vm-config {} readback did not converge to the target platform identity",
+                path.display()
+            ),
+        });
+    }
+    Ok(true)
 }
 
 /// Idempotently upsert the attachment into the persisted `vm.create` payload
@@ -10904,7 +11207,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
 
         // Build VM config JSON and create VM via REST API (supports multiple disks)
         let vm_config_json =
-            build_vm_create_payload(config, seed_iso_path.as_deref(), vm_runtime_dir);
+            build_vm_create_payload(config, seed_iso_path.as_deref(), vm_runtime_dir)?;
         let body = vm_config_json.to_string();
 
         // The serial transport decision is shared between the payload
@@ -11906,6 +12209,21 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             memory_bytes,
             operation_id,
             update_persisted_compute_config,
+        )
+        .await
+    }
+
+    async fn update_vm_platform_identity(
+        &self,
+        vm_id: &str,
+        platform: &chv_common::platform::PlatformIdentity,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        self.update_vm_platform_identity_with_persist(
+            vm_id,
+            platform,
+            operation_id,
+            update_persisted_platform_config,
         )
         .await
     }
@@ -13789,6 +14107,315 @@ impl ProcessCloudHypervisorAdapter {
         Ok(ComputeUpdateOutcome::PersistedForNextBoot)
     }
 
+    /// Converge the persisted next-boot platform identity for `vm_id` without
+    /// mutating a live VMM.
+    ///
+    /// A running/paused/breakpoint guest keeps its live SMBIOS identity; only
+    /// the persisted `vm-config.json` is atomically rewritten so the new
+    /// identity applies on the next cold boot/respawn. A tracked quiescent
+    /// VMM (`Stopped`/`Created`/`Shutdown`) or a proven-exited VMM is retired
+    /// after the durable rewrite so the next start respawns from the updated
+    /// payload instead of `/vm.boot`ing stale config. Missing persisted config
+    /// means this node never materialized the VM and is a no-op; a malformed
+    /// payload or indeterminate liveness fails closed.
+    async fn update_vm_platform_identity_with_persist<F>(
+        &self,
+        vm_id: &str,
+        platform: &chv_common::platform::PlatformIdentity,
+        operation_id: Option<&str>,
+        persist: F,
+    ) -> Result<(), ChvError>
+    where
+        F: Fn(&Path, &str, &chv_common::platform::PlatformIdentity) -> Result<bool, ChvError>
+            + Send
+            + Sync,
+    {
+        let mut __guard = VmOpGuard::new("update_platform");
+        platform
+            .validate_with_vm_id(vm_id)
+            .map_err(|reason| ChvError::InvalidArgument {
+                field: "platform_identity".to_string(),
+                reason,
+            })?;
+        // Hold the per-VM lifecycle lock across inspection, persisted-config
+        // convergence, and any quiescent VMM teardown so start/stop/delete
+        // cannot interleave with this update.
+        let lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        if !is_safe_resource_id(vm_id) {
+            return Err(ChvError::NotFound {
+                resource: "vm".to_string(),
+                id: vm_id.to_string(),
+            });
+        }
+        let tracked_socket = {
+            let vms = self.vms.read().await;
+            vms.get(vm_id).map(|proc| proc.api_socket.clone())
+        };
+        if let Some(api_socket) = tracked_socket {
+            let vm_dir = api_socket
+                .parent()
+                .ok_or_else(|| ChvError::Internal {
+                    reason: format!(
+                        "api socket path has no parent directory for vm {vm_id}: {}",
+                        api_socket.display()
+                    ),
+                })?
+                .to_path_buf();
+            let info =
+                Self::ch_api_request_with_body(&api_socket, "GET", "/api/v1/vm.info", None).await;
+            match info {
+                Ok((200, body)) => {
+                    let response_json: serde_json::Value =
+                        serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+                            reason: format!(
+                                "failed to parse vm.info during platform identity update for vm {vm_id}: {error}"
+                            ),
+                        })?;
+                    let state = response_json
+                        .get("state")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let state_key = state.to_ascii_lowercase();
+                    match state_key.as_str() {
+                        "running" | "paused" | "breakpoint" => {
+                            let changed = persist(&vm_dir, vm_id, platform)?;
+                            __guard.succeeded = true;
+                            info!(
+                                vm_id = %vm_id,
+                                state = %state,
+                                changed,
+                                op = operation_id.unwrap_or("-"),
+                                "converged persisted platform identity for live vm without disturbing the VMM"
+                            );
+                            return Ok(());
+                        }
+                        "stopped" | "created" | "shutdown" => {
+                            // The VMM holds the old loaded config in memory.
+                            // Persist the target payload FIRST (a pre-rename
+                            // failure leaves the VMM/entry intact, and a
+                            // post-rename OutcomeUnknown returns without
+                            // reporting success or tearing the VMM down).
+                            // Only after durable convergence do we retire the
+                            // non-running VMM so the next start respawns from
+                            // the updated payload.
+                            let changed = persist(&vm_dir, vm_id, platform)?;
+                            if live_platform_matches_identity(&response_json, vm_id, platform) {
+                                __guard.succeeded = true;
+                                info!(
+                                    vm_id = %vm_id,
+                                    state = %state,
+                                    changed,
+                                    op = operation_id.unwrap_or("-"),
+                                    "persisted platform identity; loaded non-running VMM already matches"
+                                );
+                                return Ok(());
+                            }
+                            let removed = self.vms.write().await.remove(vm_id);
+                            let mut lifecycle = Some(lifecycle);
+                            let mut teardown = match removed {
+                                Some(proc) => {
+                                    proc.console_fanout.clear_scrollback();
+                                    let guard = lifecycle.take().ok_or_else(|| {
+                                        ChvError::Internal {
+                                            reason: format!(
+                                                "lifecycle lock missing during platform identity update teardown for vm {vm_id}"
+                                            ),
+                                        }
+                                    })?;
+                                    let mut teardown = RemovedVmmTeardown::new(
+                                        self,
+                                        vm_id,
+                                        proc,
+                                        Some(CancelledStopCleanup {
+                                            vm_dir: Some(vm_dir.clone()),
+                                            vsock_relay: self.vsock_relay.clone(),
+                                            boot_liveness_pending: Some(Arc::clone(
+                                                &self.boot_liveness_pending,
+                                            )),
+                                        }),
+                                        guard,
+                                    );
+                                    self.shutdown_removed_vmm_or_kill(&mut teardown).await?;
+                                    Some(teardown)
+                                }
+                                None => None,
+                            };
+                            match rotate_console_log(&vm_dir).await {
+                                Ok(()) => info!(
+                                    vm_id = %vm_id,
+                                    path = %vm_console_log(&vm_dir).display(),
+                                    "rotated console.log → console.log.last on platform identity update teardown"
+                                ),
+                                Err(e) => warn!(
+                                    vm_id = %vm_id,
+                                    path = %vm_console_log(&vm_dir).display(),
+                                    error = %e,
+                                    "failed to rotate console.log on platform identity update teardown"
+                                ),
+                            }
+                            self.stop_vsock_relay(vm_id).await;
+                            self.clear_boot_liveness_pending(vm_id);
+                            if let Some(teardown) = &mut teardown {
+                                teardown.complete();
+                            }
+                            __guard.succeeded = true;
+                            info!(
+                                vm_id = %vm_id,
+                                state = %state,
+                                changed,
+                                op = operation_id.unwrap_or("-"),
+                                "persisted platform identity and retired non-running VMM for next boot"
+                            );
+                            drop(teardown);
+                            drop(lifecycle);
+                            return Ok(());
+                        }
+                        _ => {
+                            return Err(ChvError::Internal {
+                                reason: format!(
+                                    "cannot apply platform identity update to vm {vm_id} in state {state:?}"
+                                ),
+                            });
+                        }
+                    }
+                }
+                Ok((status, body)) => {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "vm.info returned unexpected status {status} during platform identity update for vm {vm_id}: {body}"
+                        ),
+                    });
+                }
+                Err(error) => {
+                    // The API socket is unreachable. Only a proven-exited VMM
+                    // may be treated as stopped; an alive or indeterminate
+                    // process must fail closed rather than rewrite config out
+                    // from under a live VMM.
+                    let liveness = {
+                        let mut vms = self.vms.write().await;
+                        match vms.get_mut(vm_id) {
+                            Some(proc) => proc.child.prove_exited(&api_socket),
+                            None => {
+                                return Err(ChvError::Internal {
+                                    reason: format!(
+                                        "runtime entry for vm {vm_id} disappeared during platform identity inspection"
+                                    ),
+                                });
+                            }
+                        }
+                    };
+                    match liveness {
+                        Liveness::Exited => {
+                            let changed = persist(&vm_dir, vm_id, platform)?;
+                            let removed = self.vms.write().await.remove(vm_id);
+                            if let Some(proc) = &removed {
+                                proc.console_fanout.clear_scrollback();
+                            }
+                            let mut teardown = RemovedVmmTeardown::new_removed(
+                                self,
+                                vm_id,
+                                removed,
+                                Some(CancelledStopCleanup {
+                                    vm_dir: Some(vm_dir.clone()),
+                                    vsock_relay: self.vsock_relay.clone(),
+                                    boot_liveness_pending: Some(Arc::clone(
+                                        &self.boot_liveness_pending,
+                                    )),
+                                }),
+                                lifecycle,
+                            );
+                            teardown.finish_dead();
+                            match rotate_console_log(&vm_dir).await {
+                                Ok(()) => info!(
+                                    vm_id = %vm_id,
+                                    path = %vm_console_log(&vm_dir).display(),
+                                    "rotated console.log → console.log.last on exited platform identity update"
+                                ),
+                                Err(e) => warn!(
+                                    vm_id = %vm_id,
+                                    path = %vm_console_log(&vm_dir).display(),
+                                    error = %e,
+                                    "failed to rotate console.log on exited platform identity update"
+                                ),
+                            }
+                            self.stop_vsock_relay(vm_id).await;
+                            self.clear_boot_liveness_pending(vm_id);
+                            teardown.complete();
+                            __guard.succeeded = true;
+                            info!(
+                                vm_id = %vm_id,
+                                changed,
+                                op = operation_id.unwrap_or("-"),
+                                "persisted platform identity for exited vm"
+                            );
+                            drop(teardown);
+                            return Ok(());
+                        }
+                        Liveness::Alive => {
+                            return Err(ChvError::Internal {
+                                reason: format!(
+                                    "cannot inspect running vm {vm_id} state during platform identity update: {error}"
+                                ),
+                            });
+                        }
+                        Liveness::Unknown(probe_error) => {
+                            return Err(ChvError::Internal {
+                                reason: format!(
+                                    "cannot determine vmm liveness for vm {vm_id} during platform identity update ({probe_error}); refusing to guess: {error}"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Untracked path: a stopped VM is known only through the shared
+        // on-disk layout. If no persisted config exists, this node never
+        // materialized the VM; the next create uses the Core definition
+        // directly (already carrying the identity).
+        let Some(vms_root) = self
+            .vms_root
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        else {
+            return Ok(());
+        };
+        let vm_dir = vms_root.join("vms").join(vm_id);
+        if !vm_config_file(&vm_dir).is_file() {
+            return Ok(());
+        }
+        let api_socket = vm_dir.join("vm.sock");
+        match scan_live_vmm_on_socket(&api_socket) {
+            UntrackedVmmScan::None => {}
+            UntrackedVmmScan::Found(pid) => {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot update platform identity for vm {vm_id}: an untracked live cloud-hypervisor process (pid {pid}) still owns its runtime dir; refusing to race a live VMM"
+                    ),
+                });
+            }
+            UntrackedVmmScan::Unreadable(error) => {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot prove vm {vm_id} is stopped before platform identity update: scanning for a live VMM failed ({error})"
+                    ),
+                });
+            }
+        }
+        let changed = persist(&vm_dir, vm_id, platform)?;
+        __guard.succeeded = true;
+        info!(
+            vm_id = %vm_id,
+            changed,
+            op = operation_id.unwrap_or("-"),
+            "persisted next-boot platform identity for stopped vm"
+        );
+        Ok(())
+    }
+
     /// Post-receive bookkeeping for a migrated destination VM (E09).
     ///
     /// Two things change out from under the standby definition during a
@@ -14485,8 +15112,10 @@ mod tests {
     use super::persisted_serial_transport;
     use super::probe_console_for_boot_banner;
     use super::read_migration_http_response;
+    use super::rewrite_persisted_platform_payload;
     use super::tcp_listener_present;
     use super::update_persisted_compute_config;
+    use super::update_persisted_platform_config;
     use super::verify_persisted_disk;
     use super::write_cloud_init_userdata;
     use super::BootBannerScanner;
@@ -14703,8 +15332,9 @@ done
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
-        let rebuilt = build_vm_create_payload(&resumed, None, &vm_dir);
+        let rebuilt = build_vm_create_payload(&resumed, None, &vm_dir).unwrap();
         assert_eq!(rebuilt["disks"][0]["image_type"], "Qcow2");
 
         // A conflicting persisted value is upgraded in place, not duplicated.
@@ -14826,10 +15456,12 @@ done
                 cloud_init_userdata: None,
                 hypervisor_overrides: None,
                 vsock: None,
+                platform_identity: None,
             },
             None,
             &vm_dir,
-        );
+        )
+        .unwrap();
         assert_eq!(create_payload["disks"][0]["serial"], live["serial"]);
 
         std::fs::write(&config, r#"{"cpus":1,"disks":[]}"#).unwrap();
@@ -23396,6 +24028,7 @@ done
         vm_info_device_tree: Arc<std::sync::Mutex<serde_json::Value>>,
         vm_info_omit_device_tree: Arc<std::sync::Mutex<bool>>,
         vm_info_compute: Arc<std::sync::Mutex<VmInfoCompute>>,
+        vm_info_platform: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
         vm_boot: Arc<std::sync::Mutex<(u16, String)>>,
         vm_add_disk: Arc<std::sync::Mutex<(u16, String)>>,
         vm_add_disk_applies: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
@@ -23434,6 +24067,7 @@ done
                 vm_info_nets: Arc::new(std::sync::Mutex::new(None)),
                 vm_info_disks: Arc::new(std::sync::Mutex::new(Vec::new())),
                 vm_info_compute: Arc::new(std::sync::Mutex::new((1, 1, 1024, None, 0))),
+                vm_info_platform: Arc::new(std::sync::Mutex::new(None)),
                 vm_info_device_tree: Arc::new(std::sync::Mutex::new(serde_json::json!({
                     "__ioapic": {"id": "__ioapic", "resources": [], "children": []},
                 }))),
@@ -23469,6 +24103,7 @@ done
             let vm_info_nets = handle.vm_info_nets.clone();
             let vm_info_disks = handle.vm_info_disks.clone();
             let vm_info_compute = handle.vm_info_compute.clone();
+            let vm_info_platform = handle.vm_info_platform.clone();
             let vm_info_device_tree = handle.vm_info_device_tree.clone();
             let vm_info_omit_device_tree = handle.vm_info_omit_device_tree.clone();
             let vm_boot = handle.vm_boot.clone();
@@ -23566,6 +24201,9 @@ done
                                 "disks": vm_info_disks.lock().unwrap().clone(),
                             },
                         });
+                        if let Some(platform) = vm_info_platform.lock().unwrap().clone() {
+                            info["config"]["platform"] = platform;
+                        }
                         if !*vm_info_omit_device_tree.lock().unwrap() {
                             info["device_tree"] = vm_info_device_tree.lock().unwrap().clone();
                         }
@@ -23899,6 +24537,10 @@ done
                 hotplug_method.map(str::to_string),
                 hotplug_size,
             );
+        }
+
+        fn set_vm_info_platform(&self, platform: serde_json::Value) {
+            *self.vm_info_platform.lock().unwrap() = Some(platform);
         }
 
         fn set_vm_info_device_tree(&self, tree: serde_json::Value) {
@@ -26448,6 +27090,7 @@ done
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
         let err = adapter.ensure_no_live_vmm(&cfg).await.unwrap_err();
         match &err {
@@ -26490,6 +27133,7 @@ done
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
         let err = adapter.ensure_no_live_vmm(&cfg_anon).await.unwrap_err();
         match &err {
@@ -26522,6 +27166,7 @@ done
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
         let err = adapter.validate_vm_config(&cfg).unwrap_err();
         assert!(matches!(err, ChvError::InvalidArgument { field, .. } if field == "kernel_path"));
@@ -26556,6 +27201,7 @@ done
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
         adapter.validate_vm_config(&cfg).unwrap();
     }
@@ -26601,6 +27247,7 @@ done
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
 
         let adapter = ProcessCloudHypervisorAdapter::new(chv_bin);
@@ -26637,9 +27284,10 @@ done
                 cid: 1077,
                 socket_path: dir.path().join("vms/vm-vsock/vsock.sock"),
             }),
+            platform_identity: None,
         };
         let payload =
-            build_vm_create_payload(&cfg, None, dir.path().join("vms/vm-vsock").as_path());
+            build_vm_create_payload(&cfg, None, dir.path().join("vms/vm-vsock").as_path()).unwrap();
         assert_eq!(payload["vsock"]["cid"], serde_json::json!(1077));
         assert_eq!(
             payload["vsock"]["socket"],
@@ -26676,9 +27324,10 @@ done
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
         let payload =
-            build_vm_create_payload(&cfg, None, dir.path().join("vms/vm-plain").as_path());
+            build_vm_create_payload(&cfg, None, dir.path().join("vms/vm-plain").as_path()).unwrap();
         assert!(
             payload.get("vsock").is_none(),
             "vsock must be absent from the payload when not configured"
@@ -26712,8 +27361,9 @@ done
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
-        let payload = build_vm_create_payload(&cfg, None, &vm_dir);
+        let payload = build_vm_create_payload(&cfg, None, &vm_dir).unwrap();
         assert_eq!(
             payload,
             serde_json::json!({
@@ -26740,7 +27390,7 @@ done
         // `"direct": false` key anywhere.
         let mut plain = cfg.clone();
         plain.disks[0].direct = false;
-        let payload = build_vm_create_payload(&plain, None, &vm_dir);
+        let payload = build_vm_create_payload(&plain, None, &vm_dir).unwrap();
         assert_eq!(
             payload,
             serde_json::json!({
@@ -26791,6 +27441,7 @@ done
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
         let disk = |path: &str, image_type: Option<&str>| VmDiskConfig {
             path: PathBuf::from(path),
@@ -26806,7 +27457,7 @@ done
             disk("/mnt/chv-shared/vol.img", None),
             disk("/mnt/chv-shared/vol.qcow2", None),
         ];
-        let payload = build_vm_create_payload(&fallback, None, &vm_dir);
+        let payload = build_vm_create_payload(&fallback, None, &vm_dir).unwrap();
         assert_eq!(payload["disks"][0]["image_type"], "Raw");
         assert_eq!(payload["disks"][1]["image_type"], "Qcow2");
 
@@ -26815,7 +27466,7 @@ done
             disk("/mnt/chv-shared/vol.img", Some("qcow2")),
             disk("/mnt/chv-shared/vol.qcow2", Some("raw")),
         ];
-        let payload = build_vm_create_payload(&declared, None, &vm_dir);
+        let payload = build_vm_create_payload(&declared, None, &vm_dir).unwrap();
         assert_eq!(
             payload["disks"][0]["image_type"], "Qcow2",
             "a declared qcow2 type must override the .img extension"
@@ -26854,8 +27505,9 @@ done
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
-        let payload = build_vm_create_payload(&cfg, Some(&seed_path), &vm_dir);
+        let payload = build_vm_create_payload(&cfg, Some(&seed_path), &vm_dir).unwrap();
         assert_eq!(
             payload,
             serde_json::json!({
@@ -26888,7 +27540,7 @@ done
 
         let mut legacy = cfg;
         legacy.disks[0].serial = None;
-        let legacy_payload = build_vm_create_payload(&legacy, Some(&seed_path), &vm_dir);
+        let legacy_payload = build_vm_create_payload(&legacy, Some(&seed_path), &vm_dir).unwrap();
         assert!(
             legacy_payload["disks"][0].get("serial").is_none(),
             "a pre-serial definition must keep its exact payload shape: {legacy_payload}"
@@ -26897,6 +27549,133 @@ done
             legacy_payload["disks"][1].get("serial").is_none(),
             "the seed ISO must never acquire a serial: {legacy_payload}"
         );
+    }
+
+    /// #1250: canonical Cloud Hypervisor v53 PlatformConfig keys carry the
+    /// stable system UUID/serial and optional OEM strings, merged with the
+    /// legacy kvm_hyperv override without changing no-identity payload bytes.
+    #[test]
+    fn vm_create_payload_emits_canonical_platform_identity_and_preserves_legacy_shape() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-platform");
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let base = VmConfig {
+            vm_id: "vm-platform".to_string(),
+            cpus: 2,
+            memory_bytes: 512 * 1024 * 1024,
+            kernel_path: PathBuf::from("/tmp/kernel"),
+            firmware_path: None,
+            disks: vec![],
+            nics: vec![],
+            api_socket_path: vm_dir.join("vm.sock"),
+            cloud_init_userdata: None,
+            hypervisor_overrides: None,
+            vsock: None,
+            platform_identity: None,
+        };
+
+        let plain = build_vm_create_payload(&base, None, &vm_dir).unwrap();
+        assert!(
+            plain.get("platform").is_none(),
+            "no identity and no kvm_hyperv must preserve pre-change payload shape: {plain}"
+        );
+
+        // Legacy kvm_hyperv-only shape stays exactly as before #1250.
+        let mut legacy_hyperv = base.clone();
+        legacy_hyperv.hypervisor_overrides = Some(chv_common::hypervisor::HypervisorOverrides {
+            cpu_kvm_hyperv: Some(true),
+            ..Default::default()
+        });
+        let legacy_payload = build_vm_create_payload(&legacy_hyperv, None, &vm_dir).unwrap();
+        assert_eq!(
+            legacy_payload["platform"],
+            serde_json::json!({ "kvm_hyperv": true })
+        );
+        let mut expected = plain.clone();
+        expected["platform"] = serde_json::json!({ "kvm_hyperv": true });
+        assert_eq!(
+            legacy_payload, expected,
+            "legacy kvm_hyperv-only payload must stay byte-identical"
+        );
+
+        // Identity coalesces into one platform object with canonical keys.
+        let mut identified = base.clone();
+        identified.vm_id = "vm-platform".to_string();
+        identified.hypervisor_overrides = Some(chv_common::hypervisor::HypervisorOverrides {
+            cpu_kvm_hyperv: Some(true),
+            ..Default::default()
+        });
+        identified.platform_identity = Some(chv_common::platform::PlatformIdentity {
+            uuid: uuid.to_string(),
+            oem_strings: vec!["asset-01".to_string(), "rack-2".to_string()],
+        });
+        let payload = build_vm_create_payload(&identified, None, &vm_dir).unwrap();
+        assert_eq!(
+            payload["platform"],
+            serde_json::json!({
+                "kvm_hyperv": true,
+                "system_uuid": uuid,
+                "system_serial_number": "vm-platform",
+                "oem_strings": ["asset-01", "rack-2"],
+            })
+        );
+        let platform = payload["platform"].as_object().unwrap();
+        assert!(
+            !platform.contains_key("uuid") && !platform.contains_key("serial_number"),
+            "deprecated Cloud Hypervisor aliases must not be emitted: {platform:?}"
+        );
+
+        // Empty OEM strings stay omitted; serial always comes from the VM id.
+        let mut without_oem = identified.clone();
+        without_oem.platform_identity = Some(chv_common::platform::PlatformIdentity::new(uuid));
+        let payload = build_vm_create_payload(&without_oem, None, &vm_dir).unwrap();
+        assert_eq!(
+            payload["platform"],
+            serde_json::json!({
+                "kvm_hyperv": true,
+                "system_uuid": uuid,
+                "system_serial_number": "vm-platform",
+            })
+        );
+
+        // Validation runs before payload assembly/mutation: malformed UUID,
+        // VM-id serial, or OEM strings are refused, never emitted.
+        for (label, mut candidate) in [
+            ("uppercase uuid", {
+                let mut c = identified.clone();
+                c.platform_identity = Some(chv_common::platform::PlatformIdentity::new(
+                    "550E8400-E29B-41D4-A716-446655440000",
+                ));
+                c
+            }),
+            ("bad vm-id serial", {
+                let mut c = identified.clone();
+                c.vm_id = "bad\nserial".to_string();
+                c
+            }),
+            ("control oem string", {
+                let mut c = identified.clone();
+                c.platform_identity = Some(chv_common::platform::PlatformIdentity {
+                    uuid: uuid.to_string(),
+                    oem_strings: vec!["bad\nvalue".to_string()],
+                });
+                c
+            }),
+        ] {
+            candidate.hypervisor_overrides = Some(chv_common::hypervisor::HypervisorOverrides {
+                cpu_kvm_hyperv: Some(true),
+                ..Default::default()
+            });
+            let error = build_vm_create_payload(&candidate, None, &vm_dir)
+                .expect_err(&format!("{label} must be rejected"));
+            assert!(
+                matches!(
+                    error,
+                    ChvError::InvalidArgument { ref field, .. } if field == "platform_identity"
+                ),
+                "{label}: unexpected error {error:?}"
+            );
+        }
     }
 
     fn compute_update_payload(cpus: u32, memory_bytes: u64) -> serde_json::Value {
@@ -27550,6 +28329,377 @@ done
         );
         assert_eq!(mock.vm_info_requests(), 1);
         teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    fn platform_identity_fixture(vm_id: &str) -> chv_common::platform::PlatformIdentity {
+        let _ = vm_id;
+        chv_common::platform::PlatformIdentity {
+            uuid: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            oem_strings: vec!["asset-01".to_string(), "rack-2".to_string()],
+        }
+    }
+
+    /// #1250: the persisted next-boot platform rewrite removes deprecated
+    /// aliases, preserves unrelated platform keys, merges canonical identity,
+    /// and is idempotent.
+    #[test]
+    fn rewrite_persisted_platform_payload_is_canonical_and_idempotent() {
+        let vm_id = "vm-platform-rewrite";
+        let identity = platform_identity_fixture(vm_id);
+        let mut payload = serde_json::json!({
+            "cpus": {"boot_vcpus": 2},
+            "platform": {
+                "uuid": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+                "serial_number": "legacy-serial",
+                "smbios_oem_strings": ["legacy-oem"],
+                "kvm_hyperv": true,
+                "num_pci_segments": 3,
+            },
+            "extra": {"keep": true},
+        });
+        assert!(rewrite_persisted_platform_payload(&mut payload, vm_id, &identity).unwrap());
+        assert_eq!(
+            payload["platform"],
+            serde_json::json!({
+                "kvm_hyperv": true,
+                "num_pci_segments": 3,
+                "system_uuid": identity.uuid,
+                "system_serial_number": vm_id,
+                "oem_strings": identity.oem_strings,
+            })
+        );
+        assert_eq!(payload["cpus"], serde_json::json!({"boot_vcpus": 2}));
+        assert_eq!(payload["extra"], serde_json::json!({"keep": true}));
+        let snapshot = payload.clone();
+        assert!(
+            !rewrite_persisted_platform_payload(&mut payload, vm_id, &identity).unwrap(),
+            "second convergence is a no-op"
+        );
+        assert_eq!(payload, snapshot);
+
+        let invalid = chv_common::platform::PlatformIdentity::new("not-a-uuid");
+        let mut invalid_payload = snapshot.clone();
+        assert!(matches!(
+            rewrite_persisted_platform_payload(&mut invalid_payload, vm_id, &invalid),
+            Err(ChvError::InvalidArgument { .. })
+        ));
+        assert_eq!(invalid_payload, snapshot);
+    }
+
+    /// A stopped/untracked VM converges the persisted platform identity
+    /// atomically, preserving every non-platform field and existing
+    /// `platform.kvm_hyperv`, so the next start/respawn replays it verbatim.
+    #[tokio::test]
+    async fn update_vm_platform_identity_stopped_merges_canonical_platform() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime_root = dir.path();
+        let vm_id = "vm-platform-stopped";
+        let vm_dir = runtime_root.join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+        let mut original = compute_update_payload(2, 2048);
+        original["platform"] = serde_json::json!({
+            "kvm_hyperv": true,
+            "num_pci_segments": 3,
+        });
+        std::fs::write(&config_path, original.to_string()).unwrap();
+
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        adapter.adopt_running_vms(runtime_root).await.unwrap();
+        let identity = platform_identity_fixture(vm_id);
+        adapter
+            .update_vm_platform_identity(vm_id, &identity, Some("op-platform-stopped"))
+            .await
+            .expect("stopped platform update must persist");
+
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted["platform"],
+            serde_json::json!({
+                "kvm_hyperv": true,
+                "num_pci_segments": 3,
+                "system_uuid": identity.uuid,
+                "system_serial_number": vm_id,
+                "oem_strings": identity.oem_strings,
+            })
+        );
+        assert_eq!(persisted["payload"], original["payload"]);
+        assert_eq!(persisted["net"], original["net"]);
+        assert_eq!(persisted["cloud_init"], original["cloud_init"]);
+        assert_eq!(persisted["vsock"], original["vsock"]);
+        assert_eq!(persisted["serial"], original["serial"]);
+        assert_eq!(persisted["console"], original["console"]);
+
+        // Second convergence leaves persisted bytes unchanged; no temp debris.
+        let before = std::fs::read_to_string(&config_path).unwrap();
+        adapter
+            .update_vm_platform_identity(vm_id, &identity, Some("op-platform-stopped-2"))
+            .await
+            .expect("idempotent platform update must succeed");
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), before);
+        let names: Vec<String> = std::fs::read_dir(&vm_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["vm-config.json".to_string()], "no temp debris");
+    }
+
+    /// A malformed persisted payload fails closed before any replacement; a
+    /// node that never materialized the VM treats the update as a no-op.
+    #[tokio::test]
+    async fn update_vm_platform_identity_stopped_rejects_malformed_config() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime_root = dir.path();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        adapter.adopt_running_vms(runtime_root).await.unwrap();
+        let identity = platform_identity_fixture("vm-platform-bad-json");
+        let vm_id = "vm-platform-bad-json";
+        let vm_dir = runtime_root.join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+        let body = "not-json".to_string();
+        std::fs::write(&config_path, &body).unwrap();
+        let error = adapter
+            .update_vm_platform_identity(vm_id, &identity, None)
+            .await
+            .expect_err("malformed config must fail closed");
+        assert!(matches!(error, ChvError::Internal { .. }), "got {error:?}");
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), body);
+
+        let missing_id = "vm-platform-never-materialized";
+        let missing_identity = platform_identity_fixture(missing_id);
+        adapter
+            .update_vm_platform_identity(missing_id, &missing_identity, None)
+            .await
+            .expect("never-materialized VM is a no-op");
+        assert!(!runtime_root.join("vms").join(missing_id).exists());
+    }
+
+    /// A running VM only has its persisted next-boot platform identity
+    /// rewritten: the live VMM is not torn down and no mutating VMM request is
+    /// issued. The guest sees the identity on its next cold boot/respawn.
+    #[tokio::test]
+    async fn update_vm_platform_identity_running_rewrites_persisted_only() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-platform-running";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        let config_path = vm_config_file(&vm_dir);
+        let original = compute_update_payload(1, 1024);
+        std::fs::write(&config_path, original.to_string()).unwrap();
+        mock.set_vm_info_state("Running");
+        mock.set_vm_info_compute(1, 1, 1024, None, 0);
+
+        let identity = platform_identity_fixture(vm_id);
+        adapter
+            .update_vm_platform_identity(vm_id, &identity, Some("op-platform-running"))
+            .await
+            .expect("running metadata-only platform update must succeed");
+
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted["platform"],
+            serde_json::json!({
+                "system_uuid": identity.uuid,
+                "system_serial_number": vm_id,
+                "oem_strings": identity.oem_strings,
+            })
+        );
+        assert_eq!(persisted["payload"], original["payload"]);
+        assert!(
+            adapter.vms.read().await.contains_key(vm_id),
+            "running VMM must not be torn down or restarted"
+        );
+        let requests = mock.requests();
+        assert_eq!(
+            requests.len(),
+            1,
+            "only vm.info read may precede the persisted write: {requests:?}"
+        );
+        assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// A non-running tracked VMM holds the old loaded config; the update
+    /// persists the target payload first and retires that VMM so the next
+    /// start respawns from the updated identity instead of `/vm.boot`ing stale
+    /// config.
+    #[tokio::test]
+    async fn update_vm_platform_identity_created_retires_vmm_after_persisting() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-platform-created";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        let config_path = vm_config_file(&vm_dir);
+        std::fs::write(&config_path, compute_update_payload(1, 1024).to_string()).unwrap();
+        std::fs::write(vm_console_log(&vm_dir), b"created console evidence").unwrap();
+        mock.set_vm_info_state("Created");
+        mock.set_vm_info_compute(1, 1, 1024, None, 0);
+        adapter.note_boot_liveness_pending(vm_id, Some(123), 5);
+
+        let identity = platform_identity_fixture(vm_id);
+        adapter
+            .update_vm_platform_identity(vm_id, &identity, Some("op-platform-created"))
+            .await
+            .expect("created platform update must converge config and retire VMM");
+
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(persisted["platform"]["system_uuid"], identity.uuid);
+        assert_eq!(persisted["platform"]["system_serial_number"], vm_id);
+        assert!(
+            !adapter.vms.read().await.contains_key(vm_id),
+            "stale-config VMM must be retired so next start respawns"
+        );
+        assert_eq!(
+            std::fs::read(chv_hypervisor_api::resources::vm_console_log_last(&vm_dir)).unwrap(),
+            b"created console evidence"
+        );
+        assert!(!adapter
+            .boot_liveness_pending
+            .lock()
+            .unwrap()
+            .contains_key(vm_id));
+        let requests = mock.requests();
+        assert!(requests
+            .first()
+            .is_some_and(|r| r.starts_with("GET /api/v1/vm.info")));
+        assert!(requests
+            .iter()
+            .any(|request| request.starts_with("PUT /api/v1/vmm.shutdown")));
+        assert!(!requests
+            .iter()
+            .any(|request| request.starts_with("PUT /api/v1/vm.boot")));
+    }
+
+    /// A metadata-only update on a quiescent VMM whose loaded config already
+    /// carries the target identity converges the persisted config without
+    /// unnecessary teardown or console-log rotation.
+    #[tokio::test]
+    async fn update_vm_platform_identity_quiescent_matching_live_platform_does_not_retire_vmm() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-platform-created-matches";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        let config_path = vm_config_file(&vm_dir);
+        std::fs::write(&config_path, compute_update_payload(1, 1024).to_string()).unwrap();
+        std::fs::write(vm_console_log(&vm_dir), b"kept console evidence").unwrap();
+        mock.set_vm_info_state("Created");
+        mock.set_vm_info_compute(1, 1, 1024, None, 0);
+        let identity = platform_identity_fixture(vm_id);
+        mock.set_vm_info_platform(serde_json::json!({
+            "system_uuid": identity.uuid,
+            "system_serial_number": vm_id,
+            "oem_strings": identity.oem_strings,
+            "kvm_hyperv": true,
+        }));
+
+        adapter
+            .update_vm_platform_identity(vm_id, &identity, Some("op-platform-matches"))
+            .await
+            .expect("matching quiescent update must converge without teardown");
+
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(persisted["platform"]["system_uuid"], identity.uuid);
+        assert!(
+            adapter.vms.read().await.contains_key(vm_id),
+            "matching loaded VMM must stay tracked"
+        );
+        assert!(
+            vm_console_log(&vm_dir).exists(),
+            "console log must not rotate"
+        );
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// Pre-rename failure leaves the old payload and live VMM intact; a
+    /// post-rename OutcomeUnknown returns without tearing the VMM down.
+    #[tokio::test]
+    async fn update_vm_platform_identity_persist_failure_keeps_vmm_and_old_config() {
+        let identity = platform_identity_fixture("vm-platform-pre");
+        for state in ["Created", "Shutdown"] {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let vm_id = format!("vm-platform-pre-{}", state.to_ascii_lowercase());
+            let (adapter, mock, _console_peer, vm_dir) =
+                hotplug_test_adapter(dir.path(), &vm_id, vec![], 8).await;
+            let config_path = vm_config_file(&vm_dir);
+            let original = compute_update_payload(1, 1024).to_string();
+            std::fs::write(&config_path, &original).unwrap();
+            mock.set_vm_info_state(state);
+            mock.set_vm_info_compute(1, 1, 1024, None, 0);
+
+            let error = adapter
+                .update_vm_platform_identity_with_persist(
+                    &vm_id,
+                    &identity,
+                    Some("op-platform-pre-rename"),
+                    |_vm_dir, _vm_id, _identity| {
+                        Err(ChvError::Internal {
+                            reason: "injected pre-rename persistence failure".to_string(),
+                        })
+                    },
+                )
+                .await
+                .expect_err("pre-rename failure must abort before teardown");
+            assert!(matches!(error, ChvError::Internal { .. }), "got {error:?}");
+            assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+            assert!(adapter.vms.read().await.contains_key(&vm_id));
+            let requests = mock.requests();
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+            teardown_watchdog_vm(&adapter, &vm_id).await;
+        }
+
+        for state in ["Created", "Shutdown"] {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let vm_id = format!("vm-platform-post-{}", state.to_ascii_lowercase());
+            let (adapter, mock, _console_peer, vm_dir) =
+                hotplug_test_adapter(dir.path(), &vm_id, vec![], 8).await;
+            let config_path = vm_config_file(&vm_dir);
+            std::fs::write(&config_path, compute_update_payload(1, 1024).to_string()).unwrap();
+            mock.set_vm_info_state(state);
+            mock.set_vm_info_compute(1, 1, 1024, None, 0);
+
+            let error = adapter
+                .update_vm_platform_identity_with_persist(
+                    &vm_id,
+                    &identity,
+                    Some("op-platform-post-rename"),
+                    |vm_dir: &Path,
+                     vm_id: &str,
+                     identity: &chv_common::platform::PlatformIdentity|
+                     -> Result<bool, ChvError> {
+                        update_persisted_platform_config(vm_dir, vm_id, identity)?;
+                        Err(ChvError::OutcomeUnknown {
+                            operation: "vm.update-platform-identity".to_string(),
+                            reason: "injected post-rename durability failure".to_string(),
+                        })
+                    },
+                )
+                .await
+                .expect_err("post-rename failure must surface as OutcomeUnknown");
+            assert!(
+                matches!(error, ChvError::OutcomeUnknown { .. }),
+                "got {error:?}"
+            );
+            let persisted: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+            assert_eq!(persisted["platform"]["system_uuid"], identity.uuid);
+            assert!(
+                adapter.vms.read().await.contains_key(&vm_id),
+                "OutcomeUnknown must not tear down the live VMM"
+            );
+            let requests = mock.requests();
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+            teardown_watchdog_vm(&adapter, &vm_id).await;
+        }
     }
 
     struct RecordingNetworkMutation {
@@ -30197,8 +31347,11 @@ done
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
-        let body = build_vm_create_payload(&cfg, None, &vm_dir).to_string();
+        let body = build_vm_create_payload(&cfg, None, &vm_dir)
+            .unwrap()
+            .to_string();
         // Exactly what create_vm persists.
         tokio::fs::write(vm_config_file(&vm_dir), &body)
             .await
@@ -30702,6 +31855,7 @@ done
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
 
         // Reserved CID (0-2): rejected — our API layer is the only
@@ -30768,6 +31922,7 @@ done
                 ..Default::default()
             }),
             vsock: None,
+            platform_identity: None,
         };
 
         let cpus = build_cpus_config(&cfg);
@@ -34994,6 +36149,7 @@ while True:
             cloud_init_userdata: None,
             hypervisor_overrides: None,
             vsock: None,
+            platform_identity: None,
         };
         match adapter.ensure_no_live_vmm(&linked_cfg).await {
             Err(ChvError::Internal { reason }) => assert!(

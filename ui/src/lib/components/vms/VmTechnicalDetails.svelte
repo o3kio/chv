@@ -24,6 +24,7 @@
 		nics?: AttachedNic[];
 		recentTasks?: RelatedTask[];
 		snapshotCount?: number;
+		platformUuid?: string | null;
 	}
 
 	let {
@@ -35,7 +36,8 @@
 		volumes = [],
 		nics = [],
 		recentTasks = [],
-		snapshotCount = 0
+		snapshotCount = 0,
+		platformUuid = null
 	}: Props = $props();
 
 	const failedTasks = $derived(
@@ -49,9 +51,20 @@
 		valueOrNotAvailable(nodeId, 'Host placement was not supplied for this instance.')
 	);
 	const instanceId = $derived(valueOrNotAvailable(vmId, 'Instance ID was not supplied.'));
+	const guestPlatformUuid = $derived(
+		valueOrNotAvailable(
+			platformUuid ?? undefined,
+			'No guest platform UUID was reported by the control plane.'
+		)
+	);
 	const expertProps = $derived([
 		{ label: 'Display name', value: name || 'Not available' },
 		{ label: 'Stable instance ID', ...instanceId, ...(vmId ? { copyLabel: 'Instance ID' } : {}) },
+		{
+			label: 'Guest platform UUID',
+			...guestPlatformUuid,
+			...(platformUuid ? { copyLabel: 'Platform UUID' } : {})
+		},
 		{
 			label: 'Stable host ID',
 			...host,

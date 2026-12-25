@@ -479,11 +479,12 @@ pub async fn clone_vm_template(
     // its boot volume_id are new, so there is no prior intent to order
     // against; generations are scoped per resource and later mutations
     // reserve from the durable sequence.
-    // Insert VM desired state
+    // Insert VM desired state. #1250: assign the stable platform UUID once.
+    let platform_uuid = chv_common::platform::generate_platform_uuid();
     sqlx::query(
         r#"
-        INSERT INTO vm_desired_state (vm_id, desired_generation, desired_status, desired_power_state, requested_by, target_node_id, cpu_count, memory_bytes, image_ref, cloud_init_userdata, requested_at, updated_at)
-        VALUES (?, 1, 'Pending', 'Running', ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        INSERT INTO vm_desired_state (vm_id, desired_generation, desired_status, desired_power_state, requested_by, target_node_id, cpu_count, memory_bytes, image_ref, cloud_init_userdata, platform_uuid, requested_at, updated_at)
+        VALUES (?, 1, 'Pending', 'Running', ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))
         "#,
     )
     .bind(&vm_id)
@@ -493,6 +494,7 @@ pub async fn clone_vm_template(
     .bind(template.memory_bytes)
     .bind(&image_ref)
     .bind(&cloud_init_userdata)
+    .bind(&platform_uuid)
     .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to insert vm_desired_state: {}", e)))?;
