@@ -93,7 +93,7 @@
 			></textarea>
 		</div>
 		<p class="snapshot-note">
-			Snapshots include guest memory and device state when the VM is running.
+			VM snapshots include guest memory and device state; there is no memory-less snapshot option.
 		</p>
 	</div>
 	{#snippet footer()}

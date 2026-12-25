@@ -987,6 +987,7 @@ export type VmSnapshotItem = {
 	snapshot_id: string;
 	vm_id: string;
 	name: string;
+	description: string;
 	created_at: string;
 	size_bytes: number;
 	status: string;

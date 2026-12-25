@@ -114,8 +114,8 @@ curl -s -X POST https://controlplane.example.com/v1/vms/get \
 chvctl vm snapshot list <VM_ID>
 ```
 
-JSON/YAML output carries each snapshot's `snapshot_id`, `name`, `status`,
-`size_bytes`, `includes_memory`, `created_at`, and `snapshot_path`. Before a
+JSON/YAML output carries each snapshot's `snapshot_id`, `name`, `description`,
+`status`, `size_bytes`, `includes_memory`, `created_at`, and `snapshot_path`. Before a
 Core-managed restore, read the VM's current `desired_generation` with
 `chvctl vm get <VM_ID>` (JSON/YAML) or `/v1/vms/get`.
 

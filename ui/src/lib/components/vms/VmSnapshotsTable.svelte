@@ -21,6 +21,7 @@
 
 	const columns = [
 		{ key: 'name', label: 'Name' },
+		{ key: 'description', label: 'Description' },
 		{ key: 'created_at', label: 'Created' },
 		{ key: 'status', label: 'Status' },
 		{ key: 'actions', label: 'Actions', align: 'right' as const }
@@ -88,6 +89,13 @@
 				</div>
 			{:else if column.key === 'name'}
 				<span class="cell-name">{row.name}</span>
+			{:else if column.key === 'description'}
+				{@const description = typeof row.description === 'string' ? row.description.trim() : ''}
+				{#if description}
+					<span class="cell-description" title={description}>{description}</span>
+				{:else}
+					<span class="cell-empty" aria-label="No description">—</span>
+				{/if}
 			{:else if column.key === 'status'}
 				<StatusBadge label={row.status.label} tone={row.status.tone} />
 			{:else}
@@ -141,6 +149,19 @@
 
 	.cell-text {
 		color: var(--shell-text-secondary);
+	}
+
+	.cell-description {
+		display: block;
+		max-width: 18rem;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		color: var(--shell-text-secondary);
+	}
+
+	.cell-empty {
+		color: var(--shell-text-muted);
 	}
 
 	.refresh-indicator {

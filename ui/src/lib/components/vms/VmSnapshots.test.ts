@@ -26,10 +26,39 @@ const SNAPSHOT = {
 	snapshot_id: 'snap-1',
 	vm_id: 'vm-1',
 	name: 'pre-upgrade',
+	description: 'before upgrade',
 	created_at: '2026-12-11T00:00:00Z',
 	size_bytes: 1024,
 	status: 'ready'
 };
+
+describe('VmSnapshots list rendering', () => {
+	afterEach(() => {
+		cleanup();
+	});
+
+	it('renders snapshot descriptions and handles an empty description gracefully', () => {
+		render(VmSnapshots, {
+			props: {
+				vmId: 'vm-1',
+				snapshots: [
+					SNAPSHOT,
+					{
+						...SNAPSHOT,
+						snapshot_id: 'snap-2',
+						name: 'nightly',
+						description: ''
+					}
+				]
+			}
+		});
+
+		expect(screen.getByRole('columnheader', { name: 'Description' })).toBeTruthy();
+		const rows = screen.getAllByTestId('inventory-row');
+		expect(within(rows[0]!).getByText('before upgrade')).toBeTruthy();
+		expect(within(rows[1]!).getByLabelText('No description').textContent).toBe('—');
+	});
+});
 
 describe('VmSnapshots delete synchronous contract', () => {
 	beforeEach(() => {
@@ -272,7 +301,7 @@ describe('VmSnapshots mutation success refresh hooks', () => {
 		expect(within(dialog).queryByText(/include memory state/i)).toBeNull();
 		expect(
 			within(dialog).getByText(
-				'Snapshots include guest memory and device state when the VM is running.'
+				'VM snapshots include guest memory and device state; there is no memory-less snapshot option.'
 			)
 		).toBeTruthy();
 		await fireEvent.input(within(dialog).getByLabelText('Name'), {

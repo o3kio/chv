@@ -66,7 +66,7 @@ export const BULK_VM_ACTION_META: Record<BulkVmAction, BulkVmActionMeta> = {
 		apiAction: 'snapshot',
 		verb: 'Snapshot',
 		warning:
-			'Creates one snapshot per eligible selected instance using the same explicit snapshot name for every target. A snapshot is not available until its task completes. Snapshots of running instances may not be crash-consistent. This does not affect unselected instances or other pages.'
+			'Creates one snapshot per eligible selected instance using the same explicit snapshot name for every target. A snapshot is not available until its task completes. Snapshots include guest memory and device state. This does not affect unselected instances or other pages.'
 	}
 };
 

@@ -1041,7 +1041,7 @@ impl Harness {
     }
 
     /// A VM observation row for power-state gates (snapshot restore refuses
-    /// a running VM; snapshot create warns for one).
+    /// a running VM; snapshot create derives memory metadata from it).
     async fn seed_vm_observed_state(
         &self,
         vm_id: &str,
@@ -7737,6 +7737,7 @@ async fn vm_snapshot_list_row() {
         &[
             "snapshot_id",
             "name",
+            "description",
             "status",
             "size_bytes",
             "includes_memory",
@@ -7744,16 +7745,19 @@ async fn vm_snapshot_list_row() {
         ],
     );
     assert_eq!(items[0]["snapshot_id"], "b1");
+    assert_eq!(items[0]["description"], "seeded snapshot");
 }
 
-/// `chvctl vm snapshot create` — forwards name/description/includes_memory,
-/// records the creating snapshot row, and omits optional description when
-/// absent.
+/// `chvctl vm snapshot create` — sends vm_id/name (and optional description),
+/// never includes_memory; the BFF derives the snapshot row metadata from the
+/// VM's observed state.
 #[tokio::test]
 async fn vm_snapshot_create_row() {
     let h = Harness::start().await;
     h.seed_node().await;
     h.seed_vm("a1").await;
+    h.seed_vm_observed_state("a1", "Running", Some("Healthy"), Some("Running"))
+        .await;
     let token = h.seed_jwt_as("operator").await;
     let client = h.client(Some(token));
 
@@ -7764,7 +7768,6 @@ async fn vm_snapshot_create_row() {
                 vm_id: "a1".to_string(),
                 name: "snap-1".to_string(),
                 description: Some("before upgrade".to_string()),
-                includes_memory: true,
                 wait: false,
                 timeout: 900,
             },
@@ -7779,7 +7782,6 @@ async fn vm_snapshot_create_row() {
             "vm_id": "a1",
             "name": "snap-1",
             "description": "before upgrade",
-            "includes_memory": true,
         })]
     );
     let row: (String, String, Option<i64>, String) = sqlx::query_as(
@@ -7789,7 +7791,7 @@ async fn vm_snapshot_create_row() {
     .await
     .expect("created snapshot row");
     assert_eq!(row.0, "a1");
-    assert!(row.2 == Some(1));
+    assert_eq!(row.2, Some(1));
     assert!(row
         .3
         .starts_with(&h.agent_runtime_dir.to_string_lossy().to_string()));
@@ -7806,7 +7808,6 @@ async fn vm_snapshot_create_row() {
                 vm_id: "a1".to_string(),
                 name: "snap-2".to_string(),
                 description: None,
-                includes_memory: false,
                 wait: false,
                 timeout: 900,
             },
@@ -7822,10 +7823,11 @@ async fn vm_snapshot_create_row() {
         serde_json::json!({
             "vm_id": "a1",
             "name": "snap-2",
-            "includes_memory": false,
         })
     );
     assert!(bodies[1].get("description").is_none());
+    assert!(bodies[0].get("includes_memory").is_none());
+    assert!(bodies[1].get("includes_memory").is_none());
 }
 
 /// `chvctl vm snapshot restore <snapshot_id>` — confirmation-gated; forwards
@@ -8569,7 +8571,6 @@ async fn new_wait_commands_timeout_overflow_sends_no_request() {
                         vm_id: "vm-1".to_string(),
                         name: "snap-1".to_string(),
                         description: None,
-                        includes_memory: false,
                         wait: true,
                         timeout: u64::MAX,
                     },

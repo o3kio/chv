@@ -307,8 +307,9 @@ async fn seed_snapshot(state: &AppState) -> String {
     .await
     .expect("seed observed state");
     sqlx::query(
-        "INSERT INTO vm_snapshots (snapshot_id, vm_id, name, snapshot_path, status) \
-         VALUES ('snap-1', 'vm-snap-1', 'snap-1', ?, 'ready')",
+        "INSERT INTO vm_snapshots \
+         (snapshot_id, vm_id, name, description, snapshot_path, status) \
+         VALUES ('snap-1', 'vm-snap-1', 'snap-1', 'seeded snapshot', ?, 'ready')",
     )
     .bind(SNAPSHOT_PATH)
     .execute(&state.pool)
@@ -322,6 +323,7 @@ async fn seed_snapshot(state: &AppState) -> String {
 async fn seed_creatable_vm(
     state: &AppState,
     runtime_status: &str,
+    health_status: Option<&str>,
     observed_power_state: Option<&str>,
 ) -> String {
     let token = seed_jwt_as(state, "operator").await;
@@ -341,9 +343,10 @@ async fn seed_creatable_vm(
     sqlx::query(
         "INSERT INTO vm_observed_state \
          (vm_id, observed_generation, runtime_status, health_status, observed_power_state) \
-         VALUES ('abc123', 1, ?, 'Healthy', ?)",
+         VALUES ('abc123', 1, ?, ?, ?)",
     )
     .bind(runtime_status)
+    .bind(health_status)
     .bind(observed_power_state)
     .execute(&state.pool)
     .await
@@ -396,15 +399,25 @@ async fn post_create(
 
 #[tokio::test]
 async fn vm_snapshot_create_derives_memory_metadata_from_vm_state() {
-    for (runtime_status, observed_power, client_includes_memory, expected_includes_memory) in [
-        ("Running", None, false, 1_i64),
-        ("Stopped", Some("Running"), false, 1_i64),
-        ("Stopped", Some("Stopped"), true, 0_i64),
-        ("Failed", Some("Running"), true, 0_i64),
+    for (
+        runtime_status,
+        health_status,
+        observed_power,
+        client_includes_memory,
+        expected_includes_memory,
+    ) in [
+        ("Running", Some("Healthy"), None, false, 1_i64),
+        ("Paused", Some("Healthy"), None, false, 1_i64),
+        ("Stopped", Some("Healthy"), Some("Paused"), false, 1_i64),
+        ("Stopped", Some("Healthy"), Some("Running"), false, 1_i64),
+        ("Stopped", Some("Healthy"), Some("Stopped"), true, 0_i64),
+        ("Failed", Some("Healthy"), Some("Running"), true, 0_i64),
+        ("Pending", Some("Healthy"), Some("Paused"), true, 0_i64),
+        ("Stopped", Some("Unknown"), None, false, 1_i64),
     ] {
         let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
         let state = build_state(mutations.clone()).await;
-        let token = seed_creatable_vm(&state, runtime_status, observed_power).await;
+        let token = seed_creatable_vm(&state, runtime_status, health_status, observed_power).await;
 
         let (status, response) = post_create(
             state.clone(),
@@ -421,12 +434,12 @@ async fn vm_snapshot_create_derives_memory_metadata_from_vm_state() {
         assert_eq!(
             status,
             StatusCode::OK,
-            "{runtime_status}/{observed_power:?}: {response}"
+            "{runtime_status}/{health_status:?}/{observed_power:?}: {response}"
         );
         assert_eq!(response["accepted"], serde_json::json!(true));
         assert!(
             response["warning"].is_null(),
-            "client includes_memory must not drive a warning: {response}"
+            "server must not emit a memory-exclusion warning: {response}"
         );
         let snapshot_id = response["snapshot_id"]
             .as_str()
@@ -441,12 +454,12 @@ async fn vm_snapshot_create_derives_memory_metadata_from_vm_state() {
         assert_eq!(description, "before upgrade");
         assert_eq!(
             includes_memory, expected_includes_memory,
-            "{runtime_status}/{observed_power:?}: includes_memory must come from VM state, not the client payload"
+            "{runtime_status}/{health_status:?}/{observed_power:?}: includes_memory must come from VM state, not the client payload"
         );
         assert_eq!(
             mutations.calls().len(),
             1,
-            "{runtime_status}/{observed_power:?}: snapshot must dispatch once"
+            "{runtime_status}/{health_status:?}/{observed_power:?}: snapshot must dispatch once"
         );
         assert!(
             mutations.calls()[0].starts_with("snapshot:abc123:"),
@@ -454,6 +467,33 @@ async fn vm_snapshot_create_derives_memory_metadata_from_vm_state() {
             mutations.calls()
         );
     }
+}
+
+#[tokio::test]
+async fn vm_snapshot_list_returns_description() {
+    let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+    let state = build_state(mutations).await;
+    let token = seed_snapshot(&state).await;
+
+    let (status, response) = post_json(
+        state,
+        "/v1/vms/snapshots",
+        &token,
+        serde_json::json!({ "vm_id": "vm-snap-1" }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let items = response["items"]
+        .as_array()
+        .expect("snapshot list returns items array");
+    assert_eq!(items.len(), 1, "{response}");
+    assert_eq!(items[0]["snapshot_id"], serde_json::json!("snap-1"));
+    assert_eq!(
+        items[0]["description"],
+        serde_json::json!("seeded snapshot"),
+        "list response must include the snapshot description: {response}"
+    );
 }
 
 #[tokio::test]

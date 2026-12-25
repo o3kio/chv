@@ -329,7 +329,8 @@ describe('bulk delete, migrate, and snapshot preflight', () => {
 		const snapshot = bulkActionMeta('snapshot').warning;
 		expect(snapshot).toMatch(/same explicit snapshot name/i);
 		expect(snapshot).toMatch(/not available until its task completes/i);
-		expect(snapshot).toMatch(/may not be crash-consistent/i);
+		expect(snapshot).toMatch(/include guest memory and device state/i);
+		expect(snapshot).not.toMatch(/crash-consistent/i);
 		expect(snapshot).toMatch(/unselected instances/i);
 	});
 
