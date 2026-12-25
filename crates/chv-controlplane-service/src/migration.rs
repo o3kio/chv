@@ -356,6 +356,12 @@ pub struct MigrationRecoveryReport {
     /// markers. Startup recovery never terminalizes, rolls back, or forward-
     /// recovers a Core row through legacy helpers.
     pub deferred_core: usize,
+    /// P7-5: parent `MigrateVm` operations of Core migration rows that were
+    /// still `Running` at startup and were returned to `Accepted` for the
+    /// normal orchestrator claim/dispatch path to drive through the idempotent
+    /// Core executor. Includes terminal Core migration rows whose parent
+    /// operation was not finished before the crash.
+    pub requeued_core: usize,
 }
 
 impl MigrationRecoveryReport {
@@ -364,6 +370,7 @@ impl MigrationRecoveryReport {
             && self.already_terminal == 0
             && self.unresolved == 0
             && self.deferred_core == 0
+            && self.requeued_core == 0
     }
 }
 
@@ -442,6 +449,31 @@ impl MigrationRegistry {
                 ReconcileRowOutcome::Unresolved => report.unresolved += 1,
                 ReconcileRowOutcome::DeferredCore => report.deferred_core += 1,
             }
+        }
+
+        // P7-5: a Core row is driven only by the idempotent Core executor from
+        // its immutable fences and durable markers. Startup recovery runs
+        // before workers start, so make every Core migration whose parent
+        // `MigrateVm` operation is still `Running` claimable again by the
+        // normal orchestrator path (including terminal migration rows whose
+        // parent operation was not finished before the crash). This is a
+        // guarded CAS on `Running -> Accepted`; legacy and unknown-lane rows
+        // are untouched, and no Core fence/report/marker is mutated.
+        let requeued_core = self
+            .repository
+            .requeue_running_core_migration_operations()
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!("failed to requeue Running Core migration operations: {e}"),
+            })?;
+        report.requeued_core = requeued_core.len();
+        if !requeued_core.is_empty() {
+            tracing::warn!(
+                count = requeued_core.len(),
+                operation_ids = ?requeued_core,
+                "restart recovery requeued Running Core migration operations to Accepted for \
+                 idempotent Core execution"
+            );
         }
 
         // Review follow-up: a release that failed during a rollback leaves a
@@ -5853,6 +5885,7 @@ mod tests {
             .await
             .expect("restart recovery");
         assert_eq!(report.deferred_core, 1);
+        assert_eq!(report.requeued_core, 1);
         assert_eq!(report.reconciled.len(), 1);
         assert_eq!(report.reconciled[0].migration_id, legacy_id);
         assert!(!report.is_empty());
@@ -5866,14 +5899,28 @@ mod tests {
             after, row,
             "Core row must be left untouched for idempotent Core recovery"
         );
-        let (status, error_code): (String, Option<String>) =
-            sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
-                .bind(&row.operation_id)
-                .fetch_one(&test_db.pool)
-                .await
-                .unwrap();
-        assert_eq!(status, "Running");
+        let (status, error_code, retry_count, next_retry_at, updated_by): (
+            String,
+            Option<String>,
+            i64,
+            Option<String>,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT status, error_code, retry_count, next_retry_at, updated_by \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(&row.operation_id)
+        .fetch_one(&test_db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            status, "Accepted",
+            "Core parent operation must be requeued for the orchestrator claim path"
+        );
         assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0, "requeue must not consume retry accounting");
+        assert_eq!(next_retry_at, None);
+        assert_eq!(updated_by.as_deref(), Some("migration_registry"));
         // Every Core fence remains intact.
         let fences: (String, i64, i64, i64, i64) = sqlx::query_as(
             "SELECT migration_lane, source_expected_vm_version, destination_expected_vm_version, \
@@ -5898,7 +5945,174 @@ mod tests {
             second.deferred_core, 1,
             "Core row stays deferred across restart"
         );
+        assert_eq!(
+            second.requeued_core, 0,
+            "an already-Accepted Core operation must not be requeued again"
+        );
         assert_eq!(second.reconciled.len(), 0);
+        let (status_after, error_code_after): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+                .bind(&row.operation_id)
+                .fetch_one(&test_db.pool)
+                .await
+                .unwrap();
+        assert_eq!(status_after, "Accepted");
+        assert_eq!(error_code_after, None);
+    }
+
+    #[tokio::test]
+    async fn restart_recovery_requeues_only_running_core_migrate_vm_operations() {
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let pool = &test_db.pool;
+
+        // Terminal Core rows whose parent MigrateVm operation was not finished
+        // before the crash must still be claimable so the executor can either
+        // converge the operation to Succeeded or fail it truthfully.
+        let core_completed =
+            seed_core_migration_row_for_tests(pool, "vm-core-recovery-completed", "Completed")
+                .await;
+        let core_failed =
+            seed_core_migration_row_for_tests(pool, "vm-core-recovery-failed", "Failed").await;
+
+        // A legacy row (even terminal, with a Running MigrateVm parent) is
+        // never selected by the Core requeue guard.
+        sqlx::query(
+            "INSERT INTO vms (vm_id, display_name) VALUES ('vm-legacy-done', 'vm-legacy-done')",
+        )
+        .execute(pool)
+        .await
+        .expect("insert legacy vm");
+        sqlx::query(
+            r#"INSERT INTO operations
+                   (operation_id, idempotency_key, resource_kind, resource_id,
+                    operation_type, status, requested_at)
+               VALUES ('MigrateVm-legacy-done', 'idem-legacy-done', 'vm', 'vm-legacy-done',
+                       'MigrateVm', 'Running', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))"#,
+        )
+        .execute(pool)
+        .await
+        .expect("insert legacy operation");
+        sqlx::query(
+            r#"INSERT INTO migrations
+                   (migration_id, operation_id, vm_id, source_node_id,
+                    destination_node_id, phase, started_at, updated_at)
+               VALUES ('mig-MigrateVm-legacy-done', 'MigrateVm-legacy-done', 'vm-legacy-done',
+                       'node-a', 'node-b', 'Completed',
+                       strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-60 seconds'),
+                       strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))"#,
+        )
+        .execute(pool)
+        .await
+        .expect("insert legacy migration");
+
+        // An unknown-lane row fails closed: recovery neither reconciles it as
+        // legacy nor requeues a Core operation for it, even when the parent
+        // MigrateVm operation is Running and the row is non-terminal.
+        sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ('vm-unknown-recovery', 'vm-unknown-recovery')")
+            .execute(pool)
+            .await
+            .expect("insert unknown-lane vm");
+        sqlx::query(
+            r#"INSERT INTO operations
+                   (operation_id, idempotency_key, resource_kind, resource_id,
+                    operation_type, status, requested_at)
+               VALUES ('MigrateVm-unknown-recovery', 'idem-unknown-recovery', 'vm',
+                       'vm-unknown-recovery', 'MigrateVm', 'Running',
+                       strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))"#,
+        )
+        .execute(pool)
+        .await
+        .expect("insert unknown-lane operation");
+        let mut conn = pool.acquire().await.expect("acquire SQLite connection");
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(&mut *conn)
+            .await
+            .expect("disable CHECK constraints for raw unknown-lane row");
+        sqlx::query(
+            r#"INSERT INTO migrations
+                   (migration_id, operation_id, vm_id, source_node_id,
+                    destination_node_id, phase, started_at, updated_at,
+                    migration_lane)
+               VALUES ('mig-MigrateVm-unknown-recovery', 'MigrateVm-unknown-recovery',
+                       'vm-unknown-recovery', 'node-a', 'node-b', 'Transferring',
+                       strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-60 seconds'),
+                       strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), 'mystery')"#,
+        )
+        .execute(&mut *conn)
+        .await
+        .expect("insert raw unknown-lane migration");
+        sqlx::query("PRAGMA ignore_check_constraints = OFF")
+            .execute(&mut *conn)
+            .await
+            .expect("restore CHECK constraints after raw unknown-lane row");
+        drop(conn);
+
+        let legacy_before = MigrationRepository::new(pool.clone())
+            .get("mig-MigrateVm-legacy-done")
+            .await
+            .unwrap()
+            .expect("legacy row");
+        let unknown_before = MigrationRepository::new(pool.clone())
+            .get("mig-MigrateVm-unknown-recovery")
+            .await
+            .unwrap()
+            .expect("unknown-lane row");
+
+        let report = MigrationRegistry::new(pool.clone())
+            .recover_after_restart()
+            .await
+            .expect("restart recovery");
+        assert_eq!(report.requeued_core, 2);
+        assert_eq!(report.deferred_core, 0);
+        assert_eq!(report.unresolved, 1);
+
+        for row in [&core_completed, &core_failed] {
+            let status: String =
+                sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+                    .bind(&row.operation_id)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert_eq!(status, "Accepted", "{}", row.operation_id);
+        }
+        for (operation_id, expected_status) in [
+            ("MigrateVm-legacy-done", "Running"),
+            ("MigrateVm-unknown-recovery", "Running"),
+        ] {
+            let status: String =
+                sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+                    .bind(operation_id)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                status, expected_status,
+                "non-Core row must not be requeued: {operation_id}"
+            );
+        }
+        assert_eq!(
+            MigrationRepository::new(pool.clone())
+                .get("mig-MigrateVm-legacy-done")
+                .await
+                .unwrap()
+                .expect("legacy row after recovery"),
+            legacy_before
+        );
+        assert_eq!(
+            MigrationRepository::new(pool.clone())
+                .get("mig-MigrateVm-unknown-recovery")
+                .await
+                .unwrap()
+                .expect("unknown-lane row after recovery"),
+            unknown_before
+        );
+
+        let second = MigrationRegistry::new(pool.clone())
+            .recover_after_restart()
+            .await
+            .expect("second restart recovery");
+        assert_eq!(second.requeued_core, 0);
+        assert_eq!(second.unresolved, 1);
     }
 
     #[tokio::test]

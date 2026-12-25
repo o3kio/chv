@@ -534,6 +534,49 @@ impl MigrationRepository {
         Ok(rows)
     }
 
+    /// P7-5: make persisted Core migration rows claimable again after a
+    /// control-plane restart.
+    ///
+    /// Startup recovery runs before workers start. It selects only rows on the
+    /// explicit `core` lane whose parent `MigrateVm` operation is still
+    /// `Running` — including terminal migration rows (`Completed`, `Failed`,
+    /// `RolledBack`, `NeedsAttention`) whose parent operation was not finished
+    /// before the crash — and returns those operations to `Accepted` so the
+    /// normal orchestrator claim/dispatch path drives them through the
+    /// idempotent Core executor. The CAS predicate matches only `Running`
+    /// rows, so a second pass is a no-op; `retry_count`/`next_retry_at` and all
+    /// migration fences/markers are untouched. Legacy and unknown-lane rows
+    /// are never selected.
+    pub async fn requeue_running_core_migration_operations(
+        &self,
+    ) -> Result<Vec<String>, StoreError> {
+        let rows = sqlx::query_as::<_, (String,)>(
+            r#"
+            UPDATE operations
+               SET status = 'Accepted',
+                   updated_by = 'migration_registry',
+                   updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE status = 'Running'
+               AND operation_type = 'MigrateVm'
+               AND operation_id IN (
+                   SELECT m.operation_id
+                     FROM migrations m
+                     JOIN operations o ON o.operation_id = m.operation_id
+                    WHERE m.migration_lane = 'core'
+                      AND o.operation_type = 'MigrateVm'
+                      AND o.status = 'Running'
+               )
+            RETURNING operation_id
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(operation_id,)| operation_id)
+            .collect())
+    }
+
     pub async fn get(&self, migration_id: &str) -> Result<Option<MigrationRecord>, StoreError> {
         let row = sqlx::query_as::<_, MigrationRecord>(
             r#"

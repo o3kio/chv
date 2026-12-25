@@ -35331,15 +35331,83 @@ async fn core_migration_admission_is_atomic_and_idempotent_replay_skips_live_obs
         "replay must not recreate or mutate Core fences"
     );
 
-    // A changed replay identity is refused before touching state.
+    // A changed replay identity (a genuinely different non-self destination)
+    // is refused by persisted Core fence validation before any live
+    // observation or state mutation.
     let mut changed = core_migrate_vm_request("core-admit");
     changed.vm_id = "vm-656".to_string();
-    changed.destination_node_id = "node-656-a".to_string();
+    changed.destination_node_id = "node-656-c".to_string();
     let err = service.migrate_vm(changed, None).await.unwrap_err();
-    assert!(
-        matches!(err, ControlPlaneServiceError::InvalidArgument(_)),
-        "self-migration refusal must stay synchronous: {err:?}"
+    match err {
+        ControlPlaneServiceError::Conflict(message) => assert!(
+            message.contains("MIGRATION_CORE_FENCE_MISMATCH"),
+            "changed replay identity must be refused by Core fence validation: {message}"
+        ),
+        other => panic!(
+            "changed replay identity must fail with MIGRATION_CORE_FENCE_MISMATCH, got {other:?}"
+        ),
+    }
+    assert_eq!(
+        source_state
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "refused replay must not re-observe live Core state"
     );
+    assert_eq!(
+        dest_state
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "refused replay must not observe the changed destination"
+    );
+    let (operation_status, operation_correlation, operation_error): (
+        String,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT status, correlation_id, error_code FROM operations WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(operation_status, "Accepted");
+    assert_eq!(
+        operation_correlation.as_deref(),
+        Some("source=node-656-a:dest=node-656-b:mode=shared_storage_memory")
+    );
+    assert_eq!(operation_error, None);
+    let after_refusal = chv_controlplane_store::MigrationRepository::new(pool.clone())
+        .get(&migration_id)
+        .await
+        .unwrap()
+        .expect("Core row still present after refused replay");
+    assert_eq!(
+        after_refusal, row,
+        "refused replay must not recreate or mutate Core fences"
+    );
+    assert_eq!(
+        after_refusal.source_expected_vm_version,
+        row.source_expected_vm_version
+    );
+    assert_eq!(
+        after_refusal.destination_expected_vm_version,
+        row.destination_expected_vm_version
+    );
+    assert_eq!(
+        after_refusal.core_placement_generation,
+        row.core_placement_generation
+    );
+    assert_eq!(after_refusal.core_handoff_epoch, row.core_handoff_epoch);
+    let counts_after_refusal: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM operations WHERE operation_type = 'MigrateVm'), \
+                (SELECT COUNT(*) FROM migrations)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counts_after_refusal, (1, 1));
 
     source_server.abort();
     dest_server.abort();

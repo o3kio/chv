@@ -448,6 +448,7 @@ pub async fn build_service(
             already_terminal = recovery_report.already_terminal,
             unresolved = recovery_report.unresolved,
             deferred_core = recovery_report.deferred_core,
+            requeued_core = recovery_report.requeued_core,
             "migration restart recovery completed"
         );
     }

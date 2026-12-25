@@ -6954,6 +6954,659 @@ mod tests {
         assert_eq!(generation, 8);
     }
 
+    async fn recover_core_restart_and_tick(
+        harness: &CoreExecHarness,
+    ) -> crate::migration::MigrationRecoveryReport {
+        let report = crate::migration::MigrationRegistry::new(harness.pool.clone())
+            .recover_after_restart()
+            .await
+            .expect("restart recovery");
+        assert_eq!(
+            report.requeued_core, 1,
+            "the Core parent operation must be requeued for the orchestrator"
+        );
+        let (status, updated_by, retry_count, next_retry_at): (
+            String,
+            Option<String>,
+            i64,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT status, updated_by, retry_count, next_retry_at \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(&harness.operation_id)
+        .fetch_one(&harness.pool)
+        .await
+        .expect("read requeued Core operation");
+        assert_eq!(status, "Accepted");
+        assert_eq!(updated_by.as_deref(), Some("migration_registry"));
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        Box::pin(harness.orchestrator.tick())
+            .await
+            .expect("orchestrator claims and drives the requeued Core operation");
+        report
+    }
+
+    async fn operation_outcome(
+        pool: &StorePool,
+        operation_id: &str,
+    ) -> (
+        String,
+        Option<String>,
+        Option<String>,
+        i64,
+        Option<String>,
+        Option<String>,
+    ) {
+        sqlx::query_as(
+            "SELECT status, error_code, error_message, retry_count, next_retry_at, \
+                    completed_at \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(operation_id)
+        .fetch_one(pool)
+        .await
+        .expect("read operation outcome")
+    }
+
+    fn assert_core_fences_preserved(
+        before: &chv_controlplane_store::MigrationRecord,
+        after: &chv_controlplane_store::MigrationRecord,
+    ) {
+        assert_eq!(after.migration_id, before.migration_id);
+        assert_eq!(after.operation_id, before.operation_id);
+        assert_eq!(after.migration_lane, "core");
+        assert_eq!(after.source_node_id, before.source_node_id);
+        assert_eq!(after.destination_node_id, before.destination_node_id);
+        assert_eq!(
+            after.source_expected_vm_version,
+            before.source_expected_vm_version
+        );
+        assert_eq!(
+            after.destination_expected_vm_version,
+            before.destination_expected_vm_version
+        );
+        assert_eq!(
+            after.core_placement_generation,
+            before.core_placement_generation
+        );
+        assert_eq!(after.core_handoff_epoch, before.core_handoff_epoch);
+        assert_eq!(
+            after.source_core_operation_id,
+            before.source_core_operation_id
+        );
+        assert_eq!(
+            after.destination_core_operation_id,
+            before.destination_core_operation_id
+        );
+        assert_eq!(
+            after.cancel_source_core_operation_id,
+            before.cancel_source_core_operation_id
+        );
+        assert_eq!(
+            after.cancel_destination_core_operation_id,
+            before.cancel_destination_core_operation_id
+        );
+        assert_eq!(after.preflight_report_json, before.preflight_report_json);
+        assert_eq!(after.started_at, before.started_at);
+        assert_eq!(after.source_observed_at_ms, before.source_observed_at_ms);
+        assert_eq!(
+            after.destination_observed_at_ms,
+            before.destination_observed_at_ms
+        );
+    }
+
+    fn assert_no_mutating_core_agent_calls(harness: &CoreExecHarness) {
+        assert!(harness.source_state.migrate_requests().is_empty());
+        assert!(harness.dest_state.migrate_requests().is_empty());
+        assert!(harness.source_state.cancel_requests().is_empty());
+        assert!(harness.dest_state.cancel_requests().is_empty());
+        assert!(harness.source_state.resume_requests().is_empty());
+        assert!(harness.dest_state.resume_requests().is_empty());
+    }
+
+    fn run_core_recovery_test<F>(future: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        // The Core forward executor and the full orchestrator tick are deeply
+        // nested async state machines in unoptimised test builds; give the
+        // recovery tests enough thread stack to exercise the real production
+        // tick path without an artificial stack overflow.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("core recovery test runtime")
+                    .block_on(future);
+            })
+            .expect("spawn core recovery test thread")
+            .join()
+            .expect("core recovery test thread panicked");
+    }
+
+    #[test]
+    fn core_restart_recovery_drives_prepared_transferring_once() {
+        run_core_recovery_test(async {
+            Box::pin(async {
+
+        // Prepared crash point: recovery requeues, the orchestrator claims, and
+        // the idempotent executor reuses the persisted ticket to completion.
+        let harness = new_core_exec_harness("vm-core-recover-prepared", "Prepared").await;
+        harness.prepare_ticket().await;
+        let row_before = harness.row().await;
+        let lease_id_before: i64 = sqlx::query_scalar(
+            "SELECT lease_id FROM volume_lease WHERE volume_id = 'vol-1' AND released_unix_ms IS NULL",
+        )
+        .fetch_one(&harness.pool)
+        .await
+        .expect("read lease id");
+        let promoter = harness.spawn_promoter();
+        let report = Box::pin(recover_core_restart_and_tick(&harness)).await;
+        promoter.abort();
+        assert_eq!(report.deferred_core, 1);
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            operation_outcome(&harness.pool, &harness.operation_id).await;
+        assert_eq!(status, "Succeeded");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+        let row_after = harness.row().await;
+        assert_eq!(row_after.phase, "Completed");
+        assert_core_fences_preserved(&row_before, &row_after);
+        assert_eq!(harness.source_state.migrate_requests().len(), 1);
+        assert!(harness.source_state.cancel_requests().is_empty());
+        assert!(harness.dest_state.cancel_requests().is_empty());
+        assert!(harness.source_state.resume_requests().is_empty());
+        assert!(harness.dest_state.resume_requests().is_empty());
+        let lease_id_after: i64 = sqlx::query_scalar(
+            "SELECT lease_id FROM volume_lease WHERE volume_id = 'vol-1' AND released_unix_ms IS NULL",
+        )
+        .fetch_one(&harness.pool)
+        .await
+        .expect("read lease id after");
+        assert_eq!(
+            lease_id_before, lease_id_after,
+            "recovery must reuse the persisted handoff ticket"
+        );
+        let lease = harness.lease().await;
+        assert_eq!(lease.state, chv_controlplane_store::LeaseState::Held);
+        assert_eq!(lease.owner_node_id.as_str(), "node-b");
+        assert_eq!(lease.epoch, 8);
+        Box::pin(harness.orchestrator.tick())
+            .await
+            .expect("post-completion tick");
+        assert_eq!(
+            harness.source_state.migrate_requests().len(),
+            1,
+            "a later tick must not dispatch the source again"
+        );
+        assert_eq!(harness.row().await.phase, "Completed");
+        })
+        .await;
+        });
+    }
+
+    #[test]
+    fn core_restart_recovery_drives_presend_transferring_once() {
+        run_core_recovery_test(async {
+            // Transferring pre-send crash point: receiver-ready is durable but the
+            // send marker is absent, so the source is dispatched exactly once and
+            // then the migration converges forward.
+            let harness = new_core_exec_harness("vm-core-recover-presend", "Transferring").await;
+            harness.prepare_ticket().await;
+            harness.mark("receiver_ready").await;
+            let row_before = harness.row().await;
+            let promoter = harness.spawn_promoter();
+            Box::pin(recover_core_restart_and_tick(&harness)).await;
+            promoter.abort();
+            let (status, error_code, _, _, _, completed_at) =
+                operation_outcome(&harness.pool, &harness.operation_id).await;
+            assert_eq!(status, "Succeeded");
+            assert_eq!(error_code, None);
+            assert!(completed_at.is_some());
+            let row_after = harness.row().await;
+            assert_eq!(row_after.phase, "Completed");
+            assert!(row_after.send_invoked_at.is_some());
+            assert_core_fences_preserved(&row_before, &row_after);
+            assert_eq!(
+                harness.source_state.migrate_requests().len(),
+                1,
+                "pre-send recovery dispatches the source exactly once"
+            );
+            assert!(harness.source_state.cancel_requests().is_empty());
+            assert!(harness.dest_state.cancel_requests().is_empty());
+            assert!(harness.source_state.resume_requests().is_empty());
+            assert!(harness.dest_state.resume_requests().is_empty());
+            let lease = harness.lease().await;
+            assert_eq!(lease.state, chv_controlplane_store::LeaseState::Held);
+            assert_eq!(lease.owner_node_id.as_str(), "node-b");
+            assert_eq!(lease.epoch, 8);
+        });
+    }
+
+    #[test]
+    fn core_restart_recovery_drives_post_send_transferring_forward_without_redispatch() {
+        run_core_recovery_test(async {
+            // Post-send Transferring crash point: the durable send marker forbids a
+            // second source send; strict observations complete the migration.
+            let harness = new_core_exec_harness("vm-core-recover-post-send", "Transferring").await;
+            harness.prepare_ticket().await;
+            harness.mark("receiver_ready").await;
+            harness.mark("send_invoked").await;
+            let row_before = harness.row().await;
+            let promoter = harness.spawn_promoter();
+            Box::pin(recover_core_restart_and_tick(&harness)).await;
+            promoter.abort();
+            let (status, error_code, _, _, _, completed_at) =
+                operation_outcome(&harness.pool, &harness.operation_id).await;
+            assert_eq!(status, "Succeeded");
+            assert_eq!(error_code, None);
+            assert!(completed_at.is_some());
+            let row_after = harness.row().await;
+            assert_eq!(row_after.phase, "Completed");
+            assert!(row_after.cutover_at.is_some());
+            assert!(row_after.destination_promoted_at.is_some());
+            assert_core_fences_preserved(&row_before, &row_after);
+            assert_no_mutating_core_agent_calls(&harness);
+            let lease = harness.lease().await;
+            assert_eq!(lease.state, chv_controlplane_store::LeaseState::Held);
+            assert_eq!(lease.owner_node_id.as_str(), "node-b");
+            assert_eq!(lease.epoch, 8);
+        });
+    }
+
+    #[test]
+    fn core_restart_recovery_drives_cutover_forward_without_redispatch() {
+        run_core_recovery_test(async {
+            // Cutover crash point before the cutover marker was persisted.
+            let harness = new_core_exec_harness("vm-core-recover-cutover", "Cutover").await;
+            harness.prepare_ticket().await;
+            harness.mark("receiver_ready").await;
+            harness.mark("send_invoked").await;
+            let row_before = harness.row().await;
+            assert!(row_before.cutover_at.is_none());
+            let promoter = harness.spawn_promoter();
+            Box::pin(recover_core_restart_and_tick(&harness)).await;
+            promoter.abort();
+            let (status, error_code, _, _, _, completed_at) =
+                operation_outcome(&harness.pool, &harness.operation_id).await;
+            assert_eq!(status, "Succeeded");
+            assert_eq!(error_code, None);
+            assert!(completed_at.is_some());
+            let row_after = harness.row().await;
+            assert_eq!(row_after.phase, "Completed");
+            assert!(row_after.cutover_at.is_some());
+            assert_core_fences_preserved(&row_before, &row_after);
+            assert_no_mutating_core_agent_calls(&harness);
+            let lease = harness.lease().await;
+            assert_eq!(lease.state, chv_controlplane_store::LeaseState::Held);
+            assert_eq!(lease.owner_node_id.as_str(), "node-b");
+            assert_eq!(lease.epoch, 8);
+        });
+    }
+
+    #[test]
+    fn core_restart_recovery_drives_activating_forward_without_redispatch() {
+        run_core_recovery_test(async {
+            // Activating crash point: activation/promotion/atomic completion only.
+            let harness = new_core_exec_harness("vm-core-recover-activating", "Activating").await;
+            harness.prepare_ticket().await;
+            harness.mark("receiver_ready").await;
+            harness.mark("send_invoked").await;
+            harness.mark("cutover").await;
+            let row_before = harness.row().await;
+            let promoter = harness.spawn_promoter();
+            Box::pin(recover_core_restart_and_tick(&harness)).await;
+            promoter.abort();
+            let (status, error_code, _, _, _, completed_at) =
+                operation_outcome(&harness.pool, &harness.operation_id).await;
+            assert_eq!(status, "Succeeded");
+            assert_eq!(error_code, None);
+            assert!(completed_at.is_some());
+            let row_after = harness.row().await;
+            assert_eq!(row_after.phase, "Completed");
+            assert!(row_after.destination_activation_observed_at.is_some());
+            assert!(row_after.destination_promoted_at.is_some());
+            assert_core_fences_preserved(&row_before, &row_after);
+            assert_no_mutating_core_agent_calls(&harness);
+            let lease = harness.lease().await;
+            assert_eq!(lease.state, chv_controlplane_store::LeaseState::Held);
+            assert_eq!(lease.owner_node_id.as_str(), "node-b");
+            assert_eq!(lease.epoch, 8);
+        });
+    }
+
+    #[test]
+    fn core_restart_recovery_completes_completed_row_truthfully() {
+        run_core_recovery_test(async {
+            // Crash after the migration row became Completed but before the parent
+            // operation was finalized: recovery converges the operation Succeeded.
+            let harness = new_core_exec_harness("vm-core-recover-completed-row", "Completed").await;
+            let row_before = harness.row().await;
+            let report = Box::pin(recover_core_restart_and_tick(&harness)).await;
+            assert_eq!(report.deferred_core, 0);
+            let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+                operation_outcome(&harness.pool, &harness.operation_id).await;
+            assert_eq!(status, "Succeeded");
+            assert_eq!(error_code, None);
+            assert_eq!(retry_count, 0);
+            assert_eq!(next_retry_at, None);
+            assert!(completed_at.is_some());
+            assert_eq!(
+                harness.row().await,
+                row_before,
+                "Completed Core row must remain untouched"
+            );
+            assert_no_mutating_core_agent_calls(&harness);
+            assert!(harness.source_state.observe_requests().is_empty());
+            assert!(harness.dest_state.observe_requests().is_empty());
+            assert!(harness.source_state.status_requests().is_empty());
+            assert!(harness.dest_state.status_requests().is_empty());
+        });
+    }
+
+    #[test]
+    fn core_restart_recovery_fails_terminal_row_truthfully_without_cleanup() {
+        run_core_recovery_test(async {
+            // Terminal non-completed Core row (post-send NeedsAttention) with a
+            // Running parent: recovery requeues the operation, the executor returns
+            // the persisted terminal error, and the operation fails truthfully with
+            // no cleanup, rollback, source dispatch, or source resume.
+            let harness =
+                new_core_exec_harness("vm-core-recover-terminal-row", "NeedsAttention").await;
+            harness.prepare_ticket().await;
+            harness.mark("receiver_ready").await;
+            harness.mark("send_invoked").await;
+            sqlx::query(
+                "UPDATE migrations SET error_message = ?, \
+             completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), \
+             core_cancel_state = 'needs_attention' \
+             WHERE migration_id = ?",
+            )
+            .bind("MIGRATION_CUTOVER_UNKNOWN: post-send terminal row awaiting operator")
+            .bind(&harness.migration_id)
+            .execute(&harness.pool)
+            .await
+            .expect("mark terminal Core row");
+            let row_before = harness.row().await;
+            let lease_before = harness.lease().await;
+            let report = Box::pin(recover_core_restart_and_tick(&harness)).await;
+            assert_eq!(report.deferred_core, 0);
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                operation_outcome(&harness.pool, &harness.operation_id).await;
+            assert_eq!(status, "Failed");
+            assert_eq!(error_code.as_deref(), Some("MIGRATION_CUTOVER_UNKNOWN"));
+            assert!(error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("MIGRATION_CUTOVER_UNKNOWN"));
+            assert_eq!(retry_count, 0);
+            assert_eq!(next_retry_at, None);
+            assert!(completed_at.is_some());
+            assert_eq!(
+                harness.row().await,
+                row_before,
+                "terminal Core row must not be cleaned up, rolled back, or rewritten"
+            );
+            assert_eq!(
+                harness.lease().await,
+                lease_before,
+                "post-send terminal recovery must not release handoff tickets"
+            );
+            assert_no_mutating_core_agent_calls(&harness);
+            assert!(harness.source_state.observe_requests().is_empty());
+            assert!(harness.dest_state.observe_requests().is_empty());
+            assert!(harness.source_state.status_requests().is_empty());
+            assert!(harness.dest_state.status_requests().is_empty());
+        });
+    }
+
+    #[test]
+    fn restart_recovery_keeps_legacy_and_unknown_lane_fail_closed_through_orchestrator() {
+        run_core_recovery_test(async {
+            let pool = create_test_pool().await;
+            seed_node(&pool, "node-a", "10.44.0.11", "192.0.2.11").await;
+            seed_node(&pool, "node-b", "10.44.0.12", "192.0.2.12").await;
+            async fn seed_vm_operation_migration(
+                pool: &StorePool,
+                vm_id: &str,
+                operation_status: &str,
+                phase: &str,
+                raw_lane: Option<&str>,
+            ) -> String {
+                let operation_id = format!("MigrateVm-{vm_id}");
+                let migration_id = format!("mig-{operation_id}");
+                seed_vm(pool, vm_id, "node-a", true, "Running").await;
+                sqlx::query(
+                    "INSERT INTO operations (operation_id, idempotency_key, resource_kind, \
+                 resource_id, operation_type, status, desired_generation, correlation_id, \
+                 requested_at, updated_at) \
+                 VALUES (?, ?, 'vm', ?, 'MigrateVm', ?, 7, ?, \
+                         strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                         strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+                )
+                .bind(&operation_id)
+                .bind(format!("request:{operation_id}"))
+                .bind(vm_id)
+                .bind(operation_status)
+                .bind("source=node-a:dest=node-b:mode=shared_storage_memory")
+                .execute(pool)
+                .await
+                .expect("insert operation");
+                match raw_lane {
+                    Some(lane) => {
+                        // The Core fence trigger and CHECK constraint forbid
+                        // turning a persisted row into an unknown lane; seed
+                        // the corrupt raw row directly on this connection.
+                        let mut conn = pool.acquire().await.expect("acquire SQLite connection");
+                        sqlx::query("PRAGMA ignore_check_constraints = ON")
+                            .execute(&mut *conn)
+                            .await
+                            .expect("disable CHECK constraints for unknown-lane row");
+                        sqlx::query(
+                            "INSERT INTO migrations (migration_id, operation_id, vm_id, \
+                         source_node_id, destination_node_id, phase, started_at, updated_at, \
+                         migration_lane) \
+                         VALUES (?, ?, ?, 'node-a', 'node-b', ?, \
+                                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-60 seconds'), \
+                                 strftime('%Y-%m-%dT%H:%M:%SZ','now'), ?)",
+                        )
+                        .bind(&migration_id)
+                        .bind(&operation_id)
+                        .bind(vm_id)
+                        .bind(phase)
+                        .bind(lane)
+                        .execute(&mut *conn)
+                        .await
+                        .expect("insert raw unknown-lane migration");
+                        sqlx::query("PRAGMA ignore_check_constraints = OFF")
+                            .execute(&mut *conn)
+                            .await
+                            .expect("restore CHECK constraints after unknown-lane row");
+                    }
+                    None => {
+                        sqlx::query(
+                            "INSERT INTO migrations (migration_id, operation_id, vm_id, \
+                         source_node_id, destination_node_id, phase, started_at, updated_at) \
+                         VALUES (?, ?, ?, 'node-a', 'node-b', ?, \
+                                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-60 seconds'), \
+                                 strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+                        )
+                        .bind(&migration_id)
+                        .bind(&operation_id)
+                        .bind(vm_id)
+                        .bind(phase)
+                        .execute(pool)
+                        .await
+                        .expect("insert migration");
+                    }
+                }
+                migration_id
+            }
+
+            // Legacy non-terminal row: normal legacy restart reconciliation still
+            // terminalizes it and fails its operation; Core requeue never selects it.
+            let legacy_active =
+                seed_vm_operation_migration(&pool, "legacy-active", "Running", "Prepared", None)
+                    .await;
+            // Legacy terminal row with Running parent: untouched, never requeued.
+            let legacy_done =
+                seed_vm_operation_migration(&pool, "legacy-done", "Running", "Completed", None)
+                    .await;
+            // Unknown-lane rows: one Running parent must not be requeued; one
+            // Accepted parent is claimed and must fail closed with no row mutation.
+            let unknown_running = seed_vm_operation_migration(
+                &pool,
+                "unknown-running",
+                "Running",
+                "Transferring",
+                Some("mystery"),
+            )
+            .await;
+            let unknown_accepted = seed_vm_operation_migration(
+                &pool,
+                "unknown-accepted",
+                "Accepted",
+                "Transferring",
+                Some("mystery"),
+            )
+            .await;
+
+            let repo = chv_controlplane_store::MigrationRepository::new(pool.clone());
+            let legacy_active_before = repo.get(&legacy_active).await.unwrap().unwrap();
+            let legacy_done_before = repo.get(&legacy_done).await.unwrap().unwrap();
+            let unknown_running_before = repo.get(&unknown_running).await.unwrap().unwrap();
+            let unknown_accepted_before = repo.get(&unknown_accepted).await.unwrap().unwrap();
+
+            let orchestrator = Orchestrator::new(
+                pool.clone(),
+                chv_controlplane_store::OperationRepository::new(pool.clone()),
+                "/tmp/unused-recovery-{node_id}.sock".to_string(),
+                "/kernel".to_string(),
+                String::new(),
+                crate::node_client_pool::NodeClientPool::new(),
+                crate::convergence_metrics::new_shared(),
+            )
+            .with_migration_network_cidr(Some(cidr()));
+
+            let report = crate::migration::MigrationRegistry::new(pool.clone())
+                .recover_after_restart()
+                .await
+                .expect("restart recovery");
+            assert_eq!(report.requeued_core, 0);
+            assert_eq!(report.reconciled.len(), 1);
+            assert_eq!(report.reconciled[0].migration_id, legacy_active);
+            assert_eq!(
+                report.reconciled[0].recovered_phase,
+                crate::migration::MigrationPhase::RolledBack
+            );
+            assert_eq!(report.unresolved, 2);
+
+            let legacy_active_after = repo.get(&legacy_active).await.unwrap().unwrap();
+            assert_eq!(legacy_active_after.phase, "RolledBack");
+            assert_eq!(
+                legacy_active_before.migration_lane,
+                legacy_active_after.migration_lane
+            );
+            assert_ne!(legacy_active_after, legacy_active_before);
+            let (status, error_code): (String, Option<String>) =
+                sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+                    .bind(format!("MigrateVm-{}", "legacy-active"))
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(status, "Failed");
+            assert_eq!(error_code.as_deref(), Some("MIGRATION_INTERRUPTED"));
+
+            for (migration_id, operation_id, before, expected_phase, expected_op_status) in [
+                (
+                    &legacy_done,
+                    "MigrateVm-legacy-done",
+                    &legacy_done_before,
+                    "Completed",
+                    "Running",
+                ),
+                (
+                    &unknown_running,
+                    "MigrateVm-unknown-running",
+                    &unknown_running_before,
+                    "Transferring",
+                    "Running",
+                ),
+                (
+                    &unknown_accepted,
+                    "MigrateVm-unknown-accepted",
+                    &unknown_accepted_before,
+                    "Transferring",
+                    "Accepted",
+                ),
+            ] {
+                assert_eq!(repo.get(migration_id).await.unwrap().unwrap(), *before);
+                let (status,): (String,) =
+                    sqlx::query_as("SELECT status FROM operations WHERE operation_id = ?")
+                        .bind(operation_id)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert_eq!(status, expected_op_status);
+                assert_eq!(
+                    repo.get(migration_id).await.unwrap().unwrap().phase,
+                    expected_phase
+                );
+            }
+
+            Box::pin(orchestrator.tick())
+                .await
+                .expect("orchestrator tick");
+
+            // Unknown-lane operation failed closed with durable evidence and zero
+            // migration-row mutation; the Running unknown/legacy rows stay untouched.
+            let (status, error_code, error_message): (String, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT status, error_code, error_message FROM operations WHERE operation_id = ?",
+            )
+            .bind("MigrateVm-unknown-accepted")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(status, "Failed");
+            assert_eq!(error_code.as_deref(), Some("MIGRATION_LANE_UNKNOWN"));
+            assert!(error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("refusing execution or legacy fallback"));
+            assert_eq!(
+                repo.get(&unknown_accepted).await.unwrap().unwrap(),
+                unknown_accepted_before
+            );
+            for (operation_id, expected_status) in [
+                ("MigrateVm-legacy-done", "Running"),
+                ("MigrateVm-unknown-running", "Running"),
+            ] {
+                let (status,): (String,) =
+                    sqlx::query_as("SELECT status FROM operations WHERE operation_id = ?")
+                        .bind(operation_id)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert_eq!(status, expected_status);
+            }
+            assert_eq!(
+                repo.get(&legacy_done).await.unwrap().unwrap(),
+                legacy_done_before
+            );
+            assert_eq!(
+                repo.get(&unknown_running).await.unwrap().unwrap(),
+                unknown_running_before
+            );
+        });
+    }
+
     #[tokio::test]
     async fn core_executor_destination_failure_pre_cutover_releases_tickets_and_confirms_cleanup() {
         let harness = new_core_exec_harness("vm-core-dest-fail", "Prepared").await;
