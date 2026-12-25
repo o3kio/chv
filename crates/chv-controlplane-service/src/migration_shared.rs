@@ -7074,6 +7074,30 @@ mod tests {
         .expect("read operation outcome")
     }
 
+    async fn operation_full_state(
+        pool: &StorePool,
+        operation_id: &str,
+    ) -> (
+        String,
+        Option<String>,
+        Option<String>,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) {
+        sqlx::query_as(
+            "SELECT status, error_code, error_message, retry_count, next_retry_at, \
+                    updated_by, updated_at, completed_at \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(operation_id)
+        .fetch_one(pool)
+        .await
+        .expect("read full operation state")
+    }
+
     fn assert_core_fences_preserved(
         before: &chv_controlplane_store::MigrationRecord,
         after: &chv_controlplane_store::MigrationRecord,
@@ -7609,6 +7633,514 @@ mod tests {
     }
 
     #[test]
+    fn core_restart_recovery_refreshes_accepted_stale_rows_before_reaper_and_converges() {
+        run_core_recovery_test(async {
+            Box::pin(async {
+                for (
+                    label,
+                    vm_id,
+                    phase,
+                    receiver_ready,
+                    send_invoked,
+                    cutover,
+                    expect_source_send,
+                ) in [
+                    (
+                        "accepted-prepared",
+                        "vm-core-accepted-stale-prepared",
+                        "Prepared",
+                        false,
+                        false,
+                        false,
+                        true,
+                    ),
+                    (
+                        "accepted-presend-transferring",
+                        "vm-core-accepted-stale-presend",
+                        "Transferring",
+                        true,
+                        false,
+                        false,
+                        true,
+                    ),
+                    (
+                        "accepted-postsend-transferring",
+                        "vm-core-accepted-stale-postsend",
+                        "Transferring",
+                        true,
+                        true,
+                        false,
+                        false,
+                    ),
+                    (
+                        "accepted-activating",
+                        "vm-core-accepted-stale-activating",
+                        "Activating",
+                        true,
+                        true,
+                        true,
+                        false,
+                    ),
+                ] {
+                    let harness = new_core_exec_harness(vm_id, phase).await;
+                    harness.prepare_ticket().await;
+                    if receiver_ready {
+                        harness.mark("receiver_ready").await;
+                    }
+                    if send_invoked {
+                        harness.mark("send_invoked").await;
+                    }
+                    if cutover {
+                        harness.mark("cutover").await;
+                    }
+                    // Admission creates the operation directly as `Accepted`;
+                    // simulate a crash before the first claim plus downtime
+                    // beyond the stall timeout.
+                    sqlx::query("UPDATE operations SET status = 'Accepted' WHERE operation_id = ?")
+                        .bind(&harness.operation_id)
+                        .execute(&harness.pool)
+                        .await
+                        .expect("mark Core operation Accepted before recovery");
+                    harness.age_row(-3600).await;
+                    let stale_before = harness.row().await;
+                    let operation_before =
+                        operation_full_state(&harness.pool, &harness.operation_id).await;
+
+                    let report = crate::migration::MigrationRegistry::new(harness.pool.clone())
+                        .recover_after_restart()
+                        .await
+                        .expect("restart recovery");
+                    assert_eq!(
+                        report.requeued_core, 0,
+                        "{label}: an Accepted operation must not be requeued again"
+                    );
+                    assert_eq!(report.deferred_core, 1, "{label}");
+                    let recovered = harness.row().await;
+                    let mut expected = stale_before.clone();
+                    expected.updated_at = recovered.updated_at.clone();
+                    assert_eq!(
+                        recovered, expected,
+                        "{label}: recovery must preserve Core fences/report/markers"
+                    );
+                    assert!(
+                        recovered.updated_at > stale_before.updated_at,
+                        "{label}: recovery must refresh stale Accepted Core freshness ({} -> {})",
+                        stale_before.updated_at,
+                        recovered.updated_at
+                    );
+                    assert_eq!(
+                        operation_full_state(&harness.pool, &harness.operation_id).await,
+                        operation_before,
+                        "{label}: freshness refresh must not rewrite the Accepted operation row"
+                    );
+
+                    // Immediate reaper scan/cleanup after recovery must be a
+                    // no-op for the still-Accepted operation.
+                    let reaper = harness.reaper(60);
+                    reaper
+                        .reap_stuck_migrations_for_test()
+                        .await
+                        .expect("immediate reaper scan after recovery");
+                    assert_eq!(
+                        harness.row().await,
+                        recovered,
+                        "{label}: recovered Accepted Core row must not be reaped"
+                    );
+                    assert_eq!(
+                        operation_full_state(&harness.pool, &harness.operation_id).await,
+                        operation_before,
+                        "{label}: reaper must not fail or rewrite the Accepted operation"
+                    );
+                    assert_eq!(
+                        harness.lease().await.state,
+                        chv_controlplane_store::LeaseState::HandoffPrepared,
+                        "{label}: reaper must not release the prepared ticket"
+                    );
+                    assert_no_mutating_core_agent_calls(&harness);
+
+                    // The normal orchestrator/executor path converges the
+                    // recovered Accepted Core migration.
+                    let promoter = harness.spawn_promoter();
+                    Box::pin(harness.orchestrator.tick())
+                        .await
+                        .expect("orchestrator claims and drives Accepted Core operation");
+                    promoter.abort();
+                    let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+                        operation_outcome(&harness.pool, &harness.operation_id).await;
+                    assert_eq!(status, "Succeeded", "{label}");
+                    assert_eq!(error_code, None, "{label}");
+                    assert_eq!(retry_count, 0, "{label}");
+                    assert_eq!(next_retry_at, None, "{label}");
+                    assert!(completed_at.is_some(), "{label}");
+                    let completed = harness.row().await;
+                    assert_eq!(completed.phase, "Completed", "{label}");
+                    assert_core_fences_preserved(&stale_before, &completed);
+                    if expect_source_send {
+                        assert_eq!(
+                            harness.source_state.migrate_requests().len(),
+                            1,
+                            "{label}: source send happens exactly once"
+                        );
+                    } else {
+                        assert_no_mutating_core_agent_calls(&harness);
+                    }
+                    assert!(harness.source_state.cancel_requests().is_empty());
+                    assert!(harness.dest_state.cancel_requests().is_empty());
+                    assert!(harness.source_state.resume_requests().is_empty());
+                    assert!(harness.dest_state.resume_requests().is_empty());
+                    let lease = harness.lease().await;
+                    assert_eq!(
+                        lease.state,
+                        chv_controlplane_store::LeaseState::Held,
+                        "{label}"
+                    );
+                    assert_eq!(lease.owner_node_id.as_str(), "node-b", "{label}");
+                    assert_eq!(lease.epoch, 8, "{label}");
+
+                    reaper
+                        .reap_stuck_migrations_for_test()
+                        .await
+                        .expect("reaper scan after Core convergence");
+                    assert_eq!(harness.row().await, completed, "{label}");
+                }
+            })
+            .await;
+        });
+    }
+
+    #[test]
+    fn core_restart_recovery_repeated_crash_before_claim_refreshes_accepted_rows_and_converges() {
+        run_core_recovery_test(async {
+            Box::pin(async {
+                for (
+                    label,
+                    vm_id,
+                    phase,
+                    receiver_ready,
+                    send_invoked,
+                    cutover,
+                    expect_source_send,
+                ) in [
+                    (
+                        "double-crash-prepared",
+                        "vm-core-double-crash-prepared",
+                        "Prepared",
+                        false,
+                        false,
+                        false,
+                        true,
+                    ),
+                    (
+                        "double-crash-postsend-transferring",
+                        "vm-core-double-crash-postsend",
+                        "Transferring",
+                        true,
+                        true,
+                        false,
+                        false,
+                    ),
+                    (
+                        "double-crash-activating",
+                        "vm-core-double-crash-activating",
+                        "Activating",
+                        true,
+                        true,
+                        true,
+                        false,
+                    ),
+                ] {
+                    let harness = new_core_exec_harness(vm_id, phase).await;
+                    harness.prepare_ticket().await;
+                    if receiver_ready {
+                        harness.mark("receiver_ready").await;
+                    }
+                    if send_invoked {
+                        harness.mark("send_invoked").await;
+                    }
+                    if cutover {
+                        harness.mark("cutover").await;
+                    }
+
+                    // First crash: Running parent operation of a stale Core row
+                    // is requeued to Accepted and the row freshness refreshes.
+                    harness.age_row(-3600).await;
+                    let first_stale = harness.row().await;
+                    let first_report =
+                        crate::migration::MigrationRegistry::new(harness.pool.clone())
+                            .recover_after_restart()
+                            .await
+                            .expect("first restart recovery");
+                    assert_eq!(first_report.requeued_core, 1, "{label}");
+                    let after_first = harness.row().await;
+                    assert!(
+                        after_first.updated_at > first_stale.updated_at,
+                        "{label}: first recovery must refresh stale freshness"
+                    );
+                    let mut expected = first_stale.clone();
+                    expected.updated_at = after_first.updated_at.clone();
+                    assert_eq!(
+                        after_first, expected,
+                        "{label}: first recovery must preserve fences/report/markers"
+                    );
+                    assert_core_fences_preserved(&first_stale, &after_first);
+                    let (status,): (String,) =
+                        sqlx::query_as("SELECT status FROM operations WHERE operation_id = ?")
+                            .bind(&harness.operation_id)
+                            .fetch_one(&harness.pool)
+                            .await
+                            .expect("read operation after first recovery");
+                    assert_eq!(status, "Accepted", "{label}");
+
+                    // Second crash after requeue but before the orchestrator
+                    // claimed the operation, plus downtime beyond the stall
+                    // timeout. Recovery must refresh the already-Accepted Core
+                    // row without rewriting the operation row.
+                    harness.age_row(-3600).await;
+                    let second_stale = harness.row().await;
+                    assert!(
+                        second_stale.updated_at < after_first.updated_at,
+                        "{label}: simulated downtime must age the row again"
+                    );
+                    let operation_before_second =
+                        operation_full_state(&harness.pool, &harness.operation_id).await;
+                    let second_report =
+                        crate::migration::MigrationRegistry::new(harness.pool.clone())
+                            .recover_after_restart()
+                            .await
+                            .expect("second restart recovery");
+                    assert_eq!(
+                        second_report.requeued_core, 0,
+                        "{label}: an already-Accepted operation must not be requeued again"
+                    );
+                    assert_eq!(second_report.deferred_core, 1, "{label}");
+                    let after_second = harness.row().await;
+                    assert!(
+                        after_second.updated_at > second_stale.updated_at,
+                        "{label}: repeated restart before claim must refresh freshness ({} -> {})",
+                        second_stale.updated_at,
+                        after_second.updated_at
+                    );
+                    let mut expected_second = second_stale.clone();
+                    expected_second.updated_at = after_second.updated_at.clone();
+                    assert_eq!(
+                        after_second, expected_second,
+                        "{label}: second recovery must preserve fences/report/markers"
+                    );
+                    assert_core_fences_preserved(&first_stale, &after_second);
+                    assert_eq!(
+                        operation_full_state(&harness.pool, &harness.operation_id).await,
+                        operation_before_second,
+                        "{label}: second recovery must not rewrite the Accepted operation row"
+                    );
+
+                    // Immediate reaper after the second restart is a no-op.
+                    let reaper = harness.reaper(60);
+                    reaper
+                        .reap_stuck_migrations_for_test()
+                        .await
+                        .expect("reaper scan after repeated restart recovery");
+                    assert_eq!(harness.row().await, after_second, "{label}");
+                    assert_eq!(
+                        operation_full_state(&harness.pool, &harness.operation_id).await,
+                        operation_before_second,
+                        "{label}: reaper must leave the Accepted operation untouched"
+                    );
+                    assert_eq!(
+                        harness.lease().await.state,
+                        chv_controlplane_store::LeaseState::HandoffPrepared,
+                        "{label}"
+                    );
+                    assert_no_mutating_core_agent_calls(&harness);
+
+                    let promoter = harness.spawn_promoter();
+                    Box::pin(harness.orchestrator.tick())
+                        .await
+                        .expect("orchestrator drives operation after double crash");
+                    promoter.abort();
+                    let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+                        operation_outcome(&harness.pool, &harness.operation_id).await;
+                    assert_eq!(status, "Succeeded", "{label}");
+                    assert_eq!(error_code, None, "{label}");
+                    assert_eq!(retry_count, 0, "{label}");
+                    assert_eq!(next_retry_at, None, "{label}");
+                    assert!(completed_at.is_some(), "{label}");
+                    let completed = harness.row().await;
+                    assert_eq!(completed.phase, "Completed", "{label}");
+                    assert_core_fences_preserved(&first_stale, &completed);
+                    if expect_source_send {
+                        assert_eq!(
+                            harness.source_state.migrate_requests().len(),
+                            1,
+                            "{label}: source send happens exactly once"
+                        );
+                    } else {
+                        assert_no_mutating_core_agent_calls(&harness);
+                    }
+                    assert!(harness.source_state.cancel_requests().is_empty());
+                    assert!(harness.dest_state.cancel_requests().is_empty());
+                    assert!(harness.source_state.resume_requests().is_empty());
+                    assert!(harness.dest_state.resume_requests().is_empty());
+                    let lease = harness.lease().await;
+                    assert_eq!(
+                        lease.state,
+                        chv_controlplane_store::LeaseState::Held,
+                        "{label}"
+                    );
+                    assert_eq!(lease.owner_node_id.as_str(), "node-b", "{label}");
+                    assert_eq!(lease.epoch, 8, "{label}");
+
+                    reaper
+                        .reap_stuck_migrations_for_test()
+                        .await
+                        .expect("reaper scan after convergence");
+                    assert_eq!(harness.row().await, completed, "{label}");
+                }
+            })
+            .await;
+        });
+    }
+
+    #[test]
+    fn core_restart_recovery_refreshes_retry_pending_claimable_rows_without_rewriting_retry_state()
+    {
+        run_core_recovery_test(async {
+            Box::pin(async {
+                for (
+                    label,
+                    vm_id,
+                    phase,
+                    receiver_ready,
+                    send_invoked,
+                    expect_source_send,
+                ) in [
+                    (
+                        "retry-prepared",
+                        "vm-core-retry-stale-prepared",
+                        "Prepared",
+                        false,
+                        false,
+                        true,
+                    ),
+                    (
+                        "retry-postsend-transferring",
+                        "vm-core-retry-stale-postsend",
+                        "Transferring",
+                        true,
+                        true,
+                        false,
+                    ),
+                ] {
+                    let harness = new_core_exec_harness(vm_id, phase).await;
+                    harness.prepare_ticket().await;
+                    if receiver_ready {
+                        harness.mark("receiver_ready").await;
+                    }
+                    if send_invoked {
+                        harness.mark("send_invoked").await;
+                    }
+                    // Core dispatch currently fails truthfully instead of
+                    // scheduling RetryPending, but RetryPending is a
+                    // claimable operation state; seed it defensively and
+                    // require freshness refresh without rewriting status or
+                    // retry accounting.
+                    sqlx::query(
+                        "UPDATE operations
+                            SET status = 'RetryPending',
+                                retry_count = 2,
+                                next_retry_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-60 seconds'),
+                                updated_by = 'orchestrator'
+                          WHERE operation_id = ?",
+                    )
+                    .bind(&harness.operation_id)
+                    .execute(&harness.pool)
+                    .await
+                    .expect("seed RetryPending Core operation");
+                    harness.age_row(-3600).await;
+                    let stale_before = harness.row().await;
+                    let operation_before =
+                        operation_full_state(&harness.pool, &harness.operation_id).await;
+
+                    let report = crate::migration::MigrationRegistry::new(harness.pool.clone())
+                        .recover_after_restart()
+                        .await
+                        .expect("restart recovery");
+                    assert_eq!(report.requeued_core, 0, "{label}");
+                    assert_eq!(report.deferred_core, 1, "{label}");
+                    let recovered = harness.row().await;
+                    assert!(
+                        recovered.updated_at > stale_before.updated_at,
+                        "{label}: recovery must refresh stale RetryPending Core freshness"
+                    );
+                    let mut expected = stale_before.clone();
+                    expected.updated_at = recovered.updated_at.clone();
+                    assert_eq!(recovered, expected, "{label}: fences/markers preserved");
+                    assert_eq!(
+                        operation_full_state(&harness.pool, &harness.operation_id).await,
+                        operation_before,
+                        "{label}: RetryPending status and retry accounting must stay unchanged"
+                    );
+
+                    let reaper = harness.reaper(60);
+                    reaper
+                        .reap_stuck_migrations_for_test()
+                        .await
+                        .expect("immediate reaper scan after recovery");
+                    assert_eq!(harness.row().await, recovered, "{label}");
+                    assert_eq!(
+                        operation_full_state(&harness.pool, &harness.operation_id).await,
+                        operation_before,
+                        "{label}"
+                    );
+                    assert_eq!(
+                        harness.lease().await.state,
+                        chv_controlplane_store::LeaseState::HandoffPrepared,
+                        "{label}"
+                    );
+                    assert_no_mutating_core_agent_calls(&harness);
+
+                    let promoter = harness.spawn_promoter();
+                    Box::pin(harness.orchestrator.tick())
+                        .await
+                        .expect("orchestrator claims due RetryPending Core operation");
+                    promoter.abort();
+                    let (status, error_code, _, _, _, completed_at) =
+                        operation_outcome(&harness.pool, &harness.operation_id).await;
+                    assert_eq!(status, "Succeeded", "{label}");
+                    assert_eq!(error_code, None, "{label}");
+                    assert!(completed_at.is_some(), "{label}");
+                    let completed = harness.row().await;
+                    assert_eq!(completed.phase, "Completed", "{label}");
+                    assert_core_fences_preserved(&stale_before, &completed);
+                    if expect_source_send {
+                        assert_eq!(harness.source_state.migrate_requests().len(), 1);
+                    } else {
+                        assert_no_mutating_core_agent_calls(&harness);
+                    }
+                    assert!(harness.source_state.cancel_requests().is_empty());
+                    assert!(harness.dest_state.cancel_requests().is_empty());
+                    assert!(harness.source_state.resume_requests().is_empty());
+                    assert!(harness.dest_state.resume_requests().is_empty());
+                    let lease = harness.lease().await;
+                    assert_eq!(
+                        lease.state,
+                        chv_controlplane_store::LeaseState::Held,
+                        "{label}"
+                    );
+                    assert_eq!(lease.owner_node_id.as_str(), "node-b", "{label}");
+                    assert_eq!(lease.epoch, 8, "{label}");
+
+                    reaper
+                        .reap_stuck_migrations_for_test()
+                        .await
+                        .expect("reaper scan after convergence");
+                    assert_eq!(harness.row().await, completed, "{label}");
+                }
+            })
+            .await;
+        });
+    }
+
+    #[test]
     fn core_executor_wait_liveness_prevents_reaper_race_under_short_stall_timeout() {
         run_core_recovery_test(async {
             Box::pin(async {
@@ -7824,6 +8356,20 @@ mod tests {
                 Some("mystery"),
             )
             .await;
+            // Age the legacy/unknown rows so the assertion below proves the
+            // Core freshness refresh is lane-gated, including for an already-
+            // Accepted unknown-lane parent.
+            for migration_id in [&legacy_done, &unknown_running, &unknown_accepted] {
+                sqlx::query(
+                    "UPDATE migrations SET updated_at = \
+                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-3600 seconds') \
+                     WHERE migration_id = ?",
+                )
+                .bind(migration_id)
+                .execute(&pool)
+                .await
+                .expect("age legacy/unknown migration row");
+            }
 
             let repo = chv_controlplane_store::MigrationRepository::new(pool.clone());
             let legacy_active_before = repo.get(&legacy_active).await.unwrap().unwrap();

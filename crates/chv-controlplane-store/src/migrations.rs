@@ -85,6 +85,19 @@ pub struct MigrationRecord {
     pub core_cancel_observed_at: Option<String>,
 }
 
+/// Result of restart recovery for persisted Core migration operations.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CoreMigrationRecoveryOutcome {
+    /// Exact `MigrateVm` operations CAS-transitioned from `Running` to
+    /// `Accepted` by this pass.
+    pub requeued_operation_ids: Vec<String>,
+    /// Exact `core` migration rows whose `updated_at` freshness was refreshed
+    /// for claimable/recoverable parent operations (`Accepted`, `Running`,
+    /// `RetryPending`), including already-`Accepted` rows across repeated
+    /// restarts before claim.
+    pub refreshed_core_rows: usize,
+}
+
 /// Input for journaling an immutable Core-managed migration row (P7-5).
 ///
 /// Every value here is a durable fence or server-observed proof captured by
@@ -534,26 +547,35 @@ impl MigrationRepository {
         Ok(rows)
     }
 
-    /// P7-5: make persisted Core migration rows claimable again after a
-    /// control-plane restart.
+    /// P7-5: make persisted Core migration operations recoverable
+    /// after a control-plane restart.
     ///
-    /// Startup recovery runs before workers start. It selects only rows on the
-    /// explicit `core` lane whose parent `MigrateVm` operation is still
-    /// `Running` — including terminal migration rows (`Completed`, `Failed`,
-    /// `RolledBack`, `NeedsAttention`) whose parent operation was not finished
-    /// before the crash — and returns those operations to `Accepted` so the
-    /// normal orchestrator claim/dispatch path drives them through the
-    /// idempotent Core executor. In the same `BEGIN IMMEDIATE` transaction it
-    /// refreshes `updated_at` on each exact requeued Core migration row so an
-    /// immediate migration-reaper scan cannot mistake a just-recovered row for
-    /// a stalled one; there is no window where the operation is claimable while
-    /// its migration freshness is still stale. The CAS predicate matches only
-    /// `Running` rows, so a second pass is a no-op; `retry_count`/`next_retry_at`
-    /// and all migration fences/reports/markers are untouched. Legacy and
-    /// unknown-lane rows are never selected or touched.
-    pub async fn requeue_running_core_migration_operations(
+    /// Startup recovery runs before any worker (orchestrator or reaper). In one
+    /// `BEGIN IMMEDIATE` transaction it:
+    ///
+    /// * CAS-transitions only `Running` parent `MigrateVm` operations of exact
+    ///   explicit `core` rows to `Accepted` so the normal orchestrator
+    ///   claim/dispatch path drives them through the idempotent Core executor;
+    /// * refreshes `updated_at` on every exact explicit `core` migration row
+    ///   whose parent `MigrateVm` operation is in a claimable/recoverable
+    ///   non-terminal state: `Accepted` and `RetryPending` (claimable by the
+    ///   orchestrator) as well as `Running`. This covers Core operations that
+    ///   were admitted as `Accepted` and left unclaimed across downtime and
+    ///   repeated crashes between requeue and claim, not only rows requeued in
+    ///   this pass. Core admission never creates `Pending`; Core dispatch
+    ///   failures are failed truthfully rather than entering legacy retry, but
+    ///   `RetryPending` is refreshed defensively because the orchestrator
+    ///   claims it. `AwaitingOperatorInput` and terminal operations are not
+    ///   claimable/recoverable and are left untouched.
+    ///
+    /// There is no commit window where an operation is claimable while its
+    /// migration freshness is stale. The only migration field changed is
+    /// `updated_at`; phases, markers, retry counters, fences, and preflight
+    /// reports are untouched. Legacy, unknown-lane, and non-`MigrateVm`
+    /// operations are never selected or touched.
+    pub async fn recover_core_migration_operations_after_restart(
         &self,
-    ) -> Result<Vec<String>, StoreError> {
+    ) -> Result<CoreMigrationRecoveryOutcome, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
         let rows = sqlx::query_as::<_, (String,)>(
             r#"
@@ -576,22 +598,29 @@ impl MigrationRepository {
         )
         .fetch_all(&mut *tx)
         .await?;
-        let operation_ids: Vec<String> = rows.into_iter().map(|(id,)| id).collect();
-        for operation_id in &operation_ids {
-            sqlx::query(
-                r#"
-                UPDATE migrations
-                   SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-                 WHERE operation_id = ?
-                   AND migration_lane = 'core'
-                "#,
-            )
-            .bind(operation_id)
-            .execute(&mut *tx)
-            .await?;
-        }
+        let requeued_operation_ids: Vec<String> = rows.into_iter().map(|(id,)| id).collect();
+
+        let refreshed = sqlx::query(
+            r#"
+            UPDATE migrations
+               SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE migration_lane = 'core'
+               AND operation_id IN (
+                   SELECT operation_id
+                     FROM operations
+                    WHERE operation_type = 'MigrateVm'
+                      AND status IN ('Accepted', 'Running', 'RetryPending')
+               )
+            "#,
+        )
+        .execute(&mut *tx)
+        .await?;
+        let refreshed_core_rows = usize::try_from(refreshed.rows_affected()).unwrap_or(0);
         tx.commit().await?;
-        Ok(operation_ids)
+        Ok(CoreMigrationRecoveryOutcome {
+            requeued_operation_ids,
+            refreshed_core_rows,
+        })
     }
 
     pub async fn get(&self, migration_id: &str) -> Result<Option<MigrationRecord>, StoreError> {
@@ -1892,6 +1921,273 @@ mod tests {
                 .execute(pool)
                 .await
                 .expect("set core phase");
+        }
+    }
+
+    async fn operation_recovery_state(
+        pool: &StorePool,
+        operation_id: &str,
+    ) -> (
+        String,
+        Option<String>,
+        Option<String>,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) {
+        sqlx::query_as(
+            "SELECT status, error_code, error_message, retry_count, next_retry_at, \
+                    updated_by, updated_at, completed_at \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(operation_id)
+        .fetch_one(pool)
+        .await
+        .expect("read operation recovery state")
+    }
+
+    #[tokio::test]
+    async fn restart_recovery_refreshes_only_recoverable_core_lane_rows() {
+        let test_db = TestDb::new().await;
+        let pool = &test_db.pool;
+        let repo = MigrationRepository::new(pool.clone());
+        let stale = "2026-01-01T00:00:00Z";
+
+        seed_core_migration(pool, "core-accepted", "Prepared").await;
+        seed_core_migration(pool, "core-running", "Transferring").await;
+        seed_core_migration(pool, "core-retry", "Activating").await;
+        seed_core_migration(pool, "core-failed-op", "Prepared").await;
+        seed_core_migration(pool, "core-pending-op", "Prepared").await;
+
+        sqlx::query(
+            "UPDATE operations SET status = 'Accepted' WHERE operation_id = 'op-core-accepted'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE operations SET retry_count = 1, next_retry_at = '2030-01-01T00:00:00Z', \
+                    error_code = 'PREVIOUS', error_message = 'previous failure' \
+             WHERE operation_id = 'op-core-running'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE operations SET status = 'RetryPending', retry_count = 3, \
+                    next_retry_at = '2030-01-01T00:00:00Z', error_code = 'AGENT_UNAVAILABLE', \
+                    error_message = 'retry later', updated_by = 'orchestrator' \
+             WHERE operation_id = 'op-core-retry'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE operations SET status = 'Failed' WHERE operation_id = 'op-core-failed-op'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE operations SET status = 'Pending' WHERE operation_id = 'op-core-pending-op'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        seed_migration(pool, "legacy-accepted", "Prepared", stale).await;
+        sqlx::query(
+            "UPDATE operations SET operation_type = 'MigrateVm', status = 'Accepted' \
+             WHERE operation_id = 'op-legacy-accepted'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ('vm-unknown-accepted', 'vm-unknown-accepted')")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"INSERT INTO operations
+                   (operation_id, idempotency_key, resource_kind, resource_id,
+                    operation_type, status, requested_at)
+               VALUES ('op-unknown-accepted', 'idem-unknown-accepted', 'vm',
+                       'vm-unknown-accepted', 'MigrateVm', 'Accepted',
+                       strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))"#,
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"INSERT INTO migrations
+                   (migration_id, operation_id, vm_id, source_node_id,
+                    destination_node_id, phase, updated_at, migration_lane)
+               VALUES ('unknown-accepted', 'op-unknown-accepted', 'vm-unknown-accepted',
+                       'node-a', 'node-b', 'Transferring', ?, 'mystery')"#,
+        )
+        .bind(stale)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        sqlx::query("PRAGMA ignore_check_constraints = OFF")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+
+        for id in [
+            "core-accepted",
+            "core-running",
+            "core-retry",
+            "core-failed-op",
+            "core-pending-op",
+        ] {
+            sqlx::query("UPDATE migrations SET updated_at = ? WHERE migration_id = ?")
+                .bind(stale)
+                .bind(id)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+
+        let accepted_before = repo.get("core-accepted").await.unwrap().unwrap();
+        let running_before = repo.get("core-running").await.unwrap().unwrap();
+        let retry_before = repo.get("core-retry").await.unwrap().unwrap();
+        let failed_op_before = repo.get("core-failed-op").await.unwrap().unwrap();
+        let pending_op_before = repo.get("core-pending-op").await.unwrap().unwrap();
+        let legacy_before = repo.get("legacy-accepted").await.unwrap().unwrap();
+        let unknown_before = repo.get("unknown-accepted").await.unwrap().unwrap();
+        let accepted_op_before = operation_recovery_state(pool, "op-core-accepted").await;
+        let running_op_before = operation_recovery_state(pool, "op-core-running").await;
+        let retry_op_before = operation_recovery_state(pool, "op-core-retry").await;
+        let failed_op_op_before = operation_recovery_state(pool, "op-core-failed-op").await;
+        let pending_op_op_before = operation_recovery_state(pool, "op-core-pending-op").await;
+        let legacy_op_before = operation_recovery_state(pool, "op-legacy-accepted").await;
+        let unknown_op_before = operation_recovery_state(pool, "op-unknown-accepted").await;
+
+        let first = repo
+            .recover_core_migration_operations_after_restart()
+            .await
+            .expect("first recovery");
+        assert_eq!(first.requeued_operation_ids, vec!["op-core-running"]);
+        assert_eq!(first.refreshed_core_rows, 3);
+
+        for (id, before) in [
+            ("core-accepted", &accepted_before),
+            ("core-running", &running_before),
+            ("core-retry", &retry_before),
+        ] {
+            let after = repo.get(id).await.unwrap().unwrap();
+            assert!(
+                after.updated_at.as_str() > stale,
+                "{id}: freshness must be refreshed"
+            );
+            let mut expected = before.clone();
+            expected.updated_at = after.updated_at.clone();
+            assert_eq!(after, expected, "{id}: only updated_at may change");
+        }
+        for (id, before) in [
+            ("core-failed-op", &failed_op_before),
+            ("core-pending-op", &pending_op_before),
+            ("legacy-accepted", &legacy_before),
+            ("unknown-accepted", &unknown_before),
+        ] {
+            assert_eq!(
+                repo.get(id).await.unwrap().unwrap(),
+                *before,
+                "{id}: unrecoverable/non-Core row must remain untouched"
+            );
+        }
+
+        assert_eq!(
+            operation_recovery_state(pool, "op-core-accepted").await,
+            accepted_op_before,
+            "already-Accepted operation row must not be rewritten"
+        );
+        assert_eq!(
+            operation_recovery_state(pool, "op-core-retry").await,
+            retry_op_before,
+            "RetryPending status/retry accounting must not be rewritten"
+        );
+        let running_op_after = operation_recovery_state(pool, "op-core-running").await;
+        assert_eq!(running_op_after.0, "Accepted");
+        assert_eq!(running_op_after.1, running_op_before.1);
+        assert_eq!(running_op_after.2, running_op_before.2);
+        assert_eq!(running_op_after.3, running_op_before.3);
+        assert_eq!(running_op_after.4, running_op_before.4);
+        assert_eq!(running_op_after.5.as_deref(), Some("migration_registry"));
+        assert_eq!(running_op_after.7, running_op_before.7);
+        assert_eq!(
+            operation_recovery_state(pool, "op-core-failed-op").await,
+            failed_op_op_before
+        );
+        assert_eq!(
+            operation_recovery_state(pool, "op-core-pending-op").await,
+            pending_op_op_before
+        );
+        assert_eq!(
+            operation_recovery_state(pool, "op-legacy-accepted").await,
+            legacy_op_before
+        );
+        assert_eq!(
+            operation_recovery_state(pool, "op-unknown-accepted").await,
+            unknown_op_before
+        );
+
+        // Repeated restart after requeue but before claim: every Core row is
+        // already associated with an Accepted/RetryPending parent, so no
+        // operation is requeued again while all three freshness bounds refresh.
+        for id in ["core-accepted", "core-running", "core-retry"] {
+            sqlx::query("UPDATE migrations SET updated_at = ? WHERE migration_id = ?")
+                .bind(stale)
+                .bind(id)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        let accepted_op_before_second = operation_recovery_state(pool, "op-core-accepted").await;
+        let running_op_before_second = operation_recovery_state(pool, "op-core-running").await;
+        let retry_op_before_second = operation_recovery_state(pool, "op-core-retry").await;
+
+        let second = repo
+            .recover_core_migration_operations_after_restart()
+            .await
+            .expect("second recovery");
+        assert!(second.requeued_operation_ids.is_empty());
+        assert_eq!(second.refreshed_core_rows, 3);
+        for id in ["core-accepted", "core-running", "core-retry"] {
+            let after = repo.get(id).await.unwrap().unwrap();
+            assert!(
+                after.updated_at.as_str() > stale,
+                "{id}: repeated restart before claim must refresh freshness"
+            );
+        }
+        for (id, before) in [
+            ("op-core-accepted", accepted_op_before_second),
+            ("op-core-running", running_op_before_second),
+            ("op-core-retry", retry_op_before_second),
+        ] {
+            assert_eq!(
+                operation_recovery_state(pool, id).await,
+                before,
+                "{id}: repeated restart must not rewrite operation state"
+            );
+        }
+        for (id, before) in [
+            ("core-failed-op", &failed_op_before),
+            ("core-pending-op", &pending_op_before),
+            ("legacy-accepted", &legacy_before),
+            ("unknown-accepted", &unknown_before),
+        ] {
+            assert_eq!(repo.get(id).await.unwrap().unwrap(), *before, "{id}");
         }
     }
 

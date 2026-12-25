@@ -453,29 +453,44 @@ impl MigrationRegistry {
 
         // P7-5: a Core row is driven only by the idempotent Core executor from
         // its immutable fences and durable markers. Startup recovery runs
-        // before workers start, so make every Core migration whose parent
-        // `MigrateVm` operation is still `Running` claimable again by the
-        // normal orchestrator path (including terminal migration rows whose
-        // parent operation was not finished before the crash). This is a
-        // guarded CAS on `Running -> Accepted` that also refreshes the exact
-        // Core rows' `updated_at` in the same transaction so an immediate
-        // reaper scan cannot see a just-recovered row as stalled; legacy and
-        // unknown-lane rows are untouched, and no Core fence/report/marker is
-        // mutated.
-        let requeued_core = self
+        // before workers start, so:
+        //   * `Running` parent `MigrateVm` operations of Core rows are CAS-
+        //     requeued to `Accepted` (including terminal migration rows whose
+        //     parent operation was not finished before the crash);
+        //   * every exact Core row whose parent operation is claimable or
+        //     recoverable (`Accepted`, `Running`, or defensively
+        //     `RetryPending`) has `updated_at` refreshed so admitted-but-
+        //     unclaimed rows and repeated crashes between requeue and claim
+        //     stay fresh for the next orchestrator tick.
+        // Both happen in one `BEGIN IMMEDIATE` transaction, so there is no
+        // window where an operation is claimable while its migration freshness
+        // is stale and an immediate reaper scan cannot see a just-recovered row
+        // as stalled. Only `Running -> Accepted` changes operation status;
+        // legacy and unknown-lane rows are untouched, and no Core
+        // fence/report/marker/retry counter is mutated.
+        let core_recovery = self
             .repository
-            .requeue_running_core_migration_operations()
+            .recover_core_migration_operations_after_restart()
             .await
             .map_err(|e| ChvError::Internal {
-                reason: format!("failed to requeue Running Core migration operations: {e}"),
+                reason: format!("failed to recover Core migration operations: {e}"),
             })?;
-        report.requeued_core = requeued_core.len();
-        if !requeued_core.is_empty() {
+        report.requeued_core = core_recovery.requeued_operation_ids.len();
+        if !core_recovery.requeued_operation_ids.is_empty() {
             tracing::warn!(
-                count = requeued_core.len(),
-                operation_ids = ?requeued_core,
+                count = core_recovery.requeued_operation_ids.len(),
+                refreshed_core_rows = core_recovery.refreshed_core_rows,
+                operation_ids = ?core_recovery.requeued_operation_ids,
                 "restart recovery requeued Running Core migration operations to Accepted for \
                  idempotent Core execution"
+            );
+        }
+        if core_recovery.refreshed_core_rows > 0 {
+            tracing::info!(
+                refreshed_core_rows = core_recovery.refreshed_core_rows,
+                requeued = core_recovery.requeued_operation_ids.len(),
+                "restart recovery refreshed Core migration freshness for claimable/recoverable \
+                 operations"
             );
         }
 

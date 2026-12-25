@@ -98,8 +98,9 @@ pub use migration_endpoints::{
     MIGRATION_ENDPOINT_FUTURE_SKEW_MS, MIGRATION_ENDPOINT_STALE_AFTER_MS,
 };
 pub use migrations::{
-    is_terminal_phase, InterruptedMigrationOutcome, InterruptedMigrationUpdate, MigrationRecord,
-    MigrationRepository, NewCoreMigration, PendingAgentCancel, SendInvocation,
+    is_terminal_phase, CoreMigrationRecoveryOutcome, InterruptedMigrationOutcome,
+    InterruptedMigrationUpdate, MigrationRecord, MigrationRepository, NewCoreMigration,
+    PendingAgentCancel, SendInvocation,
 };
 pub use monitoring_agents::{
     AgentAuthError, AgentCredential, AgentOsMetadata, ClaimConsumeError, ConsumedClaim,
