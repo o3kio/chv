@@ -4,8 +4,12 @@
 **Scope:** issue `#1247` (explicit Cloud Hypervisor v53 migration tuning) and
 issue `#1251` (stable virtio-blk disk serial). Part of epic `#1244`.
 
-**Baseline:** `origin/main` at
-`ca2431a862c6b988a6df44cb5aa25e83274f5b27` (`Merge pull request #1263 ...`).
+**Implementation baseline:** `origin/main` at
+`ca2431a862c6b988a6df44cb5aa25e83274f5b27` (`Merge pull request #1263 ...`)
+when implementation branches were opened. Current `origin/main` is
+`a403e71480aece18651710801cd936e9d6455596` after `#1264`/`#1265` merged; both
+implementation branches must be rebased onto current `origin/main` before
+opening PRs.
 Worktree/branch for this plan:
 `/tmp/opencode/chv-next-plan` on
 `docs/2026-12-25-ch-v53-next-phase-plan`.
@@ -14,8 +18,9 @@ Worktree/branch for this plan:
 `0109`; Core migration `0019` remains the next slot only if P7-6 actually
 allocates it. This phase adds **no migration and no schema change**. Do not
 create or edit Core/CP migration files in either lane. (The previously open
-`#1264`/`#1265` are unrelated to migration tuning or disk serial identity and
-merged before implementation branches were opened.)
+`#1264`/`#1265` were open when implementation began, are unrelated to
+migration tuning or disk serial identity, and have since merged; rebase lanes
+onto current `origin/main` before opening PRs.)
 
 This document is a plan only. It changes no product code, proto, migration,
 release asset, qualification claim, or runtime state.
@@ -262,7 +267,8 @@ VM hardware/disks UI.
   only if a typed live serial-mismatch refusal needs new error code/mapping
 - Compile-required fixture updates if shared struct literals change (for
   example `cmd/chv-agent/src/monitoring.rs`,
-  `cmd/chv-monitor-agent/tests/g3/g4/g4b/g5_real_vm.rs`, other in-tree
+  `cmd/chv-monitor-agent/tests/g3_real_vm.rs`,
+  `g4_real_vm.rs`, `g4b_alerting.rs`, `g5_real_vm.rs`, other in-tree
   fixture literals)
 - `proto/controlplane/control-plane-node.proto` only if an additive volume id
   carrier is required for live AddDisk (coordinate with L1 proto hunks)
