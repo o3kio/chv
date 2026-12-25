@@ -7,6 +7,8 @@
 	import type { AttachedVolume } from '#lib/bff/types.ts';
 	import { healthPresentation } from '#lib/webui/detail-presentation.ts';
 	import {
+		DISK_SERIAL_GUEST_NOTE,
+		diskSerialPresentation,
 		evaluateAttachedDiskResize,
 		GUEST_FILESYSTEM_GROWTH_NOTE
 	} from '#lib/webui/vm-disks.ts';
@@ -52,6 +54,7 @@
 		{ key: 'name', label: 'Volume' },
 		{ key: 'size', label: 'Size', align: 'right' as const },
 		{ key: 'device_name', label: 'Device' },
+		{ key: 'serial', label: 'Serial' },
 		{ key: 'health', label: 'Health', align: 'center' as const },
 		{ key: 'actions', label: 'Actions', align: 'right' as const }
 	];
@@ -69,6 +72,7 @@
 				name: volume.name || volume.volume_id || 'Not available',
 				size: volume.size || 'Not available',
 				device_name: volume.device_name || 'Not observed',
+				serial: diskSerialPresentation(volume.serial),
 				health: { label: health.value, tone: health.tone },
 				resize
 			};
@@ -130,6 +134,10 @@
 					{:else}
 						<span class="cell-text">{row.name}</span>
 					{/if}
+				{:else if column.key === 'serial'}
+					{#if row.serial}
+						<span class="cell-text" data-testid={`disk-serial-${row.volume_id}`}><code>{row.serial.serial}</code><br />{row.serial.byIdPath}</span>
+					{/if}
 				{:else if column.key === 'health'}
 					<StatusBadge label={row.health.label} tone={row.health.tone} />
 				{:else if column.key === 'actions'}
@@ -176,6 +184,7 @@
 		<p class="resize-note" data-testid="disk-resize-guest-note">
 			{GUEST_FILESYSTEM_GROWTH_NOTE}
 		</p>
+		<p class="resize-note" data-testid="disk-serial-guest-note">{DISK_SERIAL_GUEST_NOTE}</p>
 	{/if}
 </SectionCard>
 

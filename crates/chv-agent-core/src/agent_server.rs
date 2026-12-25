@@ -4470,6 +4470,17 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             |volume_id| format!("{}.img", volume_id),
         )
         .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        // #1251: derive every data-disk serial from the durable volume id
+        // before any stord side effect, so an unsafe id fails closed without
+        // leaving partially attached resources behind.
+        let disk_serials: Vec<String> = vm_spec
+            .disks
+            .iter()
+            .map(|disk| {
+                chv_hypervisor_api::virtio_blk_serial_for_volume_id(&disk.volume_id)
+                    .map_err(|error| Status::invalid_argument(error.to_string()))
+            })
+            .collect::<Result<_, _>>()?;
         let mut stord_client: Option<crate::daemon_clients::StordClient> = None;
         if !vm_spec.disks.is_empty() {
             let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
@@ -4484,7 +4495,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 op_id,
                 REASON_VM_DELETE,
             );
-            for (disk, plan) in vm_spec.disks.iter().zip(open_plans) {
+            for ((disk, plan), serial) in vm_spec.disks.iter().zip(open_plans).zip(disk_serials) {
                 let backend_class = plan.backend_class.as_str();
                 let options = plan.options;
                 let locator = plan.locator;
@@ -4693,6 +4704,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     path: std::path::PathBuf::from(export_path),
                     read_only: disk.read_only,
                     id: Some(disk.volume_id.clone()),
+                    serial: Some(serial),
                     // E07.2d: the spec decides the open mode. #961: the
                     // declared nfs type must reach Cloud Hypervisor too —
                     // stord already opened the volume as that type.
@@ -8069,14 +8081,22 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     .to_string(),
             ),
         };
+        // #1251: the legacy AddDisk contract has no separate volume-id
+        // field; its `disk_id` is the durable CHV volume/device id (the same
+        // identity legacy create emits as the disk `id`). Refuse empty or
+        // unsafe ids rather than deriving an ambiguous/truncated serial.
+        if inner.disk_id.is_empty() {
+            return Err(Status::invalid_argument(
+                "add_disk requires a non-empty disk_id carrying the durable CHV volume id for the virtio-blk serial",
+            ));
+        }
+        let serial = chv_hypervisor_api::virtio_blk_serial_for_volume_id(&inner.disk_id)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let params = chv_hypervisor_api::AddDiskParams {
             path: std::path::PathBuf::from(&inner.disk_path),
             read_only: inner.read_only,
-            id: if inner.disk_id.is_empty() {
-                None
-            } else {
-                Some(inner.disk_id.clone())
-            },
+            id: Some(inner.disk_id.clone()),
+            serial: Some(serial),
             image_type,
             direct: false,
         };
@@ -10921,6 +10941,15 @@ mod tests {
             Some("qcow2"),
             "the declared type must survive into AddDiskParams: {params:?}"
         );
+        assert_eq!(
+            params.last().and_then(|p| p.serial.as_deref()),
+            Some(
+                chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-1")
+                    .unwrap()
+                    .as_str()
+            ),
+            "the durable disk_id must derive the same deterministic serial as create: {params:?}"
+        );
     }
 
     /// #985: an absent declaration keeps `None` so Cloud Hypervisor keeps
@@ -10936,6 +10965,15 @@ mod tests {
         .expect("add_disk must accept the old shape");
         let params = mock.added_disk_params.lock().unwrap();
         assert_eq!(params.last().and_then(|p| p.image_type.as_deref()), None);
+        assert_eq!(
+            params.last().and_then(|p| p.serial.as_deref()),
+            Some(
+                chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-1")
+                    .unwrap()
+                    .as_str()
+            ),
+            "the legacy disk_id fallback derives a serial even without image_type"
+        );
     }
 
     /// #985: an unknown declaration is a typed invalid-argument refusal and
@@ -10955,6 +10993,33 @@ mod tests {
             mock.added_disk_params.lock().unwrap().is_empty(),
             "a refused declaration must not hot-add a disk"
         );
+    }
+
+    /// #1251: the legacy AddDisk contract has no separate volume-id field, so
+    /// its `disk_id` is the durable fallback. Empty or unsafe ids are refused
+    /// before any runtime side effect rather than ambiguously truncated.
+    #[tokio::test]
+    async fn add_disk_refuses_empty_and_unsafe_disk_ids() {
+        for bad in ["", "vol/1", "../vol-1", "vol 1", "vol-é"] {
+            let (server, mock, _dir) = test_server_with_mock_runtime();
+            let mut request = add_disk_request(None);
+            request.disk_id = bad.to_string();
+            let error = proto::lifecycle_service_server::LifecycleService::add_disk(
+                &server,
+                Request::new(request),
+            )
+            .await
+            .expect_err("empty/unsafe disk_id must be refused");
+            assert_eq!(
+                error.code(),
+                tonic::Code::InvalidArgument,
+                "bad disk_id {bad:?}: {error}"
+            );
+            assert!(
+                mock.added_disk_params.lock().unwrap().is_empty(),
+                "refused disk_id {bad:?} must not reach the runtime"
+            );
+        }
     }
 
     /// Same cache/runtime as [`test_server`], but with a caller-owned runtime
@@ -21230,6 +21295,15 @@ mod tests {
         assert_eq!(
             config.disks[0].image_type, None,
             "an undeclared local disk must keep the historical autodetect"
+        );
+        assert_eq!(
+            config.disks[0].serial.as_deref(),
+            Some(
+                chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-local")
+                    .unwrap()
+                    .as_str()
+            ),
+            "legacy create must derive the serial from the durable volume id"
         );
     }
 

@@ -1669,6 +1669,15 @@ async fn prepare_vm_resources(
         },
     )?;
 
+    // #1251: derive every data-disk serial from the durable volume id
+    // before any stord side effect, so an unsafe id fails closed without
+    // leaving partially attached resources behind.
+    let disk_serials: Vec<String> = vm_spec
+        .disks
+        .iter()
+        .map(|disk| chv_hypervisor_api::virtio_blk_serial_for_volume_id(&disk.volume_id))
+        .collect::<Result<_, _>>()?;
+
     let mut disks = Vec::new();
     let mut volume_ids = Vec::new();
     let mut prepared = PreparedVolumes::new();
@@ -1697,7 +1706,7 @@ async fn prepare_vm_resources(
             .unwrap_or_default();
         cache_guard.remember_pre_existing_volumes(vm_id, &pre_existing);
     }
-    for (disk, plan) in vm_spec.disks.iter().zip(open_plans) {
+    for ((disk, plan), serial) in vm_spec.disks.iter().zip(open_plans).zip(disk_serials) {
         let open_op_id = format!("{}-open-volume-{}", operation_id, disk.volume_id);
         let mut open_options = std::collections::HashMap::new();
         if let Some(size_bytes) = disk.size_bytes {
@@ -1921,6 +1930,7 @@ async fn prepare_vm_resources(
             path: PathBuf::from(export_path),
             read_only: disk.read_only,
             id: Some(disk.volume_id.clone()),
+            serial: Some(serial),
             // E07.2d: the cached spec is the authority — a reconcile
             // re-attach must not silently switch a migratable nfs disk
             // back to buffered I/O. #961: the declared nfs image type

@@ -335,6 +335,12 @@ impl MigrationHarness {
                 disk.insert("readonly".to_owned(), true.into());
             }
             disk.insert("id".to_owned(), storage.attachment_id.clone().into());
+            disk.insert(
+                "serial".to_owned(),
+                chv_hypervisor_api::virtio_blk_serial_for_volume_id(storage.storage_ref.as_str())
+                    .expect("safe test volume id")
+                    .into(),
+            );
             disk.insert("image_type".to_owned(), image_type.into());
             if storage.direct.unwrap_or(false) {
                 disk.insert("direct".to_owned(), true.into());
@@ -1185,7 +1191,9 @@ async fn typed_source_resumed_cancellation_consume_failure_keeps_fence_and_retur
 #[tokio::test]
 async fn destination_standby_activation_success_proves_serial_off_standby_and_promotion() {
     let h = MigrationHarness::new().await;
-    let vm_id = h.create_destination_vm("vm-dst").await;
+    let mut definition = migration_definition("vm-dst");
+    definition.storage[0].attachment_id = "attach-dst".to_owned();
+    let vm_id = h.create_destination_vm_with(definition).await;
     *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
     h.controller.activate_migration();
     let destination_entry = h
@@ -1252,6 +1260,21 @@ async fn destination_standby_activation_success_proves_serial_off_standby_and_pr
             .disks
             .iter()
             .all(|disk| disk.image_type.as_deref() == Some("raw")));
+        let expected_serial = chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-0").unwrap();
+        assert_eq!(
+            config.disks[0].serial.as_deref(),
+            Some(expected_serial.as_str()),
+            "destination disk serial must derive from the durable storage_ref"
+        );
+        assert_ne!(
+            config.disks[0].serial.as_deref(),
+            Some(
+                chv_hypervisor_api::virtio_blk_serial_for_volume_id("attach-dst")
+                    .unwrap()
+                    .as_str()
+            ),
+            "destination attachment id must not become the serial"
+        );
     }
     assert!(h.adapter.start_calls.lock().unwrap().is_empty());
     let mut calls = h.migration_calls();
@@ -2619,6 +2642,7 @@ async fn source_applied_disk_spec_is_required_and_must_prove_direct_io() {
     )
     .await;
 
+    let valid_serial = chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-0").unwrap();
     let vm = h.create_running_source("vm-disk-image-mismatch").await;
     h.write_source_disk_config(
         "vm-disk-image-mismatch",
@@ -2626,6 +2650,7 @@ async fn source_applied_disk_spec_is_required_and_must_prove_direct_io() {
             "disks": [{
                 "path": "/mnt/chv-shared/vol-0.img",
                 "id": "vol-0",
+                "serial": valid_serial,
                 "image_type": "Qcow2",
                 "direct": true
             }]
@@ -2647,6 +2672,7 @@ async fn source_applied_disk_spec_is_required_and_must_prove_direct_io() {
             "disks": [{
                 "path": "/mnt/chv-shared/vol-0.img",
                 "id": "vol-0",
+                "serial": valid_serial,
                 "image_type": "Raw",
                 "direct": "true"
             }]
@@ -2670,6 +2696,7 @@ async fn source_applied_disk_spec_is_required_and_must_prove_direct_io() {
             "disks": [{
                 "path": "/mnt/chv-shared/vol-0.img",
                 "id": "vol-0",
+                "serial": valid_serial,
                 "image_type": "Raw"
             }]
         }),
@@ -2683,11 +2710,93 @@ async fn source_applied_disk_spec_is_required_and_must_prove_direct_io() {
     )
     .await;
 
+    // #1251: a pre-serial source config lacks the deterministic serial and
+    // fails closed (cold boot converges vm-config.json before migration).
+    let vm = h.create_running_source("vm-disk-serial-missing").await;
+    h.write_source_disk_config(
+        "vm-disk-serial-missing",
+        &serde_json::json!({
+            "disks": [{
+                "path": "/mnt/chv-shared/vol-0.img",
+                "id": "vol-0",
+                "image_type": "Raw",
+                "direct": true
+            }]
+        }),
+    );
+    let record = assert_source_refused(
+        &h,
+        "m-disk-serial-missing",
+        &vm,
+        RuntimeFailure::MigrationDiskSpecUnresolved,
+        "MIGRATION_DISK_SPEC_UNRESOLVED",
+    )
+    .await;
+    let reason = record.refusal_reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.contains("serial") && reason.contains("deterministic"),
+        "missing-serial refusal must name the serial mismatch detail: {reason}"
+    );
+
+    // A persisted serial for a different durable volume id is refused rather
+    // than silently moving a guest device with a different by-id identity.
+    let vm = h.create_running_source("vm-disk-serial-mismatch").await;
+    h.write_source_disk_config(
+        "vm-disk-serial-mismatch",
+        &serde_json::json!({
+            "disks": [{
+                "path": "/mnt/chv-shared/vol-0.img",
+                "id": "vol-0",
+                "serial": chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-other").unwrap(),
+                "image_type": "Raw",
+                "direct": true
+            }]
+        }),
+    );
+    let record = assert_source_refused(
+        &h,
+        "m-disk-serial-mismatch",
+        &vm,
+        RuntimeFailure::MigrationDiskSpecUnresolved,
+        "MIGRATION_DISK_SPEC_UNRESOLVED",
+    )
+    .await;
+    let reason = record.refusal_reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.contains("serial") && reason.contains("does not match"),
+        "mismatch refusal must name the divergent serial detail: {reason}"
+    );
+
+    // A malformed persisted serial is rejected during strict parsing before
+    // any comparison, still failing closed as unresolved.
+    let vm = h.create_running_source("vm-disk-serial-malformed").await;
+    h.write_source_disk_config(
+        "vm-disk-serial-malformed",
+        &serde_json::json!({
+            "disks": [{
+                "path": "/mnt/chv-shared/vol-0.img",
+                "id": "vol-0",
+                "serial": "bad\nserial",
+                "image_type": "Raw",
+                "direct": true
+            }]
+        }),
+    );
+    assert_source_refused(
+        &h,
+        "m-disk-serial-malformed",
+        &vm,
+        RuntimeFailure::MigrationDiskSpecUnresolved,
+        "MIGRATION_DISK_SPEC_UNRESOLVED",
+    )
+    .await;
+
     // A matching declared disk does not excuse an extra local/buffered disk
     // persisted in the applied create payload.
     let declared_disk = serde_json::json!({
         "path": "/mnt/chv-shared/vol-0.img",
         "id": "vol-0",
+        "serial": valid_serial,
         "image_type": "Raw",
         "direct": true
     });
@@ -2751,7 +2860,7 @@ async fn source_applied_disk_spec_is_required_and_must_prove_direct_io() {
         "vm-disk-seed-bad-shape",
         &serde_json::json!({
             "disks": [
-                declared_disk,
+                declared_disk.clone(),
                 {
                     "path": bad_seed_path,
                     "id": "seed",
@@ -2764,6 +2873,37 @@ async fn source_applied_disk_spec_is_required_and_must_prove_direct_io() {
     assert_source_refused(
         &h,
         "m-disk-seed-bad-shape",
+        &vm,
+        RuntimeFailure::MigrationDiskSpecUnresolved,
+        "MIGRATION_DISK_SPEC_UNRESOLVED",
+    )
+    .await;
+
+    // #1251: a seed-shaped entry carrying a serial is not the runtime seed
+    // ISO (seed entries never receive a serial) and fails closed.
+    let vm = h.create_running_source("vm-disk-seed-with-serial").await;
+    let seeded_path = h
+        .vm_dir("vm-disk-seed-with-serial")
+        .join("seed.iso")
+        .to_string_lossy()
+        .into_owned();
+    h.write_source_disk_config(
+        "vm-disk-seed-with-serial",
+        &serde_json::json!({
+            "disks": [
+                declared_disk,
+                {
+                    "path": seeded_path,
+                    "serial": valid_serial,
+                    "readonly": true,
+                    "image_type": "Raw"
+                }
+            ]
+        }),
+    );
+    assert_source_refused(
+        &h,
+        "m-disk-seed-with-serial",
         &vm,
         RuntimeFailure::MigrationDiskSpecUnresolved,
         "MIGRATION_DISK_SPEC_UNRESOLVED",

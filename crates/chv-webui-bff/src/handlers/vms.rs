@@ -564,13 +564,24 @@ pub async fn get_vm(
 
             let volumes_json: Vec<Value> = attached_volumes
                 .into_iter()
-                .map(|v| {
-                    json!({
+                .map(|v| -> Result<Value, BffError> {
+                    // #1251: derive the virtio-blk serial server-side from the
+                    // authoritative durable volume id; never trust browser
+                    // input or use the ephemeral attachment/device name.
+                    let serial = chv_hypervisor_api::virtio_blk_serial_for_volume_id(&v.volume_id)
+                        .map_err(|error| {
+                            BffError::Internal(format!(
+                                "failed to derive disk serial for volume {}: {error}",
+                                v.volume_id
+                            ))
+                        })?;
+                    Ok(json!({
                         "volume_id": v.volume_id,
                         "name": v.name,
                         "size": v.size,
                         "capacity_bytes": v.capacity_bytes,
                         "device_name": v.device_name,
+                        "serial": serial,
                         "read_only": v.read_only,
                         "health": v.health,
                         "desired_generation": v.desired_generation,
@@ -579,9 +590,9 @@ pub async fn get_vm(
                         "image_type": v.image_type,
                         "owner_id": v.owner_id,
                         "export_ref": v.export_ref,
-                    })
+                    }))
                 })
-                .collect();
+                .collect::<Result<_, _>>()?;
 
             let attached_nics = sqlx::query_as::<_, VmNicRow>(
                 r#"

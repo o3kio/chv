@@ -31,7 +31,11 @@ import {
 import { liveState } from '#lib/stores/live-state.svelte.ts';
 import { operationOutcomes } from '#lib/stores/operation-outcome.svelte.ts';
 import { toast } from '#lib/stores/toast.svelte.ts';
-import { GUEST_FILESYSTEM_GROWTH_NOTE, RESIZE_ACCEPTED_PENDING_NOTE } from '#lib/webui/vm-disks.ts';
+import {
+	DISK_SERIAL_GUEST_NOTE,
+	GUEST_FILESYSTEM_GROWTH_NOTE,
+	RESIZE_ACCEPTED_PENDING_NOTE
+} from '#lib/webui/vm-disks.ts';
 import VmDisksSection from './VmDisksSection.svelte';
 
 const ATTACHED = [
@@ -40,6 +44,7 @@ const ATTACHED = [
 		name: 'root-volume',
 		size: '20 GiB',
 		device_name: 'vda',
+		serial: 'chv0123456789abcde',
 		read_only: false,
 		health: 'healthy'
 	}
@@ -110,6 +115,12 @@ describe('VmDisksSection', () => {
 		).toBe('/volumes/vol-1');
 		expect(within(section).getByTestId('disk-resize-guest-note').textContent).toContain(
 			GUEST_FILESYSTEM_GROWTH_NOTE
+		);
+		const serial = within(section).getByTestId('disk-serial-vol-1');
+		expect(serial.textContent).toContain('chv0123456789abcde');
+		expect(serial.textContent).toContain('/dev/disk/by-id/virtio-chv0123456789abcde');
+		expect(within(section).getByTestId('disk-serial-guest-note').textContent).toContain(
+			DISK_SERIAL_GUEST_NOTE
 		);
 	});
 

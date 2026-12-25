@@ -2422,4 +2422,11 @@ async fn vm_detail_attached_volume_exposes_resize_capability_evidence() {
         Some("u-operator")
     );
     assert_eq!(volume.get("export_ref").and_then(Value::as_str), Some(""));
+    let expected_serial =
+        chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-resize-cap").unwrap();
+    assert_eq!(
+        volume.get("serial").and_then(Value::as_str),
+        Some(expected_serial.as_str()),
+        "attached volume payload must expose the server-derived serial"
+    );
 }

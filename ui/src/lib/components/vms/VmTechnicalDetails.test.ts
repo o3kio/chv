@@ -129,3 +129,31 @@ describe('VmTechnicalDetails recorded failures', () => {
 		expect((window as unknown as { __xss?: number }).__xss).toBeUndefined();
 	});
 });
+
+describe('VmTechnicalDetails volume serial', () => {
+	afterEach(() => cleanup());
+
+	it('shows the read-only disk serial and guest by-id path as plain text', () => {
+		render(VmTechnicalDetails, {
+			props: {
+				vmId: 'vm-047',
+				volumes: [
+					{
+						volume_id: 'vol-1',
+						name: 'data',
+						size: '20 GiB',
+						device_name: 'vda',
+						serial: 'chv0123456789abcde',
+						read_only: false,
+						health: 'healthy'
+					}
+				]
+			}
+		});
+
+		const serial = screen.getByTestId('expert-volume-serial-vol-1');
+		expect(serial.textContent).toContain('chv0123456789abcde');
+		expect(serial.textContent).toContain('/dev/disk/by-id/virtio-chv0123456789abcde');
+		expect(serial.querySelector('input')).toBeNull();
+	});
+});

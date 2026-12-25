@@ -4320,6 +4320,12 @@ fn build_vm_create_payload(
         if let Some(ref id) = disk.id {
             disk_obj.insert("id".into(), serde_json::Value::from(id.clone()));
         }
+        // #1251: stable virtio-blk guest identity derived from the durable
+        // CHV volume id. Emitted only when present so the cloud-init seed ISO
+        // and pre-serial definitions keep their exact shape.
+        if let Some(ref serial) = disk.serial {
+            disk_obj.insert("serial".into(), serde_json::Value::from(serial.clone()));
+        }
         let image_type = boot_disk_image_type(disk);
         disk_obj.insert("image_type".into(), serde_json::Value::from(image_type));
         // E07.2d (ADR-031 §3): O_DIRECT for a migratable nfs disk. Emitted
@@ -5076,6 +5082,14 @@ fn add_disk_body(params: &AddDiskParams) -> String {
     if let Some(ref id) = params.id {
         obj.insert("id".to_string(), serde_json::Value::from(id.clone()));
     }
+    // #1251: the live add-disk emits the same deterministic virtio-blk
+    // serial create-time persistence uses for the same durable volume id.
+    if let Some(ref serial) = params.serial {
+        obj.insert(
+            "serial".to_string(),
+            serde_json::Value::from(serial.clone()),
+        );
+    }
     if let Some(image_type) = params
         .image_type
         .as_deref()
@@ -5214,6 +5228,19 @@ fn verify_persisted_disk(
                 params.id
             ),
         });
+    }
+    if let Some(expected_serial) = params.serial.as_deref() {
+        let persisted_serial = disk.get("serial").and_then(|v| v.as_str());
+        if persisted_serial != Some(expected_serial) {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist disk for the next boot: {} entry serial {:?} does not match {:?}",
+                    config_path.display(),
+                    persisted_serial,
+                    expected_serial
+                ),
+            });
+        }
     }
     let persisted_read_only = disk
         .get("readonly")
@@ -5625,6 +5652,12 @@ where
         } else {
             disk_obj.remove("id");
         }
+        // #1251: a supplied serial updates the persisted guest identity;
+        // legacy callers without one keep any existing/discovered serial
+        // rather than erasing it (mirrors the image_type retention rule).
+        if let Some(ref serial) = params.serial {
+            disk_obj.insert("serial".into(), serde_json::Value::from(serial.clone()));
+        }
         if params.read_only {
             disk_obj.insert("readonly".into(), serde_json::Value::from(true));
         } else {
@@ -5654,6 +5687,9 @@ where
         }
         if let Some(ref id) = params.id {
             disk_obj.insert("id".into(), serde_json::Value::from(id.clone()));
+        }
+        if let Some(ref serial) = params.serial {
+            disk_obj.insert("serial".into(), serde_json::Value::from(serial.clone()));
         }
         if let Some(image_type) = params
             .image_type
@@ -14170,6 +14206,7 @@ mod tests {
     use super::read_migration_http_response;
     use super::tcp_listener_present;
     use super::update_persisted_compute_config;
+    use super::verify_persisted_disk;
     use super::write_cloud_init_userdata;
     use super::BootBannerScanner;
     use super::BootObservation;
@@ -14254,6 +14291,7 @@ done
             path: PathBuf::from("/mnt/chv-shared/vol-live.img"),
             read_only: false,
             id: Some("vol-live".to_string()),
+            serial: None,
             image_type: None,
             direct: true,
         };
@@ -14303,6 +14341,7 @@ done
             path: PathBuf::from("/mnt/chv-shared/vol-live.qcow2"),
             read_only: true,
             id: None,
+            serial: None,
             image_type: Some("RAW".to_string()),
             direct: false,
         };
@@ -14337,6 +14376,7 @@ done
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-agree".to_string()),
+            serial: None,
             image_type: Some("qcow2".to_string()),
             direct: true,
         };
@@ -14373,6 +14413,7 @@ done
                 path: PathBuf::from(persisted_disk["path"].as_str().unwrap()),
                 read_only: persisted_disk["readonly"].as_bool().unwrap_or(false),
                 id: persisted_disk["id"].as_str().map(str::to_string),
+                serial: None,
                 image_type: persisted_disk["image_type"].as_str().map(str::to_string),
                 direct: persisted_disk["direct"].as_bool().unwrap_or(false),
             }],
@@ -14426,6 +14467,7 @@ done
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-pre-fix".to_string()),
+            serial: None,
             image_type: None,
             direct: false,
         };
@@ -14455,6 +14497,113 @@ done
         assert_eq!(persisted["disks"][0]["image_type"], "Qcow2");
     }
 
+    /// #1251: live add-disk emits the same serial create emits for the same
+    /// durable volume id, persists it for respawn, and verification rejects a
+    /// divergent persisted serial.
+    #[test]
+    fn hot_added_disk_serial_matches_create_and_is_persisted_for_respawn() {
+        use chv_hypervisor_api::AddDiskParams;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-serial-hot");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config = vm_config_file(&vm_dir);
+        let volume_id = "vol-serial-hot";
+        let serial = chv_hypervisor_api::virtio_blk_serial_for_volume_id(volume_id).unwrap();
+        let path = format!("/mnt/chv-shared/{volume_id}.img");
+        let params = AddDiskParams {
+            path: PathBuf::from(&path),
+            read_only: false,
+            id: Some(volume_id.to_string()),
+            serial: Some(serial.clone()),
+            image_type: Some("raw".to_string()),
+            direct: true,
+        };
+
+        let live: serde_json::Value = serde_json::from_str(&add_disk_body(&params)).unwrap();
+        assert_eq!(live["id"], volume_id);
+        assert_eq!(live["serial"], serial);
+
+        // The create payload for the same durable volume id emits the exact
+        // same serial (create and hot-add agree).
+        let create_payload = build_vm_create_payload(
+            &VmConfig {
+                vm_id: "vm-serial-hot".to_string(),
+                cpus: 1,
+                memory_bytes: 512 * 1024 * 1024,
+                kernel_path: PathBuf::from("/tmp/kernel"),
+                firmware_path: None,
+                disks: vec![VmDiskConfig {
+                    path: PathBuf::from(&path),
+                    read_only: false,
+                    id: Some(volume_id.to_string()),
+                    serial: Some(serial.clone()),
+                    image_type: Some("raw".to_string()),
+                    direct: true,
+                }],
+                nics: vec![],
+                api_socket_path: vm_dir.join("vm.sock"),
+                cloud_init_userdata: None,
+                hypervisor_overrides: None,
+                vsock: None,
+            },
+            None,
+            &vm_dir,
+        );
+        assert_eq!(create_payload["disks"][0]["serial"], live["serial"]);
+
+        std::fs::write(&config, r#"{"cpus":1,"disks":[]}"#).unwrap();
+        persist_hot_added_disk(&vm_dir, &params).unwrap();
+        let persisted_body = std::fs::read_to_string(&config).unwrap();
+        let persisted: serde_json::Value = serde_json::from_str(&persisted_body).unwrap();
+        assert_eq!(persisted["disks"][0]["serial"], serial);
+        assert_eq!(
+            persisted["disks"][0]["serial"], live["serial"],
+            "respawn must replay the same serial the live device was given"
+        );
+        verify_persisted_disk(&persisted, &config, &params).expect("matching serial verifies");
+
+        // A divergent persisted serial is refused rather than silently
+        // accepted as a successful next-boot convergence.
+        let mismatched = AddDiskParams {
+            serial: Some(chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-other").unwrap()),
+            ..params.clone()
+        };
+        let error = verify_persisted_disk(&persisted, &config, &mismatched)
+            .expect_err("persisted serial mismatch must fail closed");
+        assert!(
+            matches!(&error, ChvError::Internal { reason } if reason.contains("serial")),
+            "mismatch must name the serial field: {error:?}"
+        );
+
+        // An existing pre-serial entry converges in place to the declared
+        // serial without duplicating the disk.
+        std::fs::write(
+            &config,
+            serde_json::json!({
+                "cpus": 1,
+                "disks": [{"id": volume_id, "path": path, "image_type": "Raw", "direct": true}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        persist_hot_added_disk(&vm_dir, &params).unwrap();
+        let upgraded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(upgraded["disks"].as_array().unwrap().len(), 1);
+        assert_eq!(upgraded["disks"][0]["serial"], serial);
+
+        // A legacy caller without a declared serial preserves any persisted
+        // serial rather than erasing it.
+        let legacy = AddDiskParams {
+            serial: None,
+            ..params.clone()
+        };
+        persist_hot_added_disk(&vm_dir, &legacy).unwrap();
+        let preserved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(preserved["disks"][0]["serial"], serial);
+    }
+
     #[test]
     fn direct_attach_decision_table_is_fail_closed() {
         use chv_hypervisor_api::AddDiskParams;
@@ -14470,6 +14619,7 @@ done
             path: PathBuf::from("/mnt/chv-shared/vol-live.img"),
             read_only: false,
             id: Some("vol-live".to_string()),
+            serial: None,
             image_type: None,
             direct,
         };
@@ -14517,6 +14667,7 @@ done
             path: PathBuf::from("/mnt/chv-shared/vol-live.img"),
             read_only: false,
             id: Some("vol-live".to_string()),
+            serial: None,
             image_type: image_type.map(str::to_string),
             direct: false,
         };
@@ -14570,6 +14721,7 @@ done
             path: PathBuf::from("/mnt/chv-shared/vol-live.img"),
             read_only: false,
             id: Some("vol-live".to_string()),
+            serial: None,
             image_type: None,
             direct: false,
         };
@@ -14620,6 +14772,7 @@ done
             path: PathBuf::from("/mnt/chv-shared/vol-live.img"),
             read_only: false,
             id: Some("vol-live".to_string()),
+            serial: None,
             image_type: None,
             direct: true,
         };
@@ -14668,6 +14821,7 @@ done
         // device.
         let idless = AddDiskParams {
             id: None,
+            serial: None,
             path: PathBuf::from("/mnt/chv-shared/vol-new.img"),
             ..params.clone()
         };
@@ -14704,6 +14858,7 @@ done
             path: PathBuf::from("/mnt/chv-shared/vol-live.img"),
             read_only: false,
             id: Some("vol-live".to_string()),
+            serial: None,
             image_type: None,
             direct: true,
         };
@@ -14897,6 +15052,7 @@ done
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-post-rename".to_string()),
+            serial: None,
             image_type: None,
             direct: true,
         }
@@ -15942,6 +16098,7 @@ done
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-buffered".to_string()),
+            serial: None,
             image_type: None,
             direct: true,
         };
@@ -16020,6 +16177,7 @@ done
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-direct".to_string()),
+            serial: None,
             image_type: None,
             direct: true,
         };
@@ -16079,6 +16237,7 @@ done
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-type-mismatch".to_string()),
+            serial: None,
             image_type: Some("qcow2".to_string()),
             direct: false,
         };
@@ -16157,6 +16316,7 @@ done
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-type-match".to_string()),
+            serial: None,
             image_type: Some("qcow2".to_string()),
             direct: false,
         };
@@ -16214,6 +16374,7 @@ done
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-type-unknown".to_string()),
+            serial: None,
             image_type: Some("qcow2".to_string()),
             direct: false,
         };
@@ -16273,6 +16434,7 @@ done
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-type-wildcard".to_string()),
+            serial: None,
             image_type: None,
             direct: false,
         };
@@ -16307,6 +16469,7 @@ done
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-unknown".to_string()),
+            serial: None,
             image_type: None,
             direct: true,
         };
@@ -16373,6 +16536,7 @@ done
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-lost-buffered".to_string()),
+            serial: None,
             image_type: None,
             direct: true,
         };
@@ -16443,6 +16607,7 @@ done
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-lost-direct".to_string()),
+            serial: None,
             image_type: None,
             direct: true,
         };
@@ -16485,6 +16650,7 @@ done
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-wire".to_string()),
+            serial: None,
             image_type: None,
             direct: true,
         };
@@ -16541,6 +16707,7 @@ done
             path: PathBuf::from(new_path),
             read_only: false,
             id: None,
+            serial: None,
             image_type: None,
             direct: true,
         };
@@ -16593,6 +16760,7 @@ done
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-dropped".to_string()),
+            serial: None,
             image_type: None,
             direct: true,
         };
@@ -16628,6 +16796,7 @@ done
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-lost-unknown".to_string()),
+            serial: None,
             image_type: None,
             direct: true,
         };
@@ -16665,6 +16834,7 @@ done
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-lost-absent".to_string()),
+            serial: None,
             image_type: None,
             direct: true,
         };
@@ -16702,6 +16872,7 @@ done
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-unpersistable".to_string()),
+            serial: None,
             image_type: None,
             direct: true,
         };
@@ -17064,6 +17235,7 @@ done
             path: PathBuf::from("/mnt/chv-shared/vol-hot.img"),
             read_only: true,
             id: Some("vol-hot".to_string()),
+            serial: None,
             image_type: Some("raw".to_string()),
             direct: true,
         };
@@ -17122,6 +17294,7 @@ done
             path: PathBuf::from(path),
             read_only: true,
             id: Some("vol-upsert".to_string()),
+            serial: None,
             image_type: None,
             direct: true,
         };
@@ -17173,6 +17346,7 @@ done
             path: PathBuf::from("/mnt/chv-shared/vol-hot.img"),
             read_only: false,
             id: Some("vol-hot".to_string()),
+            serial: None,
             image_type: None,
             direct: false,
         };
@@ -25086,6 +25260,7 @@ done
                 path: disk,
                 read_only: false,
                 id: None,
+                serial: None,
                 image_type: None,
                 direct: false,
             }],
@@ -25130,6 +25305,7 @@ done
                 path: disk,
                 read_only: false,
                 id: None,
+                serial: None,
                 image_type: None,
                 direct: false,
             }],
@@ -25240,6 +25416,7 @@ done
                 path: PathBuf::from("/mnt/chv-shared/vol-direct.img"),
                 read_only: false,
                 id: Some("5b0f3c7a-1d2e-4f6a-8b9c-0d1e2f3a4b5c".to_string()),
+                serial: None,
                 image_type: None,
                 direct: true,
             }],
@@ -25332,6 +25509,7 @@ done
             path: PathBuf::from(path),
             read_only: false,
             id: None,
+            serial: None,
             image_type: image_type.map(str::to_string),
             direct: false,
         };
@@ -25358,6 +25536,79 @@ done
         assert_eq!(
             payload["disks"][1]["image_type"], "Raw",
             "a declared raw type must override the .qcow2 extension"
+        );
+    }
+
+    /// #1251: the create payload emits the deterministic serial for a data
+    /// disk only; the generated seed ISO keeps its exact pre-serial shape.
+    #[test]
+    fn vm_create_payload_emits_data_disk_serial_but_not_seed_iso() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-serial");
+        let seed_path = vm_dir.join("seed.iso");
+        let serial = chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-serial")
+            .expect("safe volume id");
+        let cfg = VmConfig {
+            vm_id: "vm-serial".to_string(),
+            cpus: 2,
+            memory_bytes: 512 * 1024 * 1024,
+            kernel_path: PathBuf::from("/tmp/kernel"),
+            firmware_path: None,
+            disks: vec![VmDiskConfig {
+                path: PathBuf::from("/mnt/chv-shared/vol-serial.img"),
+                read_only: false,
+                id: Some("vol-serial".to_string()),
+                serial: Some(serial.clone()),
+                image_type: None,
+                direct: true,
+            }],
+            nics: vec![],
+            api_socket_path: vm_dir.join("vm.sock"),
+            cloud_init_userdata: None,
+            hypervisor_overrides: None,
+            vsock: None,
+        };
+        let payload = build_vm_create_payload(&cfg, Some(&seed_path), &vm_dir);
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "cpus": { "boot_vcpus": 2, "max_vcpus": 2 },
+                "memory": { "size": 512 * 1024 * 1024 },
+                "payload": { "kernel": "/tmp/kernel" },
+                "disks": [
+                    {
+                        "path": "/mnt/chv-shared/vol-serial.img",
+                        "id": "vol-serial",
+                        "serial": serial,
+                        "image_type": "Raw",
+                        "direct": true,
+                    },
+                    {
+                        "path": seed_path.to_string_lossy(),
+                        "readonly": true,
+                        "image_type": "Raw",
+                    }
+                ],
+                "net": [],
+                "serial": {
+                    "mode": "Socket",
+                    "socket": vm_dir.join("serial.sock").to_string_lossy(),
+                },
+                "console": { "mode": "Off" },
+            }),
+            "data disks carry the derived serial; the seed ISO must not"
+        );
+
+        let mut legacy = cfg;
+        legacy.disks[0].serial = None;
+        let legacy_payload = build_vm_create_payload(&legacy, Some(&seed_path), &vm_dir);
+        assert!(
+            legacy_payload["disks"][0].get("serial").is_none(),
+            "a pre-serial definition must keep its exact payload shape: {legacy_payload}"
+        );
+        assert!(
+            legacy_payload["disks"][1].get("serial").is_none(),
+            "the seed ISO must never acquire a serial: {legacy_payload}"
         );
     }
 
@@ -28630,14 +28881,16 @@ done
     }
 
     /// E07.2d: `respawn_vmm` replays `vm-config.json` verbatim as the
-    /// `vm.create` body, so a migratable disk's `direct` flag must survive
-    /// the persist/read cycle intact — a respawn must never silently
-    /// switch the disk back to buffered I/O.
+    /// `vm.create` body, so a migratable disk's `direct` flag and derived
+    /// virtio-blk serial must survive the persist/read cycle intact — a
+    /// respawn must never silently switch the disk back to buffered I/O or a
+    /// different guest identity.
     #[tokio::test]
     async fn persisted_vm_config_replays_direct_verbatim() {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let vm_dir = dir.path().join("vms/vm-respawn");
         tokio::fs::create_dir_all(&vm_dir).await.unwrap();
+        let serial = chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-respawn").unwrap();
         let cfg = VmConfig {
             vm_id: "vm-respawn".to_string(),
             cpus: 1,
@@ -28647,7 +28900,8 @@ done
             disks: vec![VmDiskConfig {
                 path: PathBuf::from("/mnt/chv-shared/vol-respawn.img"),
                 read_only: false,
-                id: None,
+                id: Some("vol-respawn".to_string()),
+                serial: Some(serial.clone()),
                 image_type: None,
                 direct: true,
             }],
@@ -28678,6 +28932,11 @@ done
             "the respawned vm.create must keep O_DIRECT on the disk"
         );
         assert_eq!(parsed["disks"][0]["image_type"], "Raw");
+        assert_eq!(
+            parsed["disks"][0]["serial"],
+            serde_json::json!(serial),
+            "the respawned vm.create must replay the persisted virtio-blk serial"
+        );
     }
 
     /// Shared fixture for the G5 relay-lifecycle tests: an adapter with a

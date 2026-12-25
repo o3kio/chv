@@ -859,6 +859,7 @@ mod tests {
             path,
             read_only: false,
             id: None,
+            serial: None,
             image_type: image_type.map(str::to_string),
             direct: false,
         }

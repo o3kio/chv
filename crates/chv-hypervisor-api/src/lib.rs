@@ -315,11 +315,80 @@ pub fn allocate_vsock_cid(cursor_path: &Path) -> std::io::Result<u32> {
     outcome
 }
 
+/// Maximum virtio-blk serial length accepted by Cloud Hypervisor v53
+/// (`virtio_blk.h` `VIRTIO_BLK_ID_BYTES`).
+pub const VIRTIO_BLK_SERIAL_MAX_BYTES: usize = 20;
+
+/// Fixed prefix of a CHV-derived virtio-blk serial.
+pub const VIRTIO_BLK_SERIAL_PREFIX: &str = "chv";
+
+/// Derive the deterministic, stable virtio-blk guest serial for a durable CHV
+/// volume id.
+///
+/// Scheme: `chv` followed by the first 17 lowercase hex characters of
+/// `SHA-256("chv-virtio-blk-serial-v1:" + volume_id)`. The result is exactly
+/// [`VIRTIO_BLK_SERIAL_MAX_BYTES`] ASCII bytes and strongly collision-resistant
+/// (68 bits of SHA-256, with a recognizable CHV prefix). Linux exposes the
+/// guest link as `/dev/disk/by-id/virtio-<serial>`.
+///
+/// The durable CHV volume id is validated with the canonical safe-id contract;
+/// empty, path-like, non-ASCII, control-byte, or otherwise unsafe ids are
+/// refused rather than ambiguously truncated. Callers must pass the durable
+/// volume id (`DiskSpec.volume_id` in legacy or
+/// `StorageAttachmentRef.storage_ref` in Core-managed mode), never an ephemeral
+/// attachment handle.
+pub fn virtio_blk_serial_for_volume_id(volume_id: &str) -> Result<String, ChvError> {
+    if !chv_common::is_safe_id(volume_id) {
+        return Err(ChvError::InvalidArgument {
+            field: "volume_id".to_string(),
+            reason: format!(
+                "virtio-blk serial requires a non-empty safe CHV volume id \
+                 (ASCII letters, digits, '.', '_', '-', at most 128 characters); got {volume_id:?}"
+            ),
+        });
+    }
+    let digest = chv_common::sha256_hex(&format!("chv-virtio-blk-serial-v1:{volume_id}"));
+    let hash_chars = VIRTIO_BLK_SERIAL_MAX_BYTES - VIRTIO_BLK_SERIAL_PREFIX.len();
+    let serial = format!("{VIRTIO_BLK_SERIAL_PREFIX}{}", &digest[..hash_chars]);
+    Ok(serial)
+}
+
+/// Validate a persisted or snapshot disk `serial` against the Cloud Hypervisor
+/// v53 contract: 1..=20 printable ASCII bytes with no control bytes.
+///
+/// The derived CHV serial is always 20 ASCII bytes; this validator also
+/// accepts shorter legacy/hand-authored ASCII serials already present in
+/// persisted configs and snapshots. It rejects empty, oversized, non-ASCII,
+/// and control-byte serials fail-closed.
+pub fn validate_virtio_blk_serial(serial: &str) -> Result<(), String> {
+    if serial.is_empty() {
+        return Err("must not be empty".to_string());
+    }
+    if serial.len() > VIRTIO_BLK_SERIAL_MAX_BYTES {
+        return Err(format!(
+            "must not exceed {VIRTIO_BLK_SERIAL_MAX_BYTES} bytes"
+        ));
+    }
+    if !serial
+        .bytes()
+        .all(|byte| byte.is_ascii() && !byte.is_ascii_control())
+    {
+        return Err(
+            "must contain only printable ASCII bytes without control characters".to_string(),
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct VmDiskConfig {
     pub path: PathBuf,
     pub read_only: bool,
     pub id: Option<String>,
+    /// Deterministic virtio-blk guest serial derived from the durable CHV
+    /// volume id (`None` for disks outside the data-disk scheme, such as the
+    /// cloud-init seed ISO and legacy synthetic test disks).
+    pub serial: Option<String>,
     /// Declared disk image format (`raw`/`qcow2`), when known. `Some` wins
     /// over path-extension inference in the `vm.create` payload; `None`
     /// keeps the historical extension inference. Recovered from a persisted
@@ -360,6 +429,11 @@ pub struct AddDiskParams {
     pub path: PathBuf,
     pub read_only: bool,
     pub id: Option<String>,
+    /// Deterministic virtio-blk guest serial derived from the durable CHV
+    /// volume id; persisted with the hot-added disk so respawn/restore keeps
+    /// the same guest identity. `None` preserves legacy callers that do not
+    /// supply a serial.
+    pub serial: Option<String>,
     /// Declared disk image format (`raw`/`qcow2`) carried from the storage
     /// attachment, when known. `Some` is emitted as Cloud Hypervisor's
     /// `image_type`; `None` omits the key so Cloud Hypervisor autodetects
@@ -942,5 +1016,92 @@ mod vsock_tests {
         values.sort_unstable();
         let expected: Vec<u32> = (VSOCK_CID_FLOOR..VSOCK_CID_FLOOR + 16).collect();
         assert_eq!(values, expected);
+    }
+}
+
+#[cfg(test)]
+mod virtio_blk_serial_tests {
+    use super::{
+        validate_virtio_blk_serial, virtio_blk_serial_for_volume_id, VIRTIO_BLK_SERIAL_MAX_BYTES,
+    };
+
+    #[test]
+    fn serial_is_deterministic_ascii_and_bounded() {
+        let volume_id = "vol-0195f2f0-4f44-7b4f-9d3a-0f7f3f0a7b11";
+        let first = virtio_blk_serial_for_volume_id(volume_id).unwrap();
+        let second = virtio_blk_serial_for_volume_id(volume_id).unwrap();
+        assert_eq!(first, second, "same durable volume id must map identically");
+        assert_eq!(first.len(), VIRTIO_BLK_SERIAL_MAX_BYTES);
+        assert!(first.is_ascii(), "serial must be ASCII: {first:?}");
+        assert!(first.starts_with("chv"), "serial must carry the CHV prefix");
+        let hash = first.strip_prefix("chv").expect("CHV prefix");
+        assert_eq!(hash.len(), VIRTIO_BLK_SERIAL_MAX_BYTES - 3);
+        assert!(hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+        assert_eq!(validate_virtio_blk_serial(&first), Ok(()));
+        assert_eq!(
+            virtio_blk_serial_for_volume_id("vol-1").unwrap(),
+            "chv8974333b8a0fb497d",
+            "scheme is pinned: chv + first 17 lowercase hex of SHA-256(prefix + volume_id)"
+        );
+    }
+
+    #[test]
+    fn distinct_volume_ids_get_distinct_serials() {
+        let ids = [
+            "vol-1",
+            "vol-2",
+            "vol-1-copy",
+            "vol-10",
+            "0195f2f0-4f44-7b4f-9d3a-0f7f3f0a7b11",
+            "0195f2f0-4f44-7b4f-9d3a-0f7f3f0a7b12",
+            "a-very-long-volume-id-with-many-distinct-segments-0001",
+            "a-very-long-volume-id-with-many-distinct-segments-0002",
+        ];
+        let mut serials = std::collections::BTreeSet::new();
+        for id in ids {
+            let serial = virtio_blk_serial_for_volume_id(id).unwrap();
+            assert!(serials.insert(serial), "serial collision for {id}");
+        }
+        assert_eq!(serials.len(), ids.len());
+    }
+
+    #[test]
+    fn unsafe_or_empty_volume_ids_are_refused() {
+        for bad in [
+            "",
+            " ",
+            "vol 1",
+            "vol/1",
+            "vol\\1",
+            "vol:1",
+            "..",
+            "vol\n1",
+            "vol\u{7f}1",
+            "vol-é",
+            "vol\0-1",
+        ] {
+            let error =
+                virtio_blk_serial_for_volume_id(bad).expect_err("unsafe volume id must be refused");
+            assert!(
+                error.to_string().contains("volume_id"),
+                "refusal should name the field: {error}"
+            );
+        }
+        let too_long = "a".repeat(129);
+        assert!(virtio_blk_serial_for_volume_id(&too_long).is_err());
+    }
+
+    #[test]
+    fn persisted_serial_validation_enforces_ascii_length_and_controls() {
+        assert_eq!(validate_virtio_blk_serial("chv0123456789abcde"), Ok(()));
+        assert_eq!(validate_virtio_blk_serial("disk-serial"), Ok(()));
+        assert!(validate_virtio_blk_serial("").is_err());
+        assert!(validate_virtio_blk_serial("123456789012345678901").is_err());
+        assert!(validate_virtio_blk_serial("disk\0serial").is_err());
+        assert!(validate_virtio_blk_serial("disk\nserial").is_err());
+        assert!(validate_virtio_blk_serial("disk\u{7f}serial").is_err());
+        assert!(validate_virtio_blk_serial("disk-é").is_err());
     }
 }

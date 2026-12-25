@@ -15,6 +15,7 @@ describe('VmSummaryAttachments', () => {
 						name: 'root-volume',
 						size: '20 GiB',
 						device_name: 'vda',
+						serial: 'chv0123456789abcde',
 						read_only: false,
 						health: 'healthy'
 					}
@@ -40,6 +41,9 @@ describe('VmSummaryAttachments', () => {
 			'/networks/net-1'
 		);
 		expect(screen.getByText('DHCP')).toBeTruthy();
+		const serial = screen.getByTestId('volume-serial-vol-1');
+		expect(serial.textContent).toContain('chv0123456789abcde');
+		expect(serial.textContent).toContain('/dev/disk/by-id/virtio-chv0123456789abcde');
 	});
 
 	it('shows honest missing-data labels instead of fabricating attachment values', () => {

@@ -832,6 +832,7 @@ async fn g4b_real_vm_alerting_and_signed_notifications() {
             path: root_disk,
             read_only: false,
             id: None,
+            serial: None,
             image_type: None,
             direct: false,
         }],

@@ -250,6 +250,8 @@ export type AttachedVolume = {
 	size: string;
 	capacity_bytes?: number;
 	device_name: string;
+	/** Deterministic virtio-blk guest serial derived server-side from volume_id (#1251). */
+	serial?: string;
 	read_only: boolean;
 	health: string;
 	desired_generation?: number;
