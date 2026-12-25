@@ -19,13 +19,20 @@
 //!   [`PlacementRepository`] predicate and selects deterministically by
 //!   `(cpu_ratio, memory_ratio, node_id)`, matching `least-allocated`.
 //! * Both source and destination must be live, active members (`membership_state
-//!   == "active"`, not removed), `TenantReady` in desired and observed state,
-//!   not scheduling-paused, derive `healthy`, report a heartbeat no older than
-//!   15 s and inventory no older than 45 s **against
+//!   == "active"`, not removed), derive `healthy`, report a heartbeat no older
+//!   than 15 s and inventory no older than 45 s **against
 //!   [`RehomePreflightInput::now_ms`]**, and report explicit `core-managed`
 //!   authority mode. Unknown, missing, legacy, or mixed authority modes refuse
 //!   with `MIGRATION_AUTHORITY_MODE_MISMATCH`; there is no silent legacy
 //!   fallback.
+//! * A **destination** must be `TenantReady` in desired and observed state,
+//!   scheduling-enabled, and schedulable under the canonical cluster helper.
+//!   A **source** is expressly allowed to be `Draining` (or still
+//!   `TenantReady`) in desired and observed state, because `DrainNode` writes
+//!   the `Draining` intent before re-home preflight/admission runs; it must
+//!   still be healthy, fresh, active, and not in `Maintenance`. Source
+//!   scheduling-paused does not block evacuation, while destination
+//!   scheduling-paused/cordoned/draining/maintenance always refuses.
 //! * Re-home-specific freshness and timestamps use
 //!   [`RehomePreflightInput::now_ms`]. The reused legacy shared preflight,
 //!   its NFS resolution helpers, and the existing placement predicate still
@@ -710,20 +717,49 @@ fn evaluate_node_gate(
             ),
         ));
     }
-    if facts.scheduling_paused != 0 {
-        return Err(PreflightRefusal::new(
-            code,
-            format!("{label} node {} has scheduling paused", facts.node_id),
-        ));
-    }
-    if facts.desired_state != "TenantReady" || facts.observed_state != "TenantReady" {
-        return Err(PreflightRefusal::new(
-            code,
-            format!(
-                "{label} node {} is not TenantReady (desired={}, observed={})",
-                facts.node_id, facts.desired_state, facts.observed_state
-            ),
-        ));
+    match role {
+        NodeRole::Source => {
+            // DrainNode writes `Draining` as desired state before preflight
+            // and leaves the observed state at TenantReady until the agent
+            // reports the transition (or Draining afterwards). Both are valid
+            // source lifecycle states for a bounded re-home; Maintenance is
+            // not, and health/freshness/membership are still mandatory.
+            let source_state_allowed = |state: &str| {
+                matches!(
+                    state.to_ascii_lowercase().as_str(),
+                    "tenantready" | "draining"
+                )
+            };
+            if !source_state_allowed(&facts.desired_state)
+                || !source_state_allowed(&facts.observed_state)
+            {
+                return Err(PreflightRefusal::new(
+                    code,
+                    format!(
+                        "{label} node {} is not a live evacuation source \
+                         (desired={}, observed={}; only TenantReady or Draining are allowed)",
+                        facts.node_id, facts.desired_state, facts.observed_state
+                    ),
+                ));
+            }
+        }
+        NodeRole::Destination => {
+            if facts.scheduling_paused != 0 {
+                return Err(PreflightRefusal::new(
+                    code,
+                    format!("{label} node {} has scheduling paused", facts.node_id),
+                ));
+            }
+            if facts.desired_state != "TenantReady" || facts.observed_state != "TenantReady" {
+                return Err(PreflightRefusal::new(
+                    code,
+                    format!(
+                        "{label} node {} is not TenantReady (desired={}, observed={})",
+                        facts.node_id, facts.desired_state, facts.observed_state
+                    ),
+                ));
+            }
+        }
     }
     let health = derive_node_health(
         true,
@@ -732,8 +768,17 @@ fn evaluate_node_gate(
         Some(heartbeat_age_seconds),
         Some(inventory_age_seconds),
     );
-    if health != HEALTH_HEALTHY
-        || !node_is_schedulable(
+    if health != HEALTH_HEALTHY {
+        return Err(PreflightRefusal::new(
+            code,
+            format!(
+                "{label} node {} is not healthy (derived health {health}, health_status={:?})",
+                facts.node_id, facts.health_status
+            ),
+        ));
+    }
+    if matches!(role, NodeRole::Destination)
+        && !node_is_schedulable(
             &facts.observed_state,
             Some(&facts.desired_state),
             health,

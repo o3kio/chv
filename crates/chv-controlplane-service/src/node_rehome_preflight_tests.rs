@@ -468,7 +468,11 @@ async fn source_unhealthy_or_unreachable_refuses() {
             "MIGRATION_SOURCE_UNREACHABLE",
         ),
         (
-            "UPDATE node_desired_state SET desired_state = 'Draining' WHERE node_id = 'node-a'",
+            "UPDATE node_desired_state SET desired_state = 'Maintenance' WHERE node_id = 'node-a'",
+            "MIGRATION_SOURCE_UNREACHABLE",
+        ),
+        (
+            "UPDATE node_observed_state SET observed_state = 'Maintenance' WHERE node_id = 'node-a'",
             "MIGRATION_SOURCE_UNREACHABLE",
         ),
         (
@@ -505,6 +509,71 @@ async fn source_unhealthy_or_unreachable_refuses() {
                 .expect("preflight returns a decision");
         assert_refused(&decision, expected_code, now_ms);
     }
+}
+
+#[tokio::test]
+async fn draining_source_is_eligible_while_destination_draining_refuses() {
+    // `DrainNode` writes desired=Draining before preflight runs, while the
+    // observed state can still be TenantReady (or Draining after the agent
+    // acknowledges). Both source lifecycle combinations are valid.
+    let (pool, now_ms) = seed_fixture().await;
+    sqlx::query(
+        "UPDATE node_desired_state SET desired_state = 'Draining' WHERE node_id = 'node-a'",
+    )
+    .execute(&pool)
+    .await
+    .expect("set source desired Draining");
+    let decision = evaluate_rehome_preflight(
+        &pool,
+        Some(cidr()),
+        &input("node-a", Some("node-b"), now_ms),
+    )
+    .await
+    .expect("preflight returns a decision");
+    assert_eligible(&decision, "node-b", now_ms);
+
+    sqlx::query(
+        "UPDATE node_observed_state SET observed_state = 'Draining' WHERE node_id = 'node-a'",
+    )
+    .execute(&pool)
+    .await
+    .expect("set source observed Draining");
+    let decision = evaluate_rehome_preflight(
+        &pool,
+        Some(cidr()),
+        &input("node-a", Some("node-b"), now_ms),
+    )
+    .await
+    .expect("preflight returns a decision");
+    assert_eligible(&decision, "node-b", now_ms);
+
+    // Paused scheduling on the source blocks placement but not evacuation.
+    let (pool, now_ms) = seed_fixture().await;
+    sqlx::query("UPDATE node_desired_state SET scheduling_paused = 1 WHERE node_id = 'node-a'")
+        .execute(&pool)
+        .await
+        .expect("pause source scheduling");
+    let decision = evaluate_rehome_preflight(
+        &pool,
+        Some(cidr()),
+        &input("node-a", Some("node-b"), now_ms),
+    )
+    .await
+    .expect("preflight returns a decision");
+    assert_eligible(&decision, "node-b", now_ms);
+
+    // Destination draining remains refused without fallback.
+    let (pool, now_ms) = seed_fixture().await;
+    sqlx::query(
+        "UPDATE node_desired_state SET desired_state = 'Draining' WHERE node_id = 'node-b'",
+    )
+    .execute(&pool)
+    .await
+    .expect("set destination Draining");
+    let decision = evaluate_rehome_preflight(&pool, Some(cidr()), &input("node-a", None, now_ms))
+        .await
+        .expect("preflight returns a decision");
+    assert_refused(&decision, "MIGRATION_DEST_UNREACHABLE", now_ms);
 }
 
 #[tokio::test]

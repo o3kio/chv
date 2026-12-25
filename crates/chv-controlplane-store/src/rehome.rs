@@ -855,17 +855,17 @@ impl NodeRehomeRepository {
 
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
         let plan = require_plan_on(&mut tx, &plan_id).await?;
-        if let Some(existing) = fetch_entry_on(&mut tx, &plan_id, &vm_id).await? {
-            return Ok(NodeRehomeEntryCreateOutcome {
-                entry: existing,
-                reused: true,
-            });
-        }
         if plan.state_enum()?.is_terminal() {
             return Err(StoreError::Conflict {
                 entity: "node_rehome_plan",
                 id: plan_id,
                 reason: format!("cannot add an entry to terminal plan state {}", plan.state),
+            });
+        }
+        if let Some(existing) = fetch_entry_on(&mut tx, &plan_id, &vm_id).await? {
+            return Ok(NodeRehomeEntryCreateOutcome {
+                entry: existing,
+                reused: true,
             });
         }
         ensure_vm_on_node_on(&mut tx, &vm_id, &plan.node_id).await?;
@@ -3289,6 +3289,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(started_c.state, "Preflighting");
+    }
+
+    #[tokio::test]
+    async fn add_entry_replay_refuses_terminal_plan_even_for_existing_entry() {
+        let db = TestDb::new().await;
+        let repo = NodeRehomeRepository::new(db.pool.clone());
+        create_plan_with_vms(&repo, &db.pool, "plan-terminal", &["vm-a"]).await;
+        let cancelled = repo
+            .cancel_plan(
+                &CancelNodeRehomePlanInput {
+                    plan_id: "plan-terminal".to_string(),
+                    expected_state: NodeRehomePlanState::Active,
+                    expected_generation: 1,
+                    reason: "operator cancelled drain".to_string(),
+                    actor: Some("operator".to_string()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancelled.state, "Cancelled");
+
+        let replay = repo
+            .add_entry(
+                &AddNodeRehomePlanEntryInput {
+                    plan_id: "plan-terminal".to_string(),
+                    vm_id: "vm-a".to_string(),
+                    requested_by: Some("op-user".to_string()),
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(replay, StoreError::Conflict { .. }),
+            "existing entry replay must not bypass terminal-plan refusal: {replay:?}"
+        );
+
+        seed_vm(&db.pool, "vm-new", SRC).await;
+        let new_entry = repo
+            .add_entry(
+                &AddNodeRehomePlanEntryInput {
+                    plan_id: "plan-terminal".to_string(),
+                    vm_id: "vm-new".to_string(),
+                    requested_by: Some("op-user".to_string()),
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(new_entry, StoreError::Conflict { .. }));
     }
 
     #[tokio::test]
