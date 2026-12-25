@@ -4672,6 +4672,7 @@ mod tests {
             entry.update_vm_effect,
             Some(cellhv_core_types::UpdateVmEffect::MetadataOnly)
         );
+        assert_eq!(entry.update_vm_platform_assigned, Some(true));
 
         // Keeping the exact assigned identity remains a valid metadata-only
         // update.
@@ -4685,6 +4686,14 @@ mod tests {
                 assigned.resource_version.get(),
             ))
             .unwrap();
+        let same_entry = service
+            .operation(&OperationId::new("update-platform-same").unwrap())
+            .unwrap();
+        assert_eq!(
+            same_entry.update_vm_effect,
+            Some(cellhv_core_types::UpdateVmEffect::MetadataOnly)
+        );
+        assert_eq!(same_entry.update_vm_platform_assigned, Some(false));
         let current = service.vm(&VmId::new("a").unwrap()).unwrap();
         assert_eq!(
             current.platform,
@@ -4770,6 +4779,7 @@ mod tests {
             entry.update_vm_effect,
             Some(cellhv_core_types::UpdateVmEffect::MetadataOnly)
         );
+        assert_eq!(entry.update_vm_platform_assigned, Some(false));
         assert!(entry.request.get("effect").is_none());
         assert!(entry.request["command"]["update_vm"]
             .get("effect")
@@ -4868,13 +4878,14 @@ mod tests {
                 3,
             ))
             .unwrap();
+        let combined_entry = service
+            .operation(&OperationId::new("update-combined").unwrap())
+            .unwrap();
         assert_eq!(
-            service
-                .operation(&OperationId::new("update-combined").unwrap())
-                .unwrap()
-                .update_vm_effect,
+            combined_entry.update_vm_effect,
             Some(cellhv_core_types::UpdateVmEffect::ComputeChanged)
         );
+        assert_eq!(combined_entry.update_vm_platform_assigned, Some(false));
 
         // A complete no-op (compute and metadata both unchanged) is also
         // metadata-only: runtime convergence must not touch the VMM/adapter.
@@ -4912,13 +4923,14 @@ mod tests {
                 5,
             ))
             .unwrap();
+        let compute_entry = service
+            .operation(&OperationId::new("update-compute").unwrap())
+            .unwrap();
         assert_eq!(
-            service
-                .operation(&OperationId::new("update-compute").unwrap())
-                .unwrap()
-                .update_vm_effect,
+            compute_entry.update_vm_effect,
             Some(cellhv_core_types::UpdateVmEffect::ComputeChanged)
         );
+        assert_eq!(compute_entry.update_vm_platform_assigned, Some(false));
     }
 
     #[test]

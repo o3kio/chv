@@ -23,6 +23,10 @@ pub struct VmInfo {
     /// Configured memory hotplug capacity in bytes, when present.
     #[serde(default)]
     pub memory_hotplug_size: u64,
+    /// Live `config.platform` object reported by `vm.info`, when the VMM
+    /// advertises one. `None` when absent or null.
+    #[serde(default)]
+    pub platform: Option<serde_json::Value>,
 }
 
 /// Result of a compute-only VM definition update at the adapter seam.
@@ -613,16 +617,26 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
         operation_id: Option<&str>,
     ) -> Result<(), ChvError>;
 
-    /// Apply a compute-only desired-definition update (vCPUs and memory).
+    /// Apply a desired-definition compute update (vCPUs and memory),
+    /// optionally atomically converging the persisted next-boot platform
+    /// identity in the same replacement.
     ///
     /// This is the Core `UpdateVm` seam: adapters that implement it own the
     /// per-VM lifecycle lock across inspection, persisted next-boot config
-    /// convergence, and any VMM side effect. A running VM whose observed
-    /// compute already matches the target converges without a VMM call; a
-    /// running VM that needs a live change must be refused before any side
-    /// effect unless the adapter genuinely supports and preflights it. A
-    /// non-running VM persists the target config atomically for the next
-    /// boot/respawn.
+    /// convergence, and any VMM side effect. When `platform` is `Some`, the
+    /// adapter validates the identity against `vm_id` before any side effect
+    /// and atomically merges the canonical platform object with the target
+    /// compute into the persisted next-boot `vm-config.json` (preserving
+    /// unrelated fields such as `platform.kvm_hyperv`). When `platform` is
+    /// `None`, existing persisted platform configuration is preserved and
+    /// never dropped.
+    ///
+    /// A running VM whose observed compute already matches the target
+    /// converges persisted configuration (including a requested platform
+    /// assignment) without a live VMM side effect; a running VM that needs a
+    /// live change must be refused before any side effect unless the adapter
+    /// genuinely supports and preflights it. A non-running VM persists the
+    /// target config atomically for the next boot/respawn.
     ///
     /// The default is a typed refusal so adapters that have not implemented
     /// compute updates fail closed rather than silently reporting success.
@@ -631,6 +645,7 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
         _vm_id: &str,
         _cpus: u32,
         _memory_bytes: u64,
+        _platform: Option<&chv_common::platform::PlatformIdentity>,
         _operation_id: Option<&str>,
     ) -> Result<ComputeUpdateOutcome, ChvError> {
         Err(ChvError::Unimplemented {

@@ -1350,6 +1350,11 @@ pub struct MockCloudHypervisorAdapter {
     /// VM ids passed to `vm_info`, in call order. Lets metadata-only update
     /// tests prove the runtime never probes the VMM.
     pub vm_info_calls: Arc<Mutex<Vec<String>>>,
+    /// Overrides the live `platform` object returned by `vm_info`. When
+    /// `None`, `vm_info` derives the canonical platform JSON from the stored
+    /// `VmConfig.platform_identity` (if any). Tests use this to model a live
+    /// VMM whose SMBIOS identity drifted from persisted/authoritative state.
+    pub vm_info_platform_override: Arc<Mutex<Option<serde_json::Value>>>,
     /// A typed one-shot `update_vm_compute` failure. Consumed on use; lets a
     /// test inject a post-side-effect ambiguous outcome or a deterministic
     /// refusal while keeping its stable public failure class.
@@ -1476,6 +1481,12 @@ impl MockCloudHypervisorAdapter {
     /// Arm a one-shot typed `vm_info` failure.
     pub fn fail_next_vm_info_with(&self, error: ChvError) {
         *self.next_vm_info_error.lock().unwrap() = Some(error);
+    }
+
+    /// Override the live `platform` object reported by `vm_info`. Passing
+    /// `None` restores derivation from the stored config identity.
+    pub fn set_vm_info_platform(&self, platform: impl Into<Option<serde_json::Value>>) {
+        *self.vm_info_platform_override.lock().unwrap() = platform.into();
     }
 
     /// Arm a one-shot typed `pause_vm` failure.
@@ -1897,8 +1908,17 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         vm_id: &str,
         cpus: u32,
         memory_bytes: u64,
+        platform: Option<&chv_common::platform::PlatformIdentity>,
         _operation_id: Option<&str>,
     ) -> Result<ComputeUpdateOutcome, ChvError> {
+        if let Some(identity) = platform {
+            identity
+                .validate_with_vm_id(vm_id)
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "platform_identity".to_string(),
+                    reason,
+                })?;
+        }
         self.update_calls
             .lock()
             .unwrap()
@@ -1921,6 +1941,9 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         match state.as_str() {
             "Running" | "Paused" | "BreakPoint" => {
                 if config.cpus == cpus && config.memory_bytes == memory_bytes {
+                    if let Some(identity) = platform {
+                        config.platform_identity = Some(identity.clone());
+                    }
                     Ok(ComputeUpdateOutcome::AlreadyConverged)
                 } else {
                     Err(ChvError::Unimplemented {
@@ -1933,6 +1956,9 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             "Stopped" | "Created" | "Shutdown" => {
                 config.cpus = cpus;
                 config.memory_bytes = memory_bytes;
+                if let Some(identity) = platform {
+                    config.platform_identity = Some(identity.clone());
+                }
                 Ok(ComputeUpdateOutcome::PersistedForNextBoot)
             }
             other => Err(ChvError::Internal {
@@ -2241,6 +2267,32 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             .get(vm_id)
             .cloned()
             .unwrap_or_else(|| "Running".to_string());
+        let platform = self
+            .vm_info_platform_override
+            .lock()
+            .unwrap()
+            .clone()
+            .or_else(|| {
+                config.platform_identity.as_ref().map(|identity| {
+                    let mut platform = serde_json::Map::new();
+                    platform.insert(
+                        "system_uuid".to_string(),
+                        serde_json::Value::String(identity.uuid.clone()),
+                    );
+                    platform.insert(
+                        "system_serial_number".to_string(),
+                        serde_json::Value::String(vm_id.to_string()),
+                    );
+                    if !identity.oem_strings.is_empty() {
+                        platform.insert(
+                            "oem_strings".to_string(),
+                            serde_json::json!(identity.oem_strings),
+                        );
+                    }
+                    serde_json::Value::Object(platform)
+                })
+            })
+            .filter(|platform| !platform.is_null());
         Ok(VmInfo {
             state,
             cpus: config.cpus,
@@ -2248,6 +2300,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             max_cpus: config.cpus,
             memory_hotplug_method: None,
             memory_hotplug_size: 0,
+            platform,
         })
     }
 

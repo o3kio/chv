@@ -5718,21 +5718,30 @@ fn rewrite_persisted_compute_payload(
 }
 
 /// Atomically converge `vm-config.json` (the payload replayed by the next
-/// VMM respawn/start) to the target compute and verify the readback.
+/// VMM respawn/start) to the target compute and, when `platform` is `Some`,
+/// atomically merge the canonical platform identity into the same replacement.
 ///
-/// A no-op when the persisted payload already carries exactly the target
-/// compute pair. A pre-rename failure is a definitive terminal error (the old
-/// payload is intact). A post-rename durability failure or readback mismatch
-/// is `OutcomeUnknown` because the rename may already have altered the file;
+/// A no-op only when the persisted payload already carries exactly the target
+/// compute pair AND either no platform was requested or the persisted platform
+/// already matches the requested canonical identity. When `platform` is `None`
+/// any existing persisted platform configuration is preserved unchanged. A
+/// pre-rename failure is a definitive terminal error (the old payload is
+/// intact). A post-rename durability failure or readback mismatch is
+/// `OutcomeUnknown` because the rename may already have altered the file;
 /// callers must not report success.
 fn update_persisted_compute_config(
     vm_dir: &Path,
     cpus: u32,
     memory_bytes: u64,
+    platform: Option<&chv_common::platform::PlatformIdentity>,
 ) -> Result<(), ChvError> {
-    update_persisted_compute_config_with_writer(vm_dir, cpus, memory_bytes, |path, payload| {
-        write_vm_config_atomically(path, payload)
-    })
+    update_persisted_compute_config_with_writer(
+        vm_dir,
+        cpus,
+        memory_bytes,
+        platform,
+        write_vm_config_atomically,
+    )
 }
 
 /// Writer-injectable form of [`update_persisted_compute_config`] for tests
@@ -5742,11 +5751,31 @@ fn update_persisted_compute_config_with_writer<W>(
     vm_dir: &Path,
     cpus: u32,
     memory_bytes: u64,
+    platform: Option<&chv_common::platform::PlatformIdentity>,
     mut write_config: W,
 ) -> Result<(), ChvError>
 where
     W: FnMut(&Path, &str) -> Result<(), AtomicWriteError>,
 {
+    let platform_vm_id = match platform {
+        Some(identity) => {
+            let vm_id = vm_dir
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .ok_or_else(|| ChvError::InvalidArgument {
+                    field: "platform_identity".to_string(),
+                    reason: "cannot determine vm id from persisted config directory".to_string(),
+                })?;
+            identity
+                .validate_with_vm_id(vm_id)
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "platform_identity".to_string(),
+                    reason,
+                })?;
+            Some(vm_id)
+        }
+        None => None,
+    };
     let path = vm_config_file(vm_dir);
     let body = std::fs::read_to_string(&path).map_err(|error| ChvError::Internal {
         reason: format!(
@@ -5767,15 +5796,27 @@ where
             path.display()
         ),
     })?;
-    if existing == (cpus, memory_bytes) {
+    let compute_matches = existing == (cpus, memory_bytes);
+    let platform_matches = match (platform, platform_vm_id) {
+        (Some(identity), Some(vm_id)) => {
+            persisted_platform_matches_identity(&payload, vm_id, identity)?
+        }
+        _ => true,
+    };
+    if compute_matches && platform_matches {
         return Ok(());
     }
-    rewrite_persisted_compute_payload(&mut payload, cpus, memory_bytes)?;
+    if !compute_matches {
+        rewrite_persisted_compute_payload(&mut payload, cpus, memory_bytes)?;
+    }
+    if let (Some(identity), Some(vm_id)) = (platform, platform_vm_id) {
+        rewrite_persisted_platform_payload(&mut payload, vm_id, identity)?;
+    }
     let serialized = serde_json::to_string(&payload).map_err(|error| ChvError::Internal {
         reason: format!("cannot serialize updated vm-config payload: {error}"),
     })?;
     // Pre-write verification: never replace a good payload with one whose
-    // compute fields did not serialize as intended.
+    // compute or requested platform fields did not serialize as intended.
     let intended: serde_json::Value =
         serde_json::from_str(&serialized).map_err(|error| ChvError::Internal {
             reason: format!("updated vm-config payload does not reparse: {error}"),
@@ -5787,6 +5828,16 @@ where
                 path.display()
             ),
         });
+    }
+    if let (Some(identity), Some(vm_id)) = (platform, platform_vm_id) {
+        if !persisted_platform_matches_identity(&intended, vm_id, identity)? {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "updated vm-config payload for {} does not carry the target platform identity",
+                    path.display()
+                ),
+            });
+        }
     }
     match write_config(&path, &serialized) {
         Ok(()) => {}
@@ -5831,6 +5882,17 @@ where
                 path.display()
             ),
         });
+    }
+    if let (Some(identity), Some(vm_id)) = (platform, platform_vm_id) {
+        if !persisted_platform_matches_identity(&readback_payload, vm_id, identity)? {
+            return Err(ChvError::OutcomeUnknown {
+                operation: "vm.update-compute".to_string(),
+                reason: format!(
+                    "updated vm-config {} readback did not converge to the target platform identity",
+                    path.display()
+                ),
+            });
+        }
     }
     Ok(())
 }
@@ -12146,7 +12208,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // Persist and verify convergence before the live mutation. A pre-rename
         // failure is definitive and no live request is sent; a post-rename
         // failure already carries OutcomeUnknown and also stops before sending.
-        update_persisted_compute_config(vm_dir, target_cpus, target_memory)?;
+        update_persisted_compute_config(vm_dir, target_cpus, target_memory, None)?;
 
         let mut obj = serde_json::Map::new();
         if let Some(c) = cpus {
@@ -12201,12 +12263,14 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         vm_id: &str,
         cpus: u32,
         memory_bytes: u64,
+        platform: Option<&chv_common::platform::PlatformIdentity>,
         operation_id: Option<&str>,
     ) -> Result<ComputeUpdateOutcome, ChvError> {
         self.update_vm_compute_with_persist(
             vm_id,
             cpus,
             memory_bytes,
+            platform,
             operation_id,
             update_persisted_compute_config,
         )
@@ -12270,6 +12334,10 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             .pointer("/config/memory/hotplug_size")
             .and_then(|m| m.as_u64())
             .unwrap_or(0);
+        let platform = response_json
+            .pointer("/config/platform")
+            .cloned()
+            .filter(|platform| !platform.is_null());
 
         Ok(VmInfo {
             state,
@@ -12278,6 +12346,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             max_cpus,
             memory_hotplug_method,
             memory_hotplug_size,
+            platform,
         })
     }
 
@@ -12497,6 +12566,46 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 .vm_info(vm_id)
                 .await
                 .map_err(crate::adapter::SnapshotVmFailure::Inspect)?;
+            // Refuse to snapshot when the running VMM's live SMBIOS platform
+            // identity drifts from the persisted authorized vm-config. A
+            // snapshot would freeze a guest whose live identity no longer
+            // matches the definition that Core believes is running; the only
+            // safe convergence is a cold boot/respawn. This check runs while
+            // the lifecycle lock is held and strictly before pause/snapshot.
+            let tracked_socket = {
+                let vms = self.vms.read().await;
+                vms.get(vm_id).map(|proc| proc.api_socket.clone())
+            };
+            let vm_dir = match tracked_socket {
+                Some(socket) => socket.parent().map(Path::to_path_buf),
+                None => self
+                    .vms_root
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+                    .map(|root| vm_runtime_dir(&root, vm_id)),
+            };
+            let platform_guard = match vm_dir {
+                None => Err("cannot resolve persisted vm runtime directory".to_string()),
+                Some(vm_dir) => {
+                    restore_marker::read_vm_config_json(&vm_dir).and_then(|persisted| {
+                        restore_marker::validate_live_platform_matches_persisted(
+                            info.platform.as_ref(),
+                            &persisted,
+                        )
+                    })
+                }
+            };
+            if let Err(reason) = platform_guard {
+                return Err(crate::adapter::SnapshotVmFailure::Inspect(
+                    ChvError::Conflict {
+                        resource: "vm snapshot platform identity".to_string(),
+                        id: format!(
+                            "vm {vm_id}: {reason}; cold boot or respawn is required before snapshot"
+                        ),
+                    },
+                ));
+            }
             let was_running = info.state.eq_ignore_ascii_case("running");
             if was_running {
                 self.pause_vm_locked(vm_id, Some(operation_id))
@@ -13789,13 +13898,29 @@ impl ProcessCloudHypervisorAdapter {
         vm_id: &str,
         cpus: u32,
         memory_bytes: u64,
+        platform: Option<&chv_common::platform::PlatformIdentity>,
         operation_id: Option<&str>,
         persist: F,
     ) -> Result<ComputeUpdateOutcome, ChvError>
     where
-        F: Fn(&Path, u32, u64) -> Result<(), ChvError> + Send + Sync,
+        F: Fn(
+                &Path,
+                u32,
+                u64,
+                Option<&chv_common::platform::PlatformIdentity>,
+            ) -> Result<(), ChvError>
+            + Send
+            + Sync,
     {
         let mut __guard = VmOpGuard::new("update");
+        if let Some(identity) = platform {
+            identity
+                .validate_with_vm_id(vm_id)
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "platform_identity".to_string(),
+                    reason,
+                })?;
+        }
         // Hold the per-VM lifecycle lock across inspection, persisted-config
         // convergence, and any VMM teardown so a concurrent start/stop/delete
         // cannot interleave with the update's observations.
@@ -13862,7 +13987,7 @@ impl ProcessCloudHypervisorAdapter {
                         matches!(state_key.as_str(), "running" | "paused" | "breakpoint");
                     if running_like {
                         if observed_cpus == cpus && observed_memory == memory_bytes {
-                            persist(&vm_dir, cpus, memory_bytes)?;
+                            persist(&vm_dir, cpus, memory_bytes, platform)?;
                             __guard.succeeded = true;
                             return Ok(ComputeUpdateOutcome::AlreadyConverged);
                         }
@@ -13890,7 +14015,7 @@ impl ProcessCloudHypervisorAdapter {
                         // start respawns from the updated payload. The teardown
                         // guard owns the lifecycle lock and cancellation cleanup
                         // until console rotation and relay teardown complete.
-                        persist(&vm_dir, cpus, memory_bytes)?;
+                        persist(&vm_dir, cpus, memory_bytes, platform)?;
                         let removed = self.vms.write().await.remove(vm_id);
                         let mut lifecycle = Some(lifecycle);
                         let mut teardown = match removed {
@@ -13992,7 +14117,7 @@ impl ProcessCloudHypervisorAdapter {
                             // teardown guard keeps the lifecycle lock across
                             // every cleanup await and owns detached cleanup if
                             // this future is cancelled mid-cleanup.
-                            persist(&vm_dir, cpus, memory_bytes)?;
+                            persist(&vm_dir, cpus, memory_bytes, platform)?;
                             let removed = self.vms.write().await.remove(vm_id);
                             if let Some(proc) = &removed {
                                 proc.console_fanout.clear_scrollback();
@@ -14095,7 +14220,7 @@ impl ProcessCloudHypervisorAdapter {
                 });
             }
         }
-        persist(&vm_dir, cpus, memory_bytes)?;
+        persist(&vm_dir, cpus, memory_bytes, platform)?;
         __guard.succeeded = true;
         info!(
             vm_id = %vm_id,
@@ -16526,6 +16651,17 @@ done
         (adapter, mock, console_peer, vm_dir)
     }
 
+    fn write_snapshot_vm_config(vm_dir: &Path, platform: Option<serde_json::Value>) {
+        let mut config = serde_json::json!({
+            "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
+            "memory": {"size": 1024},
+        });
+        if let Some(platform) = platform {
+            config["platform"] = platform;
+        }
+        std::fs::write(vm_config_file(vm_dir), config.to_string()).unwrap();
+    }
+
     /// A Core runtime backed by the real process adapter and the fake CH wire
     /// server, for end-to-end detach-as-absence tests.
     struct DetachHarness {
@@ -16595,6 +16731,7 @@ done
             request_metadata: None,
             recovery_assessment: None,
             update_vm_effect: None,
+            update_vm_platform_assigned: None,
         }
     }
 
@@ -16619,6 +16756,7 @@ done
             request_metadata: None,
             recovery_assessment: None,
             update_vm_effect: None,
+            update_vm_platform_assigned: None,
         }
     }
 
@@ -27728,7 +27866,7 @@ done
         let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
         adapter.adopt_running_vms(runtime_root).await.unwrap();
         let outcome = adapter
-            .update_vm_compute(vm_id, 4, 4096, Some("op-update-stopped"))
+            .update_vm_compute(vm_id, 4, 4096, None, Some("op-update-stopped"))
             .await
             .expect("stopped update must persist");
         assert_eq!(outcome, ComputeUpdateOutcome::PersistedForNextBoot);
@@ -27790,7 +27928,7 @@ done
             let config_path = vm_config_file(&vm_dir);
             std::fs::write(&config_path, &body).unwrap();
             let error = adapter
-                .update_vm_compute(vm_id, 4, 4096, None)
+                .update_vm_compute(vm_id, 4, 4096, None, None)
                 .await
                 .expect_err("unverifiable config must fail closed");
             assert!(
@@ -27808,7 +27946,7 @@ done
         // No runtime root / no persisted VM is NotFound.
         let untracked = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
         let error = untracked
-            .update_vm_compute("vm-missing", 4, 4096, None)
+            .update_vm_compute("vm-missing", 4, 4096, None, None)
             .await
             .expect_err("no vms root must be NotFound");
         assert!(matches!(error, ChvError::NotFound { .. }), "got {error:?}");
@@ -27830,7 +27968,7 @@ done
         mock.set_vm_info_compute(1, 8, 1024, Some("VirtioMem"), 1024 * 1024 * 1024);
 
         let error = adapter
-            .update_vm_compute(vm_id, 4, 4096, Some("op-update-running"))
+            .update_vm_compute(vm_id, 4, 4096, None, Some("op-update-running"))
             .await
             .expect_err("running live change must be refused");
         assert!(
@@ -27870,7 +28008,7 @@ done
         mock.set_vm_info_compute(4, 4, 4096, None, 0);
 
         let outcome = adapter
-            .update_vm_compute(vm_id, 4, 4096, Some("op-update-converged"))
+            .update_vm_compute(vm_id, 4, 4096, None, Some("op-update-converged"))
             .await
             .expect("already-converged running update must succeed");
         assert_eq!(outcome, ComputeUpdateOutcome::AlreadyConverged);
@@ -27913,7 +28051,7 @@ done
         adapter.note_boot_liveness_pending(vm_id, Some(123), 5);
 
         let outcome = adapter
-            .update_vm_compute(vm_id, 4, 4096, Some("op-update-created"))
+            .update_vm_compute(vm_id, 4, 4096, None, Some("op-update-created"))
             .await
             .expect("created non-running update must converge config");
         assert_eq!(outcome, ComputeUpdateOutcome::PersistedForNextBoot);
@@ -27988,8 +28126,9 @@ done
                     &vm_id,
                     4,
                     4096,
+                    None,
                     Some("op-update-pre-rename"),
-                    |_vm_dir, _cpus, _memory| {
+                    |_vm_dir, _cpus, _memory, _platform| {
                         Err(ChvError::Internal {
                             reason: "injected pre-rename persistence failure".to_string(),
                         })
@@ -28042,9 +28181,10 @@ done
                     &vm_id,
                     4,
                     4096,
+                    None,
                     Some("op-update-post-rename"),
-                    |vm_dir: &Path, cpus: u32, memory: u64| -> Result<(), ChvError> {
-                        update_persisted_compute_config(vm_dir, cpus, memory)?;
+                    |vm_dir: &Path, cpus: u32, memory: u64, platform| -> Result<(), ChvError> {
+                        update_persisted_compute_config(vm_dir, cpus, memory, platform)?;
                         Err(ChvError::OutcomeUnknown {
                             operation: "vm.config".to_string(),
                             reason: "injected post-rename durability failure".to_string(),
@@ -28127,7 +28267,7 @@ done
         );
 
         let error = adapter
-            .update_vm_compute(vm_id, 4, 4096, Some("op-update-created-restore"))
+            .update_vm_compute(vm_id, 4, 4096, None, Some("op-update-created-restore"))
             .await
             .expect_err("refused teardown kill must fail the update");
         assert!(
@@ -28250,7 +28390,7 @@ done
         adapter.note_boot_liveness_pending(vm_id, Some(42), 7);
 
         let outcome = adapter
-            .update_vm_compute(vm_id, 4, 4096, Some("op-update-exited"))
+            .update_vm_compute(vm_id, 4, 4096, None, Some("op-update-exited"))
             .await
             .expect("proven-exited update must converge and clean up");
         assert_eq!(outcome, ComputeUpdateOutcome::PersistedForNextBoot);
@@ -28309,7 +28449,7 @@ done
             let adapter = adapter.clone();
             async move {
                 adapter
-                    .update_vm_compute(vm_id, 4, 4096, Some("op-update-lock"))
+                    .update_vm_compute(vm_id, 4, 4096, None, Some("op-update-lock"))
                     .await
             }
         });
@@ -28328,6 +28468,445 @@ done
             "got {error:?}"
         );
         assert_eq!(mock.vm_info_requests(), 1);
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// A stopped/untracked VM atomically merges the target compute and the
+    /// requested platform identity in one persisted replacement, preserving
+    /// unrelated fields and existing `platform.kvm_hyperv`; a later
+    /// compute-only update (`platform=None`) preserves the platform unchanged.
+    #[tokio::test]
+    async fn update_vm_compute_stopped_merges_platform_atomically_preserving_unrelated_fields() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime_root = dir.path();
+        let vm_id = "vm-update-compute-platform-stopped";
+        let vm_dir = runtime_root.join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+        let mut original = compute_update_payload(2, 2048);
+        original["platform"] = serde_json::json!({
+            "kvm_hyperv": true,
+            "num_pci_segments": 3,
+        });
+        std::fs::write(&config_path, original.to_string()).unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        adapter.adopt_running_vms(runtime_root).await.unwrap();
+        let identity = platform_identity_fixture(vm_id);
+
+        let outcome = adapter
+            .update_vm_compute(
+                vm_id,
+                4,
+                4096,
+                Some(&identity),
+                Some("op-compute-platform-stopped"),
+            )
+            .await
+            .expect("stopped compute + platform update must persist atomically");
+        assert_eq!(outcome, ComputeUpdateOutcome::PersistedForNextBoot);
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted.pointer("/cpus/boot_vcpus").unwrap(),
+            &serde_json::json!(4)
+        );
+        assert_eq!(
+            persisted.pointer("/cpus/max_vcpus").unwrap(),
+            &serde_json::json!(4)
+        );
+        assert_eq!(
+            persisted.pointer("/memory/size").unwrap(),
+            &serde_json::json!(4096)
+        );
+        assert_eq!(
+            persisted["platform"],
+            serde_json::json!({
+                "kvm_hyperv": true,
+                "num_pci_segments": 3,
+                "system_uuid": identity.uuid,
+                "system_serial_number": vm_id,
+                "oem_strings": identity.oem_strings,
+            })
+        );
+        assert_eq!(persisted["payload"], original["payload"]);
+        assert_eq!(persisted["net"], original["net"]);
+        assert_eq!(persisted["cloud_init"], original["cloud_init"]);
+        assert_eq!(persisted["vsock"], original["vsock"]);
+        assert_eq!(persisted["serial"], original["serial"]);
+        assert_eq!(persisted["console"], original["console"]);
+        let names: Vec<String> = std::fs::read_dir(&vm_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["vm-config.json".to_string()], "no temp debris");
+
+        // A compute-only update carries platform=None and must preserve the
+        // existing persisted platform byte-for-value.
+        adapter
+            .update_vm_compute(vm_id, 6, 8192, None, Some("op-compute-only-stopped"))
+            .await
+            .expect("stopped compute-only update must preserve platform");
+        let after_compute_only: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            after_compute_only.pointer("/cpus/boot_vcpus").unwrap(),
+            &serde_json::json!(6)
+        );
+        assert_eq!(
+            after_compute_only.pointer("/memory/size").unwrap(),
+            &serde_json::json!(8192)
+        );
+        assert_eq!(after_compute_only["platform"], persisted["platform"]);
+    }
+
+    /// A running VM already at the target compute converges a platform
+    /// assignment by rewriting only the persisted next-boot config: the live
+    /// VMM sees only `vm.info` and is never paused/torn down/resized.
+    #[tokio::test]
+    async fn update_vm_compute_running_converged_with_platform_persists_platform_only() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-update-compute-platform-converged";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 4).await;
+        let config_path = vm_config_file(&vm_dir);
+        let mut original = compute_update_payload(4, 4096);
+        original["platform"] = serde_json::json!({ "kvm_hyperv": true });
+        std::fs::write(&config_path, original.to_string()).unwrap();
+        mock.set_vm_info_state("Running");
+        mock.set_vm_info_compute(4, 4, 4096, None, 0);
+        let identity = platform_identity_fixture(vm_id);
+
+        let outcome = adapter
+            .update_vm_compute(
+                vm_id,
+                4,
+                4096,
+                Some(&identity),
+                Some("op-compute-platform-converged"),
+            )
+            .await
+            .expect("running converged compute + platform assignment must succeed");
+        assert_eq!(outcome, ComputeUpdateOutcome::AlreadyConverged);
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted.pointer("/cpus/boot_vcpus").unwrap(),
+            &serde_json::json!(4)
+        );
+        assert_eq!(
+            persisted.pointer("/memory/size").unwrap(),
+            &serde_json::json!(4096)
+        );
+        assert_eq!(
+            persisted["platform"],
+            serde_json::json!({
+                "kvm_hyperv": true,
+                "system_uuid": identity.uuid,
+                "system_serial_number": vm_id,
+                "oem_strings": identity.oem_strings,
+            })
+        );
+        let requests = mock.requests();
+        assert_eq!(
+            requests.len(),
+            1,
+            "running converged assignment must issue only vm.info: {requests:?}"
+        );
+        assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+        assert_eq!(mock.request_count("PUT /api/v1/vmm.shutdown"), 0);
+        assert_eq!(mock.request_count("PUT /api/v1/vm.pause"), 0);
+        assert_eq!(mock.request_count("PUT /api/v1/vm.resize"), 0);
+        assert!(
+            adapter.vms.read().await.contains_key(vm_id),
+            "live VMM entry must remain"
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// A running VM needing a live compute change refuses before any write or
+    /// VMM side effect even when a platform assignment is requested; after the
+    /// VM is stopped the retry converges both compute and platform.
+    #[tokio::test]
+    async fn update_vm_compute_running_changed_with_platform_refuses_before_write_then_retries() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-update-compute-platform-running";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        let config_path = vm_config_file(&vm_dir);
+        let original = compute_update_payload(1, 1024);
+        std::fs::write(&config_path, original.to_string()).unwrap();
+        mock.set_vm_info_state("Running");
+        mock.set_vm_info_compute(1, 8, 1024, Some("VirtioMem"), 1024 * 1024 * 1024);
+        let identity = platform_identity_fixture(vm_id);
+
+        let error = adapter
+            .update_vm_compute(
+                vm_id,
+                4,
+                4096,
+                Some(&identity),
+                Some("op-compute-platform-running-refused"),
+            )
+            .await
+            .expect_err("running live compute change must be refused");
+        assert!(
+            matches!(error, ChvError::Unimplemented { .. }),
+            "expected typed Unimplemented, got {error:?}"
+        );
+        let refused_config = std::fs::read_to_string(&config_path).unwrap();
+        assert_eq!(
+            refused_config,
+            original.to_string(),
+            "running-changed refusal must happen before compute/platform write"
+        );
+        let refused_json: serde_json::Value = serde_json::from_str(&refused_config).unwrap();
+        assert!(
+            refused_json.get("platform").is_none(),
+            "refused assignment must not write any platform section"
+        );
+        let requests = mock.requests();
+        assert_eq!(
+            requests.len(),
+            1,
+            "no side effect after refusal: {requests:?}"
+        );
+        assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+        assert!(adapter.vms.read().await.contains_key(vm_id));
+
+        // Simulate stop + untracked runtime entry, then retry: both compute
+        // and platform converge through the untracked stopped path.
+        teardown_watchdog_vm(&adapter, vm_id).await;
+        adapter.adopt_running_vms(dir.path()).await.unwrap();
+        let outcome = adapter
+            .update_vm_compute(
+                vm_id,
+                4,
+                4096,
+                Some(&identity),
+                Some("op-compute-platform-running-retry"),
+            )
+            .await
+            .expect("retry after stop must converge compute and platform");
+        assert_eq!(outcome, ComputeUpdateOutcome::PersistedForNextBoot);
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted.pointer("/cpus/boot_vcpus").unwrap(),
+            &serde_json::json!(4)
+        );
+        assert_eq!(
+            persisted.pointer("/memory/size").unwrap(),
+            &serde_json::json!(4096)
+        );
+        assert_eq!(
+            persisted["platform"],
+            serde_json::json!({
+                "system_uuid": identity.uuid,
+                "system_serial_number": vm_id,
+                "oem_strings": identity.oem_strings,
+            })
+        );
+        assert!(!adapter.vms.read().await.contains_key(vm_id));
+    }
+
+    /// Created/Shutdown tracked VMMs persist both compute and platform before
+    /// teardown, and a proven-exited stale runtime entry also converges both
+    /// while cleaning stale state.
+    #[tokio::test]
+    async fn update_vm_compute_created_shutdown_and_exited_converge_compute_and_platform() {
+        for state in ["Created", "Shutdown"] {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let vm_id = format!("vm-update-compute-platform-{}", state.to_ascii_lowercase());
+            let (adapter, mock, _console_peer, vm_dir) =
+                hotplug_test_adapter(dir.path(), &vm_id, vec![], 8).await;
+            let config_path = vm_config_file(&vm_dir);
+            std::fs::write(&config_path, compute_update_payload(1, 1024).to_string()).unwrap();
+            mock.set_vm_info_state(state);
+            mock.set_vm_info_compute(1, 1, 1024, None, 0);
+            let identity = platform_identity_fixture(&vm_id);
+            let outcome = adapter
+                .update_vm_compute(
+                    &vm_id,
+                    4,
+                    4096,
+                    Some(&identity),
+                    Some("op-compute-platform-teardown"),
+                )
+                .await
+                .expect("non-running tracked update must converge compute and platform");
+            assert_eq!(outcome, ComputeUpdateOutcome::PersistedForNextBoot);
+            let persisted: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+            assert_eq!(
+                persisted.pointer("/cpus/boot_vcpus").unwrap(),
+                &serde_json::json!(4)
+            );
+            assert_eq!(
+                persisted.pointer("/memory/size").unwrap(),
+                &serde_json::json!(4096)
+            );
+            assert_eq!(
+                persisted["platform"],
+                serde_json::json!({
+                    "system_uuid": identity.uuid,
+                    "system_serial_number": vm_id,
+                    "oem_strings": identity.oem_strings,
+                })
+            );
+            assert!(!adapter.vms.read().await.contains_key(&vm_id));
+        }
+
+        // Proven-exited tracked VMM (unreachable API socket) converges both
+        // fields and removes the stale entry.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-update-compute-platform-exited";
+        let vm_dir = dir.path().join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+        std::fs::write(&config_path, compute_update_payload(1, 1024).to_string()).unwrap();
+        let mut child = tokio::process::Command::new("true").spawn().unwrap();
+        let _ = child.wait().await;
+        let (fanout, _) = ConsoleFanout::new(Vec::new());
+        let console_io: OwnedFd = nix::unistd::pipe()
+            .map(|(r, d)| {
+                drop(d);
+                r
+            })
+            .expect("pipe");
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        adapter.vms.write().await.insert(
+            vm_id.to_string(),
+            VmProcess {
+                api_socket: vm_dir.join("vm.sock"),
+                child: VmmChild::Owned(child),
+                console_io,
+                serial_transport: SerialTransport::Pty,
+                console_fanout: fanout,
+                broadcaster: BroadcasterLifecycle::exited(),
+                cpu_ticks: chv_monitoring_core::CounterState::new(),
+                last_cpu_at: None,
+                boot_watermark: AtomicU64::new(0),
+            },
+        );
+        let identity = platform_identity_fixture(vm_id);
+        let outcome = adapter
+            .update_vm_compute(
+                vm_id,
+                4,
+                4096,
+                Some(&identity),
+                Some("op-compute-platform-exited"),
+            )
+            .await
+            .expect("proven-exited update must converge compute and platform");
+        assert_eq!(outcome, ComputeUpdateOutcome::PersistedForNextBoot);
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted.pointer("/cpus/boot_vcpus").unwrap(),
+            &serde_json::json!(4)
+        );
+        assert_eq!(
+            persisted.pointer("/memory/size").unwrap(),
+            &serde_json::json!(4096)
+        );
+        assert_eq!(
+            persisted["platform"],
+            serde_json::json!({
+                "system_uuid": identity.uuid,
+                "system_serial_number": vm_id,
+                "oem_strings": identity.oem_strings,
+            })
+        );
+        assert!(!adapter.vms.read().await.contains_key(vm_id));
+    }
+
+    /// The untracked stopped path converges compute and platform in one
+    /// persisted replacement.
+    #[tokio::test]
+    async fn update_vm_compute_untracked_stopped_converges_compute_and_platform() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime_root = dir.path();
+        let vm_id = "vm-update-compute-platform-untracked";
+        let vm_dir = runtime_root.join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+        let mut original = compute_update_payload(1, 1024);
+        original["platform"] = serde_json::json!({ "kvm_hyperv": true });
+        std::fs::write(&config_path, original.to_string()).unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        adapter.adopt_running_vms(runtime_root).await.unwrap();
+        let identity = platform_identity_fixture(vm_id);
+        let outcome = adapter
+            .update_vm_compute(
+                vm_id,
+                4,
+                4096,
+                Some(&identity),
+                Some("op-compute-platform-untracked"),
+            )
+            .await
+            .expect("untracked stopped update must converge compute and platform");
+        assert_eq!(outcome, ComputeUpdateOutcome::PersistedForNextBoot);
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted.pointer("/cpus/boot_vcpus").unwrap(),
+            &serde_json::json!(4)
+        );
+        assert_eq!(
+            persisted.pointer("/memory/size").unwrap(),
+            &serde_json::json!(4096)
+        );
+        assert_eq!(
+            persisted["platform"],
+            serde_json::json!({
+                "kvm_hyperv": true,
+                "system_uuid": identity.uuid,
+                "system_serial_number": vm_id,
+                "oem_strings": identity.oem_strings,
+            })
+        );
+    }
+
+    /// Invalid requested platform identities fail closed before any VMM
+    /// inspection, config write, or side effect.
+    #[tokio::test]
+    async fn update_vm_compute_invalid_platform_is_rejected_before_side_effects() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-update-compute-platform-invalid";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 4).await;
+        let config_path = vm_config_file(&vm_dir);
+        let original = compute_update_payload(1, 1024).to_string();
+        std::fs::write(&config_path, &original).unwrap();
+        mock.set_vm_info_state("Stopped");
+        mock.set_vm_info_compute(1, 1, 1024, None, 0);
+        let invalid = chv_common::platform::PlatformIdentity::new("not-a-uuid");
+        let error = adapter
+            .update_vm_compute(
+                vm_id,
+                4,
+                4096,
+                Some(&invalid),
+                Some("op-compute-platform-invalid"),
+            )
+            .await
+            .expect_err("invalid platform identity must be rejected");
+        assert!(
+            matches!(
+                error,
+                ChvError::InvalidArgument { ref field, .. } if field == "platform_identity"
+            ),
+            "expected InvalidArgument(platform_identity), got {error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+        assert!(
+            mock.requests().is_empty(),
+            "invalid platform must fail before any VMM request: {:?}",
+            mock.requests()
+        );
+        assert!(adapter.vms.read().await.contains_key(vm_id));
         teardown_watchdog_vm(&adapter, vm_id).await;
     }
 
@@ -30188,8 +30767,9 @@ done
     async fn snapshot_vm_lifecycle_waits_for_lifecycle_lock_before_vm_info() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let vm_id = "vm-snapshot-lock";
-        let (adapter, mock, _console_peer, _vm_dir) =
+        let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        write_snapshot_vm_config(&vm_dir, None);
         let adapter = Arc::new(adapter);
 
         let held = adapter.vm_op_lock(vm_id).lock_owned().await;
@@ -30273,8 +30853,9 @@ done
     async fn snapshot_vm_lifecycle_excludes_concurrent_caller_through_resume() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let vm_id = "vm-snapshot-lifecycle-lock";
-        let (adapter, mock, _console_peer, _vm_dir) =
+        let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, vec![], 16).await;
+        write_snapshot_vm_config(&vm_dir, None);
         let adapter = Arc::new(adapter);
         mock.hold_lifecycle_response("vm.snapshot");
         let gate = Arc::new(BlockingSnapshotResumeGate {
@@ -30432,8 +31013,9 @@ done
     async fn snapshot_vm_lifecycle_resume_gate_refusal_leaves_guest_paused() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let vm_id = "vm-snapshot-gate-refused";
-        let (adapter, mock, _console_peer, _vm_dir) =
+        let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        write_snapshot_vm_config(&vm_dir, None);
         let gate = RefusingSnapshotResumeGate {
             admissions: std::sync::Mutex::new(Vec::new()),
         };
@@ -30515,8 +31097,9 @@ done
 
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let vm_id = "vm-snapshot-gate-recheck";
-        let (adapter, mock, _console_peer, _vm_dir) =
+        let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        write_snapshot_vm_config(&vm_dir, None);
         let gate = FenceWrittenBetweenChecksGate {
             fence_written: AtomicBool::new(false),
             checks: AtomicU64::new(0),
@@ -30566,6 +31149,76 @@ done
             "the guest remains paused when the pre-resume check refuses"
         );
         assert!(gate.admissions.lock().unwrap().is_empty());
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// A snapshot of a running VM must fail closed before pause/snapshot when
+    /// the live VMM platform identity no longer matches the persisted
+    /// authorized platform configuration (for example after a next-boot
+    /// platform update without a cold boot/respawn). Matching live platform
+    /// configuration proceeds through the normal pause/snapshot/resume path.
+    #[tokio::test]
+    async fn snapshot_vm_lifecycle_refuses_live_persisted_platform_drift_before_pause() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-snapshot-platform-drift";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        let persisted_identity = serde_json::json!({
+            "system_uuid": "550e8400-e29b-41d4-a716-446655440000",
+            "system_serial_number": vm_id,
+            "oem_strings": ["asset-01"],
+        });
+        write_snapshot_vm_config(&vm_dir, Some(persisted_identity.clone()));
+        // The live VMM still has no platform identity (old boot) while the
+        // persisted next-boot config carries the newly authorized identity.
+        mock.set_vm_info_state("Running");
+
+        let result = adapter
+            .snapshot_vm_lifecycle(
+                vm_id,
+                "/var/lib/chv/snapshots/snap-platform-drift",
+                "op-platform-drift",
+                &AllowSnapshotResumeGate,
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(SnapshotVmFailure::Inspect(ChvError::Conflict {
+                    ref resource,
+                    ref id,
+                })) if resource == "vm snapshot platform identity"
+                    && id.contains("cold boot or respawn is required before snapshot")
+            ),
+            "live/persisted platform drift must fail as a pre-pause Inspect conflict: {result:?}"
+        );
+        let requests = mock.requests();
+        assert_eq!(
+            requests.len(),
+            1,
+            "platform drift must fail after vm.info and before any pause/snapshot/resume side effect: {requests:?}"
+        );
+        assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+        assert_eq!(mock.request_count("PUT /api/v1/vm.pause"), 0);
+        assert_eq!(mock.request_count("PUT /api/v1/vm.snapshot"), 0);
+        assert_eq!(mock.request_count("PUT /api/v1/vm.resume"), 0);
+        assert_eq!(mock.vm_info_state.lock().unwrap().as_str(), "Running");
+
+        // Once the live VMM reports the persisted platform identity, the same
+        // snapshot lifecycle proceeds normally.
+        mock.set_vm_info_platform(persisted_identity);
+        adapter
+            .snapshot_vm_lifecycle(
+                vm_id,
+                "/var/lib/chv/snapshots/snap-platform-match",
+                "op-platform-match",
+                &AllowSnapshotResumeGate,
+            )
+            .await
+            .expect("matching live and persisted platform must allow snapshot");
+        assert!(mock.request_count("PUT /api/v1/vm.pause") >= 1);
+        assert!(mock.request_count("PUT /api/v1/vm.snapshot") >= 1);
+        assert!(mock.request_count("PUT /api/v1/vm.resume") >= 1);
         teardown_watchdog_vm(&adapter, vm_id).await;
     }
 
@@ -30752,6 +31405,7 @@ done
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let vm_id = "vm-snap-loss-fenced";
         let h = detach_harness(dir.path(), vm_id, vec![], 8).await;
+        write_snapshot_vm_config(&h.vm_dir, None);
         h.mock.drop_lifecycle_response("vm.snapshot");
         let runtime = CloudHypervisorCoreRuntime::new(
             h.adapter.clone(),
@@ -30795,6 +31449,7 @@ done
             let dir = tempfile::tempdir_in("/tmp").unwrap();
             let vm_id = format!("vm-snap-loss-{}", endpoint.replace('.', "-"));
             let h = detach_harness(dir.path(), &vm_id, vec![], 8).await;
+            write_snapshot_vm_config(&h.vm_dir, None);
             h.mock.drop_lifecycle_response(endpoint);
             let entry = snapshot_vm_entry(
                 &vm_id,

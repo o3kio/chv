@@ -116,6 +116,7 @@ fn entry(
         request_metadata: None,
         recovery_assessment: None,
         update_vm_effect: None,
+        update_vm_platform_assigned: None,
     }
 }
 

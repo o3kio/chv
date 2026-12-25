@@ -4233,6 +4233,123 @@ fn check_path_components_within_vm_dir(
     Ok(())
 }
 
+/// Validate that the live VMM's `vm.info` platform section matches the
+/// persisted authorized `vm-config.json` platform section.
+///
+/// Both sides are normalized through the strict PlatformConfig allowlist using
+/// the persisted-config source (so legacy aliases are canonicalized and
+/// `kvm_hyperv` is ignored for comparison while unknown/malformed keys fail
+/// closed). Absent and null platform sections compare equal.
+pub fn validate_live_platform_matches_persisted(
+    live_platform: Option<&serde_json::Value>,
+    persisted_config: &serde_json::Value,
+) -> Result<(), String> {
+    if !persisted_config.is_object() {
+        return Err("persisted vm config must be a JSON object".to_string());
+    }
+    let null = serde_json::Value::Null;
+    let live = normalize_platform(
+        live_platform.unwrap_or(&null),
+        ConfigSource::Persisted,
+        "live vm info",
+    )?;
+    let persisted = normalize_platform(
+        persisted_config.get("platform").unwrap_or(&null),
+        ConfigSource::Persisted,
+        "persisted vm config",
+    )?;
+    if live != persisted {
+        return Err(format!(
+            "live vm platform does not match persisted authorized platform: live={live:?} persisted={persisted:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate that the live VMM's `vm.info` platform section matches the
+/// authoritative VM definition platform identity.
+///
+/// `Some(identity)` requires the normalized live platform to carry exactly the
+/// identity's UUID, the VM-id serial number, and matching optional OEM strings
+/// (an empty OEM list matches an absent or empty live value). `None` requires
+/// the live platform to carry no SMBIOS identity fields. Malformed/unknown live
+/// platform shapes fail closed.
+pub fn validate_live_platform_matches_identity(
+    live_platform: Option<&serde_json::Value>,
+    vm_id: &str,
+    identity: Option<&chv_common::platform::PlatformIdentity>,
+) -> Result<(), String> {
+    let null = serde_json::Value::Null;
+    let live = normalize_platform(
+        live_platform.unwrap_or(&null),
+        ConfigSource::Persisted,
+        "live vm info",
+    )?;
+    let object = live
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    match identity {
+        Some(identity) => {
+            let uuid = object
+                .get("system_uuid")
+                .and_then(serde_json::Value::as_str);
+            if uuid != Some(identity.uuid.as_str()) {
+                return Err(format!(
+                    "live vm platform system_uuid {uuid:?} does not match definition uuid {:?}",
+                    identity.uuid
+                ));
+            }
+            let serial = object
+                .get("system_serial_number")
+                .and_then(serde_json::Value::as_str);
+            if serial != Some(vm_id) {
+                return Err(format!(
+                    "live vm platform system_serial_number {serial:?} does not match vm id {vm_id:?}"
+                ));
+            }
+            let oem_matches = if identity.oem_strings.is_empty() {
+                match object.get("oem_strings") {
+                    None | Some(serde_json::Value::Null) => true,
+                    Some(serde_json::Value::Array(items)) => items.is_empty(),
+                    Some(_) => false,
+                }
+            } else {
+                object
+                    .get("oem_strings")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|entries| {
+                        entries.len() == identity.oem_strings.len()
+                            && entries
+                                .iter()
+                                .zip(&identity.oem_strings)
+                                .all(|(value, expected)| value.as_str() == Some(expected.as_str()))
+                    })
+                    .unwrap_or(false)
+            };
+            if !oem_matches {
+                return Err(format!(
+                    "live vm platform oem_strings {:?} do not match definition oem_strings {:?}",
+                    object.get("oem_strings"),
+                    identity.oem_strings
+                ));
+            }
+            Ok(())
+        }
+        None => {
+            for key in ["system_uuid", "system_serial_number", "oem_strings"] {
+                if object.contains_key(key) {
+                    return Err(format!(
+                        "live vm platform carries {key} but the definition has no platform identity"
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Cross-check a restored snapshot's `config.json` against the VM's authorized
 /// persisted `vm-config.json`.
 ///
@@ -5039,6 +5156,176 @@ mod tests {
             leftovers.is_empty(),
             "failed staging must leave no staging dirs: {leftovers:?}"
         );
+    }
+
+    #[test]
+    fn live_platform_matches_persisted_normalizes_aliases_and_rejects_drift() {
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let persisted = json!({
+            "cpus": { "boot_vcpus": 1 },
+            "memory": { "size": 1024 },
+            "platform": {
+                "kvm_hyperv": true,
+                "system_uuid": uuid,
+                "system_serial_number": "vm-1",
+                "oem_strings": ["asset-01"],
+            },
+        });
+        // Legacy aliases canonicalize to the same platform; kvm_hyperv is
+        // ignored for comparison.
+        let live = json!({
+            "uuid": uuid,
+            "serial_number": "vm-1",
+            "smbios_oem_strings": ["asset-01"],
+        });
+        assert_eq!(
+            validate_live_platform_matches_persisted(Some(&live), &persisted),
+            Ok(())
+        );
+        // Absent/empty platform sections match each other.
+        let plain_persisted = json!({
+            "cpus": { "boot_vcpus": 1 },
+            "memory": { "size": 1024 },
+        });
+        assert_eq!(
+            validate_live_platform_matches_persisted(None, &plain_persisted),
+            Ok(())
+        );
+        assert_eq!(
+            validate_live_platform_matches_persisted(
+                Some(&json!({ "kvm_hyperv": true })),
+                &plain_persisted
+            ),
+            Ok(())
+        );
+        // Missing live platform vs persisted identity, and different identity,
+        // both fail closed.
+        assert!(validate_live_platform_matches_persisted(None, &persisted).is_err());
+        let drifted = json!({
+            "system_uuid": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+            "system_serial_number": "vm-1",
+            "oem_strings": ["asset-01"],
+        });
+        assert!(validate_live_platform_matches_persisted(Some(&drifted), &persisted).is_err());
+        // Malformed or unknown platform shapes fail closed.
+        assert!(validate_live_platform_matches_persisted(
+            Some(&json!({ "unknown_field": true })),
+            &persisted
+        )
+        .is_err());
+        assert!(validate_live_platform_matches_persisted(
+            Some(&json!("not-an-object")),
+            &persisted
+        )
+        .is_err());
+        let mut malformed_persisted = persisted.clone();
+        malformed_persisted["platform"]["unknown_field"] = json!(true);
+        assert!(
+            validate_live_platform_matches_persisted(Some(&live), &malformed_persisted).is_err()
+        );
+    }
+
+    #[test]
+    fn live_platform_matches_identity_requires_exact_uuid_serial_and_oem() {
+        use chv_common::platform::PlatformIdentity;
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let identity = PlatformIdentity {
+            uuid: uuid.to_string(),
+            oem_strings: vec!["asset-01".to_string(), "rack-2".to_string()],
+        };
+        let live = json!({
+            "system_uuid": uuid,
+            "system_serial_number": "vm-1",
+            "oem_strings": ["asset-01", "rack-2"],
+            "kvm_hyperv": true,
+        });
+        assert_eq!(
+            validate_live_platform_matches_identity(Some(&live), "vm-1", Some(&identity)),
+            Ok(())
+        );
+        // Empty identity OEM strings match absent, null, or empty live lists
+        // and absent aliases canonicalize.
+        let no_oem = PlatformIdentity::new(uuid);
+        assert_eq!(
+            validate_live_platform_matches_identity(
+                Some(&json!({
+                    "uuid": uuid,
+                    "serial_number": "vm-1",
+                })),
+                "vm-1",
+                Some(&no_oem)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_live_platform_matches_identity(
+                Some(&json!({
+                    "system_uuid": uuid,
+                    "system_serial_number": "vm-1",
+                    "oem_strings": [],
+                })),
+                "vm-1",
+                Some(&no_oem)
+            ),
+            Ok(())
+        );
+        // Wrong UUID, serial, or OEM strings fail closed.
+        let mut wrong_uuid = live.clone();
+        wrong_uuid["system_uuid"] = json!("6ba7b810-9dad-41d1-80b4-00c04fd430c8");
+        assert!(validate_live_platform_matches_identity(
+            Some(&wrong_uuid),
+            "vm-1",
+            Some(&identity)
+        )
+        .is_err());
+        let mut wrong_serial = live.clone();
+        wrong_serial["system_serial_number"] = json!("vm-2");
+        assert!(validate_live_platform_matches_identity(
+            Some(&wrong_serial),
+            "vm-1",
+            Some(&identity)
+        )
+        .is_err());
+        let mut wrong_oem = live.clone();
+        wrong_oem["oem_strings"] = json!(["asset-01"]);
+        assert!(
+            validate_live_platform_matches_identity(Some(&wrong_oem), "vm-1", Some(&identity))
+                .is_err()
+        );
+        // None identity accepts absent/empty platform and rejects identity
+        // fields.
+        assert_eq!(
+            validate_live_platform_matches_identity(None, "vm-1", None),
+            Ok(())
+        );
+        assert_eq!(
+            validate_live_platform_matches_identity(
+                Some(&json!({ "kvm_hyperv": true })),
+                "vm-1",
+                None
+            ),
+            Ok(())
+        );
+        assert!(validate_live_platform_matches_identity(Some(&live), "vm-1", None).is_err());
+        assert!(validate_live_platform_matches_identity(
+            Some(&json!({ "system_uuid": uuid })),
+            "vm-1",
+            None
+        )
+        .is_err());
+        // Malformed/unknown live platform fails closed for both identity arms.
+        assert!(validate_live_platform_matches_identity(
+            Some(&json!({ "mystery": true })),
+            "vm-1",
+            None
+        )
+        .is_err());
+        assert!(validate_live_platform_matches_identity(
+            Some(&json!({ "mystery": true })),
+            "vm-1",
+            Some(&identity)
+        )
+        .is_err());
     }
 
     #[test]

@@ -212,6 +212,7 @@ fn entry(
         request_metadata: None,
         recovery_assessment: None,
         update_vm_effect: None,
+        update_vm_platform_assigned: None,
     }
 }
 
@@ -363,10 +364,26 @@ impl MigrationHarness {
                 "image_type": "Raw",
             }));
         }
-        self.write_source_disk_config(
-            definition.id.as_str(),
-            &serde_json::json!({ "disks": disks }),
-        );
+        let mut payload = serde_json::json!({ "disks": disks });
+        if let Some(identity) = &definition.platform {
+            let mut platform = serde_json::Map::new();
+            platform.insert(
+                "system_uuid".to_owned(),
+                serde_json::Value::String(identity.uuid.clone()),
+            );
+            platform.insert(
+                "system_serial_number".to_owned(),
+                serde_json::Value::String(definition.id.as_str().to_owned()),
+            );
+            if !identity.oem_strings.is_empty() {
+                platform.insert(
+                    "oem_strings".to_owned(),
+                    serde_json::json!(identity.oem_strings),
+                );
+            }
+            payload["platform"] = serde_json::Value::Object(platform);
+        }
+        self.write_source_disk_config(definition.id.as_str(), &payload);
     }
 
     async fn create_running_source(&self, vm_id: &str) -> VmId {
@@ -377,6 +394,7 @@ impl MigrationHarness {
     async fn create_running_source_with(&self, definition: VmDefinition) -> VmId {
         let vm_id = definition.id.clone();
         let vm_name = vm_id.as_str().to_string();
+        let platform_identity = definition.platform.clone();
         self.write_valid_source_disk_config(&definition);
         self.authority
             .submit(submission(
@@ -403,6 +421,12 @@ impl MigrationHarness {
             .await
             .unwrap();
         self.adapter.seed_vm(&vm_name, "Running");
+        if let Some(identity) = platform_identity {
+            let mut vms = self.adapter.vms.lock().unwrap();
+            if let Some(config) = vms.get_mut(&vm_name) {
+                config.platform_identity = Some(identity);
+            }
+        }
         vm_id
     }
 
@@ -3214,6 +3238,80 @@ async fn source_unhealthy_state_and_state_probe_failure_refuse_before_intent() {
     )
     .await;
 
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn source_live_platform_identity_mismatch_refuses_before_intent_and_send() {
+    let h = MigrationHarness::new().await;
+    let mut definition = migration_definition("vm-src-platform");
+    let identity = cellhv_core_types::PlatformIdentity {
+        uuid: "550e8400-e29b-41d4-a716-446655440000".to_owned(),
+        oem_strings: vec!["asset-01".to_owned(), "rack-2".to_owned()],
+    };
+    definition.platform = Some(identity.clone());
+    let vm = h.create_running_source_with(definition).await;
+
+    // The live VMM still reports an old/different platform identity than the
+    // authoritative definition; source migration must refuse pre-send.
+    h.adapter.set_vm_info_platform(serde_json::json!({
+        "system_uuid": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+        "system_serial_number": vm.as_str(),
+        "oem_strings": ["asset-01", "rack-2"],
+    }));
+    let record = assert_source_refused(
+        &h,
+        "m-src-platform-mismatch",
+        &vm,
+        RuntimeFailure::MigrationPreconditionFailed,
+        "MIGRATION_PRECONDITION_FAILED",
+    )
+    .await;
+    assert!(record.intent_recorded_at.is_none());
+    assert!(record.send_invoked_at.is_none());
+    assert!(h.migration_calls().is_empty());
+
+    // Once the live VMM reports the authoritative identity, source migration
+    // proceeds through durable intent and send.
+    h.adapter.set_vm_info_platform(serde_json::json!({
+        "system_uuid": identity.uuid,
+        "system_serial_number": vm.as_str(),
+        "oem_strings": identity.oem_strings,
+    }));
+    let entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-platform-match",
+            &vm,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    h.adapter.park_next_migration_send();
+    let runtime = h.runtime.clone();
+    let execution = tokio::spawn(async move { runtime.execute(entry).await });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        h.adapter.migration_send_started.notified(),
+    )
+    .await
+    .expect("matching platform identity should reach send_migration");
+    let in_flight = h
+        .record("m-src-platform-match", MigrationRole::Source)
+        .await;
+    assert_eq!(in_flight.local_phase, MigrationPhase::Transferring);
+    assert!(in_flight.intent_recorded_at.is_some());
+    assert!(in_flight.send_invoked_at.is_some());
+    assert!(h
+        .migration_calls()
+        .iter()
+        .any(|call| call.starts_with("send:vm-src-platform:")));
+    h.adapter.migration_send_release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("source execution must finish")
+        .unwrap();
+    assert_eq!(result, Ok(None));
     h.finish().await;
 }
 
