@@ -1819,13 +1819,22 @@ pub(crate) fn core_row_terminal_error(row: &chv_controlplane_store::MigrationRec
         .unwrap_or_else(|| format!("Core migration {} ended in {}", row.migration_id, row.phase));
     let code = message
         .split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
-        .find(|token| token.starts_with("MIGRATION_") && token.len() > "MIGRATION_".len())
+        .find(|token| {
+            (token.starts_with("MIGRATION_") && token.len() > "MIGRATION_".len())
+                || *token == "INVALID_ARGUMENT"
+        })
         .unwrap_or("MIGRATION_FAILED")
         .to_string();
-    ChvError::Precondition {
-        code,
-        reason: message,
-    }
+    // `Precondition` renders as `{code}: {reason}`. Persisted row messages
+    // already carry the leading code; strip it so round-tripping a terminal
+    // Core row does not duplicate the prefix (e.g. `INVALID_ARGUMENT:
+    // INVALID_ARGUMENT: ...`).
+    let prefix = format!("{code}: ");
+    let reason = message
+        .strip_prefix(&prefix)
+        .unwrap_or(&message)
+        .to_string();
+    ChvError::Precondition { code, reason }
 }
 
 async fn core_refresh_row(
@@ -1974,29 +1983,23 @@ async fn core_park_needs_attention(
 }
 
 /// P7-5: park a non-terminal Core row after an unexpected executor/dispatch
-/// failure. Pre-send rows get the cleanup-pending marker so the reaper's
-/// owner-scoped cleanup can prove ticket/staging absence before rollback;
-/// post-send rows are parked `NeedsAttention` without cleanup or source
-/// resume. Terminal rows are never overwritten.
+/// failure. The repository atomically re-reads and classifies the fresh row
+/// with the same post-send boundary rule as the reaper. Pre-send rows get the
+/// cleanup-pending marker so the reaper's owner-scoped cleanup can prove
+/// ticket/staging absence before rollback; post-send rows are parked
+/// `NeedsAttention` with `core_cancel_state='needs_attention'`, no cleanup
+/// marker, and no source resume. Terminal rows are never overwritten.
 pub(crate) async fn park_core_dispatch_failure(
     pool: &chv_controlplane_store::StorePool,
     migration_id: &str,
     reason: &str,
-) {
+) -> Result<chv_controlplane_store::CoreDispatchParkOutcome, ChvError> {
     let repo = chv_controlplane_store::MigrationRepository::new(pool.clone());
-    let Ok(Some(fresh)) = repo.get(migration_id).await else {
-        return;
-    };
-    if chv_controlplane_store::is_terminal_phase(&fresh.phase) {
-        return;
-    }
-    if fresh.send_invoked_at.is_none() && fresh.destination_receiver_ready_at.is_none() {
-        let _ = repo.mark_core_cleanup_pending(migration_id, reason).await;
-        let _ = core_park_needs_attention(pool, migration_id, reason, None).await;
-    } else {
-        let _ =
-            core_park_needs_attention(pool, migration_id, reason, Some("needs_attention")).await;
-    }
+    repo.park_core_dispatch_failure(migration_id, reason, reason)
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("failed to park Core migration {migration_id}: {e}"),
+        })
 }
 
 async fn core_connect_node(

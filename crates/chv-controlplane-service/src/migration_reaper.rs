@@ -3321,15 +3321,7 @@ fn core_cancel_boundary_reached(record: &MigrationRecord) -> bool {
 /// somehow missing; any unexpected non-terminal phase is also treated as
 /// post-send rather than as rollback-safe.
 pub(crate) fn core_post_send_boundary_reached(record: &MigrationRecord) -> bool {
-    !(record.send_invoked_at.is_none()
-        && record.destination_receiver_ready_at.is_none()
-        && record.cutover_at.is_none()
-        && record.destination_activation_observed_at.is_none()
-        && record.destination_promoted_at.is_none()
-        && matches!(
-            record.phase.as_str(),
-            "Pending" | "PreflightPassed" | "Prepared" | "Transferring"
-        ))
+    record.core_post_send_boundary_reached()
 }
 
 /// Validate the immutable Core fence/identity set persisted on a `core` row

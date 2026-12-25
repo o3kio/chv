@@ -2731,7 +2731,10 @@ pub(crate) enum MigrationRetryDisposition {
 pub(crate) fn migration_error_code(err: &ChvError) -> String {
     let text = err.to_string();
     text.split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
-        .find(|token| token.starts_with("MIGRATION_") && token.len() > "MIGRATION_".len())
+        .find(|token| {
+            (token.starts_with("MIGRATION_") && token.len() > "MIGRATION_".len())
+                || *token == "INVALID_ARGUMENT"
+        })
         .unwrap_or("MIGRATION_FAILED")
         .to_string()
 }
@@ -2770,11 +2773,30 @@ pub(crate) async fn migration_retry_disposition(
     pool: &StorePool,
     migration_id: &str,
 ) -> Result<MigrationRetryDisposition, ChvError> {
+    let mut conn = pool.acquire().await.map_err(|e| ChvError::Internal {
+        reason: format!("failed to acquire connection for migration retry: {e}"),
+    })?;
+    migration_retry_disposition_on(&mut conn, migration_id).await
+}
+
+/// Transactional form of [`migration_retry_disposition`] so classification
+/// and the following operation terminal write observe the same row version.
+pub(crate) async fn migration_retry_disposition_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    migration_id: &str,
+) -> Result<MigrationRetryDisposition, ChvError> {
+    migration_retry_disposition_on(&mut *tx, migration_id).await
+}
+
+async fn migration_retry_disposition_on(
+    conn: &mut sqlx::SqliteConnection,
+    migration_id: &str,
+) -> Result<MigrationRetryDisposition, ChvError> {
     let row: Option<(String, Option<String>, String)> = sqlx::query_as(
         "SELECT phase, send_invoked_at, operation_id FROM migrations WHERE migration_id = ?",
     )
     .bind(migration_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(|e| ChvError::Internal {
         reason: format!("failed to read migration row for retry: {e}"),
@@ -2796,7 +2818,7 @@ pub(crate) async fn migration_retry_disposition(
         let error_code: Option<String> =
             sqlx::query_scalar("SELECT error_code FROM operations WHERE operation_id = ?")
                 .bind(&operation_id)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *conn)
                 .await
                 .map_err(|e| ChvError::Internal {
                     reason: format!("failed to read the migration retry cause: {e}"),
@@ -4012,6 +4034,12 @@ mod tests {
             reason: "database is locked".to_string(),
         };
         assert_eq!(migration_error_code(&generic), "MIGRATION_FAILED");
+
+        let invalid_tuning = ChvError::Precondition {
+            code: "INVALID_ARGUMENT".to_string(),
+            reason: "malformed persisted migration tuning".to_string(),
+        };
+        assert_eq!(migration_error_code(&invalid_tuning), "INVALID_ARGUMENT");
     }
 
     /// E09 (ADR-033): the mode token rides the correlation_id and an absent
