@@ -547,6 +547,23 @@ async fn draining_source_is_eligible_while_destination_draining_refuses() {
     .expect("preflight returns a decision");
     assert_eligible(&decision, "node-b", now_ms);
 
+    // Noncanonical state casing is malformed durable data and fails closed.
+    let (pool, now_ms) = seed_fixture().await;
+    sqlx::query(
+        "UPDATE node_desired_state SET desired_state = 'draining' WHERE node_id = 'node-a'",
+    )
+    .execute(&pool)
+    .await
+    .expect("set malformed source state");
+    let decision = evaluate_rehome_preflight(
+        &pool,
+        Some(cidr()),
+        &input("node-a", Some("node-b"), now_ms),
+    )
+    .await
+    .expect("preflight returns a decision");
+    assert_refused(&decision, "MIGRATION_SOURCE_UNREACHABLE", now_ms);
+
     // Paused scheduling on the source blocks placement but not evacuation.
     let (pool, now_ms) = seed_fixture().await;
     sqlx::query("UPDATE node_desired_state SET scheduling_paused = 1 WHERE node_id = 'node-a'")

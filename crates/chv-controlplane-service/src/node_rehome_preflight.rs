@@ -724,12 +724,7 @@ fn evaluate_node_gate(
             // reports the transition (or Draining afterwards). Both are valid
             // source lifecycle states for a bounded re-home; Maintenance is
             // not, and health/freshness/membership are still mandatory.
-            let source_state_allowed = |state: &str| {
-                matches!(
-                    state.to_ascii_lowercase().as_str(),
-                    "tenantready" | "draining"
-                )
-            };
+            let source_state_allowed = |state: &str| matches!(state, "TenantReady" | "Draining");
             if !source_state_allowed(&facts.desired_state)
                 || !source_state_allowed(&facts.observed_state)
             {
