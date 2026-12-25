@@ -460,6 +460,27 @@ on health failure.
    invent parallel metric names. Alerts surface blocked VMs, post-send
    `NeedsAttention`, and stalled plans.
 
+**Bounded P7-6 preflight conventions and truthful limits.** Because
+`DrainNode` writes `Draining` before re-home preflight/admission runs, the
+strict P7-6 source gate allows `TenantReady` or `Draining` in desired and
+observed state (healthy, fresh, active, explicit `core-managed` authority); the
+destination is not relaxed and must remain `TenantReady`, healthy/fresh,
+schedulable, and never draining, cordoned, scheduling-paused, or in
+maintenance. CPU-baseline compatibility uses the durable
+`node_inventory.labels` JSON key `cpu_baseline` (a non-empty canonical token of
+at most 128 ASCII characters from `[A-Za-z0-9._:+-]`) on fresh source and
+destination inventory with exact equality; missing, non-string, empty,
+malformed, or mismatched values refuse `MIGRATION_CPU_INCOMPATIBLE`, stale
+inventory fails closed at the freshness gate, and compatibility is never
+inferred from architecture, CPU count, empty capabilities, or missing labels.
+This is a fail-closed CP P7-6 evidence convention, not resolution of the global
+v1 CPU detection/masking open question, detection/masking support, or a
+fleet/lab/homogeneous qualification claim; it adds no HA, auto-failover, E09,
+or self-healing claim. The current schema/CP does not model or enforce a
+host-pair concurrent-migration limit, and the CP has no destination-agent
+tap/VM-definition inventory; destination staging/pre-create remains
+authoritative and must still fail closed.
+
 ## 7. Migration-network isolation rationale
 
 Cloud Hypervisor's migration stream is plaintext TCP on ports

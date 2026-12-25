@@ -443,7 +443,17 @@ Cutover:
    them.
 2. How is the CPU baseline detected and compared — CPUID leaves, a curated
    model list, or operator-declared `cpu_baseline` labels? v1 assumes a
-   homogeneous fleet plus an explicit `--cpu` mask.
+   homogeneous fleet plus an explicit `--cpu` mask. Open for the global v1
+   migration lane. Scoped P7-6 convention only: strict CP core-managed re-home
+   requires an explicit durable `node_inventory.labels` key `cpu_baseline`
+   (non-empty canonical token of at most 128 ASCII characters from
+   `[A-Za-z0-9._:+-]`) on fresh source and destination inventory with exact
+   equality; missing, non-string, empty, malformed, or mismatched values
+   refuse `MIGRATION_CPU_INCOMPATIBLE`, stale inventory fails closed at the
+   freshness gate, and compatibility is never inferred from architecture, CPU
+   count, empty capabilities, or missing labels. This is fail-closed P7-6
+   evidence only; it does not settle this open question, provide detection or
+   masking, or claim fleet, lab, or homogeneous qualification.
 3. Resolved: blackout uses the host timeline on NTP-synchronized hosts
    (`blackout_clock_verified`). If skew is not verified the record is
    `blackout_unknown`; no monotonic-counter anchoring is required in v1
