@@ -3368,8 +3368,6 @@ fn validate_debug_console(value: &serde_json::Value, label: &str) -> Result<(), 
     Ok(())
 }
 
-// virtio-bindings 0.2.6 / virtio_blk.h: VIRTIO_BLK_ID_BYTES.
-const VIRTIO_BLK_ID_BYTES: usize = 20;
 // Cloud Hypervisor v53 `devices::net::MIN_MTU` (virtio-devices/src/net.rs).
 const MIN_NET_MTU: u64 = 1280;
 
@@ -3536,11 +3534,8 @@ fn validate_config_semantics(
                 ));
             }
             if let Some(serial) = disk.get("serial").and_then(serde_json::Value::as_str) {
-                if serial.len() > VIRTIO_BLK_ID_BYTES {
-                    return Err(format!(
-                        "{path}.serial must not exceed {VIRTIO_BLK_ID_BYTES} bytes"
-                    ));
-                }
+                chv_hypervisor_api::validate_virtio_blk_serial(serial)
+                    .map_err(|reason| format!("{path}.serial {reason}"))?;
             }
         }
     }
@@ -5333,6 +5328,154 @@ mod tests {
         );
     }
 
+    /// #1251: restore comparison carries the deterministic disk serial,
+    /// rejects mismatched or malformed values, and keeps pre-serial persisted
+    /// configs compatible (absent/null normalize equal).
+    #[test]
+    fn disk_serial_semantics_validate_and_compare() {
+        let (_dir, vm_dir) = config_vm_fixture();
+        let disk_path = vm_dir.join("disk-a.img").to_string_lossy().into_owned();
+        let serial = chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-serial-a")
+            .expect("safe volume id");
+        let other_serial = chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-serial-b")
+            .expect("safe volume id");
+        assert_ne!(serial, other_serial);
+
+        let snapshot_disk = |serial_value: serde_json::Value| {
+            json!({
+                "id": "disk-a",
+                "path": disk_path,
+                "readonly": false,
+                "direct": false,
+                "num_queues": 1,
+                "queue_size": 128,
+                "vhost_user": false,
+                "disable_io_uring": false,
+                "disable_aio": false,
+                "backing_files": false,
+                "sparse": true,
+                "image_type": "Unknown",
+                "lock_granularity": "ByteRange",
+                "iommu": false,
+                "pci_segment": 0,
+                "serial": serial_value,
+            })
+        };
+        let snapshot_for = |disk: serde_json::Value| {
+            let mut snapshot = full_ch_default_config(&vm_dir);
+            snapshot["disks"] = json!([disk]);
+            snapshot
+        };
+
+        // Matching persisted/snapshot serial (including a full 20-byte CHV
+        // serial) is accepted.
+        let mut persisted = base_persisted(&vm_dir);
+        persisted["disks"] = json!([{
+            "id": "disk-a",
+            "path": disk_path,
+            "serial": serial,
+        }]);
+        assert_eq!(serial.len(), 20);
+        assert_eq!(
+            validate_snapshot_config_against_persisted(
+                &snapshot_for(snapshot_disk(json!(serial))),
+                &persisted,
+                &vm_dir
+            ),
+            Ok(())
+        );
+
+        // A mismatched serial on either side fails closed.
+        assert!(
+            validate_snapshot_config_against_persisted(
+                &snapshot_for(snapshot_disk(json!(other_serial))),
+                &persisted,
+                &vm_dir
+            )
+            .is_err(),
+            "snapshot serial mismatch must be rejected"
+        );
+        let mut persisted_other = persisted.clone();
+        persisted_other["disks"][0]["serial"] = json!(other_serial);
+        assert!(
+            validate_snapshot_config_against_persisted(
+                &snapshot_for(snapshot_disk(json!(serial))),
+                &persisted_other,
+                &vm_dir
+            )
+            .is_err(),
+            "persisted serial mismatch must be rejected"
+        );
+
+        // Pre-serial persisted configs stay compatible: absent and explicit
+        // null both normalize to no serial on either side.
+        let mut legacy_persisted = base_persisted(&vm_dir);
+        legacy_persisted["disks"] = json!([{
+            "id": "disk-a",
+            "path": disk_path,
+        }]);
+        assert_eq!(
+            validate_snapshot_config_against_persisted(
+                &snapshot_for(snapshot_disk(serde_json::Value::Null)),
+                &legacy_persisted,
+                &vm_dir
+            ),
+            Ok(())
+        );
+        assert!(
+            validate_snapshot_config_against_persisted(
+                &snapshot_for(snapshot_disk(json!(serial))),
+                &legacy_persisted,
+                &vm_dir
+            )
+            .is_err(),
+            "a new snapshot serial must not silently diverge from a pre-serial persisted config"
+        );
+        let mut snapshot_null = snapshot_for(snapshot_disk(serde_json::Value::Null));
+        snapshot_null["disks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("serial");
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&snapshot_null, &legacy_persisted, &vm_dir),
+            Ok(())
+        );
+
+        // Empty, oversized, control-byte, non-ASCII, and non-string values
+        // are refused fail-closed on either side.
+        for bad in [
+            json!(""),
+            json!("123456789012345678901"),
+            json!("disk\u{0}serial"),
+            json!("disk\nserial"),
+            json!("disk\u{7f}serial"),
+            json!("disk-é"),
+            json!(123),
+        ] {
+            let bad_snapshot = snapshot_for(snapshot_disk(bad.clone()));
+            assert!(
+                validate_snapshot_config_against_persisted(
+                    &bad_snapshot,
+                    &legacy_persisted,
+                    &vm_dir
+                )
+                .is_err(),
+                "malformed snapshot serial {bad} must be refused"
+            );
+            let mut bad_persisted = legacy_persisted.clone();
+            bad_persisted["disks"][0]["serial"] = bad.clone();
+            assert!(
+                validate_snapshot_config_against_persisted(
+                    &snapshot_for(snapshot_disk(serde_json::Value::Null)),
+                    &bad_persisted,
+                    &vm_dir
+                )
+                .is_err(),
+                "malformed persisted serial {bad} must be refused"
+            );
+        }
+    }
+
     #[test]
     fn net_and_payload_mismatches_are_rejected() {
         let (_dir, vm_dir) = config_vm_fixture();
@@ -6348,6 +6491,15 @@ mod tests {
         });
         check("disk serial 21 bytes", false, &|v| {
             v["disks"] = json!([{ "path": "/disk.img", "serial": "123456789012345678901" }]);
+        });
+        check("disk serial empty", false, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img", "serial": "" }]);
+        });
+        check("disk serial control byte", false, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img", "serial": "disk\nserial" }]);
+        });
+        check("disk serial non-ascii", false, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img", "serial": "disk-é" }]);
         });
         check("disk invalid image_type", false, &|v| {
             v["disks"] = json!([{ "path": "/disk.img", "image_type": "Bogus" }]);

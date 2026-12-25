@@ -870,6 +870,7 @@ async fn g4_real_vm_collectors_checks_and_plugin_constraints() {
             path: root_disk,
             read_only: false,
             id: None,
+            serial: None,
             image_type: None,
             direct: false,
         }],

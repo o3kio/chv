@@ -6,6 +6,7 @@
 	import type { ShellTone } from '#lib/shell/app-shell.ts';
 	import type { AttachedNic, AttachedVolume } from '#lib/bff/types.ts';
 	import { healthPresentation } from '#lib/webui/detail-presentation.ts';
+	import { diskSerialPresentation } from '#lib/webui/vm-disks.ts';
 
 	interface Props {
 		volumes?: AttachedVolume[];
@@ -18,6 +19,7 @@
 		{ key: 'name', label: 'Volume' },
 		{ key: 'size', label: 'Size', align: 'right' as const },
 		{ key: 'device_name', label: 'Device' },
+		{ key: 'serial', label: 'Serial' },
 		{ key: 'health', label: 'Health', align: 'center' as const }
 	];
 
@@ -36,6 +38,7 @@
 				name: v.name || v.volume_id || 'Not available',
 				size: v.size || 'Not available',
 				device_name: v.device_name || 'Not observed',
+				serial: diskSerialPresentation(v.serial),
 				health: { label: h.value, tone: h.tone }
 			};
 		})
@@ -80,6 +83,10 @@
 						<a class="cell-link" href={`/volumes/${row.volume_id}`}>{row.name}</a>
 					{:else}
 						<span class="cell-text">{row.name}</span>
+					{/if}
+				{:else if column.key === 'serial'}
+					{#if row.serial}
+						<span class="cell-text" data-testid={`volume-serial-${row.volume_id}`}><code>{row.serial.serial}</code><br />{row.serial.byIdPath}</span>
 					{/if}
 				{:else if column.key === 'health'}
 					<StatusBadge label={row.health.label} tone={row.health.tone} />

@@ -3,6 +3,9 @@ import type { ListVolumesResponse, VolumeListItem } from '#lib/bff/types.ts';
 import {
 	buildResizeVolumePayload,
 	collectAllVolumePages,
+	DISK_SERIAL_BY_ID_PREFIX,
+	DISK_SERIAL_GUEST_NOTE,
+	diskSerialPresentation,
 	evaluateAttachedDiskResize,
 	VOLUME_LIST_TRUNCATED_ERROR
 } from './vm-disks.ts';
@@ -133,5 +136,25 @@ describe('evaluateAttachedDiskResize', () => {
 			resize_bytes: 30 * 1024 ** 3,
 			expected_generation: 3
 		});
+	});
+});
+
+
+describe('diskSerialPresentation', () => {
+	it('shows the read-only serial and Linux by-id path hint', () => {
+		expect(diskSerialPresentation('chv0123456789abcde')).toEqual({
+			serial: 'chv0123456789abcde',
+			byIdPath: '/dev/disk/by-id/virtio-chv0123456789abcde'
+		});
+		expect(DISK_SERIAL_BY_ID_PREFIX).toBe('/dev/disk/by-id/virtio-');
+		expect(DISK_SERIAL_GUEST_NOTE).toContain('/dev/disk/by-id/virtio-<serial>');
+		expect(DISK_SERIAL_GUEST_NOTE).toContain('not backfilled by stop/start or respawn');
+		expect(DISK_SERIAL_GUEST_NOTE).toContain('recreation/rebuild');
+	});
+
+	it('omits missing or blank serials instead of fabricating an identity', () => {
+		expect(diskSerialPresentation()).toBeNull();
+		expect(diskSerialPresentation(null)).toBeNull();
+		expect(diskSerialPresentation('   ')).toBeNull();
 	});
 });

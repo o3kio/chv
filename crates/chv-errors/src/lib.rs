@@ -90,6 +90,17 @@ pub enum ChvError {
         reason: String,
     },
 
+    /// #1251: the live disk matched the attach request but carries a serial
+    /// different from the one the caller requested. Reporting success or
+    /// persisting the requested serial would make `vm-config.json` claim a
+    /// guest identity the running device does not own; fail closed without
+    /// persisting or unwinding the live session.
+    #[error("disk {attachment_id} live serial mismatch: {reason}")]
+    AttachDiskSerialMismatch {
+        attachment_id: String,
+        reason: String,
+    },
+
     /// E09 (#936): an add-disk may have reached the VMM but the follow-up
     /// inspection could not establish the resulting live state. The session
     /// must be preserved because the guest may already own the device.
@@ -355,6 +366,7 @@ impl ErrorCode {
     pub const FAILED_PRECONDITION: &str = "FAILED_PRECONDITION";
     pub const ATTACH_DISK_BUFFERED_IO: &str = "ATTACH_DISK_BUFFERED_IO";
     pub const ATTACH_DISK_LIVE_SPEC_UNRESOLVED: &str = "ATTACH_DISK_LIVE_SPEC_UNRESOLVED";
+    pub const ATTACH_DISK_SERIAL_MISMATCH: &str = "ATTACH_DISK_SERIAL_MISMATCH";
     pub const ATTACH_DISK_LIVE_STATE_UNKNOWN: &str = "ATTACH_DISK_LIVE_STATE_UNKNOWN";
     pub const ATTACH_DISK_NOT_APPLIED: &str = "ATTACH_DISK_NOT_APPLIED";
     pub const ATTACH_NET_LIVE_SPEC_UNRESOLVED: &str = "ATTACH_NET_LIVE_SPEC_UNRESOLVED";
@@ -408,6 +420,7 @@ impl ChvError {
             ChvError::AttachDiskLiveSpecUnresolved { .. } => {
                 ErrorCode::ATTACH_DISK_LIVE_SPEC_UNRESOLVED
             }
+            ChvError::AttachDiskSerialMismatch { .. } => ErrorCode::ATTACH_DISK_SERIAL_MISMATCH,
             ChvError::AttachDiskLiveStateUnknown { .. } => {
                 ErrorCode::ATTACH_DISK_LIVE_STATE_UNKNOWN
             }
@@ -510,6 +523,13 @@ impl From<ChvError> for tonic::Status {
             } => tonic::Status::failed_precondition(format!(
                 "{}: disk {attachment_id} live open mode is unresolved: {reason}",
                 ErrorCode::ATTACH_DISK_LIVE_SPEC_UNRESOLVED
+            )),
+            ChvError::AttachDiskSerialMismatch {
+                attachment_id,
+                reason,
+            } => tonic::Status::failed_precondition(format!(
+                "{}: disk {attachment_id} live serial mismatch: {reason}",
+                ErrorCode::ATTACH_DISK_SERIAL_MISMATCH
             )),
             ChvError::AttachDiskLiveStateUnknown {
                 attachment_id,
@@ -938,6 +958,19 @@ mod tests {
         );
         assert_eq!(
             tonic::Status::from(unresolved).code(),
+            tonic::Code::FailedPrecondition
+        );
+
+        let serial_mismatch = ChvError::AttachDiskSerialMismatch {
+            attachment_id: "vol-1".to_string(),
+            reason: "the live serial differs".to_string(),
+        };
+        assert_eq!(
+            serial_mismatch.error_code(),
+            ErrorCode::ATTACH_DISK_SERIAL_MISMATCH
+        );
+        assert_eq!(
+            tonic::Status::from(serial_mismatch).code(),
             tonic::Code::FailedPrecondition
         );
 

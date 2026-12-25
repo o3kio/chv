@@ -12,6 +12,7 @@
 		valueOrNotAvailable
 	} from '#lib/webui/detail-presentation.ts';
 	import { getTaskStatusMeta } from '#lib/webui/tasks.ts';
+	import { diskSerialPresentation } from '#lib/webui/vm-disks.ts';
 
 	interface Props {
 		vmId?: string;
@@ -80,6 +81,7 @@
 		<div class="expert-list" data-testid="expert-volumes">
 			<h4>Volume attachments</h4>
 			{#each volumes as volume (volume.volume_id)}
+				{@const serial = diskSerialPresentation(volume.serial)}
 				<div class="expert-row">
 					{#if volume.volume_id}
 						<a href={`/volumes/${volume.volume_id}`}>{volume.name || volume.volume_id}</a>
@@ -91,6 +93,11 @@
 						{volume.device_name ? `Device ${volume.device_name}` : 'Device not observed'}
 						{volume.read_only ? ' · read only' : ''}
 					</span>
+					{#if serial}
+						<span data-testid={`expert-volume-serial-${volume.volume_id}`}>
+							Serial <code>{serial.serial}</code> ({serial.byIdPath})
+						</span>
+					{/if}
 				</div>
 			{/each}
 		</div>

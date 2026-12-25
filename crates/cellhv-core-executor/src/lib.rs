@@ -87,6 +87,9 @@ pub enum RuntimeFailure {
     AttachDiskBufferedIo,
     /// E09 (#936): the live disk's identity/open mode could not be established.
     AttachDiskLiveSpecUnresolved,
+    /// #1251: the live disk exists but carries a different serial than the
+    /// requested one; never persist the requested serial or report success.
+    AttachDiskSerialMismatch,
     /// E09 (#936): an add-disk may have reached the VMM but its effect could
     /// not be verified. The device may be live; never unwind the session.
     AttachDiskLiveStateUnknown,
@@ -222,6 +225,7 @@ impl RuntimeFailure {
             Self::ResourceExhausted => "RESOURCE_EXHAUSTED",
             Self::AttachDiskBufferedIo => "ATTACH_DISK_BUFFERED_IO",
             Self::AttachDiskLiveSpecUnresolved => "ATTACH_DISK_LIVE_SPEC_UNRESOLVED",
+            Self::AttachDiskSerialMismatch => "ATTACH_DISK_SERIAL_MISMATCH",
             Self::AttachDiskLiveStateUnknown => "ATTACH_DISK_LIVE_STATE_UNKNOWN",
             Self::AttachDiskNotApplied => "ATTACH_DISK_NOT_APPLIED",
             Self::AttachNetLiveSpecUnresolved => "ATTACH_NET_LIVE_SPEC_UNRESOLVED",

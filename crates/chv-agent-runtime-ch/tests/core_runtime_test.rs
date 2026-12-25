@@ -7547,6 +7547,21 @@ async fn create_vm_nfs_open_shapes_the_export_locator_options_and_direct() {
         "a migratable nfs disk must be created with O_DIRECT"
     );
     assert!(!config.disks[0].read_only);
+    let expected_serial = chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-nfs").unwrap();
+    assert_eq!(
+        config.disks[0].serial.as_deref(),
+        Some(expected_serial.as_str()),
+        "serial must derive from the durable storage_ref, not the attachment id"
+    );
+    assert_ne!(
+        config.disks[0].serial.as_deref(),
+        Some(
+            chv_hypervisor_api::virtio_blk_serial_for_volume_id("disk-0")
+                .unwrap()
+                .as_str()
+        ),
+        "ephemeral attachment id must never determine guest disk identity"
+    );
 }
 
 /// #950: a create-time NFS volume is exported as `{volume_id}.img` even when
@@ -7808,7 +7823,7 @@ async fn stopped_vm_attach_persists_the_disk_for_the_next_boot() {
     );
 
     let attachment = StorageAttachmentRef {
-        attachment_id: "vol-stopped".to_string(),
+        attachment_id: "attach-stopped".to_string(),
         storage_ref: "vol-stopped".to_string(),
         read_only: false,
         size_bytes: None,
@@ -7860,7 +7875,8 @@ async fn stopped_vm_attach_persists_the_disk_for_the_next_boot() {
     assert_eq!(disks.len(), 1, "the attachment must be staged: {payload}");
     assert_eq!(
         disks[0].get("id").and_then(|v| v.as_str()),
-        Some("vol-stopped")
+        Some("attach-stopped"),
+        "the device id remains the explicit attachment id"
     );
     assert_eq!(
         disks[0].get("path").and_then(|v| v.as_str()),
@@ -7870,6 +7886,22 @@ async fn stopped_vm_attach_persists_the_disk_for_the_next_boot() {
         disks[0].get("direct").and_then(|v| v.as_bool()),
         Some(true),
         "the O_DIRECT intent must survive into the next boot"
+    );
+    let expected_serial =
+        chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-stopped").unwrap();
+    assert_eq!(
+        disks[0].get("serial").and_then(|v| v.as_str()),
+        Some(expected_serial.as_str()),
+        "the staged next-boot disk must carry the durable volume id serial"
+    );
+    assert_ne!(
+        disks[0].get("serial").and_then(|v| v.as_str()),
+        Some(
+            chv_hypervisor_api::virtio_blk_serial_for_volume_id("attach-stopped")
+                .unwrap()
+                .as_str()
+        ),
+        "the ephemeral attachment id must not drive the persisted serial"
     );
 }
 
@@ -13556,6 +13588,22 @@ async fn online_attach_requires_observed_device_presence_and_records_durable_evi
     assert_eq!(
         params[0].path,
         PathBuf::from(format!("/dev/mock/{ONLINE_ATTACH_VOLUME}"))
+    );
+    let expected_serial =
+        chv_hypervisor_api::virtio_blk_serial_for_volume_id(ONLINE_ATTACH_VOLUME).unwrap();
+    assert_eq!(
+        params[0].serial.as_deref(),
+        Some(expected_serial.as_str()),
+        "online attach serial must derive from the durable volume id"
+    );
+    assert_ne!(
+        params[0].serial.as_deref(),
+        Some(
+            chv_hypervisor_api::virtio_blk_serial_for_volume_id(ONLINE_ATTACH_ATTACHMENT)
+                .unwrap()
+                .as_str()
+        ),
+        "the distinct attachment id must not become the virtio-blk serial"
     );
     assert_eq!(params[0].image_type.as_deref(), Some("raw"));
     assert!(!params[0].read_only);

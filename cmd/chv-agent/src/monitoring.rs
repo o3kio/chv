@@ -1138,6 +1138,7 @@ mod tests {
                 path: image_qcow2,
                 read_only: true,
                 id: None,
+                serial: None,
                 image_type: None,
                 direct: false,
             }],

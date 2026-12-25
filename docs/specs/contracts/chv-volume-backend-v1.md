@@ -263,6 +263,57 @@ A declared `qcow2` never implies migration: `migratable=true` still requires
 non-`nfs` volume whose `volumes.image_type` is `qcow2`; a `raw` row emits no
 key at all.
 
+#### 4.2.2 Guest virtio-blk identity (`serial`) (#1251)
+
+Every CHV data disk presented to Cloud Hypervisor carries a deterministic
+virtio-blk `serial` derived from the durable CHV volume id:
+`DiskSpec.volume_id` on the legacy path and
+`StorageAttachmentRef.storage_ref` on the Core-managed path — never the
+ephemeral `attachment_id`, attachment handle, or device id. The generated
+cloud-init seed ISO is outside this scheme and keeps no `serial` field; pre-serial
+definitions remain valid and omit the key.
+
+- **Scheme:** exactly 20 ASCII bytes, `chv` followed by the first 17 lowercase
+  hex characters of `SHA-256("chv-virtio-blk-serial-v1:" + volume_id)` (68 bits
+  of hash, with a recognizable CHV prefix). The mapping is deterministic and
+  practically one-to-one. The durable volume id MUST pass the canonical safe-id
+  contract (non-empty, at most 128 ASCII `[A-Za-z0-9._-]` characters); empty,
+  path-like, non-ASCII, control-byte, or otherwise unsafe ids are refused with
+  `INVALID_ARGUMENT` rather than ambiguously truncated.
+- **Guest visibility:** a guest Linux system exposes the device as
+  `/dev/disk/by-id/virtio-<serial>`. The serial is read-only in the control
+  plane and WebUI (VM Hardware → Disks, the VM summary attachments, and the
+  technical-details volume list show the serial plus the by-id hint). Backfilling
+  or changing a serial on an existing definition never mutates a live device in
+  place: a disk created or hot-added with a serial carries it in the
+  Cloud Hypervisor payload, and the guest observes the persisted serial on the
+  next cold boot/respawn. A pre-serial persisted `vm-config.json` is not
+  backfilled by stop/start or respawn; serial-aware operations refuse it, and the
+  VM must be recreated/rebuilt through the create path (or its config otherwise
+  regenerated with derived serials) before the guest or migration sees a serial.
+- **Create and hot-add:** both `vm.create` and live `/vm.add-disk` payloads carry
+  the same serial for the same durable volume id, and a hot-added disk persists
+  the serial into `vm-config.json` so respawn replays the same guest identity.
+  Live hot-add replay compares the requested serial against the live `vm.info`
+  serial: a missing/malformed or divergent live serial fails closed without
+  persisting the requested serial. Legacy callers that omit `serial` keep
+  pre-serial behavior; an already persisted serial is not erased.
+- **Legacy `AddDisk` fallback:** the legacy `AddDiskRequest` contract has no
+  separate volume-id field. Its `disk_id` is treated as the durable CHV volume
+  id fallback (the same identity legacy create emits as the disk `id`); empty or
+  unsafe `disk_id` values are refused.
+- **Restore/migration:** snapshot restore comparison validates every present
+  serial (non-empty, at most 20 bytes, printable ASCII without control bytes;
+  malformed/non-string values fail closed) and requires snapshot and persisted
+  configs to match; absent/null serials remain compatible for pre-serial
+  configs. Shared-storage migration preflight on the source requires each
+  applied data disk's persisted serial to equal the deterministic serial of its
+  declared `storage_ref` and derives destination disks from the same durable id;
+  missing or mismatched serials fail closed as `MIGRATION_DISK_SPEC_UNRESOLVED`.
+  Stop/start or respawn does not backfill a pre-serial source config; recreate or
+  rebuild the VM through the create path (or regenerate `vm-config.json` with the
+  derived serials) before retrying migration.
+
 ### 4.3 `detach`
 
 Releases the attachment after the consumer proves I/O cannot be in flight.

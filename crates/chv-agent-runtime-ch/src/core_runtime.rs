@@ -937,6 +937,7 @@ impl CloudHypervisorCoreRuntime {
             ChvError::AttachDiskLiveSpecUnresolved { .. } => {
                 RuntimeFailure::AttachDiskLiveSpecUnresolved
             }
+            ChvError::AttachDiskSerialMismatch { .. } => RuntimeFailure::AttachDiskSerialMismatch,
             ChvError::AttachDiskLiveStateUnknown { .. } => {
                 RuntimeFailure::AttachDiskLiveStateUnknown
             }
@@ -1508,6 +1509,9 @@ impl CloudHypervisorCoreRuntime {
             declared_image_type(storage.image_type.as_deref()).map_err(Self::map_err)?;
         let mut normalized = storage.clone();
         normalized.image_type = image_type.map(str::to_string);
+        let serial =
+            chv_hypervisor_api::virtio_blk_serial_for_volume_id(storage.storage_ref.as_str())
+                .map_err(Self::map_err)?;
         let (handle, export_path) = self
             .open_and_attach_volume_handle(&normalized, vm_dir, vm_id, op_id, None)
             .await?;
@@ -1516,6 +1520,7 @@ impl CloudHypervisorCoreRuntime {
             path: PathBuf::from(export_path),
             read_only: storage.read_only,
             id: Some(storage.attachment_id.clone()),
+            serial: Some(serial),
             // The declared image type wins; `None` keeps the historical
             // path-extension fallback unchanged.
             image_type: normalized.image_type.clone(),
@@ -1769,6 +1774,9 @@ impl CloudHypervisorCoreRuntime {
         // silently becoming Raw (or falling back to autodetect).
         let image_type =
             declared_image_type(attachment.image_type.as_deref()).map_err(Self::map_err)?;
+        let serial =
+            chv_hypervisor_api::virtio_blk_serial_for_volume_id(attachment.storage_ref.as_str())
+                .map_err(Self::map_err)?;
         // Normalize the value the stord open sees as well: the nfs locator
         // option producer only accepts the lowercase tokens, while the
         // declared identity comparison above is deliberately case-insensitive.
@@ -1872,6 +1880,7 @@ impl CloudHypervisorCoreRuntime {
                 path: PathBuf::from(&export_path),
                 read_only: false,
                 id: Some(explicit_attachment_id.clone()),
+                serial: Some(serial.clone()),
                 image_type: Some("raw".to_string()),
                 direct: false,
             };
@@ -1986,6 +1995,7 @@ impl CloudHypervisorCoreRuntime {
             path: PathBuf::from(&export_path),
             read_only: attachment.read_only,
             id: Some(attachment.attachment_id.clone()),
+            serial: Some(serial.clone()),
             image_type: image_type.map(str::to_string),
             direct: attachment.direct.unwrap_or(false),
         };
@@ -7045,6 +7055,7 @@ impl CloudHypervisorCoreRuntime {
         struct PersistedDisk<'a> {
             id: Option<&'a str>,
             path: Option<&'a str>,
+            serial: Option<&'a str>,
             read_only: bool,
             image_type: Option<&'a str>,
             direct: bool,
@@ -7057,7 +7068,7 @@ impl CloudHypervisorCoreRuntime {
             let Some(object) = disk.as_object() else {
                 return Err(unresolved_spec(format!("disks[{index}] is not an object")));
             };
-            for field in ["id", "path", "image_type"] {
+            for field in ["id", "path", "image_type", "serial"] {
                 if let Some(value) = object.get(field) {
                     if !value.is_string() {
                         return Err(unresolved_spec(format!(
@@ -7065,6 +7076,10 @@ impl CloudHypervisorCoreRuntime {
                         )));
                     }
                 }
+            }
+            if let Some(serial) = object.get("serial").and_then(|value| value.as_str()) {
+                chv_hypervisor_api::validate_virtio_blk_serial(serial)
+                    .map_err(|reason| unresolved_spec(format!("disks[{index}].serial {reason}")))?;
             }
             for field in ["readonly", "direct"] {
                 if let Some(value) = object.get(field) {
@@ -7078,6 +7093,7 @@ impl CloudHypervisorCoreRuntime {
             parsed.push(PersistedDisk {
                 id: object.get("id").and_then(|value| value.as_str()),
                 path: object.get("path").and_then(|value| value.as_str()),
+                serial: object.get("serial").and_then(|value| value.as_str()),
                 read_only: object
                     .get("readonly")
                     .and_then(|value| value.as_bool())
@@ -7125,6 +7141,13 @@ impl CloudHypervisorCoreRuntime {
             .map_err(|reason| unresolved(format!("nfs locator path is invalid: {reason}")))?
             .to_string_lossy()
             .into_owned();
+            let expected_serial =
+                chv_hypervisor_api::virtio_blk_serial_for_volume_id(storage.storage_ref.as_str())
+                    .map_err(|reason| {
+                        unresolved(format!(
+                            "definition volume id cannot derive a deterministic virtio-blk serial: {reason}"
+                        ))
+                    })?;
 
             let mut matching_indices = Vec::new();
             for (index, disk) in parsed.iter().enumerate() {
@@ -7167,6 +7190,22 @@ impl CloudHypervisorCoreRuntime {
                     "vm-config.json entry read-only {} does not match definition {}",
                     disk.read_only, storage.read_only
                 )));
+            }
+            // #1251: the source's applied persisted disk must carry the exact
+            // deterministic serial for the same durable volume id the
+            // destination derives, otherwise the migration would move a guest
+            // device with different by-id identity. Fail closed; stop/start or
+            // respawn does not backfill a pre-serial config, so operators must
+            // recreate/rebuild the VM through the create path or otherwise
+            // regenerate vm-config.json with the derived serials.
+            if disk.serial != Some(expected_serial.as_str()) {
+                return Err(Self::migration_precondition(
+                    "MIGRATION_DISK_SPEC_UNRESOLVED",
+                    format!(
+                        "source vm {vm_id} applied disk {} serial {:?} does not match the deterministic serial {expected_serial:?} for the declared durable volume id; refusing shared-storage migration because the destination serial would differ (stop/start or respawn does not backfill a pre-serial config; recreate/rebuild the VM through the create path or regenerate vm-config.json with the derived serial before retrying)",
+                        storage.storage_ref, disk.serial
+                    ),
+                ));
             }
             let persisted_image_type = canonical_persisted_migration_image_type(disk.image_type)
                 .ok_or_else(|| {
@@ -7215,13 +7254,14 @@ impl CloudHypervisorCoreRuntime {
             };
             let is_recognized_seed_iso = disk.id.is_none()
                 && disk.path == Some(expected_seed_path.as_str())
+                && disk.serial.is_none()
                 && disk.read_only
                 && canonical_persisted_migration_image_type(disk.image_type) == Some("raw")
                 && !disk.direct;
             if !is_recognized_seed_iso {
                 return Err(unaccounted(format!(
-                    "id {:?} path {:?} readonly={} image_type={:?} direct={}",
-                    disk.id, disk.path, disk.read_only, disk.image_type, disk.direct
+                    "id {:?} path {:?} serial {:?} readonly={} image_type={:?} direct={}",
+                    disk.id, disk.path, disk.serial, disk.read_only, disk.image_type, disk.direct
                 )));
             }
             if seed_seen {
@@ -9859,6 +9899,54 @@ impl CloudHypervisorCoreRuntime {
                 )
                 .await);
         }
+        // #1251: derive destination disk serials from the same durable
+        // storage_ref/volume ids the source uses, before any destination side
+        // effect. The destination must carry the exact same guest serial as
+        // the source; an unsafe/unresolvable id fails closed.
+        let disk_serials = match definition
+            .storage
+            .iter()
+            .map(|storage| {
+                chv_hypervisor_api::virtio_blk_serial_for_volume_id(
+                    storage.storage_ref.as_str(),
+                )
+                .map_err(|error| {
+                    Self::migration_precondition(
+                        "MIGRATION_DISK_SPEC_UNRESOLVED",
+                        format!(
+                            "destination storage {} has no valid durable volume id for a deterministic virtio-blk serial: {error}",
+                            storage.storage_ref
+                        ),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, ChvError>>()
+        {
+            Ok(serials) => serials,
+            Err(error) => {
+                let (code, reason) = Self::migration_error_record(&error);
+                warn!(
+                    vm_id = vm_id.as_str(),
+                    operation_id = op_id,
+                    migration_id = migration_id.as_str(),
+                    code = %code,
+                    reason = %reason,
+                    "destination disk serial preflight refused"
+                );
+                let mapped = Self::map_migration_pre_send_err(error);
+                return Err(self
+                    .refuse_migration_or_park(
+                        &authority,
+                        &migration_id,
+                        MigrationRole::Destination,
+                        &operation_id,
+                        &code,
+                        reason,
+                        mapped,
+                    )
+                    .await);
+            }
+        };
         // Commit a durable standby-preparation marker before creating any
         // destination side effect. A crash from here on must fail closed to
         // inspection instead of being mistaken for a fresh destination
@@ -9937,7 +10025,7 @@ impl CloudHypervisorCoreRuntime {
         let mut disks: Vec<VmDiskConfig> = Vec::new();
         let mut nics: Vec<VmNicConfig> = Vec::new();
 
-        for storage in &definition.storage {
+        for (storage, serial) in definition.storage.iter().zip(disk_serials) {
             let normalized = declared_image_type(storage.image_type.as_deref());
             let (backend_class, locator, open_options, image_type) =
                 match self.storage_open_plan(storage, &vm_dir) {
@@ -10049,6 +10137,7 @@ impl CloudHypervisorCoreRuntime {
                 path: PathBuf::from(export_path),
                 read_only: storage.read_only,
                 id: Some(storage.attachment_id.clone()),
+                serial: Some(serial),
                 image_type: image_type.or_else(|| normalized.ok().flatten().map(str::to_string)),
                 direct: storage.direct.unwrap_or(false),
             });

@@ -22,6 +22,25 @@ import type { OperationContext, OperationOutcomePhase } from './operation-outcom
 export const DISK_RESIZE_DISABLED_REASON =
 	'Resize is only available for attached local raw data volumes on a stopped instance';
 
+export const DISK_SERIAL_BY_ID_PREFIX = '/dev/disk/by-id/virtio-';
+
+export const DISK_SERIAL_GUEST_NOTE =
+	'Disk serials are read-only and derived from the durable volume ID; Linux guests expose /dev/disk/by-id/virtio-<serial> for disks created or hot-added with a serial. Pre-serial configs are not backfilled by stop/start or respawn and require VM recreation/rebuild through the create path (or regenerating the config).';
+
+export type DiskSerialPresentation = {
+	serial: string;
+	byIdPath: string;
+};
+
+/** Read-only serial + guest by-id hint for VM disk surfaces (no mutation). */
+export function diskSerialPresentation(
+	serial?: string | null
+): DiskSerialPresentation | null {
+	const value = (serial ?? '').trim();
+	if (!value) return null;
+	return { serial: value, byIdPath: `${DISK_SERIAL_BY_ID_PREFIX}${value}` };
+}
+
 export const GUEST_FILESYSTEM_GROWTH_NOTE =
 	'Resizing grows the virtual disk only; expanding the guest filesystem is the operator\'s job.';
 
