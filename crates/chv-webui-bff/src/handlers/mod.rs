@@ -17,6 +17,7 @@ pub mod migrations;
 pub mod monitoring;
 pub mod netbox;
 pub mod networks;
+pub mod node_rehome;
 pub mod nodes;
 pub mod operations;
 pub mod overview;
