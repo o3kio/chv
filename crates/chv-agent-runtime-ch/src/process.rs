@@ -7274,7 +7274,6 @@ enum PersistedPlacementUpdate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PersistedTopologyAction {
     Leave,
-    UpdateDerived,
     Set(chv_common::hypervisor::CpuTopology),
     Remove,
 }
@@ -7286,29 +7285,58 @@ enum PersistedCoreSchedulingAction {
     Remove,
 }
 
-fn persisted_topology_parts(value: &serde_json::Value) -> Option<(u64, u64, u64, u64)> {
-    let object = value.as_object()?;
-    let threads = object.get("threads_per_core")?.as_u64()?;
-    let cores = object.get("cores_per_die")?.as_u64()?;
-    let dies = object
-        .get("dies_per_package")
-        .or_else(|| object.get("dies_per_socket"))?
-        .as_u64()?;
-    let packages = object
-        .get("packages")
-        .or_else(|| object.get("sockets"))?
-        .as_u64()?;
-    Some((threads, cores, dies, packages))
+fn persisted_topology_invalid() -> ChvError {
+    ChvError::Internal {
+        reason: "persisted vm-config cpus.topology is not a valid complete topology".to_string(),
+    }
 }
 
-fn persisted_topology_is_derived_default(
+fn persisted_topology_dimension(
+    object: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Result<u16, ChvError> {
+    let raw = keys
+        .iter()
+        .find_map(|key| object.get(*key))
+        .ok_or_else(persisted_topology_invalid)?;
+    let value = raw.as_u64().ok_or_else(persisted_topology_invalid)?;
+    let dimension = u16::try_from(value).map_err(|_| persisted_topology_invalid())?;
+    if dimension == 0 {
+        return Err(persisted_topology_invalid());
+    }
+    Ok(dimension)
+}
+
+type PersistedTopologyParts = (u16, u16, u16, u16);
+
+fn persisted_topology_parts(value: &serde_json::Value) -> Result<PersistedTopologyParts, ChvError> {
+    let object = value.as_object().ok_or_else(persisted_topology_invalid)?;
+    let threads = persisted_topology_dimension(object, &["threads_per_core"])?;
+    let cores = persisted_topology_dimension(object, &["cores_per_die"])?;
+    let dies = persisted_topology_dimension(object, &["dies_per_package", "dies_per_socket"])?;
+    let packages = persisted_topology_dimension(object, &["packages", "sockets"])?;
+    Ok((threads, cores, dies, packages))
+}
+
+fn persisted_topology_product(parts: PersistedTopologyParts) -> Result<u64, ChvError> {
+    let (threads, cores, dies, packages) = parts;
+    u64::from(threads)
+        .checked_mul(u64::from(cores))
+        .and_then(|value| value.checked_mul(u64::from(dies)))
+        .and_then(|value| value.checked_mul(u64::from(packages)))
+        .ok_or_else(persisted_topology_invalid)
+}
+
+fn persisted_topology_with_product(
     value: &serde_json::Value,
     boot_vcpus: u32,
-) -> Option<(bool, u64)> {
-    let (threads, cores, dies, packages) = persisted_topology_parts(value)?;
-    let old_vcpus = u64::from(boot_vcpus);
-    let derived = threads == 1 && dies == 1 && packages == 1 && cores == old_vcpus;
-    Some((derived, threads * cores * dies * packages))
+) -> Result<(PersistedTopologyParts, u64), ChvError> {
+    let parts = persisted_topology_parts(value)?;
+    let product = persisted_topology_product(parts)?;
+    if product != u64::from(boot_vcpus) {
+        return Err(persisted_topology_invalid());
+    }
+    Ok((parts, product))
 }
 
 fn persisted_placement_matches(
@@ -7323,24 +7351,27 @@ fn persisted_placement_matches(
     else {
         return Ok(true);
     };
+    let existing_topology = cpus_object.get("topology").filter(|value| !value.is_null());
     let topology_matches = match topology {
-        Some(target) => cpus_object.get("topology").is_some_and(|value| {
-            persisted_topology_parts(value)
-                == Some((
-                    u64::from(target.threads_per_core),
-                    u64::from(target.cores_per_die),
-                    u64::from(target.dies_per_package),
-                    u64::from(target.packages),
-                ))
-        }),
-        None => match cpus_object.get("topology") {
-            None | Some(serde_json::Value::Null) => true,
-            Some(value) => persisted_topology_is_derived_default(value, existing_boot_vcpus)
-                .map(|(derived, _)| derived)
-                .ok_or_else(|| ChvError::Internal {
-                    reason: "persisted vm-config cpus.topology is not a complete topology"
-                        .to_string(),
-                })?,
+        Some(target) => match existing_topology {
+            Some(value) => {
+                let (parts, _) = persisted_topology_with_product(value, existing_boot_vcpus)?;
+                parts
+                    == (
+                        target.threads_per_core,
+                        target.cores_per_die,
+                        target.dies_per_package,
+                        target.packages,
+                    )
+            }
+            None => false,
+        },
+        None => match existing_topology {
+            None => true,
+            Some(value) => {
+                let _ = persisted_topology_with_product(value, existing_boot_vcpus)?;
+                false
+            }
         },
     };
     let core_matches = match core_scheduling {
@@ -7350,7 +7381,10 @@ fn persisted_placement_matches(
                 .and_then(serde_json::Value::as_str)
                 == Some(target.as_str())
         }
-        None => !cpus_object.contains_key("core_scheduling"),
+        None => matches!(
+            cpus_object.get("core_scheduling"),
+            None | Some(serde_json::Value::Null)
+        ),
     };
     Ok(topology_matches && core_matches)
 }
@@ -7411,26 +7445,16 @@ fn rewrite_persisted_compute_payload(
         PersistedPlacementUpdate::Preserve => match existing_topology {
             None => PersistedTopologyAction::Leave,
             Some(value) => {
-                let (derived, product) =
-                    persisted_topology_is_derived_default(value, existing_boot_vcpus).ok_or_else(
-                        || ChvError::Internal {
-                            reason: "persisted vm-config cpus.topology is not a complete topology"
-                                .to_string(),
-                        },
-                    )?;
-                if derived {
-                    PersistedTopologyAction::UpdateDerived
-                } else {
-                    if product != u64::from(cpus) {
-                        return Err(ChvError::InvalidArgument {
-                            field: "cpus.topology".to_string(),
-                            reason: format!(
-                                "cannot change vcpus from {existing_boot_vcpus} to {cpus}: the explicit persisted topology product is {product}; update or clear cpus.topology first"
-                            ),
-                        });
-                    }
-                    PersistedTopologyAction::Leave
+                let (_, product) = persisted_topology_with_product(value, existing_boot_vcpus)?;
+                if product != u64::from(cpus) {
+                    return Err(ChvError::InvalidArgument {
+                        field: "cpus.topology".to_string(),
+                        reason: format!(
+                            "cannot change vcpus from {existing_boot_vcpus} to {cpus}: the explicit persisted topology product is {product}; update or clear cpus.topology first"
+                        ),
+                    });
                 }
+                PersistedTopologyAction::Leave
             }
         },
         PersistedPlacementUpdate::Replace { topology, .. } => match topology {
@@ -7443,23 +7467,7 @@ fn rewrite_persisted_compute_payload(
                 })?;
                 PersistedTopologyAction::Set(target)
             }
-            None => match existing_topology {
-                None => PersistedTopologyAction::Remove,
-                Some(value) => {
-                    let (derived, _) =
-                        persisted_topology_is_derived_default(value, existing_boot_vcpus)
-                            .ok_or_else(|| ChvError::Internal {
-                                reason:
-                                    "persisted vm-config cpus.topology is not a complete topology"
-                                        .to_string(),
-                            })?;
-                    if derived {
-                        PersistedTopologyAction::UpdateDerived
-                    } else {
-                        PersistedTopologyAction::Remove
-                    }
-                }
-            },
+            None => PersistedTopologyAction::Remove,
         },
     };
     let core_scheduling_action = match placement {
@@ -7481,14 +7489,6 @@ fn rewrite_persisted_compute_payload(
     cpus_object.insert("max_vcpus".to_string(), serde_json::Value::from(cpus));
     match topology_action {
         PersistedTopologyAction::Leave => {}
-        PersistedTopologyAction::UpdateDerived => {
-            if let Some(topology) = cpus_object
-                .get_mut("topology")
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                topology.insert("cores_per_die".to_string(), serde_json::Value::from(cpus));
-            }
-        }
         PersistedTopologyAction::Set(target) => {
             cpus_object.insert(
                 "topology".to_string(),
@@ -33281,12 +33281,6 @@ done
             "cpus": {
                 "boot_vcpus": cpus,
                 "max_vcpus": cpus,
-                "topology": {
-                    "threads_per_core": 1,
-                    "cores_per_die": cpus,
-                    "dies_per_socket": 1,
-                    "sockets": 1,
-                },
             },
             "memory": {
                 "size": memory_bytes,
@@ -33463,9 +33457,9 @@ done
             persisted.pointer("/cpus/max_vcpus").unwrap(),
             &serde_json::json!(4)
         );
-        assert_eq!(
-            persisted.pointer("/cpus/topology/cores_per_die").unwrap(),
-            &serde_json::json!(4)
+        assert!(
+            persisted.pointer("/cpus/topology").is_none(),
+            "absent placement must stay absent across a vCPU update"
         );
         assert_eq!(
             persisted.pointer("/memory/size").unwrap(),
@@ -46046,9 +46040,9 @@ while True:
             let persisted: serde_json::Value = serde_json::from_str(&persisted_text).unwrap();
             assert_eq!(persisted["cpus"]["boot_vcpus"], target_cpus, "{label}");
             assert_eq!(persisted["cpus"]["max_vcpus"], target_cpus, "{label}");
-            assert_eq!(
-                persisted["cpus"]["topology"]["cores_per_die"], target_cpus,
-                "{label}"
+            assert!(
+                persisted["cpus"].get("topology").is_none(),
+                "{label}: absent placement must stay absent across resize"
             );
             assert_eq!(persisted["memory"]["size"], 4096, "{label}");
             let target_net_queues = 2 * target_cpus.min(4);
@@ -50016,6 +50010,224 @@ while True:
                 "core_scheduling": "Vcpu"
             })
         );
+    }
+
+    #[tokio::test]
+    async fn update_vm_compute_spec_clears_explicit_default_shaped_topology() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-update-default-topology";
+        let vm_dir = dir.path().join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+        let original = serde_json::json!({
+            "cpus": {"boot_vcpus": 4, "max_vcpus": 4},
+            "memory": {"size": 4096},
+            "payload": {"kernel": "/kernel"},
+            "disks": [],
+            "net": [],
+            "serial": {"mode": "Off"},
+            "console": {"mode": "Off"}
+        });
+        std::fs::write(&config_path, original.to_string()).unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        adapter.adopt_running_vms(dir.path()).await.unwrap();
+
+        let default_shaped = chv_common::hypervisor::CpuTopology {
+            threads_per_core: 1,
+            cores_per_die: 4,
+            dies_per_package: 1,
+            packages: 1,
+        };
+        let compute = cellhv_core_types::ComputeSpec::new_with_placement(
+            4,
+            4096,
+            Some(default_shaped),
+            Some(chv_common::hypervisor::CoreScheduling::Off),
+        )
+        .unwrap();
+        adapter
+            .update_vm_compute_spec(vm_id, &compute, None, Some("op-default-topology-set"))
+            .await
+            .expect("explicit default-shaped topology must persist");
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted["cpus"],
+            serde_json::json!({
+                "boot_vcpus": 4,
+                "max_vcpus": 4,
+                "topology": {
+                    "threads_per_core": 1,
+                    "cores_per_die": 4,
+                    "dies_per_package": 1,
+                    "packages": 1
+                },
+                "core_scheduling": "Off"
+            })
+        );
+
+        // Clearing explicit topology must remove the key even though its shape
+        // matches the legacy cpu_nested derived default, and readback must
+        // converge to absent placement.
+        let clear = cellhv_core_types::ComputeSpec::new(4, 4096).unwrap();
+        let outcome = adapter
+            .update_vm_compute_spec(vm_id, &clear, None, Some("op-default-topology-clear"))
+            .await
+            .expect("clearing explicit default-shaped topology must persist");
+        assert_eq!(outcome, ComputeUpdateOutcome::PersistedForNextBoot);
+        let cleared: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            cleared["cpus"],
+            serde_json::json!({"boot_vcpus": 4, "max_vcpus": 4}),
+            "clear must remove explicit default-shaped topology and core_scheduling"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_update_and_resize_refuse_explicit_default_shaped_topology_change() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-legacy-default-topology-update";
+        let vm_dir = dir.path().join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+        let mut original = compute_update_payload(2, 2048);
+        original["cpus"]["topology"] = serde_json::json!({
+            "threads_per_core": 1,
+            "cores_per_die": 2,
+            "dies_per_package": 1,
+            "packages": 1
+        });
+        std::fs::write(&config_path, original.to_string()).unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        adapter.adopt_running_vms(dir.path()).await.unwrap();
+
+        let before = std::fs::read_to_string(&config_path).unwrap();
+        let error = adapter
+            .update_vm_compute(vm_id, 4, 4096, None, Some("op-default-topology-resize"))
+            .await
+            .expect_err("explicit default-shaped topology must not be silently rewritten");
+        assert!(
+            matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "cpus.topology"),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            before,
+            "refusal must leave persisted config unchanged"
+        );
+
+        // Same-vCPU memory update preserves the explicit topology.
+        adapter
+            .update_vm_compute(vm_id, 2, 4096, None, Some("op-default-topology-memory"))
+            .await
+            .expect("memory-only update must preserve explicit default-shaped topology");
+        let preserved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            preserved["cpus"]["topology"]["cores_per_die"],
+            serde_json::json!(2)
+        );
+
+        // The legacy live resize path must also refuse before any write or
+        // live `vm.resize` request.
+        let live_dir = tempfile::tempdir_in("/tmp").unwrap();
+        let live_vm_id = "vm-legacy-default-topology-live";
+        let (live_adapter, mock, _console_peer, live_vm_dir) =
+            hotplug_test_adapter(live_dir.path(), live_vm_id, vec![], 4).await;
+        let live_config_path = vm_config_file(&live_vm_dir);
+        let mut live_fixture = compute_update_payload(2, 2048);
+        live_fixture["net"] = serde_json::json!([]);
+        live_fixture["cpus"]["topology"] = serde_json::json!({
+            "threads_per_core": 1,
+            "cores_per_die": 2,
+            "dies_per_package": 1,
+            "packages": 1
+        });
+        std::fs::write(&live_config_path, live_fixture.to_string()).unwrap();
+        mock.set_vm_info_state("Running");
+        mock.set_vm_info_compute(2, 2, 2048, None, 0);
+        let live_before = std::fs::read_to_string(&live_config_path).unwrap();
+        let error = live_adapter
+            .resize_vm(
+                live_vm_id,
+                Some(4),
+                None,
+                Some("op-default-topology-live-resize"),
+            )
+            .await
+            .expect_err("legacy live resize must refuse explicit topology product mismatch");
+        assert!(
+            matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "cpus.topology"),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&live_config_path).unwrap(),
+            live_before,
+            "refusal must leave persisted config unchanged"
+        );
+        let requests = mock.requests();
+        assert_eq!(
+            requests.len(),
+            1,
+            "live resize must not be sent after placement refusal: {requests:?}"
+        );
+        assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+        teardown_watchdog_vm(&live_adapter, live_vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn persisted_placement_rejects_out_of_bounds_or_overflowing_topology() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        adapter.adopt_running_vms(dir.path()).await.unwrap();
+        let clear = cellhv_core_types::ComputeSpec::new(2, 4096).unwrap();
+
+        for (label, topology) in [
+            (
+                "u16-overflow dimension",
+                serde_json::json!({
+                    "threads_per_core": 1,
+                    "cores_per_die": u64::from(u16::MAX) + 1,
+                    "dies_per_package": 1,
+                    "packages": 1
+                }),
+            ),
+            (
+                "huge dimension",
+                serde_json::json!({
+                    "threads_per_core": 1,
+                    "cores_per_die": u64::MAX,
+                    "dies_per_package": 1,
+                    "packages": 1
+                }),
+            ),
+            (
+                "zero dimension",
+                serde_json::json!({
+                    "threads_per_core": 1,
+                    "cores_per_die": 0,
+                    "dies_per_package": 1,
+                    "packages": 2
+                }),
+            ),
+        ] {
+            let vm_id = format!("vm-bad-persisted-topology-{}", label.replace(' ', "-"));
+            let vm_dir = dir.path().join("vms").join(&vm_id);
+            std::fs::create_dir_all(&vm_dir).unwrap();
+            let config_path = vm_config_file(&vm_dir);
+            let mut fixture = compute_update_payload(2, 2048);
+            fixture["cpus"]["topology"] = topology;
+            std::fs::write(&config_path, fixture.to_string()).unwrap();
+            let error = adapter
+                .update_vm_compute_spec(&vm_id, &clear, None, Some("op-bad-persisted-topology"))
+                .await
+                .expect_err("corrupt persisted topology must fail closed");
+            assert!(
+                matches!(error, ChvError::Internal { .. }),
+                "{label}: expected Internal, got {error:?}"
+            );
+        }
     }
 
     #[tokio::test]

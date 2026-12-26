@@ -8720,5 +8720,26 @@ mod tests {
             .is_err(),
             "explicit live core_scheduling must not match absent persisted opt-in"
         );
+
+        // Cloud Hypervisor's derived-default topology (1,max_vcpus,1,1) and
+        // default core_scheduling Vm normalize to absence by design, so they
+        // are equivalent to an absent persisted opt-in.
+        let mut snapshot_ch_defaults = full_ch_default_config(&vm_dir);
+        snapshot_ch_defaults["cpus"]["max_vcpus"] = json!(2);
+        snapshot_ch_defaults["cpus"]["topology"] = json!({
+            "threads_per_core": 1,
+            "cores_per_die": 2,
+            "dies_per_package": 1,
+            "packages": 1
+        });
+        assert_eq!(
+            validate_snapshot_config_against_persisted(
+                &snapshot_ch_defaults,
+                &persisted_default,
+                &vm_dir
+            ),
+            Ok(()),
+            "Cloud Hypervisor derived-default topology/default Vm normalize equivalent to absence"
+        );
     }
 }

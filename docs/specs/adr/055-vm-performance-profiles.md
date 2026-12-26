@@ -167,21 +167,32 @@ passthrough.
   paths resolve the legacy spec placement and pass the same fields.
 - **Next-boot persistence.** Stopped/next-boot compute updates persist the
   replacement placement into `vm-config.json` with atomic write, readback,
-  and placement-match verification. Legacy compute updates preserve existing
-  placement; a vCPU change with explicit topology must keep the product equal
-  and is otherwise refused. Running VMs whose placement would change are
-  refused with typed unsupported before any config write or VMM call;
-  running VMs already converged may persist platform metadata without
-  changing the live VMM. Stop/start/respawn reuse the persisted config or
-  projected definition placement, so configured fields survive restarts.
+  and placement-match verification. Explicit absence clears the keys; the
+  placement-match check requires both keys absent (`null` accepted) after a
+  clear. Legacy compute updates (`Preserve`) preserve any persisted topology
+  as explicit placement — including the default-shaped
+  `(1,old_vcpus,1,1)` layout — and refuse a vCPU change whose product no
+  longer matches rather than silently rewriting the topology; changing or
+  clearing such topology requires an explicit Core `UpdateVm` placement or
+  legacy `profile: standard` update. Corrupt persisted topology dimensions
+  (out of `u16` bounds, zero, or overflowing product) fail closed with a typed
+  internal error. Running VMs whose placement would change are refused with
+  typed unsupported before any config write or VMM call; running VMs already
+  converged may persist platform metadata without changing the live VMM.
+  Stop/start/respawn reuse the persisted config or projected definition
+  placement, so configured fields survive restarts.
 - **Restore normalization/comparison.** The snapshot config normalizer
   validates topology bounds/product and normalizes Cloud Hypervisor defaults
-  (`topology` derived default and `core_scheduling = Vm`). Restore comparison
-  compares the normalized `topology` and `core_scheduling` fields, verified by
-  slice-1 mismatch tests: matching explicit values normalize equal; different
-  topology, different core scheduling, Cloud Hypervisor's default `Vm` against
-  persisted `Off`, or explicit live values against an absent persisted opt-in
-  all fail closed.
+  (`topology` derived default `(1,max_vcpus,1,1)` and `core_scheduling = Vm`)
+  to absence. Restore comparison compares the normalized `topology` and
+  `core_scheduling` fields, verified by slice-1 mismatch tests: matching
+  explicit values normalize equal; different topology, different core
+  scheduling, Cloud Hypervisor's default `Vm` against persisted `Off`, and
+  non-default explicit live values (a non-derived topology or `Off`/`Vcpu`)
+  against an absent persisted opt-in all fail closed. Because the normalizer
+  intentionally treats Cloud Hypervisor's derived-default topology and
+  default `Vm` as equivalent to absence, those default live values normalize
+  equal to an absent persisted opt-in.
 - **Migration refusal in slice 1.** The control plane has no durable
   desired-state/migration carrier for these fields, and slice 1 adds no DB
   migration. `validate_migration_definition` refuses any definition with

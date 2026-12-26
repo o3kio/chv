@@ -43,9 +43,12 @@ bounds/product/vCPU-cap validation; named-profile boundary resolution
 (`standard` clears/sets nothing supported; `dedicated`/`numa-aligned` fail
 closed unsupported); Core/legacy conversion/update/resize parity; legacy
 cache import and projection round trips; stopped next-boot persistence
-(preserve/replace/clear and mismatch refusal); running placement-change refusal
-before config/VMM side effects; restore config normalization/mismatch refusal;
-and migration preflight refusal for explicit placement.
+(preserve/replace/clear including clearing explicit default-shaped topology
+and refusing legacy resize of `(1,vcpus,1,1)`; malformed persisted topology
+bounds fail-closed; mismatch refusal); running placement-change refusal before
+config/VMM side effects; restore config normalization/mismatch refusal
+(including documented derived-default topology/default `Vm` equivalence to
+absence); and migration preflight refusal for explicit placement.
 
 These tests prove serialization, validation, persistence, and refusal behavior
 only. They do not substitute for the host/guest qualification needed by ADR-055
