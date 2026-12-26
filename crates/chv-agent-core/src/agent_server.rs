@@ -4469,6 +4469,13 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         vm_spec
             .validate()
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        // #1252a: derive the tap's multi_queue requirement from vm_spec.cpus
+        // before any stord/nwd side effect; fail closed on an invalid count.
+        let nic_multi_queue =
+            chv_agent_runtime_ch::process::multi_queue_required_for_boot_vcpus(vm_spec.cpus)
+                .map_err(|reason| {
+                    Status::invalid_argument(format!("invalid cpus for network tap: {reason}"))
+                })?;
         let op_id = meta.operation_id.as_str();
         let mut disks = Vec::new();
         let mut prepared = PreparedVolumes::new();
@@ -4806,7 +4813,14 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 {
                     warn!(network_id = %nic.network_id, error = %e, "failed to ensure network topology in create_vm");
                 }
-                let nic_id = format!("{}-{}", vm.vm_id, nic.network_id);
+                let attachment_id = nic.attachment_id.clone().unwrap_or_else(|| {
+                    cellhv_nodecache_migration::legacy_network_attachment_id(
+                        &vm.vm_id,
+                        &nic.network_id,
+                    )
+                });
+                let nic_id =
+                    chv_agent_runtime_ch::process::network_port_id(&attachment_id, &nic.network_id);
                 let nic_result = nwd
                     .attach_vm_nic(
                         &nic_id,
@@ -4815,6 +4829,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                         &nic.mac_address,
                         &nic.ip_address,
                         "",
+                        nic_multi_queue,
                         Some(op_id),
                     )
                     .await;
@@ -4838,6 +4853,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 };
                 prepared.record_nic(&nic_id, &nic.network_id, &nic.mac_address);
                 nics.push(chv_hypervisor_api::VmNicConfig {
+                    id: Some(nic_id.clone()),
                     network_id: nic.network_id.clone(),
                     mac_address: nic.mac_address.clone(),
                     ip_address: nic.ip_address.clone(),
@@ -4859,10 +4875,21 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             let nics = vm_spec
                 .nics
                 .iter()
-                .map(|nic| VmNicAttachment {
-                    nic_id: format!("{}-{}", vm.vm_id, nic.network_id),
-                    network_id: nic.network_id.clone(),
-                    mac_address: nic.mac_address.clone(),
+                .map(|nic| {
+                    let attachment_id = nic.attachment_id.clone().unwrap_or_else(|| {
+                        cellhv_nodecache_migration::legacy_network_attachment_id(
+                            &vm.vm_id,
+                            &nic.network_id,
+                        )
+                    });
+                    VmNicAttachment {
+                        nic_id: chv_agent_runtime_ch::process::network_port_id(
+                            &attachment_id,
+                            &nic.network_id,
+                        ),
+                        network_id: nic.network_id.clone(),
+                        mac_address: nic.mac_address.clone(),
+                    }
                 })
                 .collect::<Vec<_>>();
             cache.observe_vm_generation(&vm.vm_id, &meta.desired_state_version);
@@ -6365,6 +6392,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             &self.cache,
             &self.stord_socket,
             &self.nwd_socket,
+            &self.runtime_dir,
             self.volume_leases.as_ref(),
             &inner.vm_id,
             Some(&meta.operation_id),
@@ -13394,7 +13422,7 @@ mod tests {
         );
         assert_eq!(
             tracker.detached_nics.lock().unwrap().as_slice(),
-            ["vm-boot-fail-net-1".to_string()],
+            ["vm-boot-fail-net-1::net-1".to_string()],
             "the attached NIC must be detached"
         );
         assert_eq!(
@@ -21584,7 +21612,7 @@ mod tests {
 
         assert_eq!(
             tracker.detached_nics.lock().unwrap().as_slice(),
-            ["vm-rt-net-1".to_string()],
+            ["vm-rt-net-1::net-1".to_string()],
             "the attached NIC must be detached"
         );
         assert_eq!(

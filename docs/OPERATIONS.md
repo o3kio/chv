@@ -1432,6 +1432,82 @@ grep -n '<mac>' /var/lib/chv/nwd/dhcp/dnsmasq-<network>.hosts
 kill -HUP "$(cat /run/chv/nwd/dnsmasq-<network>.pid)"
 ```
 
+### Virtio Multiqueue TAPs (#1252a)
+
+New VM payloads derive virtio queueing from boot vCPUs (cap 4): data disks
+use `num_queues = min(boot_vcpus, 4)` and NICs use
+`2 * min(boot_vcpus, 4)` RX/TX queues, with CH default queue sizes
+(`128`/`256`). Default values (`1` disk queue, `2` net queues) are omitted
+from `vm-config.json`; existing payloads without queue keys are not rewritten
+and keep their effective defaults until a cold boot/config regeneration.
+
+Pinned Cloud Hypervisor v53 requires a TAP created with `multi_queue`
+(`IFF_MULTI_QUEUE`) when the NIC has more than one queue pair (`num_queues >=
+4`), and a plain TAP otherwise. nwd sets the flag only on newly created TAPs
+from the per-attach `multi_queue` hint. Existing TAPs are reused as-is: after
+upgrading, a TAP that an older nwd created as plain must be deleted and
+recreated (or the VM cold-booted after tap removal) before a multiqueue NIC can
+boot. An older nwd ignores the additive hint and keeps creating plain TAPs, so
+upgrade nwd and agents together before relying on multiqueue.
+
+Changing boot vCPUs on a **stopped** VM (tracked or untracked) can cross the
+TAP flag boundary before the rewritten config is persisted. The agent derives
+each persisted `net` entry's effective old flag by normalizing that entry
+against CH defaults (an entry without queue keys is a plain TAP, even when the
+payload has 4+ vCPUs), compares it to the target derived flag, and reconciles
+only the NICs whose effective flag differs. Unchanged-flag NICs make zero nwd
+calls; valid memory-only, no-op, or all-unchanged updates also make none. Every
+stopped-VM compute update validates the full persisted device projection
+(disks, NICs, and queue fields) before returning success or rewriting the
+payload, even when only memory changes; malformed devices fail closed with
+zero writes and zero nwd calls, while valid memory-only updates preserve the
+device fields and payload bytes. The whole reconciliation runs under the
+per-VM lifecycle lock with all payload/device metadata preflighted first;
+id-less, unresolvable, or malformed metadata fails closed with zero nwd side
+effects. On failure, each touched NIC rolls back to its own pre-update flag.
+If a target attach fails after possibly creating a TAP, the agent detaches that
+same port before restoring the old flag; if the current NIC detach itself
+fails, it restores that NIC's old flag directly (no target TAP exists yet, so
+an existing old TAP is reused or a deleted one is recreated). Once rollback
+starts, its restorations run non-cancellably in a detached task that retains
+the lifecycle guard until every restore completes; cancelling the update
+future therefore cannot replay a restore/detach or release lifecycle
+serialization early, so a concurrent start/stop/delete cannot race a
+half-reconciled TAP layout. Live/running compute updates remain unsupported.
+
+New Core and legacy create paths persist each emitted NIC's stable encoded
+`net[].id` (`<attachment_id>::<network_ref>`) in `vm-config.json` together with
+matching durable `network-attachments.json` metadata; persistence failure fails
+the create and unwinds partial runtime state. The payload builder still omits
+`net[].id` for a `VmConfig` that has none (preserving legacy payload/replay
+shapes), but durable create persistence requires every emitted NIC to carry a
+stable id and fails closed otherwise. Pre-existing id-less persisted VMs remain
+readable for normal boot and memory-only/no-op updates but fail closed (zero
+nwd calls) when a queue-flag change would require resolving their NIC identity.
+Recreate such a VM or rebuild its persisted NIC identity/sidecar metadata
+before crossing the TAP flag boundary.
+
+After a restart, delete/cleanup and migration-authority metadata recovery do not
+guess the nwd port id from only the in-memory cache or attachment id. The
+NodeCache projection carries the encoded `<attachment_id>::<network_ref>` port
+id for new VMs, and the delete fallback resolves the authoritative id from the
+durable `vm-config.json` / `network-attachments.json` artifacts before the
+adapter removes them. Conflicting, malformed, or ambiguous persisted identities
+fail closed (typed `Conflict`) instead of detaching a wrong/lone TAP and
+leaking the real TAP/DHCP reservation. Pre-#1252a VMs whose persisted payload
+is id-less still resolve by the unique persisted MAC to their legacy bare
+`{vm_id}-{network_id}` nwd id, so legacy cleanup remains compatible. Delete and
+orphan-cleanup paths also remove the `network-attachments.json` sidecar with the
+persisted config.
+
+Diagnose with:
+
+```bash
+ip -d link show dev <tap>
+cat /sys/class/net/<tap>/tun_flags   # includes IFF_MULTI_QUEUE (0x100) only for multiqueue TAPs
+journalctl -u chv-nwd | grep -E 'MultiQueueNoTapSupport|MultiQueueNoDeviceSupport'
+```
+
 ### Standalone Volume Delete on Core-Managed Nodes (#1080)
 
 `chvctl volume delete <volume_id>` (or `POST /v1/volumes/delete`) targets

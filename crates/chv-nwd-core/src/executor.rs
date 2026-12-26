@@ -200,6 +200,7 @@ pub trait NetworkExecutor: Send + Sync + 'static {
         mac_address: &str,
         ip_address: &str,
         replace_mac_address: &str,
+        multi_queue: bool,
     ) -> Result<AttachVmNicOutcome, ChvError>;
 
     async fn detach_vm_nic(
@@ -1165,6 +1166,27 @@ impl LinuxExecutor {
         // (e.g. UUID-derived values) do not break `ip tuntap add`.
         let hash = chv_common::fnv1a_hash(nic_id);
         format!("tap-{:08x}", (hash & 0xffff_ffff) as u32)
+    }
+
+    /// Arguments for creating a persistent VM TAP. Pinned Cloud Hypervisor v53
+    /// requires IFF_MULTI_QUEUE (`multi_queue`) iff net queue_pairs
+    /// (`num_queues / 2`) > 1; a plain TAP is required when `queue_pairs <= 1`
+    /// (including CH's default net `num_queues == 2`). Existing taps are
+    /// reused as-is and cannot be upgraded/downgraded in place; an older plain
+    /// tap must be deleted/recreated before a multiqueue CH cold boot.
+    fn tap_create_args(tap_name: &str, multi_queue: bool) -> Vec<String> {
+        let mut args = vec![
+            "tuntap".to_string(),
+            "add".to_string(),
+            "dev".to_string(),
+            tap_name.to_string(),
+            "mode".to_string(),
+            "tap".to_string(),
+        ];
+        if multi_queue {
+            args.push("multi_queue".to_string());
+        }
+        args
     }
 
     async fn run_nft(args: &[&str]) -> Result<(), ChvError> {
@@ -2454,6 +2476,7 @@ impl NetworkExecutor for LinuxExecutor {
         mac_address: &str,
         ip_address: &str,
         replace_mac_address: &str,
+        multi_queue: bool,
     ) -> Result<AttachVmNicOutcome, ChvError> {
         Self::validate_attach_nic_fields(mac_address, ip_address, replace_mac_address)?;
         let tap_name = Self::tap_name_for_nic(nic_id);
@@ -2472,7 +2495,13 @@ impl NetworkExecutor for LinuxExecutor {
 
         let attach_result: Result<(), ChvError> = async {
             if !tap_exists {
-                Self::run_ip(&["tuntap", "add", "dev", &tap_name, "mode", "tap"]).await?;
+                // Existing taps are reused as-is for same-port replace; a tap
+                // created by an older nwd without `multi_queue` cannot be
+                // upgraded in place and must be deleted/recreated before a
+                // multiqueue CH cold boot.
+                let create_args = Self::tap_create_args(&tap_name, multi_queue);
+                let create_refs: Vec<&str> = create_args.iter().map(String::as_str).collect();
+                Self::run_ip(&create_refs).await?;
                 created_tap = true;
             }
             // Fail closed when an existing tap is enslaved to a different bridge:
@@ -4002,6 +4031,37 @@ mod tests {
         assert_eq!(a, b);
         assert!(a.len() <= 15, "tap name exceeds Linux IFNAMSIZ: {}", a);
         assert!(a.starts_with("tap-"));
+    }
+
+    #[test]
+    fn tap_create_args_select_multiqueue_only_when_requested() {
+        assert_eq!(
+            LinuxExecutor::tap_create_args("tap-12ab", true),
+            vec![
+                "tuntap".to_string(),
+                "add".to_string(),
+                "dev".to_string(),
+                "tap-12ab".to_string(),
+                "mode".to_string(),
+                "tap".to_string(),
+                "multi_queue".to_string(),
+            ],
+            "multiqueue taps must carry multi_queue so CH v53 can open \
+             multiple virtio-net queue pairs"
+        );
+        assert_eq!(
+            LinuxExecutor::tap_create_args("tap-12ab", false),
+            vec![
+                "tuntap".to_string(),
+                "add".to_string(),
+                "dev".to_string(),
+                "tap-12ab".to_string(),
+                "mode".to_string(),
+                "tap".to_string(),
+            ],
+            "single-queue taps must be plain so CH v53 does not reject them \
+             with MultiQueueNoDeviceSupport"
+        );
     }
 
     // ---- fabric plan present but unrealizable (m6) -------------------------

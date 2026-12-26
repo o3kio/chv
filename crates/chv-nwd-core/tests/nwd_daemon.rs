@@ -78,6 +78,7 @@ impl NetworkExecutor for MockExecutor {
         _mac_address: &str,
         _ip_address: &str,
         _replace_mac_address: &str,
+        _multi_queue: bool,
     ) -> Result<AttachVmNicOutcome, ChvError> {
         Ok(AttachVmNicOutcome::simple(
             format!("ns-{}", network_id),
@@ -241,6 +242,9 @@ struct RecordingExecutor {
     /// Eligible sets passed to `recover_exposures`, kept separate from
     /// `calls` so policy/teardown assertions are unaffected by server startup.
     recover_calls: Arc<std::sync::Mutex<Vec<String>>>,
+    /// `multi_queue` flag passed to each attach, kept separate from `calls`
+    /// so existing recorded-string assertions are unaffected.
+    attach_multi_queue: Arc<std::sync::Mutex<Vec<bool>>>,
     /// Simulate an executor that cannot apply a valid-looking firewall
     /// payload (used to exercise the actionable recovery error).
     reject_firewall: bool,
@@ -346,6 +350,7 @@ impl NetworkExecutor for RecordingExecutor {
         mac_address: &str,
         ip_address: &str,
         replace_mac_address: &str,
+        multi_queue: bool,
     ) -> Result<AttachVmNicOutcome, ChvError> {
         self.begin_slow_mutation().await;
         let mut outcome =
@@ -357,6 +362,7 @@ impl NetworkExecutor for RecordingExecutor {
                     .await?,
             );
         }
+        self.attach_multi_queue.lock().unwrap().push(multi_queue);
         self.calls
             .lock()
             .unwrap()
@@ -630,6 +636,7 @@ async fn handler_recover_exposures_excludes_fabric_backed_topology() {
             max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             mutation_delay_ms: 0,
             recover_calls: recover_calls.clone(),
+            attach_multi_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
             gates: Arc::new(ExecutorGates::default()),
         }),
         table,
@@ -673,6 +680,7 @@ async fn dhcp_and_dns_scope_refuse_when_topology_dhcp_mode_is_not_chv() {
             max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             mutation_delay_ms: 0,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            attach_multi_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
             gates: Arc::new(ExecutorGates::default()),
         }),
         table,
@@ -1027,6 +1035,7 @@ async fn all_network_handlers_smoke() {
                 ip_address: "10.0.1.10".to_string(),
             }),
             replace_mac_address: String::new(),
+            multi_queue: false,
         })
         .await
         .unwrap()
@@ -1182,6 +1191,7 @@ async fn attach_vm_nic_missing_topology_returns_not_found() {
                 ip_address: "10.0.1.10".to_string(),
             }),
             replace_mac_address: String::new(),
+            multi_queue: false,
         })
         .await
         .unwrap()
@@ -1291,6 +1301,7 @@ async fn attach_refreshes_policy_guard_scope() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("nwd.sock");
     let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let attach_multi_queue = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
     let rec = RecordingExecutor {
         calls: calls.clone(),
         reject_firewall: false,
@@ -1302,6 +1313,7 @@ async fn attach_refreshes_policy_guard_scope() {
         max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         mutation_delay_ms: 0,
         recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+        attach_multi_queue: attach_multi_queue.clone(),
         gates: Arc::new(ExecutorGates::default()),
     };
     let server = NetworkServer::new(rec, Metrics::new());
@@ -1383,6 +1395,7 @@ async fn attach_refreshes_policy_guard_scope() {
                 ip_address: "10.0.7.10".to_string(),
             }),
             replace_mac_address: String::new(),
+            multi_queue: true,
         })
         .await
         .unwrap()
@@ -1398,6 +1411,11 @@ async fn attach_refreshes_policy_guard_scope() {
     assert_eq!(recorded[2], "attach_nic:nic-rec:net-rec");
     assert_eq!(recorded[3], "fw:net-rec:br-rec");
     assert_eq!(recorded[4], "nat:net-rec:br-rec");
+    assert_eq!(
+        *attach_multi_queue.lock().unwrap(),
+        vec![true],
+        "handler must forward AttachVmNicRequest.multi_queue to the executor"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1416,6 +1434,7 @@ async fn concurrent_fw_nat_applies_persist_both_halves() {
         max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         mutation_delay_ms: 0,
         recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+        attach_multi_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
         gates: Arc::new(ExecutorGates::default()),
     };
     let server = NetworkServer::new(rec, Metrics::new());
@@ -1511,6 +1530,7 @@ async fn concurrent_fw_nat_applies_persist_both_halves() {
                 ip_address: "10.0.8.10".to_string(),
             }),
             replace_mac_address: String::new(),
+            multi_queue: false,
         })
         .await
         .unwrap()
@@ -1559,6 +1579,7 @@ async fn delete_without_state_row_runs_derived_names_local_teardown() {
         max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         mutation_delay_ms: 0,
         recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+        attach_multi_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
         gates: Arc::new(ExecutorGates::default()),
     };
     let server = NetworkServer::new(rec, Metrics::new());
@@ -1668,6 +1689,7 @@ async fn journaled_access_topology_delete_passes_owned_l2_to_the_fallback() {
             max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             mutation_delay_ms: 0,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            attach_multi_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
             gates: Arc::new(ExecutorGates::default()),
         }),
         Arc::new(TopologyTable::new()),
@@ -1739,6 +1761,7 @@ async fn gate_off_replay_does_not_abort_on_policy_recovery_failure() {
             max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             mutation_delay_ms: 0,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            attach_multi_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
             gates: Arc::new(ExecutorGates::default()),
         }),
         table.clone(),
@@ -1914,6 +1937,7 @@ async fn policy_recovers_and_rescopes_the_guard_after_a_restart() {
             max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             mutation_delay_ms: 0,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            attach_multi_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
             gates: Arc::new(ExecutorGates::default()),
         }),
         Arc::new(TopologyTable::new()),
@@ -1961,6 +1985,7 @@ async fn policy_recovers_and_rescopes_the_guard_after_a_restart() {
             max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             mutation_delay_ms: 0,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            attach_multi_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
             gates: Arc::new(ExecutorGates::default()),
         }),
         table.clone(),
@@ -1998,6 +2023,7 @@ async fn policy_recovers_and_rescopes_the_guard_after_a_restart() {
                 ip_address: "10.0.7.10".to_string(),
             }),
             replace_mac_address: String::new(),
+            multi_queue: false,
         }))
         .await
         .unwrap()
@@ -2127,6 +2153,7 @@ async fn rejected_policy_blocks_attach_until_a_valid_save_clears_it() {
             max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             mutation_delay_ms: 0,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            attach_multi_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
             gates: Arc::new(ExecutorGates::default()),
         }),
         Arc::new(TopologyTable::new()),
@@ -2172,6 +2199,7 @@ async fn rejected_policy_blocks_attach_until_a_valid_save_clears_it() {
                 ip_address: "10.0.9.10".to_string(),
             }),
             replace_mac_address: String::new(),
+            multi_queue: false,
         })
     };
     let attach = service
@@ -2240,6 +2268,7 @@ async fn rejected_nat_policy_blocks_attach_until_a_valid_save_clears_it() {
             max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             mutation_delay_ms: 0,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            attach_multi_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
             gates: Arc::new(ExecutorGates::default()),
         }),
         Arc::new(TopologyTable::new()),
@@ -2281,6 +2310,7 @@ async fn rejected_nat_policy_blocks_attach_until_a_valid_save_clears_it() {
                 ip_address: "10.0.9.11".to_string(),
             }),
             replace_mac_address: String::new(),
+            multi_queue: false,
         }))
         .await
         .unwrap()
@@ -2317,6 +2347,7 @@ async fn rejected_nat_policy_blocks_attach_until_a_valid_save_clears_it() {
                 ip_address: "10.0.9.12".to_string(),
             }),
             replace_mac_address: String::new(),
+            multi_queue: false,
         }))
         .await
         .unwrap()
@@ -2432,6 +2463,7 @@ async fn rejected_half_does_not_leak_into_the_journal_via_the_other_half() {
             max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             mutation_delay_ms: 0,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            attach_multi_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
             gates: Arc::new(ExecutorGates::default()),
         }),
         Arc::new(TopologyTable::new()),
@@ -2489,6 +2521,7 @@ async fn recovery_names_the_journal_file_when_a_policy_cannot_be_reapplied() {
             max_active_mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             mutation_delay_ms: 0,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            attach_multi_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
             gates: Arc::new(ExecutorGates::default()),
         }),
         Arc::new(TopologyTable::new()),
@@ -2617,6 +2650,7 @@ async fn topology_delete_removes_the_journal_entry() {
                 ip_address: "10.0.9.13".to_string(),
             }),
             replace_mac_address: String::new(),
+            multi_queue: false,
         }))
         .await
         .unwrap()
@@ -2792,6 +2826,7 @@ fn attach_request(
             ip_address: ip.to_string(),
         }),
         replace_mac_address: replace_mac.to_string(),
+        multi_queue: false,
     }
 }
 
@@ -2809,6 +2844,7 @@ async fn attach_ebpf_policy_and_ingress_failures_roll_back_via_executor() {
             Arc::new(RecordingExecutor {
                 calls: calls.clone(),
                 recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+                attach_multi_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
                 reject_firewall: false,
                 reject_nat: false,
                 attach_tap_created: false,
@@ -2894,6 +2930,7 @@ async fn attach_policy_refresh_failure_rolls_back_and_reports_rollback_failure()
         Arc::new(RecordingExecutor {
             calls: calls.clone(),
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            attach_multi_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
             reject_firewall: false,
             reject_nat: false,
             attach_tap_created: true,
@@ -2978,6 +3015,7 @@ async fn attach_dhcp_write_failure_returns_error_and_preserves_prior_reservation
         Arc::new(RecordingExecutor {
             calls,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            attach_multi_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
             reject_firewall: false,
             reject_nat: false,
             attach_tap_created: true,
@@ -3078,6 +3116,7 @@ async fn concurrent_ensure_and_attach_are_serialized_by_network_op_lock() {
         Arc::new(RecordingExecutor {
             calls: calls.clone(),
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            attach_multi_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
             reject_firewall: false,
             reject_nat: false,
             attach_tap_created: true,
@@ -3158,6 +3197,7 @@ async fn concurrent_policy_save_waits_behind_attach_refresh_without_stale_revers
         Arc::new(RecordingExecutor {
             calls,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            attach_multi_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
             reject_firewall: false,
             reject_nat: false,
             attach_tap_created: true,
@@ -3278,6 +3318,7 @@ async fn concurrent_policy_save_waits_behind_delete_and_cannot_resurrect_journal
         Arc::new(RecordingExecutor {
             calls: Arc::new(std::sync::Mutex::new(Vec::new())),
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            attach_multi_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
             reject_firewall: false,
             reject_nat: false,
             attach_tap_created: true,
@@ -3403,6 +3444,7 @@ async fn concurrent_attach_detach_replace_ipc_is_serialized_and_preserves_dhcp_s
         Arc::new(RecordingExecutor {
             calls,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            attach_multi_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
             reject_firewall: false,
             reject_nat: false,
             attach_tap_created: true,
@@ -3587,6 +3629,7 @@ fn recording_service_with_tap_policy(
         Arc::new(RecordingExecutor {
             calls,
             recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            attach_multi_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
             reject_firewall,
             reject_nat,
             attach_tap_created,

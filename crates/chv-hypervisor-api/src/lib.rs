@@ -412,6 +412,10 @@ pub struct VmDiskConfig {
 
 #[derive(Debug, Clone)]
 pub struct VmNicConfig {
+    /// Stable persisted NIC/port identity (`<attachment_id>::<network_ref>`
+    /// for new Core/legacy creates). `None` preserves legacy direct callers
+    /// whose payload omits `net[].id`.
+    pub id: Option<String>,
     pub network_id: String,
     pub mac_address: String,
     pub ip_address: String,

@@ -40,7 +40,7 @@ use chv_hypervisor_api::resources::{
     HostResourceController, VmNicAttachResult, VolumeResizeRequest,
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Production host-resource controller connecting `chv-stord` and `chv-nwd`
@@ -744,6 +744,7 @@ impl HostResourceController for AgentResourceController {
         network_id: &str,
         mac_address: &str,
         ip_address: &str,
+        multi_queue: bool,
         operation_id: Option<&str>,
     ) -> Result<VmNicAttachResult, ChvError> {
         let mut client = NwdClient::connect(&self.nwd_socket).await?;
@@ -755,6 +756,7 @@ impl HostResourceController for AgentResourceController {
                 mac_address,
                 ip_address,
                 "",
+                multi_queue,
                 operation_id,
             )
             .await
@@ -768,6 +770,7 @@ impl HostResourceController for AgentResourceController {
         mac_address: &str,
         ip_address: &str,
         replace_mac_address: &str,
+        multi_queue: bool,
         operation_id: Option<&str>,
     ) -> Result<VmNicAttachResult, ChvError> {
         let mut client = NwdClient::connect(&self.nwd_socket).await?;
@@ -779,6 +782,7 @@ impl HostResourceController for AgentResourceController {
                 mac_address,
                 ip_address,
                 replace_mac_address,
+                multi_queue,
                 operation_id,
             )
             .await
@@ -854,17 +858,104 @@ impl HostResourceController for AgentResourceController {
 /// idempotently against the same observed state.
 pub struct NodeCacheAttachmentSource {
     cache: Arc<tokio::sync::Mutex<NodeCache>>,
+    /// Optional runtime root used to resolve the authoritative persisted nwd
+    /// port id from `vm-config.json` / `network-attachments.json` before the
+    /// delete's adapter removes those artifacts. Without it (unit/mock
+    /// compositions with no durable artifacts) the cache's encoded ids are
+    /// used directly.
+    runtime_dir: Option<PathBuf>,
 }
 
 impl NodeCacheAttachmentSource {
     pub fn new(cache: Arc<tokio::sync::Mutex<NodeCache>>) -> Self {
-        Self { cache }
+        Self {
+            cache,
+            runtime_dir: None,
+        }
     }
+
+    pub fn with_runtime_dir(mut self, runtime_dir: PathBuf) -> Self {
+        self.runtime_dir = Some(runtime_dir);
+        self
+    }
+}
+
+/// Resolve cached observed NICs to the authoritative nwd port id.
+///
+/// #1252a: create/attach hand nwd the encoded `<attachment_id>::<network_ref>`
+/// id while pre-#1252a artifacts may still use a bare or id-less legacy id.
+/// When a runtime root is available and durable VM artifacts exist, the
+/// persisted payload/sidecar is authoritative and ambiguity fails closed.
+/// With no runtime root or no persisted artifacts (mock/unit compositions),
+/// the cached id is already the encoded port id for newly projected VMs and
+/// is preserved as-is.
+pub(crate) fn resolve_observed_nic_identities(
+    vm_id: &str,
+    runtime_dir: Option<&Path>,
+    nics: Vec<VmNicAttachmentRef>,
+) -> Result<Vec<VmNicAttachmentRef>, ChvError> {
+    let mut resolved = Vec::with_capacity(nics.len());
+    for mut nic in nics {
+        let attachment_id = match chv_agent_runtime_ch::process::decode_network_port_id(&nic.nic_id)
+        {
+            Some((attachment_id, encoded_network)) => {
+                if encoded_network != nic.network_id {
+                    return Err(ChvError::Conflict {
+                        resource: "network_attachment".to_string(),
+                        id: format!(
+                            "{}: cached port id {:?} carries network {:?} but attachment names {:?}",
+                            nic.nic_id, nic.nic_id, encoded_network, nic.network_id
+                        ),
+                    });
+                }
+                attachment_id.to_string()
+            }
+            None if nic.nic_id.is_empty() || nic.nic_id.contains(':') => {
+                return Err(ChvError::Conflict {
+                    resource: "network_attachment".to_string(),
+                    id: format!(
+                        "{}: cached port id {:?} is empty or colon-ambiguous",
+                        nic.nic_id, nic.nic_id
+                    ),
+                });
+            }
+            None => nic.nic_id.clone(),
+        };
+        if let Some(runtime_dir) = runtime_dir {
+            let vm_dir = chv_hypervisor_api::resources::vm_runtime_dir(runtime_dir, vm_id);
+            let artifacts_present = chv_hypervisor_api::resources::vm_config_file(&vm_dir)
+                .is_file()
+                || vm_dir
+                    .join(chv_agent_runtime_ch::process::VM_NETWORK_METADATA_FILE_NAME)
+                    .is_file();
+            match chv_agent_runtime_ch::process::resolve_persisted_network_port_identity(
+                vm_id,
+                &vm_dir,
+                &attachment_id,
+                &nic.network_id,
+                &nic.mac_address,
+            )? {
+                Some(identity) => nic.nic_id = identity.port_id().to_string(),
+                None if artifacts_present => {
+                    return Err(ChvError::Conflict {
+                        resource: "network_attachment".to_string(),
+                        id: format!(
+                            "{}: durable vm artifacts exist but contain no identity evidence for attachment {:?} on network {:?}",
+                            attachment_id, attachment_id, nic.network_id
+                        ),
+                    });
+                }
+                None => {}
+            }
+        }
+        resolved.push(nic);
+    }
+    Ok(resolved)
 }
 
 #[async_trait]
 impl ObservedAttachmentSource for NodeCacheAttachmentSource {
-    async fn observed_attachments(&self, vm_id: &str) -> ObservedVmAttachments {
+    async fn observed_attachments(&self, vm_id: &str) -> Result<ObservedVmAttachments, ChvError> {
         let cache = self.cache.lock().await;
         // Observed attachment axis first; the projected spec fragment is
         // the fallback (same precedence as cleanup_vm_resources).
@@ -875,21 +966,36 @@ impl ObservedAttachmentSource for NodeCacheAttachmentSource {
                 .and_then(|fragment| std::str::from_utf8(&fragment.spec_json).ok())
                 .and_then(|raw| crate::spec::VmSpec::from_json(raw).ok())
                 .map(|spec| {
-                    // The legacy-compatible nic id `{vm_id}-{network_id}` is
-                    // the same deterministic function the Core runtime used
-                    // at create time (`chv_hypervisor_api::nic_id`).
+                    // Mirror the live projection: explicit Core attachments
+                    // carry the same encoded `<attachment_id>::<network_ref>`
+                    // port id that create/attach gave nwd. Pre-B1 fragments
+                    // without an explicit attachment id keep the legacy bare
+                    // `{vm_id}-{network_id}` convention they persisted with.
                     spec.nics
                         .into_iter()
-                        .map(|nic| VmNicAttachmentRef {
-                            nic_id: format!("{vm_id}-{}", nic.network_id),
-                            network_id: nic.network_id,
-                            mac_address: nic.mac_address,
+                        .map(|nic| match nic.attachment_id {
+                            Some(attachment_id) => VmNicAttachmentRef {
+                                nic_id: chv_agent_runtime_ch::process::network_port_id(
+                                    &attachment_id,
+                                    &nic.network_id,
+                                ),
+                                network_id: nic.network_id,
+                                mac_address: nic.mac_address,
+                            },
+                            None => VmNicAttachmentRef {
+                                nic_id: cellhv_nodecache_migration::legacy_network_attachment_id(
+                                    vm_id,
+                                    &nic.network_id,
+                                ),
+                                network_id: nic.network_id,
+                                mac_address: nic.mac_address,
+                            },
                         })
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default()
         };
-        let (volume_ids, nics): (Vec<String>, Vec<VmNicAttachmentRef>) =
+        let (volume_ids, raw_nics): (Vec<String>, Vec<VmNicAttachmentRef>) =
             match cache.vm_attachment_state(vm_id) {
                 Some(state) => {
                     // #792: prefer the MAC the attachment recorded; a cache
@@ -903,7 +1009,13 @@ impl ObservedAttachmentSource for NodeCacheAttachmentSource {
                             let mac_address = if nic.mac_address.is_empty() {
                                 derived
                                     .iter()
-                                    .find(|d| d.nic_id == nic.nic_id)
+                                    .find(|d| {
+                                        d.nic_id == nic.nic_id
+                                            || crate::cache::nic_ids_same_attachment(
+                                                &d.nic_id,
+                                                &nic.nic_id,
+                                            )
+                                    })
                                     .map(|d| d.mac_address.clone())
                                     .unwrap_or_default()
                             } else {
@@ -936,7 +1048,10 @@ impl ObservedAttachmentSource for NodeCacheAttachmentSource {
                 (volume_id, handle)
             })
             .collect();
-        ObservedVmAttachments { volumes, nics }
+        drop(cache);
+
+        let nics = resolve_observed_nic_identities(vm_id, self.runtime_dir.as_deref(), raw_nics)?;
+        Ok(ObservedVmAttachments { volumes, nics })
     }
 }
 
@@ -1739,19 +1854,19 @@ mod tests {
     async fn observed_attachment_axis_wins_and_carries_handles() {
         // The exact shape `project_vm` (live projection AND the startup
         // rebuild) records for a Core-created VM: vm_attachments with the
-        // Core attachment ids, plus a legacy-mode volume handle.
+        // Core encoded port ids, plus a legacy-mode volume handle.
         let mut cache = NodeCache::new("node-1");
         cache.observe_vm_attachment(
             "vm-1",
             &["vol-0".to_string(), "vol-1".to_string()],
             &[
                 VmNicAttachment {
-                    nic_id: "vm-1-net-0".to_string(),
+                    nic_id: "attach-0::net-0".to_string(),
                     network_id: "net-0".to_string(),
                     mac_address: String::new(),
                 },
                 VmNicAttachment {
-                    nic_id: "vm-1-net-1".to_string(),
+                    nic_id: "attach-1::net-1".to_string(),
                     network_id: "net-1".to_string(),
                     mac_address: String::new(),
                 },
@@ -1760,7 +1875,10 @@ mod tests {
         cache
             .volume_handles
             .insert("vol-0".to_string(), "handle-vol-0".to_string());
-        let attachments = source_with(cache).observed_attachments("vm-1").await;
+        let attachments = source_with(cache)
+            .observed_attachments("vm-1")
+            .await
+            .expect("observed attachments");
         assert_eq!(
             attachments.volumes,
             vec![
@@ -1772,12 +1890,12 @@ mod tests {
             attachments.nics,
             vec![
                 VmNicAttachmentRef {
-                    nic_id: "vm-1-net-0".to_string(),
+                    nic_id: "attach-0::net-0".to_string(),
                     network_id: "net-0".to_string(),
                     mac_address: String::new(),
                 },
                 VmNicAttachmentRef {
-                    nic_id: "vm-1-net-1".to_string(),
+                    nic_id: "attach-1::net-1".to_string(),
                     network_id: "net-1".to_string(),
                     mac_address: String::new(),
                 },
@@ -1803,7 +1921,10 @@ mod tests {
                     "nics":[{"network_id":"net-x","mac_address":"02:00:00:00:00:01","ip_address":"10.0.0.2"}]}"#,
             ),
         );
-        let attachments = source_with(cache).observed_attachments("vm-2").await;
+        let attachments = source_with(cache)
+            .observed_attachments("vm-2")
+            .await
+            .expect("observed attachments");
         assert_eq!(
             attachments.volumes,
             vec![("vol-a".to_string(), None), ("vol-b".to_string(), None),]
@@ -1819,13 +1940,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_observation_derives_encoded_ids_for_explicit_attachments() {
+        let mut cache = NodeCache::new("node-1");
+        cache.store_fragment(
+            "vm",
+            "vm-encoded",
+            fragment(
+                "vm-encoded",
+                r#"{"name":"vm-encoded","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null",
+                    "disks":[],
+                    "nics":[{"network_id":"net-x","attachment_id":"nic-7","mac_address":"02:00:00:00:00:02","ip_address":"10.0.0.3"}]}"#,
+            ),
+        );
+        let attachments = source_with(cache)
+            .observed_attachments("vm-encoded")
+            .await
+            .expect("observed attachments");
+        assert_eq!(
+            attachments.nics,
+            vec![VmNicAttachmentRef {
+                nic_id: "nic-7::net-x".to_string(),
+                network_id: "net-x".to_string(),
+                mac_address: "02:00:00:00:00:02".to_string(),
+            }]
+        );
+    }
+
+    #[tokio::test]
     async fn unknown_vm_observes_nothing() {
         // Neither axis knows the VM: the honest empty answer, which the
         // runtime turns into the logged crash residual (never a wrong
         // drain).
         let attachments = source_with(NodeCache::new("node-1"))
             .observed_attachments("vm-unknown")
-            .await;
+            .await
+            .expect("observed attachments");
         assert!(attachments.is_empty());
     }
 

@@ -595,6 +595,7 @@ async fn g3_real_vm_guest_agent_enrolls_collects_and_revokes() {
             direct: false,
         }],
         nics: vec![chv_hypervisor_api::VmNicConfig {
+            id: Some(format!("{VM_ID}-nic0::g3-evidence")),
             network_id: "g3-evidence".to_string(),
             mac_address: GUEST_MAC.to_string(),
             ip_address: GUEST_IP.to_string(),

@@ -2038,6 +2038,7 @@ impl NwdClient {
         mac_address: &str,
         ip_address: &str,
         replace_mac_address: &str,
+        multi_queue: bool,
         operation_id: Option<&str>,
     ) -> Result<chv_hypervisor_api::resources::VmNicAttachResult, ChvError> {
         let req = AttachVmNicRequest {
@@ -2057,6 +2058,7 @@ impl NwdClient {
                 ip_address: ip_address.to_string(),
             }),
             replace_mac_address: replace_mac_address.to_string(),
+            multi_queue,
         };
         let span = tracing::info_span!("attach_vm_nic", operation_id = operation_id.unwrap_or(""));
         let resp = self

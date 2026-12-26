@@ -1642,6 +1642,15 @@ async fn prepare_vm_resources(
     stord_backend: &crate::stord_backend::StordBackendInfo,
     volume_leases: Option<&VolumeLeaseManager>,
 ) -> Result<(VmConfig, PreparedVolumes), ChvError> {
+    // #1252a: derive tap multi_queue from vm_spec.cpus before any stord/nwd
+    // side effect; fail closed on an invalid vCPU count.
+    let nic_multi_queue = chv_agent_runtime_ch::process::multi_queue_required_for_boot_vcpus(
+        vm_spec.cpus,
+    )
+    .map_err(|reason| ChvError::InvalidArgument {
+        field: "cpus".to_string(),
+        reason,
+    })?;
     let vm_dir = vm_runtime_dir(runtime_dir, vm_id);
     tokio::fs::create_dir_all(&vm_dir)
         .await
@@ -1952,7 +1961,11 @@ async fn prepare_vm_resources(
     let mut nics = Vec::new();
     let mut nic_attachments = Vec::new();
     for nic in &vm_spec.nics {
-        let nic_id = format!("{}-{}", vm_id, nic.network_id);
+        let attachment_id = nic.attachment_id.clone().unwrap_or_else(|| {
+            cellhv_nodecache_migration::legacy_network_attachment_id(vm_id, &nic.network_id)
+        });
+        let nic_id =
+            chv_agent_runtime_ch::process::network_port_id(&attachment_id, &nic.network_id);
         let nic_op_id = format!("{}-attach-nic-{}", operation_id, nic_id);
         let nic_cidr = if nic.cidr.is_empty() {
             DEFAULT_NIC_CIDR.to_string()
@@ -1996,6 +2009,7 @@ async fn prepare_vm_resources(
                 &nic.mac_address,
                 &nic.ip_address,
                 "",
+                nic_multi_queue,
                 Some(&nic_op_id),
             )
             .await;
@@ -2021,6 +2035,7 @@ async fn prepare_vm_resources(
         };
         prepared.record_nic(&nic_id, &nic.network_id, &nic.mac_address);
         nics.push(VmNicConfig {
+            id: Some(nic_id.clone()),
             network_id: nic.network_id.clone(),
             mac_address: nic.mac_address.clone(),
             ip_address: nic.ip_address.clone(),
@@ -2571,6 +2586,7 @@ async fn delete_one_vm(
         &cache,
         stord_socket.as_path(),
         nwd_socket.as_path(),
+        runtime_dir.as_path(),
         volume_leases.as_ref(),
         &vm_id,
         Some(&cleanup_op_id),
@@ -2994,6 +3010,7 @@ async fn reconcile_one_vm(
             &cache,
             stord_socket.as_path(),
             nwd_socket.as_path(),
+            runtime_dir.as_path(),
             volume_leases.as_ref(),
             &vm_id,
             Some(&cleanup_op_id),
@@ -3051,11 +3068,12 @@ pub(crate) async fn cleanup_vm_resources(
     cache: &Arc<tokio::sync::Mutex<NodeCache>>,
     stord_socket: &Path,
     nwd_socket: &Path,
+    runtime_dir: &Path,
     volume_leases: Option<&VolumeLeaseManager>,
     vm_id: &str,
     operation_id: Option<&str>,
 ) -> Result<(), ChvError> {
-    let (volumes, nics) = {
+    let (volumes, raw_nics) = {
         let cache = cache.lock().await;
         let derived_attachments = cache
             .vm_fragments
@@ -3071,10 +3089,22 @@ pub(crate) async fn cleanup_vm_resources(
                 let nics = spec
                     .nics
                     .into_iter()
-                    .map(|nic| VmNicAttachment {
-                        nic_id: format!("{}-{}", vm_id, nic.network_id),
-                        network_id: nic.network_id,
-                        mac_address: nic.mac_address,
+                    .map(|nic| {
+                        let nic_id = match nic.attachment_id {
+                            Some(attachment_id) => chv_agent_runtime_ch::process::network_port_id(
+                                &attachment_id,
+                                &nic.network_id,
+                            ),
+                            None => cellhv_nodecache_migration::legacy_network_attachment_id(
+                                vm_id,
+                                &nic.network_id,
+                            ),
+                        };
+                        chv_hypervisor_api::resources::VmNicAttachmentRef {
+                            nic_id,
+                            network_id: nic.network_id,
+                            mac_address: nic.mac_address,
+                        }
                     })
                     .collect::<Vec<_>>();
                 (volume_ids, nics)
@@ -3100,23 +3130,27 @@ pub(crate) async fn cleanup_vm_resources(
                             derived_attachments
                                 .1
                                 .iter()
-                                .find(|derived| derived.network_id == nic.network_id)
+                                .find(|derived| {
+                                    derived.network_id == nic.network_id
+                                        || crate::cache::nic_ids_same_attachment(
+                                            &derived.nic_id,
+                                            &nic.nic_id,
+                                        )
+                                })
                                 .map(|derived| derived.mac_address.clone())
                                 .unwrap_or_default()
                         } else {
                             nic.mac_address.clone()
                         };
-                        (nic.nic_id.clone(), nic.network_id.clone(), mac_address)
+                        chv_hypervisor_api::resources::VmNicAttachmentRef {
+                            nic_id: nic.nic_id.clone(),
+                            network_id: nic.network_id.clone(),
+                            mac_address,
+                        }
                     })
                     .collect::<Vec<_>>()
             })
-            .unwrap_or_else(|| {
-                derived_attachments
-                    .1
-                    .into_iter()
-                    .map(|nic| (nic.nic_id, nic.network_id, nic.mac_address))
-                    .collect::<Vec<_>>()
-            });
+            .unwrap_or_else(|| derived_attachments.1);
 
         let volumes = volume_ids
             .into_iter()
@@ -3128,6 +3162,11 @@ pub(crate) async fn cleanup_vm_resources(
 
         (volumes, nics)
     };
+    let nics =
+        crate::resources::resolve_observed_nic_identities(vm_id, Some(runtime_dir), raw_nics)?
+            .into_iter()
+            .map(|nic| (nic.nic_id, nic.network_id, nic.mac_address))
+            .collect::<Vec<_>>();
 
     let mut first_error: Option<ChvError> = None;
 
@@ -6069,7 +6108,7 @@ mod tests {
         );
         assert_eq!(
             nwd_calls.detached_nics.lock().unwrap().as_slice(),
-            ["vm-1-net-1".to_string()],
+            ["vm-1-net-1::net-1".to_string()],
             "the attached NIC must be detached"
         );
         assert_eq!(

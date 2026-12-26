@@ -525,6 +525,16 @@ impl VmSpec {
                     reason: "mac_address is required".to_string(),
                 });
             }
+            if let Some(attachment_id) = &nic.attachment_id {
+                if !chv_common::is_safe_id(attachment_id) {
+                    return Err(ChvError::InvalidArgument {
+                        field: "attachment_id".to_string(),
+                        reason: format!(
+                            "'{attachment_id}' is not a safe network attachment id (must be a single path component without ':')"
+                        ),
+                    });
+                }
+            }
         }
         // Volume ids become path components of stord locators
         // (`{volume_id}.img`): reject anything that is not a single safe

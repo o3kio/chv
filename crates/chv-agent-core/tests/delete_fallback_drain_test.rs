@@ -18,9 +18,9 @@
 use cellhv_core_executor::CoreVmRuntime;
 use cellhv_core_operations::{MutationCommand, OperationJournalEntry};
 use cellhv_core_types::{
-    BootSpec, ComputeSpec, NetworkAttachmentRef, ObservedPowerState, Operation, OperationId,
-    OperationKind, OperationStatus, RequestedPowerState, ResourceVersion, StorageAttachmentRef,
-    VmDefinition, VmId,
+    BootSpec, ComputeSpec, NetworkAttachmentRef, NicAddressing, ObservedPowerState, Operation,
+    OperationId, OperationKind, OperationStatus, RequestedPowerState, ResourceVersion,
+    StorageAttachmentRef, VmDefinition, VmId,
 };
 use chv_agent_core::cache::NodeCache;
 use chv_agent_core::resources::NodeCacheAttachmentSource;
@@ -73,7 +73,11 @@ fn definition(vm_id: &str) -> VmDefinition {
             attachment_id: format!("{vm_id}-net-0"),
             network_ref: "net-0".to_string(),
             mac_address: Some("02:00:00:00:00:01".to_string()),
-            addressing: None,
+            addressing: Some(NicAddressing {
+                ip_address: "10.200.0.11".to_string(),
+                cidr: "10.200.0.0/24".to_string(),
+                gateway: "10.200.0.1".to_string(),
+            }),
             firewall_policy_json: None,
             l2: None,
         }],
@@ -128,9 +132,11 @@ fn entry(
 async fn restarted_delete_drains_pre_restart_vm_from_the_node_cache() {
     let dir = TempDir::new().expect("tempdir");
     let runtime_dir = dir.path().join("runtime");
-    let adapter = Arc::new(MockCloudHypervisorAdapter::default());
+    let adapter =
+        Arc::new(MockCloudHypervisorAdapter::default().with_runtime_dir(runtime_dir.clone()));
     let controller = Arc::new(MockHostResourceController::new());
     let vm_id = "vm-pre-restart";
+    let encoded_port_id = "vm-pre-restart-net-0::net-0";
 
     // 1. The pre-restart agent creates the VM through the Core runtime.
     let creating = Arc::new(CloudHypervisorCoreRuntime::new(
@@ -150,6 +156,34 @@ async fn restarted_delete_drains_pre_restart_vm_from_the_node_cache() {
         .await
         .expect("create succeeds");
 
+    // #1252a: create must persist the encoded nwd port id in both the
+    // vm-config net entry and the sidecar DHCP/addressing metadata.
+    let vm_dir = runtime_dir.join("vms").join(vm_id);
+    let config: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(vm_dir.join("vm-config.json")).expect("persisted vm config"),
+    )
+    .expect("parse vm config");
+    let net = config["net"].as_array().expect("config net array");
+    assert_eq!(net.len(), 1);
+    assert_eq!(net[0]["id"], encoded_port_id);
+    assert_eq!(net[0]["mac"], "02:00:00:00:00:01");
+    let sidecar: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(vm_dir.join("network-attachments.json"))
+            .expect("persisted network metadata"),
+    )
+    .expect("parse network metadata");
+    let attachments = sidecar["attachments"]
+        .as_array()
+        .expect("sidecar attachments");
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0]["port_id"], encoded_port_id);
+    assert_eq!(attachments[0]["attachment_id"], "vm-pre-restart-net-0");
+    assert_eq!(attachments[0]["network_id"], "net-0");
+    assert_eq!(attachments[0]["mac_address"], "02:00:00:00:00:01");
+    assert_eq!(attachments[0]["ip_address"], "10.200.0.11");
+    assert_eq!(attachments[0]["cidr"], "10.200.0.0/24");
+    assert_eq!(attachments[0]["gateway"], "10.200.0.1");
+
     // 2. The restart: the cache carries the VM axis the startup rebuild
     //    re-seeds from the Core store (`rebuild_from_core` → `project_vm`),
     //    and a FRESH runtime starts with an empty in-memory map, wired
@@ -161,8 +195,10 @@ async fn restarted_delete_drains_pre_restart_vm_from_the_node_cache() {
         cache.rebuild_from_core(&[definition(vm_id)]);
     }
     let restarted = Arc::new(
-        CloudHypervisorCoreRuntime::new(adapter.clone(), controller.clone(), runtime_dir)
-            .with_observed_attachments(Arc::new(NodeCacheAttachmentSource::new(cache))),
+        CloudHypervisorCoreRuntime::new(adapter.clone(), controller.clone(), runtime_dir.clone())
+            .with_observed_attachments(Arc::new(
+                NodeCacheAttachmentSource::new(cache).with_runtime_dir(runtime_dir.clone()),
+            )),
     );
 
     // 3. stord still holds the pre-restart VM's live session for vol-0,
@@ -185,19 +221,90 @@ async fn restarted_delete_drains_pre_restart_vm_from_the_node_cache() {
         .expect("delete after restart must succeed");
 
     let log = controller.calls.lock().expect("calls lock").clone();
-    // The fallback drained the pre-restart VM's volumes and NIC, with the
-    // nic ids the cache projection derived (the same `{vm}-{network}`
-    // ids the create path used).
+    // The fallback drained the pre-restart VM's volumes and NIC with the
+    // SAME encoded nwd port id the create path used.
     for expected in [
         "detach:vol-0",
         "detach:vol-1",
-        "detach_nic:vm-pre-restart-net-0",
+        "detach_nic:vm-pre-restart-net-0::net-0",
     ] {
         assert!(
             log.iter().any(|c| c == expected),
             "fallback drain must issue {expected}: {log:?}"
         );
     }
+    assert!(
+        !log.iter().any(|c| c == "detach_nic:vm-pre-restart-net-0"),
+        "fallback drain must not pass the bare legacy id and leak the encoded TAP: {log:?}"
+    );
+    assert_eq!(
+        controller
+            .nic_attach_requests
+            .lock()
+            .expect("attach lock")
+            .len(),
+        1,
+        "create must issue exactly one nwd attach"
+    );
+    let attach = controller.nic_attach_requests.lock().expect("attach lock")[0].clone();
+    assert_eq!(
+        attach,
+        (
+            encoded_port_id.to_string(),
+            vm_id.to_string(),
+            "net-0".to_string(),
+            "02:00:00:00:00:01".to_string(),
+            "10.200.0.11".to_string(),
+            String::new(),
+        ),
+        "create must attach the encoded port with its DHCP reservation addressing"
+    );
+    let detach = controller.nic_detach_requests.lock().expect("detach lock")[0].clone();
+    assert_eq!(
+        controller
+            .nic_detach_requests
+            .lock()
+            .expect("detach lock")
+            .len(),
+        1,
+        "delete must issue one nwd detach"
+    );
+    assert_eq!(
+        detach,
+        (
+            encoded_port_id.to_string(),
+            vm_id.to_string(),
+            "net-0".to_string(),
+            "02:00:00:00:00:01".to_string(),
+            Some("op-delete".to_string()),
+        ),
+        "restart delete must detach the same encoded port + network/MAC so nwd releases its DHCP reservation"
+    );
+    // nwd derives the host TAP name from the port id via fnv1a_hash. Prove
+    // create and delete target the same TAP and that it is NOT the legacy
+    // bare-id TAP (which would survive the encoded detach as a leaked tap).
+    let created_tap = format!("tap-{:08x}", chv_common::fnv1a_hash(&attach.0));
+    let deleted_tap = format!("tap-{:08x}", chv_common::fnv1a_hash(&detach.0));
+    let legacy_tap = format!("tap-{:08x}", chv_common::fnv1a_hash("vm-pre-restart-net-0"));
+    assert_eq!(
+        created_tap, deleted_tap,
+        "create and restart-delete must target the identical hashed TAP"
+    );
+    assert_ne!(
+        created_tap, legacy_tap,
+        "the encoded port TAP must be distinct from the pre-#1252a bare-id TAP"
+    );
+    // The adapter-owned config and sidecar (DHCP/addressing metadata) are
+    // removed by the delete; otherwise a later recreate/restart could read
+    // stale attachment identity.
+    assert!(
+        !vm_dir.join("vm-config.json").exists(),
+        "delete must remove the persisted vm-config artifact"
+    );
+    assert!(
+        !vm_dir.join("network-attachments.json").exists(),
+        "delete must remove the persisted network attachment/DHCP metadata sidecar"
+    );
     // vol-0's session is found from stord's durable table after the detach
     // cleared `vm_id`, so it is closed exactly like the live path (#711).
     // vol-1 has no live session, so it is detached only.
@@ -208,6 +315,91 @@ async fn restarted_delete_drains_pre_restart_vm_from_the_node_cache() {
     assert!(
         !log.iter().any(|c| c == "close:vol-1"),
         "a volume with no live stord session must not be closed: {log:?}"
+    );
+}
+
+/// Pre-#1252a compatibility: a VM persisted with an id-less `net` entry (no
+/// encoded port id and no sidecar) still resolves to its legacy bare
+/// `{vm_id}-{network}` nwd id from the persisted MAC even though the current
+/// NodeCache projection carries the encoded id.
+#[tokio::test]
+async fn restarted_delete_resolves_legacy_id_less_artifacts_to_legacy_nwd_id() {
+    let dir = TempDir::new().expect("tempdir");
+    let runtime_dir = dir.path().join("runtime");
+    let adapter =
+        Arc::new(MockCloudHypervisorAdapter::default().with_runtime_dir(runtime_dir.clone()));
+    let controller = Arc::new(MockHostResourceController::new());
+    let vm_id = "vm-legacy-restart";
+    let legacy_port_id = format!("{vm_id}-net-0");
+    let encoded_port_id = format!("{legacy_port_id}::net-0");
+
+    let vm_dir = runtime_dir.join("vms").join(vm_id);
+    std::fs::create_dir_all(&vm_dir).expect("vm dir");
+    std::fs::write(
+        vm_dir.join("vm-config.json"),
+        serde_json::json!({
+            "cpus": {"boot_vcpus": 2, "max_vcpus": 2},
+            "memory": {"size": 1048576},
+            "disks": [],
+            "net": [{
+                "mac": "02:00:00:00:00:01",
+                "tap": format!("tap-{:08x}", chv_common::fnv1a_hash(&legacy_port_id)),
+            }],
+        })
+        .to_string(),
+    )
+    .expect("write legacy config");
+    adapter.seed_vm(vm_id, "Stopped");
+
+    let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+    {
+        let mut cache = cache.lock().await;
+        cache.rebuild_from_core(&[definition(vm_id)]);
+    }
+    let restarted = Arc::new(
+        CloudHypervisorCoreRuntime::new(adapter.clone(), controller.clone(), runtime_dir.clone())
+            .with_observed_attachments(Arc::new(
+                NodeCacheAttachmentSource::new(cache).with_runtime_dir(runtime_dir.clone()),
+            )),
+    );
+
+    restarted
+        .execute(entry(
+            OperationKind::DeleteVm,
+            vm_id,
+            "op-delete-legacy",
+            envelope(MutationCommand::DeleteVm {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+            }),
+        ))
+        .await
+        .expect("delete of legacy id-less artifacts must succeed");
+
+    let log = controller.calls.lock().expect("calls lock").clone();
+    assert!(
+        log.iter()
+            .any(|c| c == &format!("detach_nic:{legacy_port_id}")),
+        "legacy id-less artifacts must resolve to the legacy bare nwd id: {log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|c| c == &format!("detach_nic:{encoded_port_id}")),
+        "a legacy VM must not be detached with an encoded id it never used: {log:?}"
+    );
+    let detach = controller.nic_detach_requests.lock().expect("detach lock")[0].clone();
+    assert_eq!(
+        detach.0, legacy_port_id,
+        "detach must target the legacy TAP hash, not the encoded one"
+    );
+    assert_eq!(
+        format!("tap-{:08x}", chv_common::fnv1a_hash(&detach.0)),
+        format!("tap-{:08x}", chv_common::fnv1a_hash(&legacy_port_id)),
+    );
+    assert_eq!(detach.2, "net-0");
+    assert_eq!(detach.3, "02:00:00:00:00:01");
+    assert!(
+        !vm_dir.join("vm-config.json").exists(),
+        "legacy delete must remove the persisted config"
     );
 }
 

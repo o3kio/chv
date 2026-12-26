@@ -1413,7 +1413,7 @@ mod tests {
             assert_eq!(nic.role.as_deref(), Some("tenant"));
             let state = cache.vm_attachment_state("vm-a").expect("attachment state");
             assert_eq!(state.nics.len(), 1);
-            assert_eq!(state.nics[0].nic_id, "vm-a-net-0");
+            assert_eq!(state.nics[0].nic_id, "vm-a-net-0::net-0");
             assert_eq!(state.nics[0].network_id, "net-0");
         }
 
@@ -1474,7 +1474,7 @@ mod tests {
             assert_eq!(spec.nics[1].attachment_id.as_deref(), Some("vm-a-net-0-b"));
             let state = cache.vm_attachment_state("vm-a").expect("attachment state");
             assert_eq!(state.nics.len(), 2);
-            assert_eq!(state.nics[0].nic_id, "vm-a-net-0");
+            assert_eq!(state.nics[0].nic_id, "vm-a-net-0::net-1");
             assert_eq!(state.nics[0].network_id, "net-1");
         }
 
