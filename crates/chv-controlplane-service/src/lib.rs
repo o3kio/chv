@@ -105,6 +105,9 @@ mod node_rehome_preflight_tests;
 mod node_rehome_tests;
 
 #[cfg(test)]
+mod node_rehome_convergence_tests;
+
+#[cfg(test)]
 mod server_audit_tests;
 
 #[cfg(test)]

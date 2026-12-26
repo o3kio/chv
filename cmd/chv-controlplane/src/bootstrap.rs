@@ -590,6 +590,12 @@ pub async fn build_service(
         .with_migration_boot_paths(config.kernel_path.clone(), config.firmware_path.clone()),
     );
 
+    // P7-6: one durable re-home service shared by the orchestrator drive hook
+    // and the migration reaper. Constructed after restart recovery and before
+    // any listener or worker starts.
+    let node_rehome_service =
+        chv_controlplane_service::NodeRehomeService::new((*lifecycle_service).clone());
+
     let bff_state = chv_webui_bff::AppState {
         network_vlan_enabled: config.network.vlan.enabled,
         pool: pool.clone(),
@@ -1050,7 +1056,8 @@ pub async fn build_service(
         config.migration.allow_insecure_unauthenticated,
     )
     .with_migration_network_cidr(migrations_network_cidr)
-    .with_legacy_copy_config(config.orchestrator.legacy_copy.clone());
+    .with_legacy_copy_config(config.orchestrator.legacy_copy.clone())
+    .with_node_rehome_service(node_rehome_service.clone());
     let orchestrator_handle = tokio::spawn(orchestrator.run(shutdown_rx.clone()));
 
     let backup_staging_dir = config.runtime_dir.join("backups");
@@ -1346,6 +1353,7 @@ pub async fn build_service(
             ),
         }
     }
+    migration_reaper = migration_reaper.with_node_rehome_service(node_rehome_service.clone());
     // Audit-log retention (#658): bounded periodic sweep, plus an
     // immediate pass on startup so an upgraded host does not wait a
     // whole interval to enforce the configured retention. Failures are
@@ -1838,6 +1846,77 @@ max_version = "999.0.0"
                 "restart recovery must run before {marker:?}"
             );
         }
+
+        let rehome_service_anchor = concat!(
+            "let node_rehome_service =\n        chv_controlplane_service::",
+            "NodeRehomeService::new("
+        );
+        assert_eq!(
+            source.matches(rehome_service_anchor).count(),
+            1,
+            "the node re-home service must be constructed exactly once"
+        );
+        let rehome_service = source
+            .find(rehome_service_anchor)
+            .expect("node re-home service construction must exist");
+        assert!(
+            recovery < rehome_service,
+            "restart recovery must run before NodeRehomeService::new"
+        );
+
+        let orchestrator_wiring = concat!(
+            ".with_legacy_copy_config(config.orchestrator.legacy_copy.clone())\n    ",
+            ".with_node_rehome_service(node_rehome_service.clone())"
+        );
+        assert_eq!(
+            source.matches(orchestrator_wiring).count(),
+            1,
+            "the orchestrator re-home wiring call must appear exactly once"
+        );
+        let orchestrator_wiring_pos = source
+            .find(orchestrator_wiring)
+            .expect("orchestrator re-home wiring must exist");
+        let orchestrator_marker = source
+            .find(concat!("let orchestrator = ", "Orchestrator::new("))
+            .expect("orchestrator construction marker must exist");
+        assert!(
+            orchestrator_marker < orchestrator_wiring_pos,
+            "the orchestrator re-home wiring must follow Orchestrator::new"
+        );
+
+        let reaper_wiring = concat!(
+            "migration_reaper = migration_reaper.",
+            "with_node_rehome_service(node_rehome_service.clone());"
+        );
+        assert_eq!(
+            source.matches(reaper_wiring).count(),
+            1,
+            "the reaper re-home wiring call must appear exactly once"
+        );
+        let reaper_wiring_pos = source
+            .find(reaper_wiring)
+            .expect("reaper re-home wiring must exist");
+        let reaper_marker = source
+            .find(concat!(
+                "let mut migration_reaper = chv_controlplane_service::",
+                "MigrationReaper::new("
+            ))
+            .expect("migration reaper construction marker must exist");
+        let reaper_run = source
+            .find("let reaper_handle = tokio::spawn(migration_reaper.run(")
+            .expect("migration reaper spawn marker must exist");
+        assert!(
+            reaper_marker < reaper_wiring_pos && reaper_wiring_pos < reaper_run,
+            "the reaper re-home wiring must sit after construction and before spawn"
+        );
+        assert!(
+            recovery < orchestrator_wiring_pos && recovery < reaper_wiring_pos,
+            "both re-home wiring calls must follow restart recovery"
+        );
+        assert!(
+            rehome_service < orchestrator_wiring_pos && rehome_service < reaper_run,
+            "NodeRehomeService::new must precede the orchestrator/reaper wiring"
+        );
     }
 
     #[tokio::test]

@@ -4,6 +4,7 @@ use crate::fabric_planner::FabricPlanner;
 use crate::node_client::NfsSpec as AgentNfsSpec;
 use crate::node_client_pool::NodeClientPool;
 use crate::node_endpoint::resolve_node_endpoint;
+use crate::node_rehome::NodeRehomeService;
 use crate::overlay::OverlayManager;
 use chv_config::{AgentTransportConfig, LegacyCopyConfig};
 use chv_controlplane_store::{
@@ -1472,6 +1473,10 @@ pub struct Orchestrator {
     /// wall-clock sleeps.
     #[cfg(test)]
     core_copy_deadlines: Mutex<Vec<Duration>>,
+    /// P7-6 durable node re-home service driven once per tick before operation
+    /// claims. `None` keeps the pre-re-home tick behavior for tests and callers
+    /// that do not wire the service.
+    node_rehome_service: Option<NodeRehomeService>,
 }
 
 /// #1081: claim SQL for `Accepted` operations. Kept as a named constant so
@@ -1630,7 +1635,14 @@ impl Orchestrator {
             pending_inline_legacy_copy_observations: Mutex::new(Vec::new()),
             #[cfg(test)]
             core_copy_deadlines: Mutex::new(Vec::new()),
+            node_rehome_service: None,
         }
+    }
+
+    /// Install the P7-6 re-home service driven from each orchestrator tick.
+    pub fn with_node_rehome_service(mut self, node_rehome_service: NodeRehomeService) -> Self {
+        self.node_rehome_service = Some(node_rehome_service);
+        self
     }
 
     /// #959 PR 3: install the `[orchestrator.legacy_copy]` policy from the
@@ -1849,6 +1861,32 @@ impl Orchestrator {
         // and the operator sees it in `volume_migrations`/the BFF.
         if let Err(e) = self.advance_volume_migrations().await {
             warn!(error = %e, "failed to advance volume migrations");
+        }
+
+        // P7-6: observe persisted Core migration evidence and drive at most one
+        // eligible Pending re-home entry per Active plan. The service observes
+        // first (`drive_plans` calls `observe_outcomes`), never changes node
+        // desired state, and a failure must never abort operation claims or
+        // dispatch below.
+        if let Some(service) = &self.node_rehome_service {
+            let now_ms = now_unix_ms();
+            match service.drive_plans(now_ms).await {
+                Ok(report) => tracing::debug!(
+                    now_ms,
+                    observed = report.observed_entries,
+                    driven = report.driven_entries,
+                    converged = report.converged_entries,
+                    blocked = report.blocked_entries,
+                    completed = report.completed_plans,
+                    reconciled = report.reconciled_bindings,
+                    errors = report.errors,
+                    "orchestrator node re-home plan drive completed"
+                ),
+                Err(error) => {
+                    metrics::counter!("orchestrator_node_rehome_drive_errors_total").increment(1);
+                    tracing::warn!(error = %error, "orchestrator node re-home plan drive failed");
+                }
+            }
         }
 
         // Atomically claim operations by marking them Running and resolve node_id
