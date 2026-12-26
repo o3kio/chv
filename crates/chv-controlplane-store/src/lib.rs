@@ -30,6 +30,7 @@ mod notification_outbox;
 mod observed_state;
 mod operations;
 mod placement;
+mod rehome;
 mod storage_exports;
 mod users;
 mod volume_lease;
@@ -155,6 +156,20 @@ pub use placement::{
     PlacementCandidate, PlacementDecision, PlacementError, PlacementPolicy, PlacementRefusal,
     PlacementRepository, PlacementRequest, POLICY_EXPLICIT, POLICY_IMPLICIT,
     POLICY_LEAST_ALLOCATED,
+};
+pub use rehome::{
+    AddNodeRehomePlanEntryInput, BindNodeRehomeMigrationInput, BlockNodeRehomeEntryInput,
+    CancelNodeRehomeEntryInput, CancelNodeRehomePlanInput, CompleteNodeRehomePlanInput,
+    ConvergeNodeRehomeEntryInput, CreateNodeRehomePlanInput,
+    MarkNodeRehomeEntryNeedsAttentionInput, MarkNodeRehomePlanBlockedInput,
+    MarkNodeRehomePlanNeedsAttentionInput, NodeEmptyProofInput, NodeRehomeConvergenceCandidate,
+    NodeRehomeConvergenceCursor, NodeRehomeConvergenceOutcome, NodeRehomeEntryAttentionOutcome,
+    NodeRehomeEntryCreateOutcome, NodeRehomeEntryState, NodeRehomeNodeActivity,
+    NodeRehomeNodeSummary, NodeRehomePlanCreateOutcome, NodeRehomePlanEntryCursor,
+    NodeRehomePlanEntryRow, NodeRehomePlanListCursor, NodeRehomePlanRow, NodeRehomePlanState,
+    NodeRehomeRepository, ResolveNodeRehomeEntryAttentionInput, ResolveNodeRehomePlanInput,
+    ResumeNodeRehomePlanInput, StartNodeRehomeEntryPreflightInput,
+    NODE_REHOME_PROOF_FUTURE_SKEW_MS, NODE_REHOME_PROOF_MAX_AGE_MS,
 };
 pub use storage_exports::{
     ExportIdentity, ExportResolveError, ExportResolveMode, ExportUnavailableCode,

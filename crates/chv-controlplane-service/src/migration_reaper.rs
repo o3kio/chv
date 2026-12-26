@@ -29,6 +29,7 @@ use crate::migration_core::{
 use crate::node_client::NodeClient;
 use crate::node_client_pool::NodeClientPool;
 use crate::node_endpoint::resolve_node_endpoint;
+use crate::NodeRehomeService;
 use chv_config::AgentTransportConfig;
 use chv_controlplane_store::{
     MigrationRecord, MigrationRepository, NodeRepository, PendingAgentCancel, StorePool,
@@ -90,6 +91,7 @@ pub struct MigrationReaper {
     node_client_pool: NodeClientPool,
     agent_transport: AgentTransportConfig,
     pending_cancel_timeout: Duration,
+    node_rehome_service: Option<NodeRehomeService>,
 }
 
 impl MigrationReaper {
@@ -105,6 +107,7 @@ impl MigrationReaper {
             node_client_pool,
             agent_transport: agent_transport.into(),
             pending_cancel_timeout: PENDING_CANCEL_TIMEOUT,
+            node_rehome_service: None,
         }
     }
 
@@ -119,6 +122,12 @@ impl MigrationReaper {
     /// production keeps [`PENDING_CANCEL_TIMEOUT`]).
     pub fn with_pending_cancel_timeout(mut self, timeout: Duration) -> Self {
         self.pending_cancel_timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Wire the P7-6 node re-home observation hook into each reaper tick.
+    pub fn with_node_rehome_service(mut self, node_rehome_service: NodeRehomeService) -> Self {
+        self.node_rehome_service = Some(node_rehome_service);
         self
     }
 
@@ -139,34 +148,70 @@ impl MigrationReaper {
                     break;
                 }
             }
-            // Cancel first: a resume must never unpause the source VM while a
-            // detached sender may still be streaming. Rows failed later in
-            // this tick stay `agent_cancel_pending` and their resume is gated
-            // until a subsequent tick confirms the cancel.
-            if let Err(e) = self.drain_pending_agent_cancels().await {
-                warn!(error = %e, "migration reaper agent-cancel drain failed");
-            }
-            // P7-5: Core cleanup retries run before cancel retries so a row
-            // already parked cleanup-pending is handled exactly once per tick
-            // by its owner-scoped cleanup path. Both drains are lane-gated in
-            // the store and never fall back to legacy cancel/resume.
-            if let Err(e) = self.drain_pending_core_cleanup().await {
-                warn!(error = %e, "migration reaper Core cleanup drain failed");
-            }
-            if let Err(e) = self.drain_pending_core_cancels().await {
-                warn!(error = %e, "migration reaper Core cancel drain failed");
-            }
-            if let Err(e) = self.reap_stuck_migrations().await {
-                warn!(error = %e, "migration reaper tick failed");
-            }
-            let released = self.release_orphaned_handoff_tickets_lane_aware().await;
-            if released > 0 {
-                info!(
-                    released,
-                    "migration reaper: released orphaned handoff tickets"
+            self.tick_once().await;
+        }
+    }
+
+    async fn tick_once(&self) {
+        // Cancel first: a resume must never unpause the source VM while a
+        // detached sender may still be streaming. Rows failed later in
+        // this tick stay `agent_cancel_pending` and their resume is gated
+        // until a subsequent tick confirms the cancel.
+        if let Err(e) = self.drain_pending_agent_cancels().await {
+            warn!(error = %e, "migration reaper agent-cancel drain failed");
+        }
+        // P7-5: Core cleanup retries run before cancel retries so a row
+        // already parked cleanup-pending is handled exactly once per tick
+        // by its owner-scoped cleanup path. Both drains are lane-gated in
+        // the store and never fall back to legacy cancel/resume.
+        if let Err(e) = self.drain_pending_core_cleanup().await {
+            warn!(error = %e, "migration reaper Core cleanup drain failed");
+        }
+        if let Err(e) = self.drain_pending_core_cancels().await {
+            warn!(error = %e, "migration reaper Core cancel drain failed");
+        }
+        if let Err(e) = self.reap_stuck_migrations().await {
+            warn!(error = %e, "migration reaper tick failed");
+        }
+        self.observe_node_rehome_outcomes().await;
+        let released = self.release_orphaned_handoff_tickets_lane_aware().await;
+        if released > 0 {
+            info!(
+                released,
+                "migration reaper: released orphaned handoff tickets"
+            );
+        }
+    }
+
+    async fn observe_node_rehome_outcomes(&self) {
+        let Some(service) = self.node_rehome_service.as_ref() else {
+            return;
+        };
+        let now_ms = chv_common::now_unix_ms();
+        match service.observe_outcomes(now_ms).await {
+            Ok(report) => {
+                tracing::debug!(
+                    now_ms,
+                    observed = report.observed_entries,
+                    converged = report.converged_entries,
+                    driven = report.driven_entries,
+                    blocked = report.blocked_entries,
+                    completed = report.completed_plans,
+                    reconciled = report.reconciled_bindings,
+                    errors = report.errors,
+                    "migration reaper node re-home observation completed"
                 );
             }
+            Err(error) => {
+                metrics::counter!("migration_reaper_node_rehome_observe_errors_total").increment(1);
+                tracing::warn!(error = %error, "migration reaper node re-home observation failed");
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn tick_once_for_test(&self) {
+        self.tick_once().await;
     }
 
     /// P7-5: lane-aware orphaned handoff ticket sweep.
@@ -7132,5 +7177,479 @@ mod tests {
         assert!(core_observe_requests(&dest_state).is_empty());
         source_server.abort();
         dest_server.abort();
+    }
+
+    // ---------------------------------------------------------------------
+    // P7-6 Lane R1: migration reaper node re-home observation hook
+    // ---------------------------------------------------------------------
+
+    fn test_rehome_service(pool: &StorePool) -> crate::NodeRehomeService {
+        crate::NodeRehomeService::new(crate::LifecycleServiceImplementation::new(
+            chv_controlplane_store::NodeRepository::new(pool.clone()),
+            chv_controlplane_store::OperationRepository::new(pool.clone()),
+            chv_controlplane_store::EventRepository::new(pool.clone()),
+            chv_controlplane_store::DesiredStateRepository::new(pool.clone()),
+        ))
+    }
+
+    async fn seed_bound_rehome_entry(
+        pool: &StorePool,
+        plan_id: &str,
+        migration_id: &str,
+    ) -> String {
+        seed_core_migration(pool, migration_id, "Prepared", -10_800, -3_600).await;
+        let vm_id = format!("vm-{migration_id}");
+        let operation_id = format!("op-{migration_id}");
+        sqlx::query("UPDATE vms SET node_id = 'source-node' WHERE vm_id = ?")
+            .bind(&vm_id)
+            .execute(pool)
+            .await
+            .expect("place VM on source node");
+        let repo = chv_controlplane_store::NodeRehomeRepository::new(pool.clone());
+        repo.create_or_reuse_plan(
+            &chv_controlplane_store::CreateNodeRehomePlanInput {
+                plan_id: plan_id.to_string(),
+                node_id: "source-node".to_string(),
+                target_node_id: Some("dest-node".to_string()),
+                allow_workload_stop: false,
+                requested_by: Some("operator".to_string()),
+                reason: Some("explicit drain".to_string()),
+                operation_id: Some(format!("op-{plan_id}")),
+            },
+            None,
+        )
+        .await
+        .expect("create re-home plan");
+        let added = repo
+            .add_entry(
+                &chv_controlplane_store::AddNodeRehomePlanEntryInput {
+                    plan_id: plan_id.to_string(),
+                    vm_id: vm_id.clone(),
+                    requested_by: Some("operator".to_string()),
+                },
+                None,
+            )
+            .await
+            .expect("add re-home entry");
+        let started = repo
+            .start_entry_preflight(
+                &chv_controlplane_store::StartNodeRehomeEntryPreflightInput {
+                    plan_id: plan_id.to_string(),
+                    vm_id: vm_id.clone(),
+                    expected_generation: added.entry.generation,
+                    actor: Some("test".to_string()),
+                },
+                None,
+            )
+            .await
+            .expect("start entry preflight");
+        let bound = repo
+            .bind_entry_migration(
+                &chv_controlplane_store::BindNodeRehomeMigrationInput {
+                    plan_id: plan_id.to_string(),
+                    vm_id: vm_id.clone(),
+                    expected_generation: started.generation,
+                    destination_node_id: "dest-node".to_string(),
+                    migration_id: migration_id.to_string(),
+                    operation_id,
+                    placement_generation: 7,
+                    source_expected_vm_version: 11,
+                    destination_expected_vm_version: 1,
+                    handoff_epoch: 8,
+                    preflight_report_json: Some("{\"ok\":true}".to_string()),
+                    actor: Some("test".to_string()),
+                },
+                None,
+            )
+            .await
+            .expect("bind Core migration to re-home entry");
+        assert_eq!(bound.state, "Migrating", "{bound:?}");
+        vm_id
+    }
+
+    async fn mark_core_migration_completed(pool: &StorePool, migration_id: &str) {
+        let repo = MigrationRepository::new(pool.clone());
+        assert!(repo
+            .mark_core_destination_receiver_ready(migration_id)
+            .await
+            .expect("mark receiver ready"));
+        assert_eq!(
+            repo.mark_core_send_invoked(migration_id)
+                .await
+                .expect("mark send invoked"),
+            chv_controlplane_store::SendInvocation::Marked
+        );
+        assert!(repo
+            .mark_core_destination_activation_observed(migration_id)
+            .await
+            .expect("mark activation observed"));
+        assert!(repo
+            .mark_core_destination_promoted(migration_id)
+            .await
+            .expect("mark destination promoted"));
+        sqlx::query(
+            "UPDATE migrations \
+                SET phase = 'Completed', error_message = NULL, \
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') \
+              WHERE migration_id = ?",
+        )
+        .bind(migration_id)
+        .execute(pool)
+        .await
+        .expect("mark migration completed");
+    }
+
+    async fn rehome_entry_state(
+        pool: &StorePool,
+        plan_id: &str,
+        vm_id: &str,
+    ) -> chv_controlplane_store::NodeRehomePlanEntryRow {
+        chv_controlplane_store::NodeRehomeRepository::new(pool.clone())
+            .get_entry(plan_id, vm_id)
+            .await
+            .expect("read re-home entry")
+            .expect("re-home entry exists")
+    }
+
+    async fn rehome_plan_state(
+        pool: &StorePool,
+        plan_id: &str,
+    ) -> chv_controlplane_store::NodeRehomePlanRow {
+        chv_controlplane_store::NodeRehomeRepository::new(pool.clone())
+            .get_plan(plan_id)
+            .await
+            .expect("read re-home plan")
+            .expect("re-home plan exists")
+    }
+
+    #[tokio::test]
+    async fn node_rehome_service_defaults_to_none_and_builder_sets_service() {
+        let test_db = TestDb::new().await;
+        let reaper = test_reaper(test_db.pool.clone(), 60);
+        assert!(reaper.node_rehome_service.is_none());
+
+        let reaper = reaper.with_node_rehome_service(test_rehome_service(&test_db.pool));
+        assert!(reaper.node_rehome_service.is_some());
+    }
+
+    #[tokio::test]
+    async fn unset_node_rehome_service_leaves_rehome_state_and_reaps_normally() {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        let plan_id = "plan-unset";
+        let migration_id = "rehome-unset";
+        let vm_id = seed_bound_rehome_entry(&pool, plan_id, migration_id).await;
+        mark_core_migration_completed(&pool, migration_id).await;
+        seed_migration(&pool, "legacy-unset", "ConvergingDisk", -10_800, -3_600).await;
+
+        let reaper =
+            test_reaper(pool.clone(), 60).with_pending_cancel_timeout(Duration::from_millis(1));
+        reaper.tick_once_for_test().await;
+
+        let entry = rehome_entry_state(&pool, plan_id, &vm_id).await;
+        assert_eq!(
+            entry.state, "Migrating",
+            "an unset re-home hook must not converge entries"
+        );
+        assert_eq!(rehome_plan_state(&pool, plan_id).await.state, "Active");
+        assert_eq!(
+            migration_phase(&pool, "legacy-unset").await,
+            "Failed",
+            "legacy reaping behavior must be unchanged when the hook is unset"
+        );
+    }
+
+    #[tokio::test]
+    async fn wired_node_rehome_service_converges_completed_migration_on_tick() {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        let plan_id = "plan-converge";
+        let migration_id = "rehome-converge";
+        let vm_id = seed_bound_rehome_entry(&pool, plan_id, migration_id).await;
+        mark_core_migration_completed(&pool, migration_id).await;
+
+        let reaper = test_reaper(pool.clone(), 60)
+            .with_pending_cancel_timeout(Duration::from_millis(1))
+            .with_node_rehome_service(test_rehome_service(&pool));
+        reaper.tick_once_for_test().await;
+
+        let entry = rehome_entry_state(&pool, plan_id, &vm_id).await;
+        assert_eq!(entry.state, "Completed", "{entry:?}");
+        assert_eq!(
+            entry.migration_id.as_deref(),
+            Some(migration_id),
+            "entry must stay bound to the linked migration"
+        );
+        let plan = rehome_plan_state(&pool, plan_id).await;
+        assert_eq!(
+            plan.state, "Active",
+            "the plan cannot complete without a fresh node-empty proof"
+        );
+        assert_eq!(plan.node_empty_proof_observed_at_ms, None);
+    }
+
+    #[tokio::test]
+    async fn node_rehome_hook_observes_a_migration_reaped_in_the_same_tick() {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        let plan_id = "plan-order";
+        let migration_id = "rehome-order";
+        let vm_id = seed_bound_rehome_entry(&pool, plan_id, migration_id).await;
+        sqlx::query(
+            "UPDATE migrations \
+                SET send_invoked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') \
+              WHERE migration_id = ?",
+        )
+        .bind(migration_id)
+        .execute(&pool)
+        .await
+        .expect("mark post-send boundary while row stays stale");
+
+        let reaper = test_reaper(pool.clone(), 60)
+            .with_pending_cancel_timeout(Duration::from_millis(1))
+            .with_node_rehome_service(test_rehome_service(&pool));
+        reaper.tick_once_for_test().await;
+
+        assert_eq!(
+            migration_phase(&pool, migration_id).await,
+            "NeedsAttention",
+            "the reaper must reap the stale post-send Core migration first"
+        );
+        let entry = rehome_entry_state(&pool, plan_id, &vm_id).await;
+        assert_eq!(
+            entry.state, "NeedsAttention",
+            "observation after reap must converge the entry in the same tick"
+        );
+        let plan = rehome_plan_state(&pool, plan_id).await;
+        assert_eq!(plan.state, "NeedsAttention");
+    }
+
+    #[tokio::test]
+    async fn node_rehome_needs_attention_is_sticky_across_repeated_ticks() {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        let plan_id = "plan-sticky";
+        let migration_id = "rehome-sticky";
+        let vm_id = seed_bound_rehome_entry(&pool, plan_id, migration_id).await;
+        sqlx::query(
+            "UPDATE migrations \
+                SET phase = 'NeedsAttention', \
+                    error_message = 'post-send report ambiguous', \
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') \
+              WHERE migration_id = ?",
+        )
+        .bind(migration_id)
+        .execute(&pool)
+        .await
+        .expect("park linked migration NeedsAttention");
+
+        let reaper = test_reaper(pool.clone(), 60)
+            .with_pending_cancel_timeout(Duration::from_millis(1))
+            .with_node_rehome_service(test_rehome_service(&pool));
+        reaper.tick_once_for_test().await;
+
+        let entry = rehome_entry_state(&pool, plan_id, &vm_id).await;
+        let plan = rehome_plan_state(&pool, plan_id).await;
+        assert_eq!(entry.state, "NeedsAttention");
+        assert_eq!(plan.state, "NeedsAttention");
+        let entry_generation = entry.generation;
+        let plan_generation = plan.generation;
+
+        for _ in 0..2 {
+            reaper.tick_once_for_test().await;
+            let entry = rehome_entry_state(&pool, plan_id, &vm_id).await;
+            let plan = rehome_plan_state(&pool, plan_id).await;
+            assert_eq!(entry.state, "NeedsAttention");
+            assert_eq!(plan.state, "NeedsAttention");
+            assert_eq!(
+                entry.generation, entry_generation,
+                "sticky NeedsAttention must not be rewritten by later ticks"
+            );
+            assert_eq!(
+                plan.generation, plan_generation,
+                "sticky NeedsAttention plan must not be rewritten by later ticks"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn node_rehome_tick_creates_nothing_and_leaves_node_desired_state_unchanged() {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        for node in ["source-node", "dest-node"] {
+            sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, ?, ?)")
+                .bind(node)
+                .bind(node)
+                .bind(node)
+                .execute(&pool)
+                .await
+                .expect("seed node");
+        }
+        for vm_id in ["vm-pending", "vm-unplanned"] {
+            sqlx::query(
+                "INSERT INTO vms (vm_id, node_id, display_name) VALUES (?, 'source-node', ?)",
+            )
+            .bind(vm_id)
+            .bind(vm_id)
+            .execute(&pool)
+            .await
+            .expect("seed VM");
+        }
+        sqlx::query(
+            "INSERT INTO node_desired_state \
+             (node_id, desired_generation, desired_state, scheduling_paused) \
+             VALUES ('source-node', 3, 'Draining', 0)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed node desired state");
+        let repo = chv_controlplane_store::NodeRehomeRepository::new(pool.clone());
+        repo.create_or_reuse_plan(
+            &chv_controlplane_store::CreateNodeRehomePlanInput {
+                plan_id: "plan-pending".to_string(),
+                node_id: "source-node".to_string(),
+                target_node_id: Some("dest-node".to_string()),
+                allow_workload_stop: false,
+                requested_by: Some("operator".to_string()),
+                reason: Some("explicit drain".to_string()),
+                operation_id: Some("op-plan-pending".to_string()),
+            },
+            None,
+        )
+        .await
+        .expect("create plan");
+        repo.add_entry(
+            &chv_controlplane_store::AddNodeRehomePlanEntryInput {
+                plan_id: "plan-pending".to_string(),
+                vm_id: "vm-pending".to_string(),
+                requested_by: Some("operator".to_string()),
+            },
+            None,
+        )
+        .await
+        .expect("add pending entry");
+
+        let before_plan = rehome_plan_state(&pool, "plan-pending").await;
+        let before_entry = rehome_entry_state(&pool, "plan-pending", "vm-pending").await;
+        let desired_before: (i64, String, i64) = sqlx::query_as(
+            "SELECT desired_generation, desired_state, scheduling_paused \
+               FROM node_desired_state WHERE node_id = 'source-node'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read desired state");
+
+        let reaper = test_reaper(pool.clone(), 60)
+            .with_pending_cancel_timeout(Duration::from_millis(1))
+            .with_node_rehome_service(test_rehome_service(&pool));
+        reaper.tick_once_for_test().await;
+        reaper.tick_once_for_test().await;
+
+        let plan_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM node_rehome_plans")
+            .fetch_one(&pool)
+            .await
+            .expect("count plans");
+        let entry_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM node_rehome_plan_entries")
+            .fetch_one(&pool)
+            .await
+            .expect("count entries");
+        assert_eq!(plan_count, 1, "reaper ticks must not create plans");
+        assert_eq!(entry_count, 1, "reaper ticks must not create entries");
+        let plan = rehome_plan_state(&pool, "plan-pending").await;
+        let entry = rehome_entry_state(&pool, "plan-pending", "vm-pending").await;
+        assert_eq!(plan.state, "Active");
+        assert_eq!(plan.generation, before_plan.generation);
+        assert_eq!(entry.state, "Pending");
+        assert_eq!(entry.generation, before_entry.generation);
+        let desired_after: (i64, String, i64) = sqlx::query_as(
+            "SELECT desired_generation, desired_state, scheduling_paused \
+               FROM node_desired_state WHERE node_id = 'source-node'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read desired state");
+        assert_eq!(
+            desired_after, desired_before,
+            "reaper ticks must never mutate node desired state"
+        );
+    }
+
+    #[tokio::test]
+    async fn node_rehome_observe_failure_does_not_abort_reap_or_orphan_sweep() {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        seed_migration(&pool, "failure-legacy", "ConvergingDisk", -10_800, -3_600).await;
+        let volume = seed_prepared_ticket(
+            &pool,
+            "vol-failure-legacy",
+            "vm-failure-legacy",
+            "op-failure-legacy",
+        )
+        .await;
+        sqlx::query("DROP TABLE node_rehome_plan_entries")
+            .execute(&pool)
+            .await
+            .expect("drop re-home entries table");
+        sqlx::query("DROP TABLE node_rehome_plans")
+            .execute(&pool)
+            .await
+            .expect("drop re-home plans table");
+
+        let reaper = test_reaper(pool.clone(), 60)
+            .with_pending_cancel_timeout(Duration::from_millis(1))
+            .with_node_rehome_service(test_rehome_service(&pool));
+        reaper.tick_once_for_test().await;
+
+        assert_eq!(
+            migration_phase(&pool, "failure-legacy").await,
+            "Failed",
+            "reap must still run before a failing re-home observation"
+        );
+        let lease = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone())
+            .get(&volume)
+            .await
+            .expect("read lease")
+            .expect("lease exists");
+        assert_eq!(
+            lease.state,
+            chv_controlplane_store::LeaseState::Held,
+            "orphan sweep must still run after a failing re-home observation"
+        );
+        assert!(lease.handoff_destination_node_id.is_none());
+    }
+
+    #[test]
+    fn migration_reaper_tick_order_is_reap_rehome_then_orphan_sweep() {
+        let source = include_str!("migration_reaper.rs");
+        let run_start = source.find("pub async fn run(").expect("run function");
+        let run_tail = &source[run_start..];
+        let tick_start = run_tail
+            .find("async fn tick_once(&self)")
+            .expect("tick_once function");
+        let run_body = &run_tail[..tick_start];
+        assert!(run_body.contains("interval.tick()"));
+        assert!(run_body.contains("shutdown_rx.changed()"));
+        assert!(run_body.contains("self.tick_once().await;"));
+
+        let tick_tail = &run_tail[tick_start..];
+        let tick_end = tick_tail
+            .find("async fn observe_node_rehome_outcomes")
+            .expect("observe hook helper");
+        let tick_body = &tick_tail[..tick_end];
+        let ordered = [
+            "self.drain_pending_agent_cancels().await",
+            "self.drain_pending_core_cleanup().await",
+            "self.drain_pending_core_cancels().await",
+            "self.reap_stuck_migrations().await",
+            "self.observe_node_rehome_outcomes().await",
+            "self.release_orphaned_handoff_tickets_lane_aware().await",
+        ];
+        let mut cursor = 0usize;
+        for needle in ordered {
+            let offset = tick_body[cursor..]
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing {needle} in tick_once order"));
+            cursor += offset + needle.len();
+        }
     }
 }

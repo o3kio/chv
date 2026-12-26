@@ -175,6 +175,12 @@ pub fn bff_router_unaudited(state: AppState) -> Router<AppState> {
             "/v1/nodes/:node_id/health",
             get(crate::handlers::health::node_health),
         )
+        // P7-6 truthful re-home status read (#871/#1050), viewer-tier like the
+        // other live-node read surfaces. Read-only: no plan mutations here.
+        .route(
+            "/v1/nodes/:node_id/rehome",
+            get(crate::handlers::node_rehome::get_node_rehome),
+        )
         .route("/v1/metrics", post(crate::handlers::metrics::get_metrics))
         // Native monitoring read API (query/alerts contract v1, #602).
         // Viewer-role gated: the middleware checks the role before any

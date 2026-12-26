@@ -105,7 +105,7 @@ stale).
 
 | # | Check | Source of truth | Refusal |
 |---|---|---|---|
-| 1 | Source/dest schedulable, not cordoned/draining/maintenance | CP membership | `MIGRATION_SOURCE_UNREACHABLE` / `_DEST_UNREACHABLE` |
+| 1 | Source/dest schedulable, not cordoned/draining/maintenance (ordinary shared lane; see P7-6 note below) | CP membership | `MIGRATION_SOURCE_UNREACHABLE` / `_DEST_UNREACHABLE` |
 | 2 | Dest inventory fresh (≤ 45 s) | CP | `MIGRATION_DEST_UNREACHABLE` |
 | 3 | `memory.shared = true` (or hugepages) on **source and dest** | VM hypervisor settings | `MIGRATION_MEMORY_NOT_SHARED` |
 | 4 | Every disk on `nfs`, `migratable=true`, `raw`, `direct=true` (O_DIRECT) | volume rows + VM config + dest stord | `MIGRATION_UNSUPPORTED_LOCAL_STORAGE` / `MIGRATION_UNSUPPORTED_QCOW2` / `MIGRATION_DISK_BUFFERED_IO` |
@@ -127,6 +127,34 @@ Codes are normative in [`chv-live-migration-v1`](../contracts/chv-live-migration
 `MIGRATION_DEST_CONFLICT`) MUST be added to the contract before implementation.
 Checks 3–6 and 12–13 are the ones the current tree does not perform; they are
 this wave's acceptance criteria.
+
+**P7-6 bounded re-home source exception (core-managed only).** The table above
+remains the ordinary shared/legacy migration preflight. For an explicit,
+bounded P7-6 `DrainNode` re-home, check 1 has a documented source exception:
+because `DrainNode` writes `Draining` before re-home preflight/admission runs,
+the source may be `TenantReady` or `Draining` in desired and observed state,
+provided it is healthy, fresh (heartbeat ≤ 15 s, inventory ≤ 45 s), an active
+member, and reports explicit `core-managed` authority. Source scheduling-paused
+is allowed because pausing scheduling blocks new placement, not evacuation;
+`Maintenance` and other lifecycle states remain refused. The destination has no
+exception: it must be `TenantReady` in desired and observed state,
+healthy/fresh, schedulable, and never scheduling-paused, cordoned, draining, or
+in maintenance. The ordinary shared/legacy lane is unchanged.
+
+**P7-6 CPU-baseline evidence convention.** Strict P7-6 re-home compares an
+explicit durable node-inventory label (`node_inventory.labels` JSON object key
+`cpu_baseline`, whose value must be a non-empty canonical token of at most 128
+ASCII characters from `[A-Za-z0-9._:+-]`) on fresh source and destination
+inventory and requires exact equality. Missing labels/key/value, non-string
+values, empty or malformed tokens, or mismatched values refuse
+`MIGRATION_CPU_INCOMPATIBLE`; stale inventory is refused fail-closed earlier
+by the node freshness gate (`MIGRATION_SOURCE_UNREACHABLE` /
+`MIGRATION_DEST_UNREACHABLE`), so a stale baseline is never accepted.
+Compatibility is never inferred from architecture, CPU count, empty
+capabilities, or missing labels. This is the CP P7-6 fail-closed evidence
+convention only: it does not resolve the global v1 CPU detection/masking open
+question ([`chv-live-migration-v1`](../contracts/chv-live-migration-v1.md) §11
+q2) and is not a fleet, lab, or homogeneous qualification claim.
 
 ### 5.5 Network handling and cutover
 
