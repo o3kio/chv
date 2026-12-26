@@ -4296,6 +4296,16 @@ impl ProcessCloudHypervisorAdapter {
         // deliberately after the liveness proof, never before it.
         self.release_restore_pin_at(&vm_dir)?;
         restore_marker::clear_marker(&vm_dir).map_err(Self::map_marker_error)?;
+        if let Err(error) = self
+            .cleanup_unreferenced_restore_staging_for_vm(vm_id, &vm_dir)
+            .await
+        {
+            warn!(
+                vm_id = %vm_id,
+                error = %error,
+                "failed to clean unreferenced restore staging after idempotent stop; preserving it fail-closed"
+            );
+        }
         match rotate_console_log(&vm_dir).await {
             Ok(()) => info!(
                 vm_id = %vm_id,
@@ -47327,5 +47337,138 @@ while True:
             .iter()
             .all(|name| name != &pinned_name));
         assert!(unexpected.join("foreign.bin").is_file());
+    }
+
+    /// #1259 re-review: the idempotent stop path must clean crash-leaked
+    /// unreferenced staging after clearing restore state, while refusing to
+    /// touch anything while a live VMM owns the directory or when an
+    /// unreferenced directory contains unexpected entries/symlinks.
+    #[tokio::test]
+    async fn stop_already_removed_vm_cleans_crash_leaked_staging_and_preserves_guarded_entries() {
+        use std::os::unix::fs::symlink;
+
+        let vm_id = "vm-idempotent-stop-staging";
+        let fixture = restore_fixture(vm_id, false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        fixture
+            .adapter
+            .restore_snapshot_fresh_with_options(
+                vm_id,
+                &canonical,
+                &restore_ondemand_options(),
+                Some("op-idempotent-restore"),
+            )
+            .await
+            .unwrap();
+        let pin = crate::restore_marker::read_pin(&fixture.vm_dir)
+            .unwrap()
+            .expect("OnDemand pin");
+        let pinned_dir = PathBuf::from(pin.staging_snapshot_path.clone().unwrap());
+        let pinned_name = pinned_dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // Crash-leaked unreferenced staging (known artifact names only) must
+        // be cleaned; unexpected contents and a symlinked staging leaf must
+        // be preserved untouched.
+        seed_unreferenced_staging(&fixture.vm_dir, ".restore-staging-leaked");
+        let unexpected = fixture.vm_dir.join(".restore-staging-unexpected");
+        std::fs::create_dir_all(&unexpected).unwrap();
+        std::fs::write(unexpected.join("foreign.bin"), b"keep").unwrap();
+        let symlink_target = fixture.runtime_root.join("outside-staging-target");
+        std::fs::create_dir_all(&symlink_target).unwrap();
+        std::fs::write(symlink_target.join("foreign.bin"), b"outside").unwrap();
+        let symlink_dir = fixture.vm_dir.join(".restore-staging-symlink");
+        symlink(&symlink_target, &symlink_dir).unwrap();
+
+        // Simulate an agent crash/restart: drop the tracked entry and reap
+        // the original child, leaving the durable pin, marker, and staged
+        // copy on disk with no in-memory runtime entry.
+        let proc = fixture
+            .adapter
+            .vms
+            .write()
+            .await
+            .remove(vm_id)
+            .expect("tracked restore child");
+        match proc.child {
+            VmmChild::Owned(mut child) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+            }
+            _ => panic!("expected owned child"),
+        }
+
+        // With a live (untracked) VMM owning the runtime dir, the idempotent
+        // stop refuses before releasing the pin or touching staging, so the
+        // pinned and crash-leaked entries remain protected.
+        let mut live = spawn_external_fake_ch(&fixture).await;
+        let refused = fixture
+            .adapter
+            .stop_vm(vm_id, false, Some("op-idempotent-live"))
+            .await
+            .expect_err("live untracked VMM must refuse idempotent stop");
+        assert!(
+            matches!(refused, ChvError::Internal { .. }),
+            "expected live-owner refusal, got {refused:?}"
+        );
+        assert!(crate::restore_marker::read_pin(&fixture.vm_dir)
+            .unwrap()
+            .is_some());
+        assert!(crate::restore_marker::read_marker(&fixture.vm_dir)
+            .unwrap()
+            .is_some());
+        assert!(pinned_dir.is_dir(), "pinned staging must survive refusal");
+        assert!(fixture.vm_dir.join(".restore-staging-leaked").is_dir());
+        assert!(unexpected.join("foreign.bin").is_file());
+        assert!(std::fs::symlink_metadata(&symlink_dir)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        live.start_kill().unwrap();
+        let _ = live.wait().await;
+
+        // Once the VMM is proven gone, the idempotent stop releases the pin /
+        // pinned staging, clears the marker, and runs the guarded cleanup:
+        // the crash-leaked unreferenced staging is removed while unexpected
+        // and symlinked entries stay protected.
+        fixture
+            .adapter
+            .stop_vm(vm_id, false, Some("op-idempotent-clean"))
+            .await
+            .expect("idempotent stop after VMM death succeeds");
+        assert_eq!(
+            crate::restore_marker::read_pin(&fixture.vm_dir).unwrap(),
+            None
+        );
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            None
+        );
+        assert!(!pinned_dir.exists(), "stop releases the pinned staging");
+        assert!(
+            !fixture.vm_dir.join(".restore-staging-leaked").is_dir(),
+            "idempotent stop must clean crash-leaked unreferenced staging"
+        );
+        assert!(
+            staging_entries(&fixture.vm_dir)
+                .iter()
+                .all(|name| name != &pinned_name),
+            "pinned staging must not remain after successful stop"
+        );
+        assert!(unexpected.join("foreign.bin").is_file());
+        assert_eq!(
+            std::fs::read(unexpected.join("foreign.bin")).unwrap(),
+            b"keep"
+        );
+        assert!(std::fs::symlink_metadata(&symlink_dir)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(symlink_target.join("foreign.bin").is_file());
+        assert!(fixture.adapter.vms.read().await.is_empty());
     }
 }
