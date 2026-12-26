@@ -2076,20 +2076,25 @@ fn core_observation_has_activation(
 }
 
 /// Park a failed post-send / receiver-ready Core attempt. No rollback, no
-/// cleanup, no ticket release, no source resume.
+/// cleanup, no ticket release, no source resume. Post-send ambiguity always
+/// surfaces `MIGRATION_CUTOVER_UNKNOWN` while the persisted error/reason keeps
+/// the specific underlying failure diagnosis.
 async fn core_park_post_send_failure(
     pool: &chv_controlplane_store::StorePool,
     migration_id: &str,
     reason: impl std::fmt::Display,
 ) -> ChvError {
     let reason = reason.to_string();
+    let reason = if reason.starts_with("MIGRATION_CUTOVER_UNKNOWN") {
+        reason
+    } else {
+        format!("MIGRATION_CUTOVER_UNKNOWN: {reason}")
+    };
     let _ = core_park_needs_attention(pool, migration_id, &reason, Some("needs_attention")).await;
-    let code = reason
-        .split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
-        .find(|token| token.starts_with("MIGRATION_") && token.len() > "MIGRATION_".len())
-        .unwrap_or("MIGRATION_CUTOVER_UNKNOWN")
-        .to_string();
-    ChvError::Precondition { code, reason }
+    ChvError::Precondition {
+        code: "MIGRATION_CUTOVER_UNKNOWN".to_string(),
+        reason,
+    }
 }
 
 /// Abort a provably pre-send/pre-receiver-ready Core attempt with owner-scoped
@@ -7790,7 +7795,7 @@ mod tests {
         let err = execute_core_migration(&harness.orchestrator, &row, &harness.config(2))
             .await
             .expect_err("receiver-ready pre-send revalidation must fail closed");
-        expect_precondition_code(err, "MIGRATION_DEST_CONFLICT");
+        expect_precondition_code(err, "MIGRATION_CUTOVER_UNKNOWN");
         let row = harness.row().await;
         assert_eq!(row.phase, "NeedsAttention");
         assert_eq!(row.core_cancel_state, "needs_attention");
@@ -7800,6 +7805,16 @@ mod tests {
         );
         assert!(row.destination_receiver_ready_at.is_some());
         assert_eq!(row.core_cleanup_pending, 0);
+        assert_eq!(row.core_cleanup_error, None);
+        assert!(
+            row.error_message.as_deref().is_some_and(|message| {
+                message.contains("MIGRATION_CUTOVER_UNKNOWN")
+                    && message.contains("MIGRATION_DEST_CONFLICT")
+                    && message.contains("dispatch-time re-home revalidation")
+            }),
+            "receiver-ready refusal must preserve the underlying preflight diagnosis: {:?}",
+            row.error_message
+        );
         assert!(
             harness.source_state.migrate_requests().is_empty(),
             "refusal before the send transition must never dispatch the source"
@@ -7836,15 +7851,35 @@ mod tests {
             .expect("read entry")
             .expect("entry exists");
         assert_eq!(entry.state, "NeedsAttention");
+        assert_eq!(
+            entry.refusal_code.as_deref(),
+            Some("MIGRATION_NEEDS_ATTENTION")
+        );
+        assert!(
+            entry
+                .refusal_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("MIGRATION_DEST_CONFLICT")),
+            "entry must retain the underlying preflight refusal: {:?}",
+            entry.refusal_reason
+        );
         let plan = repo
             .get_plan("plan-rehome-vm-core-rehome-before-send")
             .await
             .expect("read plan")
             .expect("plan exists");
         assert_eq!(plan.state, "NeedsAttention");
+        assert!(
+            plan.refusal_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("MIGRATION_DEST_CONFLICT")),
+            "plan must retain the underlying preflight refusal: {:?}",
+            plan.refusal_reason
+        );
         assert_eq!(
             rehome_dispatch_audit_refusal_codes(&harness.pool).await,
-            vec!["MIGRATION_DEST_CONFLICT".to_string()]
+            vec!["MIGRATION_DEST_CONFLICT".to_string()],
+            "audit must retain the specific underlying preflight refusal code"
         );
 
         // Replaying the terminal NeedsAttention row must not redispatch the
@@ -7852,7 +7887,7 @@ mod tests {
         let err = execute_core_migration(&harness.orchestrator, &row, &harness.config(2))
             .await
             .expect_err("NeedsAttention row is terminal");
-        expect_precondition_code(err, "MIGRATION_DEST_CONFLICT");
+        expect_precondition_code(err, "MIGRATION_CUTOVER_UNKNOWN");
         assert!(harness.source_state.migrate_requests().is_empty());
         assert!(harness.source_state.cancel_requests().is_empty());
     }

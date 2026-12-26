@@ -2742,6 +2742,137 @@ async fn observe_outcomes_propagates_store_errors_instead_of_swallowing_them() {
 }
 
 #[tokio::test]
+async fn observe_outcomes_processes_each_actionable_entry_once_when_updates_span_pages() {
+    let fixture = RehomeFixture::new().await;
+    let repo = NodeRehomeRepository::new(fixture.pool.clone());
+    let plan_id = "plan-stress-pagination";
+    repo.create_or_reuse_plan(
+        &CreateNodeRehomePlanInput {
+            plan_id: plan_id.to_string(),
+            node_id: "node-a".to_string(),
+            target_node_id: Some("node-b".to_string()),
+            allow_workload_stop: false,
+            requested_by: Some("operator".to_string()),
+            reason: Some("stress convergence pagination".to_string()),
+            operation_id: Some("op-stress-plan".to_string()),
+        },
+        None,
+    )
+    .await
+    .expect("create stress plan");
+
+    // 501 actionable entries all carry the same old timestamp. The 500th entry
+    // is Migrating with post-send failure evidence, so convergence mutates it
+    // to NeedsAttention with `updated_at = now` during the first 500-row page.
+    // The next page must not re-process that already-observed entry even though
+    // its new timestamp sorts after the cursor.
+    let old = "2024-01-01T00:00:00Z";
+    let mut tx = fixture.pool.begin().await.expect("begin seed transaction");
+    for index in 0..501 {
+        let vm_id = format!("stress-vm-{index:04}");
+        let migration_id = format!("mig-stress-{index:04}");
+        let operation_id = format!("op-stress-mig-{index:04}");
+        let migrating = index == 499;
+        let entry_state = if migrating {
+            "Migrating"
+        } else {
+            "NeedsAttention"
+        };
+        sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?, 'node-a', ?)")
+            .bind(&vm_id)
+            .bind(&vm_id)
+            .execute(&mut *tx)
+            .await
+            .expect("seed stress vm");
+        sqlx::query(
+            r#"INSERT INTO operations (
+                   operation_id, idempotency_key, resource_kind, resource_id,
+                   operation_type, status, requested_at
+               ) VALUES (?, ?, 'vm', ?, 'MigrateVm', 'Accepted', ?)"#,
+        )
+        .bind(&operation_id)
+        .bind(format!("idem-{operation_id}"))
+        .bind(&vm_id)
+        .bind(old)
+        .execute(&mut *tx)
+        .await
+        .expect("seed stress operation");
+        sqlx::query(
+            r#"INSERT INTO migrations (
+                   migration_id, operation_id, vm_id, source_node_id,
+                   destination_node_id, phase, mode, migration_lane,
+                   source_expected_vm_version, destination_expected_vm_version,
+                   core_placement_generation, core_handoff_epoch,
+                   source_core_operation_id, destination_core_operation_id,
+                   destination_receiver_ready_at, error_message, updated_at
+               ) VALUES (
+                   ?, ?, ?, 'node-a', 'node-b', 'Failed', 'shared_storage_memory', 'core',
+                   7, 7, 3, 4, ?, ?, ?, 'stress post-send failure', ?
+               )"#,
+        )
+        .bind(&migration_id)
+        .bind(&operation_id)
+        .bind(&vm_id)
+        .bind(format!("src-{migration_id}"))
+        .bind(format!("dst-{migration_id}"))
+        .bind(old)
+        .bind(old)
+        .execute(&mut *tx)
+        .await
+        .expect("seed stress migration");
+        let refusal_code = (!migrating).then_some("STRESS_ATTENTION");
+        let refusal_reason = (!migrating).then_some("stress attention required");
+        let error_message = (!migrating).then_some("stress attention required");
+        sqlx::query(
+            r#"INSERT INTO node_rehome_plan_entries (
+                   plan_id, vm_id, state, destination_node_id, migration_id,
+                   operation_id, placement_generation, source_expected_vm_version,
+                   destination_expected_vm_version, handoff_epoch, refusal_code,
+                   refusal_reason, error_message, created_at, updated_at, generation
+               ) VALUES (?, ?, ?, 'node-b', ?, ?, 3, 7, 7, 4, ?, ?, ?, ?, ?, 1)"#,
+        )
+        .bind(plan_id)
+        .bind(&vm_id)
+        .bind(entry_state)
+        .bind(&migration_id)
+        .bind(&operation_id)
+        .bind(refusal_code)
+        .bind(refusal_reason)
+        .bind(error_message)
+        .bind(old)
+        .bind(old)
+        .execute(&mut *tx)
+        .await
+        .expect("seed stress entry");
+    }
+    tx.commit().await.expect("commit stress seed");
+
+    let report = NodeRehomeService::new(fixture.service())
+        .observe_outcomes(chv_common::now_unix_ms())
+        .await
+        .expect("observe stress fixture");
+    assert_eq!(
+        report.observed_entries, 501,
+        "each unique actionable entry must be observed exactly once: {report:?}"
+    );
+    assert_eq!(report.converged_entries, 1, "{report:?}");
+    assert_eq!(report.errors, 0, "{report:?}");
+    let mutated = entry_for(&fixture.pool, plan_id, "stress-vm-0499").await;
+    assert_eq!(mutated.state, "NeedsAttention");
+    assert_eq!(
+        entry_for(&fixture.pool, plan_id, "stress-vm-0500")
+            .await
+            .state,
+        "NeedsAttention"
+    );
+    assert_eq!(
+        plan_by_id(&fixture.pool, plan_id).await.state,
+        "NeedsAttention"
+    );
+    fixture.stop();
+}
+
+#[tokio::test]
 async fn drive_plans_isolates_per_plan_failure_counts_it_and_continues() {
     let fixture = RehomeFixture::new().await;
     let service = fixture.service();

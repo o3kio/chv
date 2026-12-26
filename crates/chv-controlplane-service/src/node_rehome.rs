@@ -60,6 +60,12 @@ impl NodeRehomeService {
 
         // Actionable-only bounded pagination: Pending/Blocked waiting sets are
         // excluded by the store query and can never starve convergence work.
+        // Convergence can advance `entry.updated_at` while leaving an entry
+        // actionable, so later pages of the same tick may see it again; process
+        // each `(plan_id, vm_id)` at most once per tick and keep the reported
+        // observed count truthful.
+        let mut observed_candidates: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         let mut convergence_cursor: Option<NodeRehomeConvergenceCursor> = None;
         loop {
             let page = repo
@@ -80,6 +86,10 @@ impl NodeRehomeService {
                 });
             }
             for candidate in page {
+                if !observed_candidates.insert((candidate.plan_id.clone(), candidate.vm_id.clone()))
+                {
+                    continue;
+                }
                 if candidate.entry_state == "Preflighting" {
                     report.observed_entries += 1;
                     self.reconcile_preflighting_entry(&repo, &migrations, &candidate, &mut report)
