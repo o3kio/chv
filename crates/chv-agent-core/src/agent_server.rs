@@ -1219,6 +1219,87 @@ impl AgentServer {
         }
     }
 
+    /// Propagate the applied fabric tenant MTU into cached network/VM
+    /// fragments so subsequent reconcile ticks, hot-adds, and restores project
+    /// the same effective MTU that nwd enforced on the datapath and DHCP.
+    async fn propagate_overlay_mtu_to_fragments(
+        &self,
+        network_id: &str,
+        normalized_mtu: Option<u32>,
+    ) {
+        let mut cache = self.cache.lock().await;
+        let mut changed = false;
+        if let Some(fragment) = cache.network_fragments.get_mut(network_id) {
+            match serde_json::from_slice::<serde_json::Value>(&fragment.spec_json) {
+                Ok(mut spec) => {
+                    if let Some(object) = spec.as_object_mut() {
+                        let before = object.get("mtu").cloned();
+                        match normalized_mtu {
+                            Some(mtu) => {
+                                object.insert("mtu".to_string(), serde_json::Value::from(mtu));
+                            }
+                            None => {
+                                object.remove("mtu");
+                            }
+                        }
+                        if object.get("mtu").cloned() != before {
+                            if let Ok(bytes) = serde_json::to_vec(&spec) {
+                                fragment.spec_json = bytes;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        network_id = %network_id,
+                        error = %error,
+                        "cannot propagate overlay MTU into malformed network fragment"
+                    );
+                }
+            }
+        }
+        for fragment in cache.vm_fragments.values_mut() {
+            let Ok(mut spec) = serde_json::from_slice::<serde_json::Value>(&fragment.spec_json)
+            else {
+                continue;
+            };
+            let Some(nics) = spec.get_mut("nics").and_then(|value| value.as_array_mut()) else {
+                continue;
+            };
+            let mut spec_changed = false;
+            for nic in nics {
+                if nic.get("network_id").and_then(|value| value.as_str()) != Some(network_id) {
+                    continue;
+                }
+                let Some(object) = nic.as_object_mut() else {
+                    continue;
+                };
+                let before = object.get("mtu").cloned();
+                match normalized_mtu {
+                    Some(mtu) => {
+                        object.insert("mtu".to_string(), serde_json::Value::from(mtu));
+                    }
+                    None => {
+                        object.remove("mtu");
+                    }
+                }
+                if object.get("mtu").cloned() != before {
+                    spec_changed = true;
+                }
+            }
+            if spec_changed {
+                if let Ok(bytes) = serde_json::to_vec(&spec) {
+                    fragment.spec_json = bytes;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.persist_cache(&cache).await;
+        }
+    }
+
     /// Record that a lifecycle intent was applied under the control plane's
     /// generation (#860). Both readers must agree: legacy telemetry reports
     /// the `VmRuntime` record while the Core projection reports the fragment,
@@ -10336,6 +10417,17 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
         let operation_id = meta.operation_id.clone();
+        // Fabric tenant MTU is authoritative on the VXLAN datapath; validate
+        // it before relaying so a malformed plan cannot reach nwd or leave
+        // the cached fragments out of sync. `None` (no fabric plan or plan
+        // default 0) leaves the cached MTU untouched.
+        let overlay_mtu_update = match inner.fabric.as_ref().map(|plan| plan.tenant_mtu) {
+            Some(mtu) if mtu > 0 => Some(
+                chv_hypervisor_api::normalize_net_mtu(Some(mtu))
+                    .map_err(|error| Status::invalid_argument(error.to_string()))?,
+            ),
+            _ => None,
+        };
 
         let mut nwd = crate::daemon_clients::NwdClient::connect(&self.nwd_socket)
             .await
@@ -10366,6 +10458,11 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         )
         .await
         .map_err(|e| Status::internal(format!("update_overlay failed: {}", e)))?;
+
+        if let Some(normalized_mtu) = overlay_mtu_update {
+            self.propagate_overlay_mtu_to_fragments(&inner.network_id, normalized_mtu)
+                .await;
+        }
 
         let observed_generation = self.cache.lock().await.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
@@ -24457,6 +24554,188 @@ mod tests {
         assert_eq!(plan.peers[1].public_key, "wg-pub-node-3");
         assert_eq!(plan.peers[1].underlay_endpoint, "10.0.0.3:65001");
         assert_eq!(plan.peers[1].fabric_ip, "100.100.0.3");
+    }
+
+    /// #1252b Finding 1: after nwd applies a fabric plan, the agent must
+    /// propagate the applied tenant MTU into its cached network and VM
+    /// fragments so later reconcile/hot-add/restore projections agree with
+    /// nwd's datapath and DHCP option 26. Default 1500 clears the cached MTU;
+    /// malformed MTUs fail closed before nwd.
+    #[tokio::test]
+    async fn update_overlay_propagates_fabric_mtu_to_cached_fragments() {
+        use crate::cache::DesiredStateFragment;
+        use crate::daemon_clients::fabric_test_support::{FabricNwdCalls, MockFabricNwd};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("nwd.sock");
+        let calls = std::sync::Arc::new(FabricNwdCalls::default());
+        {
+            let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+            let service = MockFabricNwd {
+                calls: calls.clone(),
+                public_key: String::new(),
+                underlay_mtu: 0,
+                identity_error: false,
+            };
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_nwd_api::chv_nwd_api::network_service_server::NetworkServiceServer::new(
+                            service,
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        cache.store_fragment(
+            "network",
+            "net-1",
+            DesiredStateFragment {
+                id: "net-1".to_string(),
+                kind: "network".to_string(),
+                generation: "1".to_string(),
+                spec_json: br#"{"network_id":"net-1","mtu":1400}"#.to_vec(),
+                policy_json: Vec::new(),
+                updated_at: String::new(),
+                updated_by: String::new(),
+            },
+        );
+        cache.store_fragment(
+            "vm",
+            "vm-1",
+            DesiredStateFragment {
+                id: "vm-1".to_string(),
+                kind: "vm".to_string(),
+                generation: "1".to_string(),
+                spec_json: br#"{"name":"vm-1","nics":[{"network_id":"net-1","mac_address":"02:00:00:00:00:01","ip_address":"10.0.50.10"},{"network_id":"net-2","mac_address":"02:00:00:00:00:02","ip_address":"10.0.60.10"}]}"#.to_vec(),
+                policy_json: Vec::new(),
+                updated_at: String::new(),
+                updated_by: String::new(),
+            },
+        );
+        let server = AgentServer::new(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default())),
+            std::path::PathBuf::from("/run/chv/stord/api.sock"),
+            socket,
+            None,
+            dir.path().to_path_buf(),
+        );
+        let overlay_request = |generation: u64, tenant_mtu: u32| proto::UpdateOverlayRequest {
+            meta: Some(test_meta(&generation.to_string())),
+            node_id: "node-1".to_string(),
+            network_id: "net-1".to_string(),
+            vni: 42,
+            vtep_endpoints: vec![],
+            fdb_entries: vec![],
+            fabric: Some(proto::FabricPlan {
+                fabric_domain_id: "fabric-1".to_string(),
+                local_host_id: "node-1".to_string(),
+                local_fabric_ip: "100.100.0.1".to_string(),
+                tenant_mtu,
+                fabric_mtu: 1440,
+                binding_generation: 1,
+                plan_generation: generation,
+                peers: vec![],
+            }),
+        };
+
+        // Non-default fabric tenant MTU updates the matching network fragment
+        // and only the VM NIC attached to that network.
+        let resp = proto::lifecycle_service_server::LifecycleService::update_overlay(
+            &server,
+            Request::new(overlay_request(1, 1380)),
+        )
+        .await;
+        assert!(resp.is_ok());
+        {
+            let cache = server.cache.lock().await;
+            let network = cache.get_fragment("network", "net-1").unwrap();
+            let network: serde_json::Value = serde_json::from_slice(&network.spec_json).unwrap();
+            assert_eq!(network["mtu"], serde_json::json!(1380), "{network}");
+            let vm = cache.get_fragment("vm", "vm-1").unwrap();
+            let vm: serde_json::Value = serde_json::from_slice(&vm.spec_json).unwrap();
+            assert_eq!(vm["nics"][0]["mtu"], serde_json::json!(1380), "{vm}");
+            assert!(
+                vm["nics"][1].get("mtu").is_none(),
+                "an unrelated network NIC must keep its own MTU: {vm}"
+            );
+        }
+
+        // Default 1500 canonicalizes to absent on the next propagation.
+        let resp = proto::lifecycle_service_server::LifecycleService::update_overlay(
+            &server,
+            Request::new(overlay_request(2, 1500)),
+        )
+        .await;
+        assert!(resp.is_ok());
+        {
+            let cache = server.cache.lock().await;
+            let network = cache.get_fragment("network", "net-1").unwrap();
+            let network: serde_json::Value = serde_json::from_slice(&network.spec_json).unwrap();
+            assert!(network.get("mtu").is_none(), "{network}");
+            let vm = cache.get_fragment("vm", "vm-1").unwrap();
+            let vm: serde_json::Value = serde_json::from_slice(&vm.spec_json).unwrap();
+            assert!(vm["nics"][0].get("mtu").is_none(), "{vm}");
+        }
+
+        // An out-of-range tenant MTU fails closed before reaching nwd and
+        // leaves the fragments untouched.
+        let resp = proto::lifecycle_service_server::LifecycleService::update_overlay(
+            &server,
+            Request::new(overlay_request(3, 1000)),
+        )
+        .await;
+        assert!(matches!(resp, Err(ref status) if status.code() == tonic::Code::InvalidArgument));
+        assert_eq!(
+            calls.overlay_fabrics.lock().unwrap().len(),
+            2,
+            "invalid tenant MTU must not reach nwd"
+        );
+    }
+
+    /// #1252b Finding 1: the core-managed fail-closed gate for update_overlay
+    /// must still reject before validating/relaying a fabric plan or mutating
+    /// cached fragments (Core M1 does not model this legacy side effect).
+    #[tokio::test]
+    async fn core_managed_update_overlay_fails_closed_without_mutating_fragments() {
+        let mut server = test_server();
+        server.core_authority = Some(cellhv_core_operations::AuthorityHandle::disconnected());
+        let req = proto::UpdateOverlayRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            network_id: "net-1".to_string(),
+            vni: 42,
+            vtep_endpoints: vec![],
+            fdb_entries: vec![],
+            fabric: Some(proto::FabricPlan {
+                fabric_domain_id: "fabric-1".to_string(),
+                local_host_id: "node-1".to_string(),
+                local_fabric_ip: "100.100.0.1".to_string(),
+                tenant_mtu: 1380,
+                fabric_mtu: 1440,
+                binding_generation: 1,
+                plan_generation: 1,
+                peers: vec![],
+            }),
+        };
+        let resp = proto::lifecycle_service_server::LifecycleService::update_overlay(
+            &server,
+            Request::new(req),
+        )
+        .await;
+        assert!(
+            matches!(resp, Err(ref status) if status.code() == tonic::Code::Unimplemented),
+            "core-managed update_overlay must fail closed: {resp:?}"
+        );
     }
 
     /// An overlay update without a fabric plan relays `fabric: None` —

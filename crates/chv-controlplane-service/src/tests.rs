@@ -37619,3 +37619,651 @@ async fn lifecycle_inject_nmi_without_caller_id_mints_distinct_operations() {
     .unwrap();
     assert_eq!(desired, (1, Some("Running".into())));
 }
+
+// ---- #1252b Finding 1: fabric VXLAN MTU propagation cross-layer ----------
+
+struct CpMtuNoVolumeInUse;
+
+#[async_trait::async_trait]
+impl chv_agent_runtime_ch::core_runtime::VolumeInUseOracle for CpMtuNoVolumeInUse {
+    async fn running_attachment(&self, _volume_id: &str) -> Option<String> {
+        None
+    }
+
+    async fn any_attachment(&self, _volume_id: &str) -> Option<String> {
+        None
+    }
+
+    async fn resize_attachment(
+        &self,
+        _volume_id: &str,
+    ) -> chv_agent_runtime_ch::core_runtime::ResizeAttachmentEvidence {
+        chv_agent_runtime_ch::core_runtime::ResizeAttachmentEvidence::Detached
+    }
+}
+
+const CP_MTU_FAKE_GENISOIMAGE_SCRIPT: &str = r#"#!/bin/sh
+set -eu
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -output) out="$2"; shift 2 ;;
+    -volid) shift 2 ;;
+    -joliet|-rock) shift ;;
+    *) break ;;
+  esac
+done
+{
+  for f in "$@"; do
+    printf 'CHVTESTISO-FILE:%s\n' "$(basename "$f")"
+    cat "$f"
+    printf '\nCHVTESTISO-END\n'
+  done
+} > "$out"
+"#;
+
+fn install_cp_mtu_fake_genisoimage() {
+    static FAKE_BIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let bin = FAKE_BIN.get_or_init(|| {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("chv-cp-mtu-genisoimage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("fake genisoimage dir");
+        let bin = dir.join("genisoimage");
+        std::fs::write(&bin, CP_MTU_FAKE_GENISOIMAGE_SCRIPT).expect("write fake genisoimage");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake genisoimage");
+        bin
+    });
+    chv_agent_runtime_ch::process::set_genisoimage_binary_for_tests(bin.clone());
+}
+
+async fn seed_cp_mtu_fabric_vm(
+    pool: &StorePool,
+    slot: u8,
+    label: &str,
+    underlay_mtu: u32,
+    configured_mtu: Option<i64>,
+    static_ip: bool,
+) -> (String, String, String, String, String) {
+    let node_id = format!("node-{label}");
+    let vm_id = format!("vm-{label}");
+    let network_id = format!("net-{label}");
+    let nic_id = format!("nic-{label}");
+    let mac = format!("02:00:00:00:01:{slot:02x}");
+
+    sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, ?, ?)")
+        .bind(&node_id)
+        .bind(format!("host-{label}"))
+        .bind(format!("Node {label}"))
+        .execute(pool)
+        .await
+        .expect("insert node");
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES (?, ?)")
+        .bind(&vm_id)
+        .bind(format!("VM {label}"))
+        .execute(pool)
+        .await
+        .expect("insert vm");
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+         (vm_id, desired_generation, target_node_id, desired_power_state) \
+         VALUES (?, 1, ?, 'Stopped')",
+    )
+    .bind(&vm_id)
+    .bind(&node_id)
+    .execute(pool)
+    .await
+    .expect("insert vm desired state");
+
+    match configured_mtu {
+        Some(mtu) => {
+            sqlx::query(
+                "INSERT INTO networks \
+                 (network_id, node_id, display_name, overlay_type, mtu) \
+                 VALUES (?, ?, ?, 'vxlan', ?)",
+            )
+            .bind(&network_id)
+            .bind(&node_id)
+            .bind(format!("Net {label}"))
+            .bind(mtu)
+            .execute(pool)
+            .await
+            .expect("insert network with explicit mtu");
+        }
+        None => {
+            sqlx::query(
+                "INSERT INTO networks \
+                 (network_id, node_id, display_name, overlay_type) \
+                 VALUES (?, ?, ?, 'vxlan')",
+            )
+            .bind(&network_id)
+            .bind(&node_id)
+            .bind(format!("Net {label}"))
+            .execute(pool)
+            .await
+            .expect("insert default-mtu network");
+        }
+    }
+
+    if static_ip {
+        let cidr = format!("10.60.{slot}.0/24");
+        let gateway = format!("10.60.{slot}.1");
+        let ip = format!("10.60.{slot}.10");
+        sqlx::query(
+            "INSERT INTO network_desired_state \
+             (network_id, desired_generation, desired_status, cidr, gateway) \
+             VALUES (?, 1, 'Ready', ?, ?)",
+        )
+        .bind(&network_id)
+        .bind(&cidr)
+        .bind(&gateway)
+        .execute(pool)
+        .await
+        .expect("insert static network desired state");
+        sqlx::query(
+            "INSERT INTO vm_nic_desired_state \
+             (nic_id, vm_id, network_id, mac_address, ip_address) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&nic_id)
+        .bind(&vm_id)
+        .bind(&network_id)
+        .bind(&mac)
+        .bind(&ip)
+        .execute(pool)
+        .await
+        .expect("insert static vm nic");
+    } else {
+        sqlx::query(
+            "INSERT INTO network_desired_state \
+             (network_id, desired_generation, desired_status) \
+             VALUES (?, 1, 'Ready')",
+        )
+        .bind(&network_id)
+        .execute(pool)
+        .await
+        .expect("insert dhcp network desired state");
+        sqlx::query(
+            "INSERT INTO vm_nic_desired_state \
+             (nic_id, vm_id, network_id, mac_address) \
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(&nic_id)
+        .bind(&vm_id)
+        .bind(&network_id)
+        .bind(&mac)
+        .execute(pool)
+        .await
+        .expect("insert dhcp vm nic");
+    }
+
+    let public_key = format!("pub-{label}AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+    let endpoint = format!("10.0.0.1:{}", 65001 + slot as u32);
+    VtepRepository::new(pool.clone())
+        .register_fabric_identity(
+            &node_id,
+            &public_key,
+            underlay_mtu,
+            Some(endpoint.as_str()),
+            None,
+        )
+        .await
+        .expect("register fabric identity");
+
+    (node_id, vm_id, network_id, nic_id, mac)
+}
+
+fn cp_mtu_journal_entry(
+    kind: cellhv_core_types::OperationKind,
+    vm_id: &str,
+    op_id: &str,
+    request: serde_json::Value,
+) -> chv_agent_runtime_ch::cellhv_core_operations::OperationJournalEntry {
+    use cellhv_core_types::{Operation, OperationId, OperationStatus, OperationSubject, VmId};
+    chv_agent_runtime_ch::cellhv_core_operations::OperationJournalEntry {
+        operation: Operation {
+            id: OperationId::new(op_id).expect("operation id"),
+            kind,
+            subject: OperationSubject::Vm(VmId::new(vm_id).expect("vm id")),
+            status: OperationStatus::Running,
+            request_fingerprint: "cp-mtu-cross-layer".to_string(),
+            attempt_count: 1,
+            max_attempts: 3,
+        },
+        request,
+        result: None,
+        error: None,
+        request_metadata: None,
+        recovery_assessment: None,
+        update_vm_effect: None,
+        update_vm_platform_assigned: None,
+    }
+}
+
+#[tokio::test]
+async fn fabric_vxlan_effective_mtu_propagates_through_projection_runtime_and_restore() {
+    use cellhv_core_types::{OperationKind, RequestedPowerState, ResourceVersion, VmId};
+    use chv_agent_runtime_ch::cellhv_core_executor::CoreVmRuntime;
+    use chv_agent_runtime_ch::cellhv_core_operations::MutationCommand;
+    use chv_agent_runtime_ch::core_runtime::CloudHypervisorCoreRuntime;
+    use chv_agent_runtime_ch::mock::{MockCloudHypervisorAdapter, MockHostResourceController};
+
+    install_cp_mtu_fake_genisoimage();
+    let db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = db.pool.clone();
+    let orchestrator = Orchestrator::new(
+        pool.clone(),
+        OperationRepository::new(pool.clone()),
+        String::new(),
+        "/kernel".to_string(),
+        "/firmware".to_string(),
+        NodeClientPool::new(),
+        crate::convergence_metrics::new_shared(),
+    );
+
+    struct Scenario {
+        label: &'static str,
+        slot: u8,
+        underlay_mtu: u32,
+        configured_mtu: Option<i64>,
+        expected_mtu: u32,
+        static_ip: bool,
+    }
+
+    // Default row MTU (1500/unset) with unmeasured underlay derives 1380;
+    // explicit row MTU matching a measured underlay derives 1390. Both
+    // static and DHCP addressing must receive the same effective MTU.
+    let scenarios = [
+        Scenario {
+            label: "vxlan-default-static",
+            slot: 0,
+            underlay_mtu: 0,
+            configured_mtu: None,
+            expected_mtu: 1380,
+            static_ip: true,
+        },
+        Scenario {
+            label: "vxlan-default-dhcp",
+            slot: 1,
+            underlay_mtu: 0,
+            configured_mtu: None,
+            expected_mtu: 1380,
+            static_ip: false,
+        },
+        Scenario {
+            label: "vxlan-explicit-static",
+            slot: 2,
+            underlay_mtu: 1500,
+            configured_mtu: Some(1390),
+            expected_mtu: 1390,
+            static_ip: true,
+        },
+        Scenario {
+            label: "vxlan-explicit-dhcp",
+            slot: 3,
+            underlay_mtu: 1500,
+            configured_mtu: Some(1390),
+            expected_mtu: 1390,
+            static_ip: false,
+        },
+    ];
+
+    for Scenario {
+        label,
+        slot,
+        underlay_mtu,
+        configured_mtu,
+        expected_mtu,
+        static_ip,
+    } in scenarios
+    {
+        let (node_id, vm_id, network_id, _nic_id, mac) =
+            seed_cp_mtu_fabric_vm(&pool, slot, label, underlay_mtu, configured_mtu, static_ip)
+                .await;
+
+        let spec_json = orchestrator
+            .build_agent_vm_spec(&vm_id)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: build spec failed: {error:?}"));
+        let spec_value: serde_json::Value = serde_json::from_str(&spec_json).expect("spec json");
+        assert_eq!(
+            spec_value["nics"][0]["mtu"],
+            serde_json::json!(expected_mtu),
+            "{label}: projected agent NIC must carry fabric tenant MTU: {spec_value}"
+        );
+
+        let legacy_spec = chv_agent_core::spec::VmSpec::from_json(&spec_json)
+            .unwrap_or_else(|error| panic!("{label}: parse VmSpec: {error:?}"));
+        let meta = chv_agent_core::legacy_core_adapter::LegacyRequestMeta {
+            operation_id: format!("op-create-{label}"),
+            requested_by: "cp-mtu-test".to_string(),
+            target_node_id: node_id.clone(),
+            desired_state_version: "1".to_string(),
+            request_unix_ms: 1_700_000_000_000,
+        };
+        let intent = chv_agent_core::legacy_core_adapter::adapt_legacy_vm_mutation(
+            &meta,
+            &node_id,
+            chv_agent_core::legacy_core_adapter::LegacyVmMutation::Create {
+                vm_id: vm_id.clone(),
+                spec: Box::new(legacy_spec),
+            },
+            ResourceVersion::ONE,
+        )
+        .unwrap_or_else(|error| panic!("{label}: adapt create: {error:?}"));
+        let MutationCommand::CreateVm { definition } = intent.submission.command else {
+            panic!("{label}: expected CreateVm mutation");
+        };
+        assert_eq!(
+            definition.requested_power_state,
+            RequestedPowerState::Stopped
+        );
+        assert_eq!(
+            definition.networks.len(),
+            1,
+            "{label}: one network attachment"
+        );
+        let core_attachment = definition.networks[0].clone();
+        assert_eq!(
+            core_attachment.l2.as_ref().and_then(|l2| l2.mtu),
+            Some(expected_mtu),
+            "{label}: Core VmDefinition L2 MTU must match fabric tenant MTU"
+        );
+
+        let base = std::env::current_dir().expect("current dir");
+        let temp = tempfile::tempdir_in(&base).expect("trusted tempdir");
+        let runtime_dir = temp.path().join("runtime");
+        let adapter =
+            Arc::new(MockCloudHypervisorAdapter::default().with_runtime_dir(runtime_dir.clone()));
+        // The CP projection requests Stopped; model the adapter's observed
+        // state after create as Stopped so stopped network mutations (and
+        // their seed rebuild path) are admitted.
+        *adapter.create_vm_state.lock().expect("create state lock") = Some("Stopped".to_string());
+        let controller = Arc::new(MockHostResourceController::new());
+        let runtime = Arc::new(
+            CloudHypervisorCoreRuntime::new(
+                adapter.clone(),
+                controller.clone(),
+                runtime_dir.clone(),
+            )
+            .with_volume_in_use(Arc::new(CpMtuNoVolumeInUse)),
+        );
+
+        let create_entry = cp_mtu_journal_entry(
+            OperationKind::CreateVm,
+            &vm_id,
+            &format!("op-create-{label}"),
+            serde_json::json!({
+                "command": MutationCommand::CreateVm { definition: definition.clone() },
+                "expected_vm_version": 1,
+            }),
+        );
+        let create_result = runtime.execute(create_entry).await;
+        assert!(
+            create_result.is_ok(),
+            "{label}: runtime create must succeed: {create_result:?}"
+        );
+
+        let created_config = {
+            let vms = adapter.vms.lock().expect("vms lock");
+            let created = vms
+                .get(&vm_id)
+                .unwrap_or_else(|| panic!("{label}: created VM config missing"));
+            assert_eq!(created.nics.len(), 1);
+            assert_eq!(
+                created.nics[0].mtu,
+                Some(expected_mtu),
+                "{label}: guest NetConfig.mtu must equal fabric tenant MTU"
+            );
+            created.clone()
+        };
+        assert_eq!(
+            *controller.network_l2_mtus.lock().expect("mtu records"),
+            vec![(network_id.clone(), Some(expected_mtu))],
+            "{label}: nwd topology ensure must receive the fabric tenant MTU"
+        );
+
+        let vm_dir = runtime_dir.join("vms").join(&vm_id);
+        let persisted_before = chv_agent_runtime_ch::restore_marker::read_vm_config_json(&vm_dir)
+            .unwrap_or_else(|error| panic!("{label}: read vm-config.json: {error}"));
+        assert_eq!(
+            persisted_before["net"][0]["mtu"],
+            serde_json::json!(expected_mtu),
+            "{label}: vm-config.json NIC must carry fabric tenant MTU"
+        );
+        let sidecar_before: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(vm_dir.join("network-attachments.json"))
+                .expect("read sidecar"),
+        )
+        .expect("sidecar json");
+        assert_eq!(
+            sidecar_before["attachments"][0]["mtu"],
+            serde_json::json!(expected_mtu),
+            "{label}: sidecar must carry fabric tenant MTU"
+        );
+
+        // Build the create-time cloud-init seed through the production seed
+        // builder using the runtime config produced from the CP projection.
+        chv_agent_runtime_ch::process::build_cloud_init_seed_for_tests(&vm_dir, &created_config)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: build cloud-init seed: {error:?}"));
+        let initial_network_config =
+            std::fs::read_to_string(vm_dir.join("seed").join("network-config"))
+                .unwrap_or_else(|error| panic!("{label}: read seed network-config: {error}"));
+        let mtu_line = format!("    mtu: {expected_mtu}\n");
+        assert_eq!(
+            initial_network_config.matches(&mtu_line).count(),
+            1,
+            "{label}: create-time cloud-init NIC must carry fabric tenant MTU: {initial_network_config}"
+        );
+        assert!(
+            initial_network_config.contains(&format!("macaddress: \"{mac}\"")),
+            "{label}: create-time cloud-init must match CP MAC: {initial_network_config}"
+        );
+        if static_ip {
+            assert!(
+                initial_network_config.contains(&format!(
+                    "macaddress: \"{mac}\"\n    mtu: {expected_mtu}\n    dhcp4: false\n"
+                )),
+                "{label}: static create-time cloud-init entry mismatch: {initial_network_config}"
+            );
+        } else {
+            assert!(
+                initial_network_config.contains(&format!(
+                    "macaddress: \"{mac}\"\n    dhcp4: true\n    mtu: {expected_mtu}\n"
+                )),
+                "{label}: DHCP create-time cloud-init entry mismatch: {initial_network_config}"
+            );
+            assert_eq!(
+                initial_network_config.matches("dhcp4: true").count(),
+                1,
+                "{label}: DHCP cloud-init must render a DHCP entry: {initial_network_config}"
+            );
+        }
+
+        // The static scenario can also exercise the production stopped-mutation
+        // seed rebuild by attaching a second static NIC with the same effective
+        // L2 MTU. An IP-less DHCP NIC cannot be attached through the stopped
+        // seam (it requires IPAM addressing), so the DHCP scenario asserts the
+        // create-time seed built above.
+        let (persisted, sidecar, network_config) = if static_ip {
+            let seed_attachment = cellhv_core_types::NetworkAttachmentRef {
+                attachment_id: format!("{label}-seed"),
+                network_ref: network_id.clone(),
+                mac_address: Some(format!("02:00:00:00:02:{slot:02x}")),
+                addressing: Some(cellhv_core_types::NicAddressing {
+                    ip_address: format!("10.61.{slot}.11"),
+                    cidr: format!("10.61.{slot}.0/24"),
+                    gateway: format!("10.61.{slot}.1"),
+                }),
+                firewall_policy_json: None,
+                l2: core_attachment.l2.clone(),
+            };
+            let attach_entry = cp_mtu_journal_entry(
+                OperationKind::AttachNetwork,
+                &vm_id,
+                &format!("op-seed-{label}"),
+                serde_json::json!({
+                    "command": MutationCommand::AttachNetwork {
+                        vm_id: VmId::new(&vm_id).expect("vm id"),
+                        attachment: seed_attachment,
+                        online: false,
+                    },
+                    "expected_vm_version": 1,
+                }),
+            );
+            let attach_result = runtime.execute(attach_entry).await;
+            assert!(
+                attach_result.is_ok(),
+                "{label}: seed-triggering attach must succeed: {attach_result:?}"
+            );
+            let persisted = chv_agent_runtime_ch::restore_marker::read_vm_config_json(&vm_dir)
+                .unwrap_or_else(|error| panic!("{label}: re-read vm-config.json: {error}"));
+            let sidecar: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(vm_dir.join("network-attachments.json"))
+                    .expect("read updated sidecar"),
+            )
+            .expect("updated sidecar json");
+            let network_config =
+                std::fs::read_to_string(vm_dir.join("seed").join("network-config"))
+                    .unwrap_or_else(|error| panic!("{label}: re-read seed: {error}"));
+            (persisted, sidecar, network_config)
+        } else {
+            (
+                persisted_before.clone(),
+                sidecar_before.clone(),
+                initial_network_config.clone(),
+            )
+        };
+        let expected_nics = if static_ip { 2 } else { 1 };
+        let nets = persisted["net"].as_array().expect("net array");
+        assert_eq!(
+            nets.len(),
+            expected_nics,
+            "{label}: persisted NIC count mismatch"
+        );
+        for net in nets {
+            assert_eq!(
+                net["mtu"],
+                serde_json::json!(expected_mtu),
+                "{label}: every persisted NIC must keep fabric tenant MTU"
+            );
+        }
+        let attachments = sidecar["attachments"].as_array().expect("attachments");
+        assert_eq!(
+            attachments.len(),
+            expected_nics,
+            "{label}: sidecar attachment count mismatch"
+        );
+        for attachment in attachments {
+            assert_eq!(
+                attachment["mtu"],
+                serde_json::json!(expected_mtu),
+                "{label}: sidecar attachment must keep fabric tenant MTU"
+            );
+        }
+        assert_eq!(
+            network_config.matches(&mtu_line).count(),
+            expected_nics,
+            "{label}: each cloud-init NIC entry must carry fabric tenant MTU: {network_config}"
+        );
+        assert!(
+            network_config.contains(&format!("macaddress: \"{mac}\"")),
+            "{label}: cloud-init must match the CP-assigned MAC: {network_config}"
+        );
+        if static_ip {
+            assert!(
+                network_config.contains(&format!(
+                    "macaddress: \"02:00:00:00:02:{slot:02x}\"\n    mtu: {expected_mtu}\n    dhcp4: false\n"
+                )),
+                "{label}: static cloud-init must render the attached NIC independently: {network_config}"
+            );
+            assert_eq!(
+                network_config.matches("dhcp4: false").count(),
+                2,
+                "{label}: both CP-addressed NICs must remain static: {network_config}"
+            );
+            assert_eq!(
+                network_config.matches("dhcp4: true").count(),
+                0,
+                "{label}: static scenario must not use DHCP: {network_config}"
+            );
+        } else {
+            assert!(
+                network_config.contains(&format!(
+                    "macaddress: \"{mac}\"\n    dhcp4: true\n    mtu: {expected_mtu}\n"
+                )),
+                "{label}: DHCP cloud-init must match CP MAC and carry MTU: {network_config}"
+            );
+            assert_eq!(
+                network_config.matches("dhcp4: true").count(),
+                1,
+                "{label}: DHCP scenario must render one DHCP entry: {network_config}"
+            );
+        }
+
+        // A Cloud Hypervisor snapshot config spells the persisted `landlock`
+        // flag as `landlock_enable`; mirror that production shape before
+        // validating restore against the persisted config.
+        let mut restore_snapshot = persisted.clone();
+        if let Some(object) = restore_snapshot.as_object_mut() {
+            if let Some(flag) = object.remove("landlock") {
+                if flag.as_bool() == Some(true) {
+                    object.insert("landlock_enable".to_string(), serde_json::Value::Bool(true));
+                }
+            }
+        }
+        assert_eq!(
+            restore_snapshot["net"][0]["mtu"],
+            serde_json::json!(expected_mtu),
+            "{label}: snapshotted NIC must carry fabric tenant MTU"
+        );
+        chv_agent_runtime_ch::restore_marker::validate_snapshot_config_against_persisted(
+            &restore_snapshot,
+            &persisted,
+            &vm_dir,
+        )
+        .unwrap_or_else(|error| panic!("{label}: persisted config must restore: {error}"));
+        let mut altered_snapshot = restore_snapshot.clone();
+        altered_snapshot["net"][0]["mtu"] = serde_json::json!(expected_mtu + 10);
+        assert!(
+            chv_agent_runtime_ch::restore_marker::validate_snapshot_config_against_persisted(
+                &altered_snapshot,
+                &persisted,
+                &vm_dir,
+            )
+            .is_err(),
+            "{label}: snapshot restore must fail closed when the MTU differs from persisted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fabric_vxlan_conflicting_explicit_row_mtu_fails_projection_closed() {
+    let db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = db.pool.clone();
+    let (_node_id, vm_id, _network_id, _nic_id, _mac) =
+        seed_cp_mtu_fabric_vm(&pool, 4, "vxlan-conflict", 0, Some(1400), true).await;
+    let orchestrator = Orchestrator::new(
+        pool.clone(),
+        OperationRepository::new(pool.clone()),
+        String::new(),
+        "/kernel".to_string(),
+        String::new(),
+        NodeClientPool::new(),
+        crate::convergence_metrics::new_shared(),
+    );
+    let error = orchestrator
+        .build_agent_vm_spec(&vm_id)
+        .await
+        .expect_err("explicit row MTU 1400 must not silently contradict derived 1380");
+    assert!(
+        matches!(
+            error,
+            chv_errors::ChvError::InvalidArgument { ref field, ref reason }
+                if field == "mtu" && reason.contains("1400") && reason.contains("1380")
+        ),
+        "conflicting explicit VXLAN row MTU must fail closed at projection, got: {error:?}"
+    );
+}

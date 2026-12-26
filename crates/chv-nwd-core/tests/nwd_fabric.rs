@@ -2308,6 +2308,435 @@ async fn ensure_dhcp_scope_resolves_or_honors_effective_mtu() {
     assert_eq!(unknown.error_code, "NOT_FOUND", "{unknown:?}");
 }
 
+// ---- #1252b Finding 1: fabric tenant MTU drives TAP, bridge/ports, DHCP ----
+
+#[tokio::test]
+async fn fabric_tenant_mtu_reaches_attach_reassert_and_dhcp_for_default_plan() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService as _;
+
+    let executor = FabricExecutor::enabled();
+    let (service, table) = direct_service(executor.clone());
+
+    // Plan tenant_mtu 0 means the provider derives the default 1380; the
+    // topology must record and propagate that applied value everywhere.
+    let mut spec = fabric_topology_spec("net-mtu-default", 1);
+    spec.fabric = fabric_plan(1, 0);
+    let ensure = service
+        .ensure_network_topology(TonicRequest::new(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(spec.clone()),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ensure.status, "OK", "{ensure:?}");
+    assert_eq!(
+        table.get("net-mtu-default").unwrap().tenant_mtu,
+        Some(1380),
+        "default fabric tenant MTU must be recorded from the applied plan"
+    );
+    assert!(executor
+        .calls()
+        .iter()
+        .any(|c| c == "apply_fabric:net-mtu-default:100:1:br-fab"));
+
+    // TAP attach receives the fabric tenant MTU (the executor applies this
+    // to the TAP and bridge ports).
+    let attach = service
+        .attach_vm_nic(TonicRequest::new(AttachVmNicRequest {
+            meta: None,
+            nic: Some(NicSpec {
+                nic_id: "nic-mtu-default".to_string(),
+                vm_id: "vm-mtu-default".to_string(),
+                network_id: "net-mtu-default".to_string(),
+                mac_address: "02:00:00:00:00:21".to_string(),
+                tap_name: "tap-mtu-default".to_string(),
+                ip_address: "10.0.50.20".to_string(),
+            }),
+            replace_mac_address: String::new(),
+            multi_queue: false,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(attach.result.as_ref().unwrap().status, "OK");
+    assert!(
+        executor
+            .calls()
+            .iter()
+            .any(|c| c == "attach:nic-mtu-default:1380"),
+        "TAP attach must carry the fabric tenant MTU 1380, got {:?}",
+        executor.calls()
+    );
+
+    // DHCP scope resolution with mtu 0 uses the topology's effective MTU,
+    // which feeds dnsmasq option 26.
+    let scope = service
+        .ensure_dhcp_scope(TonicRequest::new(EnsureDhcpScopeRequest {
+            meta: None,
+            scope: Some(DhcpScope {
+                network_id: "net-mtu-default".to_string(),
+                cidr: "10.0.50.0/24".to_string(),
+                range_start: "10.0.50.50".to_string(),
+                range_end: "10.0.50.100".to_string(),
+                dns_servers: vec!["10.0.50.1".to_string()],
+                mtu: 0,
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(scope.status, "OK", "{scope:?}");
+    assert!(
+        executor
+            .calls()
+            .iter()
+            .any(|c| c == "dhcp_scope:net-mtu-default:1380"),
+        "DHCP option 26 must use the fabric tenant MTU 1380, got {:?}",
+        executor.calls()
+    );
+
+    // A new fabric plan with a changed tenant MTU must re-assert the bridge
+    // and every enslaved port (TAP + fabric veth) to the new value.
+    let update = service
+        .update_overlay(TonicRequest::new(UpdateOverlayRequest {
+            network_id: "net-mtu-default".to_string(),
+            vni: 100,
+            vtep_endpoints: vec![],
+            fdb_entries: vec![],
+            fabric: fabric_plan(2, 1420),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(update.result.as_ref().unwrap().status, "OK");
+    assert!(
+        executor
+            .calls()
+            .iter()
+            .any(|c| c == "reassert_mtu:net-mtu-default:1420"),
+        "changed fabric tenant MTU must re-assert bridge/port MTUs, got {:?}",
+        executor.calls()
+    );
+    assert_eq!(table.get("net-mtu-default").unwrap().tenant_mtu, Some(1420));
+    let scope = service
+        .ensure_dhcp_scope(TonicRequest::new(EnsureDhcpScopeRequest {
+            meta: None,
+            scope: Some(DhcpScope {
+                network_id: "net-mtu-default".to_string(),
+                cidr: "10.0.50.0/24".to_string(),
+                range_start: "10.0.50.50".to_string(),
+                range_end: "10.0.50.100".to_string(),
+                dns_servers: vec!["10.0.50.1".to_string()],
+                mtu: 0,
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(scope.status, "OK", "{scope:?}");
+    assert!(executor
+        .calls()
+        .iter()
+        .any(|c| c == "dhcp_scope:net-mtu-default:1420"));
+}
+
+#[tokio::test]
+async fn fabric_tenant_mtu_reaches_attach_and_dhcp_for_explicit_matching_row() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService as _;
+
+    let executor = FabricExecutor::enabled();
+    let (service, table) = direct_service(executor.clone());
+
+    // Explicit L2 MTU matching the fabric plan tenant MTU is accepted and is
+    // the same value on the TAP and DHCP option 26.
+    let mut spec = fabric_topology_spec("net-mtu-explicit", 1);
+    spec.mtu = 1390;
+    spec.fabric = fabric_plan(1, 1390);
+    let ensure = service
+        .ensure_network_topology(TonicRequest::new(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(spec),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ensure.status, "OK", "{ensure:?}");
+    let state = table.get("net-mtu-explicit").unwrap();
+    assert_eq!(state.l2.mtu, 1390);
+    assert_eq!(state.tenant_mtu, Some(1390));
+
+    let attach = service
+        .attach_vm_nic(TonicRequest::new(AttachVmNicRequest {
+            meta: None,
+            nic: Some(NicSpec {
+                nic_id: "nic-mtu-explicit".to_string(),
+                vm_id: "vm-mtu-explicit".to_string(),
+                network_id: "net-mtu-explicit".to_string(),
+                mac_address: "02:00:00:00:00:22".to_string(),
+                tap_name: "tap-mtu-explicit".to_string(),
+                ip_address: "10.0.50.21".to_string(),
+            }),
+            replace_mac_address: String::new(),
+            multi_queue: false,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(attach.result.as_ref().unwrap().status, "OK");
+    assert!(executor
+        .calls()
+        .iter()
+        .any(|c| c == "attach:nic-mtu-explicit:1390"));
+
+    let scope = service
+        .ensure_dhcp_scope(TonicRequest::new(EnsureDhcpScopeRequest {
+            meta: None,
+            scope: Some(DhcpScope {
+                network_id: "net-mtu-explicit".to_string(),
+                cidr: "10.0.50.0/24".to_string(),
+                range_start: "10.0.50.50".to_string(),
+                range_end: "10.0.50.100".to_string(),
+                dns_servers: vec!["10.0.50.1".to_string()],
+                mtu: 0,
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(scope.status, "OK", "{scope:?}");
+    assert!(executor
+        .calls()
+        .iter()
+        .any(|c| c == "dhcp_scope:net-mtu-explicit:1390"));
+
+    // Spec default 1500/0 adopts the explicit fabric tenant MTU instead of
+    // overriding it.
+    let mut default_spec = fabric_topology_spec("net-mtu-adopt", 1);
+    default_spec.mtu = 1500;
+    default_spec.fabric = fabric_plan(1, 1390);
+    let adopt = service
+        .ensure_network_topology(TonicRequest::new(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(default_spec),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(adopt.status, "OK", "{adopt:?}");
+    assert_eq!(table.get("net-mtu-adopt").unwrap().tenant_mtu, Some(1390));
+}
+
+#[tokio::test]
+async fn explicit_l2_mtu_conflict_with_fabric_mtu_fails_closed_before_datapath() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService as _;
+
+    let executor = FabricExecutor::enabled();
+    let (service, table) = direct_service(executor.clone());
+
+    // Ensure-time conflict: spec.mtu 1400 vs fabric tenant_mtu 1380.
+    let mut spec = fabric_topology_spec("net-mtu-conflict-ensure", 1);
+    spec.mtu = 1400;
+    spec.fabric = fabric_plan(1, 1380);
+    let rejected = service
+        .ensure_network_topology(TonicRequest::new(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(spec),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(rejected.status, "error");
+    assert_eq!(rejected.error_code, "INVALID_ARGUMENT", "{rejected:?}");
+    assert!(rejected.human_summary.contains("1400"));
+    assert!(rejected.human_summary.contains("1380"));
+    assert_eq!(
+        executor.count("ensure:"),
+        0,
+        "explicit MTU conflict must not touch the datapath: {:?}",
+        executor.calls()
+    );
+    assert!(table.get("net-mtu-conflict-ensure").is_none());
+
+    // Update-overlay conflict: a pre-existing explicit l2.mtu (1400) that
+    // disagrees with the new fabric tenant MTU (1420) is rejected before
+    // apply_fabric_overlay.
+    table.upsert(TopologyState {
+        network_id: "net-mtu-conflict-update".to_string(),
+        tenant_id: "t1".to_string(),
+        bridge_name: "br-fab".to_string(),
+        namespace_name: "ns-fab".to_string(),
+        subnet_cidr: "10.0.50.0/24".to_string(),
+        gateway_ip: "10.0.50.1".to_string(),
+        runtime_status: "ensured".to_string(),
+        vni: Some(100),
+        tenant_mtu: Some(1380),
+        fabric_plan_generation: Some(1),
+        binding_generation: Some(1),
+        l2: chv_nwd_core::TopologyL2 {
+            mtu: 1400,
+            dhcp_mode: "chv".to_string(),
+            ..Default::default()
+        },
+    });
+    let update = service
+        .update_overlay(TonicRequest::new(UpdateOverlayRequest {
+            network_id: "net-mtu-conflict-update".to_string(),
+            vni: 100,
+            vtep_endpoints: vec![],
+            fdb_entries: vec![],
+            fabric: fabric_plan(2, 1420),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(update.result.as_ref().unwrap().status, "error");
+    assert_eq!(
+        update.result.as_ref().unwrap().error_code,
+        "INVALID_ARGUMENT"
+    );
+    assert_eq!(
+        executor.count("apply_fabric:"),
+        0,
+        "conflicting update_overlay must not reach the fabric datapath: {:?}",
+        executor.calls()
+    );
+    let state = table.get("net-mtu-conflict-update").unwrap();
+    assert_eq!(state.tenant_mtu, Some(1380));
+    assert_eq!(state.fabric_plan_generation, Some(1));
+
+    // Malformed/out-of-range fabric tenant MTU is rejected before apply.
+    let bad = service
+        .update_overlay(TonicRequest::new(UpdateOverlayRequest {
+            network_id: "net-mtu-conflict-update".to_string(),
+            vni: 100,
+            vtep_endpoints: vec![],
+            fdb_entries: vec![],
+            fabric: fabric_plan(2, 1000),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(bad.result.as_ref().unwrap().status, "error");
+    assert_eq!(bad.result.as_ref().unwrap().error_code, "INVALID_ARGUMENT");
+    assert_eq!(executor.count("apply_fabric:"), 0);
+}
+
+#[tokio::test]
+async fn update_overlay_allows_fabric_mtu_change_when_l2_matches_previously_applied_mtu() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService as _;
+
+    let executor = FabricExecutor::enabled();
+    let (service, table) = direct_service(executor.clone());
+    table.upsert(TopologyState {
+        network_id: "net-mtu-adopted".to_string(),
+        tenant_id: "t1".to_string(),
+        bridge_name: "br-fab".to_string(),
+        namespace_name: "ns-fab".to_string(),
+        subnet_cidr: "10.0.50.0/24".to_string(),
+        gateway_ip: "10.0.50.1".to_string(),
+        runtime_status: "ensured".to_string(),
+        vni: Some(100),
+        tenant_mtu: Some(1390),
+        fabric_plan_generation: Some(1),
+        binding_generation: Some(1),
+        l2: chv_nwd_core::TopologyL2 {
+            mtu: 1390,
+            dhcp_mode: "chv".to_string(),
+            ..Default::default()
+        },
+    });
+
+    let update = service
+        .update_overlay(TonicRequest::new(UpdateOverlayRequest {
+            network_id: "net-mtu-adopted".to_string(),
+            vni: 100,
+            vtep_endpoints: vec![],
+            fdb_entries: vec![],
+            fabric: fabric_plan(2, 1420),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        update.result.as_ref().unwrap().status,
+        "OK",
+        "a prior derived tenant MTU recorded as l2.mtu must not look like an operator conflict: {update:?}"
+    );
+    assert!(executor
+        .calls()
+        .iter()
+        .any(|c| c == "reassert_mtu:net-mtu-adopted:1420"));
+    assert_eq!(table.get("net-mtu-adopted").unwrap().tenant_mtu, Some(1420));
+}
+
+#[tokio::test]
+async fn update_overlay_mtu_failure_keeps_overlay_guarded_and_state_for_retry() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService as _;
+
+    let executor = FabricExecutor::with_failing_mtu_reassert();
+    let (service, table) = direct_service(executor.clone());
+
+    let mut spec = fabric_topology_spec("net-mtu-update-fail", 1);
+    spec.fabric = fabric_plan(1, 1380);
+    let ensure = service
+        .ensure_network_topology(TonicRequest::new(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(spec),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ensure.status, "OK");
+
+    let fw = service
+        .set_firewall_policy(TonicRequest::new(SetFirewallPolicyRequest {
+            meta: None,
+            network_id: "net-mtu-update-fail".to_string(),
+            policy: Some(FirewallPolicy {
+                policy_version: "v1".to_string(),
+                policy_json: b"[]".to_vec(),
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(fw.status, "OK", "{fw:?}");
+    executor.calls.lock().unwrap().clear();
+
+    let update = service
+        .update_overlay(TonicRequest::new(UpdateOverlayRequest {
+            network_id: "net-mtu-update-fail".to_string(),
+            vni: 100,
+            vtep_endpoints: vec![],
+            fdb_entries: vec![],
+            fabric: fabric_plan(2, 1420),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(update.result.as_ref().unwrap().status, "error");
+    assert!(
+        executor
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("set_firewall:net-mtu-update-fail:")),
+        "guard must refresh before the MTU re-assert: {:?}",
+        executor.calls()
+    );
+    assert_eq!(
+        executor.count("remove_fabric:"),
+        0,
+        "MTU re-assert failure after a successful guard refresh must not roll back the overlay: {:?}",
+        executor.calls()
+    );
+    // State upsert is deferred until after the MTU re-assert succeeds, so a
+    // retry re-enters the update instead of short-circuiting on new state.
+    let state = table.get("net-mtu-update-fail").unwrap();
+    assert_eq!(state.tenant_mtu, Some(1380));
+    assert_eq!(state.fabric_plan_generation, Some(1));
+}
+
 // ---- M3: delete after a restart cleans orphaned fabric state ---------------
 
 use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService as _;

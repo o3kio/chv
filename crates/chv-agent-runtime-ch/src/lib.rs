@@ -11,6 +11,8 @@ pub mod restore_marker;
 pub mod vsock_relay;
 
 pub use adapter::{CloudHypervisorAdapter, VmConfig};
+pub use cellhv_core_executor;
+pub use cellhv_core_operations;
 pub use ch_api::CloudHypervisorApiClient;
 pub use chv_hypervisor_api::HypervisorAdapter;
 pub use mock::{MockCloudHypervisorAdapter, MockHostResourceController};

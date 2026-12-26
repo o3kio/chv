@@ -602,6 +602,42 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
         Ok(())
     }
 
+    /// Reject an explicit non-default L2 MTU that contradicts the fabric
+    /// tenant MTU. Unset/default (`0`/`1500`) adopts the fabric value; an
+    /// explicit non-default value must equal a positive fabric tenant MTU.
+    /// A value equal to the previously applied fabric tenant MTU is accepted
+    /// as an adopted derived value so a fabric MTU change is not mistaken for
+    /// an explicit operator conflict.
+    fn validate_l2_fabric_mtu_conflict(
+        l2_mtu: u32,
+        fabric_tenant_mtu: u32,
+        previous_tenant_mtu: Option<u32>,
+        network_id: &str,
+    ) -> Result<(), ChvError> {
+        if l2_mtu == 0 || l2_mtu == 1500 {
+            return Ok(());
+        }
+        if previous_tenant_mtu.is_some_and(|previous| previous > 0 && l2_mtu == previous) {
+            return Ok(());
+        }
+        if fabric_tenant_mtu > 0 && l2_mtu == fabric_tenant_mtu {
+            return Ok(());
+        }
+        let fabric = if fabric_tenant_mtu == 0 {
+            "unset (plan default)".to_string()
+        } else {
+            fabric_tenant_mtu.to_string()
+        };
+        Err(ChvError::InvalidArgument {
+            field: "mtu".to_string(),
+            reason: format!(
+                "network {network_id} configures L2 mtu {l2_mtu} but the fabric tenant MTU is \
+                 {fabric}; explicit MTU must match the fabric tenant MTU or stay at the default \
+                 1500/0"
+            ),
+        })
+    }
+
     /// Resolve the effective network MTU: fabric tenant MTU when an overlay
     /// applied one, otherwise the L2/default MTU (1500 when unset/0). Fails
     /// closed on a corrupted out-of-range stored value.
@@ -689,6 +725,8 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
                     ),
                 });
             }
+            let network_id = spec.network_id.as_str();
+            Self::validate_l2_fabric_mtu_conflict(spec.mtu, fabric.tenant_mtu, None, network_id)?;
         }
         let dhcp_mode = if spec.dhcp_mode.is_empty() {
             if spec.vlan_id.is_some() || spec.migratable || !spec.l2_segment_id.trim().is_empty() {
@@ -2567,6 +2605,29 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             }
         }
 
+        if fabric_plan.tenant_mtu != 0 && !(1280..=9000).contains(&fabric_plan.tenant_mtu) {
+            let e = ChvError::InvalidArgument {
+                field: "fabric.tenant_mtu".to_string(),
+                reason: format!(
+                    "tenant MTU {} is outside the valid range 1280-9000",
+                    fabric_plan.tenant_mtu
+                ),
+            };
+            return Ok(Response::new(proto::UpdateOverlayResponse {
+                result: Some(Self::err_result(&e)),
+            }));
+        }
+        if let Err(e) = Self::validate_l2_fabric_mtu_conflict(
+            state.l2.mtu,
+            fabric_plan.tenant_mtu,
+            state.tenant_mtu,
+            &req.network_id,
+        ) {
+            return Ok(Response::new(proto::UpdateOverlayResponse {
+                result: Some(Self::err_result(&e)),
+            }));
+        }
+
         // Refuse before touching the datapath if the last policy save was
         // rejected. The overlay apply grafts a consumer veth into the tenant
         // bridge, and there is no desired policy to re-scope it with; applying
@@ -2593,7 +2654,6 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                     binding_generation: Some(applied.binding_generation),
                     ..state.clone()
                 };
-                self.topologies.upsert(updated_state.clone());
                 // Re-assert the CHV firewall/NAT guard scope: the fabric
                 // consumer veth just joined the tenant bridge (same
                 // reasoning as NIC attach; fail closed). A rejected policy
@@ -2660,6 +2720,48 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                         result: Some(Self::err_result(&e)),
                     }));
                 }
+                // Effective-MTU change (m8 parity with ensure): the running
+                // bridge ports (TAPs and the fabric consumer veth) and dnsmasq
+                // option 26 still carry the old effective MTU. Re-assert them
+                // after the guard refresh and before persisting the new state;
+                // the overlay is already guarded, so an MTU failure must not
+                // roll it back, and leaving the old state makes the retry
+                // re-enter this path.
+                let old_effective_mtu = match Self::state_effective_mtu(&state) {
+                    Ok(mtu) => mtu,
+                    Err(e) => {
+                        return Ok(Response::new(proto::UpdateOverlayResponse {
+                            result: Some(Self::err_result(&e)),
+                        }));
+                    }
+                };
+                let new_effective_mtu =
+                    match Self::resolve_effective_mtu(Some(applied.tenant_mtu), state.l2.mtu) {
+                        Ok(mtu) => mtu,
+                        Err(e) => {
+                            return Ok(Response::new(proto::UpdateOverlayResponse {
+                                result: Some(Self::err_result(&e)),
+                            }));
+                        }
+                    };
+                if old_effective_mtu != new_effective_mtu {
+                    if let Err(e) = self
+                        .executor
+                        .reassert_tenant_mtu(
+                            &req.network_id,
+                            &updated_state.bridge_name,
+                            &updated_state.subnet_cidr,
+                            &updated_state.gateway_ip,
+                            Some(new_effective_mtu),
+                        )
+                        .await
+                    {
+                        return Ok(Response::new(proto::UpdateOverlayResponse {
+                            result: Some(Self::err_result(&e)),
+                        }));
+                    }
+                }
+                self.topologies.upsert(updated_state);
                 info!(
                     network_id = %req.network_id,
                     vni = req.vni,

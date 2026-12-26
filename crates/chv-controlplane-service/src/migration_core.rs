@@ -398,6 +398,7 @@ struct NetworkRow {
     dhcp_mode: Option<String>,
     migratable: Option<i64>,
     role: Option<String>,
+    overlay_type: Option<String>,
 }
 
 #[derive(Default, Clone)]
@@ -644,7 +645,7 @@ pub(crate) async fn build_core_destination_definition(
         let query_str = format!(
             "SELECT nds.network_id, nds.cidr, nds.gateway, nds.firewall_rules_json, \
              n.vlan_id, n.uplink_iface, n.l2_segment_id, n.mtu, n.dhcp_mode, \
-             n.migratable, n.role \
+             n.migratable, n.role, n.overlay_type \
              FROM network_desired_state nds \
              LEFT JOIN networks n ON n.network_id = nds.network_id \
              WHERE nds.network_id IN ({})",
@@ -675,6 +676,21 @@ pub(crate) async fn build_core_destination_definition(
                     .role
                     .as_deref()
                     .is_some_and(|v| !v.trim().is_empty() && v.trim() != "tenant");
+            let effective_mtu = crate::fabric_planner::resolve_projected_network_mtu(
+                pool,
+                &nr.network_id,
+                nr.overlay_type.as_deref(),
+                nr.mtu,
+            )
+            .await
+            .map_err(|error| match error {
+                crate::error::ControlPlaneServiceError::InvalidArgument(reason) => {
+                    invalid("mtu", reason)
+                }
+                other => ChvError::Internal {
+                    reason: format!("failed to resolve network MTU: {other}"),
+                },
+            })?;
             network_configs.insert(
                 nr.network_id,
                 NetworkConfig {
@@ -688,7 +704,7 @@ pub(crate) async fn build_core_destination_definition(
                     l2_segment_id: nr
                         .l2_segment_id
                         .and_then(|v| (!v.trim().is_empty()).then_some(v)),
-                    mtu: nr.mtu.and_then(|v| (v != 1500).then_some(v as u32)),
+                    mtu: effective_mtu,
                     dhcp_mode: if access_mode {
                         nr.dhcp_mode
                     } else {
@@ -2342,6 +2358,163 @@ pub(crate) mod tests {
                 ChvError::InvalidArgument { ref field, .. } if field == "platform_uuid"
             ),
             "unexpected error: {error:?}"
+        );
+    }
+
+    async fn seed_migration_vxlan_vm(
+        pool: &StorePool,
+        suffix: &str,
+        underlay_mtu: u32,
+        network_mtu: Option<i64>,
+    ) {
+        let node_id = format!("node-{suffix}");
+        let vm_id = format!("vm-{suffix}");
+        let network_id = format!("net-{suffix}");
+        let nic_id = format!("nic-{suffix}");
+        sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, ?, ?)")
+            .bind(&node_id)
+            .bind(format!("host-{suffix}"))
+            .bind(format!("Node {suffix}"))
+            .execute(pool)
+            .await
+            .expect("insert node");
+        sqlx::query("INSERT INTO vms (vm_id, display_name, hv_memory_shared) VALUES (?, ?, 1)")
+            .bind(&vm_id)
+            .bind(format!("VM {suffix}"))
+            .execute(pool)
+            .await
+            .expect("insert vm");
+        sqlx::query(
+            "INSERT INTO vm_desired_state \
+             (vm_id, desired_generation, target_node_id, desired_power_state) \
+             VALUES (?, 1, ?, 'Running')",
+        )
+        .bind(&vm_id)
+        .bind(&node_id)
+        .execute(pool)
+        .await
+        .expect("insert vm desired state");
+        // Shared-storage migration only accepts access-mode migratable
+        // networks; combine that identity with the VXLAN overlay under test.
+        sqlx::query(
+            "INSERT INTO networks \
+             (network_id, node_id, display_name, overlay_type, mtu, migratable, \
+              dhcp_mode, l2_segment_id, uplink_iface, role) \
+             VALUES (?, ?, ?, 'vxlan', ?, 1, 'none', ?, ?, 'tenant')",
+        )
+        .bind(&network_id)
+        .bind(&node_id)
+        .bind(format!("Net {suffix}"))
+        .bind(network_mtu.unwrap_or(1500))
+        .bind(format!("seg-{suffix}"))
+        .bind(format!("eth-{suffix}"))
+        .execute(pool)
+        .await
+        .expect("insert vxlan network");
+        sqlx::query(
+            "INSERT INTO network_desired_state (network_id, desired_generation, desired_status) \
+             VALUES (?, 1, 'Ready')",
+        )
+        .bind(&network_id)
+        .execute(pool)
+        .await
+        .expect("insert network desired state");
+        sqlx::query(
+            "INSERT INTO vm_nic_desired_state (nic_id, vm_id, network_id, mac_address) \
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(&nic_id)
+        .bind(&vm_id)
+        .bind(&network_id)
+        .bind(format!(
+            "02:00:00:00:03:{:02x}",
+            suffix
+                .bytes()
+                .fold(0u8, |acc, byte| acc.wrapping_mul(31).wrapping_add(byte))
+        ))
+        .execute(pool)
+        .await
+        .expect("insert vm nic desired state");
+        chv_controlplane_store::VtepRepository::new(pool.clone())
+            .register_fabric_identity(
+                &node_id,
+                &format!("pub-{suffix}AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+                underlay_mtu,
+                Some(&format!(
+                    "10.0.0.{}:{}",
+                    10 + underlay_mtu % 200,
+                    65000 + suffix.len() as u32
+                )),
+                None,
+            )
+            .await
+            .expect("register fabric identity");
+    }
+
+    /// #1252b: Core migration destination staging must carry the same
+    /// fabric-effective VXLAN MTU as legacy agent projection, and a conflicting
+    /// explicit row MTU must fail closed before the destination definition is
+    /// built.
+    #[tokio::test]
+    async fn core_destination_definition_propagates_effective_fabric_vxlan_mtu() {
+        let db = TestDb::new().await;
+        let pool = db.pool.clone();
+
+        seed_migration_vxlan_vm(&pool, "default", 0, None).await;
+        let (default_definition, _) = build_core_destination_definition(
+            &pool,
+            "vm-default",
+            "node-b",
+            "/kernel",
+            "/firmware",
+        )
+        .await
+        .expect("default-underlay destination definition");
+        assert_eq!(
+            default_definition.networks[0]
+                .l2
+                .as_ref()
+                .and_then(|l2| l2.mtu),
+            Some(1380),
+            "unmeasured VXLAN underlay must project the default fabric tenant MTU"
+        );
+
+        seed_migration_vxlan_vm(&pool, "measured", 1500, Some(1500)).await;
+        let (measured_definition, _) = build_core_destination_definition(
+            &pool,
+            "vm-measured",
+            "node-b",
+            "/kernel",
+            "/firmware",
+        )
+        .await
+        .expect("measured-underlay destination definition");
+        assert_eq!(
+            measured_definition.networks[0]
+                .l2
+                .as_ref()
+                .and_then(|l2| l2.mtu),
+            Some(1390),
+            "measured underlay 1500 must derive tenant MTU 1390"
+        );
+
+        seed_migration_vxlan_vm(&pool, "conflict", 0, Some(1400)).await;
+        let error = build_core_destination_definition(
+            &pool,
+            "vm-conflict",
+            "node-b",
+            "/kernel",
+            "/firmware",
+        )
+        .await
+        .expect_err("conflicting explicit VXLAN row MTU must fail closed");
+        assert!(
+            matches!(
+                error,
+                ChvError::InvalidArgument { ref field, ref reason }
+                    if field == "mtu" && reason.contains("1400") && reason.contains("1380")
+            ),
+            "unexpected conflict error: {error:?}"
         );
     }
 }

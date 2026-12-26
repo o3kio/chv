@@ -186,6 +186,7 @@ struct DurableNetworkRow {
     dhcp_mode: Option<String>,
     migratable: Option<i64>,
     role: Option<String>,
+    overlay_type: Option<String>,
 }
 
 fn non_blank(value: Option<String>) -> Option<String> {
@@ -206,7 +207,7 @@ pub(crate) async fn load_live_network_attachment_fields(
         r#"
         SELECT nds.network_id, nds.cidr, nds.gateway, nds.firewall_rules_json,
                n.vlan_id, n.uplink_iface, n.l2_segment_id, n.mtu, n.dhcp_mode,
-               n.migratable, n.role
+               n.migratable, n.role, n.overlay_type
         FROM networks n
         JOIN network_desired_state nds ON nds.network_id = n.network_id
         WHERE n.network_id = ?
@@ -245,13 +246,18 @@ pub(crate) async fn load_live_network_attachment_fields(
             .role
             .as_deref()
             .is_some_and(|value| !value.trim().is_empty() && value.trim() != "tenant");
+    let effective_mtu = crate::fabric_planner::resolve_projected_network_mtu(
+        pool,
+        &row.network_id,
+        row.overlay_type.as_deref(),
+        row.mtu,
+    )
+    .await?;
     let l2 = NetworkAttachmentL2 {
         vlan_id: row.vlan_id.map(|value| value as u32),
         uplink_iface: non_blank(row.uplink_iface).map(|value| value.trim().to_string()),
         l2_segment_id: non_blank(row.l2_segment_id).map(|value| value.trim().to_string()),
-        mtu: row
-            .mtu
-            .and_then(|value| (value != 1500).then_some(value as u32)),
+        mtu: effective_mtu,
         dhcp_mode: if access_mode {
             non_blank(row.dhcp_mode)
         } else {

@@ -8489,10 +8489,52 @@ fn render_cloud_init_network_config(
     }
 
     if network_config.lines().count() <= 2 {
-        // No valid NICs with IPAM data — fallback to DHCP with virtio matching.
-        network_config.push_str("  id0:\n    match:\n      driver: virtio*\n    dhcp4: true\n");
-        if let Some(mtu) = normalized_mtus.into_iter().flatten().next() {
-            network_config.push_str(&format!("    mtu: {mtu}\n"));
+        // No valid NICs with IPAM data — fall back to DHCP. Render one entry
+        // per NIC so a multi-NIC VM with different per-network MTUs keeps each
+        // NIC's own MTU instead of applying the first non-default value to a
+        // single global virtio* entry.
+        if nics.is_empty() {
+            network_config.push_str("  id0:\n    match:\n      driver: virtio*\n    dhcp4: true\n");
+        } else {
+            let mac_less_mtus: std::collections::BTreeSet<Option<u32>> = nics
+                .iter()
+                .zip(normalized_mtus.iter())
+                .filter(|(nic, _)| nic.mac_address.is_empty())
+                .map(|(_, mtu)| *mtu)
+                .collect();
+            if mac_less_mtus.len() > 1 {
+                return Err(ChvError::InvalidArgument {
+                    field: "network.mtu".to_string(),
+                    reason: "multiple DHCP NICs without MAC addresses carry distinct MTUs and \
+                             cannot be matched unambiguously"
+                        .to_string(),
+                });
+            }
+            let mut rendered_mac_less = false;
+            for (idx, nic) in nics.iter().enumerate() {
+                let entry_mtu = normalized_mtus[idx];
+                let iface_name = format!("id{}", idx);
+                if nic.mac_address.is_empty() {
+                    if rendered_mac_less {
+                        continue;
+                    }
+                    rendered_mac_less = true;
+                    network_config.push_str(&format!(
+                        "  {iface_name}:\n    match:\n      driver: virtio*\n    dhcp4: true\n"
+                    ));
+                    if let Some(Some(mtu)) = mac_less_mtus.iter().next() {
+                        network_config.push_str(&format!("    mtu: {mtu}\n"));
+                    }
+                } else {
+                    network_config.push_str(&format!(
+                        "  {iface_name}:\n    match:\n      macaddress: \"{}\"\n    dhcp4: true\n",
+                        nic.mac_address
+                    ));
+                    if let Some(mtu) = entry_mtu {
+                        network_config.push_str(&format!("    mtu: {mtu}\n"));
+                    }
+                }
+            }
         }
     }
     Ok(network_config)
@@ -9843,6 +9885,23 @@ async fn build_cloud_init_seed(
     }
 
     Ok(seed_iso)
+}
+
+/// Build the cloud-init seed from a runtime `VmConfig` using the same
+/// production path as `ProcessCloudHypervisorAdapter::create_vm`. Exposed for
+/// cross-crate integration tests whose mock adapter does not spawn a VMM.
+#[doc(hidden)]
+pub async fn build_cloud_init_seed_for_tests(
+    vm_dir: &Path,
+    config: &crate::adapter::VmConfig,
+) -> Result<std::path::PathBuf, ChvError> {
+    build_cloud_init_seed(
+        vm_dir,
+        &config.vm_id,
+        config.cloud_init_userdata.as_deref(),
+        &config.nics,
+    )
+    .await
 }
 
 /// Runs `genisoimage` to build the cloud-init seed ISO. Resolved through
@@ -33471,8 +33530,8 @@ done
             "{rendered}"
         );
 
-        // The DHCP fallback carries the first non-default MTU when no NIC has
-        // static IPAM data.
+        // The DHCP fallback renders one MAC-matched entry per NIC with its
+        // own MTU when no NIC has static IPAM data.
         let mut dhcp_default = nic.clone();
         dhcp_default.mac_address = "02:00:00:00:00:02".to_string();
         dhcp_default.ip_address.clear();
@@ -33480,10 +33539,57 @@ done
         let mut dhcp_mtu = nic.clone();
         dhcp_mtu.mac_address = "02:00:00:00:00:03".to_string();
         dhcp_mtu.ip_address.clear();
-        let fallback = super::render_cloud_init_network_config(&[dhcp_default, dhcp_mtu]).unwrap();
-        assert!(fallback.contains("driver: virtio*"), "{fallback}");
-        assert!(fallback.contains("dhcp4: true"), "{fallback}");
-        assert!(fallback.contains("    mtu: 1400\n"), "{fallback}");
+        let fallback =
+            super::render_cloud_init_network_config(&[dhcp_default.clone(), dhcp_mtu]).unwrap();
+        assert!(fallback.contains("id0:"), "{fallback}");
+        assert!(
+            fallback.contains("macaddress: \"02:00:00:00:00:02\"\n    dhcp4: true\n"),
+            "{fallback}"
+        );
+        assert!(fallback.contains("id1:"), "{fallback}");
+        assert!(
+            fallback
+                .contains("macaddress: \"02:00:00:00:00:03\"\n    dhcp4: true\n    mtu: 1400\n"),
+            "{fallback}"
+        );
+
+        // Two different non-default per-NIC MTUs stay on their own NIC instead
+        // of collapsing to the first value in one global fallback entry.
+        let mut dhcp_a = dhcp_default.clone();
+        dhcp_a.mac_address = "02:00:00:00:00:04".to_string();
+        dhcp_a.mtu = Some(1380);
+        let mut dhcp_b = dhcp_default.clone();
+        dhcp_b.mac_address = "02:00:00:00:00:05".to_string();
+        dhcp_b.mtu = Some(1400);
+        let multi = super::render_cloud_init_network_config(&[dhcp_a, dhcp_b]).unwrap();
+        assert!(
+            multi.contains(
+                "id0:\n    match:\n      macaddress: \"02:00:00:00:00:04\"\n    dhcp4: true\n    mtu: 1380\n"
+            ),
+            "{multi}"
+        );
+        assert!(
+            multi.contains(
+                "id1:\n    match:\n      macaddress: \"02:00:00:00:00:05\"\n    dhcp4: true\n    mtu: 1400\n"
+            ),
+            "{multi}"
+        );
+        assert!(!multi.contains("driver: virtio*"), "{multi}");
+
+        // MAC-less DHCP NICs with conflicting MTUs fail closed instead of
+        // guessing which MTU applies to the shared virtio* match.
+        let mut no_mac_a = dhcp_default.clone();
+        no_mac_a.mac_address.clear();
+        no_mac_a.mtu = Some(1380);
+        let mut no_mac_b = dhcp_default;
+        no_mac_b.mac_address.clear();
+        no_mac_b.mtu = Some(1400);
+        let err = super::render_cloud_init_network_config(&[no_mac_a, no_mac_b])
+            .expect_err("conflicting MAC-less DHCP MTUs must fail closed");
+        match err {
+            ChvError::InvalidArgument { field, .. } => assert_eq!(field, "network.mtu"),
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
 
         // Every NIC MTU is validated up front before any config is rendered.
         for invalid_mtu in [Some(1), Some(1279), Some(9001)] {
