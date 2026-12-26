@@ -104,4 +104,56 @@ describe('VmConsoleToolbar ergonomics actions', () => {
 		expect(screen.queryByRole('button', { name: 'Disconnect from console' })).toBeNull();
 		expect(screen.queryByRole('button', { name: 'Reconnect to console' })).toBeNull();
 	});
+
+	it('renders a truthful Restart instance control and invokes the callback', async () => {
+		const onRestart = vi.fn();
+		render(VmConsoleToolbar, {
+			props: baseProps({
+				restartEnabled: true,
+				restartDisabledReason: '',
+				restartPending: false,
+				onRestart
+			})
+		});
+
+		const restart = screen.getByRole('button', {
+			name: 'Restart instance'
+		}) as HTMLButtonElement;
+		expect(restart.disabled).toBe(false);
+		expect(restart.textContent).toContain('Restart instance');
+		const title = restart.getAttribute('title') ?? '';
+		expect(title).toContain('VMM-level restart (RebootVm)');
+		expect(title).toContain('May interrupt a running guest');
+		expect(title).toContain('Not Ctrl-Alt-Del');
+		expect(screen.queryByRole('button', { name: /Ctrl-Alt-Del/i })).toBeNull();
+
+		await fireEvent.click(restart);
+		expect(onRestart).toHaveBeenCalledTimes(1);
+	});
+
+	it('disables Restart instance with the existing action gating reason', async () => {
+		const onRestart = vi.fn();
+		render(VmConsoleToolbar, {
+			props: baseProps({
+				restartEnabled: false,
+				restartDisabledReason: 'Power state not observed',
+				onRestart
+			})
+		});
+
+		const restart = screen.getByRole('button', {
+			name: 'Restart instance'
+		}) as HTMLButtonElement;
+		expect(restart.disabled).toBe(true);
+		expect(restart.getAttribute('title')).toContain('Power state not observed');
+		expect(restart.getAttribute('title')).toContain('VMM-level restart (RebootVm)');
+		expect(restart.getAttribute('title')).toContain('Not Ctrl-Alt-Del');
+		await fireEvent.click(restart);
+		expect(onRestart).not.toHaveBeenCalled();
+	});
+
+	it('hides the Restart instance control when the console has no restart callback', () => {
+		render(VmConsoleToolbar, { props: baseProps() });
+		expect(screen.queryByRole('button', { name: 'Restart instance' })).toBeNull();
+	});
 });

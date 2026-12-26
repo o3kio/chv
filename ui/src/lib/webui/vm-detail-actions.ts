@@ -25,6 +25,7 @@ export interface VmLifecycleActionResult {
 	ok: boolean;
 	taskId: string | null;
 	outcomePhase: MutationOutcomePhase | null;
+	outcomeKey?: string | null;
 }
 
 export async function executeVmLifecycleActionDetailed(
@@ -53,9 +54,14 @@ export async function executeVmLifecycleActionDetailed(
 	} catch (err) {
 		// Error already toasted by mutateWithRefresh
 		if (isMutationOutcomeError(err)) {
-			return { ok: false, taskId: err.operationId ?? null, outcomePhase: err.outcomePhase };
+			return {
+				ok: false,
+				taskId: err.operationId ?? null,
+				outcomePhase: err.outcomePhase,
+				outcomeKey: err.outcomeKey ?? null
+			};
 		}
-		return { ok: false, taskId: null, outcomePhase: null };
+		return { ok: false, taskId: null, outcomePhase: null, outcomeKey: null };
 	}
 }
 
@@ -65,6 +71,36 @@ export async function executeVmLifecycleAction(
 	action: DetailLifecycleAction
 ): Promise<boolean> {
 	return (await executeVmLifecycleActionDetailed(vmId, vmName, action)).ok;
+}
+
+export interface PendingLifecycleRunner {
+	runPendingAction(
+		action: string,
+		execute: () => Promise<VmLifecycleActionResult>
+	): Promise<boolean>;
+}
+
+/**
+ * Console restart uses the same audited VMM-level restart mutation as the
+ * detail header action, retaining the task/outcome details for the console
+ * notice while the refresh controller tracks observed state transitions.
+ */
+export async function executeConsoleRestart(
+	runner: PendingLifecycleRunner,
+	vmId: string,
+	vmName: string
+): Promise<VmLifecycleActionResult> {
+	let result: VmLifecycleActionResult = {
+		ok: false,
+		taskId: null,
+		outcomePhase: null,
+		outcomeKey: null
+	};
+	await runner.runPendingAction('restart', async () => {
+		result = await executeVmLifecycleActionDetailed(vmId, vmName, 'restart');
+		return result;
+	});
+	return result;
 }
 
 export async function deleteVmFromDetail(vmId: string, vmName: string): Promise<boolean> {

@@ -18,6 +18,8 @@
 	import { taskStatusTone } from '#lib/webui/detail-presentation.ts';
 	import type { VmDetailModel } from '#lib/webui/vm-detail-model.ts';
 	import type { InfrastructureEvent, VmSnapshotItem } from '#lib/bff/types.ts';
+	import type { InstanceActionDefinition } from '#lib/api/types.ts';
+	import type { VmLifecycleActionResult } from '#lib/webui/vm-detail-actions.ts';
 
 	interface Props {
 		detail: VmDetailModel;
@@ -37,6 +39,8 @@
 		eventsLoading: boolean;
 		eventsError: string | null;
 		onEnroll: () => void;
+		restartAction?: InstanceActionDefinition | null;
+		onRestart?: () => Promise<VmLifecycleActionResult>;
 	}
 
 	let {
@@ -56,7 +60,9 @@
 		events,
 		eventsLoading,
 		eventsError,
-		onEnroll
+		onEnroll,
+		restartAction = null,
+		onRestart
 	}: Props = $props();
 
 	const recentTaskTimeline = $derived(
@@ -67,6 +73,7 @@
 <div style:display={detail.currentTab === 'console' ? 'block' : 'none'}>
 	<VmConsoleTab
 		vmId={detail.summary.vm_id}
+		vmName={detail.summary.name}
 		{consoleLoading}
 		{liveConsoleUrl}
 		{liveConsoleToken}
@@ -74,6 +81,8 @@
 		running={(detail.summary.observed_power_state ?? '').toLowerCase() === 'running'}
 		consoleExpiresAt={liveConsoleExpiresAt}
 		{getConsoleUrl}
+		{restartAction}
+		{onRestart}
 	/>
 </div>
 {#if detail.currentTab === 'boot-log'}

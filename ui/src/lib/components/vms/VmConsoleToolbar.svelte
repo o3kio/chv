@@ -7,8 +7,12 @@
 		Download,
 		ClipboardPaste,
 		Maximize,
-		Minimize
+		Minimize,
+		RotateCcw
 	} from 'lucide-svelte';
+
+	const RESTART_SCOPE_NOTE =
+		'VMM-level restart (RebootVm). May interrupt a running guest. Not Ctrl-Alt-Del.';
 
 	interface Props {
 		vmId: string;
@@ -19,10 +23,14 @@
 		actionNotice?: string;
 		fullscreen?: boolean;
 		fullscreenAvailable?: boolean;
+		restartEnabled?: boolean;
+		restartDisabledReason?: string;
+		restartPending?: boolean;
 		onCopy: () => void;
 		onDownload: () => void;
 		onPaste?: () => void;
 		onToggleFullscreen?: () => void;
+		onRestart?: () => void;
 		onDisconnect: () => void;
 		onReconnect: () => void;
 	}
@@ -36,13 +44,25 @@
 		actionNotice = '',
 		fullscreen = false,
 		fullscreenAvailable = true,
+		restartEnabled = false,
+		restartDisabledReason = '',
+		restartPending = false,
 		onCopy,
 		onDownload,
 		onPaste,
 		onToggleFullscreen,
+		onRestart,
 		onDisconnect,
 		onReconnect
 	}: Props = $props();
+
+	const restartTitle = $derived(
+		restartPending
+			? `Restart in progress. ${RESTART_SCOPE_NOTE}`
+			: restartDisabledReason
+				? `${restartDisabledReason}. ${RESTART_SCOPE_NOTE}`
+				: RESTART_SCOPE_NOTE
+	);
 </script>
 
 {#if wsError}
@@ -62,6 +82,22 @@
 		<span class="console-meta">Instance {vmId}</span>
 	</div>
 	<div class="toolbar-right">
+		{#if onRestart}
+			<button
+				type="button"
+				class="toolbar-btn restart-btn"
+				title={restartTitle}
+				aria-label="Restart instance"
+				disabled={!restartEnabled || restartPending}
+				onclick={() => {
+					if (restartEnabled && !restartPending) onRestart?.();
+				}}
+				data-testid="console-restart-button"
+			>
+				<RotateCcw size={14} aria-hidden="true" />
+				<span>{restartPending ? 'Restarting…' : 'Restart instance'}</span>
+			</button>
+		{/if}
 		<button
 			type="button"
 			class="toolbar-btn"
@@ -200,6 +236,13 @@
 			background 120ms ease,
 			border-color 120ms ease,
 			color 120ms ease;
+	}
+
+	.restart-btn {
+		gap: 0.3rem;
+		width: auto;
+		padding: 0 0.5rem;
+		white-space: nowrap;
 	}
 
 	.toolbar-btn:hover:not(:disabled) {

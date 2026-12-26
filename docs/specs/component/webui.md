@@ -9,7 +9,28 @@ The SvelteKit frontend (`/ui`) that runs in the browser and communicates with th
 - Render resource inventory (VMs, nodes, networks, volumes, images, templates)
 - Execute lifecycle actions (create, start, stop, delete, migrate, etc.)
 - Display real-time task status and operation history
-- Provide VM console access (VNC/serial via WebSocket)
+- Provide VM serial console access over WebSocket (serial-only; no VGA/VNC graphical console)
+
+### VM Console Scope and Restart (#1207)
+
+The WebUI console is **serial-only**. It uses xterm.js over the agent console
+WebSocket to the VM serial/console stream and does not provide VNC, SPICE, VGA,
+framebuffer capture, or any other graphical display console. Graphical
+VGA/display is unsupported by pinned Cloud Hypervisor v53 in this tree without a
+separate display/VFIO architecture decision and qualification; it is explicitly
+out of scope and must not be advertised or implied by UI copy or capability
+fields.
+
+The console toolbar may expose an explicitly labeled **Restart instance**
+control. It is a convenience entry point for the existing audited VM lifecycle
+mutation (`mutateWithRefresh()`, `POST /v1/vms/mutate`, action `restart` →
+`RebootVm`), with confirmation, existing role/power-state action gating,
+success/failure/task outcome handling, and the same pending/task tracking as
+the detail header action. Copy and tooltips must state that it is a VMM-level
+restart (`RebootVm`), may interrupt a running guest, and is **not**
+Ctrl-Alt-Del. The serial console never synthesizes or claims Ctrl-Alt-Del or
+any keyboard reset sequence; sending bytes to a serial PTY is not equivalent to
+guest keyboard reset input.
 
 ### VM Delete Semantics (#792)
 
