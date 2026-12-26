@@ -130,6 +130,41 @@ fn maybe_vsock_relay(
     }
 }
 
+/// #1253 / ADR-022: materialize the node's configured firmware into the
+/// node-local managed boot-artifact store derived from this agent's
+/// `runtime_dir`. The control plane registers firmware into its own
+/// `agent_runtime_dir` store, but every remote agent must have the firmware
+/// digest under its local store for v1 firmware VMs to resolve at dispatch.
+/// A missing or invalid configured firmware never fails agent startup: v1
+/// firmware boot fails closed later, matching control-plane bootstrap.
+fn register_configured_firmware(
+    config: &AgentConfig,
+) -> Option<cellhv_core_types::BootArtifactRef> {
+    let store = chv_agent_runtime_ch::boot_artifacts::boot_artifact_store_for_runtime_dir(
+        &config.runtime_dir,
+    );
+    match store.register_firmware_file(Path::new(&config.firmware_path)) {
+        Ok(artifact) => {
+            info!(
+                digest = %artifact.digest,
+                size_bytes = artifact.size_bytes,
+                architecture = %artifact.architecture,
+                path = %config.firmware_path.display(),
+                "registered configured firmware boot artifact"
+            );
+            Some(artifact)
+        }
+        Err(error) => {
+            warn!(
+                error = %error,
+                path = %config.firmware_path.display(),
+                "configured firmware artifact is unavailable; v1 firmware boot dispatch will fail closed"
+            );
+            None
+        }
+    }
+}
+
 fn spawn_boot_watchdog(
     process_adapter: &Arc<ProcessCloudHypervisorAdapter>,
     config: &chv_config::BootWatchdogAgentConfig,
@@ -512,6 +547,7 @@ async fn start_core_native(
     };
     let activated = cellhv_core_startup::StartupTransaction::begin(&paths)?
         .activate_native_only(configured_seed)?;
+    let _ = register_configured_firmware(config);
     let process_adapter =
         chv_agent_runtime_ch::process::ProcessCloudHypervisorAdapter::new(&config.chv_binary_path)
             // #1064: operator-configured bounded boot-liveness window.
@@ -3007,6 +3043,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // control planes that do not issue a per-node credential.
     let agent_auth = build_agent_auth(&config, &cache).await?;
 
+    let _ = register_configured_firmware(&config);
     let process_adapter = Arc::new(
         ProcessCloudHypervisorAdapter::new(&config.chv_binary_path)
             // #1064: operator-configured bounded boot-liveness window.
@@ -4434,6 +4471,38 @@ mod tests {
     use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
     use tonic::transport::{Certificate, Identity, ServerTlsConfig};
     use tonic::{Request, Response, Status};
+
+    #[test]
+    fn register_configured_firmware_materializes_into_node_local_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime_root = directory.path().join("chv-data");
+        let runtime_dir = runtime_root.join("agent");
+        let firmware = directory.path().join("firmware.fd");
+        let fw_bytes = b"test-firmware-bytes";
+        std::fs::write(&firmware, fw_bytes).unwrap();
+
+        let mut config = AgentConfig {
+            runtime_dir: runtime_dir.clone(),
+            firmware_path: firmware,
+            ..Default::default()
+        };
+
+        let artifact =
+            register_configured_firmware(&config).expect("firmware registration must succeed");
+        let store =
+            chv_agent_runtime_ch::boot_artifacts::boot_artifact_store_for_runtime_dir(&runtime_dir);
+        assert_eq!(store.root(), runtime_root.join("boot-artifacts"));
+        assert_eq!(artifact.size_bytes, fw_bytes.len() as u64);
+        let resolved = store
+            .resolve_firmware(&artifact)
+            .expect("registered firmware must resolve from the node-local store");
+        assert_eq!(std::fs::read(resolved).unwrap(), fw_bytes);
+
+        // Missing configured firmware is fail-soft: v1 firmware dispatch fails
+        // closed later instead of blocking agent startup.
+        config.firmware_path = directory.path().join("missing.fd");
+        assert!(register_configured_firmware(&config).is_none());
+    }
 
     #[test]
     fn observed_power_state_from_ch_state_maps_all_states() {

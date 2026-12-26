@@ -32,9 +32,34 @@ real KVM. It did not run a full `chvctl -> BFF -> CP -> agent -> nwd` stack,
 multi-node artifact distribution, a full agent process restart, or live
 snapshot/migration of a direct-kernel VM. Artifact-missing, digest-mismatch,
 wrong-architecture, missing-set, and no-fallback refusals are proven by
-automated store/spec/runtime/destination tests (listed below), not by booting
-a VMM with a bad artifact; by design those refusals occur before VMM mutation.
-The temporary ignored integration test was removed before commit.
+automated store/spec/runtime/BFF tests (listed below), not by booting a VMM
+with a bad artifact; by design those refusals occur before VMM mutation.
+Control-plane destination-definition tests cover incomplete/invalid v1
+identity construction and never substitute configured defaults, but they do
+not resolve artifacts. The temporary ignored integration test was removed
+before commit.
+
+**Post-live hardening (not re-run live):** The live harness ran at commit
+`c0d34256bf288f4c535cb5304669e3aa6ad5aa6e` (the initial implementation). The
+branch then received review-hardening commits before merge: per-agent
+node-local firmware registration from configured `firmware_path`, placement
+architecture binding, direct-kernel create requiring a recorded image checksum,
+prepare-boot persisting the computed checksum when absent and normalizing
+architecture tokens for import/prepare/create, migration admission refusing
+wrong-architecture destinations, fail-closed partial/cross-mode v1 row handling
+in BFF/CP, durable sidecar platform sync and delete cleanup, typed `BOOT_*`
+restore errors, prepare-boot source/FIFO and guestfish mode hardening,
+managed boot-artifact store non-blocking opens, bounded verification reads,
+and directory fsync durability, transactional rollback of persisted
+config/sidecar updates, destination boot-identity reconciliation on migration
+adoption with cross-node missing-sidecar fail-closed detection, stage-aware
+sidecar write error classification, prior-sidecar restoration on create
+rollback, stale non-regular sidecar refusal, BFF prepare-boot
+architecture-conflict refusal and idempotent response shape parity, CP
+direct-kernel boot-set architecture resolution scoped by `image_ref` with
+digest-wide fail-closed fallback, and sidecar lifecycle tests.
+Those changes were validated by automated tests and review, not by re-running
+the KVM harness, so this evidence does not claim the live run covered them.
 
 **Explicit non-claims:** Direct-kernel v1 is Linux-only (no Windows support);
 it does not provide Secure Boot or artifact signatures, automatic tracking of
@@ -46,7 +71,7 @@ Firmware remains the default boot mode.
 
 | Item | Value |
 |------|-------|
-| CHV commit under test | `c0d34256bf288f4c535cb5304669e3aa6ad5aa6e` (`feat/1253-direct-kernel`) |
+| CHV commit under live test | `c0d34256bf288f4c535cb5304669e3aa6ad5aa6e` (`feat/1253-direct-kernel`, pre-hardening; see post-live hardening note) |
 | Host | Ubuntu 24.04.5 LTS, x86_64, 32 CPUs, host kernel `6.8.0-155-generic`, `/dev/kvm` present |
 | Hypervisor binary | `/usr/local/bin/cloud-hypervisor` |
 | Hypervisor version | `cloud-hypervisor v53.0` |
@@ -154,20 +179,62 @@ QUAL1253_DONE
   fresh adapter; it is not a claim of a full `chv-agent` process restart test.
 - **Failure cases / no firmware fallback:** automated tests prove typed
   refusals before VMM mutation and no fallback:
-  `boot_artifacts` store tests (missing, digest/size tamper, architecture),
-  `VmSpec::resolve_boot_config` tests (missing set, corrupt artifact, absent
-  firmware, no fallback), `core_runtime::tests::resolve_definition_boot_v1_failures_are_typed_and_never_fallback`,
-  and CP destination-definition tests in `migration_core.rs`
-  (`BOOT_ARTIFACT_SET_MISSING`, `BOOT_ARTIFACT_UNAVAILABLE`,
-  `BOOT_ARTIFACT_DIGEST_MISMATCH`, `BOOT_ARCHITECTURE_MISMATCH`, invalid
-  `boot_v1_mode`). The live run did not boot a VMM with bad artifacts because
-  resolution refuses beforehand.
-- **Snapshot / migration:** destination migration definitions preserve and
-  verify the exact v1 boot identity (direct-kernel set digest + cmdline, or
-  full firmware artifact reference) and never substitute configured default
-  firmware/kernel; unit tests assert typed refusals on missing/invalid
-  identities. Live snapshot or cross-host migration of a direct-kernel guest
-  was not part of this run and remains a qualification gap.
+  - `chv-boot-artifacts` store tests (missing artifact/set, digest and size
+    tamper, architecture mismatch);
+  - `chv-agent-core` `VmSpec::resolve_boot_config` tests (missing set, corrupt
+    artifact, absent firmware, no fallback);
+  - `chv-agent-runtime-ch` `resolve_definition_boot_v1_failures_are_typed_and_never_fallback`
+    (typed `BOOT_*` mapping and no fallback);
+  - `chv-webui-bff` `vm_boot_contract` tests (unprepared image, no-checksum
+    create refusal, checksum mismatch, architecture mismatch, missing boot
+    set, ready-set persistence, no journaling on refusal, and fail-closed
+    projection of partial/incomplete/invalid/cross-mode/unsupported-version v1
+    rows); `image_prepare_boot` checksumless mixed-case import → prepare →
+    direct-kernel create regression binding the computed checksum and
+    canonical lowercase architecture;
+  - CP destination-definition tests in `migration_core.rs` and orchestrator
+    build-spec tests (missing/incomplete/invalid/partial v1 identity,
+    cross-mode forbidden columns, `BOOT_ARTIFACT_SET_MISSING`,
+    `BOOT_ARTIFACT_UNAVAILABLE`, invalid `boot_v1_mode`, partial columns
+    without `boot_contract_version`). These tests do not resolve artifacts and
+    therefore do not exercise `BOOT_ARTIFACT_DIGEST_MISMATCH` or
+    `BOOT_ARCHITECTURE_MISMATCH` at destination dispatch;
+  - shared migration preflight tests (wrong-architecture direct-kernel and
+    firmware destinations refused with `MIGRATION_ARCHITECTURE_MISMATCH`,
+    case/whitespace-tolerant matches accepted, blank destination architecture
+    refused, malformed/incomplete v1 rows refused with
+    `MIGRATION_BOOT_IDENTITY_INVALID`, and unknown direct-kernel digests
+    refused with `MIGRATION_BOOT_ARCHITECTURE_UNRESOLVED`), placement tests
+    (required architecture matching/refusal), CP boot-architecture resolution
+    tests (image-id and local-source-path `image_ref` scoping over the
+    composite `image_boot_sets` key, unrelated-image conflict isolation,
+    no borrowing another image's set, duplicate-source ambiguity refusal,
+    digest-wide fallback, blank/conflicting architecture refusal), and
+    `vm_boot_identity` sidecar tests (missing/corrupt/symlinked/oversized
+    sidecar, strict shape, payload/platform mismatch, snapshot mismatch,
+    non-regular stale-sidecar refusal, platform sync, adopted-config
+    destination-path rewrite and mismatch preservation, cross-node missing
+    sidecar refusal, and pre-/post-rename sidecar write error classification).
+    Persisted compute/platform update tests prove config/sidecar rollback on
+    injected sidecar failures, post-rename config failures, and readback
+    verification failures; create rollback tests prove previous sidecar bytes
+    are restored on failure.
+  The live run did not boot a VMM with bad artifacts because resolution
+  refuses beforehand.
+- **Snapshot / migration:** destination migration definitions preserve the
+  exact v1 boot identity (direct-kernel set digest + cmdline, or full firmware
+  artifact reference) and never substitute configured default firmware/kernel;
+  unit tests assert typed refusals on missing/invalid/partial/cross-mode
+  identities. Shared migration preflight refuses a destination whose fresh
+  inventory architecture does not match the VM's v1 boot architecture, or a
+  malformed/unresolved boot identity, before handoff tickets, agent dispatch,
+  or VM mutation; the already-journaled shared attempt row is terminalized to
+  `RolledBack`. Node re-home preflight reports the same refusal codes as a
+  structured read-only refusal without journaling. Restore validation preserves
+  typed `BOOT_*` codes (including `BOOT_SNAPSHOT_MISMATCH`) instead of
+  collapsing them to generic invalid request errors. Live snapshot or
+  cross-host migration of a direct-kernel guest was not part of this run and
+  remains a qualification gap.
 - **Boot-stage latency (measurements, not correctness/SLO gates):** release
   build on the same host/image family measured create acceptance to
   VMM-created at 8 ms for both modes; start request to first console output at

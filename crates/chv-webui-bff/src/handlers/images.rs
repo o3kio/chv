@@ -118,6 +118,12 @@ pub(crate) fn normalize_source_url(source_url: &str) -> String {
     }
 }
 
+/// Normalize an architecture/boot-version token to the canonical lowercase
+/// execution-architecture form used by placement and boot artifact stores.
+pub(crate) fn normalize_architecture_token(value: &str) -> String {
+    value.trim().to_ascii_lowercase()
+}
+
 pub async fn import_image(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
@@ -147,10 +153,12 @@ pub async fn import_image(
 
     let os = payload.get("os").and_then(|v| v.as_str()).unwrap_or("");
 
-    let architecture = payload
-        .get("architecture")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let architecture = normalize_architecture_token(
+        payload
+            .get("architecture")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+    );
 
     let checksum = payload.get("checksum").and_then(|v| v.as_str());
 
@@ -334,9 +342,13 @@ fn copy_source_image_blocking(
         })?),
         None => None,
     };
+    // O_NOFOLLOW only protects the final path component and a FIFO can block
+    // on open; O_NONBLOCK lets the open return so metadata() can reject any
+    // non-regular source before a blocking read. O_NONBLOCK is harmless on a
+    // regular file on Linux.
     let mut source = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(source_path)
         .map_err(|e| {
             if e.raw_os_error() == Some(libc::ELOOP) {
@@ -348,7 +360,7 @@ fn copy_source_image_blocking(
             } else {
                 boot_prep_error(
                     422,
-                    "BOOT_ARTIFACT_UNAVAILABLE",
+                    "BOOT_IMAGE_UNSUPPORTED",
                     format!("source image is unreadable: {e}"),
                 )
             }
@@ -356,7 +368,7 @@ fn copy_source_image_blocking(
     let meta = source.metadata().map_err(|e| {
         boot_prep_error(
             422,
-            "BOOT_ARTIFACT_UNAVAILABLE",
+            "BOOT_IMAGE_UNSUPPORTED",
             format!("source image is unreadable: {e}"),
         )
     })?;
@@ -397,7 +409,7 @@ fn copy_source_image_blocking(
         let read = source.read(&mut buf).map_err(|e| {
             boot_prep_error(
                 422,
-                "BOOT_ARTIFACT_UNAVAILABLE",
+                "BOOT_IMAGE_UNSUPPORTED",
                 format!("failed to read source image: {e}"),
             )
         })?;
@@ -573,6 +585,10 @@ async fn guestfish_regular_file_size(
         ));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_guestfish_regular_file_size(&stdout)
+}
+
+fn parse_guestfish_regular_file_size(stdout: &str) -> Result<u64, BffError> {
     let mut size: Option<u64> = None;
     let mut mode: Option<u64> = None;
     for line in stdout.lines() {
@@ -589,7 +605,14 @@ async fn guestfish_regular_file_size(
             "image inspection returned no boot artifact size",
         )
     })?;
-    if mode.is_some_and(|mode| mode & 0o170000 != 0o100000) {
+    let mode = mode.ok_or_else(|| {
+        boot_prep_error(
+            422,
+            "BOOT_IMAGE_UNSUPPORTED",
+            "image inspection returned no parseable boot artifact mode",
+        )
+    })?;
+    if mode & 0o170000 != 0o100000 {
         return Err(boot_prep_error(
             422,
             "BOOT_IMAGE_UNSUPPORTED",
@@ -615,7 +638,7 @@ fn register_extracted_artifact(
     let meta = std::fs::symlink_metadata(path).map_err(|e| {
         boot_prep_error(
             422,
-            "BOOT_ARTIFACT_UNAVAILABLE",
+            "BOOT_IMAGE_UNSUPPORTED",
             format!("failed to inspect extracted boot artifact: {e}"),
         )
     })?;
@@ -708,7 +731,7 @@ fn map_boot_store_error(error: cellhv_core_types::ChvError) -> BffError {
             )
         }
         other => boot_prep_error(
-            422,
+            503,
             "BOOT_ARTIFACT_UNAVAILABLE",
             format!("boot artifact preparation refused: {other}"),
         ),
@@ -727,8 +750,8 @@ struct ImagePrepareRow {
 #[derive(Debug, sqlx::FromRow)]
 struct ExistingBootSetRow {
     boot_set_digest: String,
-    boot_set_digest_arch: String,
     kernel_release: String,
+    initramfs_digest: Option<String>,
 }
 
 pub async fn prepare_image_boot(
@@ -747,9 +770,8 @@ pub async fn prepare_image_boot(
     let requested_arch = payload
         .get("architecture")
         .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_string);
+        .map(normalize_architecture_token)
+        .filter(|v| !v.is_empty());
     let image = sqlx::query_as::<_, ImagePrepareRow>(
         "SELECT image_id, source_url, format, version, checksum FROM images WHERE image_id = ? AND status != 'deleted'",
     )
@@ -805,21 +827,42 @@ pub async fn prepare_image_boot(
     let image_arch = image
         .version
         .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
-    let target_arch = requested_arch
-        .or(image_arch)
-        .unwrap_or_else(|| current_arch.clone());
-    if target_arch != current_arch {
-        return Err(boot_prep_error(
-            422,
-            "BOOT_ARCHITECTURE_MISMATCH",
-            format!(
-                "image architecture '{target_arch}' differs from execution architecture '{current_arch}'"
-            ),
-        ));
+        .map(normalize_architecture_token)
+        .filter(|value| !value.is_empty());
+    // Both the image-declared and request-declared architecture must match
+    // the execution architecture and each other; a request must never be able
+    // to override an image recorded for a different architecture.
+    for (label, declared) in [
+        ("image", image_arch.as_deref()),
+        ("requested", requested_arch.as_deref()),
+    ] {
+        if let Some(declared) = declared {
+            if !declared.eq_ignore_ascii_case(&current_arch) {
+                return Err(boot_prep_error(
+                    422,
+                    "BOOT_ARCHITECTURE_MISMATCH",
+                    format!(
+                        "{label} architecture '{declared}' differs from execution architecture '{current_arch}'"
+                    ),
+                ));
+            }
+        }
     }
+    if let (Some(image_arch), Some(requested_arch)) =
+        (image_arch.as_deref(), requested_arch.as_deref())
+    {
+        if !image_arch.eq_ignore_ascii_case(requested_arch) {
+            return Err(boot_prep_error(
+                422,
+                "BOOT_ARCHITECTURE_MISMATCH",
+                format!(
+                    "requested architecture '{requested_arch}' differs from image-declared architecture '{image_arch}'"
+                ),
+            ));
+        }
+    }
+    // Store only the canonical execution architecture in manifests/DB rows.
+    let target_arch = current_arch.clone();
 
     let temp = create_private_tempdir()?;
     let source_copy = temp.0.join("source-image");
@@ -839,9 +882,9 @@ pub async fn prepare_image_boot(
     // boot set present in the node-local store.
     if let Some(existing) = sqlx::query_as::<_, ExistingBootSetRow>(
         r#"
-        SELECT boot_set_digest, architecture AS boot_set_digest_arch, kernel_release
+        SELECT boot_set_digest, kernel_release, initramfs_digest
         FROM image_boot_sets
-        WHERE image_id = ? AND architecture = ? AND source_image_digest = ?
+        WHERE image_id = ? AND lower(trim(architecture)) = ? AND source_image_digest = ?
         ORDER BY created_at DESC, rowid DESC
         LIMIT 1
         "#,
@@ -868,8 +911,11 @@ pub async fn prepare_image_boot(
                     .await
                     .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
                 sqlx::query(
-                    "UPDATE images SET boot_direct_kernel_capable = 1, updated_at = datetime('now') WHERE image_id = ?",
+                    "UPDATE images SET boot_direct_kernel_capable = 1, \
+                     checksum = CASE WHEN checksum IS NULL OR TRIM(checksum) = '' THEN ? ELSE checksum END, \
+                     updated_at = datetime('now') WHERE image_id = ?",
                 )
+                .bind(&source_digest)
                 .bind(&image.image_id)
                 .execute(&mut *tx)
                 .await
@@ -884,7 +930,8 @@ pub async fn prepare_image_boot(
                     "boot_mode": "direct_kernel",
                     "boot_set_digest": existing.boot_set_digest,
                     "kernel_release": existing.kernel_release,
-                    "architecture": existing.boot_set_digest_arch,
+                    "architecture": target_arch,
+                    "initramfs_present": existing.initramfs_digest.is_some(),
                     "created": false,
                 })));
             }
@@ -953,7 +1000,7 @@ pub async fn prepare_image_boot(
     if !output.status.success() {
         return Err(boot_prep_error(
             422,
-            "BOOT_ARTIFACT_UNAVAILABLE",
+            "BOOT_IMAGE_UNSUPPORTED",
             "read-only image extraction failed",
         ));
     }
@@ -1005,8 +1052,11 @@ pub async fn prepare_image_boot(
     .await
     .map_err(|e| BffError::Internal(format!("failed to store image boot set: {e}")))?;
     sqlx::query(
-        "UPDATE images SET boot_direct_kernel_capable = 1, updated_at = datetime('now') WHERE image_id = ?",
+        "UPDATE images SET boot_direct_kernel_capable = 1, \
+         checksum = CASE WHEN checksum IS NULL OR TRIM(checksum) = '' THEN ? ELSE checksum END, \
+         updated_at = datetime('now') WHERE image_id = ?",
     )
+    .bind(&source_digest)
     .bind(&image.image_id)
     .execute(&mut *tx)
     .await
@@ -1042,7 +1092,20 @@ struct ImageRow {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_image_checksum, validate_image_link_target};
+    use super::{
+        normalize_image_checksum, parse_guestfish_regular_file_size, validate_image_link_target,
+        BffError,
+    };
+
+    fn expect_image_unsupported(err: BffError, context: &str) {
+        match err {
+            BffError::ClusterApi { status, code, .. } => {
+                assert_eq!(status, 422, "{context}: {code}");
+                assert_eq!(code, "BOOT_IMAGE_UNSUPPORTED", "{context}");
+            }
+            other => panic!("{context}: expected ClusterApi error, got {other:?}"),
+        }
+    }
 
     #[test]
     fn image_link_targets_require_strict_bounded_basenames() {
@@ -1091,5 +1154,43 @@ mod tests {
                 "checksum {bad:?} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn guestfish_stat_requires_parseable_regular_file_mode() {
+        assert_eq!(
+            parse_guestfish_regular_file_size("st_size: 123\nst_mode: 33188\n").unwrap(),
+            123
+        );
+        for stdout in [
+            "st_size: 123\n",
+            "st_size: 123\nst_mode: not-a-number\n",
+            "st_size: 123\nst_mode: 16877\n",
+            "st_mode: 33188\n",
+        ] {
+            let err = parse_guestfish_regular_file_size(stdout).unwrap_err();
+            expect_image_unsupported(err, stdout);
+        }
+    }
+
+    #[test]
+    fn source_copy_refuses_fifo_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = temp.path().join("source.fifo");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c_path is a valid NUL-terminated filesystem path.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+        let dest = temp.path().join("copy");
+        let err = super::copy_source_image_blocking(&fifo, &dest, None).unwrap_err();
+        expect_image_unsupported(err, "fifo source");
+        assert!(
+            !dest.exists(),
+            "no private copy should be created for a FIFO"
+        );
     }
 }

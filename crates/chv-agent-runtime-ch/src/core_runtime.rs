@@ -1105,6 +1105,11 @@ impl CloudHypervisorCoreRuntime {
             "BOOT_ARTIFACT_DIGEST_MISMATCH" => Some(RuntimeFailure::BootArtifactDigestMismatch),
             "BOOT_ARTIFACT_SET_MISSING" => Some(RuntimeFailure::BootArtifactSetMissing),
             "BOOT_ARCHITECTURE_MISMATCH" => Some(RuntimeFailure::BootArchitectureMismatch),
+            "BOOT_IDENTITY_MISSING" => Some(RuntimeFailure::BootIdentityMissing),
+            "BOOT_IDENTITY_INVALID" => Some(RuntimeFailure::BootIdentityInvalid),
+            "BOOT_IDENTITY_MISMATCH" => Some(RuntimeFailure::BootIdentityMismatch),
+            "BOOT_PAYLOAD_MISMATCH" => Some(RuntimeFailure::BootPayloadMismatch),
+            "BOOT_SNAPSHOT_MISMATCH" => Some(RuntimeFailure::BootSnapshotMismatch),
             _ => None,
         }
     }
@@ -5107,6 +5112,12 @@ impl CloudHypervisorCoreRuntime {
             vm_id,
             "orphaned vm network attachment metadata",
         );
+        crate::process::remove_confined_regular_file_best_effort(
+            &vm_dir,
+            crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME,
+            vm_id,
+            "orphaned vm boot identity sidecar",
+        );
     }
 }
 
@@ -7253,7 +7264,13 @@ impl CloudHypervisorCoreRuntime {
                 reason = %error,
                 "refusing snapshot restore: snapshot config does not match the authorized VM config or durable boot identity"
             );
-            RuntimeFailure::InvalidRequest
+            match error {
+                ChvError::Precondition { code, .. } => {
+                    Self::boot_artifact_failure_for_code(&code)
+                        .unwrap_or(RuntimeFailure::InvalidRequest)
+                }
+                _ => RuntimeFailure::InvalidRequest,
+            }
         })?;
         match marker {
             None => {

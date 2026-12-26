@@ -195,7 +195,7 @@ fn open_regular_optional_at(
         libc::openat(
             parent,
             cname.as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
         )
     };
     if fd < 0 {
@@ -385,6 +385,20 @@ impl BootArtifactStore {
         }
     }
 
+    fn fsync_dir_fd(fd: RawFd, label: &str) -> Result<(), ChvError> {
+        // SAFETY: `fd` is a live directory descriptor for the duration of the call.
+        let rc = unsafe { libc::fsync(fd) };
+        if rc < 0 {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "failed to make {label} directory entry durable: {}",
+                    std::io::Error::last_os_error()
+                ),
+            });
+        }
+        Ok(())
+    }
+
     fn publish_temp(
         layout: &StoreLayout,
         dest_dir: RawFd,
@@ -406,7 +420,7 @@ impl BootArtifactStore {
                 0,
             )
         };
-        let result = if rc == 0 {
+        let link_result = if rc == 0 {
             Ok(())
         } else {
             let error = std::io::Error::last_os_error();
@@ -420,15 +434,46 @@ impl BootArtifactStore {
                 })
             }
         };
-        Self::discard_temp(layout, temp_name);
-        result
+        // Always remove the temporary link, then make the destination entry and
+        // temporary removal durable before reporting success. Callers commit
+        // control-plane metadata referencing this name immediately after return.
+        let dest_sync = if link_result.is_ok() {
+            Self::fsync_dir_fd(dest_dir, &format!("managed {label}"))
+        } else {
+            Ok(())
+        };
+        let unlink_result = cstring_name(temp_name).and_then(|cname| {
+            // SAFETY: `layout.tmp` is a live directory fd and `cname` is valid.
+            let rc = unsafe { libc::unlinkat(layout.tmp.as_raw_fd(), cname.as_ptr(), 0) };
+            if rc < 0 {
+                Err(ChvError::Internal {
+                    reason: format!(
+                        "failed to remove temporary {label}: {}",
+                        std::io::Error::last_os_error()
+                    ),
+                })
+            } else {
+                Ok(())
+            }
+        });
+        let tmp_sync = if unlink_result.is_ok() {
+            Self::fsync_dir_fd(layout.tmp.as_raw_fd(), "managed boot artifact tmp")
+        } else {
+            Ok(())
+        };
+        link_result?;
+        dest_sync?;
+        unlink_result?;
+        tmp_sync?;
+        Ok(())
     }
 
     fn verify_open_file(
-        mut file: File,
+        file: File,
         len: u64,
         expected_size: Option<u64>,
         expected_digest: &str,
+        max_bytes: u64,
         label: &str,
     ) -> Result<u64, ChvError> {
         if let Some(expected) = expected_size {
@@ -439,16 +484,39 @@ impl BootArtifactStore {
                 ));
             }
         }
+        if len > max_bytes {
+            return Err(precondition(
+                "BOOT_ARTIFACT_UNAVAILABLE",
+                format!("{label} exceeds the bounded size limit"),
+            ));
+        }
         let mut hasher = Sha256Hasher::new();
+        let mut limited = file.take(max_bytes.saturating_add(1));
         let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
         loop {
-            let read = file.read(&mut buf).map_err(|error| ChvError::Internal {
+            let read = limited.read(&mut buf).map_err(|error| ChvError::Internal {
                 reason: format!("failed to hash {label}: {error}"),
             })?;
             if read == 0 {
                 break;
             }
+            total = total.saturating_add(read as u64);
+            if total > max_bytes {
+                return Err(precondition(
+                    "BOOT_ARTIFACT_UNAVAILABLE",
+                    format!("{label} exceeds the bounded size limit while being read"),
+                ));
+            }
             hasher.update(&buf[..read]);
+        }
+        if let Some(expected) = expected_size {
+            if total != expected {
+                return Err(precondition(
+                    "BOOT_ARTIFACT_DIGEST_MISMATCH",
+                    format!("{label} size changed while being verified"),
+                ));
+            }
         }
         let actual = format!("sha256:{}", hasher.finalize_hex());
         if actual != expected_digest {
@@ -457,7 +525,7 @@ impl BootArtifactStore {
                 format!("{label} bytes do not match the referenced digest"),
             ));
         }
-        Ok(len)
+        Ok(total)
     }
 
     fn verify_store_file(
@@ -470,7 +538,7 @@ impl BootArtifactStore {
         label: &str,
     ) -> Result<u64, ChvError> {
         let (file, len) = open_regular_at(dir.as_raw_fd(), name, max_bytes, missing_code, label)?;
-        Self::verify_open_file(file, len, expected_size, expected_digest, label)
+        Self::verify_open_file(file, len, expected_size, expected_digest, max_bytes, label)
     }
 
     /// Register a node-configured raw firmware file into the managed store.
@@ -647,6 +715,7 @@ impl BootArtifactStore {
                 len,
                 Some(artifact.size_bytes),
                 &artifact.digest,
+                MAX_BOOT_ARTIFACT_BYTES,
                 "boot artifact",
             )?;
             return self.object_path(&artifact.digest);
@@ -706,7 +775,14 @@ impl BootArtifactStore {
             MAX_BOOT_SET_MANIFEST_BYTES,
             "boot-set manifest",
         )? {
-            Self::verify_open_file(file, len, None, &reference.digest, "boot-set manifest")?;
+            Self::verify_open_file(
+                file,
+                len,
+                None,
+                &reference.digest,
+                MAX_BOOT_SET_MANIFEST_BYTES,
+                "boot-set manifest",
+            )?;
             return Ok(reference);
         }
         let (mut temp, temp_name) = Self::create_temp(&layout, "set")?;
@@ -1243,6 +1319,50 @@ mod tests {
                 current_boot_architecture()
             ),
             Err(ChvError::Precondition { code, .. }) if code == "BOOT_ARTIFACT_UNAVAILABLE"
+        ));
+    }
+
+    #[test]
+    fn verify_open_file_bounds_reads_after_metadata_check() {
+        let dir = TestDir::new();
+        let path = dir.path().join("growing-object");
+        std::fs::write(&path, vec![b'x'; 128]).unwrap();
+        let file = File::open(&path).unwrap();
+        assert!(matches!(
+            BootArtifactStore::verify_open_file(
+                file,
+                1,
+                Some(1),
+                &format!("sha256:{}", "0".repeat(64)),
+                16,
+                "boot artifact",
+            ),
+            Err(ChvError::Precondition { code, .. }) if code == "BOOT_ARTIFACT_UNAVAILABLE"
+        ));
+    }
+
+    #[test]
+    fn fifo_store_entry_is_rejected_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = TestDir::new();
+        let store = BootArtifactStore::new(dir.path());
+        store.ensure_layout().unwrap();
+        let bytes = b"fifo-collision";
+        let digest = format!("sha256:{}", chv_common::sha256_hex_bytes(bytes));
+        let path = store.object_path(&digest).unwrap();
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let artifact = BootArtifactRef {
+            digest,
+            size_bytes: bytes.len() as u64,
+            media_type: BootArtifactMediaType::Kernel,
+            architecture: current_boot_architecture().to_string(),
+        };
+        assert!(matches!(
+            store.register_artifact_bytes(&artifact, bytes),
+            Err(ChvError::Precondition { code, .. }) if code == "BOOT_ARTIFACT_DIGEST_MISMATCH"
         ));
     }
 }

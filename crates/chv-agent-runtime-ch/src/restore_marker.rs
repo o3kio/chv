@@ -1607,6 +1607,24 @@ pub enum ConfinedRegularFileCleanup {
     NotRegular,
 }
 
+/// Stage-aware failure from [`ConfinedVmDir::write_file_atomic_staged`].
+#[derive(Debug)]
+pub(crate) enum ConfinedAtomicWriteError {
+    /// The destination was not replaced; the previous entry (if any) is intact.
+    BeforeRename(io::Error),
+    /// The atomic rename replaced the destination; directory durability is
+    /// uncertain.
+    AfterRename(io::Error),
+}
+
+impl ConfinedAtomicWriteError {
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::BeforeRename(error) | Self::AfterRename(error) => error,
+        }
+    }
+}
+
 /// A pinned, no-follow handle to a VM runtime directory plus its clean
 /// canonical path. All helper operations are resolved relative to the held
 /// directory fd, so a symlink swapped in on an ancestor path after opening
@@ -1818,10 +1836,23 @@ impl ConfinedVmDir {
     /// `openat`+`renameat`. A pre-existing symlink entry is replaced itself,
     /// never followed.
     pub fn write_file_atomic(&self, name: &str, contents: &[u8]) -> io::Result<()> {
-        let leaf_c = cstring_name(name)?;
+        self.write_file_atomic_staged(name, contents)
+            .map_err(ConfinedAtomicWriteError::into_io)
+    }
+
+    /// Like [`Self::write_file_atomic`], but preserves whether the failure
+    /// occurred before or after the atomic rename so callers can distinguish a
+    /// definite pre-commit failure from durability-uncertain post-commit
+    /// state.
+    pub(crate) fn write_file_atomic_staged(
+        &self,
+        name: &str,
+        contents: &[u8],
+    ) -> Result<(), ConfinedAtomicWriteError> {
+        let leaf_c = cstring_name(name).map_err(ConfinedAtomicWriteError::BeforeRename)?;
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let temp_name = format!(".{name}.{}.{}.tmp", std::process::id(), counter);
-        let temp_c = cstring_name(&temp_name)?;
+        let temp_c = cstring_name(&temp_name).map_err(ConfinedAtomicWriteError::BeforeRename)?;
         // SAFETY: `dir_fd` is a live directory fd and `temp_c` is
         // NUL-terminated; O_CREAT|O_EXCL|O_NOFOLLOW creates a fresh private
         // file relative to it.
@@ -1834,7 +1865,9 @@ impl ConfinedVmDir {
             )
         };
         if fd < 0 {
-            return Err(io::Error::last_os_error());
+            return Err(ConfinedAtomicWriteError::BeforeRename(
+                io::Error::last_os_error(),
+            ));
         }
         // SAFETY: `openat` returned a fresh owned descriptor transferred once.
         let mut temp = unsafe { File::from_raw_fd(fd) };
@@ -1849,7 +1882,7 @@ impl ConfinedVmDir {
             unsafe {
                 libc::unlinkat(self.dir_fd.as_raw_fd(), temp_c.as_ptr(), 0);
             }
-            return Err(error);
+            return Err(ConfinedAtomicWriteError::BeforeRename(error));
         }
         // SAFETY: both fds are the same live directory and both names are
         // NUL-terminated C strings valid for the call; renameat atomically
@@ -1868,9 +1901,11 @@ impl ConfinedVmDir {
             unsafe {
                 libc::unlinkat(self.dir_fd.as_raw_fd(), temp_c.as_ptr(), 0);
             }
-            return Err(error);
+            return Err(ConfinedAtomicWriteError::BeforeRename(error));
         }
-        self.dir_fd.sync_all()
+        self.dir_fd
+            .sync_all()
+            .map_err(ConfinedAtomicWriteError::AfterRename)
     }
 
     /// Remove `name` only when the leaf is a regular file; missing entries and

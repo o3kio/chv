@@ -10640,11 +10640,13 @@ async fn vm_create_boot_mode_direct_kernel_row() {
     let client = h.client(Some(token));
 
     let digest = format!("sha256:{}", "d".repeat(64));
+    let source_digest = format!("sha256:{}", "a".repeat(64));
     sqlx::query(
-        "INSERT INTO images (image_id, display_name, format, source_url, version, status, boot_direct_kernel_capable) \
-         VALUES ('img-boot', 'img-boot', 'raw', '/tmp/img-boot.raw', ?, 'available', 1)",
+        "INSERT INTO images (image_id, display_name, format, source_url, version, checksum, status, boot_direct_kernel_capable) \
+         VALUES ('img-boot', 'img-boot', 'raw', '/tmp/img-boot.raw', ?, ?, 'available', 1)",
     )
     .bind(std::env::consts::ARCH)
+    .bind(&source_digest)
     .execute(&h.pool)
     .await
     .expect("seed capable image");
@@ -10655,7 +10657,7 @@ async fn vm_create_boot_mode_direct_kernel_row() {
     )
     .bind(&digest)
     .bind(std::env::consts::ARCH)
-    .bind(format!("sha256:{}", "a".repeat(64)))
+    .bind(&source_digest)
     .bind(format!("sha256:{}", "b".repeat(64)))
     .bind(format!("sha256:{}", "c".repeat(64)))
     .execute(&h.pool)

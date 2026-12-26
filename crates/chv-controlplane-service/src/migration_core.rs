@@ -9,11 +9,14 @@
 //!   agent-spec converter, validated through the shared migration validator;
 //! - schema/identity strictness helpers for durable migration observations.
 
+use crate::migration_boot_identity::{
+    validate_boot_contract, BootContractFields, ValidatedBootContract,
+};
 use cellhv_core_types::{
-    migration_cancel_operation_id, migration_operation_id, BootArtifactSetRef, BootSpec,
-    ComputeSpec, HypervisorTuning, MigrationId, MigrationRole, NetworkAttachmentL2,
-    NetworkAttachmentRef, NicAddressing, ObservedPowerState, PlatformIdentity, RequestedPowerState,
-    ResourceVersion, StorageAttachmentRef, VmDefinition, VmId, VsockDeviceSpec,
+    migration_cancel_operation_id, migration_operation_id, BootSpec, ComputeSpec, HypervisorTuning,
+    MigrationId, MigrationRole, NetworkAttachmentL2, NetworkAttachmentRef, NicAddressing,
+    ObservedPowerState, PlatformIdentity, RequestedPowerState, ResourceVersion,
+    StorageAttachmentRef, VmDefinition, VmId, VsockDeviceSpec,
 };
 use chv_controlplane_store::{
     DesiredStateRepository, HypervisorSettingsRepository, HypervisorSettingsRow, MigrationRecord,
@@ -354,6 +357,7 @@ struct VmRow {
     boot_v1_mode: Option<String>,
     boot_ref_digest: Option<String>,
     boot_cmdline: Option<String>,
+    boot_kernel_release: Option<String>,
     boot_ref_size_bytes: Option<i64>,
     boot_ref_media_type: Option<String>,
     boot_ref_architecture: Option<String>,
@@ -435,6 +439,27 @@ fn invalid(field: &str, reason: impl Into<String>) -> ChvError {
     }
 }
 
+/// #1253 / ADR-022: fail closed on partially populated, incomplete, or
+/// cross-mode v1 boot identity columns using the shared validator.
+fn validate_boot_contract_identity(
+    vm_id: &str,
+    vm: &VmRow,
+) -> Result<ValidatedBootContract, ChvError> {
+    validate_boot_contract(
+        vm_id,
+        BootContractFields {
+            boot_contract_version: vm.boot_contract_version,
+            boot_v1_mode: vm.boot_v1_mode.as_deref(),
+            boot_ref_digest: vm.boot_ref_digest.as_deref(),
+            boot_cmdline: vm.boot_cmdline.as_deref(),
+            boot_kernel_release: vm.boot_kernel_release.as_deref(),
+            boot_ref_size_bytes: vm.boot_ref_size_bytes,
+            boot_ref_media_type: vm.boot_ref_media_type.as_deref(),
+            boot_ref_architecture: vm.boot_ref_architecture.as_deref(),
+        },
+    )
+}
+
 fn resolve_kernel_path(kernel_path: &str, image_ref: Option<&str>) -> Result<String, ChvError> {
     let Some(image_ref) = image_ref else {
         return Ok(kernel_path.to_string());
@@ -510,6 +535,7 @@ pub(crate) async fn build_core_destination_definition(
             vds.boot_v1_mode,
             vds.boot_ref_digest,
             vds.boot_cmdline,
+            vds.boot_kernel_release,
             vds.boot_ref_size_bytes,
             vds.boot_ref_media_type,
             vds.boot_ref_architecture,
@@ -745,99 +771,12 @@ pub(crate) async fn build_core_destination_definition(
     // definition. The destination runtime resolves and verifies the same
     // artifact digests before any VMM mutation; a missing/corrupt artifact is
     // a typed precondition refusal, never a configured-default substitution.
-    let boot = match (vm.boot_contract_version, vm.boot_v1_mode.as_deref()) {
-        (Some(1), Some("direct_kernel")) => {
-            let digest = vm
-                .boot_ref_digest
-                .as_deref()
-                .ok_or_else(|| ChvError::Precondition {
-                    code: "BOOT_ARTIFACT_SET_MISSING".to_string(),
-                    reason: format!(
-                        "vm {vm_id} has v1 direct_kernel desired state without a boot_set digest"
-                    ),
-                })?;
-            let boot_set = BootArtifactSetRef::new(digest)?;
-            let cmdline = vm
-                .boot_cmdline
-                .as_deref()
-                .ok_or_else(|| ChvError::Precondition {
-                    code: "BOOT_ARTIFACT_SET_MISSING".to_string(),
-                    reason: format!(
-                        "vm {vm_id} has v1 direct_kernel desired state without a cmdline"
-                    ),
-                })?;
-            BootSpec::direct_kernel(boot_set, cmdline)?
-        }
-        (Some(1), Some("firmware")) => {
-            let digest = vm
-                .boot_ref_digest
-                .as_deref()
-                .ok_or_else(|| ChvError::Precondition {
-                    code: "BOOT_ARTIFACT_UNAVAILABLE".to_string(),
-                    reason: format!(
-                    "vm {vm_id} has v1 firmware desired state without a firmware artifact digest"
-                ),
-                })?;
-            let size_bytes = vm
-                .boot_ref_size_bytes
-                .and_then(|size| u64::try_from(size).ok())
-                .ok_or_else(|| ChvError::Precondition {
-                    code: "BOOT_ARTIFACT_UNAVAILABLE".to_string(),
-                    reason: format!(
-                        "vm {vm_id} has v1 firmware desired state without a valid firmware size"
-                    ),
-                })?;
-            let media_type =
-                vm.boot_ref_media_type
-                    .as_deref()
-                    .ok_or_else(|| ChvError::Precondition {
-                        code: "BOOT_ARTIFACT_UNAVAILABLE".to_string(),
-                        reason: format!(
-                        "vm {vm_id} has v1 firmware desired state without a firmware media type"
-                    ),
-                    })?;
-            let media_type: cellhv_core_types::BootArtifactMediaType = serde_json::from_value(
-                serde_json::Value::String(media_type.to_string()),
-            )
-            .map_err(|_| ChvError::Precondition {
-                code: "BOOT_ARTIFACT_UNAVAILABLE".to_string(),
-                reason: format!("vm {vm_id} has an unsupported firmware artifact media type"),
-            })?;
-            let architecture =
-                vm.boot_ref_architecture
-                    .as_deref()
-                    .ok_or_else(|| ChvError::Precondition {
-                        code: "BOOT_ARTIFACT_UNAVAILABLE".to_string(),
-                        reason: format!(
-                        "vm {vm_id} has v1 firmware desired state without a firmware architecture"
-                    ),
-                    })?;
-            let firmware = cellhv_core_types::BootArtifactRef {
-                digest: digest.to_string(),
-                size_bytes,
-                media_type,
-                architecture: architecture.to_string(),
-            };
-            firmware
-                .validate(
-                    "boot.firmware",
-                    cellhv_core_types::BootArtifactMediaType::Firmware,
-                )
-                .map_err(|error| ChvError::Precondition {
-                    code: "BOOT_ARTIFACT_UNAVAILABLE".to_string(),
-                    reason: format!(
-                        "vm {vm_id} has an invalid v1 firmware artifact identity: {error}"
-                    ),
-                })?;
-            BootSpec::firmware_v1(firmware)?
-        }
-        (Some(1), other) => {
-            return Err(invalid(
-                "boot_v1_mode",
-                format!("unsupported v1 boot mode {other:?}"),
-            ));
-        }
-        (None, _) => {
+    let boot = match validate_boot_contract_identity(vm_id, &vm)? {
+        ValidatedBootContract::DirectKernel {
+            boot_set, cmdline, ..
+        } => BootSpec::direct_kernel(boot_set, cmdline)?,
+        ValidatedBootContract::Firmware { firmware } => BootSpec::firmware_v1(firmware)?,
+        ValidatedBootContract::Legacy => {
             let kernel = resolve_kernel_path(kernel_path, vm.image_ref.as_deref())?;
             BootSpec {
                 kernel,
@@ -845,12 +784,6 @@ pub(crate) async fn build_core_destination_definition(
                 initial_disk: None,
                 v1: None,
             }
-        }
-        (Some(version), _) => {
-            return Err(invalid(
-                "boot_contract_version",
-                format!("unsupported boot contract version {version}"),
-            ));
         }
     };
 
@@ -2879,5 +2812,185 @@ pub(crate) mod tests {
             .unwrap_err(),
             ChvError::InvalidArgument { ref field, .. } if field == "boot_v1_mode"
         ));
+    }
+
+    #[tokio::test]
+    async fn core_destination_definition_refuses_partial_v1_identity_without_contract_version() {
+        let db = TestDb::new().await;
+        let pool = db.pool.clone();
+
+        let partial_cases: Vec<(&str, &'static str, Option<String>)> = vec![
+            (
+                "mode",
+                "UPDATE vm_desired_state SET boot_v1_mode = 'direct_kernel' WHERE vm_id = ?",
+                None,
+            ),
+            (
+                "digest",
+                "UPDATE vm_desired_state SET boot_ref_digest = ? WHERE vm_id = ?",
+                Some(boot_digest('a')),
+            ),
+            (
+                "cmdline",
+                "UPDATE vm_desired_state SET boot_cmdline = 'console=hvc0 root=/dev/vda1 rw' WHERE vm_id = ?",
+                None,
+            ),
+            (
+                "kernel-release",
+                "UPDATE vm_desired_state SET boot_kernel_release = '6.8.0-147-generic' WHERE vm_id = ?",
+                None,
+            ),
+            (
+                "size",
+                "UPDATE vm_desired_state SET boot_ref_size_bytes = 4194304 WHERE vm_id = ?",
+                None,
+            ),
+            (
+                "media-type",
+                "UPDATE vm_desired_state SET boot_ref_media_type = 'application/vnd.chv.boot.firmware' WHERE vm_id = ?",
+                None,
+            ),
+            (
+                "architecture",
+                "UPDATE vm_desired_state SET boot_ref_architecture = 'x86_64' WHERE vm_id = ?",
+                None,
+            ),
+            (
+                "empty-mode",
+                "UPDATE vm_desired_state SET boot_v1_mode = '' WHERE vm_id = ?",
+                None,
+            ),
+        ];
+
+        for (suffix, sql, bind_value) in partial_cases {
+            let vm_id = format!("vm-partial-boot-{suffix}");
+            seed_boot_vm(&pool, &vm_id).await;
+            let mut query = sqlx::query(sql);
+            if let Some(value) = bind_value {
+                query = query.bind(value);
+            }
+            query.bind(&vm_id).execute(&pool).await.unwrap();
+
+            let error = build_core_destination_definition(
+                &pool,
+                &vm_id,
+                "node-b",
+                "/configured/kernel",
+                "/configured/firmware",
+            )
+            .await
+            .expect_err("partially populated v1 boot identity must fail closed");
+            assert!(
+                matches!(
+                    error,
+                    ChvError::InvalidArgument { ref field, ref reason }
+                        if field == "boot_contract_version"
+                            && reason.contains(&vm_id)
+                            && reason.contains("refusing legacy fallback")
+                ),
+                "unexpected partial boot error for {suffix}: {error:?}"
+            );
+        }
+
+        seed_boot_vm(&pool, "vm-legacy-all-null").await;
+        let (legacy, _) = build_core_destination_definition(
+            &pool,
+            "vm-legacy-all-null",
+            "node-b",
+            "/configured/kernel",
+            "/configured/firmware",
+        )
+        .await
+        .expect("all-null legacy row must continue to dispatch");
+        assert_eq!(legacy.boot.v1, None);
+        assert_eq!(legacy.boot.kernel, "/configured/kernel");
+        assert_eq!(
+            legacy.boot.firmware.as_deref(),
+            Some("/configured/firmware")
+        );
+    }
+
+    #[tokio::test]
+    async fn core_destination_definition_refuses_cross_mode_v1_columns() {
+        let db = TestDb::new().await;
+        let pool = db.pool.clone();
+        let digest = boot_digest('c');
+
+        let cases: Vec<(&str, &str, &'static str)> = vec![
+            (
+                "dk-size",
+                "UPDATE vm_desired_state SET boot_contract_version = 1, \
+                 boot_v1_mode = 'direct_kernel', boot_ref_digest = ?, \
+                 boot_cmdline = 'console=hvc0 root=/dev/vda1 rw', \
+                 boot_ref_size_bytes = 4194304 WHERE vm_id = ?",
+                "boot_ref_size_bytes",
+            ),
+            (
+                "dk-media",
+                "UPDATE vm_desired_state SET boot_contract_version = 1, \
+                 boot_v1_mode = 'direct_kernel', boot_ref_digest = ?, \
+                 boot_cmdline = 'console=hvc0 root=/dev/vda1 rw', \
+                 boot_ref_media_type = 'application/vnd.chv.boot.firmware' WHERE vm_id = ?",
+                "boot_ref_media_type",
+            ),
+            (
+                "dk-arch",
+                "UPDATE vm_desired_state SET boot_contract_version = 1, \
+                 boot_v1_mode = 'direct_kernel', boot_ref_digest = ?, \
+                 boot_cmdline = 'console=hvc0 root=/dev/vda1 rw', \
+                 boot_ref_architecture = 'x86_64' WHERE vm_id = ?",
+                "boot_ref_architecture",
+            ),
+            (
+                "fw-cmdline",
+                "UPDATE vm_desired_state SET boot_contract_version = 1, \
+                 boot_v1_mode = 'firmware', boot_ref_digest = ?, \
+                 boot_ref_size_bytes = 4194304, \
+                 boot_ref_media_type = 'application/vnd.chv.boot.firmware', \
+                 boot_ref_architecture = 'x86_64', \
+                 boot_cmdline = 'console=hvc0 root=/dev/vda1 rw' WHERE vm_id = ?",
+                "boot_cmdline",
+            ),
+            (
+                "fw-kernel-release",
+                "UPDATE vm_desired_state SET boot_contract_version = 1, \
+                 boot_v1_mode = 'firmware', boot_ref_digest = ?, \
+                 boot_ref_size_bytes = 4194304, \
+                 boot_ref_media_type = 'application/vnd.chv.boot.firmware', \
+                 boot_ref_architecture = 'x86_64', \
+                 boot_kernel_release = '6.8.0-147-generic' WHERE vm_id = ?",
+                "boot_kernel_release",
+            ),
+        ];
+
+        for &(suffix, sql, expected_field) in &cases {
+            let vm_id = format!("vm-cross-boot-{suffix}");
+            seed_boot_vm(&pool, &vm_id).await;
+            sqlx::query(sql)
+                .bind(&digest)
+                .bind(&vm_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let error = build_core_destination_definition(
+                &pool,
+                &vm_id,
+                "node-b",
+                "/configured/kernel",
+                "/configured/firmware",
+            )
+            .await
+            .expect_err("cross-mode v1 boot columns must be refused");
+            assert!(
+                matches!(
+                    error,
+                    ChvError::InvalidArgument { ref field, ref reason }
+                        if field == expected_field
+                            && reason.contains(&vm_id)
+                            && reason.contains("forbidden")
+                ),
+                "unexpected cross-mode error for {suffix}: {error:?}"
+            );
+        }
     }
 }

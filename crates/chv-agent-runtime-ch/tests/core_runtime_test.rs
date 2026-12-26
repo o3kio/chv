@@ -2425,6 +2425,8 @@ async fn delete_after_force_stop_is_idempotent() {
     std::fs::create_dir_all(&vm_dir).expect("vm dir");
     std::fs::write(vm_pid_file(&vm_dir), "12345").expect("pid file");
     std::fs::write(vm_config_file(&vm_dir), "{}").expect("persisted config");
+    let boot_identity = vm_dir.join("vm-boot-identity.json");
+    std::fs::write(&boot_identity, "{}").expect("boot identity sidecar");
     drop(std::os::unix::net::UnixListener::bind(vm_api_socket(&vm_dir)).expect("api socket"));
     std::fs::write(vm_dir.join("vol-0.img"), b"disk").expect("volume backing");
 
@@ -2453,6 +2455,10 @@ async fn delete_after_force_stop_is_idempotent() {
         !vm_api_socket(&vm_dir).exists(),
         "api socket must be removed"
     );
+    assert!(
+        !boot_identity.exists(),
+        "boot identity sidecar must be removed by orphan cleanup"
+    );
     // #792 retain-and-detach contract: the runtime delete removes only the
     // adapter-owned artifacts (pid/config/api socket). The volume backing file
     // is storage/authority-owned and MUST survive — the control plane detaches
@@ -2475,8 +2481,12 @@ async fn delete_after_force_stop_preserves_suspicious_orphan_artifacts() {
     let config_target = outside.join("config-target");
     std::fs::write(&pid_target, "pid-untouched").expect("pid target");
     std::fs::write(&config_target, "config-untouched").expect("config target");
+    let identity_target = outside.join("identity-target");
+    std::fs::write(&identity_target, "identity-untouched").expect("identity target");
     std::os::unix::fs::symlink(&pid_target, vm_pid_file(&vm_dir)).expect("pid symlink");
     std::os::unix::fs::symlink(&config_target, vm_config_file(&vm_dir)).expect("config symlink");
+    let boot_identity = vm_dir.join("vm-boot-identity.json");
+    std::os::unix::fs::symlink(&identity_target, &boot_identity).expect("boot identity symlink");
     let api_socket = vm_api_socket(&vm_dir);
     std::fs::write(&api_socket, b"regular-preserved").expect("regular api socket path");
 
@@ -2515,6 +2525,13 @@ async fn delete_after_force_stop_preserves_suspicious_orphan_artifacts() {
             .is_symlink(),
         "orphan cleanup must not follow or replace a symlinked config"
     );
+    assert!(
+        std::fs::symlink_metadata(&boot_identity)
+            .expect("boot identity symlink metadata")
+            .file_type()
+            .is_symlink(),
+        "orphan cleanup must not follow or replace a symlinked boot identity sidecar"
+    );
     assert_eq!(
         std::fs::read_to_string(&pid_target).unwrap(),
         "pid-untouched"
@@ -2522,6 +2539,10 @@ async fn delete_after_force_stop_preserves_suspicious_orphan_artifacts() {
     assert_eq!(
         std::fs::read_to_string(&config_target).unwrap(),
         "config-untouched"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&identity_target).unwrap(),
+        "identity-untouched"
     );
 }
 
@@ -13439,7 +13460,7 @@ async fn restore_snapshot_refuses_cross_vm_or_tampered_snapshot_config_before_si
         .runtime
         .execute(restore_snapshot_entry(vm_cross, "op-cross-vm", "snap-1"))
         .await;
-    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+    assert!(matches!(result, Err(RuntimeFailure::BootSnapshotMismatch)));
     assert_eq!(read_marker(&vm_dir_path(&h, vm_cross)).unwrap(), None);
 
     // Tampered boot kernel path.
@@ -13456,7 +13477,7 @@ async fn restore_snapshot_refuses_cross_vm_or_tampered_snapshot_config_before_si
             "snap-1",
         ))
         .await;
-    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+    assert!(matches!(result, Err(RuntimeFailure::BootSnapshotMismatch)));
     assert_eq!(read_marker(&vm_dir_path(&h, vm_kernel)).unwrap(), None);
 
     // Disk path set mismatch (snapshot dropped an authorized disk).
@@ -13475,7 +13496,7 @@ async fn restore_snapshot_refuses_cross_vm_or_tampered_snapshot_config_before_si
         .runtime
         .execute(restore_snapshot_entry(vm_disk_set, "op-disk-set", "snap-1"))
         .await;
-    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+    assert!(matches!(result, Err(RuntimeFailure::BootSnapshotMismatch)));
     assert_eq!(read_marker(&vm_dir_path(&h, vm_disk_set)).unwrap(), None);
     let _ = snap_disk_set;
 
@@ -13493,7 +13514,7 @@ async fn restore_snapshot_refuses_cross_vm_or_tampered_snapshot_config_before_si
             "snap-1",
         ))
         .await;
-    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+    assert!(matches!(result, Err(RuntimeFailure::BootSnapshotMismatch)));
     assert_eq!(read_marker(&vm_dir_path(&h, vm_serial)).unwrap(), None);
 
     // Unauthorized vsock device addition.
@@ -13514,7 +13535,7 @@ async fn restore_snapshot_refuses_cross_vm_or_tampered_snapshot_config_before_si
             "snap-1",
         ))
         .await;
-    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+    assert!(matches!(result, Err(RuntimeFailure::BootSnapshotMismatch)));
     assert_eq!(read_marker(&vm_dir_path(&h, vm_vsock)).unwrap(), None);
 
     assert!(

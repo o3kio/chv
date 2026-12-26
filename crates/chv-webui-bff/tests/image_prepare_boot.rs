@@ -254,6 +254,33 @@ async fn post_with_token(
     (status, body)
 }
 
+/// Seed one enrolled, schedulable node so create_vm has a placement target.
+async fn seed_node(state: &AppState) {
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('n-1', 'h-1', 'Node 1')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed node");
+    sqlx::query(
+        "INSERT INTO node_observed_state \
+         (node_id, observed_generation, observed_state, health_status, runtime_status, last_seen_at) \
+         VALUES ('n-1', 1, 'TenantReady', 'healthy', 'Running', strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed node observed state");
+    sqlx::query(
+        "INSERT INTO node_inventory \
+         (node_id, architecture, cpu_count, memory_bytes, last_reported_at) \
+         VALUES ('n-1', ?, 8, 17179869184, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .bind(std::env::consts::ARCH)
+    .execute(&state.pool)
+    .await
+    .expect("seed node inventory");
+}
+
 async fn seed_image(
     state: &AppState,
     image_id: &str,
@@ -372,7 +399,7 @@ async fn prepare(
 #[tokio::test]
 async fn prepare_boot_supported_image_is_stable_idempotent_and_read_only() {
     if !guestfish_available() {
-        eprintln!("skipping image prepare integration test: guestfish unavailable");
+        tracing::warn!("skipping image prepare integration test: guestfish unavailable");
         return;
     }
     let temp = tempfile::tempdir().unwrap();
@@ -428,6 +455,10 @@ async fn prepare_boot_supported_image_is_stable_idempotent_and_read_only() {
     assert_eq!(status, StatusCode::OK, "repeat prepare: {second}");
     assert_eq!(second["created"], false);
     assert_eq!(second["boot_set_digest"], digest);
+    assert_eq!(second["boot_mode"], first["boot_mode"]);
+    assert_eq!(second["kernel_release"], first["kernel_release"]);
+    assert_eq!(second["architecture"], first["architecture"]);
+    assert_eq!(second["initramfs_present"], first["initramfs_present"]);
 
     // A distinct image row over the same source bytes derives the same stable
     // manifest digest (manifest is content-addressed, not image-id-keyed).
@@ -456,7 +487,7 @@ async fn prepare_boot_supported_image_is_stable_idempotent_and_read_only() {
 #[tokio::test]
 async fn prepare_boot_refuses_no_usable_kernel() {
     if !guestfish_available() {
-        eprintln!("skipping image prepare integration test: guestfish unavailable");
+        tracing::warn!("skipping image prepare integration test: guestfish unavailable");
         return;
     }
     let temp = tempfile::tempdir().unwrap();
@@ -488,7 +519,7 @@ async fn prepare_boot_refuses_no_usable_kernel() {
 #[tokio::test]
 async fn prepare_boot_refuses_mismatched_kernel_and_initramfs() {
     if !guestfish_available() {
-        eprintln!("skipping image prepare integration test: guestfish unavailable");
+        tracing::warn!("skipping image prepare integration test: guestfish unavailable");
         return;
     }
     let temp = tempfile::tempdir().unwrap();
@@ -533,6 +564,22 @@ async fn prepare_boot_refuses_unsupported_architecture() {
         format!("{body}").contains("BOOT_ARCHITECTURE_MISMATCH"),
         "{body}"
     );
+    // Supplying the host architecture in the request must not override the
+    // conflicting image-declared architecture.
+    let (status, body) = prepare(
+        &state,
+        &token,
+        serde_json::json!({
+            "image_id": "img-arch",
+            "architecture": std::env::consts::ARCH,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
+    assert!(
+        format!("{body}").contains("BOOT_ARCHITECTURE_MISMATCH"),
+        "{body}"
+    );
     let sets: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM image_boot_sets")
         .fetch_one(&state.pool)
         .await
@@ -543,7 +590,7 @@ async fn prepare_boot_refuses_unsupported_architecture() {
 #[tokio::test]
 async fn prepare_boot_binds_recorded_source_checksum() {
     if !guestfish_available() {
-        eprintln!("skipping image prepare integration test: guestfish unavailable");
+        tracing::warn!("skipping image prepare integration test: guestfish unavailable");
         return;
     }
     let temp = tempfile::tempdir().unwrap();
@@ -622,4 +669,135 @@ async fn prepare_boot_refuses_symlinked_source_image() {
             .await
             .unwrap();
     assert_eq!(sets, 0);
+}
+
+#[tokio::test]
+async fn checksumless_mixed_case_import_prepare_create_normalizes_architecture_and_binds_digest() {
+    if !guestfish_available() {
+        tracing::warn!("skipping image prepare integration test: guestfish unavailable");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let state = build_state_with_runtime_dir(temp.path().join("agent")).await;
+    let token = seed_jwt(&state).await;
+    let image_path = build_test_image(
+        temp.path(),
+        "mixed-case",
+        Some("6.8.0-test-gen"),
+        Some("6.8.0-test-gen"),
+    );
+    let canonical_arch = std::env::consts::ARCH;
+    let mixed_arch = canonical_arch.to_ascii_uppercase();
+    let image_bytes = std::fs::read(&image_path).unwrap();
+    let expected_digest = format!("sha256:{}", chv_common::sha256_hex_bytes(&image_bytes));
+
+    // Import with a mixed-case (trimmed) architecture and no checksum.
+    let (status, imported) = post_with_token(
+        state.clone(),
+        "/v1/images/import",
+        &token,
+        &serde_json::json!({
+            "name": "img-mixed-case",
+            "source_url": image_path.to_string_lossy(),
+            "format": "raw",
+            "architecture": format!("  {mixed_arch} "),
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "import: {imported}");
+    let image_id = imported["image_id"].as_str().unwrap().to_string();
+    let stored_version: String =
+        sqlx::query_scalar("SELECT version FROM images WHERE image_id = ?")
+            .bind(&image_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_version, canonical_arch);
+    let stored_checksum: Option<String> =
+        sqlx::query_scalar("SELECT checksum FROM images WHERE image_id = ?")
+            .bind(&image_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert!(stored_checksum.is_none());
+
+    // Prepare with a mixed-case request architecture: the computed source
+    // digest is persisted into the previously blank image checksum, and the
+    // boot set/manifest use the canonical lowercase architecture.
+    let (status, prepared) = prepare(
+        &state,
+        &token,
+        serde_json::json!({
+            "image_id": image_id,
+            "architecture": format!(" {mixed_arch} "),
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "prepare: {prepared}");
+    assert_eq!(prepared["created"], true);
+    assert_eq!(prepared["architecture"], canonical_arch);
+    let stored_checksum: Option<String> =
+        sqlx::query_scalar("SELECT checksum FROM images WHERE image_id = ?")
+            .bind(&image_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_checksum.as_deref(), Some(expected_digest.as_str()));
+    let boot_set: (String, String) = sqlx::query_as(
+        "SELECT architecture, source_image_digest FROM image_boot_sets WHERE image_id = ?",
+    )
+    .bind(&image_id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(boot_set.0, canonical_arch);
+    assert_eq!(boot_set.1, expected_digest);
+
+    // Seed the placement target now, immediately before create, so the
+    // heartbeat/inventory freshness gates cannot expire during guestfish work.
+    seed_node(&state).await;
+
+    // Make the image row's declared architecture mixed-case again to exercise
+    // create's case-insensitive image/boot-set comparison independently of
+    // import normalization.
+    sqlx::query("UPDATE images SET version = ? WHERE image_id = ?")
+        .bind(&mixed_arch)
+        .bind(&image_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    let (status, created) = post_with_token(
+        state.clone(),
+        "/v1/vms/create",
+        &token,
+        &serde_json::json!({
+            "name": "vm-mixed-case-arch",
+            "image_ref": image_id,
+            "boot_mode": "direct_kernel",
+            "cmdline": "console=hvc0 root=/dev/vda1 rw",
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create: {created}");
+    assert_eq!(created["boot_mode"], "direct_kernel");
+    assert_eq!(created["boot_set_digest"], prepared["boot_set_digest"]);
+    let vm_id = created["vm_id"].as_str().unwrap().to_string();
+    let boot: (Option<i64>, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT boot_contract_version, boot_v1_mode, boot_ref_digest, boot_ref_architecture \
+         FROM vm_desired_state WHERE vm_id = ?",
+    )
+    .bind(&vm_id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(boot.0, Some(1));
+    assert_eq!(boot.1.as_deref(), Some("direct_kernel"));
+    assert_eq!(boot.2.as_deref(), prepared["boot_set_digest"].as_str());
+    assert_eq!(
+        boot.3, None,
+        "direct_kernel rows must not persist firmware architecture"
+    );
 }

@@ -311,13 +311,16 @@ async fn seed_local_image(
     direct_capable: bool,
 ) {
     sqlx::query(
-        "INSERT INTO images (image_id, display_name, format, source_url, version, status, boot_direct_kernel_capable) \
-         VALUES (?, ?, 'raw', ?, ?, 'available', ?)",
+        "INSERT INTO images (image_id, display_name, format, source_url, version, checksum, status, boot_direct_kernel_capable) \
+         VALUES (?, ?, 'raw', ?, ?, ?, 'available', ?)",
     )
     .bind(image_id)
     .bind(image_id)
     .bind(source_path.to_string_lossy().to_string())
     .bind(version)
+    // seed_boot_set records test_digest('a') as source_image_digest, so the
+    // seeded image checksum binds to the prepared boot set by default.
+    .bind(test_digest('a'))
     .bind(if direct_capable { 1 } else { 0 })
     .execute(&state.pool)
     .await
@@ -634,6 +637,41 @@ async fn vm_create_direct_kernel_requires_capable_image_and_verified_boot_set() 
         "{body}"
     );
 
+    // Historical mixed-case/whitespace boot-set architecture rows still match
+    // the canonical execution architecture case-insensitively (without being
+    // misclassified as architecture mismatch).
+    let mixed_digest = test_digest('f');
+    seed_local_image(
+        &state,
+        "img-mixed-arch",
+        &image_path,
+        &std::env::consts::ARCH.to_uppercase(),
+        true,
+    )
+    .await;
+    seed_boot_set(
+        &state,
+        "img-mixed-arch",
+        &mixed_digest,
+        &format!("  {} ", std::env::consts::ARCH.to_uppercase()),
+        "6.8.0-147-generic",
+    )
+    .await;
+    let (status, body) = create_vm(
+        &state,
+        &token,
+        &serde_json::json!({
+            "name": "vm-dk-mixed-arch",
+            "image_ref": "img-mixed-arch",
+            "boot_mode": "direct_kernel",
+            "cmdline": "console=hvc0 root=/dev/vda1 rw"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "mixed-case architecture: {body}");
+    assert_eq!(body["boot_set_digest"], mixed_digest);
+
     // Capable image row with missing boot set refused.
     seed_local_image(&state, "img-nobootset", &image_path, "x86_64", true).await;
     let (status, body) = create_vm(
@@ -768,4 +806,352 @@ async fn vm_create_direct_kernel_filters_boot_set_by_recorded_checksum() {
         .await
         .unwrap();
     assert_eq!(before, after, "digest mismatch must not journal a VM");
+}
+
+#[tokio::test]
+async fn vm_create_direct_kernel_refuses_missing_recorded_checksum() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let temp = tempfile::tempdir().unwrap();
+    let image_path = temp.path().join("image.raw");
+    std::fs::write(&image_path, b"image-bytes").unwrap();
+    seed_local_image(
+        &state,
+        "img-no-checksum",
+        &image_path,
+        std::env::consts::ARCH,
+        true,
+    )
+    .await;
+    sqlx::query("UPDATE images SET checksum = NULL WHERE image_id = 'img-no-checksum'")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    seed_boot_set(
+        &state,
+        "img-no-checksum",
+        &test_digest('7'),
+        std::env::consts::ARCH,
+        "6.8.0-no-checksum",
+    )
+    .await;
+
+    let (status, body) = create_vm(
+        &state,
+        &token,
+        &serde_json::json!({
+            "name": "vm-no-checksum",
+            "image_ref": "img-no-checksum",
+            "boot_mode": "direct_kernel",
+            "cmdline": "console=hvc0 root=/dev/vda1 rw"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
+    assert!(
+        format!("{body}").contains("BOOT_CAPABILITY_UNSUPPORTED"),
+        "{body}"
+    );
+    assert_create_journaled_nothing(&state).await;
+
+    // A blank/whitespace checksum is equally unusable.
+    sqlx::query("UPDATE images SET checksum = '   ' WHERE image_id = 'img-no-checksum'")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let (status, body) = create_vm(
+        &state,
+        &token,
+        &serde_json::json!({
+            "name": "vm-blank-checksum",
+            "image_ref": "img-no-checksum",
+            "boot_mode": "direct_kernel",
+            "cmdline": "console=hvc0 root=/dev/vda1 rw"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
+    assert!(
+        format!("{body}").contains("BOOT_CAPABILITY_UNSUPPORTED"),
+        "{body}"
+    );
+    assert_create_journaled_nothing(&state).await;
+}
+
+#[tokio::test]
+async fn vm_boot_projection_fails_closed_on_partial_or_invalid_v1_rows() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+
+    let (status, created) = create_vm(
+        &state,
+        &token,
+        &serde_json::json!({"name": "vm-projection", "image_ref": "/tmp/x.img"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create: {created}");
+    let vm_id = created["vm_id"].as_str().unwrap().to_string();
+
+    // Legacy rows with all v1 fields null still project as firmware with null
+    // v1 identity fields.
+    sqlx::query(
+        "UPDATE vm_desired_state SET boot_contract_version = NULL, boot_v1_mode = NULL, \
+                boot_ref_digest = NULL, boot_cmdline = NULL, boot_kernel_release = NULL, \
+                boot_ref_size_bytes = NULL, boot_ref_media_type = NULL, boot_ref_architecture = NULL \
+         WHERE vm_id = ?",
+    )
+    .bind(&vm_id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let (status, detail) = post_with_token(
+        state.clone(),
+        "/v1/vms/get",
+        &token,
+        &serde_json::json!({"vm_id": vm_id}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "legacy detail: {detail}");
+    assert_eq!(detail["summary"]["boot_mode"], "firmware");
+    assert!(detail["summary"]["boot_contract_version"].is_null());
+    assert!(detail["summary"]["firmware_digest"].is_null());
+    assert!(detail["summary"]["boot_set_digest"].is_null());
+
+    async fn assert_projection_refused(state: &AppState, token: &str, vm_id: &str, label: &str) {
+        let (status, detail) = post_with_token(
+            state.clone(),
+            "/v1/vms/get",
+            token,
+            &serde_json::json!({"vm_id": vm_id}).to_string(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{label} get: {detail}"
+        );
+        assert_eq!(detail["code"], "INTERNAL_ERROR", "{label} get: {detail}");
+
+        let (status, list) = post_with_token(
+            state.clone(),
+            "/v1/vms",
+            token,
+            &serde_json::json!({"page": 1, "page_size": 10}).to_string(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{label} list: {list}"
+        );
+        assert_eq!(list["code"], "INTERNAL_ERROR", "{label} list: {list}");
+    }
+
+    // Partially populated v1 fields without a contract version must not be
+    // misreported as legacy firmware or a usable direct_kernel identity.
+    sqlx::query(
+        "UPDATE vm_desired_state SET boot_contract_version = NULL, boot_v1_mode = 'direct_kernel', \
+                boot_ref_digest = ?, boot_cmdline = 'console=hvc0 root=/dev/vda1 rw', \
+                boot_kernel_release = '6.8.0-test', boot_ref_architecture = 'x86_64' \
+         WHERE vm_id = ?",
+    )
+    .bind(test_digest('d'))
+    .bind(&vm_id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    assert_projection_refused(&state, &token, &vm_id, "partial v1 row").await;
+
+    // A present but empty v1 column is still populated and must not be
+    // treated as a legacy all-null row.
+    sqlx::query(
+        "UPDATE vm_desired_state SET boot_contract_version = NULL, boot_v1_mode = '', \
+                boot_ref_digest = NULL, boot_cmdline = NULL, boot_kernel_release = NULL, \
+                boot_ref_architecture = NULL \
+         WHERE vm_id = ?",
+    )
+    .bind(&vm_id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    assert_projection_refused(&state, &token, &vm_id, "empty partial v1 row").await;
+
+    // Unknown v1 mode under contract version 1 must not coerce to firmware.
+    sqlx::query(
+        "UPDATE vm_desired_state SET boot_contract_version = 1, boot_v1_mode = 'unknown', \
+                boot_ref_digest = ?, boot_ref_architecture = 'x86_64' \
+         WHERE vm_id = ?",
+    )
+    .bind(test_digest('d'))
+    .bind(&vm_id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    assert_projection_refused(&state, &token, &vm_id, "unknown v1 mode").await;
+
+    // Unsupported contract versions fail closed as well.
+    sqlx::query(
+        "UPDATE vm_desired_state SET boot_contract_version = 2, boot_v1_mode = 'firmware', \
+                boot_ref_digest = ?, boot_ref_architecture = 'x86_64' \
+         WHERE vm_id = ?",
+    )
+    .bind(test_digest('d'))
+    .bind(&vm_id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    assert_projection_refused(&state, &token, &vm_id, "unsupported contract version").await;
+
+    // Incomplete v1 identities fail closed instead of projecting partially.
+    sqlx::query(
+        "UPDATE vm_desired_state SET boot_contract_version = 1, boot_v1_mode = 'direct_kernel', \
+                boot_ref_digest = ?, boot_cmdline = NULL, boot_kernel_release = NULL, \
+                boot_ref_size_bytes = NULL, boot_ref_media_type = NULL, \
+                boot_ref_architecture = NULL WHERE vm_id = ?",
+    )
+    .bind(test_digest('d'))
+    .bind(&vm_id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    assert_projection_refused(&state, &token, &vm_id, "direct_kernel missing cmdline").await;
+
+    sqlx::query(
+        "UPDATE vm_desired_state SET boot_contract_version = 1, boot_v1_mode = 'firmware', \
+                boot_ref_digest = ?, boot_cmdline = NULL, boot_kernel_release = NULL, \
+                boot_ref_size_bytes = NULL, boot_ref_media_type = NULL, \
+                boot_ref_architecture = NULL WHERE vm_id = ?",
+    )
+    .bind(test_digest('d'))
+    .bind(&vm_id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    assert_projection_refused(&state, &token, &vm_id, "firmware missing required fields").await;
+
+    // Invalid v1 values fail closed.
+    sqlx::query(
+        "UPDATE vm_desired_state SET boot_contract_version = 1, boot_v1_mode = 'direct_kernel', \
+                boot_ref_digest = 'not-a-digest', \
+                boot_cmdline = 'console=hvc0 root=/dev/vda1 rw', boot_kernel_release = NULL, \
+                boot_ref_size_bytes = NULL, boot_ref_media_type = NULL, \
+                boot_ref_architecture = NULL WHERE vm_id = ?",
+    )
+    .bind(&vm_id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    assert_projection_refused(&state, &token, &vm_id, "invalid direct_kernel digest").await;
+
+    sqlx::query(
+        "UPDATE vm_desired_state SET boot_contract_version = 1, boot_v1_mode = 'direct_kernel', \
+                boot_ref_digest = ?, boot_cmdline = ?, boot_kernel_release = NULL, \
+                boot_ref_size_bytes = NULL, boot_ref_media_type = NULL, \
+                boot_ref_architecture = NULL WHERE vm_id = ?",
+    )
+    .bind(test_digest('d'))
+    .bind("console=hvc0\nroot=/dev/vda1 rw")
+    .bind(&vm_id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    assert_projection_refused(&state, &token, &vm_id, "invalid direct_kernel cmdline").await;
+
+    sqlx::query(
+        "UPDATE vm_desired_state SET boot_contract_version = 1, boot_v1_mode = 'firmware', \
+                boot_ref_digest = ?, boot_cmdline = NULL, boot_kernel_release = NULL, \
+                boot_ref_size_bytes = 0, \
+                boot_ref_media_type = 'application/vnd.chv.boot.firmware', \
+                boot_ref_architecture = 'x86_64' WHERE vm_id = ?",
+    )
+    .bind(test_digest('d'))
+    .bind(&vm_id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    assert_projection_refused(&state, &token, &vm_id, "invalid firmware size").await;
+
+    // Cross-mode columns fail closed instead of being projected.
+    for (label, sql) in [
+        (
+            "direct_kernel with boot_ref_size_bytes",
+            "UPDATE vm_desired_state SET boot_contract_version = 1, \
+             boot_v1_mode = 'direct_kernel', boot_ref_digest = ?, \
+             boot_cmdline = 'console=hvc0 root=/dev/vda1 rw', \
+             boot_kernel_release = NULL, boot_ref_size_bytes = 4194304, \
+             boot_ref_media_type = NULL, boot_ref_architecture = NULL WHERE vm_id = ?",
+        ),
+        (
+            "direct_kernel with boot_ref_media_type",
+            "UPDATE vm_desired_state SET boot_contract_version = 1, \
+             boot_v1_mode = 'direct_kernel', boot_ref_digest = ?, \
+             boot_cmdline = 'console=hvc0 root=/dev/vda1 rw', \
+             boot_kernel_release = NULL, boot_ref_size_bytes = NULL, \
+             boot_ref_media_type = 'application/vnd.chv.boot.firmware', \
+             boot_ref_architecture = NULL WHERE vm_id = ?",
+        ),
+        (
+            "direct_kernel with boot_ref_architecture",
+            "UPDATE vm_desired_state SET boot_contract_version = 1, \
+             boot_v1_mode = 'direct_kernel', boot_ref_digest = ?, \
+             boot_cmdline = 'console=hvc0 root=/dev/vda1 rw', \
+             boot_kernel_release = NULL, boot_ref_size_bytes = NULL, \
+             boot_ref_media_type = NULL, boot_ref_architecture = 'x86_64' WHERE vm_id = ?",
+        ),
+        (
+            "firmware with boot_cmdline",
+            "UPDATE vm_desired_state SET boot_contract_version = 1, \
+             boot_v1_mode = 'firmware', boot_ref_digest = ?, \
+             boot_cmdline = 'console=hvc0 root=/dev/vda1 rw', \
+             boot_kernel_release = NULL, boot_ref_size_bytes = 4194304, \
+             boot_ref_media_type = 'application/vnd.chv.boot.firmware', \
+             boot_ref_architecture = 'x86_64' WHERE vm_id = ?",
+        ),
+        (
+            "firmware with boot_kernel_release",
+            "UPDATE vm_desired_state SET boot_contract_version = 1, \
+             boot_v1_mode = 'firmware', boot_ref_digest = ?, boot_cmdline = NULL, \
+             boot_kernel_release = '6.8.0-147-generic', boot_ref_size_bytes = 4194304, \
+             boot_ref_media_type = 'application/vnd.chv.boot.firmware', \
+             boot_ref_architecture = 'x86_64' WHERE vm_id = ?",
+        ),
+    ] {
+        sqlx::query(sql)
+            .bind(test_digest('d'))
+            .bind(&vm_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert_projection_refused(&state, &token, &vm_id, label).await;
+    }
+
+    // Valid firmware identity with whitespace/mixed-case architecture is
+    // accepted and normalized consistently with control-plane validation.
+    sqlx::query(
+        "UPDATE vm_desired_state SET boot_contract_version = 1, boot_v1_mode = 'firmware', \
+                boot_ref_digest = ?, boot_cmdline = NULL, boot_kernel_release = NULL, \
+                boot_ref_size_bytes = 4194304, \
+                boot_ref_media_type = 'application/vnd.chv.boot.firmware', \
+                boot_ref_architecture = ? WHERE vm_id = ?",
+    )
+    .bind(test_digest('d'))
+    .bind(format!("  {}  ", std::env::consts::ARCH.to_uppercase()))
+    .bind(&vm_id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let (status, detail) = post_with_token(
+        state.clone(),
+        "/v1/vms/get",
+        &token,
+        &serde_json::json!({"vm_id": vm_id}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "padded firmware detail: {detail}");
+    assert_eq!(detail["summary"]["boot_mode"], "firmware");
+    assert_eq!(detail["summary"]["firmware_digest"], test_digest('d'));
 }

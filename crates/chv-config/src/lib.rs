@@ -1479,6 +1479,12 @@ pub struct AgentConfig {
     pub authority_mode: AgentAuthorityMode,
     pub socket_path: PathBuf,
     pub runtime_dir: PathBuf,
+    /// Configured host firmware image registered into this node's managed
+    /// boot-artifact store at startup (#1253, ADR-022). Defaults to the same
+    /// path as the control plane's `firmware_path`, since a single-host
+    /// install serves both roles on one host.
+    #[serde(default = "default_agent_firmware_path")]
+    pub firmware_path: PathBuf,
     pub log_level: String,
     pub control_plane_addr: String,
     pub stord_socket: PathBuf,
@@ -1698,6 +1704,7 @@ impl Default for AgentConfig {
             authority_mode: AgentAuthorityMode::default(),
             socket_path: PathBuf::from("/run/chv/agent/api.sock"),
             runtime_dir: PathBuf::from("/var/lib/chv/agent"),
+            firmware_path: default_agent_firmware_path(),
             log_level: "info".to_string(),
             control_plane_addr: "https://localhost:8443".to_string(),
             stord_socket: PathBuf::from("/run/chv/stord/api.sock"),
@@ -1753,6 +1760,10 @@ fn default_core_archive_path() -> PathBuf {
 
 fn default_storage_base_dir() -> PathBuf {
     PathBuf::from("/var/lib/chv/storage")
+}
+
+fn default_agent_firmware_path() -> PathBuf {
+    PathBuf::from(DEFAULT_CONTROLPLANE_FIRMWARE_PATH)
 }
 
 fn default_console_bind() -> String {
@@ -5046,6 +5057,32 @@ jwt_secret = "agent-legacy-master-0123456789abcdef0123456789"
 {extra}
 "#
         )
+    }
+
+    #[test]
+    fn agent_firmware_path_defaults_to_the_controlplane_firmware_path() {
+        let default = AgentConfig::default();
+        assert_eq!(
+            default.firmware_path,
+            PathBuf::from("/var/lib/chv/hypervisor-fw")
+        );
+        assert_eq!(
+            default.firmware_path,
+            PathBuf::from(ControlPlaneConfig::default().firmware_path)
+        );
+
+        let loaded = load_agent_config_from_str(&minimal_agent_toml(""))
+            .expect("agent config without firmware_path must load");
+        assert_eq!(loaded.firmware_path, default.firmware_path);
+
+        let configured = load_agent_config_from_str(&minimal_agent_toml(
+            "firmware_path = \"/tmp/custom-firmware.fd\"\n",
+        ))
+        .expect("agent config with firmware_path must load");
+        assert_eq!(
+            configured.firmware_path,
+            PathBuf::from("/tmp/custom-firmware.fd")
+        );
     }
 
     #[test]
