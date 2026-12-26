@@ -11,7 +11,7 @@ open-issue analysis:
 
 | Lane | Issue | Branch / worktree | Primary scope | Migration |
 |---|---|---|---|---|
-| L1 | `#1254` | `feat/1254-virtio-balloon` / `/tmp/opencode/chv-1254` | Virtio-balloon design addendum plus create/resize/runtime/BFF/CLI/metrics support | None expected; stop and report if schema change is proven necessary |
+| L1 | `#1254` | `feat/1254-virtio-balloon` / `/tmp/opencode/chv-1254` | Virtio-balloon design addendum plus create/resize/runtime/BFF/CLI/metrics support | CP `0113_vm_balloon.sql` (additive typed columns on `vm_desired_state`; reserved after #1253 merged) |
 | L2 | `#1256` slice 1 | `feat/1256-perf-profile-topology` / `/tmp/opencode/chv-1256` | Performance-profile ADR plus `cpus.topology` and `cpus.core_scheduling` implementation; no scheduler changes | None expected |
 | L3a | `#1246` design | `docs/1246-migration-tls-adr` / `/tmp/opencode/chv-1246-adr` | Native TLS migration ADR/contract amendment only | None |
 | L3b | `#1246` implementation | `feat/1246-migration-tls` / `/tmp/opencode/chv-1246` | `tls_dir` materialization, TCP migration preflight/runtime fields, typed refusals, tests and qualification evidence | None expected |
@@ -29,8 +29,10 @@ product-decision-gated. Those are not implementation lanes in this wave.
 - One owner per shared file/hunk. Do not edit `CHANGELOG.md`, `Cargo.lock`,
   `ui/package-lock.json`, historical migration files, or pinned historical
   migration hashes.
-- New migrations are not planned. If a lane proves a migration is unavoidable,
-  stop and report instead of taking a slot or editing existing migrations.
+- No migration is planned for L2, L3a, or L3b. L1 owns the single reserved additive
+  CP migration slot `0113_vm_balloon.sql` after #1253's merged `0112`; it must not
+  edit historical migrations or take any other slot. If any other lane proves a
+  migration is unavoidable, stop and report instead of editing migrations.
 - Never hand-edit `gen/rust/`; regenerate via a workspace build and commit only
   affected generated output.
 - Preserve single-writer/Core authority, typed refusals, fail-closed behavior,
@@ -70,12 +72,17 @@ addendum to ADR-052. Decisions:
 ### Required scope
 
 1. **Durable model and compatibility**
+   - Add the additive CP migration `0113_vm_balloon.sql` with typed nullable
+     balloon columns on `vm_desired_state` (or equivalent typed carrier) so
+     create-time settings survive asynchronous CP dispatch and restart; NULL/absent
+     must preserve existing VM behavior. Do not edit historical migrations.
    - Add an optional balloon config carrier (`enabled`/size/`deflate_on_oom`/
      `free_page_reporting`, final naming determined by the existing serialization
-     patterns) to the Core/legacy VM definition and `chv-hypervisor-api::VmConfig`.
+     patterns) to the Core/legacy VM definition, CP desired-state/agent spec, and
+     `chv-hypervisor-api::VmConfig`.
    - Keep absent fields serde-compatible with existing definitions/journals;
      validate all supplied values strictly, including bounds and coherent
-     zero-size/headroom rules. Add parity tests at legacy/Core boundaries.
+     zero-size/headroom rules. Add parity tests at legacy/Core/CP boundaries.
 2. **Runtime and Cloud Hypervisor payload**
    - Emit CH `balloon` (`size`, `deflate_on_oom`, `free_page_reporting`) at
      create time only when configured; persist the config in `vm-config.json`.
