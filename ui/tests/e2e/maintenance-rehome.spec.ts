@@ -327,7 +327,7 @@ test.describe('Maintenance re-home/drain integration', () => {
 		await expect(page.getByTestId('rehome-status-node-1')).toContainText(
 			'No unresolved re-home plan'
 		);
-		await dialog.getByLabel(/Allow CHV to stop affected instances/i).check();
+		await dialog.getByLabel(/Stop opt-in: explicitly stop only preflight-refused/i).check();
 		await dialog.getByRole('button', { name: 'Drain host', exact: true }).click();
 
 		await expect.poll(() => mutations.length).toBe(1);

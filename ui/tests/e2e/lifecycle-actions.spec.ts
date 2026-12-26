@@ -1060,11 +1060,16 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await expect(dialog.getByText('Affected instances (2)')).toBeVisible();
 		await expect(dialog.getByText(/web-server \(vm-1\) — running/)).toBeVisible();
 		await expect(dialog.getByText(/db-server \(vm-2\) — stopped/)).toBeVisible();
-		await expect(
-			dialog.getByText(/Affected instances may block drain until you allow stopping them/)
-		).toBeVisible();
-		await expect(dialog.getByText(/Volumes are not deleted/)).toBeVisible();
-		await dialog.getByLabel(/Allow CHV to stop affected instances/i).check();
+		const drainNote = dialog.getByText(/Without the stop opt-in/i);
+		await expect(drainNote).toBeVisible();
+		await expect(drainNote).toContainText(
+			'core-managed hosts keep preflight-refused, Blocked, or non-evacuable instances running'
+		);
+		await expect(drainNote).toContainText(
+			'preflight-clean migratable instances still follow the re-home path'
+		);
+		await expect(drainNote).toContainText('Volumes are not deleted');
+		await dialog.getByLabel(/Stop opt-in: explicitly stop only preflight-refused/i).check();
 		await dialog.getByRole('button', { name: 'Drain host', exact: true }).click();
 
 		await expect.poll(() => mutations.length).toBe(1);

@@ -228,7 +228,7 @@ describe('MaintenanceHostActions', () => {
 		const dialog = await screen.findByRole('dialog');
 		expect(await within(dialog).findByText(/web-server \(vm-1\) — Running/)).toBeTruthy();
 		await fireEvent.click(
-			within(dialog).getByLabelText(/Allow CHV to stop affected instances/i)
+			within(dialog).getByLabelText(/Stop opt-in: explicitly stop only preflight-refused/i)
 		);
 		await fireEvent.click(within(dialog).getByRole('button', { name: /^Drain host$/ }));
 

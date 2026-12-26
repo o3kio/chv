@@ -65,10 +65,35 @@ describe('NodeLifecycleDialog', () => {
 		expect(screen.getByText('Affected instances (2)')).toBeTruthy();
 		expect(screen.getByText(/web-server \(vm-1\) — Running/)).toBeTruthy();
 		expect(screen.getByText(/db-server \(vm-2\) — Stopped/)).toBeTruthy();
-		expect(screen.getByText(/control plane refuses the request unless you opt in/i)).toBeTruthy();
-		expect(screen.getByText(/Affected instances may block drain until you allow stopping them/i)).toBeTruthy();
+		const normalized = (element: HTMLElement) =>
+			(element.textContent ?? '').replace(/\s+/g, ' ');
+		const description = normalized(
+			screen.getByText(/Drain pauses new placement on this host/i)
+		);
+		expect(description).toContain(
+			'preflight-clean migratable instances still follow the re-home path'
+		);
+		expect(description).toContain(
+			'stop opt-in only explicitly stops preflight-refused, Blocked, or non-evacuable instances'
+		);
+		expect(description).toContain(
+			'On legacy hosts, the control plane refuses the request unless you opt in'
+		);
+		const note = normalized(screen.getByText(/Without the stop opt-in/i));
+		expect(note).toContain(
+			'core-managed hosts keep preflight-refused, Blocked, or non-evacuable instances running'
+		);
+		expect(note).toContain(
+			'preflight-clean migratable instances still follow the re-home path'
+		);
+		expect(note).toContain(
+			'Legacy hosts may block drain until you opt in to stopping affected instances'
+		);
+		expect(note).toContain('Volumes are not deleted');
 
-		const checkbox = screen.getByLabelText(/Allow CHV to stop affected instances/i);
+		const checkbox = screen.getByLabelText(
+			/Stop opt-in: explicitly stop only preflight-refused, Blocked, or non-evacuable instances/i
+		);
 		await fireEvent.click(checkbox);
 		await fireEvent.click(screen.getByRole('button', { name: /^Drain host$/ }));
 		expect(onConfirm).toHaveBeenCalledWith({
