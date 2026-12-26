@@ -9,7 +9,7 @@ open-issue analysis:
 
 | Lane | Issue | Branch / worktree | Primary scope | Migration |
 |---|---|---|---|---|
-| L1 | `#1024` | `chore/1024-serde-saphyr-3` / `/tmp/opencode/chv-1024` | Deliberate `serde-saphyr` 3.x YAML contract migration and Dependabot ignore removal | None |
+| L1 | `#1024` | deferred (no merge in this wave) | Deliberate `serde-saphyr` 3.x YAML contract migration; **deferred until after stable `v0.4.0` per issue `#1024` acceptance and current post-stable release gates** | None |
 | L2 | `#1259` | `docs/1259-ondemand-release-evidence` / `/tmp/opencode/chv-1259-evidence` | Release-build `OnDemand` vs `Copy` restore qualification evidence and issue closeout | None |
 | L3 | `#1253` | `feat/1253-direct-kernel` / `/tmp/opencode/chv-1253` | ADR-022 `direct_kernel` boot mode end to end: durable contract, artifact set resolution, runtime payload, authority/API/CLI, restore/migration checks, tests and qualification evidence | Only if proven unavoidable: next free CP `0112`, Core `0020` |
 
@@ -22,9 +22,12 @@ migration-scoped; it is not part of this wave.
 
 - Every branch starts from current `origin/main` (`a6a260a2` or newer rebase);
   no stacking.
-- One owner per shared file. Only L1 edits `Cargo.lock`. No lane edits
-  `CHANGELOG.md`, `ui/package-lock.json`, historical migration files, or pinned
-  historical migration hashes.
+- One owner per shared file. Only a future `#1024` post-stable lane may edit
+  `Cargo.lock`. No lane edits `ui/package-lock.json`, historical migration
+  files, or pinned historical migration hashes. `CHANGELOG.md` is not edited by
+  implementation lanes; the coordinator records consolidated user-facing
+  entries in a post-merge documentation PR, and PR bodies name the exact
+  required entries (including breaking YAML/boot-contract changes).
 - New migrations are allowed only where this plan assigns a slot (L3, if
   proven unavoidable); they must be additive and pinned correctly. If CP/Core
   schema change is not strictly required, prefer no migration.
@@ -46,42 +49,16 @@ migration-scoped; it is not part of this wave.
   live evidence actually prove. If an acceptance criterion is not met, state it
   explicitly and keep the issue open rather than overclaiming.
 
-## L1 — `#1024` deliberate serde-saphyr 3.x migration
+## L1 — `#1024` deliberate serde-saphyr 3.x migration (deferred, not merged in this wave)
 
-### Decision
-Migrate the workspace to `serde-saphyr` 3.x deliberately, preserving the
-documented YAML contract except where 3.x changes are explicitly decided and
-documented. Recommended numeric contract: reject integers above `u64::MAX`
-with a clear single-line parse error (rather than reintroducing float
-resolution via a pre-pass); update the contract and pinned tests accordingly.
-
-### Required scope
-1. Upgrade `serde-saphyr` to 3.x in the three workspace consumers
-   (`chv-architecture-validate`, `chv-agent-runtime-ch`, `chvctl`) and refresh
-   `granit-parser`/`Cargo.lock` transitively.
-2. Adapt `crates/chv-architecture-validate/src/parse.rs` option set for 3.x
-   renamed/inverted options while preserving strict booleans, literal merge
-   keys, non-finite pass-through, single-line errors, alias/node budget, and
-   duplicate-key rejection.
-3. Audit fixtures, examples, UI-generated YAML, cloud-init metadata, and CLI
-   YAML for quoted numerics, local tags vs built-in tags, and unit struct/null
-   behavior; add regression tests for each kept behavior.
-4. Update `docs/specs/architecture-designer/contracts/yaml-contract.md` and the
-   pinned numeric resolution test.
-5. Verify architecture-designer save/load round-trip, schema validation, BFF
-   parse-error rendering, and `chvctl` YAML output/parse behavior.
-6. Remove the Dependabot 3.x ignore rule in `.github/dependabot.yml`.
-
-### Tests / evidence
-- `cargo test -p chv-architecture-validate`
-- `cargo test -p chvctl`
-- `cargo test -p chv-agent-runtime-ch` (cloud-init/metadata tests)
-- BFF/UI architecture-designer parse-error coverage
-- workspace clippy, nextest, doctests, fmt, docs checks
-
-### Risks / non-claims
-- No production or qualification claim; dependency/contract lane only.
-- Rollback: revert lockfile, parser options, contract doc, and tests together.
+Issue `#1024` acceptance explicitly says "Land as its own PR after `v0.4.0`".
+Current release status has stable `v0.4.0` untagged and the Stage C window open,
+and prior phase plans classify this dependency migration as post-stable. Do not
+open or merge an implementation PR for `#1024` in this wave. It remains queued
+as a separate post-stable contract/lockfile lane; if a maintainer records an
+explicit exception superseding the gate, use the bounded scope from the Wave 2
+plan (three workspace consumers, parser options/tests, YAML contract, fixture
+audit, Dependabot ignore removal, coordinated `Cargo.lock` ownership).
 
 ## L2 — `#1259` release-build OnDemand restore evidence
 
@@ -93,9 +70,12 @@ faster than `Copy`, without changing product behavior.
 ### Required scope
 1. Reuse the existing preserved 4 GiB qualification artifacts under
    `/tmp/opencode/qual-1259` and pinned Cloud Hypervisor v53.0.
-2. Run fresh `Copy` and `OnDemand` restore legs using a release build,
-   measuring restore-to-`Paused`, resume-to-`Running`, CPU-tick advancement,
-   and durable pin/staging lifecycle/cleanup.
+2. Run fresh `Copy` and `OnDemand` restore legs using a release build and
+   define the compared metric precisely: **fresh restore-to-`Running` total**
+   (restore-to-`Paused` + resume) and **time to first observed vCPU execution**,
+   in addition to reporting restore-to-`Paused`, resume-to-`Running`, CPU-tick
+   advancement, and durable pin/staging lifecycle/cleanup separately. Do not
+   describe a `1 ms` resume call alone as the speedup.
 3. Update `docs/evidence/snapshot-restore-options-1259.md` with exact build
    profile, commands, artifact hashes, observed numbers, and explicit
    non-claims.
@@ -111,6 +91,9 @@ faster than `Copy`, without changing product behavior.
 ### Risks / non-claims
 - No product code change, no full BFF/CP stack, no shared/remote storage,
   cross-host restore, migration, or NIC claim unless actually exercised.
+- Lazy-fault/first-access guest performance and steady-state throughput or
+  latency are not claimed unless explicitly measured; state that the evidence
+  measures restore/resume setup and first vCPU execution only.
 
 ## L3 — `#1253` ADR-022 direct_kernel implementation
 
@@ -118,9 +101,11 @@ faster than `Copy`, without changing product behavior.
 Implement ADR-022 / `chv-vm-boot-contract-v1` as designed, without redesigning
 the boot model: explicit `firmware` and `direct_kernel` modes, digest-pinned
 boot artifact sets, runtime-only resolved paths, and no silent firmware
-fallback. Confirm the ADR/contract are authoritative for this implementation
-(update proposed status to accepted as part of the contract alignment where
-appropriate).
+fallback. Keep ADR-022 and the contract at `Proposed` status during this wave;
+record support state as `CODE-SUPPORTED, UNQUALIFIED` only after implementation
+and do not claim `QUALIFIED — KVM-VERIFIED` or flip the ADR to accepted/qualified
+unless the full ADR-022 qualification gates pass. Firmware remains the default
+while the ADR is Proposed.
 
 ### Required scope
 1. **Durable contract and compatibility**
@@ -151,19 +136,30 @@ appropriate).
    - Carry boot mode and direct-kernel fields through Core/CP authority and BFF
      validation/authorization/audit without adding a raw VmConfig passthrough.
    - Add create surface/CLI: `chvctl vm create ... --boot-mode
-     firmware|direct-kernel` plus validated cmdline/artifact selection.
+     firmware|direct-kernel` plus validated cmdline and selection by **durable
+     image/boot-artifact-set identity only**. Do not expose kernel/initramfs/
+     firmware host paths or an operator path-injection escape hatch in normal
+     CLI/API arguments.
    - UI exposure is optional under advanced settings; do not force a UI change
      if it blocks the bounded lane.
 
-4. **Tests and qualification**
+4. **Observability, tests, and qualification**
+   - Record bounded-cardinality `boot_mode` metadata/label (never digest, VM ID,
+     image ID, or path labels) and separate lifecycle timings: create acceptance
+     to VMM-created, start request to first console output, boot start to Linux
+     kernel banner, and kernel banner to userspace-ready marker where measured.
    - Exact payload JSON tests for firmware, kernel-only legacy compatibility,
      kernel+initramfs, and validation refusals.
    - Digest mismatch/missing artifact typed refusal before VMM mutation;
      migration/restore mismatch refusal; no firmware fallback.
    - Real KVM qualification with an unpatched Ubuntu cloud image, its own
-     kernel + initramfs, and `root=` cmdline on pinned CH v53.0: create, start,
-     reboot, graceful stop, restart, delete, agent restart/re-adoption or
-     respawn, and failure cases. Record evidence under `docs/evidence/`.
+     kernel + initramfs, and `root=` cmdline on pinned CH v53.0: cloud-init
+     networking/user-data apply, create, start, reboot, graceful stop, restart,
+     delete, agent restart/re-adoption or respawn, recovery from persisted VM
+     state, guest-execution/kernel-banner liveness proof, firmware-boot
+     lifecycle compatibility proof, boot-stage latency measurements for both
+     boot modes on the same host/image family, and failure cases. Record
+     evidence under `docs/evidence/`.
    - If image-import registration of kernel/initramfs sets is too large for
      this bounded lane, record an explicit follow-up issue/plan and state the
      non-claim; do not silently omit the operator path.
@@ -180,7 +176,12 @@ appropriate).
 - High-risk disclosure for boot artifact trust, digest verification, and
   migration/restore boot identity.
 - Firmware boot remains the default and must stay unchanged; direct-kernel
-  boot remains explicit opt-in until its own qualification passes.
+  boot remains explicit opt-in and `CODE-SUPPORTED, UNQUALIFIED` until its own
+  full ADR-022 qualification passes.
+- v1 direct-kernel is Linux-only (no Windows); it does not provide Secure Boot
+  or artifact signatures, does not automatically track in-VM kernel package
+  updates, does not authorize arbitrary host paths or an operator escape hatch,
+  and makes no boot-time SLO or default-mode-change claim.
 - This is the largest lane; if implementation evidence requires splitting,
   split at clean contract boundaries rather than weakening validation or
   claiming partial qualification.
