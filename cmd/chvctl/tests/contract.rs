@@ -11096,6 +11096,9 @@ async fn vm_balloon_command_row() {
     h.seed_node().await;
     h.seed_vm("vm-balloon").await;
     h.seed_vm_desired_state("vm-balloon").await;
+    // #1254: balloon target updates require explicit desired+observed Running.
+    h.seed_vm_observed_state("vm-balloon", "Running", Some("healthy"), Some("Running"))
+        .await;
     sqlx::query(
         "UPDATE vm_desired_state SET balloon_enabled = 1, balloon_size_bytes = 0, \
          balloon_deflate_on_oom = 1, balloon_free_page_reporting = 1 \
@@ -11265,6 +11268,9 @@ async fn vm_resize_balloon_size_row() {
     h.seed_node().await;
     h.seed_vm("vm-1").await;
     h.seed_vm_desired_state("vm-1").await;
+    // #1254: balloon target updates require explicit desired+observed Running.
+    h.seed_vm_observed_state("vm-1", "Running", Some("healthy"), Some("Running"))
+        .await;
     sqlx::query(
         "UPDATE vm_desired_state SET balloon_enabled = 1, balloon_size_bytes = 0, \
          balloon_deflate_on_oom = 1, balloon_free_page_reporting = 1 \

@@ -24,9 +24,10 @@ pub struct VmInfo {
     #[serde(default)]
     pub memory_hotplug_size: u64,
     /// Truthful live memory size in bytes from `vm.info`'s top-level
-    /// `memory_actual_size` (#1254). `0` when the VMM does not report it.
+    /// `memory_actual_size` (#1254). `None` (serialized as JSON `null`) when
+    /// the VMM does not report it; never fabricated as zero.
     #[serde(default)]
-    pub memory_actual_size: u64,
+    pub memory_actual_size: Option<u64>,
     /// Live `config.platform` object reported by `vm.info`, when the VMM
     /// advertises one. `None` when absent or null.
     #[serde(default)]

@@ -4118,9 +4118,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // when it changed (including clearing it to Unknown on failure),
             // so migration acceptance and post-restart adoption see real
             // state.
+            let mut memory_actual_bytes = None;
             let observed_power_state = if !core_authority_vms.contains(&vm.vm_id) {
-                match process_adapter.observed_vm_state(&vm.vm_id).await {
-                    Some(ch_state) => {
+                match process_adapter
+                    .observed_vm_state_and_memory(&vm.vm_id)
+                    .await
+                {
+                    Some((ch_state, memory_actual)) => {
+                        memory_actual_bytes = memory_actual;
                         let (wire, observed) = observed_power_state_from_ch_state(&ch_state);
                         if core_owner.is_some()
                             && core_observed_states.get(&vm.vm_id).copied() != Some(observed)
@@ -4235,6 +4240,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 net_bytes_rx: 0,
                 net_bytes_tx: 0,
                 observed_power_state,
+                // #1254: same-probe live `vm.info.memory_actual_size`; None
+                // when the runtime did not report it (never fabricated).
+                memory_actual_bytes,
             };
 
             if vm.runtime_status == "Running" {

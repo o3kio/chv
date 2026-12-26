@@ -832,24 +832,22 @@ impl DesiredStateRepository {
             })?;
         }
         if let Some(balloon) = input.balloon {
-            match input.memory_bytes {
-                Some(memory_bytes) if memory_bytes > 0 => balloon
-                    .validate_for_memory(memory_bytes as u64)
-                    .map_err(|reason| StoreError::InvalidConfiguration {
-                        reason: format!("invalid balloon: {reason}"),
-                    })?,
-                Some(_) => {
-                    return Err(StoreError::InvalidConfiguration {
-                        reason: "invalid balloon: balloon requires positive VM memory_bytes"
-                            .to_string(),
-                    });
-                }
-                None => balloon
-                    .validate()
-                    .map_err(|reason| StoreError::InvalidConfiguration {
-                        reason: format!("invalid balloon: {reason}"),
-                    })?,
-            }
+            // #1254 review: the upsert writes `memory_bytes` verbatim, so a
+            // balloon configuration without positive memory_bytes in the same
+            // input has no valid effective memory to validate against. Refuse
+            // before any transaction/write rather than persisting an unchecked
+            // or incoherent device tuple.
+            let Some(memory_bytes) = input.memory_bytes.filter(|memory| *memory > 0) else {
+                return Err(StoreError::InvalidConfiguration {
+                    reason: "invalid balloon: balloon requires positive VM memory_bytes"
+                        .to_string(),
+                });
+            };
+            balloon
+                .validate_for_memory(memory_bytes as u64)
+                .map_err(|reason| StoreError::InvalidConfiguration {
+                    reason: format!("invalid balloon: {reason}"),
+                })?;
         }
         let mut tx = self.pool.begin().await?;
         let generation = generation_to_i64(input.desired_generation)?;
@@ -1148,15 +1146,6 @@ impl DesiredStateRepository {
             .fetch_optional(&mut *conn)
             .await?;
             return match row {
-                Some((Some(1), current_generation))
-                    if current_generation <= generation =>
-                {
-                    Err(StoreError::StaleGeneration {
-                        entity: "vm",
-                        id: input.vm_id.to_string(),
-                        incoming: generation,
-                    })
-                }
                 Some((Some(1), _)) => Err(StoreError::StaleGeneration {
                     entity: "vm",
                     id: input.vm_id.to_string(),

@@ -131,6 +131,7 @@ pub async fn get_metrics(
             m.cpu_percent,
             m.memory_bytes_used,
             m.memory_bytes_total,
+            m.memory_actual_bytes,
             m.disk_bytes_read,
             m.disk_bytes_written,
             m.net_bytes_rx,
@@ -178,6 +179,12 @@ pub async fn get_metrics(
             "cpu_percent": row.try_get::<f64, _>("cpu_percent").unwrap_or(0.0),
             "memory_bytes_used": row.try_get::<i64, _>("memory_bytes_used").unwrap_or(0),
             "memory_bytes_total": row.try_get::<i64, _>("memory_bytes_total").unwrap_or(0),
+            // #1254: live actual memory when reported; absent stays null.
+            "memory_actual_bytes": row
+                .try_get::<Option<i64>, _>("memory_actual_bytes")
+                .ok()
+                .flatten()
+                .map_or(Value::Null, |bytes| json!(bytes)),
             "disk_bytes_read": row.try_get::<i64, _>("disk_bytes_read").unwrap_or(0),
             "disk_bytes_written": row.try_get::<i64, _>("disk_bytes_written").unwrap_or(0),
             "net_bytes_rx": row.try_get::<i64, _>("net_bytes_rx").unwrap_or(0),

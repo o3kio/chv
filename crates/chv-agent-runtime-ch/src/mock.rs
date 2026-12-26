@@ -2839,7 +2839,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             })
             .filter(|platform| !platform.is_null());
         Ok(VmInfo {
-            memory_actual_size: 0,
+            memory_actual_size: None,
             state,
             cpus: config.cpus,
             memory_bytes: config.memory_bytes,

@@ -55,7 +55,8 @@ INSERT INTO vm_observed_state (
     last_error,
     observed_at,
     updated_at,
-    observed_power_state
+    observed_power_state,
+    memory_actual_bytes
 )
 SELECT
     $1,
@@ -69,7 +70,8 @@ SELECT
     $9,
     strftime('%Y-%m-%dT%H:%M:%SZ', $10 / 1000.0, 'unixepoch'),
     strftime('%Y-%m-%dT%H:%M:%SZ', $10 / 1000.0, 'unixepoch'),
-    $11
+    $11,
+    $12
 WHERE NOT EXISTS (
     -- #855: a succeeded `DeleteVm` is an internal tombstone whose observed
     -- row was stamped `Deleted` when the delete completed. Agent telemetry
@@ -99,7 +101,10 @@ ON CONFLICT (vm_id) DO UPDATE SET
     -- #1249 review: an unavailable/unknown adapter probe arrives as NULL
     -- (or empty/unknown, normalized to NULL by telemetry) and must clear the
     -- explicit observation so a stale Running can never authorize NMI.
-    observed_power_state = EXCLUDED.observed_power_state
+    observed_power_state = EXCLUDED.observed_power_state,
+    -- #1254: absent live actual-memory reports clear the stale observation
+    -- (readback null when absent), matching observed_power_state semantics.
+    memory_actual_bytes = EXCLUDED.memory_actual_bytes
 WHERE EXISTS (
     -- #855: never overwrite the `Deleted` stamp on a succeeded-delete
     -- tombstone, even for a report whose generation is newer.
@@ -214,6 +219,7 @@ INSERT INTO vm_metrics (
     cpu_percent,
     memory_bytes_used,
     memory_bytes_total,
+    memory_actual_bytes,
     disk_bytes_read,
     disk_bytes_written,
     net_bytes_rx,
@@ -228,7 +234,8 @@ VALUES (
     $6,
     $7,
     $8,
-    $9
+    $9,
+    $10
 )
 "#;
 
@@ -1660,6 +1667,7 @@ impl ObservedStateRepository {
             .bind(&input.last_error)
             .bind(input.observed_unix_ms)
             .bind(&input.observed_power_state)
+            .bind(input.memory_actual_bytes)
             .execute(&self.pool)
             .await;
 
@@ -2447,6 +2455,7 @@ impl ObservedStateRepository {
             .bind(input.cpu_percent)
             .bind(input.memory_bytes_used)
             .bind(input.memory_bytes_total)
+            .bind(input.memory_actual_bytes)
             .bind(input.disk_bytes_read)
             .bind(input.disk_bytes_written)
             .bind(input.net_bytes_rx)
@@ -2557,6 +2566,10 @@ pub struct VmObservedStateInput {
     /// means no explicit observation was available; it is never derived from
     /// `runtime_status`/desired projection.
     pub observed_power_state: Option<String>,
+    /// Truthful live actual guest memory in bytes when reported by the runtime
+    /// (`vm.info` top-level `memory_actual_size`). `None` means absent and
+    /// clears any stale observation; never derived from configured memory.
+    pub memory_actual_bytes: Option<i64>,
     pub node_id: Option<NodeId>,
     pub cloud_hypervisor_pid: Option<i32>,
     pub api_socket_path: Option<String>,
@@ -2623,6 +2636,7 @@ pub struct VmMetricsInput {
     pub cpu_percent: f64,
     pub memory_bytes_used: i64,
     pub memory_bytes_total: i64,
+    pub memory_actual_bytes: Option<i64>,
     pub disk_bytes_read: i64,
     pub disk_bytes_written: i64,
     pub net_bytes_rx: i64,

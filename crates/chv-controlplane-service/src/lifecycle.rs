@@ -40,13 +40,15 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Raw persisted balloon desired-state row:
-/// `(memory_bytes, enabled, size_bytes, deflate_on_oom, free_page_reporting)`.
+/// `(memory_bytes, enabled, size_bytes, deflate_on_oom, free_page_reporting, desired_power_state, observed_power_state)`.
 type BalloonDesiredStateRow = (
     Option<i64>,
     Option<i64>,
     Option<i64>,
     Option<i64>,
     Option<i64>,
+    Option<String>,
+    Option<String>,
 );
 
 /// Row 4: structural validator for a Core-managed VM snapshot restore path.
@@ -1201,6 +1203,85 @@ impl InjectNmiVmRefusal {
             message: self.message(vm_id),
         }
     }
+}
+
+/// #1254: why durable VM state evidence refused a virtio-balloon target
+/// mutation. Balloon target convergence is a live-only operation and requires
+/// explicit desired and observed `Running`; missing, unknown, stopped,
+/// paused, or transitioning VMs fail closed before journaling or persisting
+/// the target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BalloonTargetVmRefusal {
+    Unobserved,
+    NotRunning {
+        desired_power_state: Option<String>,
+        observed_power_state: Option<String>,
+    },
+}
+
+impl BalloonTargetVmRefusal {
+    pub(crate) fn status(&self) -> u16 {
+        409
+    }
+
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::Unobserved => "BALLOON_TARGET_VM_STATE_UNOBSERVED",
+            Self::NotRunning { .. } => "BALLOON_TARGET_VM_NOT_RUNNING",
+        }
+    }
+
+    pub(crate) fn message(&self, vm_id: &str) -> String {
+        match self {
+            Self::Unobserved => format!(
+                "vm {vm_id} is unobserved; balloon target updates require explicit desired and \
+                 observed power state Running"
+            ),
+            Self::NotRunning {
+                desired_power_state,
+                observed_power_state,
+            } => format!(
+                "vm {vm_id} must be Running in both desired and observed state for balloon target \
+                 updates (desired_power_state={desired_power_state:?}, \
+                 observed_power_state={observed_power_state:?})"
+            ),
+        }
+    }
+
+    pub(crate) fn into_error(self, vm_id: &str) -> ControlPlaneServiceError {
+        ControlPlaneServiceError::ClusterApi {
+            status: self.status(),
+            code: self.code().to_string(),
+            message: self.message(vm_id),
+        }
+    }
+}
+
+pub(crate) fn check_balloon_target_vm_state(
+    desired_power_state: Option<&str>,
+    observed_power_state: Option<&str>,
+) -> Result<(), BalloonTargetVmRefusal> {
+    let normalize = |value: Option<&str>| {
+        value
+            .map(|state| state.trim().to_ascii_lowercase())
+            .filter(|state| !state.is_empty())
+    };
+    let desired = normalize(desired_power_state);
+    let observed = normalize(observed_power_state);
+    if desired.is_none()
+        || observed.is_none()
+        || desired.as_deref() == Some("unknown")
+        || observed.as_deref() == Some("unknown")
+    {
+        return Err(BalloonTargetVmRefusal::Unobserved);
+    }
+    if desired.as_deref() != Some("running") || observed.as_deref() != Some("running") {
+        return Err(BalloonTargetVmRefusal::NotRunning {
+            desired_power_state: desired_power_state.map(str::to_string),
+            observed_power_state: observed_power_state.map(str::to_string),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn check_inject_nmi_vm_state(
@@ -9571,9 +9652,12 @@ impl LifecycleService for LifecycleServiceImplementation {
                 ));
             }
             let row: Option<BalloonDesiredStateRow> = sqlx::query_as(
-                "SELECT memory_bytes, balloon_enabled, balloon_size_bytes, \
-                        balloon_deflate_on_oom, balloon_free_page_reporting \
-                 FROM vm_desired_state WHERE vm_id = ?",
+                "SELECT vds.memory_bytes, vds.balloon_enabled, vds.balloon_size_bytes, \
+                        vds.balloon_deflate_on_oom, vds.balloon_free_page_reporting, \
+                        vds.desired_power_state, vos.observed_power_state \
+                 FROM vm_desired_state vds \
+                 LEFT JOIN vm_observed_state vos ON vos.vm_id = vds.vm_id \
+                 WHERE vds.vm_id = ?",
             )
             .bind(vm_id.as_str())
             .fetch_optional(self.operation_repo.pool())
@@ -9589,6 +9673,8 @@ impl LifecycleService for LifecycleServiceImplementation {
                 balloon_size_bytes,
                 balloon_deflate_on_oom,
                 balloon_free_page_reporting,
+                desired_power_state,
+                observed_power_state,
             )) = row
             else {
                 return Err(ControlPlaneServiceError::NotFound(format!(
@@ -9639,8 +9725,15 @@ impl LifecycleService for LifecycleServiceImplementation {
                 .map_err(|reason| {
                     ControlPlaneServiceError::InvalidArgument(format!("invalid balloon: {reason}"))
                 })?;
-            // Balloon target updates are live-only; they do not require the
-            // VM to be stopped. Compute resize keeps the stopped gate below.
+            // Balloon target updates are live-only; they require explicit
+            // Running evidence and do not require the VM to be stopped.
+            // Refuse before journaling/persisting the target. Compute resize
+            // keeps the stopped gate below.
+            check_balloon_target_vm_state(
+                desired_power_state.as_deref(),
+                observed_power_state.as_deref(),
+            )
+            .map_err(|refusal| refusal.into_error(vm_id.as_str()))?;
         } else {
             self.ensure_vm_stopped_for_compute_resize(&vm_id).await?;
         }

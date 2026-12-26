@@ -244,6 +244,7 @@ async fn test_telemetry_no_fabrication() {
         runtime_status: "running".into(),
         health_status: None,
         observed_power_state: None,
+        memory_actual_bytes: None,
         node_id: None,
         cloud_hypervisor_pid: None,
         api_socket_path: None,
@@ -1619,6 +1620,7 @@ async fn test_telemetry_missing_parent_node() {
         runtime_status: "running".into(),
         health_status: None,
         observed_power_state: None,
+        memory_actual_bytes: None,
         node_id: Some(node_id.clone()), // NON-EXISTENT
         cloud_hypervisor_pid: None,
         api_socket_path: None,
@@ -1665,6 +1667,7 @@ async fn missing_vm_row_is_reported_as_vm_not_found() {
         runtime_status: "running".into(),
         health_status: None,
         observed_power_state: None,
+        memory_actual_bytes: None,
         node_id: Some(node_id.clone()), // PRESENT node, MISSING vm
         cloud_hypervisor_pid: None,
         api_socket_path: None,
@@ -1980,6 +1983,7 @@ async fn test_upsert_vm_rejects_stale_lower_generation() {
         runtime_status: "Stopped".into(),
         health_status: None,
         observed_power_state: None,
+        memory_actual_bytes: None,
         node_id: None,
         cloud_hypervisor_pid: None,
         api_socket_path: None,
@@ -2029,6 +2033,7 @@ async fn test_upsert_vm_equal_generation_still_refreshes_status() {
         runtime_status: "Running".into(),
         health_status: Some("unknown".into()),
         observed_power_state: None,
+        memory_actual_bytes: None,
         node_id: None,
         cloud_hypervisor_pid: None,
         api_socket_path: None,
@@ -2070,6 +2075,7 @@ async fn test_upsert_vm_observed_power_state_roundtrips_and_clears_absent_observ
         runtime_status: runtime.into(),
         health_status: Some("Unknown".into()),
         observed_power_state: observed.map(str::to_string),
+        memory_actual_bytes: None,
         node_id: None,
         cloud_hypervisor_pid: None,
         api_socket_path: None,
@@ -24296,6 +24302,72 @@ async fn test_migration_0110_backfills_existing_vm_platform_uuids_once() {
         after, rows,
         "a repeat migration run must not regenerate UUIDs"
     );
+}
+
+#[tokio::test]
+async fn test_vm_balloon_upsert_refuses_missing_or_nonpositive_memory() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    let mut input = VmDesiredStateInput {
+        vm_id: ResourceId::new("vm-balloon-no-memory").unwrap(),
+        node_id: None,
+        display_name: "vm-balloon-no-memory".into(),
+        tenant_id: None,
+        placement_policy: None,
+        desired_generation: Generation::new(1),
+        desired_status: Some("Running".into()),
+        requested_by: Some("tester".into()),
+        updated_by: Some("tester".into()),
+        target_node_id: None,
+        cpu_count: Some(2),
+        memory_bytes: None,
+        image_ref: Some("img".into()),
+        boot_mode: None,
+        desired_power_state: Some("Running".into()),
+        vsock_enabled: None,
+        balloon: Some(chv_common::balloon::BalloonConfig {
+            enabled: true,
+            size_bytes: 512,
+            deflate_on_oom: false,
+            free_page_reporting: true,
+        }),
+        platform_uuid: None,
+        requested_unix_ms: 1_000,
+        boot: None,
+    };
+    assert!(matches!(
+        repo.upsert_vm(&input, None).await,
+        Err(StoreError::InvalidConfiguration { .. })
+    ));
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vm_desired_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "refused balloon upsert must write nothing");
+
+    input.memory_bytes = Some(0);
+    assert!(matches!(
+        repo.upsert_vm(&input, None).await,
+        Err(StoreError::InvalidConfiguration { .. })
+    ));
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vm_desired_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "nonpositive memory refusal must write nothing");
+
+    // With positive memory in the same input the tuple is validated and written.
+    input.memory_bytes = Some(4096);
+    repo.upsert_vm(&input, None).await.unwrap();
+    let stored: (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT memory_bytes, balloon_size_bytes FROM vm_desired_state WHERE vm_id = ?",
+    )
+    .bind("vm-balloon-no-memory")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, (Some(4096), Some(512)));
 }
 
 #[tokio::test]

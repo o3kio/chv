@@ -339,6 +339,16 @@ async fn seed_vm(
     .execute(&state.pool)
     .await
     .expect("seed vm desired state");
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, health_status, node_id, \
+          observed_power_state) \
+         VALUES (?, 1, 'Running', 'healthy', 'n-1', 'Running')",
+    )
+    .bind(vm_id)
+    .execute(&state.pool)
+    .await
+    .expect("seed vm observed state");
 }
 
 async fn post(
@@ -614,6 +624,105 @@ async fn vm_readback_projects_balloon_truthfully_and_null_when_absent() {
 }
 
 #[tokio::test]
+async fn readback_and_metrics_project_live_actual_memory_reported_and_absent() {
+    let test = build_state().await;
+    let state = &test.state;
+    seed_node(state).await;
+    seed_vm(state, "vm-reported", 4096, Some((512, 1, 1))).await;
+    seed_vm(state, "vm-absent", 4096, Some((0, 1, 1))).await;
+    sqlx::query(
+        "UPDATE vm_observed_state SET memory_actual_bytes = 3072 WHERE vm_id = 'vm-reported'",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed live actual memory");
+    sqlx::query(
+        "INSERT INTO vm_metrics \
+         (vm_id, collected_at, cpu_percent, memory_bytes_used, memory_bytes_total, \
+          memory_actual_bytes) VALUES \
+         ('vm-reported', '2026-01-01T00:00:00Z', 10.0, 2048, 4096, 3072), \
+         ('vm-absent', '2026-01-01T00:00:00Z', 5.0, 1024, 4096, NULL)",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed metrics");
+
+    let admin = token(state, "u-admin", "admin");
+    let (status, detail) = post(
+        state,
+        "/v1/vms/get",
+        Some(&admin),
+        serde_json::json!({ "vm_id": "vm-reported" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let summary = &detail["summary"];
+    assert_eq!(summary["configured_memory_bytes"], 4096);
+    assert_eq!(summary["memory_actual_bytes"], 3072);
+    assert_eq!(summary["balloon"]["target_size_bytes"], 512);
+    assert_eq!(summary["balloon"]["actual_memory_bytes"], 3072);
+
+    let (status, listed) = post(state, "/v1/vms", Some(&admin), serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let reported = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["vm_id"] == "vm-reported")
+        .expect("reported VM listed");
+    assert_eq!(reported["memory_actual_bytes"], 3072);
+    assert_eq!(reported["balloon"]["actual_memory_bytes"], 3072);
+    let absent = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["vm_id"] == "vm-absent")
+        .expect("absent VM listed");
+    assert_eq!(absent["memory_actual_bytes"], serde_json::Value::Null);
+    assert_eq!(
+        absent["balloon"]["actual_memory_bytes"],
+        serde_json::Value::Null,
+        "absent actual memory is truthful null, never 0"
+    );
+
+    // Mutation readback keeps target and live actual separate.
+    let (status, body) = post(
+        state,
+        "/v1/vms/mutate",
+        Some(&admin),
+        serde_json::json!({
+            "vm_id": "vm-reported",
+            "action": "balloon",
+            "balloon_size_bytes": 1024
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["memory_actual_bytes"], 3072);
+    assert_eq!(body["balloon"]["target_size_bytes"], 1024);
+    assert_eq!(body["balloon"]["actual_memory_bytes"], 3072);
+
+    let operator = token(state, "u-operator", "operator");
+    let (status, metrics) =
+        post(state, "/v1/metrics", Some(&operator), serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{metrics}");
+    let top = metrics["top_consumers"].as_array().expect("top_consumers");
+    let reported_metric = top
+        .iter()
+        .find(|row| row["vm_id"] == "vm-reported")
+        .expect("reported metric row");
+    assert_eq!(reported_metric["memory_actual_bytes"], 3072);
+    let absent_metric = top
+        .iter()
+        .find(|row| row["vm_id"] == "vm-absent")
+        .expect("absent metric row");
+    assert_eq!(
+        absent_metric["memory_actual_bytes"],
+        serde_json::Value::Null
+    );
+}
+
+#[tokio::test]
 async fn routed_balloon_mutation_is_admin_only_audited_and_rejects_non_admin() {
     for (sub, role) in [("u-operator", "operator"), ("u-viewer", "viewer")] {
         let test = build_state().await;
@@ -733,6 +842,95 @@ async fn routed_balloon_mutation_validates_refuses_and_journals_nothing() {
     .await
     .unwrap();
     assert_eq!(staged, 0, "refused requests must not bump generation");
+}
+
+#[tokio::test]
+async fn routed_balloon_mutation_refuses_non_running_power_states() {
+    let test = build_state().await;
+    let state = &test.state;
+    seed_node(state).await;
+    seed_vm(state, "vm-a", 4096, Some((0, 1, 1))).await;
+    let admin = token(state, "u-admin", "admin");
+
+    for (label, desired, observed, expected_code) in [
+        (
+            "stopped",
+            "Stopped",
+            Some("Stopped"),
+            "BALLOON_TARGET_VM_NOT_RUNNING",
+        ),
+        (
+            "paused",
+            "Running",
+            Some("Paused"),
+            "BALLOON_TARGET_VM_NOT_RUNNING",
+        ),
+        (
+            "unknown",
+            "Running",
+            Some("Unknown"),
+            "BALLOON_TARGET_VM_STATE_UNOBSERVED",
+        ),
+        (
+            "desired-unknown",
+            "Unknown",
+            Some("Running"),
+            "BALLOON_TARGET_VM_STATE_UNOBSERVED",
+        ),
+        (
+            "missing-observed",
+            "Running",
+            None,
+            "BALLOON_TARGET_VM_STATE_UNOBSERVED",
+        ),
+    ] {
+        sqlx::query("UPDATE vm_desired_state SET desired_power_state = ? WHERE vm_id = 'vm-a'")
+            .bind(desired)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM vm_observed_state WHERE vm_id = 'vm-a'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        if let Some(observed) = observed {
+            sqlx::query(
+                "INSERT INTO vm_observed_state \
+                 (vm_id, observed_generation, runtime_status, health_status, node_id, \
+                  observed_power_state) \
+                 VALUES ('vm-a', 1, 'Running', 'healthy', 'n-1', ?)",
+            )
+            .bind(observed)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        }
+        let (status, body) = post(
+            state,
+            "/v1/vms/mutate",
+            Some(&admin),
+            serde_json::json!({
+                "vm_id": "vm-a",
+                "action": "balloon",
+                "balloon_size_bytes": 1024
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{label}: {body}");
+        assert_eq!(body["code"], expected_code, "{label}: {body}");
+        let stored: i64 = sqlx::query_scalar(
+            "SELECT balloon_size_bytes FROM vm_desired_state WHERE vm_id = 'vm-a'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, 0, "{label}: target intact");
+    }
+    assert!(
+        test.mutations.calls().is_empty(),
+        "non-running refusals must never reach the mutation adapter: {:?}",
+        test.mutations.calls()
+    );
 }
 
 #[tokio::test]

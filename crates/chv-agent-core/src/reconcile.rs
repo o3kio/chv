@@ -3320,26 +3320,28 @@ async fn reconcile_one_vm(
             .await;
     }
 
-    // #1254: converge a live balloon target change when the configured
-    // device identity already matches. The adapter holds the lifecycle lock,
-    // validates bounds/state, and never restarts the VM.
-    if let (Some(desired), Some(current)) = (spec.balloon, record.balloon) {
-        if current.size_bytes != desired.size_bytes {
-            let op_id = format!("reconcile-vm-balloon-{}", vm_id);
-            if let Err(e) = vm_runtime
-                .update_vm_balloon_target(&vm_id, desired.size_bytes, Some(&op_id))
-                .await
-            {
-                warn!(vm_id = %vm_id, error = %e, "failed to update balloon target");
-                record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed").await;
-                vm_runtime
-                    .record_failure(
-                        vm_id.clone(),
-                        generation.clone(),
-                        e.error_code().to_string(),
-                    )
-                    .await;
-                return result;
+    // #1254: converge a live balloon target change only while the VMM is
+    // Running and the configured device identity already matches. Stopped,
+    // Paused, and Created VMs defer to the next boot/respawn; the adapter
+    // holds the lifecycle lock, validates bounds/state, and never restarts
+    // the VM. A convergence failure is non-destructive and retryable: it must
+    // never mark the VM Failed or route it into destructive recovery.
+    if record.runtime_status == "Running" {
+        if let (Some(desired), Some(current)) = (spec.balloon, record.balloon) {
+            // Device presence/features already matched at the identity gate
+            // above; only the live balloon target size may differ here.
+            if current.size_bytes != desired.size_bytes {
+                let op_id = format!("reconcile-vm-balloon-{}", vm_id);
+                if let Err(e) = vm_runtime
+                    .update_vm_balloon_target(&vm_id, desired.size_bytes, Some(&op_id))
+                    .await
+                {
+                    warn!(
+                        vm_id = %vm_id,
+                        error = %e,
+                        "balloon target convergence failed; will retry without failing the VM"
+                    );
+                }
             }
         }
     }
@@ -5304,6 +5306,239 @@ mod tests {
             assert_eq!(evidence.observed_power_state, "running");
         }
         assert_eq!(start_mock.start_calls.lock().unwrap().as_slice(), ["vm-1"]);
+    }
+
+    fn balloon_reconcile_spec_json(desired_state: &str, size_bytes: u64) -> String {
+        format!(
+            r#"{{"name":"vm-balloon","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[],"nics":[],"balloon":{{"enabled":true,"size_bytes":{size_bytes},"deflate_on_oom":true,"free_page_reporting":false}},"desired_state":"{desired_state}"}}"#
+        )
+    }
+
+    fn balloon_reconcile_cache(desired_state: &str, size_bytes: u64) -> NodeCache {
+        use crate::cache::{DesiredStateFragment, VmPowerStateEvidence};
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = NodeState::TenantReady.as_str().to_string();
+        cache.vm_fragments.insert(
+            "vm-balloon".to_string(),
+            DesiredStateFragment {
+                id: "vm-balloon".to_string(),
+                kind: "vm".to_string(),
+                generation: "1".to_string(),
+                spec_json: balloon_reconcile_spec_json(desired_state, size_bytes).into_bytes(),
+                policy_json: vec![],
+                updated_at: "2024-01-01T00:00:00Z".to_string(),
+                updated_by: "cp".to_string(),
+            },
+        );
+        cache.vm_power_states.insert(
+            "vm-balloon".to_string(),
+            VmPowerStateEvidence {
+                desired_power_state: desired_state.to_ascii_lowercase(),
+                observed_power_state: "unknown".to_string(),
+            },
+        );
+        cache
+    }
+
+    async fn set_balloon_reconcile_target(
+        cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+        desired_state: &str,
+        size_bytes: u64,
+    ) {
+        let mut cache = cache.lock().await;
+        let fragment = cache
+            .vm_fragments
+            .get_mut("vm-balloon")
+            .expect("balloon fragment");
+        fragment.spec_json = balloon_reconcile_spec_json(desired_state, size_bytes).into_bytes();
+        fragment.generation = "2".to_string();
+    }
+
+    /// #1254 review: a Running VM converges its live balloon target and the
+    /// runtime record advances so the next reconcile tick is a no-op.
+    #[tokio::test]
+    async fn reconcile_running_balloon_target_converges() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let cache = Arc::new(tokio::sync::Mutex::new(balloon_reconcile_cache(
+            "Running", 256,
+        )));
+        let mock = Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        let mut rec = Reconciler::new_legacy(
+            cache.clone(),
+            VmRuntime::new(mock.clone()),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+        rec.reconcile_vms().await.unwrap();
+        assert!(
+            mock.balloon_target_updates.lock().unwrap().is_empty(),
+            "create uses the configured target without a live resize"
+        );
+
+        set_balloon_reconcile_target(&cache, "Running", 512).await;
+        rec.reconcile_vms().await.unwrap();
+        assert_eq!(
+            mock.balloon_target_updates.lock().unwrap().as_slice(),
+            [(
+                "vm-balloon".to_string(),
+                512,
+                Some("reconcile-vm-balloon-vm-balloon".to_string())
+            )]
+        );
+        let record = rec
+            .vm_runtime
+            .get("vm-balloon")
+            .await
+            .expect("runtime record");
+        assert_eq!(record.runtime_status, "Running");
+        assert_eq!(
+            record.balloon.expect("balloon").size_bytes,
+            512,
+            "successful convergence updates the runtime target"
+        );
+    }
+
+    /// #1254 review: balloon convergence failure is a retryable, non-destructive
+    /// operation. It must not record a VM failure, flip power evidence to
+    /// failed, or route the VM into Failed-state re-create; the next tick
+    /// retries and converges.
+    #[tokio::test]
+    async fn reconcile_failed_balloon_target_is_retryable_non_destructive() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let cache = Arc::new(tokio::sync::Mutex::new(balloon_reconcile_cache(
+            "Running", 256,
+        )));
+        let mock = Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        let mut rec = Reconciler::new_legacy(
+            cache.clone(),
+            VmRuntime::new(mock.clone()),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+        rec.reconcile_vms().await.unwrap();
+        set_balloon_reconcile_target(&cache, "Running", 512).await;
+        mock.fail_next_balloon_target_with(ChvError::OutcomeUnknown {
+            operation: "vm.resize (balloon)".to_string(),
+            reason: "reply lost after send".to_string(),
+        });
+        rec.reconcile_vms().await.unwrap();
+
+        assert_eq!(mock.balloon_target_updates.lock().unwrap().len(), 1);
+        let record = rec
+            .vm_runtime
+            .get("vm-balloon")
+            .await
+            .expect("runtime record");
+        assert_eq!(record.runtime_status, "Running");
+        assert_eq!(record.health_status, "Healthy");
+        assert!(record.last_error.is_none());
+        assert_eq!(record.consecutive_failures, 0);
+        assert_eq!(
+            record.balloon.expect("balloon").size_bytes,
+            256,
+            "failed convergence leaves the runtime target unchanged for retry"
+        );
+        assert_eq!(rec.vm_runtime.consecutive_failures("vm-balloon").await, 0);
+        {
+            let cache = cache.lock().await;
+            let evidence = cache
+                .vm_power_state_evidence("vm-balloon")
+                .expect("power evidence");
+            assert_eq!(evidence.observed_power_state, "running");
+        }
+        assert_eq!(
+            mock.start_calls.lock().unwrap().as_slice(),
+            ["vm-balloon"],
+            "failure must not trigger re-create/start"
+        );
+
+        // The next tick retries the same convergence and succeeds.
+        rec.reconcile_vms().await.unwrap();
+        assert_eq!(mock.balloon_target_updates.lock().unwrap().len(), 2);
+        let record = rec
+            .vm_runtime
+            .get("vm-balloon")
+            .await
+            .expect("runtime record");
+        assert_eq!(record.balloon.expect("balloon").size_bytes, 512);
+    }
+
+    /// #1254 review: Stopped and Paused VMs defer balloon target convergence
+    /// to the next boot/respawn rather than attempting a live resize.
+    #[tokio::test]
+    async fn reconcile_non_running_balloon_target_defers_without_side_effect() {
+        for runtime_status in ["Stopped", "Paused"] {
+            let dir = tempfile::tempdir().unwrap();
+            let stord_socket = dir.path().join("stord.sock");
+            let nwd_socket = dir.path().join("nwd.sock");
+            start_mock_stord(&stord_socket).await;
+            start_mock_nwd(&nwd_socket).await;
+
+            let cache = Arc::new(tokio::sync::Mutex::new(balloon_reconcile_cache(
+                "Stopped", 512,
+            )));
+            let mock = Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+            mock.seed_vm("vm-balloon", runtime_status);
+            let runtime = VmRuntime::new(mock.clone());
+            runtime
+                .record_adopted_with_balloon(
+                    "vm-balloon",
+                    "1".to_string(),
+                    1,
+                    1024,
+                    runtime_status,
+                    Some(chv_common::balloon::BalloonConfig {
+                        enabled: true,
+                        size_bytes: 256,
+                        deflate_on_oom: true,
+                        free_page_reporting: false,
+                    }),
+                )
+                .await;
+            let mut rec = Reconciler::new_legacy(
+                cache,
+                runtime,
+                stord_socket,
+                nwd_socket,
+                dir.path().to_path_buf(),
+                Arc::new(MigrationTaskRegistry::new()),
+            )
+            .await;
+            rec.reconcile_vms().await.unwrap();
+
+            assert!(
+                mock.balloon_target_updates.lock().unwrap().is_empty(),
+                "{runtime_status} VM must not receive a live balloon resize"
+            );
+            let record = rec
+                .vm_runtime
+                .get("vm-balloon")
+                .await
+                .expect("runtime record");
+            assert_eq!(record.runtime_status, runtime_status);
+            assert_eq!(
+                record.balloon.expect("balloon").size_bytes,
+                256,
+                "deferred target leaves the runtime target pending until boot/respawn"
+            );
+            assert_eq!(rec.vm_runtime.consecutive_failures("vm-balloon").await, 0);
+        }
     }
 
     /// #1249: legacy reconcile stop records desired+observed Stopped evidence,

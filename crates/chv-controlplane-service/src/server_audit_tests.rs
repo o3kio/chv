@@ -6546,10 +6546,11 @@ async fn balloon_resize_persists_target_is_live_and_replay_is_fenced() {
     .execute(&db.pool)
     .await
     .expect("seed balloon desired state");
-    // No stopped gate for balloon-only resize: observed Running must succeed.
+    // Balloon-only resize requires explicit desired+observed Running evidence.
     sqlx::query(
-        "INSERT INTO vm_observed_state (vm_id, observed_generation, runtime_status) \
-         VALUES ('vm-a', 1, 'Running')",
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, observed_power_state) \
+         VALUES ('vm-a', 1, 'Running', 'Running')",
     )
     .execute(&db.pool)
     .await
@@ -6665,4 +6666,113 @@ async fn balloon_resize_persists_target_is_live_and_replay_is_fenced() {
         err,
         ControlPlaneServiceError::FailedPrecondition(_)
     ));
+}
+
+#[tokio::test]
+async fn balloon_resize_refuses_non_running_power_states_before_journaling() {
+    let db = TestDb::new().await;
+    seed_node(&db, "node-a", None).await;
+    seed_vm(&db.pool, "vm-a", "node-a").await;
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+         (vm_id, desired_generation, desired_power_state, target_node_id, cpu_count, \
+          memory_bytes, balloon_enabled, balloon_size_bytes, balloon_deflate_on_oom, \
+          balloon_free_page_reporting) \
+         VALUES ('vm-a', 1, 'Running', 'node-a', 2, 4096, 1, 0, 0, 1)",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("seed balloon desired state");
+    let service = lifecycle_impl(&db);
+
+    for (label, desired, observed, expected_code) in [
+        (
+            "stopped",
+            "Stopped",
+            Some("Stopped"),
+            "BALLOON_TARGET_VM_NOT_RUNNING",
+        ),
+        (
+            "paused",
+            "Running",
+            Some("Paused"),
+            "BALLOON_TARGET_VM_NOT_RUNNING",
+        ),
+        (
+            "unknown",
+            "Running",
+            Some("Unknown"),
+            "BALLOON_TARGET_VM_STATE_UNOBSERVED",
+        ),
+        (
+            "desired-unknown",
+            "Unknown",
+            Some("Running"),
+            "BALLOON_TARGET_VM_STATE_UNOBSERVED",
+        ),
+        (
+            "missing-observed",
+            "Running",
+            None,
+            "BALLOON_TARGET_VM_STATE_UNOBSERVED",
+        ),
+    ] {
+        sqlx::query("UPDATE vm_desired_state SET desired_power_state = ? WHERE vm_id = 'vm-a'")
+            .bind(desired)
+            .execute(&db.pool)
+            .await
+            .expect("set desired power state");
+        sqlx::query("DELETE FROM vm_observed_state WHERE vm_id = 'vm-a'")
+            .execute(&db.pool)
+            .await
+            .expect("clear observed state");
+        if let Some(observed) = observed {
+            sqlx::query(
+                "INSERT INTO vm_observed_state \
+                 (vm_id, observed_generation, runtime_status, observed_power_state) \
+                 VALUES ('vm-a', 1, 'Running', ?)",
+            )
+            .bind(observed)
+            .execute(&db.pool)
+            .await
+            .expect("seed observed power state");
+        }
+        let mut meta = node_transition_meta("node-a", &format!("op-balloon-{label}"));
+        meta.desired_state_version = "auto".into();
+        let error = service
+            .resize_vm(
+                proto::ResizeVmRequest {
+                    meta: Some(meta),
+                    node_id: "node-a".into(),
+                    vm_id: "vm-a".into(),
+                    desired_vcpus: None,
+                    desired_memory_bytes: None,
+                    desired_balloon_bytes: Some(1024),
+                },
+                None,
+            )
+            .await
+            .expect_err("non-running VM must refuse balloon target");
+        match error {
+            ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+                assert_eq!(status, 409, "{label}");
+                assert_eq!(code, expected_code, "{label}");
+            }
+            other => panic!("{label}: expected typed ClusterApi refusal, got {other:?}"),
+        }
+        let op_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE resource_id = 'vm-a'")
+                .fetch_one(&db.pool)
+                .await
+                .expect("count operations");
+        assert_eq!(op_count, 0, "{label}: refusal must journal nothing");
+        let (generation, target): (i64, Option<i64>) = sqlx::query_as(
+            "SELECT desired_generation, balloon_size_bytes \
+             FROM vm_desired_state WHERE vm_id = 'vm-a'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .expect("read desired state");
+        assert_eq!((generation, target), (1, Some(0)), "{label}: target intact");
+    }
 }

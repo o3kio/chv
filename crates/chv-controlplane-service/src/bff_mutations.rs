@@ -13,13 +13,15 @@ use crate::lifecycle::LifecycleService;
 use crate::ControlPlaneServiceError;
 
 /// Raw persisted balloon desired-state row:
-/// `(memory_bytes, enabled, size_bytes, deflate_on_oom, free_page_reporting)`.
+/// `(memory_bytes, enabled, size_bytes, deflate_on_oom, free_page_reporting, desired_power_state, observed_power_state)`.
 type BalloonDesiredStateRow = (
     Option<i64>,
     Option<i64>,
     Option<i64>,
     Option<i64>,
     Option<i64>,
+    Option<String>,
+    Option<String>,
 );
 
 type ValidatedNicAttachmentRequest = (
@@ -2629,15 +2631,27 @@ impl MutationService for ControlPlaneMutationService {
         // Validate durable device presence and target bounds before any
         // operation journal or audit enqueue.
         let row: Option<BalloonDesiredStateRow> = sqlx::query_as(
-            "SELECT memory_bytes, balloon_enabled, balloon_size_bytes, \
-                    balloon_deflate_on_oom, balloon_free_page_reporting \
-             FROM vm_desired_state WHERE vm_id = ?",
+            "SELECT vds.memory_bytes, vds.balloon_enabled, vds.balloon_size_bytes, \
+                    vds.balloon_deflate_on_oom, vds.balloon_free_page_reporting, \
+                    vds.desired_power_state, vos.observed_power_state \
+             FROM vm_desired_state vds \
+             LEFT JOIN vm_observed_state vos ON vos.vm_id = vds.vm_id \
+             WHERE vds.vm_id = ?",
         )
         .bind(&vm_id)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| BffError::Internal(format!("failed to read balloon desired state: {e}")))?;
-        let Some((memory_bytes, enabled, current_size, deflate, reporting)) = row else {
+        let Some((
+            memory_bytes,
+            enabled,
+            current_size,
+            deflate,
+            reporting,
+            desired_power_state,
+            observed_power_state,
+        )) = row
+        else {
             return Err(BffError::NotFound(format!("vm {vm_id} not found")));
         };
         if enabled != Some(1) {
@@ -2677,6 +2691,16 @@ impl MutationService for ControlPlaneMutationService {
         next.size_bytes = balloon_size_bytes;
         next.validate_for_memory(memory_bytes as u64)
             .map_err(|reason| BffError::BadRequest(format!("invalid balloon: {reason}")))?;
+        if let Err(refusal) = crate::lifecycle::check_balloon_target_vm_state(
+            desired_power_state.as_deref(),
+            observed_power_state.as_deref(),
+        ) {
+            return Err(BffError::ClusterApi {
+                status: refusal.status(),
+                code: refusal.code().to_string(),
+                message: refusal.message(&vm_id),
+            });
+        }
 
         let node_id = sqlx::query_scalar::<_, Option<String>>(
             r#"
@@ -10646,5 +10670,105 @@ mod tests {
             "refused requests must not journal operations"
         );
         assert_eq!(ops_before_refusals, ops_after);
+    }
+
+    #[tokio::test]
+    async fn set_vm_balloon_target_refuses_non_running_power_states_before_journaling() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_balloon_vm(&pool, "vm-balloon", Some((0, 0, 1))).await;
+        let service = power_service(&pool);
+
+        for (label, desired, observed, expected_code) in [
+            (
+                "stopped",
+                "Stopped",
+                Some("Stopped"),
+                "BALLOON_TARGET_VM_NOT_RUNNING",
+            ),
+            (
+                "paused",
+                "Running",
+                Some("Paused"),
+                "BALLOON_TARGET_VM_NOT_RUNNING",
+            ),
+            (
+                "unknown",
+                "Running",
+                Some("Unknown"),
+                "BALLOON_TARGET_VM_STATE_UNOBSERVED",
+            ),
+            (
+                "desired-unknown",
+                "Unknown",
+                Some("Running"),
+                "BALLOON_TARGET_VM_STATE_UNOBSERVED",
+            ),
+            (
+                "missing-observed",
+                "Running",
+                None,
+                "BALLOON_TARGET_VM_STATE_UNOBSERVED",
+            ),
+        ] {
+            sqlx::query(
+                "UPDATE vm_desired_state SET desired_power_state = ? WHERE vm_id = 'vm-balloon'",
+            )
+            .bind(desired)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query("DELETE FROM vm_observed_state WHERE vm_id = 'vm-balloon'")
+                .execute(&pool)
+                .await
+                .unwrap();
+            if let Some(observed) = observed {
+                sqlx::query(
+                    "INSERT INTO vm_observed_state \
+                     (vm_id, observed_generation, runtime_status, health_status, node_id, \
+                      observed_power_state) \
+                     VALUES ('vm-balloon', 1, 'Running', 'healthy', 'node-balloon', ?)",
+                )
+                .bind(observed)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            let ticket = power_ticket("vm-balloon");
+            let error = service
+                .set_vm_balloon_target(
+                    "vm-balloon".into(),
+                    1024,
+                    None,
+                    "user-1".into(),
+                    Some(&ticket),
+                )
+                .await
+                .expect_err("non-running VM must refuse balloon target");
+            match error {
+                BffError::ClusterApi { status, code, .. } => {
+                    assert_eq!(status, 409, "{label}");
+                    assert_eq!(code, expected_code, "{label}");
+                }
+                other => panic!("{label}: expected typed ClusterApi refusal, got {other:?}"),
+            }
+            assert!(
+                !ticket.was_committed(),
+                "{label}: refusal must not commit audit"
+            );
+            let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(ops, 0, "{label}: refusal must journal nothing");
+            assert_eq!(outbox_rows(&pool).await, 0, "{label}: no audit outbox row");
+            let (generation, target): (i64, Option<i64>) = sqlx::query_as(
+                "SELECT desired_generation, balloon_size_bytes \
+                 FROM vm_desired_state WHERE vm_id = 'vm-balloon'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!((generation, target), (1, Some(0)), "{label}: target intact");
+        }
     }
 }

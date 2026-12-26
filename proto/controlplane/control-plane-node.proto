@@ -896,6 +896,12 @@ message VmStateReport {
   // Additive: old agents leave it empty and existing health-based
   // qualification remains in effect for their reports.
   string observed_power_state = 15;
+
+  // Optional live actual guest memory in bytes from CH `vm.info`'s top-level
+  // `memory_actual_size` (#1254). Absent means the runtime did not report a
+  // live value; the control plane stores SQL NULL and readback reports null.
+  // Never fabricated from configured memory or host RSS.
+  optional uint64 memory_actual_bytes = 16;
 }
 
 message VolumeStateReport {

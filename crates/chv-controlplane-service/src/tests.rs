@@ -3547,6 +3547,99 @@ async fn test_report_node_state_auto_creates_missing_node_row() {
 }
 
 #[tokio::test]
+async fn test_report_vm_state_persists_live_actual_memory_reported_and_absent() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let service = TelemetryServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        ObservedStateRepository::new(pool.clone()),
+        EventRepository::new(pool.clone()),
+        AlertRepository::new(pool.clone()),
+    );
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) \
+         VALUES ('node-vm-actual', 'host', 'host')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name) \
+         VALUES ('vm-actual', 'node-vm-actual', 'vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state (vm_id, desired_generation, desired_power_state) \
+         VALUES ('vm-actual', 1, 'Running')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let report = |reported_unix_ms: i64, actual: Option<u64>| proto::VmStateReport {
+        node_id: "node-vm-actual".into(),
+        vm_id: "vm-actual".into(),
+        runtime_status: "Running".into(),
+        observed_generation: "1".into(),
+        health_status: "Healthy".into(),
+        last_error: String::new(),
+        reported_unix_ms,
+        cpu_percent: 1.0,
+        memory_bytes_used: 1024,
+        memory_bytes_total: 4096,
+        disk_bytes_read: 0,
+        disk_bytes_written: 0,
+        net_bytes_rx: 0,
+        net_bytes_tx: 0,
+        observed_power_state: "Running".into(),
+        memory_actual_bytes: actual,
+    };
+
+    service
+        .report_vm_state(report(1_710_000_000_000, Some(3072)))
+        .await
+        .expect("report with live actual memory");
+    let observed_actual: Option<i64> = sqlx::query_scalar(
+        "SELECT memory_actual_bytes FROM vm_observed_state WHERE vm_id = 'vm-actual'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(observed_actual, Some(3072));
+    let metric_actual: Option<i64> = sqlx::query_scalar(
+        "SELECT memory_actual_bytes FROM vm_metrics WHERE vm_id = 'vm-actual' \
+         ORDER BY collected_at DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(metric_actual, Some(3072));
+
+    // Absent live actual memory clears the observation and never fabricates 0.
+    service
+        .report_vm_state(report(1_710_000_001_000, None))
+        .await
+        .expect("report without live actual memory");
+    let observed_actual: Option<i64> = sqlx::query_scalar(
+        "SELECT memory_actual_bytes FROM vm_observed_state WHERE vm_id = 'vm-actual'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(observed_actual, None);
+    let metric_actual: Option<i64> = sqlx::query_scalar(
+        "SELECT memory_actual_bytes FROM vm_metrics WHERE vm_id = 'vm-actual' \
+         ORDER BY collected_at DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(metric_actual, None);
+}
+
+#[tokio::test]
 async fn test_report_volume_state_persists_and_validates_attachment_identity() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let pool = test_db.pool.clone();
@@ -36280,6 +36373,7 @@ async fn legacy_telemetry_fails_closed_and_reaches_agent_nmi() {
         net_bytes_rx: 0,
         net_bytes_tx: 0,
         observed_power_state: observed_power_state.into(),
+        memory_actual_bytes: None,
     };
     let observed: Option<Option<String>> =
         sqlx::query_scalar("SELECT observed_power_state FROM vm_observed_state WHERE vm_id = ?")
@@ -36703,6 +36797,7 @@ async fn legacy_future_telemetry_timestamp_is_clamped_and_nmi_admission_stays_tr
         net_bytes_rx: 0,
         net_bytes_tx: 0,
         observed_power_state: "Running".into(),
+        memory_actual_bytes: None,
     };
     async fn observed_at_epoch(pool: &StorePool) -> (String, i64) {
         let observed: String = sqlx::query_scalar(
