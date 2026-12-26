@@ -882,6 +882,7 @@ async fn g4_real_vm_collectors_checks_and_plugin_constraints() {
             tap_name: TAP.to_string(),
             cidr: "192.168.63.0/24".to_string(),
             gateway: BRIDGE_IP.to_string(),
+            mtu: None,
         }],
         api_socket_path: vm_dir.join("vm.sock"),
         cloud_init_userdata: Some(guest_userdata(&ssh_pubkey)),
