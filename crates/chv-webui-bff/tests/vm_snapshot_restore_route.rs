@@ -1209,6 +1209,55 @@ async fn vm_snapshot_delete_fails_closed_on_invalid_or_unsafe_pin() {
 }
 
 #[tokio::test]
+async fn vm_snapshot_delete_waits_for_shared_restore_guard_and_then_refuses_pin() {
+    let temp = tempfile::tempdir().expect("runtime tempdir");
+    let runtime_dir = temp.path().to_path_buf();
+    let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+    let state = build_state_with_runtime_dir(mutations.clone(), runtime_dir.clone()).await;
+    let snapshot_path = runtime_dir.join("vms/vm-snap-1/snapshots/snap-1");
+    let token = seed_snapshot_with_path(&state, &snapshot_path).await;
+    seed_snapshot_artifact(&snapshot_path);
+    let vm_dir = runtime_dir.join("vms/vm-snap-1");
+    std::fs::create_dir_all(&vm_dir).expect("vm dir");
+
+    // Simulate a runtime restore critical section: hold the shared lock from
+    // before pin creation, then publish the durable pin before releasing it.
+    let guard = chv_common::restore_pin::acquire_restore_guard_lock_at_vm_dir(&vm_dir)
+        .expect("acquire shared restore guard");
+    let delete_state = state.clone();
+    let delete_token = token.clone();
+    let mut delete = tokio::spawn(async move {
+        post_json(
+            delete_state,
+            "/v1/vms/snapshots/delete",
+            &delete_token,
+            serde_json::json!({"snapshot_id": "snap-1"}),
+        )
+        .await
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(250), &mut delete)
+            .await
+            .is_err(),
+        "snapshot delete must block while the shared restore guard is held"
+    );
+    let pin = valid_restore_pin(&snapshot_path);
+    write_restore_pin(&runtime_dir, "vm-snap-1", &pin);
+    drop(guard);
+
+    let (status, response) = delete.await.expect("delete task");
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert_eq!(
+        response["code"],
+        serde_json::json!("SNAPSHOT_IN_USE_BY_ONDEMAND_RESTORE"),
+        "{response}"
+    );
+    assert_eq!(snapshot_row_count(&state, "snap-1").await, 1);
+    assert!(snapshot_path.join("state.json").is_file());
+    assert!(mutations.calls().is_empty());
+}
+
+#[tokio::test]
 async fn vm_snapshot_delete_without_matching_pin_is_unchanged() {
     let temp = tempfile::tempdir().expect("runtime tempdir");
     let runtime_dir = temp.path().to_path_buf();

@@ -621,64 +621,21 @@ fn validate_existing_pin_entry(dir_fd: RawFd) -> Result<Option<libc::stat>, Mark
 
 /// Read the durable OnDemand restore pin for `vm_dir`.
 ///
+/// Delegates to the shared single-open confined reader in `chv-common` so the
+/// runtime and BFF never diverge or retain a symlink-check/read TOCTOU window.
 /// `Ok(None)` means no pin file exists. Symlinks, non-regular files,
 /// oversized/malformed content, and invalid records all fail closed.
 pub fn read_pin(
     vm_dir: &Path,
 ) -> Result<Option<chv_common::restore_pin::RestorePin>, MarkerReadError> {
-    let dir = match open_marker_dir(vm_dir) {
-        Ok(dir) => dir,
-        Err(DirOpenError::NotFound) => return Ok(None),
-        Err(DirOpenError::Invalid(reason)) => return Err(MarkerReadError::Invalid(reason)),
-        Err(DirOpenError::Io(error)) => return Err(MarkerReadError::Io(error)),
-    };
-    let Some(stat) = validate_existing_pin_entry(dir.as_raw_fd())? else {
-        return Ok(None);
-    };
-    if stat_size(&stat) > chv_common::restore_pin::MAX_RESTORE_PIN_BYTES {
-        return Err(MarkerReadError::Invalid(
-            "restore pin file exceeds size limit".to_string(),
-        ));
-    }
-    let cname =
-        cstring_name(chv_common::restore_pin::RESTORE_PIN_FILE).map_err(MarkerReadError::Io)?;
-    // SAFETY: `dir` is a live directory fd and `cname` is NUL-terminated.
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            cname.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-        )
-    };
-    if fd < 0 {
-        return Err(MarkerReadError::Io(io::Error::last_os_error()));
-    }
-    // SAFETY: `openat` returned a fresh owned descriptor transferred once.
-    let mut file = unsafe { File::from_raw_fd(fd) };
-    let metadata = file.metadata().map_err(MarkerReadError::Io)?;
-    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
-        return Err(MarkerReadError::Invalid(
-            "restore pin path is not a regular file".to_string(),
-        ));
-    }
-    if metadata.len() > chv_common::restore_pin::MAX_RESTORE_PIN_BYTES {
-        return Err(MarkerReadError::Invalid(
-            "restore pin file exceeds size limit".to_string(),
-        ));
-    }
-    let mut bytes = Vec::new();
-    let mut limited = (&mut file).take(chv_common::restore_pin::MAX_RESTORE_PIN_BYTES + 1);
-    limited
-        .read_to_end(&mut bytes)
-        .map_err(MarkerReadError::Io)?;
-    if bytes.len() as u64 > chv_common::restore_pin::MAX_RESTORE_PIN_BYTES {
-        return Err(MarkerReadError::Invalid(
-            "restore pin file exceeds size limit".to_string(),
-        ));
-    }
-    let pin = chv_common::restore_pin::parse_restore_pin_bytes(&bytes)
-        .map_err(|error| MarkerReadError::Invalid(error.to_string()))?;
-    Ok(Some(pin))
+    chv_common::restore_pin::read_restore_pin_at_vm_dir(vm_dir).map_err(|error| match error {
+        chv_common::restore_pin::RestorePinError::Invalid(reason) => {
+            MarkerReadError::Invalid(reason)
+        }
+        chv_common::restore_pin::RestorePinError::Io(reason) => {
+            MarkerReadError::Io(io::Error::other(reason))
+        }
+    })
 }
 
 /// Atomically write a validated OnDemand restore pin into `vm_dir`.
@@ -1844,6 +1801,169 @@ impl ConfinedVmDir {
             }
             Some(_) => Ok(ConfinedRegularFileCleanup::NotRegular),
         }
+    }
+
+    /// List direct child staging directories by name using the pinned dir fd.
+    /// Symlinks and non-directory entries with the staging prefix are ignored
+    /// (never followed or removed).
+    pub fn list_restore_staging_dirs(&self) -> Result<Vec<String>, String> {
+        let names = self.read_confined_dir_names(self.dir_fd.as_raw_fd())?;
+        let mut out = Vec::new();
+        for name in names {
+            if !name.starts_with(".restore-staging-") {
+                continue;
+            }
+            match fstatat_nofollow(self.dir_fd.as_raw_fd(), &name) {
+                Ok(Some(stat)) if stat_is_type(&stat, libc::S_IFDIR) => out.push(name),
+                Ok(Some(_)) | Ok(None) => {}
+                Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {}
+                Err(error) => {
+                    return Err(format!("cannot inspect staging entry {name:?}: {error}"));
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    fn read_confined_dir_names(&self, dir_fd: RawFd) -> Result<Vec<String>, String> {
+        // SAFETY: `dir_fd` is a live directory fd; `dup` returns a fresh fd
+        // that `fdopendir` takes ownership of on success.
+        let dup_fd = unsafe { libc::dup(dir_fd) };
+        if dup_fd < 0 {
+            return Err(format!(
+                "cannot duplicate directory fd: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `dup_fd` is a fresh owned descriptor; `fdopendir` either
+        // consumes it on success or leaves it owned by us on failure.
+        let dirp = unsafe { libc::fdopendir(dup_fd) };
+        if dirp.is_null() {
+            let error = io::Error::last_os_error();
+            // SAFETY: `fdopendir` failed without taking ownership.
+            unsafe {
+                libc::close(dup_fd);
+            }
+            return Err(format!("cannot enumerate directory: {error}"));
+        }
+        let mut names = Vec::new();
+        loop {
+            // SAFETY: `dirp` is a valid open directory stream; `readdir`
+            // returns either NULL at end/error or a valid entry pointer until
+            // the next call.
+            let entry = unsafe { libc::readdir(dirp) };
+            if entry.is_null() {
+                break;
+            }
+            // SAFETY: `entry` is non-null and points at the `d_name` field.
+            let raw = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+            let Ok(name) = raw.to_str() else {
+                continue;
+            };
+            if name == "." || name == ".." {
+                continue;
+            }
+            names.push(name.to_string());
+        }
+        // SAFETY: `dirp` is the live directory stream returned by `fdopendir`.
+        unsafe {
+            libc::closedir(dirp);
+        }
+        Ok(names)
+    }
+
+    /// Remove one staging directory only when every entry inside it is one of
+    /// the known snapshot artifact regular files (or the directory is empty).
+    /// Returns `Ok(false)` when unexpected entries or invalid file types are
+    /// present so the directory is preserved untouched.
+    fn remove_unreferenced_staging_dir(&self, name: &str) -> Result<bool, String> {
+        let dir_fd = match openat_dir_child_raw(self.dir_fd.as_raw_fd(), name) {
+            Ok(dir_fd) => dir_fd,
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => return Ok(false),
+            Err(error) => {
+                return Err(format!(
+                    "cannot open unreferenced staging directory {name:?}: {error}"
+                ))
+            }
+        };
+        let entries = self.read_confined_dir_names(dir_fd.as_raw_fd())?;
+        for entry in &entries {
+            let known = SNAPSHOT_ARTIFACTS
+                .iter()
+                .any(|(artifact, _, _)| artifact == entry);
+            if !known {
+                return Ok(false);
+            }
+            match fstatat_nofollow(dir_fd.as_raw_fd(), entry) {
+                Ok(Some(stat)) if stat_is_type(&stat, libc::S_IFREG) => {}
+                Ok(Some(_)) => return Ok(false),
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(format!(
+                        "cannot inspect staged entry {entry:?} in {name:?}: {error}"
+                    ))
+                }
+            }
+        }
+        for (artifact, _, _) in SNAPSHOT_ARTIFACTS {
+            if !entries.iter().any(|entry| entry == artifact) {
+                continue;
+            }
+            let cname = cstring_name(artifact).map_err(|e| format!("{artifact} invalid: {e}"))?;
+            // SAFETY: `dir_fd` is a live staging directory fd and `cname` is
+            // NUL-terminated; unlinkat removes only this already-validated
+            // regular-file entry without following links.
+            let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), cname.as_ptr(), 0) };
+            if rc != 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ENOENT) {
+                    return Err(format!(
+                        "cannot remove unreferenced staged artifact {artifact}: {error}"
+                    ));
+                }
+            }
+        }
+        let _ = dir_fd.sync_all();
+        drop(dir_fd);
+        let cname = cstring_name(name).map_err(|e| format!("staging leaf invalid: {e}"))?;
+        // SAFETY: `self.dir_fd` is a live directory fd and `cname` is
+        // NUL-terminated; AT_REMOVEDIR removes only the verified empty staging
+        // directory entry.
+        let rc =
+            unsafe { libc::unlinkat(self.dir_fd.as_raw_fd(), cname.as_ptr(), libc::AT_REMOVEDIR) };
+        if rc != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(false);
+            }
+            return Err(format!(
+                "cannot remove unreferenced staging directory {name:?}: {error}"
+            ));
+        }
+        let _ = self.dir_fd.sync_all();
+        Ok(true)
+    }
+
+    /// Remove unreferenced `.restore-staging-*` directories beneath this
+    /// pinned VM runtime directory. Names in `referenced` (leaf names owned
+    /// by a durable pin) are preserved; unexpected contents/symlinks are
+    /// preserved untouched. Only safe directories whose contents are a subset
+    /// of the three known snapshot artifacts are removed.
+    pub fn cleanup_unreferenced_staging(
+        &self,
+        referenced: &BTreeSet<String>,
+    ) -> Result<Vec<String>, String> {
+        let mut removed = Vec::new();
+        for name in self.list_restore_staging_dirs()? {
+            if referenced.contains(&name) {
+                continue;
+            }
+            if self.remove_unreferenced_staging_dir(&name)? {
+                removed.push(name);
+            }
+        }
+        Ok(removed)
     }
 
     /// Remove a retained private restore staging directory by its exact
@@ -5563,6 +5683,81 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "failed staging must leave no staging dirs: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn staging_cleanup_removes_only_safe_unreferenced_directories() {
+        let ctx = snapshot_ctx("vm-1");
+        let staged_files = [
+            SNAPSHOT_CONFIG_FILE,
+            SNAPSHOT_STATE_FILE,
+            SNAPSHOT_MEMORY_RANGES_FILE,
+        ];
+        let make_known = |name: &str| {
+            let dir = ctx.vm_dir.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            for file in staged_files {
+                fs::write(dir.join(file), b"{}").unwrap();
+            }
+            dir
+        };
+        let empty = ctx.vm_dir.join(".restore-staging-empty");
+        fs::create_dir_all(&empty).unwrap();
+        let known = make_known(".restore-staging-known");
+        let referenced_dir = make_known(".restore-staging-referenced");
+
+        let extra = make_known(".restore-staging-extra");
+        fs::write(extra.join("foreign.bin"), b"keep").unwrap();
+
+        let external_target = ctx.runtime.join("outside-symlink-target");
+        fs::create_dir_all(&external_target).unwrap();
+        fs::write(external_target.join("config.json"), b"outside").unwrap();
+        let symlink_dir = ctx.vm_dir.join(".restore-staging-symlink-dir");
+        symlink(&external_target, &symlink_dir).unwrap();
+
+        let symlink_artifact = make_known(".restore-staging-symlink-artifact");
+        fs::remove_file(symlink_artifact.join("config.json")).unwrap();
+        symlink(
+            external_target.join("config.json"),
+            symlink_artifact.join("config.json"),
+        )
+        .unwrap();
+
+        let non_dir = ctx.vm_dir.join(".restore-staging-file");
+        fs::write(&non_dir, b"not a directory").unwrap();
+
+        let confined = ConfinedVmDir::open(&ctx.vm_dir).unwrap();
+        let referenced = BTreeSet::from([".restore-staging-referenced".to_string()]);
+        let removed = confined.cleanup_unreferenced_staging(&referenced).unwrap();
+        assert_eq!(
+            removed,
+            vec![
+                ".restore-staging-empty".to_string(),
+                ".restore-staging-known".to_string(),
+            ]
+        );
+        assert!(!empty.exists());
+        assert!(!known.exists());
+        assert!(referenced_dir.join("config.json").is_file());
+        assert!(extra.join("foreign.bin").is_file());
+        assert_eq!(fs::read(extra.join("config.json")).unwrap(), b"{}");
+        assert!(fs::symlink_metadata(&symlink_dir)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(external_target.join("config.json").is_file());
+        assert!(fs::symlink_metadata(symlink_artifact.join("config.json"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(fs::symlink_metadata(&non_dir)
+            .unwrap()
+            .file_type()
+            .is_file());
+        assert_eq!(
+            fs::read(external_target.join("config.json")).unwrap(),
+            b"outside"
         );
     }
 

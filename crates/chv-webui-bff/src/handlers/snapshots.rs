@@ -590,6 +590,36 @@ async fn remove_snapshot_artifact(
     remove_snapshot_artifact_path(&path).await
 }
 
+/// Acquire the shared restore/snapshot-delete guard lock for the snapshot's
+/// VM runtime directory. The runtime holds the same lock from before restore
+/// pin validation/staging through durable pin creation, so the delete guard
+/// check and artifact removal cannot interleave with a restore start.
+async fn acquire_snapshot_delete_restore_guard(
+    state: &AppState,
+    vm_id: &str,
+) -> Result<Option<chv_common::restore_pin::RestoreGuardLock>, BffError> {
+    let runtime_dir = state.agent_runtime_dir.clone();
+    let vm_id_owned = vm_id.to_string();
+    let acquired = tokio::task::spawn_blocking(move || {
+        chv_common::restore_pin::acquire_restore_guard_lock_if_vm_dir_exists(
+            &runtime_dir,
+            &vm_id_owned,
+        )
+    })
+    .await
+    .map_err(|error| {
+        BffError::Internal(format!("snapshot restore guard lock task failed: {error}"))
+    })?;
+    acquired.map_err(|error| BffError::ClusterApi {
+        status: 409,
+        code: "SNAPSHOT_RESTORE_GUARD_INVALID".to_string(),
+        message: format!(
+            "cannot acquire the OnDemand restore guard lock for VM {vm_id}: {error}; \
+             refusing snapshot delete"
+        ),
+    })
+}
+
 /// Refuse snapshot deletion while an active OnDemand restore pin protects the
 /// snapshot backing file. Runs before any artifact/row/audit side effect and
 /// fails closed on malformed/unreadable pin state.
@@ -680,6 +710,12 @@ pub async fn delete_snapshot(
     .await?;
     drop(conn);
 
+    // Serialize the guard check and artifact removal with runtime restore
+    // pin acquisition/staging via the shared cross-process lock. The lock is
+    // held across both steps so a restore cannot stage/write a pin after the
+    // check but before the canonical artifact is unlinked.
+    let restore_guard = acquire_snapshot_delete_restore_guard(&state, &snapshot.vm_id).await?;
+
     // Fail closed before any destructive side effect when an active OnDemand
     // restore depends on this snapshot backing file.
     ensure_snapshot_not_pinned_for_delete(&state, &snapshot)?;
@@ -688,6 +724,7 @@ pub async fn delete_snapshot(
     // removal fails, keep the row so a retry is possible; deleting the row
     // first would orphan the artifact with no way to find it again.
     remove_snapshot_artifact(&state, &snapshot.vm_id, &snapshot.snapshot_path).await?;
+    drop(restore_guard);
 
     crate::audit::log_mutation(&claims.sub, "delete_snapshot", "snapshot", &snapshot_id);
 

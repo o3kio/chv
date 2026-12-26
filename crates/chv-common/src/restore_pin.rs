@@ -10,10 +10,16 @@
 use crate::restore_options::MemoryRestoreMode;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::fs::File;
+use std::io::Read as _;
+use std::os::fd::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 
 /// Pin file name inside `{runtime_dir}/vms/{vm_id}`.
 pub const RESTORE_PIN_FILE: &str = "ondemand-restore-pin.json";
+/// Sidecar lock file shared by the runtime restore pin/staging critical
+/// section and the BFF snapshot-delete guard.
+pub const RESTORE_GUARD_LOCK_FILE: &str = ".restore-guard.lock";
 /// Current strict pin schema version.
 pub const RESTORE_PIN_SCHEMA_VERSION: u32 = 1;
 /// Maximum accepted pin file size.
@@ -214,11 +220,294 @@ pub fn parse_restore_pin_bytes(bytes: &[u8]) -> Result<RestorePin, RestorePinErr
     Ok(pin)
 }
 
-/// Confined-ish shared read of `{runtime_dir}/vms/{vm_id}/ondemand-restore-pin.json`.
+// Minimal Linux libc surface for confined no-follow open/read and flock.
+// `chv-common` intentionally has no direct libc/nix dependency (adding one
+// would change the pinned workspace dependency graph); the constants below
+// are the Linux asm-generic values used by all supported CHV targets.
+mod confined_ffi {
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+    use std::os::raw::{c_char, c_int};
+    use std::path::{Component, Path};
+
+    pub(super) const O_RDONLY: c_int = 0;
+    pub(super) const O_RDWR: c_int = 2;
+    pub(super) const O_CREAT: c_int = 0o100;
+    pub(super) const O_NONBLOCK: c_int = 0o4000;
+    pub(super) const O_NOFOLLOW: c_int = 0o400000;
+    pub(super) const O_DIRECTORY: c_int = 0o200000;
+    pub(super) const O_CLOEXEC: c_int = 0o2000000;
+    const ENOENT: i32 = 2;
+    const ELOOP: i32 = 40;
+
+    extern "C" {
+        fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+        fn openat(dirfd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
+    }
+
+    pub(super) enum OpenError {
+        NotFound,
+        Invalid(String),
+        Io(String),
+    }
+
+    fn cstring_name(name: &str) -> Result<CString, OpenError> {
+        CString::new(name)
+            .map_err(|_| OpenError::Invalid("path component contains NUL".to_string()))
+    }
+
+    fn open_root_or_cwd(absolute: bool) -> Result<File, OpenError> {
+        let base: &'static std::ffi::CStr = if absolute { c"/" } else { c"." };
+        // SAFETY: `base` is a valid NUL-terminated C string literal for the
+        // duration of the call; `open` returns a fresh owned descriptor.
+        let fd = unsafe {
+            open(
+                base.as_ptr(),
+                O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            return Err(OpenError::Io(io::Error::last_os_error().to_string()));
+        }
+        // SAFETY: `open` returned a fresh owned descriptor transferred once.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    pub(super) fn openat_dir_child(parent: RawFd, name: &str) -> Result<File, OpenError> {
+        let cname = cstring_name(name)?;
+        // SAFETY: `parent` is a live directory fd and `cname` is a
+        // NUL-terminated name valid for this call; `openat` returns a fresh
+        // owned descriptor.
+        let fd = unsafe {
+            openat(
+                parent,
+                cname.as_ptr(),
+                O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            let error = io::Error::last_os_error();
+            return Err(match error.raw_os_error() {
+                Some(ENOENT) => OpenError::NotFound,
+                Some(ELOOP) => OpenError::Invalid(format!("{name:?} must not be a symlink")),
+                _ if error.kind() == io::ErrorKind::NotADirectory => {
+                    OpenError::Invalid(format!("{name:?} must be a real directory"))
+                }
+                _ => OpenError::Io(format!("cannot open {name:?}: {error}")),
+            });
+        }
+        // SAFETY: `openat` returned a fresh owned descriptor transferred once.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    /// Open `path` component-by-component from `/` (absolute) or the current
+    /// directory (relative) with `O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC`.
+    pub(super) fn open_dir_chain(path: &Path) -> Result<File, OpenError> {
+        if path.as_os_str().is_empty() {
+            return Err(OpenError::Invalid(
+                "directory path must not be empty".to_string(),
+            ));
+        }
+        // Validate the full lexical shape before touching the filesystem so a
+        // traversal component after a missing ancestor is still refused.
+        for component in path.components() {
+            match component {
+                Component::RootDir | Component::CurDir => {}
+                Component::Normal(part) => {
+                    let name = part.to_str().ok_or_else(|| {
+                        OpenError::Invalid("directory path is not valid UTF-8".to_string())
+                    })?;
+                    if name.is_empty() || name == "." || name == ".." {
+                        return Err(OpenError::Invalid(
+                            "directory path contains an invalid component".to_string(),
+                        ));
+                    }
+                }
+                Component::ParentDir | Component::Prefix(_) => {
+                    return Err(OpenError::Invalid(
+                        "directory path contains a traversal or prefix component".to_string(),
+                    ));
+                }
+            }
+        }
+        let mut current = open_root_or_cwd(path.is_absolute())?;
+        for component in path.components() {
+            match component {
+                Component::RootDir | Component::CurDir => continue,
+                Component::Normal(part) => {
+                    let name = part.to_str().ok_or_else(|| {
+                        OpenError::Invalid("directory path is not valid UTF-8".to_string())
+                    })?;
+                    current = openat_dir_child(current.as_raw_fd(), name)?;
+                }
+                Component::ParentDir | Component::Prefix(_) => {
+                    return Err(OpenError::Invalid(
+                        "directory path contains a traversal or prefix component".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(current)
+    }
+
+    pub(super) fn open_existing_pin_file(dir: &File) -> Result<Option<File>, OpenError> {
+        let cname = cstring_name(super::RESTORE_PIN_FILE)?;
+        // SAFETY: `dir` is a live directory fd and `cname` is NUL-terminated;
+        // O_NOFOLLOW refuses a symlink leaf and O_NONBLOCK prevents a FIFO
+        // from blocking the open.
+        let fd = unsafe {
+            openat(
+                dir.as_raw_fd(),
+                cname.as_ptr(),
+                O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            let error = io::Error::last_os_error();
+            return Err(match error.raw_os_error() {
+                Some(ENOENT) => OpenError::NotFound,
+                Some(ELOOP) => OpenError::Invalid("restore pin path is a symlink".to_string()),
+                _ => OpenError::Io(format!("cannot open restore pin: {error}")),
+            });
+        }
+        // SAFETY: `openat` returned a fresh owned descriptor transferred once.
+        Ok(Some(unsafe { File::from_raw_fd(fd) }))
+    }
+
+    pub(super) fn open_or_create_lock_file(dir: &File, name: &str) -> Result<File, OpenError> {
+        let cname = cstring_name(name)?;
+        // SAFETY: `dir` is a live directory fd and `cname` is NUL-terminated;
+        // O_NOFOLLOW ensures a pre-existing symlink leaf is refused rather
+        // than followed.
+        let fd = unsafe {
+            openat(
+                dir.as_raw_fd(),
+                cname.as_ptr(),
+                O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
+                0o600u32,
+            )
+        };
+        if fd < 0 {
+            let error = io::Error::last_os_error();
+            return Err(match error.raw_os_error() {
+                Some(ELOOP) => OpenError::Invalid(format!("{name} must not be a symlink")),
+                Some(ENOENT) => OpenError::NotFound,
+                _ => OpenError::Io(format!("cannot open restore guard lock: {error}")),
+            });
+        }
+        // SAFETY: `openat` returned a fresh owned descriptor transferred once.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+
+fn open_vm_dir_no_follow(runtime_dir: &Path, vm_id: &str) -> Result<Option<File>, RestorePinError> {
+    if !crate::is_safe_id(vm_id) {
+        return Err(RestorePinError::Invalid("unsafe vm_id".to_string()));
+    }
+    let runtime = match confined_ffi::open_dir_chain(runtime_dir) {
+        Ok(dir) => dir,
+        Err(confined_ffi::OpenError::NotFound) => return Ok(None),
+        Err(confined_ffi::OpenError::Invalid(reason)) => {
+            return Err(RestorePinError::Invalid(format!(
+                "{}: {reason}",
+                runtime_dir.display()
+            )))
+        }
+        Err(confined_ffi::OpenError::Io(reason)) => {
+            return Err(RestorePinError::Io(format!(
+                "{}: {reason}",
+                runtime_dir.display()
+            )))
+        }
+    };
+    let mut current = runtime;
+    for (component, label) in [
+        ("vms", "vms runtime directory"),
+        (vm_id, "vm runtime directory"),
+    ] {
+        match confined_ffi::openat_dir_child(current.as_raw_fd(), component) {
+            Ok(next) => current = next,
+            Err(confined_ffi::OpenError::NotFound) => return Ok(None),
+            Err(confined_ffi::OpenError::Invalid(reason)) => {
+                return Err(RestorePinError::Invalid(format!("{label}: {reason}")))
+            }
+            Err(confined_ffi::OpenError::Io(error)) => {
+                return Err(RestorePinError::Io(format!("{label}: {error}")))
+            }
+        }
+    }
+    Ok(Some(current))
+}
+
+fn read_restore_pin_from_dir(dir: &File) -> Result<Option<RestorePin>, RestorePinError> {
+    let mut file = match confined_ffi::open_existing_pin_file(dir) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(None),
+        Err(confined_ffi::OpenError::NotFound) => return Ok(None),
+        Err(confined_ffi::OpenError::Invalid(reason)) => {
+            return Err(RestorePinError::Invalid(reason))
+        }
+        Err(confined_ffi::OpenError::Io(reason)) => return Err(RestorePinError::Io(reason)),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| RestorePinError::Io(format!("cannot stat restore pin: {error}")))?;
+    if !metadata.file_type().is_file() {
+        return Err(RestorePinError::Invalid(
+            "restore pin path is not a regular file".to_string(),
+        ));
+    }
+    if metadata.len() > MAX_RESTORE_PIN_BYTES {
+        return Err(RestorePinError::Invalid(
+            "restore pin file exceeds size limit".to_string(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    let mut limited = (&mut file).take(MAX_RESTORE_PIN_BYTES + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|error| RestorePinError::Io(format!("cannot read restore pin: {error}")))?;
+    if bytes.len() as u64 > MAX_RESTORE_PIN_BYTES {
+        return Err(RestorePinError::Invalid(
+            "restore pin file exceeds size limit".to_string(),
+        ));
+    }
+    parse_restore_pin_bytes(&bytes).map(Some)
+}
+
+/// Single confined no-follow read of the pin inside an already-resolved VM
+/// runtime directory. The leaf is opened once with `O_NOFOLLOW|O_NONBLOCK`
+/// and all validation/read operations use that single descriptor, so there
+/// is no symlink-check-then-read TOCTOU window.
+pub fn read_restore_pin_at_vm_dir(vm_dir: &Path) -> Result<Option<RestorePin>, RestorePinError> {
+    let dir = match confined_ffi::open_dir_chain(vm_dir) {
+        Ok(dir) => dir,
+        Err(confined_ffi::OpenError::NotFound) => return Ok(None),
+        Err(confined_ffi::OpenError::Invalid(reason)) => {
+            return Err(RestorePinError::Invalid(format!(
+                "{}: {reason}",
+                vm_dir.display()
+            )))
+        }
+        Err(confined_ffi::OpenError::Io(reason)) => {
+            return Err(RestorePinError::Io(format!(
+                "{}: {reason}",
+                vm_dir.display()
+            )))
+        }
+    };
+    read_restore_pin_from_dir(&dir)
+}
+
+/// Confined shared read of `{runtime_dir}/vms/{vm_id}/ondemand-restore-pin.json`.
 ///
 /// Missing runtime/vm directory or missing pin is `Ok(None)`. Symlinked
 /// ancestors/leaf, non-regular files, oversized content, malformed JSON, and
-/// invalid pin records are all errors so callers fail closed.
+/// invalid pin records are all errors so callers fail closed. The directory
+/// walk uses no-follow fds and the leaf is opened once, avoiding the old
+/// symlink_metadata-then-read TOCTOU window.
 pub fn read_restore_pin(
     runtime_dir: &Path,
     vm_id: &str,
@@ -226,61 +515,107 @@ pub fn read_restore_pin(
     if !crate::is_safe_id(vm_id) {
         return Err(RestorePinError::Invalid("unsafe vm_id".to_string()));
     }
-    let components = [
-        runtime_dir.to_path_buf(),
-        runtime_dir.join("vms"),
-        runtime_dir.join("vms").join(vm_id),
-        runtime_dir.join("vms").join(vm_id).join(RESTORE_PIN_FILE),
-    ];
-    for (index, path) in components.iter().enumerate() {
-        let metadata = match std::fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(RestorePinError::Io(format!(
-                    "cannot inspect {}: {error}",
-                    path.display()
-                )))
-            }
-        };
-        if metadata.file_type().is_symlink() {
-            return Err(RestorePinError::Invalid(format!(
-                "{} must not be a symlink",
-                path.display()
-            )));
-        }
-        let is_last = index == components.len() - 1;
-        if is_last {
-            if !metadata.file_type().is_file() {
-                return Err(RestorePinError::Invalid(
-                    "restore pin path is not a regular file".to_string(),
-                ));
-            }
-        } else if !metadata.file_type().is_dir() {
-            return Err(RestorePinError::Invalid(format!(
-                "{} must be a real directory",
-                path.display()
-            )));
-        }
+    let Some(vm_dir) = open_vm_dir_no_follow(runtime_dir, vm_id)? else {
+        return Ok(None);
+    };
+    read_restore_pin_from_dir(&vm_dir)
+}
+
+/// Process-wide advisory lock serializing restore pin/staging acquisition with
+/// snapshot deletion. Dropping the guard releases the lock.
+#[derive(Debug)]
+pub struct RestoreGuardLock {
+    file: File,
+}
+
+impl Drop for RestoreGuardLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
     }
-    let pin_path = &components[3];
-    let metadata = std::fs::symlink_metadata(pin_path).map_err(|error| {
-        RestorePinError::Io(format!("cannot inspect {}: {error}", pin_path.display()))
-    })?;
-    if metadata.len() > MAX_RESTORE_PIN_BYTES {
+}
+
+fn lock_restore_guard_in_vm_dir(vm_dir: &File) -> Result<RestoreGuardLock, RestorePinError> {
+    let file = match confined_ffi::open_or_create_lock_file(vm_dir, RESTORE_GUARD_LOCK_FILE) {
+        Ok(file) => file,
+        Err(confined_ffi::OpenError::NotFound) => {
+            return Err(RestorePinError::Io(
+                "vm runtime directory disappeared while acquiring restore guard".to_string(),
+            ))
+        }
+        Err(confined_ffi::OpenError::Invalid(reason)) => {
+            return Err(RestorePinError::Invalid(reason))
+        }
+        Err(confined_ffi::OpenError::Io(reason)) => return Err(RestorePinError::Io(reason)),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| RestorePinError::Io(format!("cannot stat restore guard lock: {error}")))?;
+    if !metadata.file_type().is_file() {
         return Err(RestorePinError::Invalid(
-            "restore pin file exceeds size limit".to_string(),
+            "restore guard lock path is not a regular file".to_string(),
         ));
     }
-    let bytes = std::fs::read(pin_path).map_err(|error| {
-        RestorePinError::Io(format!("cannot read {}: {error}", pin_path.display()))
-    })?;
-    if bytes.len() as u64 > MAX_RESTORE_PIN_BYTES {
-        return Err(RestorePinError::Invalid(
-            "restore pin file exceeds size limit".to_string(),
-        ));
-    }
-    parse_restore_pin_bytes(&bytes).map(Some)
+    file.lock()
+        .map_err(|error| RestorePinError::Io(format!("cannot lock restore guard: {error}")))?;
+    Ok(RestoreGuardLock { file })
+}
+
+/// Acquire the shared restore/snapshot-delete guard lock directly from an
+/// already-resolved VM runtime directory path. The directory is opened through
+/// a confined no-follow walk.
+pub fn acquire_restore_guard_lock_at_vm_dir(
+    vm_dir: &Path,
+) -> Result<RestoreGuardLock, RestorePinError> {
+    let dir = match confined_ffi::open_dir_chain(vm_dir) {
+        Ok(dir) => dir,
+        Err(confined_ffi::OpenError::NotFound) => {
+            return Err(RestorePinError::Io(format!(
+                "vm runtime directory {} does not exist",
+                vm_dir.display()
+            )))
+        }
+        Err(confined_ffi::OpenError::Invalid(reason)) => {
+            return Err(RestorePinError::Invalid(format!(
+                "{}: {reason}",
+                vm_dir.display()
+            )))
+        }
+        Err(confined_ffi::OpenError::Io(reason)) => {
+            return Err(RestorePinError::Io(format!(
+                "{}: {reason}",
+                vm_dir.display()
+            )))
+        }
+    };
+    lock_restore_guard_in_vm_dir(&dir)
+}
+
+/// Acquire the shared restore/snapshot-delete guard lock, returning `None`
+/// when the VM runtime directory does not exist (there can be no restore
+/// attempt or runtime-owned pin to race with). Symlinked/non-directory
+/// ancestors fail closed.
+pub fn acquire_restore_guard_lock_if_vm_dir_exists(
+    runtime_dir: &Path,
+    vm_id: &str,
+) -> Result<Option<RestoreGuardLock>, RestorePinError> {
+    let Some(vm_dir) = open_vm_dir_no_follow(runtime_dir, vm_id)? else {
+        return Ok(None);
+    };
+    lock_restore_guard_in_vm_dir(&vm_dir).map(Some)
+}
+
+/// Acquire the shared restore/snapshot-delete guard lock for an existing VM
+/// runtime directory, failing when that directory is unavailable.
+pub fn acquire_restore_guard_lock(
+    runtime_dir: &Path,
+    vm_id: &str,
+) -> Result<RestoreGuardLock, RestorePinError> {
+    acquire_restore_guard_lock_if_vm_dir_exists(runtime_dir, vm_id)?.ok_or_else(|| {
+        RestorePinError::Io(format!(
+            "vm runtime directory for {vm_id} does not exist under {}",
+            runtime_dir.display()
+        ))
+    })
 }
 
 /// Lexically clean an absolute path (no filesystem resolution).
@@ -438,5 +773,185 @@ mod tests {
         )
         .unwrap());
         let _ = std::fs::remove_dir_all(&runtime);
+    }
+
+    #[test]
+    fn read_pin_rejects_symlinked_ancestors_and_leaf() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_root("symlink");
+        let vm_dir = dir.join("vms/vm-1");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let pin = valid_pin(&dir.join("vms/vm-1/snapshots/snap-1").to_string_lossy());
+        let external = dir.join("external-pin.json");
+        std::fs::write(&external, serde_json::to_vec(&pin).unwrap()).unwrap();
+
+        // Symlinked leaf: the target is a valid pin file but must never be
+        // opened through the link.
+        symlink(&external, vm_dir.join(RESTORE_PIN_FILE)).unwrap();
+        assert!(matches!(
+            read_restore_pin(&dir, "vm-1"),
+            Err(RestorePinError::Invalid(_))
+        ));
+        assert!(matches!(
+            read_restore_pin_at_vm_dir(&vm_dir),
+            Err(RestorePinError::Invalid(_))
+        ));
+        assert!(std::fs::symlink_metadata(vm_dir.join(RESTORE_PIN_FILE))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        std::fs::remove_file(vm_dir.join(RESTORE_PIN_FILE)).unwrap();
+
+        // Symlinked leaf-directory `vm-1`.
+        let link_vm = dir.join("vms/vm-link");
+        symlink(&vm_dir, &link_vm).unwrap();
+        assert!(matches!(
+            read_restore_pin(&dir, "vm-link"),
+            Err(RestorePinError::Invalid(_))
+        ));
+
+        // Symlinked `vms` ancestor.
+        let dir2 = temp_root("symlink-ancestor");
+        let real_vms = dir.join("real-vms");
+        std::fs::rename(dir.join("vms"), &real_vms).unwrap();
+        symlink(&real_vms, dir2.join("vms")).unwrap();
+        let real_vm_dir = real_vms.join("vm-1");
+        std::fs::write(
+            real_vm_dir.join(RESTORE_PIN_FILE),
+            serde_json::to_vec(&pin).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            read_restore_pin(&dir2, "vm-1"),
+            Err(RestorePinError::Invalid(_))
+        ));
+
+        // Symlinked runtime_dir itself.
+        let dir3 = temp_root("symlink-runtime");
+        let runtime_link = dir3.join("runtime-link");
+        symlink(&dir, &runtime_link).unwrap();
+        assert!(matches!(
+            read_restore_pin(&runtime_link, "vm-1"),
+            Err(RestorePinError::Invalid(_))
+        ));
+        // Traversal components are refused by the confined walk.
+        let traversal = read_restore_pin(&dir.join("vms").join(".."), "vm-1");
+        assert!(
+            matches!(traversal, Err(RestorePinError::Invalid(_))),
+            "traversal must fail closed, got {traversal:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+        let _ = std::fs::remove_dir_all(&dir3);
+    }
+
+    #[test]
+    fn read_pin_rejects_non_regular_fifo_oversized_and_malformed_pin() {
+        use std::ffi::CString;
+        use std::os::raw::{c_char, c_int};
+        use std::os::unix::ffi::OsStrExt;
+
+        extern "C" {
+            fn mkfifo(path: *const c_char, mode: u32) -> c_int;
+        }
+
+        let dir = temp_root("invalid");
+        let vm_dir = dir.join("vms/vm-1");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let pin_path = vm_dir.join(RESTORE_PIN_FILE);
+        let pin = valid_pin(&dir.join("vms/vm-1/snapshots/snap-1").to_string_lossy());
+
+        // Malformed JSON and invalid record schema both fail closed.
+        std::fs::write(&pin_path, b"{not-json").unwrap();
+        assert!(matches!(
+            read_restore_pin(&dir, "vm-1"),
+            Err(RestorePinError::Invalid(_))
+        ));
+        let mut invalid = pin.clone();
+        invalid.memory_restore_mode = MemoryRestoreMode::Copy;
+        std::fs::write(&pin_path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        assert!(matches!(
+            read_restore_pin(&dir, "vm-1"),
+            Err(RestorePinError::Invalid(_))
+        ));
+
+        // Oversized pin fails closed without reading unbounded bytes.
+        let oversized = vec![b'a'; usize::try_from(MAX_RESTORE_PIN_BYTES).unwrap() + 1];
+        std::fs::write(&pin_path, oversized).unwrap();
+        assert!(matches!(
+            read_restore_pin(&dir, "vm-1"),
+            Err(RestorePinError::Invalid(_))
+        ));
+
+        // A directory at the pin leaf is not a regular file.
+        std::fs::remove_file(&pin_path).unwrap();
+        std::fs::create_dir(&pin_path).unwrap();
+        assert!(matches!(
+            read_restore_pin(&dir, "vm-1"),
+            Err(RestorePinError::Invalid(_))
+        ));
+        std::fs::remove_dir(&pin_path).unwrap();
+
+        // A FIFO must not block the open and must fail closed as non-regular.
+        let cpath = CString::new(pin_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `cpath` is a valid NUL-terminated path for this call.
+        let rc = unsafe { mkfifo(cpath.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        assert!(matches!(
+            read_restore_pin(&dir, "vm-1"),
+            Err(RestorePinError::Invalid(_))
+        ));
+        std::fs::remove_file(&pin_path).unwrap();
+
+        // Missing pin is `None`; missing VM dir is `None`.
+        assert_eq!(read_restore_pin(&dir, "vm-1").unwrap(), None);
+        assert_eq!(read_restore_pin(&dir, "vm-missing").unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_guard_lock_serializes_holders_and_fails_closed_on_missing_or_symlink() {
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = temp_root("lock");
+        assert!(matches!(
+            acquire_restore_guard_lock_if_vm_dir_exists(&dir, "vm-1"),
+            Ok(None)
+        ));
+        let vm_dir = dir.join("vms/vm-1");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let first = acquire_restore_guard_lock_at_vm_dir(&vm_dir).unwrap();
+        assert!(vm_dir.join(RESTORE_GUARD_LOCK_FILE).is_file());
+
+        let vm_dir_thread = vm_dir.clone();
+        let (tx, rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let acquired = acquire_restore_guard_lock_at_vm_dir(&vm_dir_thread);
+            let _ = tx.send(acquired.is_ok());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "second guard holder must block while the first is alive"
+        );
+        drop(first);
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "second guard holder must proceed after release"
+        );
+        waiter.join().unwrap();
+
+        // A symlinked lock leaf fails closed instead of following it.
+        std::fs::remove_file(vm_dir.join(RESTORE_GUARD_LOCK_FILE)).unwrap();
+        let external = dir.join("external-lock");
+        std::fs::write(&external, b"").unwrap();
+        symlink(&external, vm_dir.join(RESTORE_GUARD_LOCK_FILE)).unwrap();
+        assert!(matches!(
+            acquire_restore_guard_lock_at_vm_dir(&vm_dir),
+            Err(RestorePinError::Invalid(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12911,17 +12911,17 @@ async fn on_demand_restore_recovery_fails_closed_on_missing_or_tampered_pin() {
         memory_restore_mode: Some(MemoryRestoreMode::OnDemand),
     };
     let vm_dir = vm_dir_path(&h, vm_id);
+    // Missing pin on a restored_paused or resuming marker must still fail
+    // closed before any adapter call.
     write_marker(
         &vm_dir,
         &RestoreMarker {
-            phase: RestorePhase::RestoreIntent,
+            phase: RestorePhase::RestoredPaused,
             snapshot_path: canonical_text.clone(),
             restore_options: options,
         },
     )
     .expect("write marker");
-
-    // Missing pin: fail closed before any adapter call.
     let missing = h
         .runtime
         .execute(restore_snapshot_entry_with_options(
@@ -12933,7 +12933,29 @@ async fn on_demand_restore_recovery_fails_closed_on_missing_or_tampered_pin() {
         .await;
     assert!(
         matches!(missing, Err(RuntimeFailure::Conflict)),
-        "missing OnDemand pin must fail closed: {missing:?}"
+        "missing OnDemand pin on restored_paused must fail closed: {missing:?}"
+    );
+    write_marker(
+        &vm_dir,
+        &RestoreMarker {
+            phase: RestorePhase::Resuming,
+            snapshot_path: canonical_text.clone(),
+            restore_options: options,
+        },
+    )
+    .expect("write resuming marker");
+    let resuming = h
+        .runtime
+        .execute(restore_snapshot_entry_with_options(
+            vm_id,
+            "op-ondemand-missing-pin-resuming",
+            "snap-1",
+            options,
+        ))
+        .await;
+    assert!(
+        matches!(resuming, Err(RuntimeFailure::Conflict)),
+        "missing OnDemand pin on resuming must fail closed: {resuming:?}"
     );
     assert!(h
         .adapter
@@ -12941,6 +12963,18 @@ async fn on_demand_restore_recovery_fails_closed_on_missing_or_tampered_pin() {
         .lock()
         .unwrap()
         .is_empty());
+
+    // Retryable restore_intent may have rolled back to no pin; a matching pin
+    // remains required for RestoredPaused/Resuming but not this dead intent.
+    write_marker(
+        &vm_dir,
+        &RestoreMarker {
+            phase: RestorePhase::RestoreIntent,
+            snapshot_path: canonical_text.clone(),
+            restore_options: options,
+        },
+    )
+    .expect("write intent marker");
 
     // Valid pin but tampered snapshot artifact: fail closed before restore.
     let pin = on_demand_restore_pin(&canonical);
@@ -12989,6 +13023,92 @@ async fn on_demand_restore_recovery_fails_closed_on_missing_or_tampered_pin() {
             .as_ref(),
         Some(&pin),
         "recovery must not clear the active OnDemand pin"
+    );
+}
+
+#[tokio::test]
+async fn on_demand_restore_intent_missing_pin_requires_proven_dead_vmm() {
+    use chv_common::restore_options::{MemoryRestoreMode, RestoreOptions};
+
+    let h = harness(None);
+    let options = RestoreOptions {
+        prefault: Some(false),
+        memory_restore_mode: Some(MemoryRestoreMode::OnDemand),
+    };
+
+    // With a live VMM, a missing pin on RestoreIntent still fails closed.
+    let live_id = "vm-ondemand-intent-missing-live";
+    let live_snapshot = seed_snapshot_restore(&h, live_id, "snap-1");
+    let live_canonical = std::fs::canonicalize(&live_snapshot)
+        .expect("canonical snapshot")
+        .to_string_lossy()
+        .into_owned();
+    write_marker(
+        &vm_dir_path(&h, live_id),
+        &RestoreMarker {
+            phase: RestorePhase::RestoreIntent,
+            snapshot_path: live_canonical,
+            restore_options: options,
+        },
+    )
+    .expect("write marker");
+    h.adapter.seed_vm(live_id, "Running");
+    let live = h
+        .runtime
+        .execute(restore_snapshot_entry_with_options(
+            live_id,
+            "op-ondemand-intent-missing-live",
+            "snap-1",
+            options,
+        ))
+        .await;
+    assert!(
+        matches!(live, Err(RuntimeFailure::Conflict)),
+        "live VMM with missing OnDemand pin must fail closed: {live:?}"
+    );
+
+    // With the VMM proven dead, the retryable intent is allowed to re-enter the
+    // real restore path so the durable pin can be recreated.
+    let dead_id = "vm-ondemand-intent-missing-dead";
+    let dead_snapshot = seed_snapshot_restore(&h, dead_id, "snap-1");
+    let dead_canonical = std::fs::canonicalize(&dead_snapshot)
+        .expect("canonical snapshot")
+        .to_string_lossy()
+        .into_owned();
+    write_marker(
+        &vm_dir_path(&h, dead_id),
+        &RestoreMarker {
+            phase: RestorePhase::RestoreIntent,
+            snapshot_path: dead_canonical.clone(),
+            restore_options: options,
+        },
+    )
+    .expect("write marker");
+    let recovered = h
+        .runtime
+        .execute(restore_snapshot_entry_with_options(
+            dead_id,
+            "op-ondemand-intent-missing-dead",
+            "snap-1",
+            options,
+        ))
+        .await;
+    assert!(
+        recovered.is_ok(),
+        "proven-dead RestoreIntent with missing pin must retry: {recovered:?}"
+    );
+    assert_eq!(
+        h.adapter
+            .restore_snapshot_fresh_calls
+            .lock()
+            .unwrap()
+            .as_slice(),
+        &[(
+            dead_id.to_string(),
+            dead_canonical,
+            Some("op-ondemand-intent-missing-dead".to_string()),
+        )],
+        "only the proven-dead intent may reach the adapter"
     );
 }
 

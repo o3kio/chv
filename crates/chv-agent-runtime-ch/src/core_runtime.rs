@@ -1304,6 +1304,18 @@ impl CloudHypervisorCoreRuntime {
             return Ok(());
         }
         let Some(pin) = pin else {
+            // A failed fresh OnDemand attempt rolls back to RestoreIntent and
+            // (usually) restores the previous pin, which is None on a first
+            // attempt. Only RestoreIntent may retry without a pin, and only
+            // after the phase-specific liveness probe proves the VMM dead;
+            // RestoredPaused/Resuming still require the durable pin here.
+            if marker.phase == RestorePhase::RestoreIntent {
+                warn!(
+                    snapshot = %marker.snapshot_path,
+                    "OnDemand restore_intent marker has no durable pin after rollback; deferring to proven-dead liveness check"
+                );
+                return Ok(());
+            }
             warn!(
                 snapshot = %marker.snapshot_path,
                 "OnDemand restore marker is missing its durable restore pin; failing closed"

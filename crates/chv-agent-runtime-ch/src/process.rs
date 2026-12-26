@@ -2753,6 +2753,11 @@ pub struct ProcessCloudHypervisorAdapter {
     /// worker-side `timeout_s` + grace.
     #[cfg(test)]
     migration_completion_timeout_override: Option<std::time::Duration>,
+    /// Issue #1259 review test seam: retain the staged snapshot copy and fail
+    /// after staging but before the durable pin write, modelling an agent
+    /// crash in that exact window.
+    #[cfg(test)]
+    crash_after_restore_staging: bool,
 }
 
 /// Node configuration for the guest-liveness (boot) watchdog. Mirrors
@@ -3017,6 +3022,8 @@ impl ProcessCloudHypervisorAdapter {
             migration_http_send_timeout_override: None,
             #[cfg(test)]
             migration_completion_timeout_override: None,
+            #[cfg(test)]
+            crash_after_restore_staging: false,
         }
     }
 
@@ -12614,6 +12621,28 @@ impl ProcessCloudHypervisorAdapter {
         }
     }
 
+    fn map_shared_pin_error(error: chv_common::restore_pin::RestorePinError) -> ChvError {
+        warn!(error = %error, "restore pin/guard failed validation; failing closed");
+        ChvError::Precondition {
+            code: "RESTORE_PIN_INVALID".to_string(),
+            reason: error.to_string(),
+        }
+    }
+
+    async fn acquire_restore_guard_lock_at(
+        vm_dir: &Path,
+    ) -> Result<chv_common::restore_pin::RestoreGuardLock, ChvError> {
+        let vm_dir = vm_dir.to_path_buf();
+        let acquired = tokio::task::spawn_blocking(move || {
+            chv_common::restore_pin::acquire_restore_guard_lock_at_vm_dir(&vm_dir)
+        })
+        .await
+        .map_err(|error| ChvError::Internal {
+            reason: format!("restore guard lock task failed: {error}"),
+        })?;
+        acquired.map_err(Self::map_shared_pin_error)
+    }
+
     fn map_restore_options_error(
         error: chv_common::restore_options::RestoreOptionsError,
     ) -> ChvError {
@@ -12669,6 +12698,70 @@ impl ProcessCloudHypervisorAdapter {
         self.release_restore_pin_at(&vm_dir)
     }
 
+    /// Remove `.restore-staging-*` directories that no durable OnDemand pin
+    /// references, but only after the shared restore guard lock is held and a
+    /// live VMM is proven absent. Symlinks, unexpected contents, and staging
+    /// referenced by a valid pin are preserved untouched.
+    async fn cleanup_unreferenced_restore_staging_for_vm(
+        &self,
+        vm_id: &str,
+        vm_dir: &Path,
+    ) -> Result<(), ChvError> {
+        let _restore_guard_lock = Self::acquire_restore_guard_lock_at(vm_dir).await?;
+        match self.liveness_for_marker_vm(vm_id, vm_dir).await? {
+            Liveness::Exited => {}
+            Liveness::Alive => return Ok(()),
+            Liveness::Unknown(reason) => {
+                warn!(
+                    vm_id = %vm_id,
+                    path = %vm_dir.display(),
+                    reason = %reason,
+                    "preserving restore staging: cannot prove no live VMM owns the runtime dir"
+                );
+                return Ok(());
+            }
+        }
+        let pin = restore_marker::read_pin(vm_dir).map_err(Self::map_pin_error)?;
+        let confined = restore_marker::ConfinedVmDir::open(vm_dir)
+            .map_err(|reason| Self::marker_precondition("RESTORE_VM_DIR_INVALID", reason))?;
+        let mut referenced = BTreeSet::new();
+        if let Some(pin) = pin {
+            if let Some(staging) = &pin.staging_snapshot_path {
+                let leaf = Path::new(staging)
+                    .strip_prefix(confined.canonical_path())
+                    .ok()
+                    .and_then(|suffix| {
+                        let mut components = suffix.components();
+                        match (components.next(), components.next()) {
+                            (Some(std::path::Component::Normal(name)), None) => {
+                                name.to_str().map(str::to_string)
+                            }
+                            _ => None,
+                        }
+                    })
+                    .ok_or_else(|| {
+                        Self::marker_precondition(
+                            "RESTORE_PIN_INVALID",
+                            "restore pin staging path is not a direct child of the vm runtime dir",
+                        )
+                    })?;
+                referenced.insert(leaf);
+            }
+        }
+        let removed = confined
+            .cleanup_unreferenced_staging(&referenced)
+            .map_err(|reason| Self::marker_precondition("RESTORE_VM_DIR_INVALID", reason))?;
+        if !removed.is_empty() {
+            info!(
+                vm_id = %vm_id,
+                path = %vm_dir.display(),
+                removed = ?removed,
+                "removed unreferenced restore staging directories"
+            );
+        }
+        Ok(())
+    }
+
     /// Clear restore marker and OnDemand pin together after the VMM is
     /// proven gone. Pin release runs first so a failure keeps the marker for
     /// retry rather than dropping all durable restore state at once.
@@ -12700,6 +12793,13 @@ impl ProcessCloudHypervisorAdapter {
             return Ok(None);
         }
         let Some(pin) = pin else {
+            // A retryable RestoreIntent from a failed fresh restore may have
+            // rolled the pin back to None. The phase-specific liveness proof
+            // must still prove the VMM dead before a retry stages/recreates
+            // the pin; RestoredPaused/Resuming always require the pin.
+            if marker.phase == RestorePhase::RestoreIntent {
+                return Ok(None);
+            }
             return Err(Self::marker_precondition(
                 "RESTORE_PIN_INVALID",
                 "OnDemand restore marker is missing its durable restore pin",
@@ -12903,6 +13003,13 @@ impl ProcessCloudHypervisorAdapter {
             .resolve()
             .map_err(Self::map_restore_options_error)?;
         let api_socket = self.get_vm_socket(vm_id).await?;
+        // Serialize legacy restore pin/start with snapshot delete; the lock
+        // is held through the canonical-path vm.restore request and any
+        // definite-refusal pin cleanup.
+        let restore_guard_lock = match self.restore_marker_vm_dir(vm_id) {
+            Some(vm_dir) => Some(Self::acquire_restore_guard_lock_at(&vm_dir).await?),
+            None => None,
+        };
         let mut restore_pin_vm_dir: Option<PathBuf> = None;
 
         if resolved.requires_snapshot_backing() {
@@ -13012,16 +13119,51 @@ impl ProcessCloudHypervisorAdapter {
                 });
             }
         };
-        let status =
-            match Self::ch_api_request(&api_socket, "PUT", "/api/v1/vm.restore", Some(&body)).await
-            {
-                Ok(status) => status,
-                Err(error) => {
-                    rollback_written_pin();
-                    return Err(error);
+        // A legacy OnDemand restore reads the canonical snapshot directly, so
+        // a reply loss after delivery must retain the pin and fail closed as
+        // ambiguous; only provable pre-send failures or definite refusals
+        // clear it.
+        let (status, _response_body) = match Self::ch_api_request_with_body_post_send_unknown(
+            &api_socket,
+            "PUT",
+            "/api/v1/vm.restore",
+            Some(&body),
+            "vm.restore",
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(error @ (ChvError::OutcomeUnknown { .. } | ChvError::Timeout { .. })) => {
+                // The durable pin is already written, so deletion is refused
+                // independently; release the guard before the best-effort
+                // state probe. Never authorize clearing the pin or claiming
+                // the restore did not apply from an ambiguous outcome.
+                drop(restore_guard_lock);
+                match self.observed_vm_state(vm_id).await {
+                    Some(state) => warn!(
+                        vm_id = %vm_id,
+                        state = %state,
+                        error = ?error,
+                        "legacy vm.restore outcome is ambiguous; retaining OnDemand restore pin"
+                    ),
+                    None => warn!(
+                        vm_id = %vm_id,
+                        error = ?error,
+                        "legacy vm.restore outcome is ambiguous and vm.info is unavailable; retaining OnDemand restore pin"
+                    ),
                 }
-            };
+                return Err(error);
+            }
+            Err(error) => {
+                // Connection failure before the request was delivered is a
+                // provable pre-send failure; the restore cannot have applied.
+                rollback_written_pin();
+                return Err(error);
+            }
+        };
         if let Err(error) = Self::expect_status(status, "vm.restore") {
+            // A delivered non-2xx response is a definite VMM refusal; the
+            // restore did not apply, so release the freshly written pin.
             rollback_written_pin();
             return Err(error);
         }
@@ -13074,6 +13216,10 @@ impl ProcessCloudHypervisorAdapter {
                 ),
             ));
         }
+        // Serialize pin validation + snapshot staging + durable pin creation
+        // with the BFF snapshot-delete guard. Held until the durable pin (or
+        // the private staged copy for Copy restores) is committed.
+        let restore_guard_lock = Self::acquire_restore_guard_lock_at(&vm_dir).await?;
         let confined_vm_dir = Arc::new(
             restore_marker::ConfinedVmDir::open(&vm_dir)
                 .map_err(|reason| Self::marker_precondition("RESTORE_VM_DIR_INVALID", reason))?,
@@ -13199,6 +13345,16 @@ impl ProcessCloudHypervisorAdapter {
             field: "snapshot_dir".to_string(),
             reason,
         })?;
+        #[cfg(test)]
+        if self.crash_after_restore_staging {
+            // Model an abrupt agent crash after the private staging copy was
+            // materialized but before the durable pin write: retain the
+            // staging handle so Drop cannot clean it up.
+            staged.retain();
+            return Err(ChvError::Internal {
+                reason: "injected crash between restore staging and pin write".to_string(),
+            });
+        }
         let ondemand_pin = if resolved.requires_snapshot_backing() {
             let canonical_artifacts = restore_marker::fingerprint_snapshot_dir(&canonical_path)
                 .map_err(|reason| Self::marker_precondition("RESTORE_PIN_INVALID", reason))?;
@@ -13387,6 +13543,9 @@ impl ProcessCloudHypervisorAdapter {
                 return Err(Self::map_pin_error(error));
             }
         }
+        // The durable pin (OnDemand) or private staging copy (Copy) now makes
+        // the restore independent of any concurrent snapshot deletion.
+        drop(restore_guard_lock);
 
         let mut cmd = tokio::process::Command::new(&self.chv_binary);
         cmd.arg("--no-shutdown")
@@ -14830,6 +14989,18 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // Only after the stop is proven complete: a failed stop keeps the
         // restore marker/pin (fail-closed) so it cannot pretend the VM is clean.
         self.clear_restore_state_for_vm(vm_id)?;
+        if let Some(vm_dir) = self.restore_marker_vm_dir(vm_id) {
+            if let Err(error) = self
+                .cleanup_unreferenced_restore_staging_for_vm(vm_id, &vm_dir)
+                .await
+            {
+                warn!(
+                    vm_id = %vm_id,
+                    error = %error,
+                    "failed to clean unreferenced restore staging after stop; preserving it fail-closed"
+                );
+            }
+        }
         __guard.succeeded = true;
         Ok(())
     }
@@ -14890,6 +15061,10 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // the persisted config so a clear failure leaves enough on-disk
         // evidence for a retry (the untracked delete path also clears it).
         self.clear_restore_state_for_vm(vm_id)?;
+        if let Some(vm_dir) = vm_dir.as_deref() {
+            self.cleanup_unreferenced_restore_staging_for_vm(vm_id, vm_dir)
+                .await?;
+        }
         // Remove the runtime artifacts this adapter owns: the api socket,
         // the pid file and the persisted creation payload. Disk images and
         // the VM directory itself belong to the storage/authority layers.
@@ -18474,6 +18649,8 @@ impl ProcessCloudHypervisorAdapter {
         // delete completed.
         self.release_restore_pin_at(&vm_dir)?;
         restore_marker::clear_marker(&vm_dir).map_err(Self::map_marker_error)?;
+        self.cleanup_unreferenced_restore_staging_for_vm(vm_id, &vm_dir)
+            .await?;
         // The same adapter-owned artifact set as the tracked path; disk
         // images and the VM directory itself belong to the
         // storage/authority layers.
@@ -18575,6 +18752,16 @@ impl ProcessCloudHypervisorAdapter {
             }
             let vm_dir = entry.path();
             let api_socket = vm_dir.join("vm.sock");
+            if let Err(error) = self
+                .cleanup_unreferenced_restore_staging_for_vm(&vm_id, &vm_dir)
+                .await
+            {
+                warn!(
+                    vm_id = %vm_id,
+                    error = %error,
+                    "failed to clean unreferenced restore staging during adoption; preserving it fail-closed"
+                );
+            }
 
             // Never adopt over a tracked entry: a second adoption pass
             // (or a split-brain peer agent on the same runtime root) must
@@ -39390,6 +39577,12 @@ def handle(conn):
                 pass
         log(request_entry)
         mode = load_mode()
+        if path == "/api/v1/vm.restore" and method == "PUT":
+            if mode.get("restore_consume_then_close"):
+                return
+            if mode.get("restore_consume_then_hang"):
+                time.sleep(float(mode.get("restore_hang_secs", 60)))
+                return
         status = 200
         reason = "OK"
         resp_body = "{}"
@@ -39703,6 +39896,46 @@ while True:
             },
         )
         .unwrap();
+    }
+
+    fn restore_core_entry(
+        vm_id: &str,
+        op_id: &str,
+        snapshot_path: &str,
+        restore_options: chv_common::restore_options::RestoreOptions,
+    ) -> OperationJournalEntry {
+        let command = MutationCommand::RestoreSnapshot {
+            vm_id: VmId::new(vm_id).unwrap(),
+            snapshot_path: snapshot_path.to_string(),
+            expected_generation: ResourceVersion::ONE,
+            restore_options,
+        };
+        OperationJournalEntry {
+            operation: Operation {
+                id: OperationId::new(op_id).unwrap(),
+                kind: OperationKind::RestoreSnapshot,
+                subject: OperationSubject::Vm(VmId::new(vm_id).unwrap()),
+                status: OperationStatus::Running,
+                request_fingerprint: "fingerprint".to_string(),
+                attempt_count: 1,
+                max_attempts: 3,
+            },
+            request: serde_json::json!({"command": command, "expected_vm_version": 1}),
+            result: None,
+            error: None,
+            request_metadata: None,
+            recovery_assessment: None,
+            update_vm_effect: None,
+            update_vm_platform_assigned: None,
+        }
+    }
+
+    fn seed_unreferenced_staging(vm_dir: &Path, name: &str) {
+        let staging = vm_dir.join(name);
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("config.json"), b"{}").unwrap();
+        std::fs::write(staging.join("state.json"), b"{}").unwrap();
+        std::fs::write(staging.join("memory-ranges"), b"").unwrap();
     }
 
     #[tokio::test]
@@ -46388,6 +46621,182 @@ while True:
             "failed legacy OnDemand restore must clear its pin"
         );
         cleanup_adapter_vm(&fixture.adapter, vm_id).await;
+
+        // A provably pre-send connection failure (no listener on the tracked
+        // socket) cannot have applied, so it also releases the pin.
+        let vm_id = "vm-legacy-ondemand-presend";
+        let fixture = restore_fixture(vm_id, false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        insert_vm_process(
+            &fixture.adapter,
+            vm_id,
+            super::vm_api_socket(&fixture.vm_dir),
+            VmmChild::Dead,
+        )
+        .await;
+        let result = fixture
+            .adapter
+            .restore_snapshot_with_options(
+                vm_id,
+                &canonical,
+                &restore_ondemand_options(),
+                Some("op-legacy-ondemand-presend"),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(ChvError::Io { .. })),
+            "pre-send connection failure should remain Io: {result:?}"
+        );
+        assert_eq!(
+            crate::restore_marker::read_pin(&fixture.vm_dir).unwrap(),
+            None,
+            "provably pre-send failure must release its pin"
+        );
+    }
+
+    #[tokio::test]
+    async fn ondemand_legacy_restore_retains_pin_on_post_send_ambiguity() {
+        let vm_id = "vm-legacy-ondemand-ambiguous";
+        let fixture = restore_fixture(vm_id, false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        // The fake VMM consumes and logs the complete request, then closes the
+        // connection without replying. The restore may already have applied.
+        write_fake_mode(
+            &fixture.vm_dir,
+            serde_json::json!({ "restore_consume_then_close": true }),
+        );
+        let live = spawn_external_fake_ch(&fixture).await;
+        insert_vm_process(
+            &fixture.adapter,
+            vm_id,
+            super::vm_api_socket(&fixture.vm_dir),
+            VmmChild::Owned(live),
+        )
+        .await;
+        let error = fixture
+            .adapter
+            .restore_snapshot_with_options(
+                vm_id,
+                &canonical,
+                &restore_ondemand_options(),
+                Some("op-legacy-ondemand-ambiguous"),
+            )
+            .await
+            .expect_err("reply loss after delivery must be ambiguous");
+        assert!(
+            matches!(error, ChvError::OutcomeUnknown { ref operation, .. } if operation == "vm.restore"),
+            "expected OutcomeUnknown(vm.restore), got {error:?}"
+        );
+        assert!(
+            fake_requests(&fixture.vm_dir)
+                .iter()
+                .any(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.restore"),
+            "fake CH must have consumed the restore request before closing"
+        );
+        let pin = crate::restore_marker::read_pin(&fixture.vm_dir)
+            .unwrap()
+            .expect("ambiguous legacy OnDemand restore must retain its durable pin");
+        assert_eq!(pin.canonical_snapshot_path, canonical);
+        assert_eq!(pin.staging_snapshot_path, None);
+        assert!(
+            chv_common::restore_pin::pin_protects_snapshot(
+                &pin,
+                &fixture.runtime_root,
+                vm_id,
+                &fixture.snapshot_dir.to_string_lossy()
+            )
+            .unwrap(),
+            "retained pin must keep refusing snapshot deletion"
+        );
+        cleanup_adapter_vm(&fixture.adapter, vm_id).await;
+    }
+
+    /// #1259 finding 1: a restore start must block on the shared guard lock
+    /// until a concurrent snapshot delete has removed the canonical artifact,
+    /// then fail closed without staging or pinning a deleted snapshot.
+    #[tokio::test]
+    async fn snapshot_delete_guard_serializes_fresh_ondemand_restore_start() {
+        let vm_id = "vm-fresh-guard-serialize";
+        let fixture = restore_fixture(vm_id, false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        let guard = chv_common::restore_pin::acquire_restore_guard_lock_at_vm_dir(&fixture.vm_dir)
+            .expect("hold shared restore guard like a snapshot delete");
+        let options = restore_ondemand_options();
+        let mut restore = Box::pin(fixture.adapter.restore_snapshot_fresh_with_options(
+            vm_id,
+            &canonical,
+            &options,
+            Some("op-fresh-guard-serialize"),
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(250), &mut restore)
+                .await
+                .is_err(),
+            "fresh restore must block while the shared snapshot-delete guard is held"
+        );
+        std::fs::remove_dir_all(&fixture.snapshot_dir).unwrap();
+        drop(guard);
+        let result = restore.await;
+        assert!(
+            result.is_err(),
+            "restore must fail closed after its snapshot artifact was deleted under the guard: {result:?}"
+        );
+        assert!(staging_entries(&fixture.vm_dir).is_empty());
+        assert_eq!(
+            crate::restore_marker::read_pin(&fixture.vm_dir).unwrap(),
+            None
+        );
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            None
+        );
+        assert!(fake_requests(&fixture.vm_dir).is_empty());
+        assert!(fake_started_pids(&fixture.vm_dir).is_empty());
+    }
+
+    /// #1259 finding 1: legacy OnDemand restore also validates/pins under the
+    /// shared guard, so a concurrent delete that unlinks the canonical snapshot
+    /// first makes the restore fail closed without writing a pin.
+    #[tokio::test]
+    async fn snapshot_delete_guard_serializes_legacy_ondemand_restore_start() {
+        let vm_id = "vm-legacy-guard-serialize";
+        let fixture = restore_fixture(vm_id, false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        insert_vm_process(
+            &fixture.adapter,
+            vm_id,
+            super::vm_api_socket(&fixture.vm_dir),
+            VmmChild::Dead,
+        )
+        .await;
+        let guard = chv_common::restore_pin::acquire_restore_guard_lock_at_vm_dir(&fixture.vm_dir)
+            .expect("hold shared restore guard like a snapshot delete");
+        let options = restore_ondemand_options();
+        let mut restore = Box::pin(fixture.adapter.restore_snapshot_with_options(
+            vm_id,
+            &canonical,
+            &options,
+            Some("op-legacy-guard-serialize"),
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(250), &mut restore)
+                .await
+                .is_err(),
+            "legacy restore must block while the shared snapshot-delete guard is held"
+        );
+        std::fs::remove_dir_all(&fixture.snapshot_dir).unwrap();
+        drop(guard);
+        let result = restore.await;
+        assert!(
+            result.is_err(),
+            "legacy restore must fail closed after its snapshot artifact was deleted under the guard: {result:?}"
+        );
+        assert_eq!(
+            crate::restore_marker::read_pin(&fixture.vm_dir).unwrap(),
+            None
+        );
+        assert!(fake_requests(&fixture.vm_dir).is_empty());
+        cleanup_adapter_vm(&fixture.adapter, vm_id).await;
     }
 
     #[tokio::test]
@@ -46646,5 +47055,277 @@ while True:
                 "retry child pid {pid} must be reaped"
             );
         }
+    }
+
+    /// #1259 finding 3: a failed first OnDemand fresh restore rolls the marker
+    /// back to RestoreIntent and clears the freshly written pin back to None.
+    /// The Core runtime must allow a proven-dead intent retry through the real
+    /// adapter so the durable pin and private staging are recreated.
+    #[tokio::test]
+    async fn ondemand_core_retry_after_real_adapter_rollback_recreates_pin() {
+        let vm_id = "vm-ondemand-real-rollback-retry";
+        let fixture = restore_fixture(vm_id, false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        let options = restore_ondemand_options();
+        let adapter = Arc::new(ProcessCloudHypervisorAdapter::new(fixture.bin.clone()));
+        adapter
+            .adopt_running_vms(&fixture.runtime_root)
+            .await
+            .unwrap();
+        let runtime = CloudHypervisorCoreRuntime::new(
+            adapter.clone(),
+            Arc::new(MockHostResourceController::new()),
+            fixture.runtime_root.clone(),
+        );
+
+        write_fake_mode(
+            &fixture.vm_dir,
+            serde_json::json!({ "restore_status": 500 }),
+        );
+        let first = runtime
+            .execute(restore_core_entry(
+                vm_id,
+                "op-real-rollback-first",
+                &canonical,
+                options,
+            ))
+            .await;
+        assert!(
+            matches!(first, Err(RuntimeFailure::Internal)),
+            "first OnDemand restore failure must be Internal, got {first:?}"
+        );
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir)
+                .unwrap()
+                .expect("retryable marker"),
+            crate::restore_marker::RestoreMarker {
+                phase: crate::restore_marker::RestorePhase::RestoreIntent,
+                snapshot_path: canonical.clone(),
+                restore_options: options,
+            },
+            "adapter rollback must restore the Core-written RestoreIntent marker"
+        );
+        assert_eq!(
+            crate::restore_marker::read_pin(&fixture.vm_dir).unwrap(),
+            None,
+            "adapter rollback must clear the first attempt's durable pin"
+        );
+        assert!(
+            staging_entries(&fixture.vm_dir).is_empty(),
+            "adapter rollback must remove the failed attempt's staging"
+        );
+        assert!(adapter.vms.read().await.is_empty());
+
+        // Restart the adapter to also cover a fresh process reading the
+        // rolled-back RestoreIntent with no pin and a proven-dead VMM.
+        drop(runtime);
+        let restarted = Arc::new(ProcessCloudHypervisorAdapter::new(fixture.bin.clone()));
+        restarted
+            .adopt_running_vms(&fixture.runtime_root)
+            .await
+            .unwrap();
+        let restarted_runtime = CloudHypervisorCoreRuntime::new(
+            restarted.clone(),
+            Arc::new(MockHostResourceController::new()),
+            fixture.runtime_root.clone(),
+        );
+        write_fake_mode(&fixture.vm_dir, serde_json::json!({}));
+        let retry = restarted_runtime
+            .execute(restore_core_entry(
+                vm_id,
+                "op-real-rollback-retry",
+                &canonical,
+                options,
+            ))
+            .await;
+        assert!(
+            retry.is_ok(),
+            "proven-dead RestoreIntent retry must recreate pin and succeed: {retry:?}"
+        );
+        let pin = crate::restore_marker::read_pin(&fixture.vm_dir)
+            .unwrap()
+            .expect("retry must recreate the durable OnDemand pin");
+        assert_eq!(pin.canonical_snapshot_path, canonical);
+        assert_eq!(
+            pin.memory_restore_mode,
+            chv_common::restore_options::MemoryRestoreMode::OnDemand
+        );
+        assert!(pin
+            .staging_snapshot_path
+            .as_deref()
+            .is_some_and(|p| Path::new(p).is_dir()));
+        assert_eq!(staging_entries(&fixture.vm_dir).len(), 1);
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir)
+                .unwrap()
+                .unwrap()
+                .phase,
+            crate::restore_marker::RestorePhase::RestoredPaused
+        );
+        cleanup_adapter_vm(&restarted, vm_id).await;
+    }
+
+    /// #1259 finding 4: a crash after private staging is materialized but
+    /// before the durable pin is written leaves an unreferenced staging dir;
+    /// restart adoption and delete must clean it fail-closed.
+    #[tokio::test]
+    async fn ondemand_crash_between_staging_and_pin_is_cleaned_on_restart_and_delete() {
+        let vm_id = "vm-staging-crash";
+        let mut fixture = restore_fixture(vm_id, false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        let options = restore_ondemand_options();
+        crate::restore_marker::write_marker(
+            &fixture.vm_dir,
+            &crate::restore_marker::RestoreMarker {
+                phase: crate::restore_marker::RestorePhase::RestoreIntent,
+                snapshot_path: canonical.clone(),
+                restore_options: options,
+            },
+        )
+        .unwrap();
+        fixture.adapter.crash_after_restore_staging = true;
+        let error = fixture
+            .adapter
+            .restore_snapshot_fresh_with_options(
+                vm_id,
+                &canonical,
+                &options,
+                Some("op-staging-crash"),
+            )
+            .await
+            .expect_err("injected crash must fail the restore call");
+        assert!(
+            matches!(error, ChvError::Internal { ref reason } if reason.contains("injected crash")),
+            "unexpected crash seam error: {error:?}"
+        );
+        assert_eq!(
+            staging_entries(&fixture.vm_dir).len(),
+            1,
+            "crash seam must leak the staged copy before pin creation"
+        );
+        assert_eq!(
+            crate::restore_marker::read_pin(&fixture.vm_dir).unwrap(),
+            None
+        );
+        assert!(fixture.adapter.vms.read().await.is_empty());
+
+        // Startup adoption proves no live VMM owns the directory and removes
+        // the unreferenced staging dir while leaving the retryable marker.
+        let restarted = ProcessCloudHypervisorAdapter::new(fixture.bin.clone());
+        restarted
+            .adopt_running_vms(&fixture.runtime_root)
+            .await
+            .unwrap();
+        assert!(
+            staging_entries(&fixture.vm_dir).is_empty(),
+            "adoption must clean crash-leaked unreferenced restore staging"
+        );
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir)
+                .unwrap()
+                .unwrap()
+                .phase,
+            crate::restore_marker::RestorePhase::RestoreIntent
+        );
+
+        restarted
+            .delete_vm(vm_id, Some("op-delete-after-staging-crash"))
+            .await
+            .unwrap();
+        assert!(staging_entries(&fixture.vm_dir).is_empty());
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            None
+        );
+        assert_eq!(
+            crate::restore_marker::read_pin(&fixture.vm_dir).unwrap(),
+            None
+        );
+    }
+
+    /// #1259 finding 4: cleanup preserves pin-referenced staging while dead,
+    /// skips cleanup entirely while a live VMM owns the directory, and removes
+    /// unreferenced staging only after a proven-dead proof.
+    #[tokio::test]
+    async fn restore_staging_cleanup_preserves_pinned_live_and_unexpected_entries() {
+        let vm_id = "vm-staging-preserve";
+        let fixture = restore_fixture(vm_id, false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        fixture
+            .adapter
+            .restore_snapshot_fresh_with_options(
+                vm_id,
+                &canonical,
+                &restore_ondemand_options(),
+                Some("op-staging-preserve"),
+            )
+            .await
+            .unwrap();
+        let pin = crate::restore_marker::read_pin(&fixture.vm_dir)
+            .unwrap()
+            .expect("OnDemand pin");
+        let pinned_dir = PathBuf::from(pin.staging_snapshot_path.clone().unwrap());
+        let pinned_name = pinned_dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        seed_unreferenced_staging(&fixture.vm_dir, ".restore-staging-unreferenced");
+        // Unexpected content is preserved untouched even when unreferenced.
+        let unexpected = fixture.vm_dir.join(".restore-staging-unexpected");
+        std::fs::create_dir_all(&unexpected).unwrap();
+        std::fs::write(unexpected.join("foreign.bin"), b"keep").unwrap();
+
+        // A live VMM owns the runtime dir: adoption must skip staging cleanup.
+        let live_adopted = ProcessCloudHypervisorAdapter::new(fixture.bin.clone());
+        live_adopted
+            .adopt_running_vms(&fixture.runtime_root)
+            .await
+            .unwrap();
+        assert!(pinned_dir.is_dir(), "pin-referenced staging must survive");
+        assert!(fixture
+            .vm_dir
+            .join(".restore-staging-unreferenced")
+            .is_dir());
+        assert!(unexpected.is_dir());
+        drop(live_adopted);
+
+        // Kill and reap the original owned child (leaving the durable pin and
+        // marker untouched, as after a crash). Once the VMM is dead, cleanup
+        // removes only the safe unreferenced staging dir; the pin-referenced
+        // and unexpected dirs stay untouched.
+        let proc = fixture.adapter.vms.write().await.remove(vm_id);
+        if let Some(proc) = proc {
+            match proc.child {
+                VmmChild::Owned(mut child) => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                }
+                _ => panic!("expected owned child"),
+            }
+        }
+        let dead_adopted = ProcessCloudHypervisorAdapter::new(fixture.bin.clone());
+        dead_adopted
+            .adopt_running_vms(&fixture.runtime_root)
+            .await
+            .unwrap();
+        assert!(pinned_dir.is_dir(), "pin-referenced staging must be kept");
+        assert!(!fixture
+            .vm_dir
+            .join(".restore-staging-unreferenced")
+            .is_dir());
+        assert!(unexpected.join("foreign.bin").is_file());
+
+        // Delete releases the pin/referenced staging too; unexpected content
+        // remains preserved fail-closed for an operator.
+        dead_adopted
+            .delete_vm(vm_id, Some("op-delete-preserve"))
+            .await
+            .unwrap();
+        assert!(!pinned_dir.exists());
+        assert!(staging_entries(&fixture.vm_dir)
+            .iter()
+            .all(|name| name != &pinned_name));
+        assert!(unexpected.join("foreign.bin").is_file());
     }
 }
