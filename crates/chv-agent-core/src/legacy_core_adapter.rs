@@ -2545,9 +2545,7 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
                     field: "firmware_artifact".to_string(),
                     reason: "v1 firmware boot requires firmware_artifact".to_string(),
                 })?;
-            let mut boot = BootSpec::firmware_v1(firmware)?;
-            boot.initial_disk = seed_path.map(str::to_string);
-            boot
+            BootSpec::firmware_v1(firmware)?
         }
         Some(cellhv_core_types::BootMode::DirectKernel) => {
             if spec.firmware_path.is_some() {
@@ -2580,9 +2578,7 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
                     field: "cmdline".to_string(),
                     reason: "direct_kernel boot requires cmdline".to_string(),
                 })?;
-            let mut boot = BootSpec::direct_kernel(boot_set, cmdline)?;
-            boot.initial_disk = seed_path.map(str::to_string);
-            boot
+            BootSpec::direct_kernel(boot_set, cmdline)?
         }
         None => {
             if spec.boot_set_digest.is_some()

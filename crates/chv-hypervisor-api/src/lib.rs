@@ -133,6 +133,10 @@ pub struct VmConfig {
     pub initramfs_path: Option<PathBuf>,
     /// Direct-kernel command line (contract §7).
     pub cmdline: Option<String>,
+    /// Durable v1 boot identity (contract §6/§7) carried only in memory and
+    /// persisted in the per-VM `vm-boot-identity.json` sidecar; never written
+    /// into `vm-config.json`. `None` preserves the legacy path-based behavior.
+    pub boot_identity: Option<cellhv_core_types::VmBootSpecV1>,
     pub disks: Vec<VmDiskConfig>,
     pub nics: Vec<VmNicConfig>,
     pub api_socket_path: PathBuf,

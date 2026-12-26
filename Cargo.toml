@@ -30,6 +30,7 @@ members = [
     "crates/cellhv-core-runtime-owner",
     "crates/cellhv-core-runtime-ownership",
     "crates/cellhv-core-recovery",
+    "crates/chv-boot-artifacts",
     "crates/chv-agent-runtime-ch",
     "crates/chv-monitor-collectors",
     "crates/chv-monitoring-core",

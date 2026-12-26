@@ -883,6 +883,7 @@ mod tests {
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         }
     }
 

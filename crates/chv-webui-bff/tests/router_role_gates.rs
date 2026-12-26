@@ -330,6 +330,47 @@ async fn drift_lets_operator_through_to_handler() {
 }
 
 // ---------------------------------------------------------------------------
+// ADR-022: image boot-artifact preparation is an operator mutation and must
+// stay behind the operator role gate (never the viewer read block).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn image_prepare_boot_rejects_viewer_with_403() {
+    let state = build_state().await;
+    let viewer = token_for(&state, "viewer");
+    let status = post_with_token(
+        state,
+        "/v1/images/prepare-boot",
+        &viewer,
+        r#"{"image_id":"img-any"}"#,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "viewer must not reach /v1/images/prepare-boot"
+    );
+}
+
+#[tokio::test]
+async fn image_prepare_boot_lets_operator_through_to_handler() {
+    let state = build_state().await;
+    let operator = token_for(&state, "operator");
+    let status = post_with_token(
+        state,
+        "/v1/images/prepare-boot",
+        &operator,
+        r#"{"image_id":"no-such-image"}"#,
+    )
+    .await;
+    assert_ne!(
+        status,
+        StatusCode::FORBIDDEN,
+        "operator must clear /v1/images/prepare-boot role gate"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Native alerting routes (#602 PR-6, query/alerts contract v1):
 // reads are Viewer-gated, rule/incident mutations are Operator-gated,
 // the delivery test is Admin-gated.

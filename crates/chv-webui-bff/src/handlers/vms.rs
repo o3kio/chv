@@ -307,6 +307,10 @@ pub async fn list_vms(
     let items: Vec<Value> = rows
         .into_iter()
         .map(|r| {
+            // Legacy desired-state rows have no v1 mode. Control-plane legacy
+            // dispatch supplies the configured firmware path to the agent, so
+            // the reported logical mode matches the actual legacy boot path
+            // and the documented CLI/API compatibility behavior.
             let boot_mode = r
                 .boot_v1_mode
                 .clone()
@@ -672,6 +676,10 @@ pub async fn get_vm(
                 })
                 .collect();
 
+            // Legacy desired-state rows have no v1 mode. Control-plane legacy
+            // dispatch supplies the configured firmware path to the agent, so
+            // the reported logical mode matches the actual legacy boot path
+            // and the documented CLI/API compatibility behavior.
             let boot_mode = r
                 .boot_v1_mode
                 .clone()
@@ -1108,6 +1116,7 @@ struct ImageBootLookupRow {
     source_url: Option<String>,
     boot_direct_kernel_capable: Option<i64>,
     version: Option<String>,
+    checksum: Option<String>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -1205,6 +1214,7 @@ pub async fn create_vm(
     let mut resolved_image_id: Option<String> = None;
     let mut resolved_direct_kernel_capable = false;
     let mut resolved_image_architecture: Option<String> = None;
+    let mut resolved_image_checksum: Option<String> = None;
     if image_ref != "default" && !image_ref.is_empty() {
         tracing::info!(%image_ref, "create_vm: looking up image in DB");
         // Resolve by image_id first; if that misses, by display name —
@@ -1216,7 +1226,7 @@ pub async fn create_vm(
         // resolve a DIFFERENT image whose display_name collides with
         // the id string.
         let id_row = sqlx::query_as::<_, ImageBootLookupRow>(
-            "SELECT image_id, source_url, boot_direct_kernel_capable, version FROM images WHERE image_id = ?",
+            "SELECT image_id, source_url, boot_direct_kernel_capable, version, checksum FROM images WHERE image_id = ?",
         )
         .bind(&image_ref)
         .fetch_optional(&state.pool)
@@ -1230,7 +1240,7 @@ pub async fn create_vm(
                     // rowid tiebreaker: created_at has second granularity and
                     // imports within the same second must still resolve
                     // deterministically to the most recently inserted row.
-                    "SELECT image_id, source_url, boot_direct_kernel_capable, version FROM images WHERE display_name = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    "SELECT image_id, source_url, boot_direct_kernel_capable, version, checksum FROM images WHERE display_name = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 )
                 .bind(&image_ref)
                 .fetch_optional(&state.pool)
@@ -1244,6 +1254,12 @@ pub async fn create_vm(
             resolved_direct_kernel_capable = row.boot_direct_kernel_capable.unwrap_or(0) == 1;
             resolved_image_architecture = row
                 .version
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            resolved_image_checksum = row
+                .checksum
                 .as_deref()
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
@@ -1307,32 +1323,115 @@ pub async fn create_vm(
             });
         }
         let image_id = resolved_image_id.as_deref().unwrap_or_default();
-        let row = sqlx::query_as::<_, ImageBootSetRow>(
-            r#"
-            SELECT boot_set_digest, architecture, kernel_release
-            FROM image_boot_sets
-            WHERE image_id = ?
-            ORDER BY created_at DESC, rowid DESC
-            LIMIT 1
-            "#,
-        )
-        .bind(image_id)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to look up image boot set: {}", e)))?
-        .ok_or_else(|| BffError::ClusterApi {
-            status: 422,
-            code: "BOOT_ARTIFACT_SET_MISSING".into(),
-            message:
-                "selected image has direct_kernel capability but no recorded boot artifact set"
-                    .into(),
-        })?;
+        let current_arch = std::env::consts::ARCH;
+        let expected_source_digest =
+            match resolved_image_checksum.as_deref() {
+                Some(raw) => Some(super::images::normalize_image_checksum(raw).map_err(
+                    |error| BffError::ClusterApi {
+                        status: 422,
+                        code: "BOOT_ARTIFACT_DIGEST_MISMATCH".into(),
+                        message: format!("recorded image checksum is invalid: {error}"),
+                    },
+                )?),
+                None => None,
+            };
+        if let Some(declared) = resolved_image_architecture.as_deref() {
+            if declared != current_arch {
+                return Err(BffError::ClusterApi {
+                    status: 422,
+                    code: "BOOT_ARCHITECTURE_MISMATCH".into(),
+                    message: format!(
+                        "image architecture '{declared}' does not match execution architecture '{current_arch}'"
+                    ),
+                });
+            }
+        }
+        // Select only a boot set compatible with this node's architecture and
+        // (when the image row records a checksum) the recorded source digest.
+        // Never combine a boot set from another architecture or stale image
+        // content.
+        let row = match expected_source_digest.as_deref() {
+            Some(source_digest) => sqlx::query_as::<_, ImageBootSetRow>(
+                r#"
+                SELECT boot_set_digest, architecture, kernel_release
+                FROM image_boot_sets
+                WHERE image_id = ? AND architecture = ? AND source_image_digest = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 1
+                "#,
+            )
+            .bind(image_id)
+            .bind(current_arch)
+            .bind(source_digest)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|e| BffError::Internal(format!("failed to look up image boot set: {}", e)))?,
+            None => sqlx::query_as::<_, ImageBootSetRow>(
+                r#"
+                SELECT boot_set_digest, architecture, kernel_release
+                FROM image_boot_sets
+                WHERE image_id = ? AND architecture = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 1
+                "#,
+            )
+            .bind(image_id)
+            .bind(current_arch)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|e| BffError::Internal(format!("failed to look up image boot set: {}", e)))?,
+        };
+        let row = match row {
+            Some(row) => row,
+            None => {
+                let recorded: Option<String> = sqlx::query_scalar(
+                    "SELECT source_image_digest FROM image_boot_sets WHERE image_id = ? AND architecture != ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                )
+                .bind(image_id)
+                .bind(current_arch)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(|e| BffError::Internal(format!("failed to inspect image boot sets: {}", e)))?;
+                if recorded.is_some() {
+                    return Err(BffError::ClusterApi {
+                        status: 422,
+                        code: "BOOT_ARCHITECTURE_MISMATCH".into(),
+                        message: format!(
+                            "no boot set for image '{image_id}' matches execution architecture '{current_arch}'"
+                        ),
+                    });
+                }
+                if expected_source_digest.is_some() {
+                    let digest_recorded: Option<String> = sqlx::query_scalar(
+                        "SELECT source_image_digest FROM image_boot_sets WHERE image_id = ? AND architecture = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    )
+                    .bind(image_id)
+                    .bind(current_arch)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .map_err(|e| BffError::Internal(format!("failed to inspect image boot sets: {}", e)))?;
+                    if digest_recorded.is_some() {
+                        return Err(BffError::ClusterApi {
+                            status: 422,
+                            code: "BOOT_ARTIFACT_DIGEST_MISMATCH".into(),
+                            message: "recorded image checksum does not match the prepared boot artifact set source digest".into(),
+                        });
+                    }
+                }
+                return Err(BffError::ClusterApi {
+                    status: 422,
+                    code: "BOOT_ARTIFACT_SET_MISSING".into(),
+                    message:
+                        "selected image has direct_kernel capability but no recorded boot artifact set"
+                            .into(),
+                });
+            }
+        };
         if let Err(error) = cellhv_core_types::BootArtifactSetRef::new(&row.boot_set_digest) {
             return Err(BffError::Internal(format!(
                 "stored image boot-set digest is invalid: {error}"
             )));
         }
-        let current_arch = std::env::consts::ARCH;
         let declared_arch = resolved_image_architecture
             .as_deref()
             .unwrap_or(row.architecture.as_str());

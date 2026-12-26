@@ -1,25 +1,27 @@
 # Issue #1253: ADR-022 direct-kernel and firmware boot live qualification
 
 **Date:** 2026-12-26
-**Verdict:** Live KVM boot/lifecycle qualification passed for the pinned
-Cloud Hypervisor v53.0 `ProcessCloudHypervisorAdapter` path on Ubuntu 24.04.5
-LTS (Noble). An unmodified Ubuntu cloud image booted with its own extracted
-kernel and initramfs in `direct_kernel` mode using `payload.kernel`,
-`payload.initramfs`, and `payload.cmdline` (`console=ttyS0 root=/dev/vda1 rw`)
-resolved from one verified managed boot-artifact-set manifest. Cloud-init
-user-data ran, the guest kernel release matched the extracted kernel
-(`6.8.0-147-generic`), the root filesystem mounted from `/dev/vda1`, and
-cloud-init static networking reached the host TAP gateway. Reboot, graceful
-stop, restart, fresh-adapter re-adoption, and delete succeeded. A firmware
-boot regression leg with the same image family, host, VMM, and managed
-firmware artifact booted and completed its lifecycle, with separated boot
-stage timings recorded for both modes.
+**Verdict:** Live KVM direct-kernel boot and basic lifecycle smoke checks
+completed for the pinned Cloud Hypervisor v53.0
+`ProcessCloudHypervisorAdapter` path on Ubuntu 24.04.5 LTS (Noble). An
+unmodified Ubuntu cloud image booted with its own extracted kernel and
+initramfs in `direct_kernel` mode using `payload.kernel`, `payload.initramfs`,
+and `payload.cmdline` (`console=ttyS0 root=/dev/vda1 rw`) resolved from one
+verified managed boot-artifact-set manifest. Cloud-init user-data ran, the
+guest kernel release matched the extracted kernel (`6.8.0-147-generic`), the
+root filesystem mounted from `/dev/vda1`, and cloud-init static networking
+reached the host TAP gateway. Reboot produced a fresh kernel banner and
+graceful stop, restart, fresh-adapter re-adoption, and delete succeeded. A
+firmware boot regression leg with the same image family, host, VMM, and
+managed firmware artifact booted and completed its lifecycle, with separated
+boot stage timings recorded for both modes.
 
 **Support state:** Firmware boot keeps its existing support level. Direct
-kernel boot remains **CODE-SUPPORTED, UNQUALIFIED** pending completion of the
-full qualification matrix below; this live run satisfies the direct-boot,
-lifecycle, cloud-init, and boot-stage timing items on this host/profile but
-does not claim full-stack or migration/snapshot live qualification.
+kernel boot remains **CODE-SUPPORTED, UNQUALIFIED** because the full
+qualification matrix below is not complete; this run provides live evidence
+for the direct-boot, cloud-init, basic lifecycle, and timing items on this
+host/profile but does not claim full-stack, digest-reuse-across-reboot,
+migration/snapshot, or full-agent-restart qualification.
 
 **Scope disclosure (non-claim):** The live run exercised
 `BootArtifactStore::register_artifact_bytes`, `register_manifest`,
@@ -44,6 +46,7 @@ Firmware remains the default boot mode.
 
 | Item | Value |
 |------|-------|
+| CHV commit under test | `c0d34256bf288f4c535cb5304669e3aa6ad5aa6e` (`feat/1253-direct-kernel`) |
 | Host | Ubuntu 24.04.5 LTS, x86_64, 32 CPUs, host kernel `6.8.0-155-generic`, `/dev/kvm` present |
 | Hypervisor binary | `/usr/local/bin/cloud-hypervisor` |
 | Hypervisor version | `cloud-hypervisor v53.0` |
@@ -136,7 +139,14 @@ QUAL1253_DONE
 - **Lifecycle (create/start/reboot/graceful stop/restart/delete):**
   direct-kernel leg completed all six steps, with fresh kernel banners on
   reboot and restart; firmware regression leg completed create/start/stop/
-  delete with the same marker/network checks.
+  delete with the same marker/network checks. The run did **not** explicitly
+  re-read and assert the boot-set digest after reboot or restart; the log
+  records fresh banners only. Because the persisted payload pins the
+  content-addressed kernel and initramfs paths from that manifest and the
+  reboot/restart paths replay that payload without re-selecting artifacts, no
+  switch to a different artifact set was expected, but contract §22's
+  explicit reboot/stop-start identity-reuse proof is not yet recorded and
+  remains a qualification gap.
 - **Agent restart / VMM re-adoption:** a fresh
   `ProcessCloudHypervisorAdapter` instance ran `adopt_running_vms` against the
   persisted runtime tree and observed the direct-kernel VM still `Running`
@@ -172,6 +182,8 @@ QUAL1253_DONE
 
 ### Remaining qualification gaps (direct-kernel stays UNQUALIFIED)
 
+- Explicit proof (logged digest/identity check) that reboot reuses the same
+  boot-set digest and that stop/start respawn reuses the same boot identity.
 - Live full-stack create/prepare-boot/BFF/CP/agent/nwd qualification.
 - Live snapshot/restore and cross-host migration of a direct-kernel VM.
 - Full `chv-agent` process restart (rather than fresh-adapter adoption) and

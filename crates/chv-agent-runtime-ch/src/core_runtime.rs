@@ -613,6 +613,7 @@ struct ResolvedDefinitionBoot {
     boot_mode: Option<cellhv_core_types::BootMode>,
     initramfs_path: Option<PathBuf>,
     cmdline: Option<String>,
+    boot_identity: Option<cellhv_core_types::VmBootSpecV1>,
 }
 
 pub struct CloudHypervisorCoreRuntime {
@@ -826,6 +827,7 @@ impl CloudHypervisorCoreRuntime {
                     boot_mode: Some(cellhv_core_types::BootMode::Firmware),
                     initramfs_path: None,
                     cmdline: None,
+                    boot_identity: definition.boot.v1.clone(),
                 })
             }
             Some(VmBootSpecV1::DirectKernel { boot_set, cmdline }) => {
@@ -836,6 +838,7 @@ impl CloudHypervisorCoreRuntime {
                     boot_mode: Some(cellhv_core_types::BootMode::DirectKernel),
                     initramfs_path: resolved.initramfs_path,
                     cmdline: Some(cmdline.clone()),
+                    boot_identity: definition.boot.v1.clone(),
                 })
             }
             None => Ok(ResolvedDefinitionBoot {
@@ -844,6 +847,7 @@ impl CloudHypervisorCoreRuntime {
                 boot_mode: None,
                 initramfs_path: None,
                 cmdline: None,
+                boot_identity: None,
             }),
         }
     }
@@ -1484,6 +1488,7 @@ impl CloudHypervisorCoreRuntime {
             boot_mode,
             initramfs_path: boot_initramfs,
             cmdline: boot_cmdline,
+            boot_identity,
         } = self
             .resolve_definition_boot(&definition)
             .map_err(Self::map_err)?;
@@ -1625,6 +1630,7 @@ impl CloudHypervisorCoreRuntime {
             boot_mode,
             initramfs_path: boot_initramfs,
             cmdline: boot_cmdline,
+            boot_identity,
         };
 
         if let Err(e) = self.adapter.create_vm(&config, Some(op_id)).await {
@@ -7235,17 +7241,17 @@ impl CloudHypervisorCoreRuntime {
             );
             return Err(RuntimeFailure::InvalidRequest);
         }
-        restore_marker::validate_snapshot_config_against_persisted(
+        crate::vm_boot_identity::validate_restore_boot_contract(
+            &vm_dir,
             &inspected.config,
             &persisted,
-            &vm_dir,
         )
-        .map_err(|reason| {
+        .map_err(|error| {
             warn!(
                 vm_id = vm_id.as_str(),
                 operation_id = op_id,
-                reason = %reason,
-                "refusing snapshot restore: snapshot config does not match the authorized VM config"
+                reason = %error,
+                "refusing snapshot restore: snapshot config does not match the authorized VM config or durable boot identity"
             );
             RuntimeFailure::InvalidRequest
         })?;
@@ -10787,6 +10793,7 @@ impl CloudHypervisorCoreRuntime {
             boot_mode,
             initramfs_path: boot_initramfs,
             cmdline: boot_cmdline,
+            boot_identity,
         } = match self.resolve_definition_boot(&definition) {
             Ok(resolved) => resolved,
             Err(error) => {
@@ -11250,6 +11257,7 @@ impl CloudHypervisorCoreRuntime {
             boot_mode,
             initramfs_path: boot_initramfs,
             cmdline: boot_cmdline,
+            boot_identity,
         };
         if let Err(error) = self.adapter.create_vm(&config, Some(op_id)).await {
             let (code, reason) = Self::migration_error_record(&error);

@@ -856,6 +856,7 @@ async fn g4b_real_vm_alerting_and_signed_notifications() {
         boot_mode: None,
         initramfs_path: None,
         cmdline: None,
+        boot_identity: None,
     };
 
     checkpoint("creating vm (production adapter, seed built)");

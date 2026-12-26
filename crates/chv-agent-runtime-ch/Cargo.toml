@@ -6,6 +6,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+chv-boot-artifacts = { path = "../chv-boot-artifacts" }
 chv-hypervisor-api = { path = "../chv-hypervisor-api" }
 chv-monitoring-core = { path = "../chv-monitoring-core" }
 chv-common = { path = "../chv-common" }

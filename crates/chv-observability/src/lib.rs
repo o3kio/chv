@@ -62,28 +62,22 @@ impl VmBootModeLabel {
     }
 }
 
-/// Bounded lifecycle timing stages (ADR-022 §13). Stages that cannot be
-/// observed in the current runtime are declared but never emitted with
-/// invented values.
+/// Bounded lifecycle timing stages currently emitted by the runtime
+/// (ADR-022 §13). Only stages the runtime actually observes are exported, so
+/// no series is published with invented or guessed values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmBootStage {
     /// Create acceptance to VMM-created (`vm.create` accepted).
     CreateToVmmCreated,
-    /// Start request to first serial-console output.
-    StartToFirstConsoleOutput,
     /// Boot request (`vm.boot`/`vm.reboot`) to observed Linux kernel banner.
     BootStartToKernelBanner,
-    /// Kernel banner to the configured userspace-ready marker.
-    KernelBannerToUserspaceReady,
 }
 
 impl VmBootStage {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::CreateToVmmCreated => "create_to_vmm_created",
-            Self::StartToFirstConsoleOutput => "start_to_first_console_output",
             Self::BootStartToKernelBanner => "boot_start_to_kernel_banner",
-            Self::KernelBannerToUserspaceReady => "kernel_banner_to_userspace_ready",
         }
     }
 }
@@ -521,18 +515,11 @@ mod tests {
         assert_eq!(VmBootModeLabel::DirectKernel.as_str(), "direct_kernel");
         let stages = [
             VmBootStage::CreateToVmmCreated.as_str(),
-            VmBootStage::StartToFirstConsoleOutput.as_str(),
             VmBootStage::BootStartToKernelBanner.as_str(),
-            VmBootStage::KernelBannerToUserspaceReady.as_str(),
         ];
         assert_eq!(
             stages,
-            [
-                "create_to_vmm_created",
-                "start_to_first_console_output",
-                "boot_start_to_kernel_banner",
-                "kernel_banner_to_userspace_ready",
-            ]
+            ["create_to_vmm_created", "boot_start_to_kernel_banner"]
         );
 
         install_prometheus_recorder().expect("install recorder");

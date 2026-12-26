@@ -6,8 +6,9 @@ use std::time::Duration;
 use cellhv_core_types::{
     BootArtifactMediaType, BootArtifactRef, BootArtifactSetManifest, BootArtifactSetRef,
 };
-use chv_agent_runtime_ch::boot_artifacts::{
+use chv_boot_artifacts::{
     boot_artifact_store_for_runtime_dir, current_boot_architecture, BootArtifactStore,
+    MAX_BOOT_ARTIFACT_BYTES,
 };
 
 use crate::audit::{commit_adopted_mutation, AuditTicket};
@@ -292,10 +293,67 @@ fn create_private_tempdir() -> Result<TempDirGuard, BffError> {
     Ok(TempDirGuard(path))
 }
 
-fn sha256_file_blocking(path: &Path) -> Result<String, BffError> {
+const MAX_SOURCE_IMAGE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+/// Normalize a recorded image checksum to the canonical `sha256:<64 hex>`
+/// form. Both the prefixed form and a bare 64-character lowercase hex digest
+/// are accepted; any other encoding is refused so it cannot be silently
+/// ignored during boot preparation.
+pub(crate) fn normalize_image_checksum(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    let hex_part = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+    if hex_part.len() != 64
+        || !hex_part
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+    {
+        return Err("checksum must use sha256:<64 lowercase hex>".to_string());
+    }
+    Ok(format!("sha256:{hex_part}"))
+}
+
+/// Copy the source image into the private preparation directory while hashing
+/// the same bytes. Guestfish later inspects this private copy, so a path race
+/// between hashing and inspection cannot substitute different bytes.
+fn copy_source_image_blocking(
+    source_path: &Path,
+    dest_path: &Path,
+    expected_checksum: Option<&str>,
+) -> Result<String, BffError> {
     use sha2::{Digest, Sha256};
-    use std::io::Read as _;
-    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let expected_digest = match expected_checksum.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(raw) => Some(normalize_image_checksum(raw).map_err(|error| {
+            boot_prep_error(
+                422,
+                "BOOT_IMAGE_UNSUPPORTED",
+                format!("recorded image checksum is invalid: {error}"),
+            )
+        })?),
+        None => None,
+    };
+    let mut source = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(source_path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                boot_prep_error(
+                    422,
+                    "BOOT_IMAGE_UNSUPPORTED",
+                    "source image must not be a symlink",
+                )
+            } else {
+                boot_prep_error(
+                    422,
+                    "BOOT_ARTIFACT_UNAVAILABLE",
+                    format!("source image is unreadable: {e}"),
+                )
+            }
+        })?;
+    let meta = source.metadata().map_err(|e| {
         boot_prep_error(
             422,
             "BOOT_ARTIFACT_UNAVAILABLE",
@@ -309,25 +367,34 @@ fn sha256_file_blocking(path: &Path) -> Result<String, BffError> {
             "source image must be a regular file",
         ));
     }
-    const MAX_SOURCE_IMAGE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
-    if meta.len() > MAX_SOURCE_IMAGE_BYTES {
+    let len = meta.len();
+    if len == 0 {
+        return Err(boot_prep_error(
+            422,
+            "BOOT_IMAGE_UNSUPPORTED",
+            "source image is empty",
+        ));
+    }
+    if len > MAX_SOURCE_IMAGE_BYTES {
         return Err(boot_prep_error(
             422,
             "BOOT_IMAGE_UNSUPPORTED",
             "source image exceeds the bounded 64 GiB preparation limit",
         ));
     }
-    let mut file = std::fs::File::open(path).map_err(|e| {
-        boot_prep_error(
-            422,
-            "BOOT_ARTIFACT_UNAVAILABLE",
-            format!("source image is unreadable: {e}"),
-        )
-    })?;
+    let mut dest = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dest_path)
+        .map_err(|e| {
+            BffError::Internal(format!("failed to create private source image copy: {e}"))
+        })?;
     let mut hasher = Sha256::new();
+    let mut total = 0u64;
     let mut buf = [0u8; 128 * 1024];
     loop {
-        let read = file.read(&mut buf).map_err(|e| {
+        let read = source.read(&mut buf).map_err(|e| {
             boot_prep_error(
                 422,
                 "BOOT_ARTIFACT_UNAVAILABLE",
@@ -337,19 +404,45 @@ fn sha256_file_blocking(path: &Path) -> Result<String, BffError> {
         if read == 0 {
             break;
         }
+        total = total.saturating_add(read as u64);
+        if total > len || total > MAX_SOURCE_IMAGE_BYTES {
+            return Err(boot_prep_error(
+                422,
+                "BOOT_IMAGE_UNSUPPORTED",
+                "source image changed while being copied for preparation",
+            ));
+        }
+        dest.write_all(&buf[..read]).map_err(|e| {
+            BffError::Internal(format!("failed to write private source image copy: {e}"))
+        })?;
         hasher.update(&buf[..read]);
     }
-    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+    if total != len {
+        return Err(boot_prep_error(
+            422,
+            "BOOT_IMAGE_UNSUPPORTED",
+            "source image changed while being copied for preparation",
+        ));
+    }
+    dest.sync_all().map_err(|e| {
+        BffError::Internal(format!("failed to flush private source image copy: {e}"))
+    })?;
+    let digest = format!("sha256:{}", hex::encode(hasher.finalize()));
+    if let Some(expected) = expected_digest {
+        if expected != digest {
+            return Err(boot_prep_error(
+                422,
+                "IMAGE_CHECKSUM_MISMATCH",
+                "source image bytes do not match the recorded image checksum",
+            ));
+        }
+    }
+    Ok(digest)
 }
 
 fn validate_image_link_target(target: &str, prefix: &str) -> Result<String, BffError> {
     let target = target.trim();
-    if target.is_empty()
-        || target.contains('/')
-        || target.contains('\\')
-        || target.contains("..")
-        || target.chars().any(|c| c.is_control())
-    {
+    if target.is_empty() || !target.starts_with(prefix) || target.chars().any(|c| c.is_control()) {
         return Err(boot_prep_error(
             422,
             "BOOT_IMAGE_UNSUPPORTED",
@@ -363,6 +456,19 @@ fn validate_image_link_target(target: &str, prefix: &str) -> Result<String, BffE
             "image boot link does not use the supported profile",
         )
     })?;
+    if release.is_empty()
+        || release.starts_with('.')
+        || release.contains("..")
+        || !release
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+    {
+        return Err(boot_prep_error(
+            422,
+            "BOOT_IMAGE_UNSUPPORTED",
+            "image boot link target is not a bounded basename",
+        ));
+    }
     cellhv_core_types::validate_boot_kernel_release(release).map_err(|e| {
         boot_prep_error(
             422,
@@ -446,6 +552,99 @@ async fn guestfish_exists(image: &Path, format: &str, guest_path: &str) -> Resul
     Ok(String::from_utf8_lossy(&output.stdout).trim() == "true")
 }
 
+/// Bound guest boot-artifact extraction before `download` runs by inspecting
+/// the guest file's metadata (size and regular-file type).
+async fn guestfish_regular_file_size(
+    image: &Path,
+    format: &str,
+    guest_path: &str,
+) -> Result<u64, BffError> {
+    let output = run_guestfish(
+        image,
+        format,
+        &["statns".to_string(), guest_path.to_string()],
+    )
+    .await?;
+    if !output.status.success() {
+        return Err(boot_prep_error(
+            422,
+            "BOOT_IMAGE_UNSUPPORTED",
+            "image inspection could not determine boot artifact metadata",
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut size: Option<u64> = None;
+    let mut mode: Option<u64> = None;
+    for line in stdout.lines() {
+        if let Some(value) = line.strip_prefix("st_size:") {
+            size = value.trim().parse::<u64>().ok();
+        } else if let Some(value) = line.strip_prefix("st_mode:") {
+            mode = value.trim().parse::<u64>().ok();
+        }
+    }
+    let size = size.ok_or_else(|| {
+        boot_prep_error(
+            422,
+            "BOOT_IMAGE_UNSUPPORTED",
+            "image inspection returned no boot artifact size",
+        )
+    })?;
+    if mode.is_some_and(|mode| mode & 0o170000 != 0o100000) {
+        return Err(boot_prep_error(
+            422,
+            "BOOT_IMAGE_UNSUPPORTED",
+            "image boot artifact must be a regular file",
+        ));
+    }
+    if size == 0 || size > MAX_BOOT_ARTIFACT_BYTES {
+        return Err(boot_prep_error(
+            422,
+            "BOOT_IMAGE_UNSUPPORTED",
+            "image boot artifact size is outside the bounded preparation limit",
+        ));
+    }
+    Ok(size)
+}
+
+fn register_extracted_artifact(
+    store: &BootArtifactStore,
+    path: &Path,
+    media_type: BootArtifactMediaType,
+    architecture: &str,
+) -> Result<BootArtifactRef, BffError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        boot_prep_error(
+            422,
+            "BOOT_ARTIFACT_UNAVAILABLE",
+            format!("failed to inspect extracted boot artifact: {e}"),
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(boot_prep_error(
+            422,
+            "BOOT_IMAGE_UNSUPPORTED",
+            "extracted boot artifact must be a regular file",
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(boot_prep_error(
+            422,
+            "BOOT_IMAGE_UNSUPPORTED",
+            "extracted boot artifact is empty",
+        ));
+    }
+    if meta.len() > MAX_BOOT_ARTIFACT_BYTES {
+        return Err(boot_prep_error(
+            422,
+            "BOOT_IMAGE_UNSUPPORTED",
+            "extracted boot artifact exceeds the bounded size limit",
+        ));
+    }
+    store
+        .register_artifact_file(path, media_type, architecture)
+        .map_err(map_boot_store_error)
+}
+
 fn register_prepared_boot_set(
     store: BootArtifactStore,
     kernel_file: String,
@@ -455,42 +654,19 @@ fn register_prepared_boot_set(
     source_image_digest: String,
     temp_dir: PathBuf,
 ) -> Result<(BootArtifactSetRef, BootArtifactSetManifest), BffError> {
-    use sha2::{Digest, Sha256};
-    let read_artifact = |name: &str,
-                         media_type: BootArtifactMediaType|
-     -> Result<(BootArtifactRef, Vec<u8>), BffError> {
-        let path = temp_dir.join(name);
-        let bytes = std::fs::read(&path).map_err(|e| {
-            boot_prep_error(
-                422,
-                "BOOT_ARTIFACT_UNAVAILABLE",
-                format!("failed to read extracted boot artifact: {e}"),
-            )
-        })?;
-        if bytes.is_empty() {
-            return Err(boot_prep_error(
-                422,
-                "BOOT_IMAGE_UNSUPPORTED",
-                "extracted boot artifact is empty",
-            ));
-        }
-        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
-        Ok((
-            BootArtifactRef {
-                digest,
-                size_bytes: bytes.len() as u64,
-                media_type,
-                architecture: architecture.clone(),
-            },
-            bytes,
-        ))
-    };
-    let (kernel_ref, kernel_bytes) = read_artifact(&kernel_file, BootArtifactMediaType::Kernel)?;
-    let initramfs = match initramfs_file.as_deref() {
-        Some(name) => {
-            let (iref, ibytes) = read_artifact(name, BootArtifactMediaType::Initramfs)?;
-            Some((iref, ibytes))
-        }
+    let kernel_ref = register_extracted_artifact(
+        &store,
+        &temp_dir.join(&kernel_file),
+        BootArtifactMediaType::Kernel,
+        &architecture,
+    )?;
+    let initramfs_ref = match initramfs_file.as_deref() {
+        Some(name) => Some(register_extracted_artifact(
+            &store,
+            &temp_dir.join(name),
+            BootArtifactMediaType::Initramfs,
+            &architecture,
+        )?),
         None => None,
     };
     let manifest = BootArtifactSetManifest {
@@ -498,8 +674,8 @@ fn register_prepared_boot_set(
         architecture: architecture.clone(),
         kernel_release,
         source_image_digest,
-        kernel: kernel_ref.clone(),
-        initramfs: initramfs.as_ref().map(|(iref, _)| iref.clone()),
+        kernel: kernel_ref,
+        initramfs: initramfs_ref,
     };
     manifest.validate().map_err(|e| {
         boot_prep_error(
@@ -508,14 +684,6 @@ fn register_prepared_boot_set(
             format!("invalid boot set manifest: {e}"),
         )
     })?;
-    store
-        .register_artifact_bytes(&kernel_ref, &kernel_bytes)
-        .map_err(map_boot_store_error)?;
-    if let Some((iref, ibytes)) = initramfs.as_ref() {
-        store
-            .register_artifact_bytes(iref, ibytes)
-            .map_err(map_boot_store_error)?;
-    }
     let set_ref = store
         .register_manifest(&manifest)
         .map_err(map_boot_store_error)?;
@@ -553,6 +721,7 @@ struct ImagePrepareRow {
     source_url: Option<String>,
     format: Option<String>,
     version: Option<String>,
+    checksum: Option<String>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -582,7 +751,7 @@ pub async fn prepare_image_boot(
         .filter(|v| !v.is_empty())
         .map(str::to_string);
     let image = sqlx::query_as::<_, ImagePrepareRow>(
-        "SELECT image_id, source_url, format, version FROM images WHERE image_id = ? AND status != 'deleted'",
+        "SELECT image_id, source_url, format, version, checksum FROM images WHERE image_id = ? AND status != 'deleted'",
     )
     .bind(image_ref)
     .fetch_optional(&state.pool)
@@ -591,7 +760,7 @@ pub async fn prepare_image_boot(
     let image = match image {
         Some(row) => row,
         None => sqlx::query_as::<_, ImagePrepareRow>(
-            "SELECT image_id, source_url, format, version FROM images WHERE display_name = ? AND status != 'deleted' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            "SELECT image_id, source_url, format, version, checksum FROM images WHERE display_name = ? AND status != 'deleted' ORDER BY created_at DESC, rowid DESC LIMIT 1",
         )
         .bind(image_ref)
         .fetch_optional(&state.pool)
@@ -618,13 +787,7 @@ pub async fn prepare_image_boot(
             "image source must be a local path to prepare boot artifacts",
         ));
     }
-    let source_path = std::fs::canonicalize(&source_url).map_err(|_| {
-        boot_prep_error(
-            422,
-            "BOOT_ARTIFACT_UNAVAILABLE",
-            "image source path is not accessible on this node",
-        )
-    })?;
+    let source_path = PathBuf::from(&source_url);
     let format = image
         .format
         .as_deref()
@@ -658,11 +821,17 @@ pub async fn prepare_image_boot(
         ));
     }
 
+    let temp = create_private_tempdir()?;
+    let source_copy = temp.0.join("source-image");
     let source_digest = {
         let source_path = source_path.clone();
-        tokio::task::spawn_blocking(move || sha256_file_blocking(&source_path))
-            .await
-            .map_err(|e| BffError::Internal(format!("image digest task failed: {e}")))??
+        let source_copy = source_copy.clone();
+        let checksum = image.checksum.clone();
+        tokio::task::spawn_blocking(move || {
+            copy_source_image_blocking(&source_path, &source_copy, checksum.as_deref())
+        })
+        .await
+        .map_err(|e| BffError::Internal(format!("image copy task failed: {e}")))??
     };
 
     let store = boot_artifact_store(&state);
@@ -722,11 +891,14 @@ pub async fn prepare_image_boot(
         }
     }
 
-    let kernel_target = guestfish_readlink(&source_path, &format, "/boot/vmlinuz").await?;
+    let kernel_target = guestfish_readlink(&source_copy, &format, "/boot/vmlinuz").await?;
     let kernel_release = validate_image_link_target(&kernel_target, "vmlinuz-")?;
-    let has_initrd = guestfish_exists(&source_path, &format, "/boot/initrd.img").await?;
+    let kernel_guest_path = format!("/boot/{}", kernel_target.trim());
+    let _kernel_size =
+        guestfish_regular_file_size(&source_copy, &format, &kernel_guest_path).await?;
+    let has_initrd = guestfish_exists(&source_copy, &format, "/boot/initrd.img").await?;
     let initrd_target = if has_initrd {
-        let target = guestfish_readlink(&source_path, &format, "/boot/initrd.img").await?;
+        let target = guestfish_readlink(&source_copy, &format, "/boot/initrd.img").await?;
         let initrd_release = validate_image_link_target(&target, "initrd.img-")?;
         if initrd_release != kernel_release {
             return Err(boot_prep_error(
@@ -735,12 +907,14 @@ pub async fn prepare_image_boot(
                 "image initramfs link does not match the selected kernel release",
             ));
         }
+        let guest_path = format!("/boot/{}", target.trim());
+        let _size = guestfish_regular_file_size(&source_copy, &format, &guest_path).await?;
         Some(target.trim().to_string())
     } else {
         None
     };
     let modules_present = guestfish_exists(
-        &source_path,
+        &source_copy,
         &format,
         &format!("/lib/modules/{kernel_release}"),
     )
@@ -753,13 +927,12 @@ pub async fn prepare_image_boot(
         ));
     }
 
-    let temp = create_private_tempdir()?;
     let kernel_file = "kernel".to_string();
     let initramfs_file = initrd_target.as_ref().map(|_| "initramfs".to_string());
     let script_path = temp.0.join("commands");
     let mut script = format!(
-        "download /boot/{} {}\n",
-        kernel_target.trim(),
+        "download {} {}\n",
+        kernel_guest_path,
         temp.0.join(&kernel_file).display()
     );
     if let (Some(target), Some(name)) = (initrd_target.as_ref(), initramfs_file.as_ref()) {
@@ -772,7 +945,7 @@ pub async fn prepare_image_boot(
     std::fs::write(&script_path, script)
         .map_err(|e| BffError::Internal(format!("failed to write image extraction script: {e}")))?;
     let output = run_guestfish(
-        &source_path,
+        &source_copy,
         &format,
         &["-f".to_string(), script_path.display().to_string()],
     )
@@ -865,4 +1038,58 @@ struct ImageRow {
     last_updated: String,
     boot_firmware_capable: i64,
     boot_direct_kernel_capable: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_image_checksum, validate_image_link_target};
+
+    #[test]
+    fn image_link_targets_require_strict_bounded_basenames() {
+        assert_eq!(
+            validate_image_link_target("vmlinuz-6.8.0-147-generic", "vmlinuz-").unwrap(),
+            "6.8.0-147-generic"
+        );
+        for bad in [
+            "",
+            "vmlinuz-",
+            "vmlinuz-.hidden",
+            "vmlinuz-a..b",
+            "vmlinuz-6.8.0 generic",
+            "vmlinuz-6.8.0\"quoted",
+            "vmlinuz-6.8.0/../escape",
+            "vmlinuz-6.8.0\nvmlinuz",
+            "initrd.img-6.8.0",
+        ] {
+            assert!(
+                validate_image_link_target(bad, "vmlinuz-").is_err(),
+                "target {bad:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn recorded_checksum_normalization_is_strict() {
+        let hex = "a".repeat(64);
+        assert_eq!(
+            normalize_image_checksum(&hex).unwrap(),
+            format!("sha256:{hex}")
+        );
+        assert_eq!(
+            normalize_image_checksum(&format!("sha256:{hex}")).unwrap(),
+            format!("sha256:{hex}")
+        );
+        for bad in [
+            "",
+            "sha256:abc",
+            &"A".repeat(64),
+            &format!("md5:{}", "a".repeat(64)),
+            &format!("sha256:{}", "g".repeat(64)),
+        ] {
+            assert!(
+                normalize_image_checksum(bad).is_err(),
+                "checksum {bad:?} must be refused"
+            );
+        }
+    }
 }

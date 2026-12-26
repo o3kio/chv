@@ -1748,6 +1748,31 @@ impl ConfinedVmDir {
         }
     }
 
+    /// Read a bounded regular file relative to the pinned directory.
+    ///
+    /// Returns `Ok(None)` when the leaf is absent. A symlink, non-regular
+    /// file, oversized file, or unreadable entry fails closed.
+    pub fn read_bounded_file(
+        &self,
+        name: &str,
+        max_bytes: u64,
+        label: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        match fstatat_nofollow(self.dir_fd.as_raw_fd(), name) {
+            Ok(None) => return Ok(None),
+            Ok(Some(stat)) => {
+                if stat_is_type(&stat, libc::S_IFLNK) {
+                    return Err(format!("{label} must not be a symlink"));
+                }
+                if !stat_is_type(&stat, libc::S_IFREG) {
+                    return Err(format!("{label} must be a regular file"));
+                }
+            }
+            Err(error) => return Err(format!("cannot inspect {label}: {error}")),
+        }
+        read_named_regular_file(self.dir_fd.as_raw_fd(), name, max_bytes, label).map(Some)
+    }
+
     /// Read `name` as a bounded numeric pidfile relative to the pinned dir,
     /// never following a symlink leaf or reading unbounded content.
     pub fn read_pid_file(&self, name: &str) -> Option<u32> {
@@ -4891,8 +4916,34 @@ pub fn validate_live_platform_matches_identity(
         ConfigSource::Persisted,
         "live vm info",
     )?;
-    let object = live
-        .as_ref()
+    validate_normalized_platform_matches_identity(live.as_ref(), vm_id, identity)
+}
+
+/// Validate that the persisted authorized `vm-config.json` platform section
+/// matches the VM's durable platform identity.
+pub fn validate_persisted_platform_matches_identity(
+    persisted_config: &serde_json::Value,
+    vm_id: &str,
+    identity: Option<&chv_common::platform::PlatformIdentity>,
+) -> Result<(), String> {
+    if !persisted_config.is_object() {
+        return Err("persisted vm config must be a JSON object".to_string());
+    }
+    let null = serde_json::Value::Null;
+    let persisted = normalize_platform(
+        persisted_config.get("platform").unwrap_or(&null),
+        ConfigSource::Persisted,
+        "persisted vm config",
+    )?;
+    validate_normalized_platform_matches_identity(persisted.as_ref(), vm_id, identity)
+}
+
+fn validate_normalized_platform_matches_identity(
+    normalized_platform: Option<&serde_json::Value>,
+    vm_id: &str,
+    identity: Option<&chv_common::platform::PlatformIdentity>,
+) -> Result<(), String> {
+    let object = normalized_platform
         .and_then(serde_json::Value::as_object)
         .cloned()
         .unwrap_or_default();
@@ -4903,7 +4954,7 @@ pub fn validate_live_platform_matches_identity(
                 .and_then(serde_json::Value::as_str);
             if uuid != Some(identity.uuid.as_str()) {
                 return Err(format!(
-                    "live vm platform system_uuid {uuid:?} does not match definition uuid {:?}",
+                    "vm platform system_uuid {uuid:?} does not match definition uuid {:?}",
                     identity.uuid
                 ));
             }
@@ -4912,7 +4963,7 @@ pub fn validate_live_platform_matches_identity(
                 .and_then(serde_json::Value::as_str);
             if serial != Some(vm_id) {
                 return Err(format!(
-                    "live vm platform system_serial_number {serial:?} does not match vm id {vm_id:?}"
+                    "vm platform system_serial_number {serial:?} does not match vm id {vm_id:?}"
                 ));
             }
             let oem_matches = if identity.oem_strings.is_empty() {
@@ -4936,7 +4987,7 @@ pub fn validate_live_platform_matches_identity(
             };
             if !oem_matches {
                 return Err(format!(
-                    "live vm platform oem_strings {:?} do not match definition oem_strings {:?}",
+                    "vm platform oem_strings {:?} do not match definition oem_strings {:?}",
                     object.get("oem_strings"),
                     identity.oem_strings
                 ));
@@ -4947,7 +4998,7 @@ pub fn validate_live_platform_matches_identity(
             for key in ["system_uuid", "system_serial_number", "oem_strings"] {
                 if object.contains_key(key) {
                     return Err(format!(
-                        "live vm platform carries {key} but the definition has no platform identity"
+                        "vm platform carries {key} but the definition has no platform identity"
                     ));
                 }
             }

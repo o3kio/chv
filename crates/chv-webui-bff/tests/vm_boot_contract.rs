@@ -688,3 +688,84 @@ async fn vm_create_direct_kernel_cmdline_validation() {
     }
     assert_create_journaled_nothing(&state).await;
 }
+
+#[tokio::test]
+async fn vm_create_direct_kernel_filters_boot_set_by_recorded_checksum() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let temp = tempfile::tempdir().unwrap();
+    let image_path = temp.path().join("image.raw");
+    std::fs::write(&image_path, b"image-bytes").unwrap();
+    seed_local_image(
+        &state,
+        "img-digest",
+        &image_path,
+        std::env::consts::ARCH,
+        true,
+    )
+    .await;
+    seed_boot_set(
+        &state,
+        "img-digest",
+        &test_digest('9'),
+        std::env::consts::ARCH,
+        "6.8.0-digest",
+    )
+    .await;
+
+    // Matching recorded checksum selects the prepared set.
+    sqlx::query("UPDATE images SET checksum = ? WHERE image_id = 'img-digest'")
+        .bind(test_digest('a'))
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let (status, body) = create_vm(
+        &state,
+        &token,
+        &serde_json::json!({
+            "name": "vm-digest-ok",
+            "image_ref": "img-digest",
+            "boot_mode": "direct_kernel",
+            "cmdline": "console=hvc0 root=/dev/vda1 rw"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create: {body}");
+    assert_eq!(body["boot_set_digest"], test_digest('9'));
+
+    // Recorded checksum that does not match the boot set source digest is
+    // refused before journaling.
+    let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vms")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE images SET checksum = ? WHERE image_id = 'img-digest'")
+        .bind(test_digest('b'))
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let (status, body) = create_vm(
+        &state,
+        &token,
+        &serde_json::json!({
+            "name": "vm-digest-mismatch",
+            "image_ref": "img-digest",
+            "boot_mode": "direct_kernel",
+            "cmdline": "console=hvc0 root=/dev/vda1 rw"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
+    assert!(
+        format!("{body}").contains("BOOT_ARTIFACT_DIGEST_MISMATCH"),
+        "{body}"
+    );
+    let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vms")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(before, after, "digest mismatch must not journal a VM");
+}

@@ -96,15 +96,22 @@ fn boot_mode_label_from_vm_dir(vm_dir: &Path) -> chv_observability::VmBootModeLa
     let Ok(body) = std::fs::read_to_string(vm_config_file(vm_dir)) else {
         return VmBootModeLabel::Firmware;
     };
-    let Ok(payload) = serde_json::from_str::<serde_json::Value>(&body) else {
+    let Ok(config) = serde_json::from_str::<serde_json::Value>(&body) else {
         return VmBootModeLabel::Firmware;
     };
+    // The persisted Cloud Hypervisor create payload nests boot media under
+    // `payload`: firmware boot carries `payload.firmware`, while direct
+    // kernel boot carries `payload.kernel` (plus optional initramfs/cmdline).
+    let payload = config.get("payload");
     if payload
-        .get("firmware")
+        .and_then(|payload| payload.get("firmware"))
         .is_some_and(|value| !value.is_null())
     {
         VmBootModeLabel::Firmware
-    } else if payload.get("kernel").is_some_and(|value| !value.is_null()) {
+    } else if payload
+        .and_then(|payload| payload.get("kernel"))
+        .is_some_and(|value| !value.is_null())
+    {
         VmBootModeLabel::DirectKernel
     } else {
         VmBootModeLabel::Firmware
@@ -8548,9 +8555,23 @@ fn persist_create_vm_artifacts_with_payload(
             );
         }
     }
+    let boot_identity_path = vm_dir.join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME);
+    let wrote_boot_identity =
+        match crate::vm_boot_identity::persist_boot_identity_confined(vm_dir, config) {
+            Ok(wrote) => wrote,
+            Err(error) => {
+                if wrote_metadata {
+                    let _ = std::fs::remove_file(&metadata_path);
+                }
+                return Err(error);
+            }
+        };
     if let Err(error) = write_vm_config_file_confined(vm_dir, payload_body) {
         if wrote_metadata {
             let _ = std::fs::remove_file(&metadata_path);
+        }
+        if wrote_boot_identity {
+            let _ = std::fs::remove_file(&boot_identity_path);
         }
         return Err(ChvError::Internal {
             reason: format!(
@@ -12147,6 +12168,42 @@ impl ProcessCloudHypervisorAdapter {
             })?
             .to_path_buf();
 
+        let config_path = vm_config_file(&vm_dir);
+        let body = tokio::fs::read_to_string(&config_path).await.map_err(|e| {
+            ChvError::Internal {
+                reason: format!(
+                    "cannot restart vm {}: no persisted cloud-hypervisor config at {} ({}); re-create the VM",
+                    vm_id,
+                    config_path.display(),
+                    e
+                ),
+            }
+        })?;
+        let persisted_boot_config =
+            restore_marker::parse_strict_json(body.as_bytes(), "persisted vm config").map_err(
+                |reason| ChvError::Internal {
+                    reason: format!(
+                        "cannot restart vm {}: persisted cloud-hypervisor config is malformed: {}",
+                        vm_id, reason
+                    ),
+                },
+            )?;
+        {
+            let boot_vm_dir = vm_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::vm_boot_identity::validate_persisted_boot_identity(
+                    &boot_vm_dir,
+                    &persisted_boot_config,
+                )
+            })
+            .await
+            .map_err(|error| ChvError::Internal {
+                reason: format!(
+                    "boot identity validation task failed for vm {}: {}",
+                    vm_id, error
+                ),
+            })??;
+        }
         // Stale sockets from an unclean VMM death would fail both binds
         // (api socket, serial listener). Only ever files this adapter
         // owns. The vsock device socket has the same hazard (the muxer
@@ -12182,17 +12239,6 @@ impl ProcessCloudHypervisorAdapter {
             }
         }
 
-        let config_path = vm_config_file(&vm_dir);
-        let body = tokio::fs::read_to_string(&config_path).await.map_err(|e| {
-            ChvError::Internal {
-                reason: format!(
-                    "cannot restart vm {}: no persisted cloud-hypervisor config at {} ({}); re-create the VM",
-                    vm_id,
-                    config_path.display(),
-                    e
-                ),
-            }
-        })?;
         // #1032: `Off`/`Null` persisted serial modes have no console endpoint
         // on the new VMM either. Do not try to attach one, and skip the
         // liveness gate (reported as unobservable, never Healthy).
@@ -13123,12 +13169,14 @@ impl ProcessCloudHypervisorAdapter {
         }
         let persisted = restore_marker::read_vm_config_json(vm_dir)
             .map_err(|reason| Self::marker_precondition("RESTORE_CONFIG_INVALID", reason))?;
-        restore_marker::validate_snapshot_config_against_persisted(
+        crate::vm_boot_identity::validate_restore_boot_contract(
+            vm_dir,
             &inspected.config,
             &persisted,
-            vm_dir,
         )
-        .map_err(|reason| Self::marker_precondition("RESTORE_MARKER_SNAPSHOT_INVALID", reason))?;
+        .map_err(|error| {
+            Self::marker_precondition("RESTORE_MARKER_SNAPSHOT_INVALID", error.to_string())
+        })?;
         inspected
             .canonical_path
             .to_str()
@@ -13565,14 +13613,14 @@ impl ProcessCloudHypervisorAdapter {
             field: "snapshot_dir".to_string(),
             reason,
         })?;
-        restore_marker::validate_snapshot_config_against_persisted(
+        crate::vm_boot_identity::validate_restore_boot_contract(
+            &vm_dir,
             &inspected.config,
             &persisted,
-            &vm_dir,
         )
-        .map_err(|reason| ChvError::InvalidArgument {
+        .map_err(|error| ChvError::InvalidArgument {
             field: "snapshot_dir".to_string(),
-            reason,
+            reason: error.to_string(),
         })?;
         let staged = restore_marker::stage_confined_snapshot(&vms_root, vm_id, snapshot_dir)
             .map_err(|reason| ChvError::InvalidArgument {
@@ -13585,14 +13633,14 @@ impl ProcessCloudHypervisorAdapter {
                 reason: "staged snapshot canonical path changed unexpectedly".to_string(),
             });
         }
-        restore_marker::validate_snapshot_config_against_persisted(
+        crate::vm_boot_identity::validate_restore_boot_contract(
+            &vm_dir,
             &staged.config,
             &persisted,
-            &vm_dir,
         )
-        .map_err(|reason| ChvError::InvalidArgument {
+        .map_err(|error| ChvError::InvalidArgument {
             field: "snapshot_dir".to_string(),
-            reason,
+            reason: error.to_string(),
         })?;
         #[cfg(test)]
         if self.crash_after_restore_staging {
@@ -14507,6 +14555,9 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             let _ = child.wait().await;
             let _ = std::fs::remove_file(vm_config_file(vm_runtime_dir));
             let _ = std::fs::remove_file(vm_runtime_dir.join(VM_NETWORK_METADATA_FILE_NAME));
+            let _ = std::fs::remove_file(
+                vm_runtime_dir.join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME),
+            );
             let _ = std::fs::remove_file(vm_runtime_dir.join(VM_PID_FILE_NAME));
             remove_confined_socket_best_effort(
                 &config.api_socket_path,
@@ -19470,6 +19521,7 @@ done
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         let rebuilt = build_vm_create_payload(&resumed, None, &vm_dir).unwrap();
         assert_eq!(rebuilt["disks"][0]["image_type"], "Qcow2");
@@ -19602,6 +19654,7 @@ done
                 boot_mode: None,
                 initramfs_path: None,
                 cmdline: None,
+                boot_identity: None,
             },
             None,
             &vm_dir,
@@ -19745,6 +19798,7 @@ done
                 boot_mode: None,
                 initramfs_path: None,
                 cmdline: None,
+                boot_identity: None,
             },
             None,
             &vm_dir,
@@ -31732,6 +31786,7 @@ done
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         let err = adapter.ensure_no_live_vmm(&cfg).await.unwrap_err();
         match &err {
@@ -31779,6 +31834,7 @@ done
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         let err = adapter.ensure_no_live_vmm(&cfg_anon).await.unwrap_err();
         match &err {
@@ -31816,6 +31872,7 @@ done
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         let err = adapter.validate_vm_config(&cfg).unwrap_err();
         assert!(matches!(err, ChvError::InvalidArgument { field, .. } if field == "kernel_path"));
@@ -31856,6 +31913,7 @@ done
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         adapter.validate_vm_config(&cfg).unwrap();
     }
@@ -31907,6 +31965,7 @@ done
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
 
         let adapter = ProcessCloudHypervisorAdapter::new(chv_bin);
@@ -31948,6 +32007,7 @@ done
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         let payload =
             build_vm_create_payload(&cfg, None, dir.path().join("vms/vm-vsock").as_path()).unwrap();
@@ -31992,6 +32052,7 @@ done
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         let payload =
             build_vm_create_payload(&cfg, None, dir.path().join("vms/vm-plain").as_path()).unwrap();
@@ -32034,6 +32095,7 @@ done
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         let payload = build_vm_create_payload(&cfg, None, &vm_dir).unwrap();
         assert_eq!(
@@ -32120,6 +32182,7 @@ done
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         let disk = |path: &str, image_type: Option<&str>| VmDiskConfig {
             path: PathBuf::from(path),
@@ -32190,6 +32253,7 @@ done
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         let payload = build_vm_create_payload(&cfg, Some(&seed_path), &vm_dir).unwrap();
         assert_eq!(
@@ -32261,6 +32325,7 @@ done
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
 
         let plain = build_vm_create_payload(&base, None, &vm_dir).unwrap();
@@ -37838,6 +37903,7 @@ done
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         let body = build_vm_create_payload(&cfg, None, &vm_dir)
             .unwrap()
@@ -38350,6 +38416,7 @@ done
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
 
         // Reserved CID (0-2): rejected — our API layer is the only
@@ -38421,6 +38488,7 @@ done
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
 
         let cpus = build_cpus_config(&cfg);
@@ -42718,6 +42786,7 @@ while True:
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         match adapter.ensure_no_live_vmm(&linked_cfg).await {
             Err(ChvError::Internal { reason }) => assert!(
@@ -43014,6 +43083,7 @@ while True:
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         let expected = |vcpus: u32, queue_fields: Option<(u32, u32)>| {
             let mut disk = serde_json::json!({
@@ -44004,6 +44074,7 @@ while True:
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         }
     }
 
@@ -47832,6 +47903,7 @@ while True:
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         }
     }
 
@@ -47959,5 +48031,48 @@ while True:
         control.kernel_path = PathBuf::from("/k");
         control.cmdline = Some("root=/dev/vda1\nreboot".to_string());
         assert!(build_vm_create_payload(&control, None, &vm_dir).is_err());
+    }
+
+    #[test]
+    fn boot_mode_label_from_vm_dir_reads_nested_payload_boot_media() {
+        use chv_observability::VmBootModeLabel;
+
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-label");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+
+        std::fs::write(
+            &config_path,
+            serde_json::json!({ "payload": { "kernel": "/k", "cmdline": "root=/dev/vda1" } })
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            super::boot_mode_label_from_vm_dir(&vm_dir),
+            VmBootModeLabel::DirectKernel
+        );
+
+        std::fs::write(
+            &config_path,
+            serde_json::json!({ "payload": { "firmware": "/fw" } }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            super::boot_mode_label_from_vm_dir(&vm_dir),
+            VmBootModeLabel::Firmware
+        );
+
+        // Missing or malformed persisted payloads keep the historical default.
+        std::fs::write(&config_path, "not-json").unwrap();
+        assert_eq!(
+            super::boot_mode_label_from_vm_dir(&vm_dir),
+            VmBootModeLabel::Firmware
+        );
+        std::fs::remove_file(&config_path).unwrap();
+        assert_eq!(
+            super::boot_mode_label_from_vm_dir(&vm_dir),
+            VmBootModeLabel::Firmware
+        );
     }
 }

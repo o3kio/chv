@@ -539,3 +539,87 @@ async fn prepare_boot_refuses_unsupported_architecture() {
         .unwrap();
     assert_eq!(sets, 0);
 }
+
+#[tokio::test]
+async fn prepare_boot_binds_recorded_source_checksum() {
+    if !guestfish_available() {
+        eprintln!("skipping image prepare integration test: guestfish unavailable");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let state = build_state_with_runtime_dir(temp.path().join("agent")).await;
+    let token = seed_jwt(&state).await;
+    let image_path = build_test_image(
+        temp.path(),
+        "checksum",
+        Some("6.8.0-test-gen"),
+        Some("6.8.0-test-gen"),
+    );
+    seed_image(&state, "img-checksum", &image_path, std::env::consts::ARCH).await;
+    let bytes = std::fs::read(&image_path).unwrap();
+    let matching = format!("sha256:{}", chv_common::sha256_hex_bytes(&bytes));
+    let mismatching = format!("sha256:{}", "0".repeat(64));
+
+    sqlx::query("UPDATE images SET checksum = ? WHERE image_id = 'img-checksum'")
+        .bind(&mismatching)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let (status, body) = prepare(
+        &state,
+        &token,
+        serde_json::json!({"image_id": "img-checksum"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
+    assert!(
+        format!("{body}").contains("IMAGE_CHECKSUM_MISMATCH"),
+        "{body}"
+    );
+    let capability: i64 = sqlx::query_scalar(
+        "SELECT boot_direct_kernel_capable FROM images WHERE image_id = 'img-checksum'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(capability, 0);
+
+    sqlx::query("UPDATE images SET checksum = ? WHERE image_id = 'img-checksum'")
+        .bind(&matching)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let (status, body) = prepare(
+        &state,
+        &token,
+        serde_json::json!({"image_id": "img-checksum"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["created"], true);
+}
+
+#[tokio::test]
+async fn prepare_boot_refuses_symlinked_source_image() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = build_state_with_runtime_dir(temp.path().join("agent")).await;
+    let token = seed_jwt(&state).await;
+    let real_image = temp.path().join("real.raw");
+    std::fs::write(&real_image, b"not-used-before-symlink-check").unwrap();
+    let link = temp.path().join("link.raw");
+    std::os::unix::fs::symlink(&real_image, &link).unwrap();
+    seed_image(&state, "img-link", &link, std::env::consts::ARCH).await;
+
+    let (status, body) = prepare(&state, &token, serde_json::json!({"image_id": "img-link"})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
+    assert!(
+        format!("{body}").contains("BOOT_IMAGE_UNSUPPORTED"),
+        "{body}"
+    );
+    let sets: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM image_boot_sets WHERE image_id = 'img-link'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(sets, 0);
+}

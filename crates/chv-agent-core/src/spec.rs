@@ -525,6 +525,7 @@ pub struct ResolvedVmBootConfig {
     pub boot_mode: Option<cellhv_core_types::BootMode>,
     pub initramfs_path: Option<PathBuf>,
     pub cmdline: Option<String>,
+    pub boot_identity: Option<cellhv_core_types::VmBootSpecV1>,
 }
 
 impl VmSpec {
@@ -578,6 +579,9 @@ impl VmSpec {
                     boot_mode: Some(cellhv_core_types::BootMode::Firmware),
                     initramfs_path: None,
                     cmdline: None,
+                    boot_identity: Some(cellhv_core_types::VmBootSpecV1::Firmware {
+                        firmware: firmware.clone(),
+                    }),
                 })
             }
             Some(cellhv_core_types::BootMode::DirectKernel) => {
@@ -622,6 +626,10 @@ impl VmSpec {
                     boot_mode: Some(cellhv_core_types::BootMode::DirectKernel),
                     initramfs_path: resolved.initramfs_path,
                     cmdline: Some(cmdline.to_string()),
+                    boot_identity: Some(cellhv_core_types::VmBootSpecV1::DirectKernel {
+                        boot_set,
+                        cmdline: cmdline.to_string(),
+                    }),
                 })
             }
             None => {
@@ -641,6 +649,7 @@ impl VmSpec {
                     boot_mode: None,
                     initramfs_path: None,
                     cmdline: None,
+                    boot_identity: None,
                 })
             }
         }

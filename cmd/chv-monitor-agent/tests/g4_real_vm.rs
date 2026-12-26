@@ -894,6 +894,7 @@ async fn g4_real_vm_collectors_checks_and_plugin_constraints() {
         boot_mode: None,
         initramfs_path: None,
         cmdline: None,
+        boot_identity: None,
     };
 
     checkpoint("creating vm (production adapter, seed built)");

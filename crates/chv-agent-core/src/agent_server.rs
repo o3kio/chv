@@ -5289,6 +5289,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             boot_mode: resolved_boot.boot_mode,
             initramfs_path: resolved_boot.initramfs_path,
             cmdline: resolved_boot.cmdline,
+            boot_identity: resolved_boot.boot_identity,
         };
         if let Err(e) = self
             .vm_runtime
@@ -15892,6 +15893,7 @@ mod tests {
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         runtime
             .create_vm("vm-1", "1", &config, Some("op-1"))
@@ -15976,6 +15978,7 @@ mod tests {
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         server
             .vm_runtime
@@ -21669,6 +21672,7 @@ mod tests {
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         runtime.create_vm("vm-1", "1", &config, None).await.unwrap();
         runtime.stop_vm("vm-1", false, None).await.unwrap();

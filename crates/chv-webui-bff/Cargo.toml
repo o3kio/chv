@@ -33,7 +33,8 @@ chv-hypervisor-api = { path = "../chv-hypervisor-api" }
 cellhv-core-types = { path = "../cellhv-core-types" }
 # ADR-022: image boot-set preparation writes the same node-local managed
 # content-addressed boot artifact store the agent runtime resolves.
-chv-agent-runtime-ch = { path = "../chv-agent-runtime-ch" }
+chv-boot-artifacts = { path = "../chv-boot-artifacts" }
+libc = "0.2"
 # The HTTP duration histogram name is shared with the recorder's bucket
 # override so the producer and matcher cannot drift (#702 review).
 chv-observability = { path = "../chv-observability" }

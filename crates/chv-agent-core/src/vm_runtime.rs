@@ -627,6 +627,7 @@ mod tests {
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         rt.create_vm("vm-1", "5", &config, Some("op-1"))
             .await
@@ -658,6 +659,7 @@ mod tests {
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         rt.create_vm("vm-1", "5", &config, Some("op-1"))
             .await
@@ -691,6 +693,7 @@ mod tests {
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         rt.create_vm("vm-1", "5", &config, Some("op-1"))
             .await
@@ -736,6 +739,7 @@ mod tests {
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         }
     }
 
@@ -886,6 +890,7 @@ mod tests {
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         rt.create_vm("vm-1", "5", &config, Some("op-1"))
             .await
@@ -914,6 +919,7 @@ mod tests {
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         rt.create_vm("vm-1", "5", &config, Some("op-1"))
             .await

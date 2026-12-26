@@ -844,13 +844,17 @@ fn projected_vm_spec(def: &cellhv_core_types::VmDefinition) -> serde_json::Value
         .as_ref()
         .map(serde_json::to_value)
         .and_then(Result::ok);
+    let disk_seed_path = def
+        .storage
+        .first()
+        .and_then(|storage| storage.seed_from.clone());
     let mut projected = serde_json::json!({
         "name": def.name.clone(),
         "cpus": def.compute.vcpus,
         "memory_bytes": def.compute.memory_bytes,
         "kernel_path": def.boot.kernel.clone(),
         "firmware_path": def.boot.firmware.clone(),
-        "disk_seed_path": def.boot.initial_disk.clone(),
+        "disk_seed_path": disk_seed_path,
         "disks": def.storage.iter().map(storage_disk_json).collect::<Vec<_>>(),
         "nics": def.networks.iter()
             .map(|network| network_attachment_nic_json(vm_id, network))

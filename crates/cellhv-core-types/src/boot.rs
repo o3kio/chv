@@ -512,10 +512,13 @@ impl BootSpec {
 
     pub fn validate(&self) -> Result<(), ChvError> {
         if let Some(v1) = &self.v1 {
-            if !self.kernel.trim().is_empty() || self.firmware.is_some() {
+            if !self.kernel.trim().is_empty()
+                || self.firmware.is_some()
+                || self.initial_disk.is_some()
+            {
                 return Err(ChvError::InvalidArgument {
                     field: "boot".to_string(),
-                    reason: "v1 boot shape must not carry legacy kernel or firmware paths"
+                    reason: "v1 boot shape must not carry legacy kernel, firmware, or initial_disk fields"
                         .to_string(),
                 });
             }

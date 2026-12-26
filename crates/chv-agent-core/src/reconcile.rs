@@ -2204,6 +2204,7 @@ async fn prepare_vm_resources(
             boot_mode: resolved_boot.boot_mode,
             initramfs_path: resolved_boot.initramfs_path,
             cmdline: resolved_boot.cmdline,
+            boot_identity: resolved_boot.boot_identity,
         },
         prepared,
     ))
@@ -7857,6 +7858,7 @@ mod tests {
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         runtime
             .create_vm("vm-orphan", "1", &config, None)
@@ -7902,6 +7904,7 @@ mod tests {
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         runtime
             .create_vm("vm-drain-1", "1", &config1, None)
@@ -7926,6 +7929,7 @@ mod tests {
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         runtime
             .create_vm("vm-drain-2", "1", &config2, None)
@@ -8027,6 +8031,7 @@ mod tests {
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         runtime
             .create_vm("vm-already", "1", &config, None)
@@ -8098,6 +8103,7 @@ mod tests {
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         runtime.create_vm("vm-1", "1", &config, None).await.unwrap();
         runtime.stop_vm("vm-1", false, None).await.unwrap();
@@ -8152,6 +8158,7 @@ mod tests {
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         runtime.create_vm("vm-1", "1", &config, None).await.unwrap();
         runtime.stop_vm("vm-1", false, None).await.unwrap();
@@ -8220,6 +8227,7 @@ mod tests {
                 boot_mode: None,
                 initramfs_path: None,
                 cmdline: None,
+                boot_identity: None,
             };
             runtime.create_vm("vm-1", "1", &config, None).await.unwrap();
             runtime.stop_vm("vm-1", false, None).await.unwrap();
@@ -8436,6 +8444,7 @@ mod tests {
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         runtime.create_vm("vm-1", "1", &config, None).await.unwrap();
         runtime.stop_vm("vm-1", false, None).await.unwrap();
@@ -8957,6 +8966,7 @@ mod tests {
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         runtime
             .create_vm("vm-flip", "1", &config, None)
@@ -9012,6 +9022,7 @@ mod tests {
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         runtime
             .create_vm("vm-1", "1", &config, None)
@@ -9119,6 +9130,7 @@ mod tests {
             boot_mode: None,
             initramfs_path: None,
             cmdline: None,
+            boot_identity: None,
         };
         runtime
             .create_vm("vm-bad", "1", &config, None)
