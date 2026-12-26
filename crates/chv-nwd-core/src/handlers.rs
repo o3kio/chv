@@ -602,6 +602,64 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
         Ok(())
     }
 
+    /// Reject an explicit non-default L2 MTU that contradicts the fabric
+    /// tenant MTU. Unset/default (`0`/`1500`) adopts the fabric value; an
+    /// explicit non-default value must equal a positive fabric tenant MTU.
+    /// A value equal to the previously applied fabric tenant MTU is accepted
+    /// as an adopted derived value so a fabric MTU change is not mistaken for
+    /// an explicit operator conflict.
+    fn validate_l2_fabric_mtu_conflict(
+        l2_mtu: u32,
+        fabric_tenant_mtu: u32,
+        previous_tenant_mtu: Option<u32>,
+        network_id: &str,
+    ) -> Result<(), ChvError> {
+        if l2_mtu == 0 || l2_mtu == 1500 {
+            return Ok(());
+        }
+        if previous_tenant_mtu.is_some_and(|previous| previous > 0 && l2_mtu == previous) {
+            return Ok(());
+        }
+        if fabric_tenant_mtu > 0 && l2_mtu == fabric_tenant_mtu {
+            return Ok(());
+        }
+        let fabric = if fabric_tenant_mtu == 0 {
+            "unset (plan default)".to_string()
+        } else {
+            fabric_tenant_mtu.to_string()
+        };
+        Err(ChvError::InvalidArgument {
+            field: "mtu".to_string(),
+            reason: format!(
+                "network {network_id} configures L2 mtu {l2_mtu} but the fabric tenant MTU is \
+                 {fabric}; explicit MTU must match the fabric tenant MTU or stay at the default \
+                 1500/0"
+            ),
+        })
+    }
+
+    /// Resolve the effective network MTU: fabric tenant MTU when an overlay
+    /// applied one, otherwise the L2/default MTU (1500 when unset/0). Fails
+    /// closed on a corrupted out-of-range stored value.
+    fn resolve_effective_mtu(fabric_mtu: Option<u32>, l2_mtu: u32) -> Result<u32, ChvError> {
+        let mtu = match fabric_mtu.filter(|mtu| *mtu > 0) {
+            Some(mtu) => mtu,
+            None if l2_mtu == 0 => 1500,
+            None => l2_mtu,
+        };
+        if !(1280..=9000).contains(&mtu) {
+            return Err(ChvError::InvalidArgument {
+                field: "mtu".to_string(),
+                reason: format!("mtu {mtu} is outside the valid range 1280-9000"),
+            });
+        }
+        Ok(mtu)
+    }
+
+    fn state_effective_mtu(state: &TopologyState) -> Result<u32, ChvError> {
+        Self::resolve_effective_mtu(state.tenant_mtu, state.l2.mtu)
+    }
+
     fn topology_l2_from_spec(spec: &proto::TopologySpec) -> TopologyL2 {
         TopologyL2 {
             vlan_id: spec.vlan_id,
@@ -656,6 +714,19 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
                 field: "mtu".to_string(),
                 reason: format!("mtu {} is outside the valid range 1280-9000", spec.mtu),
             });
+        }
+        if let Some(fabric) = spec.fabric.as_ref() {
+            if fabric.tenant_mtu != 0 && !(1280..=9000).contains(&fabric.tenant_mtu) {
+                return Err(ChvError::InvalidArgument {
+                    field: "fabric.tenant_mtu".to_string(),
+                    reason: format!(
+                        "tenant MTU {} is outside the valid range 1280-9000",
+                        fabric.tenant_mtu
+                    ),
+                });
+            }
+            let network_id = spec.network_id.as_str();
+            Self::validate_l2_fabric_mtu_conflict(spec.mtu, fabric.tenant_mtu, None, network_id)?;
         }
         let dhcp_mode = if spec.dhcp_mode.is_empty() {
             if spec.vlan_id.is_some() || spec.migratable || !spec.l2_segment_id.trim().is_empty() {
@@ -1244,6 +1315,11 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
         // same-identity re-ensure so the idempotency comparison and the
         // journal rewrite cannot forget that nwd created the subinterface.
         preserve_vlan_device_ownership(existing.as_ref().map(|state| &state.l2), &mut spec);
+        // Set when a fabric -> bridge-only re-ensure already reset the
+        // running datapath and dnsmasq to the default 1500 MTU below. The
+        // post-apply effective-MTU comparison must not issue a duplicate
+        // re-assert when the new effective MTU is that same default.
+        let mut bridge_only_mtu_reset = false;
         if let Some(existing) = existing.as_ref() {
             let new_fabric_generation = spec.fabric.as_ref().map(|f| f.plan_generation);
             if let (Some(applied_gen), Some(new_gen)) =
@@ -1335,8 +1411,8 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                         // running dnsmasq advertising `dhcp-option=26` —
                         // nothing in the plain bridge-only re-ensure below
                         // resets either. Reset both to the bridge-only
-                        // defaults (kernel-default MTU, no option 26) via
-                        // the m8 re-assert machinery, targeting the
+                        // defaults (kernel-default MTU 1500 with DHCP
+                        // option 26) via the m8 re-assert machinery, targeting the
                         // RUNNING topology's bridge/subnet/gateway from
                         // the existing state. Fail closed: the new state
                         // records `tenant_mtu: None`, so the datapath must
@@ -1357,6 +1433,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                         {
                             return Ok(Response::new(Self::err_result(&e)));
                         }
+                        bridge_only_mtu_reset = true;
                     }
                     Err(e) => {
                         self.metrics.increment_nwd_fabric_remove("failure");
@@ -1459,16 +1536,29 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                         return Ok(Response::new(Self::err_result(&e)));
                     }
                 }
-                // Tenant MTU change (m8): the running dnsmasq still
-                // advertises the old DHCP option 26 and the existing bridge
-                // ports (TAPs, fabric consumer veth) still carry the old
-                // MTU. Re-assert both before persisting the new state.
-                // Bounded: only when a previously applied MTU changed.
-                if let (Some(old_mtu), Some(new_mtu)) = (
-                    existing.as_ref().and_then(|s| s.tenant_mtu),
-                    applied.tenant_mtu,
-                ) {
-                    if old_mtu != new_mtu {
+                // Effective network MTU change (m8): the running dnsmasq
+                // still advertises the old DHCP option 26 and the existing
+                // bridge ports (TAPs, fabric consumer veth) still carry the
+                // old MTU. Re-assert both before persisting the new state.
+                // Covers fabric tenant MTU changes and plain/access l2.mtu
+                // changes uniformly. Bounded: only when a previously applied
+                // effective MTU changed.
+                let old_effective_mtu = match existing.as_ref() {
+                    Some(state) => match Self::state_effective_mtu(state) {
+                        Ok(mtu) => Some(mtu),
+                        Err(e) => return Ok(Response::new(Self::err_result(&e))),
+                    },
+                    None => None,
+                };
+                let new_effective_mtu =
+                    match Self::resolve_effective_mtu(applied.tenant_mtu, spec.mtu) {
+                        Ok(mtu) => mtu,
+                        Err(e) => return Ok(Response::new(Self::err_result(&e))),
+                    };
+                if let Some(old_mtu) = old_effective_mtu {
+                    let already_reset_to_default =
+                        bridge_only_mtu_reset && new_effective_mtu == 1500;
+                    if old_mtu != new_effective_mtu && !already_reset_to_default {
                         if let Err(e) = self
                             .executor
                             .reassert_tenant_mtu(
@@ -1476,7 +1566,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                                 &spec.bridge_name,
                                 &spec.subnet_cidr,
                                 &spec.gateway_ip,
-                                Some(new_mtu),
+                                Some(new_effective_mtu),
                             )
                             .await
                         {
@@ -1843,13 +1933,17 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                 tap_created: false,
             }));
         }
-        let tap_mtu = state.tenant_mtu.or_else(|| {
-            (state.l2.vlan_id.is_some()
-                || state.l2.uplink_iface.is_some()
-                || state.l2.migratable
-                || state.l2.l2_segment_id.is_some())
-            .then_some(state.l2.mtu)
-        });
+        let tap_mtu = match Self::state_effective_mtu(&state) {
+            Ok(mtu) => Some(mtu),
+            Err(e) => {
+                return Ok(Response::new(proto::AttachVmNicResponse {
+                    result: Some(Self::err_result(&e)),
+                    namespace_handle: String::new(),
+                    tap_handle: String::new(),
+                    tap_created: false,
+                }));
+            }
+        };
 
         match self
             .executor
@@ -2256,11 +2350,48 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             Err(e) => return Ok(Response::new(Self::err_result(&e))),
         };
 
+        if scope.mtu != 0 && !(1280..=9000).contains(&scope.mtu) {
+            let e = ChvError::InvalidArgument {
+                field: "mtu".to_string(),
+                reason: format!("mtu {} is outside the valid range 1280-9000", scope.mtu),
+            };
+            return Ok(Response::new(Self::err_result(&e)));
+        }
+
         let op_lock = self.network_op_lock(&scope.network_id);
         let _op_guard = op_lock.lock().await;
         if let Err(e) = self.refuse_scope_for_non_chv_dhcp(&scope.network_id) {
             return Ok(Response::new(Self::err_result(&e)));
         }
+        let topology = match self.topologies.get(&scope.network_id) {
+            Some(state) => state,
+            None => {
+                let e = ChvError::NotFound {
+                    resource: "network".to_string(),
+                    id: scope.network_id.clone(),
+                };
+                return Ok(Response::new(Self::err_result(&e)));
+            }
+        };
+        let topology_effective_mtu = match Self::state_effective_mtu(&topology) {
+            Ok(mtu) => mtu,
+            Err(e) => return Ok(Response::new(Self::err_result(&e))),
+        };
+        let effective_mtu = if scope.mtu > 0 {
+            if scope.mtu != topology_effective_mtu {
+                let e = ChvError::InvalidArgument {
+                    field: "mtu".to_string(),
+                    reason: format!(
+                        "dhcp scope mtu {} conflicts with network {} effective mtu {}",
+                        scope.mtu, scope.network_id, topology_effective_mtu
+                    ),
+                };
+                return Ok(Response::new(Self::err_result(&e)));
+            }
+            scope.mtu
+        } else {
+            topology_effective_mtu
+        };
 
         match self
             .executor
@@ -2270,6 +2401,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                 &scope.range_start,
                 &scope.range_end,
                 &scope.dns_servers,
+                Some(effective_mtu),
             )
             .await
         {
@@ -2405,6 +2537,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                 };
                 return Ok(Response::new(proto::UpdateOverlayResponse {
                     result: Some(Self::err_result(&e)),
+                    effective_tenant_mtu: 0,
                 }));
             }
         };
@@ -2416,6 +2549,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             };
             return Ok(Response::new(proto::UpdateOverlayResponse {
                 result: Some(Self::err_result(&e)),
+                effective_tenant_mtu: 0,
             }));
         }
 
@@ -2427,6 +2561,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             };
             return Ok(Response::new(proto::UpdateOverlayResponse {
                 result: Some(Self::err_result(&e)),
+                effective_tenant_mtu: 0,
             }));
         }
 
@@ -2447,6 +2582,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                 };
                 return Ok(Response::new(proto::UpdateOverlayResponse {
                     result: Some(Self::err_result(&e)),
+                    effective_tenant_mtu: 0,
                 }));
             }
         };
@@ -2461,6 +2597,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                 };
                 return Ok(Response::new(proto::UpdateOverlayResponse {
                     result: Some(Self::err_result(&e)),
+                    effective_tenant_mtu: 0,
                 }));
             }
         }
@@ -2480,8 +2617,34 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                 };
                 return Ok(Response::new(proto::UpdateOverlayResponse {
                     result: Some(Self::err_result(&e)),
+                    effective_tenant_mtu: 0,
                 }));
             }
+        }
+
+        if fabric_plan.tenant_mtu != 0 && !(1280..=9000).contains(&fabric_plan.tenant_mtu) {
+            let e = ChvError::InvalidArgument {
+                field: "fabric.tenant_mtu".to_string(),
+                reason: format!(
+                    "tenant MTU {} is outside the valid range 1280-9000",
+                    fabric_plan.tenant_mtu
+                ),
+            };
+            return Ok(Response::new(proto::UpdateOverlayResponse {
+                result: Some(Self::err_result(&e)),
+                effective_tenant_mtu: 0,
+            }));
+        }
+        if let Err(e) = Self::validate_l2_fabric_mtu_conflict(
+            state.l2.mtu,
+            fabric_plan.tenant_mtu,
+            state.tenant_mtu,
+            &req.network_id,
+        ) {
+            return Ok(Response::new(proto::UpdateOverlayResponse {
+                result: Some(Self::err_result(&e)),
+                effective_tenant_mtu: 0,
+            }));
         }
 
         // Refuse before touching the datapath if the last policy save was
@@ -2493,6 +2656,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
         if let Some(e) = self.rejection_error(&req.network_id) {
             return Ok(Response::new(proto::UpdateOverlayResponse {
                 result: Some(Self::err_result(&e)),
+                effective_tenant_mtu: 0,
             }));
         }
 
@@ -2510,7 +2674,6 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                     binding_generation: Some(applied.binding_generation),
                     ..state.clone()
                 };
-                self.topologies.upsert(updated_state.clone());
                 // Re-assert the CHV firewall/NAT guard scope: the fabric
                 // consumer veth just joined the tenant bridge (same
                 // reasoning as NIC attach; fail closed). A rejected policy
@@ -2575,8 +2738,54 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                     };
                     return Ok(Response::new(proto::UpdateOverlayResponse {
                         result: Some(Self::err_result(&e)),
+                        effective_tenant_mtu: 0,
                     }));
                 }
+                // Effective-MTU change (m8 parity with ensure): the running
+                // bridge ports (TAPs and the fabric consumer veth) and dnsmasq
+                // option 26 still carry the old effective MTU. Re-assert them
+                // after the guard refresh and before persisting the new state;
+                // the overlay is already guarded, so an MTU failure must not
+                // roll it back, and leaving the old state makes the retry
+                // re-enter this path.
+                let old_effective_mtu = match Self::state_effective_mtu(&state) {
+                    Ok(mtu) => mtu,
+                    Err(e) => {
+                        return Ok(Response::new(proto::UpdateOverlayResponse {
+                            result: Some(Self::err_result(&e)),
+                            effective_tenant_mtu: 0,
+                        }));
+                    }
+                };
+                let new_effective_mtu =
+                    match Self::resolve_effective_mtu(Some(applied.tenant_mtu), state.l2.mtu) {
+                        Ok(mtu) => mtu,
+                        Err(e) => {
+                            return Ok(Response::new(proto::UpdateOverlayResponse {
+                                result: Some(Self::err_result(&e)),
+                                effective_tenant_mtu: 0,
+                            }));
+                        }
+                    };
+                if old_effective_mtu != new_effective_mtu {
+                    if let Err(e) = self
+                        .executor
+                        .reassert_tenant_mtu(
+                            &req.network_id,
+                            &updated_state.bridge_name,
+                            &updated_state.subnet_cidr,
+                            &updated_state.gateway_ip,
+                            Some(new_effective_mtu),
+                        )
+                        .await
+                    {
+                        return Ok(Response::new(proto::UpdateOverlayResponse {
+                            result: Some(Self::err_result(&e)),
+                            effective_tenant_mtu: 0,
+                        }));
+                    }
+                }
+                self.topologies.upsert(updated_state);
                 info!(
                     network_id = %req.network_id,
                     vni = req.vni,
@@ -2586,12 +2795,14 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                 );
                 Ok(Response::new(proto::UpdateOverlayResponse {
                     result: Some(Self::ok_result()),
+                    effective_tenant_mtu: applied.tenant_mtu,
                 }))
             }
             Err(e) => {
                 self.metrics.increment_nwd_fabric_apply("failure");
                 Ok(Response::new(proto::UpdateOverlayResponse {
                     result: Some(Self::err_result(&e)),
+                    effective_tenant_mtu: 0,
                 }))
             }
         };
@@ -2986,6 +3197,49 @@ mod l2_validation_tests {
         };
         Impl::resolve_and_validate_l2(&features(), &mut ok).unwrap();
         assert_eq!(ok.mtu, 9000);
+    }
+
+    #[test]
+    fn fabric_tenant_mtu_range_is_enforced() {
+        let mut ok = proto::TopologySpec {
+            fabric: Some(proto::FabricPlan {
+                tenant_mtu: 1380,
+                ..Default::default()
+            }),
+            ..spec("net-fabric-mtu-ok")
+        };
+        Impl::resolve_and_validate_l2(&features(), &mut ok).unwrap();
+        assert_eq!(ok.fabric.as_ref().unwrap().tenant_mtu, 1380);
+
+        for invalid in [1_u32, 1279, 9001] {
+            let mut bad = proto::TopologySpec {
+                fabric: Some(proto::FabricPlan {
+                    tenant_mtu: invalid,
+                    ..Default::default()
+                }),
+                ..spec("net-fabric-mtu-bad")
+            };
+            let err = Impl::resolve_and_validate_l2(&features(), &mut bad).unwrap_err();
+            assert!(
+                matches!(err, ChvError::InvalidArgument { ref field, .. } if field == "fabric.tenant_mtu"),
+                "fabric tenant_mtu {invalid} must be refused, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_effective_mtu_prefers_fabric_and_defaults_to_1500() {
+        assert_eq!(Impl::resolve_effective_mtu(None, 0).unwrap(), 1500);
+        assert_eq!(Impl::resolve_effective_mtu(None, 1400).unwrap(), 1400);
+        assert_eq!(Impl::resolve_effective_mtu(Some(1380), 1400).unwrap(), 1380);
+        assert_eq!(Impl::resolve_effective_mtu(Some(0), 1400).unwrap(), 1400);
+        for (fabric, l2) in [(Some(1279), 1500), (None, 9001), (Some(9001), 1500)] {
+            let err = Impl::resolve_effective_mtu(fabric, l2).unwrap_err();
+            assert!(
+                matches!(err, ChvError::InvalidArgument { ref field, .. } if field == "mtu"),
+                "out-of-range effective MTU must fail closed, got {err:?}"
+            );
+        }
     }
 
     #[test]

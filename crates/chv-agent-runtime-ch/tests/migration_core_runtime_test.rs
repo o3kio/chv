@@ -7283,6 +7283,200 @@ async fn staged_destination_absent_vm_succeeds_using_only_staged_definition() {
 }
 
 #[tokio::test]
+async fn migration_source_preserves_network_mtu_in_live_definition() {
+    let h = MigrationHarness::new().await;
+    let mut definition = migration_definition("vm-src-mtu");
+    let mut l2 = valid_l2();
+    l2.mtu = Some(1400);
+    definition.networks = vec![migration_network(Some(l2))];
+    let vm_id = h.create_running_source_with(definition).await;
+    *h.adapter.migration_outcome_unknown.lock().unwrap() = true;
+    let entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-mtu",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(entry).await.unwrap_err(),
+        RuntimeFailure::MigrationCutoverUnknown
+    );
+    let live = h.authority.vm(vm_id).await.unwrap();
+    assert_eq!(live.networks.len(), 1);
+    assert_eq!(
+        live.networks[0].l2.as_ref().and_then(|l2| l2.mtu),
+        Some(1400),
+        "source migration preflight/send must preserve the network MTU definition"
+    );
+    assert_eq!(h.migration_calls().len(), 1);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn staged_destination_preserves_network_mtu_in_standby_config_and_sidecar() {
+    let h = MigrationHarness::new().await;
+    let vm_id = VmId::new("vm-staged-mtu").unwrap();
+    let mut definition = migration_definition("vm-staged-mtu");
+    let mut l2 = valid_l2();
+    l2.mtu = Some(1400);
+    definition.networks = vec![migration_network(Some(l2))];
+    let destination_entry = h
+        .submit_and_claim(migrate_submission_with_definition(
+            "m-staged-mtu",
+            &vm_id,
+            definition,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    h.controller.activate_migration();
+    assert_eq!(h.runtime.execute(destination_entry).await.unwrap(), None);
+
+    {
+        let vms = h.adapter.vms.lock().unwrap();
+        let config = vms.get("vm-staged-mtu").expect("standby VMM present");
+        assert_eq!(config.nics.len(), 1);
+        assert_eq!(
+            config.nics[0].mtu,
+            Some(1400),
+            "destination standby VmNicConfig must carry the staged network MTU"
+        );
+    }
+    assert!(
+        h.controller
+            .network_l2_mtus
+            .lock()
+            .unwrap()
+            .contains(&("net-0".to_string(), Some(1400))),
+        "destination topology ensure must carry the staged network MTU"
+    );
+    let vm_dir = h.vm_dir("vm-staged-mtu");
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(vm_dir.join("vm-config.json")).unwrap())
+            .unwrap();
+    assert_eq!(config["net"][0]["mtu"], serde_json::json!(1400));
+    let sidecar: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(vm_dir.join("network-attachments.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sidecar["attachments"][0]["mtu"], serde_json::json!(1400));
+    let record = h.record("m-staged-mtu", MigrationRole::Destination).await;
+    assert_eq!(record.local_phase, MigrationPhase::Completed);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn staged_destination_rejects_out_of_range_network_mtu_at_acceptance() {
+    let h = MigrationHarness::new().await;
+    let vm_id = VmId::new("vm-staged-bad-mtu").unwrap();
+    let mut definition = migration_definition("vm-staged-bad-mtu");
+    let mut l2 = valid_l2();
+    l2.mtu = Some(9001);
+    definition.networks = vec![migration_network(Some(l2))];
+    let error = h
+        .authority
+        .submit(migrate_submission_with_definition(
+            "m-staged-bad-mtu",
+            &vm_id,
+            definition,
+            1,
+            RECEIVER_URL,
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            AuthorityActorError::Service(OperationServiceError::Store(
+                cellhv_core_store::StoreError::InvalidDomain(ref message)
+            )) if message.contains("network.l2.mtu")
+        ),
+        "out-of-range staged MTU must be refused as invalid: {error:?}"
+    );
+    assert!(h
+        .authority
+        .migration_destination_staging(MigrationId::new("m-staged-bad-mtu").unwrap(), vm_id)
+        .await
+        .unwrap()
+        .is_none());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn staged_destination_mtu_is_immutable_and_cannot_be_rewritten_after_staging() {
+    let h = MigrationHarness::new().await;
+    let vm_id = VmId::new("vm-staged-mtu-change").unwrap();
+    let mut definition = migration_definition("vm-staged-mtu-change");
+    let mut l2 = valid_l2();
+    l2.mtu = Some(1400);
+    definition.networks = vec![migration_network(Some(l2))];
+    let destination_entry = h
+        .submit_and_claim(migrate_submission_with_definition(
+            "m-staged-mtu-change",
+            &vm_id,
+            definition,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let migration_id = MigrationId::new("m-staged-mtu-change").unwrap();
+
+    // The generic UpdateVm validator is the only public mutation path, and it
+    // refuses attachment-topology changes; the live staged definition must
+    // therefore retain the exact staged MTU through activation checks.
+    let mut updated = migration_definition("vm-staged-mtu-change");
+    let mut updated_l2 = valid_l2();
+    updated_l2.mtu = Some(1450);
+    updated.networks = vec![migration_network(Some(updated_l2))];
+    updated.resource_version = version(2);
+    let error = h
+        .authority
+        .submit(submission(
+            MutationCommand::UpdateVm {
+                definition: updated,
+            },
+            "update-staged-mtu-change",
+            "key-update-staged-mtu-change",
+            1,
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            AuthorityActorError::Service(OperationServiceError::Invalid(ref message))
+                if message.contains("attachment topology")
+        ),
+        "staged network MTU rewrite must be refused: {error:?}"
+    );
+    let live = h.authority.vm(vm_id.clone()).await.unwrap();
+    assert_eq!(
+        live.networks[0].l2.as_ref().and_then(|l2| l2.mtu),
+        Some(1400),
+        "staged MTU must remain unchanged after the refused update"
+    );
+    let staging = h
+        .authority
+        .migration_destination_staging(migration_id, vm_id)
+        .await
+        .unwrap()
+        .expect("staging provenance remains");
+    assert_eq!(staging.state, "staged");
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    h.controller.activate_migration();
+    assert_eq!(h.runtime.execute(destination_entry).await.unwrap(), None);
+    assert_eq!(
+        h.adapter.vms.lock().unwrap()["vm-staged-mtu-change"].nics[0].mtu,
+        Some(1400)
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn staged_destination_modified_live_definition_parks_without_fallback_cleanup() {
     let h = MigrationHarness::new().await;
     let vm_id = VmId::new("vm-staged-tamper").unwrap();

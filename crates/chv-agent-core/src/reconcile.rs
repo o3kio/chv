@@ -885,9 +885,28 @@ impl Reconciler {
                     let l2 = network_l2.entry(net_id.clone()).or_default();
                     l2.l2_segment_id = value.as_str().map(str::to_string);
                 }
-                if let Some(value) = spec.as_ref().and_then(|v| v.get("mtu")).cloned() {
-                    let l2 = network_l2.entry(net_id.clone()).or_default();
-                    l2.mtu = value.as_u64().map(|v| v as u32);
+                if let Some(value) = spec.as_ref().and_then(|v| v.get("mtu")) {
+                    let raw = value.as_u64().ok_or_else(|| ChvError::InvalidArgument {
+                        field: "network.mtu".to_string(),
+                        reason: format!(
+                            "network {net_id}: MTU must be a non-negative integer, got {value}"
+                        ),
+                    })?;
+                    let mtu = u32::try_from(raw).map_err(|_| ChvError::InvalidArgument {
+                        field: "network.mtu".to_string(),
+                        reason: format!("network {net_id}: MTU {raw} exceeds u32::MAX"),
+                    })?;
+                    let mtu =
+                        chv_hypervisor_api::normalize_net_mtu(Some(mtu)).map_err(|error| {
+                            ChvError::InvalidArgument {
+                                field: "network.mtu".to_string(),
+                                reason: format!("network {net_id}: {error}"),
+                            }
+                        })?;
+                    if let Some(mtu) = mtu {
+                        let l2 = network_l2.entry(net_id.clone()).or_default();
+                        l2.mtu = Some(mtu);
+                    }
                 }
                 if let Some(value) = spec.as_ref().and_then(|v| v.get("dhcp_mode")).cloned() {
                     let l2 = network_l2.entry(net_id.clone()).or_default();
@@ -1035,6 +1054,15 @@ impl Reconciler {
                                     .collect()
                             })
                             .unwrap_or_default();
+                        // Forward only an explicit fragment MTU; when the
+                        // fragment leaves it unspecified send 0 so nwd
+                        // resolves the topology/fabric effective MTU instead
+                        // of this path hardcoding 1500.
+                        let scope_mtu = network_l2
+                            .get(net_id)
+                            .and_then(|l2| l2.mtu)
+                            .filter(|mtu| *mtu > 0)
+                            .unwrap_or(0);
                         if let Err(e) = nwd
                             .ensure_dhcp_scope(
                                 net_id,
@@ -1042,6 +1070,7 @@ impl Reconciler {
                                 range_start,
                                 range_end,
                                 dns_servers,
+                                scope_mtu,
                                 Some(&dhcp_op_id),
                             )
                             .await
@@ -1672,6 +1701,21 @@ async fn prepare_vm_resources(
         field: "cpus".to_string(),
         reason,
     })?;
+    // #1252b: normalize/validate every NIC's effective MTU before any
+    // stord/nwd side effect; default/1500 canonicalizes to omitted None and
+    // invalid values fail closed with nothing opened or attached.
+    let nic_mtus = vm_spec
+        .nics
+        .iter()
+        .map(|nic| {
+            chv_hypervisor_api::normalize_net_mtu(nic.mtu).map_err(|error| {
+                ChvError::InvalidArgument {
+                    field: "network.mtu".to_string(),
+                    reason: format!("network '{}': {error}", nic.network_id),
+                }
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let vm_dir = vm_runtime_dir(runtime_dir, vm_id);
     tokio::fs::create_dir_all(&vm_dir)
         .await
@@ -1982,7 +2026,8 @@ async fn prepare_vm_resources(
     const DEFAULT_NIC_CIDR: &str = "10.0.0.0/24";
     let mut nics = Vec::new();
     let mut nic_attachments = Vec::new();
-    for nic in &vm_spec.nics {
+    for (nic_index, nic) in vm_spec.nics.iter().enumerate() {
+        let nic_mtu = nic_mtus[nic_index];
         let attachment_id = nic.attachment_id.clone().unwrap_or_else(|| {
             cellhv_nodecache_migration::legacy_network_attachment_id(vm_id, &nic.network_id)
         });
@@ -2004,7 +2049,7 @@ async fn prepare_vm_resources(
             vlan_id: nic.vlan_id,
             uplink_iface: nic.uplink_iface.clone(),
             l2_segment_id: nic.l2_segment_id.clone(),
-            mtu: nic.mtu,
+            mtu: nic_mtu,
             dhcp_mode: nic.dhcp_mode.clone(),
             migratable: nic.migratable.unwrap_or(false),
             role: nic.role.clone(),
@@ -2064,6 +2109,7 @@ async fn prepare_vm_resources(
             tap_name: tap_handle,
             cidr: nic.cidr.clone(),
             gateway: nic.gateway.clone(),
+            mtu: nic_mtu,
         });
         nic_attachments.push(VmNicAttachment {
             nic_id,
@@ -4591,6 +4637,8 @@ mod tests {
     #[derive(Clone, Default)]
     struct NwdCallLog {
         ensured_networks: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        topology_mtus: std::sync::Arc<std::sync::Mutex<Vec<(String, u32)>>>,
+        dhcp_mtus: std::sync::Arc<std::sync::Mutex<Vec<(String, u32)>>>,
         firewall_calls: std::sync::Arc<std::sync::Mutex<Vec<FirewallCall>>>,
         /// Unwind coverage: NICs the agent detached, in call order.
         detached_nics: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -4619,11 +4667,16 @@ mod tests {
         ) -> Result<Response<chv_nwd_api::chv_nwd_api::Result>, Status> {
             let inner = req.into_inner();
             nwd_operation_id(inner.meta.clone())?;
+            let (network_id, mtu) = inner
+                .topology
+                .map(|t| (t.network_id, t.mtu))
+                .unwrap_or_default();
             self.calls
-                .ensured_networks
+                .topology_mtus
                 .lock()
                 .unwrap()
-                .push(inner.topology.map(|t| t.network_id).unwrap_or_default());
+                .push((network_id.clone(), mtu));
+            self.calls.ensured_networks.lock().unwrap().push(network_id);
             Ok(Response::new(chv_nwd_api::chv_nwd_api::Result {
                 status: "ok".to_string(),
                 error_code: "".to_string(),
@@ -4739,8 +4792,16 @@ mod tests {
         }
         async fn ensure_dhcp_scope(
             &self,
-            _req: Request<chv_nwd_api::chv_nwd_api::EnsureDhcpScopeRequest>,
+            req: Request<chv_nwd_api::chv_nwd_api::EnsureDhcpScopeRequest>,
         ) -> Result<Response<chv_nwd_api::chv_nwd_api::Result>, Status> {
+            let inner = req.into_inner();
+            if let Some(scope) = inner.scope {
+                self.calls
+                    .dhcp_mtus
+                    .lock()
+                    .unwrap()
+                    .push((scope.network_id, scope.mtu));
+            }
             Ok(Response::new(chv_nwd_api::chv_nwd_api::Result {
                 status: "ok".to_string(),
                 error_code: "".to_string(),
@@ -4789,6 +4850,7 @@ mod tests {
                         error_code: "".to_string(),
                         human_summary: "".to_string(),
                     }),
+                    effective_tenant_mtu: 0,
                 },
             ))
         }
@@ -4947,6 +5009,105 @@ mod tests {
         // G5: a spec without the opt-in creates device-less — the
         // legacy path never silently attaches vsock.
         assert!(config.vsock.is_none());
+    }
+
+    async fn reconcile_vm_with_spec_json(
+        vm_id: &str,
+        spec_json: &str,
+    ) -> (
+        NwdCallLog,
+        std::sync::Arc<chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter>,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+    ) {
+        use crate::cache::DesiredStateFragment;
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+        let calls = start_mock_nwd(&nwd_socket).await;
+        let cache = NodeCache {
+            node_state: "TenantReady".to_string(),
+            vm_fragments: {
+                let mut m = HashMap::new();
+                m.insert(
+                    vm_id.to_string(),
+                    DesiredStateFragment {
+                        id: vm_id.to_string(),
+                        kind: "vm".to_string(),
+                        generation: "1".to_string(),
+                        spec_json: spec_json.as_bytes().to_vec(),
+                        policy_json: vec![],
+                        updated_at: "2024-01-01T00:00:00Z".to_string(),
+                        updated_by: "cp".to_string(),
+                    },
+                );
+                m
+            },
+            ..Default::default()
+        };
+        let mock =
+            std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        let mut rec = Reconciler::new_legacy(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(mock.clone()),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+        rec.reconcile_vms().await.unwrap();
+        (calls, mock, opens.opens)
+    }
+
+    #[tokio::test]
+    async fn reconcile_vms_propagates_nic_mtu_to_adapter_config_and_nwd_topology() {
+        let spec = r#"{"name":"vm-mtu","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[],"nics":[{"network_id":"net-1","mac_address":"00:00:00:00:00:01","ip_address":"10.0.0.2","mtu":1400}],"desired_state":"Stopped"}"#;
+        let (calls, mock, _opens) = reconcile_vm_with_spec_json("vm-mtu", spec).await;
+        assert_eq!(
+            calls.topology_mtus.lock().unwrap().as_slice(),
+            [("net-1".to_string(), 1400)],
+            "reconcile create must propagate the NIC MTU to TopologySpec.mtu"
+        );
+        {
+            let vms = mock.vms.lock().unwrap();
+            let config = vms.get("vm-mtu").expect("vm created");
+            assert_eq!(config.nics.len(), 1);
+            assert_eq!(config.nics[0].mtu, Some(1400));
+        }
+
+        let spec = r#"{"name":"vm-mtu-default","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[],"nics":[{"network_id":"net-1","mac_address":"00:00:00:00:00:02","ip_address":"10.0.0.3","mtu":1500}],"desired_state":"Stopped"}"#;
+        let (calls, mock, _opens) = reconcile_vm_with_spec_json("vm-mtu-default", spec).await;
+        assert_eq!(
+            calls.topology_mtus.lock().unwrap().as_slice(),
+            [("net-1".to_string(), 0)],
+            "explicit default MTU must canonicalize to omitted topology MTU"
+        );
+        {
+            let vms = mock.vms.lock().unwrap();
+            let config = vms.get("vm-mtu-default").expect("vm created");
+            assert_eq!(config.nics[0].mtu, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_vms_invalid_nic_mtu_fails_closed_before_any_side_effect() {
+        let spec = r#"{"name":"vm-mtu-bad","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-bad-mtu"}],"nics":[{"network_id":"net-1","mac_address":"00:00:00:00:00:03","ip_address":"10.0.0.4","mtu":9001}],"desired_state":"Stopped"}"#;
+        let (calls, mock, opens) = reconcile_vm_with_spec_json("vm-mtu-bad", spec).await;
+        assert!(
+            opens.lock().unwrap().is_empty(),
+            "no stord open side effect"
+        );
+        assert!(
+            calls.topology_mtus.lock().unwrap().is_empty(),
+            "no topology side effect"
+        );
+        assert!(calls.ensured_networks.lock().unwrap().is_empty());
+        assert!(calls.detached_nics.lock().unwrap().is_empty());
+        assert!(
+            mock.vms.lock().unwrap().is_empty(),
+            "no adapter create side effect"
+        );
     }
 
     /// #1249: a minimal single-VM cache used by power-evidence reconcile
@@ -7478,6 +7639,106 @@ mod tests {
                 m
             },
             ..Default::default()
+        }
+    }
+
+    async fn reconcile_network_with_spec_json_result(
+        spec_json: &str,
+    ) -> (NwdCallLog, Result<(), ChvError>) {
+        use crate::cache::DesiredStateFragment;
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        start_mock_stord(&stord_socket).await;
+        let calls = start_mock_nwd(&nwd_socket).await;
+        let cache = NodeCache {
+            node_state: "TenantReady".to_string(),
+            network_fragments: {
+                let mut m = HashMap::new();
+                m.insert(
+                    "net-1".to_string(),
+                    DesiredStateFragment {
+                        id: "net-1".to_string(),
+                        kind: "network".to_string(),
+                        generation: "1".to_string(),
+                        spec_json: spec_json.as_bytes().to_vec(),
+                        policy_json: vec![],
+                        updated_at: "2024-01-01T00:00:00Z".to_string(),
+                        updated_by: "cp".to_string(),
+                    },
+                );
+                m
+            },
+            ..Default::default()
+        };
+        let mut rec = Reconciler::new_legacy(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(std::sync::Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            )),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+        let result = rec.reconcile_networks().await;
+        (calls, result)
+    }
+
+    async fn reconcile_network_with_spec_json(spec_json: &str) -> NwdCallLog {
+        let (calls, result) = reconcile_network_with_spec_json_result(spec_json).await;
+        result.unwrap();
+        calls
+    }
+
+    #[tokio::test]
+    async fn reconcile_networks_propagates_fragment_mtu_to_topology_and_dhcp() {
+        let calls = reconcile_network_with_spec_json(
+            r#"{"cidr":"10.0.0.0/24","mtu":1400,"dhcp_enabled":true,"dhcp_scope":{"range_start":"10.0.0.50","range_end":"10.0.0.100","dns_servers":["1.1.1.1"]}}"#,
+        )
+        .await;
+        assert_eq!(
+            calls.topology_mtus.lock().unwrap().as_slice(),
+            [("net-1".to_string(), 1400)]
+        );
+        assert_eq!(
+            calls.dhcp_mtus.lock().unwrap().as_slice(),
+            [("net-1".to_string(), 1400)],
+            "reconcile DHCP scope must use the fragment effective MTU, not 0"
+        );
+
+        let calls = reconcile_network_with_spec_json(
+            r#"{"cidr":"10.0.0.0/24","dhcp_enabled":true,"dhcp_scope":{"range_start":"10.0.0.50","range_end":"10.0.0.100","dns_servers":["1.1.1.1"]}}"#,
+        )
+        .await;
+        assert_eq!(
+            calls.topology_mtus.lock().unwrap().as_slice(),
+            [("net-1".to_string(), 0)]
+        );
+        assert_eq!(
+            calls.dhcp_mtus.lock().unwrap().as_slice(),
+            [("net-1".to_string(), 0)],
+            "unspecified fragment MTU must let nwd resolve the effective MTU"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_networks_rejects_malformed_fragment_mtu_before_nwd() {
+        for raw_mtu in ["4294968696", "\"1400\""] {
+            let spec = format!(
+                r#"{{"cidr":"10.0.0.0/24","mtu":{raw_mtu},"dhcp_enabled":true,"dhcp_scope":{{"range_start":"10.0.0.50","range_end":"10.0.0.100","dns_servers":["1.1.1.1"]}}}}"#
+            );
+            let (calls, result) = reconcile_network_with_spec_json_result(&spec).await;
+            let error = result.expect_err("malformed fragment MTU must fail closed");
+            let ChvError::InvalidArgument { field, .. } = &error else {
+                panic!("expected InvalidArgument, got {error:?}");
+            };
+            assert_eq!(field, "network.mtu");
+            assert!(calls.ensured_networks.lock().unwrap().is_empty());
+            assert!(calls.topology_mtus.lock().unwrap().is_empty());
+            assert!(calls.dhcp_mtus.lock().unwrap().is_empty());
+            assert!(calls.firewall_calls.lock().unwrap().is_empty());
         }
     }
 

@@ -12018,7 +12018,7 @@ impl Orchestrator {
             let query_str = format!(
                 "SELECT nds.network_id, nds.cidr, nds.gateway, nds.firewall_rules_json, \
                  n.vlan_id, n.uplink_iface, n.l2_segment_id, n.mtu, n.dhcp_mode, \
-                 n.migratable, n.role \
+                 n.migratable, n.role, n.overlay_type \
                  FROM network_desired_state nds \
                  LEFT JOIN networks n ON n.network_id = nds.network_id \
                  WHERE nds.network_id IN ({})",
@@ -12056,6 +12056,24 @@ impl Orchestrator {
                         .role
                         .as_deref()
                         .is_some_and(|v| !v.trim().is_empty() && v.trim() != "tenant");
+                let effective_mtu = crate::fabric_planner::resolve_projected_network_mtu(
+                    &self.pool,
+                    &nr.network_id,
+                    nr.overlay_type.as_deref(),
+                    nr.mtu,
+                )
+                .await
+                .map_err(|error| match error {
+                    ControlPlaneServiceError::InvalidArgument(reason) => {
+                        ChvError::InvalidArgument {
+                            field: "mtu".to_string(),
+                            reason,
+                        }
+                    }
+                    other => ChvError::Internal {
+                        reason: format!("failed to resolve network MTU: {other}"),
+                    },
+                })?;
                 network_configs.insert(
                     nr.network_id,
                     NetworkNicConfig {
@@ -12080,7 +12098,7 @@ impl Orchestrator {
                         l2_segment_id: nr
                             .l2_segment_id
                             .and_then(|v| (!v.trim().is_empty()).then_some(v)),
-                        mtu: nr.mtu.and_then(|v| (v != 1500).then_some(v as u32)),
+                        mtu: effective_mtu,
                         dhcp_mode: if access_mode {
                             nr.dhcp_mode
                         } else {
@@ -12624,6 +12642,7 @@ struct NetworkDesiredStateWithIdRow {
     dhcp_mode: Option<String>,
     migratable: Option<i64>,
     role: Option<String>,
+    overlay_type: Option<String>,
 }
 
 /// The network fields a NIC needs at dispatch time, including the E03

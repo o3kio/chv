@@ -2429,6 +2429,7 @@ impl NwdClient {
         Ok(resp)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn ensure_dhcp_scope(
         &mut self,
         network_id: &str,
@@ -2436,8 +2437,12 @@ impl NwdClient {
         range_start: &str,
         range_end: &str,
         dns_servers: Vec<String>,
+        mtu: u32,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        // Option 26 is single-sourced in nwd from the network's effective
+        // MTU: forward 0 as unspecified so nwd resolves the topology/fabric
+        // MTU instead of this client hardcoding a historical default.
         let req = EnsureDhcpScopeRequest {
             meta: Some(chv_nwd_api::chv_nwd_api::Meta {
                 operation_id: operation_id.unwrap_or("").to_string(),
@@ -2452,7 +2457,7 @@ impl NwdClient {
                 range_start: range_start.to_string(),
                 range_end: range_end.to_string(),
                 dns_servers,
-                mtu: 0,
+                mtu,
             }),
         };
         let span = tracing::info_span!(
@@ -2563,7 +2568,7 @@ impl NwdClient {
         fdb_entries: Vec<chv_nwd_api::chv_nwd_api::FdbEntry>,
         fabric: Option<chv_nwd_api::chv_nwd_api::FabricPlan>,
         operation_id: Option<&str>,
-    ) -> Result<(), ChvError> {
+    ) -> Result<u32, ChvError> {
         let req = UpdateOverlayRequest {
             network_id: network_id.to_string(),
             vni,
@@ -2593,7 +2598,7 @@ impl NwdClient {
                 });
             }
         }
-        Ok(())
+        Ok(resp.effective_tenant_mtu)
     }
 
     pub async fn send_gratuitous_arp(
@@ -2659,6 +2664,9 @@ pub(crate) mod fabric_test_support {
     #[derive(Default)]
     pub(crate) struct FabricNwdCalls {
         pub overlay_fabrics: Mutex<Vec<chv_nwd_api::chv_nwd_api::FabricPlan>>,
+        /// Test hook to simulate a missing/invalid/mismatched
+        /// `UpdateOverlayResponse.effective_tenant_mtu`.
+        pub effective_tenant_mtu_override: Mutex<Option<u32>>,
     }
 
     pub(crate) struct MockFabricNwd {
@@ -2711,6 +2719,23 @@ pub(crate) mod fabric_test_support {
             req: Request<chv_nwd_api::chv_nwd_api::UpdateOverlayRequest>,
         ) -> Result<Response<chv_nwd_api::chv_nwd_api::UpdateOverlayResponse>, Status> {
             let inner = req.into_inner();
+            let derived_effective_mtu = inner
+                .fabric
+                .as_ref()
+                .map(|plan| {
+                    if plan.tenant_mtu == 0 {
+                        1380
+                    } else {
+                        plan.tenant_mtu
+                    }
+                })
+                .unwrap_or(0);
+            let effective_tenant_mtu = self
+                .calls
+                .effective_tenant_mtu_override
+                .lock()
+                .unwrap()
+                .unwrap_or(derived_effective_mtu);
             self.calls
                 .overlay_fabrics
                 .lock()
@@ -2719,6 +2744,7 @@ pub(crate) mod fabric_test_support {
             Ok(Response::new(
                 chv_nwd_api::chv_nwd_api::UpdateOverlayResponse {
                     result: Some(ok_result()),
+                    effective_tenant_mtu,
                 },
             ))
         }
@@ -3594,6 +3620,10 @@ mod tests {
         /// the guest MAC and network id are threaded (not left empty).
         detach_calls:
             std::sync::Arc<std::sync::Mutex<Vec<chv_nwd_api::chv_nwd_api::DetachVmNicRequest>>>,
+        /// Captured EnsureDhcpScope requests so tests can pin that the agent
+        /// propagates the effective network MTU instead of hard-coded 0.
+        dhcp_calls:
+            std::sync::Arc<std::sync::Mutex<Vec<chv_nwd_api::chv_nwd_api::EnsureDhcpScopeRequest>>>,
         /// When true, DHCP/DNS scope calls answer a refused `proto::Result`
         /// instead of gRPC-unimplemented. Pins that the agent client inspects
         /// `status` instead of treating any RPC response as success.
@@ -3674,8 +3704,9 @@ mod tests {
         }
         async fn ensure_dhcp_scope(
             &self,
-            _req: Request<chv_nwd_api::chv_nwd_api::EnsureDhcpScopeRequest>,
+            req: Request<chv_nwd_api::chv_nwd_api::EnsureDhcpScopeRequest>,
         ) -> Result<Response<chv_nwd_api::chv_nwd_api::Result>, Status> {
+            self.dhcp_calls.lock().unwrap().push(req.into_inner());
             if self.refuse_scope {
                 return Ok(Response::new(chv_nwd_api::chv_nwd_api::Result {
                     status: "error".to_string(),
@@ -3684,7 +3715,11 @@ mod tests {
                         .to_string(),
                 }));
             }
-            Err(Status::unimplemented(""))
+            Ok(Response::new(chv_nwd_api::chv_nwd_api::Result {
+                status: "ok".to_string(),
+                error_code: String::new(),
+                human_summary: String::new(),
+            }))
         }
         async fn ensure_dns_scope(
             &self,
@@ -4512,6 +4547,7 @@ mod tests {
                 "10.0.0.10",
                 "10.0.0.20",
                 vec![],
+                1500,
                 Some("op-1"),
             )
             .await
@@ -4528,6 +4564,61 @@ mod tests {
             .expect_err("a non-OK nwd DNS scope result must be an error, not silent success");
         assert!(err.to_string().contains("ensure_dns_scope failed"), "{err}");
         assert!(err.to_string().contains("DHCP_SCOPE_NOT_CHV"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn nwd_ensure_dhcp_scope_sends_effective_mtu_and_forwards_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("nwd.sock");
+
+        let nwd = MockNwd::default();
+        let captured = nwd.dhcp_calls.clone();
+        let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    chv_nwd_api::chv_nwd_api::network_service_server::NetworkServiceServer::new(
+                        nwd,
+                    ),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                .await
+                .ok();
+        });
+
+        let mut client = NwdClient::connect(&socket).await.unwrap();
+        client
+            .ensure_dhcp_scope(
+                "net-1",
+                "10.0.0.0/24",
+                "10.0.0.10",
+                "10.0.0.20",
+                vec![],
+                1400,
+                Some("op-mtu"),
+            )
+            .await
+            .unwrap();
+        client
+            .ensure_dhcp_scope(
+                "net-1",
+                "10.0.0.0/24",
+                "10.0.0.10",
+                "10.0.0.20",
+                vec![],
+                0,
+                Some("op-default"),
+            )
+            .await
+            .unwrap();
+        let captured = captured.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].scope.as_ref().unwrap().mtu, 1400);
+        assert_eq!(
+            captured[1].scope.as_ref().unwrap().mtu,
+            0,
+            "zero must reach nwd unspecified so nwd resolves the effective MTU"
+        );
     }
 
     #[tokio::test]
@@ -4668,10 +4759,11 @@ mod tests {
         };
 
         let mut client = NwdClient::connect(&socket).await.unwrap();
-        client
+        let effective_mtu = client
             .update_overlay("net-1", 42, vec![], vec![], Some(plan), Some("op-1"))
             .await
             .unwrap();
+        assert_eq!(effective_mtu, 1380);
 
         let recorded = calls.overlay_fabrics.lock().unwrap();
         assert_eq!(recorded.len(), 1);

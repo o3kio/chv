@@ -22,10 +22,11 @@ const NWD_DHCP_ERRORS_TOTAL: &str = "chv_nwd_dhcp_errors_total";
 /// counter on every restart would inflate it without any actionable fault.
 const NWD_EXPOSURE_REPLAY_SKIPPED_TOTAL: &str = "chv_nwd_exposure_replay_skipped_total";
 
-/// MTU a bridge-only topology runs at: a fresh bridge-only ensure never
-/// sets an MTU, so the kernel default for a new bridge (1500) is the
-/// authoritative value. Used to reset a previously fabric-backed bridge
-/// when it is re-ensured bridge-only (m7 residue).
+/// Effective MTU used when a topology/scope does not specify one (or the
+/// legacy bridge-only reset path passes `None`). A fresh bridge-only ensure
+/// enforces this value on the bridge/TAPs and advertises it via DHCP option
+/// 26, so resetting a previously fabric-backed bridge to it (m7 residue)
+/// converges on the same datapath as a fresh bridge-only ensure.
 const BRIDGE_ONLY_DEFAULT_MTU: u32 = 1500;
 
 /// Poll interval of the bounded dnsmasq exit wait (m8 race).
@@ -248,6 +249,7 @@ pub trait NetworkExecutor: Send + Sync + 'static {
         range_start: &str,
         range_end: &str,
         dns_servers: &[String],
+        mtu: Option<u32>,
     ) -> Result<(), ChvError>;
 
     async fn ensure_dns_scope(
@@ -344,16 +346,15 @@ pub trait NetworkExecutor: Send + Sync + 'static {
     /// Observed fabric overlay status for a network.
     async fn fabric_overlay_status(&self, network_id: &str) -> Result<OverlayStatusInfo, ChvError>;
 
-    /// Re-assert the tenant MTU of a running topology on the bridge and
-    /// every currently enslaved port, then restart the network's dnsmasq
-    /// so DHCP option 26 advertises the new value (m8). Only invoked on
-    /// an MTU change.
+    /// Re-assert the effective network MTU of a running topology on the
+    /// bridge and every currently enslaved port, then restart the network's
+    /// dnsmasq so DHCP option 26 advertises the value (m8). Invoked on an
+    /// effective MTU change.
     ///
-    /// `None` resets a previously fabric-backed topology to the
-    /// bridge-only defaults (m7 residue): the bridge and ports are set
-    /// to [`BRIDGE_ONLY_DEFAULT_MTU`] and dnsmasq is restarted WITHOUT
-    /// DHCP option 26, matching what a fresh bridge-only ensure leaves
-    /// behind.
+    /// `None` resets a previously fabric-backed topology to the bridge-only
+    /// default (m7 residue): the bridge and ports are set to
+    /// [`BRIDGE_ONLY_DEFAULT_MTU`] and dnsmasq advertises that effective
+    /// default via DHCP option 26, matching a fresh bridge-only ensure.
     #[allow(clippy::too_many_arguments)]
     async fn reassert_tenant_mtu(
         &self,
@@ -411,6 +412,13 @@ pub struct LinuxExecutor {
 /// Owned-argument helper for command sequences held as `Vec<String>`.
 fn string_args(args: &[&str]) -> Vec<String> {
     args.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Build the `ip link set dev <dev> mtu <mtu>` argument vector shared by
+/// bridge, VLAN subinterface, TAP, and MTU re-assert paths.
+fn link_mtu_args(dev: &str, mtu: u32) -> Vec<String> {
+    let mtu = mtu.to_string();
+    string_args(&["link", "set", "dev", dev, "mtu", mtu.as_str()])
 }
 
 impl LinuxExecutor {
@@ -620,10 +628,9 @@ impl LinuxExecutor {
     /// veth is a bridge member, so it is covered by the enumeration (the
     /// provider also re-asserts it on apply).
     fn port_mtu_commands(owned_ifaces: &[String], tenant_mtu: u32) -> Vec<Vec<String>> {
-        let mtu = tenant_mtu.to_string();
         owned_ifaces
             .iter()
-            .map(|dev| string_args(&["link", "set", "dev", dev, "mtu", mtu.as_str()]))
+            .map(|dev| link_mtu_args(dev, tenant_mtu))
             .collect()
     }
 
@@ -986,10 +993,42 @@ impl LinuxExecutor {
             .await?;
             true
         };
-        let mtu_str = mtu.to_string();
-        Self::run_ip(&["link", "set", "dev", subinterface, "mtu", &mtu_str]).await?;
+        let args = link_mtu_args(subinterface, mtu);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        Self::run_ip(&refs).await?;
         Self::run_ip(&["link", "set", "dev", subinterface, "up"]).await?;
         Ok(created)
+    }
+
+    /// Resolve an optional network MTU into the enforced effective value:
+    /// unset/zero means the bridge-only default 1500; explicit values must
+    /// stay within the supported 1280-9000 range (fail closed otherwise).
+    fn effective_mtu_or_default(mtu: Option<u32>) -> Result<u32, ChvError> {
+        match mtu {
+            None | Some(0) => Ok(BRIDGE_ONLY_DEFAULT_MTU),
+            Some(mtu) if (1280..=9000).contains(&mtu) => Ok(mtu),
+            Some(mtu) => Err(ChvError::InvalidArgument {
+                field: "mtu".to_string(),
+                reason: format!("mtu {mtu} is outside the valid range 1280-9000"),
+            }),
+        }
+    }
+
+    /// Resolve a requested topology `TopologySpec.mtu` (0 = default 1500)
+    /// and validate its bounds before any host mutation.
+    fn requested_topology_mtu(spec_mtu: u32) -> Result<u32, ChvError> {
+        let requested_mtu = if spec_mtu == 0 {
+            BRIDGE_ONLY_DEFAULT_MTU
+        } else {
+            spec_mtu
+        };
+        if !(1280..=9000).contains(&requested_mtu) {
+            return Err(ChvError::InvalidArgument {
+                field: "mtu".to_string(),
+                reason: format!("mtu {requested_mtu} is outside the valid range 1280-9000"),
+            });
+        }
+        Ok(requested_mtu)
     }
 
     /// Alias stamped on a CHV-created/adopted bridge. Teardown only deletes a
@@ -1519,6 +1558,31 @@ impl LinuxExecutor {
         ]
     }
 
+    /// Render the dnsmasq config for a topology ensure. DHCP option 26 always
+    /// advertises the effective network MTU (unset/0 -> 1500; out-of-range
+    /// values fail closed before any file is written).
+    fn render_topology_dnsmasq_config(
+        hosts_path: &std::path::Path,
+        bridge_name: &str,
+        cidr: &str,
+        gateway_ip: &str,
+        tenant_mtu: Option<u32>,
+    ) -> Result<String, ChvError> {
+        let (range_start, range_end, netmask) = Self::derive_dhcp_range(cidr)?;
+        let effective_mtu = Self::effective_mtu_or_default(tenant_mtu)?;
+        let mtu_option = format!("dhcp-option=26,{effective_mtu}\n");
+        Ok(format!(
+            "interface={}\nbind-interfaces\nport=0\ndhcp-range={},{},{},12h\ndhcp-option=3,{}\ndhcp-option=6,1.1.1.1\n{}dhcp-hostsfile={}\nexcept-interface=lo\nno-resolv\n",
+            bridge_name,
+            range_start,
+            range_end,
+            netmask,
+            gateway_ip,
+            mtu_option,
+            hosts_path.display()
+        ))
+    }
+
     async fn start_dnsmasq(
         &self,
         network_id: &str,
@@ -1531,27 +1595,13 @@ impl LinuxExecutor {
         // RuntimeDirectory wipe on an nwd restart, or a restart silently
         // un-reserves the Core-assigned guest address.
         let hosts_path = self.dhcp.hosts_path(network_id);
-
-        let (range_start, range_end, netmask) = Self::derive_dhcp_range(cidr)?;
-
-        // DHCP option 26 (interface MTU): advertise the tenant MTU on
-        // fabric-backed topologies so guests frame correctly across the
-        // WireGuard+VXLAN overhead (ADR-021 §3). Omitted when unknown.
-        let mtu_option = match tenant_mtu {
-            Some(mtu) if mtu > 0 => format!("dhcp-option=26,{}\n", mtu),
-            _ => String::new(),
-        };
-
-        let config = format!(
-            "interface={}\nbind-interfaces\nport=0\ndhcp-range={},{},{},12h\ndhcp-option=3,{}\ndhcp-option=6,1.1.1.1\n{}dhcp-hostsfile={}\nexcept-interface=lo\nno-resolv\n",
+        let config = Self::render_topology_dnsmasq_config(
+            &hosts_path,
             bridge_name,
-            range_start,
-            range_end,
-            netmask,
+            cidr,
             gateway_ip,
-            mtu_option,
-            hosts_path.display()
-        );
+            tenant_mtu,
+        )?;
         // Serialize with DHCP/DNS scope + hosts mutations under the shared
         // per-network guard, write config atomically, and roll back conf/hosts
         // if dnsmasq fails to start.
@@ -1975,7 +2025,7 @@ impl NetworkExecutor for LinuxExecutor {
         // are mutually exclusive, and a tagged topology must never reach the
         // bridge before its uplink and tag have been validated on this host.
         let vlan_id = spec.vlan_id;
-        let requested_mtu = if spec.mtu == 0 { 1500 } else { spec.mtu };
+        let requested_mtu = Self::requested_topology_mtu(spec.mtu)?;
         let dhcp_mode = if spec.dhcp_mode.is_empty() {
             "chv"
         } else {
@@ -2044,14 +2094,13 @@ impl NetworkExecutor for LinuxExecutor {
         Self::run_ip(&["link", "set", &spec.bridge_name, "up"]).await?;
         Self::run_ip(&["link", "set", "dev", &spec.bridge_name, "alias", &alias]).await?;
 
-        // Access-mode realization: create/reuse the tagged subinterface (or
-        // enslave the uplink directly for an untagged access network), set
-        // the network MTU on bridge/subinterface, and enslave it. VM taps
-        // stay untagged on this bridge (ADR-032 §2); no VLAN-aware filtering.
-        if vlan_id.is_some() || !uplink.is_empty() {
-            let mtu_str = requested_mtu.to_string();
-            Self::run_ip(&["link", "set", "dev", &spec.bridge_name, "mtu", &mtu_str]).await?;
-        }
+        // Enforce the effective network MTU on the bridge for every topology
+        // (plain tenant, access-mode, and fabric alike). Access-mode VLAN
+        // subinterfaces and VM TAPs/fabric ports receive the same effective
+        // MTU on their create/reassert paths.
+        let bridge_mtu_args = link_mtu_args(&spec.bridge_name, requested_mtu);
+        let bridge_mtu_refs: Vec<&str> = bridge_mtu_args.iter().map(String::as_str).collect();
+        Self::run_ip(&bridge_mtu_refs).await?;
         let mut vlan_device_owned = false;
         if let Some(vlan) = vlan_id {
             let subinterface = Self::vlan_subinterface_name(uplink, vlan)?;
@@ -2142,12 +2191,13 @@ impl NetworkExecutor for LinuxExecutor {
         // cluster network must never get a CHV dnsmasq child (ADR-032 §5):
         // two hosts on one L2 would hand out conflicting leases.
         if owns_gateway && !spec.subnet_cidr.is_empty() && !spec.gateway_ip.is_empty() {
+            let dhcp_mtu = Some(tenant_mtu.unwrap_or(requested_mtu));
             self.start_dnsmasq(
                 &spec.network_id,
                 &spec.bridge_name,
                 &spec.subnet_cidr,
                 &spec.gateway_ip,
-                tenant_mtu,
+                dhcp_mtu,
             )
             .await?;
         } else {
@@ -2479,6 +2529,7 @@ impl NetworkExecutor for LinuxExecutor {
         multi_queue: bool,
     ) -> Result<AttachVmNicOutcome, ChvError> {
         Self::validate_attach_nic_fields(mac_address, ip_address, replace_mac_address)?;
+        let effective_mtu = Self::effective_mtu_or_default(tenant_mtu)?;
         let tap_name = Self::tap_name_for_nic(nic_id);
 
         // Track whether this attach created the tap or reused an existing
@@ -2509,14 +2560,12 @@ impl NetworkExecutor for LinuxExecutor {
             Self::enslave_exclusively(&tap_name, bridge_name).await?;
             Self::run_ip(&["link", "set", "dev", &tap_name, "up"]).await?;
 
-            // Fabric-backed topologies carry the tenant MTU onto the TAP so
-            // guest frames fit the WireGuard+VXLAN overhead (ADR-021 §3).
-            if let Some(mtu) = tenant_mtu {
-                if mtu > 0 {
-                    let mtu_str = mtu.to_string();
-                    Self::run_ip(&["link", "set", "dev", &tap_name, "mtu", &mtu_str]).await?;
-                }
-            }
+            // Carry the effective network MTU onto the TAP for every
+            // topology (plain tenant, access-mode, and fabric-backed) so the
+            // guest NIC frames at the same MTU as the bridge/VLAN/uplink.
+            let tap_mtu_args = link_mtu_args(&tap_name, effective_mtu);
+            let tap_mtu_refs: Vec<&str> = tap_mtu_args.iter().map(String::as_str).collect();
+            Self::run_ip(&tap_mtu_refs).await?;
 
             dhcp_undo = Some(
                 self.add_dhcp_host(network_id, mac_address, ip_address, replace_mac_address)
@@ -2672,9 +2721,10 @@ impl NetworkExecutor for LinuxExecutor {
         range_start: &str,
         range_end: &str,
         dns_servers: &[String],
+        mtu: Option<u32>,
     ) -> Result<(), ChvError> {
         self.dhcp
-            .ensure_dhcp_scope(network_id, cidr, range_start, range_end, dns_servers)
+            .ensure_dhcp_scope(network_id, cidr, range_start, range_end, dns_servers, mtu)
             .await
             .inspect_err(|_e| {
                 metrics::counter!(NWD_DHCP_ERRORS_TOTAL, "operation" => "ensure_scope")
@@ -2951,10 +3001,10 @@ impl NetworkExecutor for LinuxExecutor {
         let applied = fabric.apply(network_id, vni, plan).await?;
         // Graft the fabric consumer veth into the tenant bridge and carry
         // the tenant MTU onto the bridge. Any failure here is surfaced as
-        // NetworkUnavailable by run_ip (fail closed).
-        for args in
-            Self::fabric_attach_commands(&applied.consumer_veth, bridge_name, applied.tenant_mtu)
-        {
+        // NetworkUnavailable by run_ip (fail closed); an out-of-range applied
+        // MTU fails closed before any host link command.
+        let applied_mtu = Self::effective_mtu_or_default(Some(applied.tenant_mtu))?;
+        for args in Self::fabric_attach_commands(&applied.consumer_veth, bridge_name, applied_mtu) {
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
             Self::run_ip(&refs).await?;
         }
@@ -3005,22 +3055,22 @@ impl NetworkExecutor for LinuxExecutor {
         let _guard = self.nft_lock.lock().await;
         // `None` resets a previously fabric-backed bridge to the
         // bridge-only default (m7 residue): a fresh bridge-only ensure
-        // never sets an MTU, so the kernel default for a new bridge is
-        // the authoritative value.
-        let effective_mtu = tenant_mtu.unwrap_or(BRIDGE_ONLY_DEFAULT_MTU);
+        // enforces the same default MTU (1500) on the bridge/TAPs and
+        // advertises it via DHCP option 26.
+        let effective_mtu = Self::effective_mtu_or_default(tenant_mtu)?;
         match tenant_mtu {
             Some(tenant_mtu) => info!(
                 network_id = %network_id,
                 bridge = %bridge_name,
                 tenant_mtu,
-                "tenant MTU changed; re-asserting bridge/port MTUs and restarting dnsmasq"
+                "network MTU changed; re-asserting bridge/port MTUs and restarting dnsmasq"
             ),
             None => info!(
                 network_id = %network_id,
                 bridge = %bridge_name,
                 default_mtu = effective_mtu,
                 "fabric overlay removed; resetting bridge/port MTUs to the bridge-only \
-                 default and restarting dnsmasq without DHCP option 26"
+                 default and restarting dnsmasq with the effective default DHCP option 26"
             ),
         }
 
@@ -3032,16 +3082,22 @@ impl NetworkExecutor for LinuxExecutor {
             Self::run_ip(&refs).await?;
         }
 
-        // (b) Restart dnsmasq so the rewritten config takes effect: with
-        // `Some(mtu)` the new DHCP option 26 advertises it, with `None`
-        // the option is dropped entirely (bridge-only default).
-        // start_dnsmasq early-returns while the old instance is still
-        // running; stop_dnsmasq bounded-waits for the old process to exit
-        // so the restart cannot fail on "address already in use" (m8).
+        // (b) Restart dnsmasq so the rewritten config takes effect: DHCP
+        // option 26 advertises the effective MTU (bridge-only default 1500
+        // when resetting fabric residue). start_dnsmasq early-returns while
+        // the old instance is still running; stop_dnsmasq bounded-waits for
+        // the old process to exit so the restart cannot fail on "address
+        // already in use" (m8).
         if !subnet_cidr.is_empty() && !gateway_ip.is_empty() {
             self.stop_dnsmasq(network_id).await;
-            self.start_dnsmasq(network_id, bridge_name, subnet_cidr, gateway_ip, tenant_mtu)
-                .await?;
+            self.start_dnsmasq(
+                network_id,
+                bridge_name,
+                subnet_cidr,
+                gateway_ip,
+                Some(effective_mtu),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -4479,6 +4535,210 @@ mod tests {
                 assert_eq!(resource, "bridge");
             }
             other => panic!("expected NotFound, got {:?}", other),
+        }
+    }
+
+    // ---- #1252b: effective network MTU on bridge/VLAN/TAP/dnsmasq -------
+
+    #[test]
+    fn effective_mtu_defaults_to_1500_and_validates_range() {
+        assert_eq!(
+            LinuxExecutor::effective_mtu_or_default(None).unwrap(),
+            BRIDGE_ONLY_DEFAULT_MTU
+        );
+        assert_eq!(
+            LinuxExecutor::effective_mtu_or_default(Some(0)).unwrap(),
+            BRIDGE_ONLY_DEFAULT_MTU
+        );
+        assert_eq!(
+            LinuxExecutor::effective_mtu_or_default(Some(1280)).unwrap(),
+            1280
+        );
+        assert_eq!(
+            LinuxExecutor::effective_mtu_or_default(Some(9000)).unwrap(),
+            9000
+        );
+        for invalid in [1, 1279, 9001, u32::MAX] {
+            let err = LinuxExecutor::effective_mtu_or_default(Some(invalid)).unwrap_err();
+            assert!(
+                matches!(err, ChvError::InvalidArgument { ref field, .. } if field == "mtu"),
+                "mtu {invalid} must fail closed, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn requested_topology_mtu_defaults_and_validates_range() {
+        assert_eq!(
+            LinuxExecutor::requested_topology_mtu(0).unwrap(),
+            BRIDGE_ONLY_DEFAULT_MTU
+        );
+        assert_eq!(LinuxExecutor::requested_topology_mtu(1400).unwrap(), 1400);
+        assert_eq!(LinuxExecutor::requested_topology_mtu(9000).unwrap(), 9000);
+        for invalid in [1, 1279, 9001] {
+            let err = LinuxExecutor::requested_topology_mtu(invalid).unwrap_err();
+            assert!(
+                matches!(err, ChvError::InvalidArgument { ref field, .. } if field == "mtu"),
+                "topology mtu {invalid} must fail closed, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn link_mtu_args_enforce_bridge_vlan_and_tap_mtu() {
+        assert_eq!(
+            link_mtu_args("br-plain", 1500),
+            vec![
+                "link".to_string(),
+                "set".to_string(),
+                "dev".to_string(),
+                "br-plain".to_string(),
+                "mtu".to_string(),
+                "1500".to_string(),
+            ]
+        );
+        assert_eq!(
+            link_mtu_args("eno1.100", 1400),
+            vec![
+                "link".to_string(),
+                "set".to_string(),
+                "dev".to_string(),
+                "eno1.100".to_string(),
+                "mtu".to_string(),
+                "1400".to_string(),
+            ]
+        );
+        assert_eq!(
+            link_mtu_args("tap-12ab", 1380),
+            vec![
+                "link".to_string(),
+                "set".to_string(),
+                "dev".to_string(),
+                "tap-12ab".to_string(),
+                "mtu".to_string(),
+                "1380".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn topology_dnsmasq_config_always_advertises_effective_option_26() {
+        let hosts = std::path::Path::new("/var/lib/chv/nwd/dhcp/dnsmasq-net-mtu.hosts");
+        for (requested, expected) in [
+            (None, "dhcp-option=26,1500"),
+            (Some(0), "dhcp-option=26,1500"),
+            (Some(1280), "dhcp-option=26,1280"),
+            (Some(1380), "dhcp-option=26,1380"),
+            (Some(9000), "dhcp-option=26,9000"),
+        ] {
+            let config = LinuxExecutor::render_topology_dnsmasq_config(
+                hosts,
+                "br-mtu",
+                "10.0.70.0/24",
+                "10.0.70.1",
+                requested,
+            )
+            .unwrap();
+            assert!(
+                config.lines().any(|line| line == expected),
+                "requested {requested:?} must advertise {expected}: {config}"
+            );
+            assert_eq!(
+                config
+                    .lines()
+                    .filter(|line| line.starts_with("dhcp-option=26,"))
+                    .count(),
+                1,
+                "exactly one option 26 line must be rendered: {config}"
+            );
+            assert!(config.contains("interface=br-mtu\n"));
+            assert!(config.contains("dhcp-range=10.0.70.50,10.0.70.205,255.255.255.0,12h"));
+        }
+
+        for invalid in [Some(1), Some(1279), Some(9001)] {
+            let err = LinuxExecutor::render_topology_dnsmasq_config(
+                hosts,
+                "br-mtu",
+                "10.0.70.0/24",
+                "10.0.70.1",
+                invalid,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ChvError::InvalidArgument { ref field, .. } if field == "mtu"),
+                "invalid dnsmasq MTU {invalid:?} must fail closed, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_topology_rejects_invalid_mtu_before_host_commands() {
+        let executor = LinuxExecutor::new(std::env::temp_dir());
+        for invalid in [1, 1279, 9001] {
+            let mut spec = TopologySpec {
+                network_id: "net-mtu-invalid".to_string(),
+                tenant_id: "t1".to_string(),
+                bridge_name: "br-mtu-invalid".to_string(),
+                namespace_name: "ns-mtu-invalid".to_string(),
+                subnet_cidr: "10.0.71.0/24".to_string(),
+                gateway_ip: "10.0.71.1".to_string(),
+                ..Default::default()
+            };
+            spec.mtu = invalid;
+            let err = executor
+                .ensure_topology(&spec)
+                .await
+                .expect_err("out-of-range topology mtu must fail closed");
+            assert!(
+                matches!(err, ChvError::InvalidArgument { ref field, .. } if field == "mtu"),
+                "invalid topology mtu {invalid} must be rejected before host commands, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn attach_vm_nic_rejects_invalid_mtu_before_touching_taps() {
+        let executor = LinuxExecutor::new(std::env::temp_dir());
+        for invalid in [1, 1279, 9001] {
+            let err = executor
+                .attach_vm_nic(
+                    "net-mtu-invalid",
+                    "nic-mtu-invalid",
+                    "vm-mtu-invalid",
+                    "br-mtu-invalid",
+                    Some(invalid),
+                    "02:00:00:00:00:01",
+                    "10.0.72.10",
+                    "",
+                    false,
+                )
+                .await
+                .expect_err("out-of-range attach mtu must fail closed");
+            assert!(
+                matches!(err, ChvError::InvalidArgument { ref field, .. } if field == "mtu"),
+                "invalid attach mtu {invalid} must be rejected before touching a TAP, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reassert_tenant_mtu_rejects_invalid_explicit_mtu_before_host_commands() {
+        let executor = LinuxExecutor::new(std::env::temp_dir());
+        for invalid in [1, 1279, 9001] {
+            let err = executor
+                .reassert_tenant_mtu(
+                    "net-mtu-invalid",
+                    "br-mtu-invalid",
+                    "10.0.73.0/24",
+                    "10.0.73.1",
+                    Some(invalid),
+                )
+                .await
+                .expect_err("out-of-range reassert mtu must fail closed");
+            assert!(
+                matches!(err, ChvError::InvalidArgument { ref field, .. } if field == "mtu"),
+                "invalid reassert mtu {invalid} must be rejected before host commands, got {err:?}"
+            );
         }
     }
 }

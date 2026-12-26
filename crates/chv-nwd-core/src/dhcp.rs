@@ -1118,9 +1118,10 @@ pub async fn ensure_dhcp_scope(
     range_start: &str,
     range_end: &str,
     dns_servers: &[String],
+    mtu: Option<u32>,
 ) -> Result<(), ChvError> {
     DhcpStore::default()
-        .ensure_dhcp_scope(network_id, cidr, range_start, range_end, dns_servers)
+        .ensure_dhcp_scope(network_id, cidr, range_start, range_end, dns_servers, mtu)
         .await
 }
 
@@ -1132,6 +1133,7 @@ impl DhcpStore {
         range_start: &str,
         range_end: &str,
         dns_servers: &[String],
+        mtu: Option<u32>,
     ) -> Result<(), ChvError> {
         // Canonical safe-id validation (shared with Core/agent/control-plane).
         validate_network_id(network_id)?;
@@ -1141,6 +1143,14 @@ impl DhcpStore {
                 field: "dhcp_scope".to_string(),
                 reason: "cidr, range_start, and range_end are required".to_string(),
             });
+        }
+        if let Some(mtu) = mtu {
+            if !(1280..=9000).contains(&mtu) {
+                return Err(ChvError::InvalidArgument {
+                    field: "mtu".to_string(),
+                    reason: format!("mtu {mtu} is outside the valid range 1280-9000"),
+                });
+            }
         }
 
         // Validate IPs
@@ -1178,18 +1188,11 @@ impl DhcpStore {
         let hosts = self.hosts_path(network_id);
 
         // Read existing config to detect if scope changed. Preserve DNS lines
-        // and any MTU option already present so a DHCP rewrite cannot clobber
-        // a prior EnsureDnsScope on the shared conf file.
+        // from a prior EnsureDnsScope on the shared conf file, while rendering
+        // the complete expected config so any semantic delta (including an
+        // MTU-only option-26 change) rewrites and reloads dnsmasq.
         let existing = read_hosts_file(&conf).await?.unwrap_or_default();
         self.scope_write_delay().await;
-        let dhcp_range_line = format!("dhcp-range={},{},{},12h", range_start, range_end, netmask);
-
-        if existing.contains(&dhcp_range_line)
-            && is_dnsmasq_running_at(&self.runtime_dir, network_id).await
-        {
-            info!(network_id = %network_id, "DHCP scope unchanged, skipping reload");
-            return Ok(());
-        }
 
         // Reuse the name already recorded in the config; otherwise derive the
         // same IFNAMSIZ-safe bridge name the executor creates.
@@ -1213,7 +1216,13 @@ impl DhcpStore {
             gateway: &gateway,
             dns_option: &dns_option,
             hosts: &hosts.to_string_lossy(),
+            mtu,
         });
+
+        if existing == config && is_dnsmasq_running_at(&self.runtime_dir, network_id).await {
+            info!(network_id = %network_id, "DHCP scope unchanged, skipping reload");
+            return Ok(());
+        }
 
         let mut written = Vec::new();
         if let Err(error) = self
@@ -1258,10 +1267,12 @@ struct DhcpScopeConfig<'a> {
     gateway: &'a str,
     dns_option: &'a str,
     hosts: &'a str,
+    mtu: Option<u32>,
 }
 
 /// Rebuild a DHCP scope config without dropping DNS scope lines from the
-/// shared `dnsmasq-<network>.conf`.
+/// shared `dnsmasq-<network>.conf`. DHCP option 26 is derived solely from the
+/// requested effective MTU: Some(mtu) emits/replaces it, None removes it.
 fn render_dhcp_scope_config(input: &DhcpScopeConfig<'_>) -> String {
     let DhcpScopeConfig {
         existing,
@@ -1272,16 +1283,16 @@ fn render_dhcp_scope_config(input: &DhcpScopeConfig<'_>) -> String {
         gateway,
         dns_option,
         hosts,
+        mtu,
     } = *input;
     let dns_enabled = existing.lines().any(|line| {
         line.trim() == "port=53" || line.starts_with("server=") || line.starts_with("address=/")
     });
     let port = if dns_enabled { "port=53" } else { "port=0" };
-    let mtu_line = existing
-        .lines()
-        .find(|line| line.starts_with("dhcp-option=26,"))
-        .map(|line| format!("{line}\n"))
-        .unwrap_or_default();
+    let mtu_line = match mtu {
+        Some(mtu) => format!("dhcp-option=26,{mtu}\n"),
+        None => String::new(),
+    };
     let mut config = format!(
         "interface={}\nbind-interfaces\n{}\ndhcp-range={},{},{},12h\ndhcp-option=3,{}\ndhcp-option=6,{}\n{}dhcp-hostsfile={}\nexcept-interface=lo\nno-resolv\n",
         bridge_name, port, range_start, range_end, netmask, gateway, dns_option, mtu_line, hosts
@@ -1542,6 +1553,7 @@ mod tests {
             "192.168.1.100",
             "192.168.1.200",
             &[],
+            None,
         )
         .await;
         assert!(
@@ -1558,6 +1570,7 @@ mod tests {
             "192.168.1.100",
             "192.168.1.200",
             &[],
+            None,
         )
         .await;
         assert!(
@@ -1583,7 +1596,14 @@ mod tests {
 
         store.fail_next_hosts_write();
         let err = store
-            .ensure_dhcp_scope(network_id, "10.0.0.0/24", "10.0.0.10", "10.0.0.20", &[])
+            .ensure_dhcp_scope(
+                network_id,
+                "10.0.0.0/24",
+                "10.0.0.10",
+                "10.0.0.20",
+                &[],
+                None,
+            )
             .await
             .expect_err("injected scope-config write failure must abort");
         assert!(matches!(err, ChvError::Io { .. }), "got {err:?}");
@@ -1649,7 +1669,14 @@ mod tests {
         // Write #1 replaces conf, write #2 creates hosts and fails.
         store.fail_hosts_write_on_call(2);
         let err = store
-            .ensure_dhcp_scope(network_id, "10.0.0.0/24", "10.0.0.10", "10.0.0.20", &[])
+            .ensure_dhcp_scope(
+                network_id,
+                "10.0.0.0/24",
+                "10.0.0.10",
+                "10.0.0.20",
+                &[],
+                None,
+            )
             .await
             .expect_err("second scope write failure must abort");
         assert!(matches!(err, ChvError::Io { .. }), "got {err:?}");
@@ -1676,7 +1703,14 @@ mod tests {
         let hosts = store.hosts_path(network_id);
         store.fail_next_dnsmasq_start();
         let err = store
-            .ensure_dhcp_scope(network_id, "10.0.0.0/24", "10.0.0.10", "10.0.0.20", &[])
+            .ensure_dhcp_scope(
+                network_id,
+                "10.0.0.0/24",
+                "10.0.0.10",
+                "10.0.0.20",
+                &[],
+                None,
+            )
             .await
             .expect_err("injected start failure must abort");
         assert!(
@@ -1702,7 +1736,14 @@ mod tests {
         tokio::fs::write(&hosts, "prior-hosts\n").await.unwrap();
         store.fail_next_dnsmasq_start();
         let err = store
-            .ensure_dhcp_scope(network_id, "10.0.0.0/24", "10.0.0.10", "10.0.0.20", &[])
+            .ensure_dhcp_scope(
+                network_id,
+                "10.0.0.0/24",
+                "10.0.0.10",
+                "10.0.0.20",
+                &[],
+                None,
+            )
             .await
             .expect_err("injected start failure must abort");
         assert!(
@@ -1735,7 +1776,14 @@ mod tests {
         store.fail_rollback_write_on_call(1);
         store.fail_next_dnsmasq_start();
         let err = store
-            .ensure_dhcp_scope(network_id, "10.0.0.0/24", "10.0.0.10", "10.0.0.20", &[])
+            .ensure_dhcp_scope(
+                network_id,
+                "10.0.0.0/24",
+                "10.0.0.10",
+                "10.0.0.20",
+                &[],
+                None,
+            )
             .await
             .expect_err("injected start failure must abort");
         assert!(
@@ -2366,5 +2414,264 @@ mod tests {
             let added = format!("02:00:00:00:02:{i:02x}");
             assert!(lines.iter().any(|line| line.starts_with(&added)));
         }
+    }
+
+    // ---- #1252b: DHCP option 26 / effective network MTU ----
+
+    #[test]
+    fn render_dhcp_scope_config_renders_replaces_and_removes_option_26() {
+        let existing = "interface=br-mtu\nport=53\nserver=1.1.1.1\ndhcp-option=26,1380\naddress=/vm.example/10.0.0.5\n";
+        let render = |mtu| {
+            render_dhcp_scope_config(&DhcpScopeConfig {
+                existing,
+                bridge_name: "br-mtu",
+                range_start: "10.0.0.10",
+                range_end: "10.0.0.20",
+                netmask: "255.255.255.0",
+                gateway: "10.0.0.1",
+                dns_option: "1.1.1.1",
+                hosts: "/var/lib/chv/nwd/dhcp/dnsmasq-net-mtu.hosts",
+                mtu,
+            })
+        };
+
+        let emitted = render(Some(1400));
+        assert!(
+            emitted.lines().any(|line| line == "dhcp-option=26,1400"),
+            "{emitted}"
+        );
+        assert!(
+            !emitted.contains("dhcp-option=26,1380"),
+            "the old option 26 must be replaced, not duplicated: {emitted}"
+        );
+        assert_eq!(
+            emitted
+                .lines()
+                .filter(|line| line.starts_with("dhcp-option=26,"))
+                .count(),
+            1
+        );
+        // DNS scope lines on the shared config survive the DHCP rewrite.
+        assert!(emitted.contains("port=53\n"));
+        assert!(emitted.contains("server=1.1.1.1\n"));
+        assert!(emitted.contains("address=/vm.example/10.0.0.5\n"));
+
+        let added = render(Some(1500));
+        assert!(added.lines().any(|line| line == "dhcp-option=26,1500"));
+
+        let removed = render(None);
+        assert!(
+            !removed.contains("dhcp-option=26,"),
+            "None must remove the option 26 line: {removed}"
+        );
+        assert!(removed.contains("port=53\n"));
+        assert!(removed.contains("server=1.1.1.1\n"));
+    }
+
+    #[tokio::test]
+    async fn ensure_dhcp_scope_rejects_out_of_range_mtu_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(&dir);
+        let network_id = "net-scope-mtu-invalid";
+        tokio::fs::create_dir_all(store.runtime_dir())
+            .await
+            .unwrap();
+        store.ensure_state_dir().await.unwrap();
+        let conf = store.conf_path(network_id);
+        let hosts = store.hosts_path(network_id);
+        tokio::fs::write(&conf, "old-conf\n").await.unwrap();
+
+        for invalid in [0, 1, 1279, 9001] {
+            let err = store
+                .ensure_dhcp_scope(
+                    network_id,
+                    "10.0.0.0/24",
+                    "10.0.0.10",
+                    "10.0.0.20",
+                    &[],
+                    Some(invalid),
+                )
+                .await
+                .expect_err("out-of-range DHCP MTU must fail closed");
+            assert!(
+                matches!(err, ChvError::InvalidArgument { ref field, .. } if field == "mtu"),
+                "invalid DHCP MTU {invalid} must be rejected, got {err:?}"
+            );
+        }
+        assert_eq!(
+            tokio::fs::read_to_string(&conf).await.unwrap(),
+            "old-conf\n",
+            "validation failure must not rewrite the shared config"
+        );
+        assert!(!hosts.exists(), "validation failure must not create hosts");
+    }
+
+    #[tokio::test]
+    async fn ensure_dhcp_scope_rolls_back_option_26_changes_on_start_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(&dir);
+        let network_id = "net-scope-mtu-rollback";
+        tokio::fs::create_dir_all(store.runtime_dir())
+            .await
+            .unwrap();
+        store.ensure_state_dir().await.unwrap();
+        let conf = store.conf_path(network_id);
+        let hosts = store.hosts_path(network_id);
+        let prior = "interface=br-prior\nport=53\nserver=1.1.1.1\ndhcp-range=10.0.0.10,10.0.0.20,255.255.255.0,12h\ndhcp-option=26,1380\nno-resolv\n";
+        tokio::fs::write(&conf, prior).await.unwrap();
+        tokio::fs::write(&hosts, "02:00:00:00:00:01,10.0.0.10\n")
+            .await
+            .unwrap();
+
+        store.fail_next_dnsmasq_start();
+        let err = store
+            .ensure_dhcp_scope(
+                network_id,
+                "10.0.0.0/24",
+                "10.0.0.10",
+                "10.0.0.20",
+                &[],
+                Some(1400),
+            )
+            .await
+            .expect_err("injected dnsmasq start failure must roll back");
+        assert!(
+            matches!(err, ChvError::NetworkUnavailable { .. }),
+            "got {err:?}"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&conf).await.unwrap(),
+            prior,
+            "a failed MTU-only scope rewrite must restore the prior option 26 config"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&hosts).await.unwrap(),
+            "02:00:00:00:00:01,10.0.0.10\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_dhcp_scope_mtu_only_change_rewrites_and_reloads_running_dnsmasq() {
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        async fn wait_for_marker(marker: &Path) {
+            for _ in 0..100 {
+                if tokio::fs::try_exists(marker).await.unwrap_or(false) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("dnsmasq reload SIGHUP was not observed");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(&dir);
+        let network_id = "net-scope-mtu-delta";
+        tokio::fs::create_dir_all(store.runtime_dir())
+            .await
+            .unwrap();
+        store.ensure_state_dir().await.unwrap();
+        let conf = store.conf_path(network_id);
+        let marker = dir.path().join("hup-marker");
+        let script = r#"trap 'touch "$1"' HUP; while true; do sleep 0.05; done"#;
+        let child = std::process::Command::new("sh")
+            .args(["-c", script, "sh", marker.to_str().unwrap()])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let _child = ChildGuard(child);
+        tokio::fs::write(store.pid_path(network_id), pid.to_string())
+            .await
+            .unwrap();
+
+        // Establish option 26 1380 and prove a reload happened.
+        store
+            .ensure_dhcp_scope(
+                network_id,
+                "10.0.0.0/24",
+                "10.0.0.10",
+                "10.0.0.20",
+                &[],
+                Some(1380),
+            )
+            .await
+            .unwrap();
+        let initial = tokio::fs::read_to_string(&conf).await.unwrap();
+        assert!(initial.lines().any(|line| line == "dhcp-option=26,1380"));
+        wait_for_marker(&marker).await;
+        tokio::fs::remove_file(&marker).await.unwrap();
+
+        // Identical params with a running dnsmasq must early-return (no
+        // rewrite, no SIGHUP reload).
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        store
+            .ensure_dhcp_scope(
+                network_id,
+                "10.0.0.0/24",
+                "10.0.0.10",
+                "10.0.0.20",
+                &[],
+                Some(1380),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            !marker.exists(),
+            "an unchanged DHCP scope (including MTU) must not reload dnsmasq"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&conf).await.unwrap(),
+            initial,
+            "an unchanged DHCP scope must not rewrite the config"
+        );
+
+        // MTU-only delta: same range/CIDR, different option 26. The old
+        // range-line-only check would early-return; full config comparison
+        // must rewrite and reload.
+        store
+            .ensure_dhcp_scope(
+                network_id,
+                "10.0.0.0/24",
+                "10.0.0.10",
+                "10.0.0.20",
+                &[],
+                Some(1400),
+            )
+            .await
+            .unwrap();
+        let changed = tokio::fs::read_to_string(&conf).await.unwrap();
+        assert!(
+            changed.lines().any(|line| line == "dhcp-option=26,1400"),
+            "MTU-only change must rewrite option 26: {changed}"
+        );
+        assert!(!changed.contains("dhcp-option=26,1380"), "{changed}");
+        wait_for_marker(&marker).await;
+        tokio::fs::remove_file(&marker).await.unwrap();
+
+        // Removing the option (None) is also a delta that must rewrite and
+        // reload.
+        store
+            .ensure_dhcp_scope(
+                network_id,
+                "10.0.0.0/24",
+                "10.0.0.10",
+                "10.0.0.20",
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        let removed = tokio::fs::read_to_string(&conf).await.unwrap();
+        assert!(
+            !removed.contains("dhcp-option=26,"),
+            "None must remove option 26: {removed}"
+        );
+        wait_for_marker(&marker).await;
     }
 }

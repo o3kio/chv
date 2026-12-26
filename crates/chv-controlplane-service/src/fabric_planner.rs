@@ -29,6 +29,12 @@ const FABRIC_MTU_OVERHEAD: u32 = 60;
 const MIN_TENANT_MTU: u32 = 576;
 /// Tenant MTUs never exceed the classic Ethernet payload size.
 const TENANT_MTU_CEILING: u32 = 1500;
+/// Effective network MTU bounds accepted by nwd/the runtime (CH_MIN_MTU).
+const MIN_EFFECTIVE_NETWORK_MTU: u32 = 1280;
+/// Effective network MTU upper bound shared with nwd/the runtime.
+const MAX_EFFECTIVE_NETWORK_MTU: u32 = 9000;
+/// Default/unspecified network MTU (omitted from guest-facing payloads).
+const DEFAULT_NETWORK_MTU: u32 = 1500;
 
 /// A fabric plan compiled for one participating node, plus the dispatch
 /// metadata (VNI) the `UpdateOverlay` request carries alongside it.
@@ -63,6 +69,7 @@ struct ValidatedParticipant {
 struct NetworkOverlayRow {
     overlay_type: Option<String>,
     vni: Option<i64>,
+    mtu: Option<i64>,
     desired_generation: Option<i64>,
 }
 
@@ -115,6 +122,8 @@ impl FabricPlanner {
             .collect::<Result<_, _>>()?;
 
         let (tenant_mtu, fabric_mtu) = derive_mtus(&participants, network_id)?;
+        validate_effective_overlay_mtu(network_id, tenant_mtu)?;
+        validate_configured_overlay_mtu(network_id, network.mtu, tenant_mtu)?;
 
         let plans = participants
             .iter()
@@ -175,7 +184,7 @@ impl FabricPlanner {
         network_id: &str,
     ) -> Result<NetworkOverlayRow, ControlPlaneServiceError> {
         sqlx::query_as::<_, NetworkOverlayRow>(
-            r#"SELECT n.overlay_type, n.vni, nds.desired_generation
+            r#"SELECT n.overlay_type, n.vni, n.mtu, nds.desired_generation
                FROM networks n
                LEFT JOIN network_desired_state nds ON nds.network_id = n.network_id
                WHERE n.network_id = ?
@@ -230,14 +239,14 @@ impl FabricPlanner {
     }
 }
 
-/// Derive tenant/fabric MTUs from the participants' measured underlay MTUs
-/// (ADR-021 §3): `tenant = min(underlay) - 110` (capped at 1500),
-/// `fabric = min(underlay) - 60`; defaults 1380/1440 when unmeasured.
-fn derive_mtus(
-    participants: &[ValidatedParticipant],
+/// Derive tenant/fabric MTUs from the participants' smallest measured
+/// underlay MTU (ADR-021 §3): `tenant = min(underlay) - 110` (capped at
+/// 1500), `fabric = min(underlay) - 60`; defaults 1380/1440 when unmeasured.
+fn derive_mtus_from_min_underlay(
+    min_underlay: Option<u32>,
     network_id: &str,
 ) -> Result<(u32, u32), ControlPlaneServiceError> {
-    let Some(min_underlay) = participants.iter().filter_map(|p| p.underlay_mtu).min() else {
+    let Some(min_underlay) = min_underlay else {
         return Ok((DEFAULT_TENANT_MTU, DEFAULT_FABRIC_MTU));
     };
 
@@ -252,6 +261,101 @@ fn derive_mtus(
         )));
     }
     Ok((tenant_mtu, fabric_mtu))
+}
+
+/// Derive tenant/fabric MTUs from the validated participants.
+fn derive_mtus(
+    participants: &[ValidatedParticipant],
+    network_id: &str,
+) -> Result<(u32, u32), ControlPlaneServiceError> {
+    let min_underlay = participants.iter().filter_map(|p| p.underlay_mtu).min();
+    derive_mtus_from_min_underlay(min_underlay, network_id)
+}
+
+fn normalize_configured_network_mtu(
+    network_id: &str,
+    configured_mtu: Option<i64>,
+) -> Result<Option<u32>, ControlPlaneServiceError> {
+    match configured_mtu {
+        None | Some(0) => Ok(None),
+        Some(raw) if raw == DEFAULT_NETWORK_MTU as i64 => Ok(None),
+        Some(raw) => {
+            let mtu = u32::try_from(raw).ok().filter(|mtu| {
+                (MIN_EFFECTIVE_NETWORK_MTU..=MAX_EFFECTIVE_NETWORK_MTU).contains(mtu)
+            });
+            let Some(mtu) = mtu else {
+                return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                    "network {network_id} has invalid MTU {raw}: outside the valid range \
+                     {MIN_EFFECTIVE_NETWORK_MTU}-{MAX_EFFECTIVE_NETWORK_MTU}"
+                )));
+            };
+            Ok(Some(mtu))
+        }
+    }
+}
+
+fn validate_effective_overlay_mtu(
+    network_id: &str,
+    tenant_mtu: u32,
+) -> Result<(), ControlPlaneServiceError> {
+    if !(MIN_EFFECTIVE_NETWORK_MTU..=MAX_EFFECTIVE_NETWORK_MTU).contains(&tenant_mtu) {
+        return Err(ControlPlaneServiceError::InvalidArgument(format!(
+            "derived tenant MTU {tenant_mtu} for network {network_id} is outside the valid \
+             range {MIN_EFFECTIVE_NETWORK_MTU}-{MAX_EFFECTIVE_NETWORK_MTU}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_configured_overlay_mtu(
+    network_id: &str,
+    configured_mtu: Option<i64>,
+    tenant_mtu: u32,
+) -> Result<(), ControlPlaneServiceError> {
+    let Some(configured) = normalize_configured_network_mtu(network_id, configured_mtu)? else {
+        return Ok(());
+    };
+    if configured != tenant_mtu {
+        return Err(ControlPlaneServiceError::InvalidArgument(format!(
+            "network {network_id} configured MTU {configured} conflicts with the fabric \
+             tenant MTU {tenant_mtu} derived from the overlay participants"
+        )));
+    }
+    Ok(())
+}
+
+/// Resolve the effective network MTU projected to agents/guests.
+///
+/// Non-overlay networks use the configured `networks.mtu` (None/0/1500 is
+/// omitted as the default). For an ADR-021 VXLAN network the fabric-derived
+/// tenant MTU is authoritative because nwd's datapath/DHCP uses the applied
+/// fabric `tenant_mtu`. A row left at the default/unset (None/0/1500) adopts
+/// the derived fabric MTU; an explicit non-default row MTU must match the
+/// derived fabric MTU or projection fails closed rather than silently
+/// contradicting one of the two layers.
+pub(crate) async fn resolve_projected_network_mtu(
+    pool: &StorePool,
+    network_id: &str,
+    overlay_type: Option<&str>,
+    configured_mtu: Option<i64>,
+) -> Result<Option<u32>, ControlPlaneServiceError> {
+    let configured = normalize_configured_network_mtu(network_id, configured_mtu)?;
+    if overlay_type != Some("vxlan") {
+        return Ok(configured);
+    }
+
+    let vtep_repo = VtepRepository::new(pool.clone());
+    let peers = vtep_repo.get_fabric_peers_for_network(network_id).await?;
+    let min_underlay = peers
+        .iter()
+        .filter_map(|peer| peer.underlay_mtu)
+        .filter_map(|mtu| u32::try_from(mtu).ok())
+        .filter(|&mtu| mtu > 0)
+        .min();
+    let (tenant_mtu, _) = derive_mtus_from_min_underlay(min_underlay, network_id)?;
+    validate_effective_overlay_mtu(network_id, tenant_mtu)?;
+    validate_configured_overlay_mtu(network_id, configured_mtu, tenant_mtu)?;
+    Ok((tenant_mtu != DEFAULT_NETWORK_MTU).then_some(tenant_mtu))
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
@@ -641,6 +745,210 @@ mod tests {
     /// `allocate_vni`) mint a fresh VNI allocation on a dead network.
     /// `load_network` is the gate between the vtep writers and the
     /// tombstone; this pin keeps it closed.
+    #[tokio::test]
+    async fn resolve_projected_network_mtu_defaults_and_adopts_fabric_tenant_mtu() {
+        let pool = create_test_pool().await;
+        two_node_cluster_with_identity(&pool).await;
+
+        // Unmeasured underlay -> derived tenant MTU 1380. The default/unset
+        // row values (None/0/1500) adopt it; an explicit matching value is
+        // accepted and still projects as 1380.
+        for configured in [None, Some(0), Some(1500), Some(1380)] {
+            let mtu = resolve_projected_network_mtu(&pool, "net-fabric", Some("vxlan"), configured)
+                .await
+                .unwrap();
+            assert_eq!(mtu, Some(1380), "configured={configured:?}");
+        }
+
+        // An explicit non-default row MTU that disagrees with the derived
+        // fabric tenant MTU fails closed rather than silently contradicting
+        // one of the two layers.
+        let err = resolve_projected_network_mtu(&pool, "net-fabric", Some("vxlan"), Some(1400))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ControlPlaneServiceError::InvalidArgument(ref reason)
+                if reason.contains("1400") && reason.contains("1380") && reason.contains("conflicts")),
+            "mismatched explicit row MTU must fail closed, got: {err}"
+        );
+
+        // No participants yet (e.g. first-VM projection before any NIC
+        // placement) uses the same default event, not an error.
+        seed_node(&pool, "node-c").await;
+        seed_network(&pool, "net-no-peers", 1).await;
+        let mtu = resolve_projected_network_mtu(&pool, "net-no-peers", Some("vxlan"), None)
+            .await
+            .unwrap();
+        assert_eq!(mtu, Some(1380));
+    }
+
+    #[tokio::test]
+    async fn resolve_projected_network_mtu_uses_measured_underlay_and_validates_row() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_node(&pool, "node-b").await;
+        seed_network(&pool, "net-measured", 1).await;
+        seed_placement(&pool, "vm-a", "node-a", "net-measured").await;
+        seed_placement(&pool, "vm-b", "node-b", "net-measured").await;
+        seed_fabric_node(&pool, "node-a", "pub-a", 9000, Some("10.0.0.1:65001")).await;
+        seed_fabric_node(&pool, "node-b", "pub-b", 1500, Some("10.0.0.2:65001")).await;
+
+        // min(9000, 1500) - 110 = 1390.
+        for configured in [None, Some(0), Some(1500), Some(1390)] {
+            let mtu =
+                resolve_projected_network_mtu(&pool, "net-measured", Some("vxlan"), configured)
+                    .await
+                    .unwrap();
+            assert_eq!(mtu, Some(1390), "configured={configured:?}");
+        }
+        let err = resolve_projected_network_mtu(&pool, "net-measured", Some("vxlan"), Some(1400))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ControlPlaneServiceError::InvalidArgument(ref reason)
+                if reason.contains("1400") && reason.contains("1390")),
+            "explicit mismatch must fail closed, got: {err}"
+        );
+
+        // The fabric MTU ceiling (1500) canonicalizes to the omitted default.
+        seed_node(&pool, "node-c").await;
+        seed_network(&pool, "net-capped", 1).await;
+        seed_placement(&pool, "vm-c", "node-c", "net-capped").await;
+        seed_fabric_node(&pool, "node-c", "pub-c", 2000, Some("10.0.0.3:65001")).await;
+        let mtu = resolve_projected_network_mtu(&pool, "net-capped", Some("vxlan"), None)
+            .await
+            .unwrap();
+        assert_eq!(mtu, None, "derived 1500 is the default and omitted");
+        let err = resolve_projected_network_mtu(&pool, "net-capped", Some("vxlan"), Some(1400))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ControlPlaneServiceError::InvalidArgument(ref reason)
+                if reason.contains("1400") && reason.contains("1500")),
+            "explicit mismatch against derived 1500 must fail closed, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_projected_network_mtu_rejects_invalid_configured_and_derived_mtu() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_network(&pool, "net-invalid", 1).await;
+        seed_placement(&pool, "vm-a", "node-a", "net-invalid").await;
+        seed_fabric_node(&pool, "node-a", "pub-a", 0, Some("10.0.0.1:65001")).await;
+
+        for invalid in [-1i64, 1, 1279, 9001] {
+            for overlay in [Some("vxlan"), Some("none"), None] {
+                let err =
+                    resolve_projected_network_mtu(&pool, "net-invalid", overlay, Some(invalid))
+                        .await
+                        .unwrap_err();
+                assert!(
+                    matches!(err, ControlPlaneServiceError::InvalidArgument(ref reason)
+                        if reason.contains("invalid MTU") && reason.contains("1280-9000")),
+                    "overlay={overlay:?} invalid={invalid} must fail closed, got: {err}"
+                );
+            }
+        }
+
+        // A measured underlay that yields a tenant MTU below the shared
+        // nwd/runtime minimum fails closed at projection time.
+        seed_node(&pool, "node-b").await;
+        seed_network(&pool, "net-tiny-effective", 1).await;
+        seed_placement(&pool, "vm-b", "node-b", "net-tiny-effective").await;
+        seed_fabric_node(&pool, "node-b", "pub-b", 1380, Some("10.0.0.2:65001")).await;
+        let err = resolve_projected_network_mtu(&pool, "net-tiny-effective", Some("vxlan"), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ControlPlaneServiceError::InvalidArgument(ref reason)
+                if reason.contains("1270") && reason.contains("1280-9000")),
+            "derived tenant MTU below 1280 must fail closed, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_projected_network_mtu_preserves_non_vxlan_configuration() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_network(&pool, "net-plain", 1).await;
+        seed_placement(&pool, "vm-a", "node-a", "net-plain").await;
+        // Even a fabric identity/underlay measurement must not affect a
+        // non-VXLAN network's configured row MTU.
+        seed_fabric_node(&pool, "node-a", "pub-a", 9000, Some("10.0.0.1:65001")).await;
+
+        for (configured, expected) in [
+            (None, None),
+            (Some(0), None),
+            (Some(1500), None),
+            (Some(1400), Some(1400)),
+            (Some(9000), Some(9000)),
+        ] {
+            for overlay in [Some("none"), None] {
+                let mtu = resolve_projected_network_mtu(&pool, "net-plain", overlay, configured)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    mtu, expected,
+                    "overlay={overlay:?} configured={configured:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compile_for_network_validates_configured_row_mtu_against_fabric_mtu() {
+        let pool = create_test_pool().await;
+        two_node_cluster_with_identity(&pool).await;
+        let planner = FabricPlanner::new(pool.clone());
+
+        // The migration default and matching explicit rows compile with 1380.
+        for configured in [Some(1500i64), Some(1380)] {
+            let update = sqlx::query("UPDATE networks SET mtu = ? WHERE network_id = 'net-fabric'")
+                .bind(configured);
+            update.execute(&pool).await.unwrap();
+            let plans = planner.compile_for_network("net-fabric").await.unwrap();
+            assert_eq!(plans[0].plan.tenant_mtu, 1380, "configured={configured:?}");
+        }
+
+        // An explicit non-default row that conflicts with the derived tenant
+        // MTU must fail compilation (and therefore UpdateOverlay dispatch).
+        sqlx::query("UPDATE networks SET mtu = 1400 WHERE network_id = 'net-fabric'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let err = planner.compile_for_network("net-fabric").await.unwrap_err();
+        assert!(
+            matches!(err, ControlPlaneServiceError::InvalidArgument(ref reason)
+                if reason.contains("1400") && reason.contains("1380") && reason.contains("conflicts")),
+            "conflicting row MTU must fail closed, got: {err}"
+        );
+
+        // Out-of-range row values cannot persist through the schema CHECK
+        // constraint (and are covered fail-closed by the resolver test above);
+        // compile_for_network applies the same validation to any row it reads.
+    }
+
+    #[tokio::test]
+    async fn compile_for_network_rejects_underlay_yielding_tenant_below_effective_minimum() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_network(&pool, "net-tiny-effective", 1).await;
+        seed_placement(&pool, "vm-a", "node-a", "net-tiny-effective").await;
+        seed_fabric_node(&pool, "node-a", "pub-a", 1380, Some("10.0.0.1:65001")).await;
+
+        let planner = FabricPlanner::new(pool);
+        let err = planner
+            .compile_for_network("net-tiny-effective")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ControlPlaneServiceError::InvalidArgument(ref reason)
+                if reason.contains("1270") && reason.contains("1280-9000")),
+            "derived tenant MTU below the shared effective minimum must fail closed, got: {err}"
+        );
+    }
+
     #[tokio::test]
     async fn compile_for_network_refuses_a_tombstoned_network() {
         let pool = create_test_pool().await;

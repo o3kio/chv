@@ -603,6 +603,7 @@ async fn g3_real_vm_guest_agent_enrolls_collects_and_revokes() {
             tap_name: TAP.to_string(),
             cidr: "192.168.62.0/24".to_string(),
             gateway: BRIDGE_IP.to_string(),
+            mtu: None,
         }],
         api_socket_path: vm_dir.join("vm.sock"),
         cloud_init_userdata: Some(guest_userdata()),

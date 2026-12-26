@@ -854,6 +854,7 @@ async fn g5_real_vm_vsock_transport_and_lifecycle_matrix() {
             tap_name: TAP.to_string(),
             cidr: "192.168.64.0/24".to_string(),
             gateway: BRIDGE_IP.to_string(),
+            mtu: None,
         }],
         api_socket_path: vm_dir.join("vm.sock"),
         cloud_init_userdata: Some(guest_userdata(&ssh_pubkey)),

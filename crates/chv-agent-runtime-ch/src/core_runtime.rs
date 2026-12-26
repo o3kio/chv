@@ -445,6 +445,7 @@ struct ResolvedNetworkAttachmentMetadata {
     ip_address: String,
     cidr: String,
     gateway: String,
+    mtu: Option<u32>,
 }
 
 /// The persisted/observed incarnation of one network attachment resolved at
@@ -456,6 +457,7 @@ struct ResolvedNetworkPort {
     ip_address: String,
     cidr: String,
     gateway: String,
+    mtu: Option<u32>,
     has_config_entry: bool,
 }
 
@@ -2532,6 +2534,15 @@ impl CloudHypervisorCoreRuntime {
                 },
             });
         }
+        let nic_mtu =
+            chv_hypervisor_api::normalize_net_mtu(network.l2.as_ref().and_then(|l2| l2.mtu))
+                .map_err(|error| AttachNicFailure {
+                    phase: AttachNicPhase::PreMutation,
+                    error: ChvError::InvalidArgument {
+                        field: "network.l2.mtu".to_string(),
+                        reason: error.to_string(),
+                    },
+                })?;
         let l2 = network
             .l2
             .as_ref()
@@ -2624,6 +2635,7 @@ impl CloudHypervisorCoreRuntime {
                 tap_name: attach_result.tap_handle,
                 cidr,
                 gateway,
+                mtu: nic_mtu,
             },
             nic: VmNicAttachmentRef {
                 nic_id: nid.to_string(),
@@ -2715,6 +2727,7 @@ impl CloudHypervisorCoreRuntime {
                 ip_address: entry.ip_address.clone(),
                 cidr: entry.cidr.clone(),
                 gateway: entry.gateway.clone(),
+                mtu: entry.mtu,
             }));
         }
         let legacy_seed = crate::process::recover_seed_network_addressing(vm_dir);
@@ -2751,6 +2764,7 @@ impl CloudHypervisorCoreRuntime {
                             .map(|entry| entry.gateway.clone())
                             .or_else(|| legacy_forwarded.as_ref().map(|value| value.1.clone()))
                             .unwrap_or_default(),
+                        mtu: sidecar_entry.and_then(|entry| entry.mtu),
                     }));
                 }
             }
@@ -2788,6 +2802,7 @@ impl CloudHypervisorCoreRuntime {
                     .map(|entry| entry.gateway.clone())
                     .or_else(|| legacy_forwarded.as_ref().map(|value| value.1.clone()))
                     .unwrap_or_default(),
+                mtu: sidecar_entry.and_then(|entry| entry.mtu),
             }));
         }
         let Some(authority) = self.bound_migration_authority() else {
@@ -2828,6 +2843,10 @@ impl CloudHypervisorCoreRuntime {
             gateway: addressing
                 .map(|addressing| addressing.gateway.clone())
                 .unwrap_or_default(),
+            mtu: chv_hypervisor_api::normalize_net_mtu(
+                attachment.l2.as_ref().and_then(|l2| l2.mtu),
+            )
+            .map_err(Self::map_err)?,
         }))
     }
 
@@ -2925,6 +2944,7 @@ impl CloudHypervisorCoreRuntime {
                     .as_ref()
                     .map(|m| m.gateway.clone())
                     .unwrap_or_default(),
+                mtu: metadata.as_ref().and_then(|m| m.mtu),
                 has_config_entry: true,
             }));
         }
@@ -2969,6 +2989,7 @@ impl CloudHypervisorCoreRuntime {
                     ip_address: metadata.ip_address,
                     cidr: metadata.cidr,
                     gateway: metadata.gateway,
+                    mtu: metadata.mtu,
                     has_config_entry: true,
                 }));
             }
@@ -2990,6 +3011,7 @@ impl CloudHypervisorCoreRuntime {
             ip_address: metadata.ip_address,
             cidr: metadata.cidr,
             gateway: metadata.gateway,
+            mtu: metadata.mtu,
             has_config_entry: false,
         }))
     }
@@ -3022,6 +3044,12 @@ impl CloudHypervisorCoreRuntime {
             format!(
                 "cannot roll back network attachment {} with malformed IP {:?}: {reason}",
                 port.port_id, port.ip_address
+            )
+        })?;
+        chv_hypervisor_api::normalize_net_mtu(port.mtu).map_err(|reason| {
+            format!(
+                "cannot roll back network attachment {} with invalid MTU {:?}: {reason}",
+                port.port_id, port.mtu
             )
         })?;
         // Forwarded CIDR/gateway are optional for legacy metadata, but if
@@ -3199,6 +3227,7 @@ impl CloudHypervisorCoreRuntime {
                 id: port_id.clone(),
                 mac: config.mac_address.clone(),
                 tap: config.tap_name.clone(),
+                mtu: config.mtu,
             },
         };
         let metadata_change = crate::process::PersistedNetworkMetadataChange::Upsert(
@@ -3210,6 +3239,7 @@ impl CloudHypervisorCoreRuntime {
                 ip_address: config.ip_address.clone(),
                 cidr: config.cidr.clone(),
                 gateway: config.gateway.clone(),
+                mtu: config.mtu,
             },
         );
         if let Err(error) = crate::process::persist_network_attachment_update(
@@ -3667,6 +3697,7 @@ impl CloudHypervisorCoreRuntime {
             id: new_port_id.clone(),
             mac: new_config.mac_address.clone(),
             tap: new_config.tap_name.clone(),
+            mtu: new_config.mtu,
         };
         if old_port_removed {
             if let Err(error) = self
@@ -3736,6 +3767,7 @@ impl CloudHypervisorCoreRuntime {
                 ip_address: new_config.ip_address.clone(),
                 cidr: new_config.cidr.clone(),
                 gateway: new_config.gateway.clone(),
+                mtu: new_config.mtu,
             },
         );
         if let Err(error) = crate::process::persist_network_attachment_update(
@@ -4154,6 +4186,7 @@ impl CloudHypervisorCoreRuntime {
             tap_name: config.tap_name.clone(),
             mac_address: config.mac_address.clone(),
             id: Some(port_id.clone()),
+            mtu: config.mtu,
         };
         match self.adapter.add_net(vm_id, &params, Some(op_id)).await {
             Ok(_accepted) => {}
@@ -4285,6 +4318,7 @@ impl CloudHypervisorCoreRuntime {
                 id: port_id.clone(),
                 mac: config.mac_address.clone(),
                 tap: config.tap_name.clone(),
+                mtu: config.mtu,
             },
         };
         let metadata_change = crate::process::PersistedNetworkMetadataChange::Upsert(
@@ -4296,6 +4330,7 @@ impl CloudHypervisorCoreRuntime {
                 ip_address: config.ip_address.clone(),
                 cidr: config.cidr.clone(),
                 gateway: config.gateway.clone(),
+                mtu: config.mtu,
             },
         );
         if let Err(error) = crate::process::persist_network_attachment_update(

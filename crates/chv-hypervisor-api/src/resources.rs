@@ -446,6 +446,17 @@ pub struct NetworkL2Spec {
     pub role: Option<String>,
 }
 
+impl NetworkL2Spec {
+    /// Effective network MTU: explicit usable value, else the default 1500.
+    /// Out-of-range explicit values are returned unchanged so nwd fails closed.
+    pub fn effective_mtu(&self) -> u32 {
+        match self.mtu {
+            Some(mtu) if mtu > 0 => mtu,
+            _ => crate::DEFAULT_NET_MTU,
+        }
+    }
+}
+
 /// Neutral host-resource controller consumed by the Core runtime to perform
 /// the stord/nwd side effects of a VM create/delete.
 ///

@@ -173,6 +173,7 @@ impl NetworkExecutor for MockExecutor {
         _range_start: &str,
         _range_end: &str,
         _dns_servers: &[String],
+        _mtu: Option<u32>,
     ) -> Result<(), ChvError> {
         Ok(())
     }
@@ -521,9 +522,10 @@ impl NetworkExecutor for RecordingExecutor {
         range_start: &str,
         range_end: &str,
         dns_servers: &[String],
+        mtu: Option<u32>,
     ) -> Result<(), ChvError> {
         MockExecutor
-            .ensure_dhcp_scope(network_id, cidr, range_start, range_end, dns_servers)
+            .ensure_dhcp_scope(network_id, cidr, range_start, range_end, dns_servers, mtu)
             .await
     }
 

@@ -845,6 +845,7 @@ async fn g4b_real_vm_alerting_and_signed_notifications() {
             tap_name: TAP.to_string(),
             cidr: "192.168.64.0/24".to_string(),
             gateway: BRIDGE_IP.to_string(),
+            mtu: None,
         }],
         api_socket_path: vm_dir.join("vm.sock"),
         cloud_init_userdata: Some(guest_userdata(&ssh_pubkey)),

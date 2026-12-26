@@ -472,6 +472,90 @@ async fn create_vm_performs_full_side_effects() {
     );
 }
 
+#[tokio::test]
+async fn create_vm_propagates_effective_network_mtu_to_adapter_artifacts_and_topology() {
+    let h = harness(None);
+    let vm_id = "vm-mtu-create";
+    let mut def = definition(vm_id, 0, 1);
+    def.networks[0].l2 = Some(cellhv_core_types::NetworkAttachmentL2 {
+        mtu: Some(1400),
+        ..Default::default()
+    });
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-mtu",
+            envelope(MutationCommand::CreateVm { definition: def }),
+        ))
+        .await;
+    assert!(result.is_ok(), "create must succeed: {result:?}");
+
+    {
+        let vms = h.adapter.vms.lock().expect("vms lock");
+        let config = vms.get(vm_id).expect("created vm config");
+        assert_eq!(
+            config.nics[0].mtu,
+            Some(1400),
+            "non-default network MTU must reach the adapter VmNicConfig"
+        );
+    }
+    assert_eq!(
+        *h.controller.network_l2_mtus.lock().unwrap(),
+        vec![("net-0".to_string(), Some(1400))],
+        "nwd topology ensure must receive the network L2 MTU"
+    );
+    let vm_dir = vm_dir_path(&h, vm_id);
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(vm_dir.join("vm-config.json")).unwrap())
+            .unwrap();
+    assert_eq!(config["net"][0]["mtu"], serde_json::json!(1400));
+    let sidecar: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(vm_dir.join("network-attachments.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sidecar["attachments"][0]["mtu"], serde_json::json!(1400));
+
+    // Explicit default 1500 canonicalizes to omitted on every artifact.
+    let default_vm = "vm-mtu-create-default";
+    let mut default_def = definition(default_vm, 0, 1);
+    default_def.networks[0].l2 = Some(cellhv_core_types::NetworkAttachmentL2 {
+        mtu: Some(1500),
+        ..Default::default()
+    });
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            default_vm,
+            "op-create-mtu-default",
+            envelope(MutationCommand::CreateVm {
+                definition: default_def,
+            }),
+        ))
+        .await;
+    assert!(
+        result.is_ok(),
+        "default-MTU create must succeed: {result:?}"
+    );
+    {
+        let vms = h.adapter.vms.lock().expect("vms lock");
+        let config = vms.get(default_vm).expect("created default vm config");
+        assert_eq!(config.nics[0].mtu, None);
+    }
+    let default_dir = vm_dir_path(&h, default_vm);
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(default_dir.join("vm-config.json")).unwrap())
+            .unwrap();
+    assert!(config["net"][0].get("mtu").is_none(), "{config}");
+    let sidecar: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(default_dir.join("network-attachments.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(sidecar["attachments"][0].get("mtu").is_none(), "{sidecar}");
+}
+
 /// #1252a: a normal CreateVm must persist the encoded NIC id into both
 /// `vm-config.json` and the durable `network-attachments.json` sidecar so a
 /// later stopped compute update crossing 1<->2 vCPUs (plain <-> multi_queue
@@ -3289,6 +3373,102 @@ async fn stopped_vm_network_attach_writes_config_and_nwd_port() {
 }
 
 #[tokio::test]
+async fn stopped_vm_network_attach_propagates_mtu_to_config_sidecar_seed_and_topology() {
+    let h = harness(None);
+    let vm_id = "vm-net-attach-mtu";
+    seed_network_config(&h, vm_id, "Stopped", serde_json::json!([]));
+    let mut attachment = network_attachment("nic-a", "net-a", "02:00:00:00:00:41");
+    attachment.l2 = Some(cellhv_core_types::NetworkAttachmentL2 {
+        mtu: Some(1400),
+        ..Default::default()
+    });
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::AttachNetwork,
+            vm_id,
+            "op-net-attach-mtu",
+            envelope(MutationCommand::AttachNetwork {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+                attachment,
+                online: false,
+            }),
+        ))
+        .await;
+    assert!(result.is_ok(), "stopped attach must converge: {result:?}");
+
+    assert_eq!(
+        *h.controller.network_l2_mtus.lock().unwrap(),
+        vec![("net-a".to_string(), Some(1400))],
+        "stopped attach must propagate the network L2 MTU to topology ensure"
+    );
+    let vm_dir = vm_dir_path(&h, vm_id);
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(vm_dir.join("vm-config.json")).unwrap())
+            .unwrap();
+    assert_eq!(config["net"][0]["mtu"], serde_json::json!(1400));
+    let sidecar: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(vm_dir.join("network-attachments.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sidecar["attachments"][0]["mtu"], serde_json::json!(1400));
+    let network_config =
+        std::fs::read_to_string(vm_dir.join("seed").join("network-config")).unwrap();
+    assert!(
+        network_config.contains("    mtu: 1400\n"),
+        "{network_config}"
+    );
+}
+
+#[tokio::test]
+async fn stopped_vm_network_attach_invalid_mtu_fails_closed_before_side_effects() {
+    let h = harness(None);
+    let vm_id = "vm-net-attach-bad-mtu";
+    seed_network_config(&h, vm_id, "Stopped", serde_json::json!([]));
+    let config_path = vm_dir_path(&h, vm_id).join("vm-config.json");
+    let before = std::fs::read_to_string(&config_path).unwrap();
+    let mut attachment = network_attachment("nic-a", "net-a", "02:00:00:00:00:42");
+    attachment.l2 = Some(cellhv_core_types::NetworkAttachmentL2 {
+        mtu: Some(1279),
+        ..Default::default()
+    });
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::AttachNetwork,
+            vm_id,
+            "op-net-attach-bad-mtu",
+            envelope(MutationCommand::AttachNetwork {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+                attachment,
+                online: false,
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::InvalidRequest)),
+        "out-of-range network MTU must fail closed typed InvalidRequest, got {result:?}"
+    );
+    assert!(
+        calls(&h.controller).is_empty(),
+        "invalid MTU must fail before any topology/firewall/nwd call: {:?}",
+        calls(&h.controller)
+    );
+    assert!(h.controller.nic_attach_requests.lock().unwrap().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(&config_path).unwrap(),
+        before,
+        "invalid MTU refusal must not rewrite vm-config.json"
+    );
+    assert!(
+        !vm_dir_path(&h, vm_id)
+            .join("network-attachments.json")
+            .exists(),
+        "invalid MTU refusal must not persist sidecar metadata"
+    );
+}
+
+#[tokio::test]
 async fn stopped_vm_network_attach_persists_derived_net_queues_for_boot_vcpus() {
     let h = harness(None);
     let vm_id = "vm-net-attach-mq";
@@ -3626,6 +3806,174 @@ async fn stopped_vm_network_detach_removes_nwd_port_and_config_idempotently() {
         replay.is_ok(),
         "detach of a missing attachment must converge idempotently: {replay:?}"
     );
+}
+
+#[tokio::test]
+async fn stopped_vm_network_replace_propagates_new_mtu_to_config_sidecar_and_seed() {
+    let h = harness(None);
+    let vm_id = "vm-net-replace-mtu";
+    seed_network_config(
+        &h,
+        vm_id,
+        "Stopped",
+        serde_json::json!([
+            {"id": "nic-a::net-a", "mac": "02:00:00:00:00:51", "tap": "tap-old", "mtu": 1400}
+        ]),
+    );
+    seed_sidecar_metadata(
+        &h,
+        vm_id,
+        serde_json::json!([{
+            "port_id": "nic-a::net-a",
+            "attachment_id": "nic-a",
+            "network_id": "net-a",
+            "mac_address": "02:00:00:00:00:51",
+            "ip_address": "10.200.0.51",
+            "cidr": "10.200.0.0/24",
+            "gateway": "10.200.0.1",
+            "mtu": 1400,
+        }]),
+    );
+    let mut attachment = network_attachment_with_addressing(
+        "nic-a",
+        "net-b",
+        "02:00:00:00:00:52",
+        "10.200.0.52",
+        "10.200.0.0/24",
+        "10.200.0.1",
+    );
+    attachment.l2 = Some(cellhv_core_types::NetworkAttachmentL2 {
+        mtu: Some(1280),
+        ..Default::default()
+    });
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::ReplaceNetworkAttachment,
+            vm_id,
+            "op-net-replace-mtu",
+            envelope(MutationCommand::ReplaceNetworkAttachment {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+                attachment_id: "nic-a".to_string(),
+                attachment,
+            }),
+        ))
+        .await;
+    assert!(result.is_ok(), "stopped replace must converge: {result:?}");
+    let vm_dir = vm_dir_path(&h, vm_id);
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(vm_dir.join("vm-config.json")).unwrap())
+            .unwrap();
+    let net = config["net"].as_array().expect("net array");
+    assert_eq!(net.len(), 1);
+    assert_eq!(net[0]["id"], "nic-a::net-b");
+    assert_eq!(net[0]["mtu"], serde_json::json!(1280));
+    let sidecar: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(vm_dir.join("network-attachments.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sidecar["attachments"][0]["port_id"], "nic-a::net-b");
+    assert_eq!(sidecar["attachments"][0]["mtu"], serde_json::json!(1280));
+    let network_config =
+        std::fs::read_to_string(vm_dir.join("seed").join("network-config")).unwrap();
+    assert!(
+        network_config.contains("    mtu: 1280\n"),
+        "{network_config}"
+    );
+    assert!(
+        h.controller
+            .network_l2_mtus
+            .lock()
+            .unwrap()
+            .contains(&("net-b".to_string(), Some(1280))),
+        "replace must propagate the new network L2 MTU to topology ensure"
+    );
+}
+
+#[tokio::test]
+async fn stopped_vm_network_replace_rollback_preserves_previous_mtu_in_artifacts() {
+    let h = harness(None);
+    let vm_id = "vm-net-replace-mtu-rollback";
+    seed_network_config(
+        &h,
+        vm_id,
+        "Stopped",
+        serde_json::json!([
+            {"id": "nic-a::net-a", "mac": "02:00:00:00:00:53", "tap": "tap-nic-a::net-a", "mtu": 1400}
+        ]),
+    );
+    seed_sidecar_metadata(
+        &h,
+        vm_id,
+        serde_json::json!([{
+            "port_id": "nic-a::net-a",
+            "attachment_id": "nic-a",
+            "network_id": "net-a",
+            "mac_address": "02:00:00:00:00:53",
+            "ip_address": "10.200.0.53",
+            "cidr": "10.200.0.0/24",
+            "gateway": "10.200.0.1",
+            "mtu": 1400,
+        }]),
+    );
+    let vm_dir = vm_dir_path(&h, vm_id);
+    let before_config = std::fs::read_to_string(vm_dir.join("vm-config.json")).unwrap();
+    let before_sidecar = std::fs::read_to_string(vm_dir.join("network-attachments.json")).unwrap();
+    std::fs::write(vm_dir.join("seed"), b"blocking-file").unwrap();
+    let mut attachment = network_attachment_with_addressing(
+        "nic-a",
+        "net-b",
+        "02:00:00:00:00:54",
+        "10.200.0.54",
+        "10.200.0.0/24",
+        "10.200.0.1",
+    );
+    attachment.l2 = Some(cellhv_core_types::NetworkAttachmentL2 {
+        mtu: Some(1300),
+        ..Default::default()
+    });
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::ReplaceNetworkAttachment,
+            vm_id,
+            "op-net-replace-mtu-rollback",
+            envelope(MutationCommand::ReplaceNetworkAttachment {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+                attachment_id: "nic-a".to_string(),
+                attachment,
+            }),
+        ))
+        .await;
+    assert!(
+        result.is_err(),
+        "persistence failure must fail replace: {result:?}"
+    );
+    let log = calls(&h.controller);
+    assert!(
+        is_subsequence(
+            &log,
+            &[
+                "attach_nic:nic-a::net-b",
+                "detach_nic:nic-a::net-a",
+                "attach_nic:nic-a::net-a",
+                "detach_nic:nic-a::net-b",
+            ]
+        ),
+        "failed replace must reattach the previous port and remove the new one: {log:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(vm_dir.join("vm-config.json")).unwrap(),
+        before_config,
+        "rollback must preserve the previous net MTU in config"
+    );
+    assert_eq!(
+        std::fs::read_to_string(vm_dir.join("network-attachments.json")).unwrap(),
+        before_sidecar,
+        "rollback must preserve the previous net MTU in sidecar metadata"
+    );
+    let persisted: serde_json::Value = serde_json::from_str(&before_sidecar).unwrap();
+    assert_eq!(persisted["attachments"][0]["mtu"], serde_json::json!(1400));
 }
 
 #[tokio::test]
@@ -15832,6 +16180,69 @@ async fn online_network_attach_uses_live_path_and_replay_never_duplicates_nic() 
 }
 
 #[tokio::test]
+async fn online_network_attach_propagates_nondefault_mtu_to_add_net_and_artifacts() {
+    let fixture = OnlineAuthority::running().await;
+    let h = harness(None);
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    online_network_seed(&h);
+    let mut attachment =
+        online_network_attachment("nic-online-mtu", "net-mtu", "02:00:00:00:00:23");
+    attachment.l2.as_mut().unwrap().mtu = Some(1400);
+    let (_, _, entry) = submit_and_claim_online_attach(
+        &fixture.authority,
+        online_network_attach_command(attachment),
+        "op-online-net-attach-mtu",
+        "online-net-attach-mtu-key",
+        "attempt-online-net-attach-mtu",
+    )
+    .await;
+    let result = h
+        .runtime
+        .execute(entry)
+        .await
+        .expect("online NIC attach succeeds")
+        .expect("online NIC attach returns metadata");
+    assert_eq!(result["observed_device_present"], serde_json::json!(true));
+
+    let params = h.adapter.added_net_params.lock().unwrap().clone();
+    assert_eq!(params.len(), 1);
+    assert_eq!(
+        params[0].mtu,
+        Some(1400),
+        "online add_net must carry the effective non-default MTU"
+    );
+    assert!(
+        h.controller
+            .network_l2_mtus
+            .lock()
+            .unwrap()
+            .contains(&("net-mtu".to_string(), Some(1400))),
+        "online attach must propagate the L2 MTU to topology ensure"
+    );
+    let vm_dir = vm_dir_path(&h, ONLINE_NIC_VM);
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(vm_dir.join("vm-config.json")).unwrap())
+            .unwrap();
+    let net = config["net"].as_array().expect("net array");
+    assert_eq!(net.len(), 2, "legacy NIC plus online NIC: {net:?}");
+    assert_eq!(net[1]["mtu"], serde_json::json!(1400));
+    let sidecar: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(vm_dir.join("network-attachments.json")).unwrap(),
+    )
+    .unwrap();
+    let entry = sidecar["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["port_id"] == "nic-online-mtu::net-mtu")
+        .expect("online sidecar entry");
+    assert_eq!(entry["mtu"], serde_json::json!(1400));
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn online_vm_network_attach_persists_derived_net_queues_for_boot_vcpus() {
     let fixture = OnlineAuthority::running().await;
     let h = harness(None);
@@ -16268,6 +16679,7 @@ async fn online_network_attach_live_spec_unresolved_preserves_port_and_requires_
                         tap_name: "tap-conflicting".to_string(),
                         mac_address: "02:00:00:00:00:99".to_string(),
                         id: Some("nic-online-a::net-online".to_string()),
+                        mtu: None,
                     },
                 ));
             }

@@ -5494,6 +5494,15 @@ fn build_vm_create_payload(
             serde_json::Value::from(nic.mac_address.clone()),
         );
         net_obj.insert("tap".into(), serde_json::Value::from(nic.tap_name.clone()));
+        let mtu = chv_hypervisor_api::normalize_net_mtu(nic.mtu).map_err(|error| {
+            ChvError::InvalidArgument {
+                field: "network.mtu".to_string(),
+                reason: error.to_string(),
+            }
+        })?;
+        if let Some(mtu) = mtu {
+            net_obj.insert("mtu".into(), serde_json::Value::from(mtu));
+        }
         insert_non_default_queue_fields(&mut net_obj, derived_queues.net, NET_DEFAULT_QUEUES);
         net_json.push(serde_json::Value::Object(net_obj));
     }
@@ -6297,7 +6306,12 @@ enum LiveNetState {
     /// No live NIC entry matches any requested identity field.
     Absent,
     /// Exactly one live NIC entry matches the requested id, tap, and MAC.
-    Present { queues: DeviceQueueConfig },
+    Present {
+        queues: DeviceQueueConfig,
+        /// Effective live MTU normalized to `None` for Cloud Hypervisor's
+        /// default 1500.
+        mtu: Option<u32>,
+    },
     /// The live network config could not be read unambiguously (malformed,
     /// missing, partial, cross-matching, or duplicate entries). Fail closed:
     /// never treat this as absent or present.
@@ -6312,6 +6326,10 @@ enum NetReplayDecision {
     RefuseQueueMismatch {
         live: DeviceQueueConfig,
         expected: DeviceQueueConfig,
+    },
+    RefuseMtuMismatch {
+        live: Option<u32>,
+        expected: Option<u32>,
     },
     RefuseUninspectable,
 }
@@ -6389,22 +6407,69 @@ fn live_net_state_from_info(info: &serde_json::Value, params: &AddNetParams) -> 
                 Some(queues) => queues,
                 None => return LiveNetState::Uninspectable,
             };
-            LiveNetState::Present { queues }
+            let mtu = match parse_live_net_mtu(&nets[*id]) {
+                Ok(mtu) => mtu,
+                Err(()) => return LiveNetState::Uninspectable,
+            };
+            LiveNetState::Present { queues, mtu }
         }
         _ => LiveNetState::Uninspectable,
     }
 }
 
-fn net_replay_decision(live: LiveNetState, expected: DeviceQueueConfig) -> NetReplayDecision {
+/// Parse the live CH `net[].mtu` into the normalized non-default form.
+/// Absence/null and explicit 1500 both mean the CH default; malformed,
+/// zero, or out-of-range values are uninspectable (fail closed).
+fn parse_live_net_mtu(entry: &serde_json::Value) -> Result<Option<u32>, ()> {
+    let raw = match entry.get("mtu") {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or(())?,
+    };
+    if raw == 0 {
+        return Err(());
+    }
+    chv_hypervisor_api::normalize_net_mtu(Some(raw)).map_err(|_| ())
+}
+
+fn net_replay_decision(
+    live: LiveNetState,
+    expected: DeviceQueueConfig,
+    expected_mtu: Option<u32>,
+) -> NetReplayDecision {
     match live {
         LiveNetState::Absent => NetReplayDecision::NotPresent,
-        LiveNetState::Present { queues } if queues == expected => NetReplayDecision::Accept,
-        LiveNetState::Present { queues } => NetReplayDecision::RefuseQueueMismatch {
-            live: queues,
-            expected,
+        LiveNetState::Present { queues, mtu } if queues == expected && mtu == expected_mtu => {
+            NetReplayDecision::Accept
+        }
+        LiveNetState::Present { queues, .. } if queues != expected => {
+            NetReplayDecision::RefuseQueueMismatch {
+                live: queues,
+                expected,
+            }
+        }
+        LiveNetState::Present { mtu, .. } => NetReplayDecision::RefuseMtuMismatch {
+            live: mtu,
+            expected: expected_mtu,
         },
         LiveNetState::Uninspectable => NetReplayDecision::RefuseUninspectable,
     }
+}
+
+fn net_mtu_mismatch_reason(live: Option<u32>, expected: Option<u32>) -> String {
+    let describe = |mtu: Option<u32>| {
+        mtu.map(|value| value.to_string())
+            .unwrap_or_else(|| chv_hypervisor_api::DEFAULT_NET_MTU.to_string())
+    };
+    format!(
+        "the live NIC MTU is {}, but the requested effective network MTU is {}; \
+         refusing an idempotent replay that would report success while the device keeps its \
+         live MTU; detach and re-attach to change MTU",
+        describe(live),
+        describe(expected)
+    )
 }
 
 fn net_queue_mismatch_reason(live: DeviceQueueConfig, expected: DeviceQueueConfig) -> String {
@@ -6512,7 +6577,7 @@ fn add_disk_body(params: &AddDiskParams, queues: DeviceQueueConfig) -> Result<St
 
 /// Build the body of a live `vm.add-net` request, emitting derived multiqueue
 /// only when it differs from Cloud Hypervisor's defaults.
-fn add_net_body(params: &AddNetParams, queues: DeviceQueueConfig) -> String {
+fn add_net_body(params: &AddNetParams, mtu: Option<u32>, queues: DeviceQueueConfig) -> String {
     let mut obj = serde_json::Map::new();
     obj.insert(
         "tap".to_string(),
@@ -6524,6 +6589,9 @@ fn add_net_body(params: &AddNetParams, queues: DeviceQueueConfig) -> String {
     );
     if let Some(ref id) = params.id {
         obj.insert("id".to_string(), serde_json::Value::from(id.clone()));
+    }
+    if let Some(mtu) = mtu {
+        obj.insert("mtu".to_string(), serde_json::Value::from(mtu));
     }
     insert_non_default_queue_fields(&mut obj, queues, NET_DEFAULT_QUEUES);
     serde_json::Value::Object(obj).to_string()
@@ -8006,6 +8074,11 @@ pub(crate) struct PersistedNetworkAttachmentMetadata {
     pub cidr: String,
     #[serde(default)]
     pub gateway: String,
+    /// Effective non-default network MTU (1500/None omitted) so cloud-init
+    /// seed rebuild and recovery preserve guest-side MTU. Missing in older
+    /// sidecars means the default 1500.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u32>,
 }
 
 pub const VM_NETWORK_METADATA_FILE_NAME: &str = "network-attachments.json";
@@ -8043,13 +8116,23 @@ pub(crate) fn read_network_attachment_metadata(
             });
         }
     };
-    let file: PersistedNetworkAttachmentsFile =
+    let mut file: PersistedNetworkAttachmentsFile =
         serde_json::from_str(&body).map_err(|error| ChvError::Internal {
             reason: format!(
                 "cannot parse durable network attachment metadata {}: {error}",
                 path.display()
             ),
         })?;
+    for entry in &mut file.attachments {
+        entry.mtu = chv_hypervisor_api::normalize_net_mtu(entry.mtu).map_err(|error| {
+            ChvError::Internal {
+                reason: format!(
+                    "durable network attachment metadata {} has invalid mtu: {error}",
+                    path.display()
+                ),
+            }
+        })?;
+    }
     Ok(file.attachments)
 }
 
@@ -8153,6 +8236,14 @@ pub(crate) fn build_persisted_network_attachment_metadata(
                 ),
             });
         }
+        let mtu = chv_hypervisor_api::normalize_net_mtu(nic.mtu).map_err(|error| {
+            ChvError::Internal {
+                reason: format!(
+                    "cannot persist network attachment metadata for vm {}: nics[{index}] has invalid mtu: {error}",
+                    config.vm_id
+                ),
+            }
+        })?;
         metadata.push(PersistedNetworkAttachmentMetadata {
             port_id: port_id.to_string(),
             attachment_id,
@@ -8161,6 +8252,7 @@ pub(crate) fn build_persisted_network_attachment_metadata(
             ip_address: nic.ip_address.clone(),
             cidr: nic.cidr.clone(),
             gateway: nic.gateway.clone(),
+            mtu,
         });
     }
     Ok(metadata)
@@ -8408,7 +8500,25 @@ pub(crate) async fn persist_network_attachment_update(
         }
     };
     let old_metadata = read_network_attachment_metadata(vm_dir)?;
-    let new_metadata = apply_network_metadata_change(&old_metadata, metadata_change);
+    let normalized_metadata_change = match metadata_change {
+        PersistedNetworkMetadataChange::Upsert(entry) => {
+            let mut entry = entry.clone();
+            entry.mtu = chv_hypervisor_api::normalize_net_mtu(entry.mtu).map_err(|error| {
+                ChvError::Internal {
+                    reason: format!(
+                        "cannot persist network attachment metadata for vm {vm_id}: invalid network mtu: {error}"
+                    ),
+                }
+            })?;
+            PersistedNetworkMetadataChange::Upsert(entry)
+        }
+        PersistedNetworkMetadataChange::Remove { attachment_id } => {
+            PersistedNetworkMetadataChange::Remove {
+                attachment_id: attachment_id.clone(),
+            }
+        }
+    };
+    let new_metadata = apply_network_metadata_change(&old_metadata, &normalized_metadata_change);
 
     persist_network_config_change(vm_dir, change)?;
 
@@ -8465,7 +8575,20 @@ pub(crate) async fn persist_network_attachment_update(
     Ok(())
 }
 
-fn render_cloud_init_network_config(nics: &[crate::adapter::VmNicConfig]) -> String {
+fn render_cloud_init_network_config(
+    nics: &[crate::adapter::VmNicConfig],
+) -> Result<String, ChvError> {
+    let normalized_mtus = nics
+        .iter()
+        .map(|nic| {
+            chv_hypervisor_api::normalize_net_mtu(nic.mtu).map_err(|error| {
+                ChvError::InvalidArgument {
+                    field: "network.mtu".to_string(),
+                    reason: error.to_string(),
+                }
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let mut network_config = String::from("version: 2\nethernets:\n");
     for (idx, nic) in nics.iter().enumerate() {
         if nic.mac_address.is_empty() || nic.ip_address.is_empty() {
@@ -8485,8 +8608,15 @@ fn render_cloud_init_network_config(nics: &[crate::adapter::VmNicConfig]) -> Str
 
         let iface_name = format!("id{}", idx);
         network_config.push_str(&format!(
-            "  {}:\n    match:\n      macaddress: \"{}\"\n    dhcp4: false\n    addresses:\n      - {}/{}\n",
-            iface_name, nic.mac_address, nic.ip_address, prefix
+            "  {}:\n    match:\n      macaddress: \"{}\"\n",
+            iface_name, nic.mac_address
+        ));
+        if let Some(mtu) = normalized_mtus[idx] {
+            network_config.push_str(&format!("    mtu: {mtu}\n"));
+        }
+        network_config.push_str(&format!(
+            "    dhcp4: false\n    addresses:\n      - {}/{}\n",
+            nic.ip_address, prefix
         ));
         if !gateway.is_empty() {
             network_config.push_str(&format!(
@@ -8497,10 +8627,69 @@ fn render_cloud_init_network_config(nics: &[crate::adapter::VmNicConfig]) -> Str
     }
 
     if network_config.lines().count() <= 2 {
-        // No valid NICs with IPAM data — fallback to DHCP with virtio matching.
-        network_config.push_str("  id0:\n    match:\n      driver: virtio*\n    dhcp4: true\n");
+        // No valid NICs with IPAM data — fall back to DHCP. Render one entry
+        // per NIC so a multi-NIC VM with different per-network MTUs keeps each
+        // NIC's own MTU instead of applying the first non-default value to a
+        // single global virtio* entry.
+        if nics.is_empty() {
+            network_config.push_str("  id0:\n    match:\n      driver: virtio*\n    dhcp4: true\n");
+        } else {
+            let mac_less_mtus: std::collections::BTreeSet<Option<u32>> = nics
+                .iter()
+                .zip(normalized_mtus.iter())
+                .filter(|(nic, _)| nic.mac_address.is_empty())
+                .map(|(_, mtu)| *mtu)
+                .collect();
+            if mac_less_mtus.len() > 1 {
+                return Err(ChvError::InvalidArgument {
+                    field: "network.mtu".to_string(),
+                    reason: "multiple DHCP NICs without MAC addresses carry distinct MTUs and \
+                             cannot be matched unambiguously"
+                        .to_string(),
+                });
+            }
+            if let Some(mac_less_mtu) = mac_less_mtus.iter().next().copied() {
+                let mixed_mtu = nics
+                    .iter()
+                    .zip(normalized_mtus.iter())
+                    .any(|(nic, mtu)| !nic.mac_address.is_empty() && *mtu != mac_less_mtu);
+                if mixed_mtu {
+                    return Err(ChvError::InvalidArgument {
+                        field: "network.mtu".to_string(),
+                        reason: "DHCP fallback mixes a MAC-less NIC with MAC-addressed NICs \
+                                 carrying a different MTU and cannot be matched unambiguously"
+                            .to_string(),
+                    });
+                }
+            }
+            let mut rendered_mac_less = false;
+            for (idx, nic) in nics.iter().enumerate() {
+                let entry_mtu = normalized_mtus[idx];
+                let iface_name = format!("id{}", idx);
+                if nic.mac_address.is_empty() {
+                    if rendered_mac_less {
+                        continue;
+                    }
+                    rendered_mac_less = true;
+                    network_config.push_str(&format!(
+                        "  {iface_name}:\n    match:\n      driver: virtio*\n    dhcp4: true\n"
+                    ));
+                    if let Some(Some(mtu)) = mac_less_mtus.iter().next() {
+                        network_config.push_str(&format!("    mtu: {mtu}\n"));
+                    }
+                } else {
+                    network_config.push_str(&format!(
+                        "  {iface_name}:\n    match:\n      macaddress: \"{}\"\n    dhcp4: true\n",
+                        nic.mac_address
+                    ));
+                    if let Some(mtu) = entry_mtu {
+                        network_config.push_str(&format!("    mtu: {mtu}\n"));
+                    }
+                }
+            }
+        }
     }
-    network_config
+    Ok(network_config)
 }
 
 fn seed_nics_from_persisted(
@@ -8545,6 +8734,7 @@ fn seed_nics_from_persisted(
                 })
                 .unwrap_or_else(|| (String::new(), DEFAULT_NIC_CIDR.to_string(), String::new())),
         };
+        let mtu = sidecar.and_then(|entry| entry.mtu).or(port.mtu);
         nics.push(crate::adapter::VmNicConfig {
             id: port.id.clone(),
             network_id,
@@ -8553,6 +8743,7 @@ fn seed_nics_from_persisted(
             tap_name: port.tap,
             cidr,
             gateway,
+            mtu,
         });
     }
     Ok(nics)
@@ -8575,7 +8766,7 @@ async fn rebuild_cloud_init_seed_from_config(
         .clone()
         .unwrap_or_else(|| resolve_cloud_init_userdata(None).as_bytes().to_vec());
     let meta_data = cloud_init_meta_data(vm_id).into_bytes();
-    let network_config = render_cloud_init_network_config(&nics).into_bytes();
+    let network_config = render_cloud_init_network_config(&nics)?.into_bytes();
 
     tokio::fs::create_dir_all(&seed_dir)
         .await
@@ -8783,6 +8974,7 @@ pub(crate) struct PersistedNetworkPort {
     pub id: Option<String>,
     pub mac: String,
     pub tap: String,
+    pub mtu: Option<u32>,
 }
 
 /// The canonical persisted identifier for a Core-managed network attachment.
@@ -9113,6 +9305,8 @@ pub(crate) struct NetworkPortEntry {
     pub id: String,
     pub mac: String,
     pub tap: String,
+    /// Effective non-default network MTU (1500/None omitted).
+    pub mtu: Option<u32>,
 }
 
 /// One atomic edit to the persisted `vm-config.json` `net` array.
@@ -9135,6 +9329,50 @@ pub(crate) enum PersistedNetworkConfigChange {
 
 fn network_entry_matches_attachment(entry_id: Option<&str>, attachment_id: &str) -> bool {
     entry_id.is_some_and(|id| network_port_matches_attachment(id, attachment_id))
+}
+
+fn write_optional_mtu_field(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    mtu: Option<u32>,
+) -> Result<(), ChvError> {
+    let normalized =
+        chv_hypervisor_api::normalize_net_mtu(mtu).map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot persist network attachment for the next boot: invalid network mtu: {error}"
+            ),
+        })?;
+    match normalized {
+        Some(mtu) => {
+            object.insert("mtu".to_string(), serde_json::Value::from(mtu));
+        }
+        None => {
+            object.remove("mtu");
+        }
+    }
+    Ok(())
+}
+
+fn read_optional_mtu_field(
+    entry: &serde_json::Value,
+    path: &Path,
+) -> Result<Option<u32>, ChvError> {
+    let raw = match entry.get("mtu") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(value.as_u64().and_then(|v| u32::try_from(v).ok()).ok_or_else(
+            || ChvError::Internal {
+                reason: format!(
+                    "cannot persist network attachment for the next boot: {} net entry mtu is malformed",
+                    path.display()
+                ),
+            },
+        )?),
+    };
+    chv_hypervisor_api::normalize_net_mtu(raw).map_err(|error| ChvError::Internal {
+        reason: format!(
+            "cannot persist network attachment for the next boot: {} net entry has invalid mtu: {error}",
+            path.display()
+        ),
+    })
 }
 
 fn find_persisted_network_entry(
@@ -9222,7 +9460,26 @@ pub(crate) fn read_persisted_network_ports(
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_string();
-        ports.push(PersistedNetworkPort { id, mac, tap });
+        let raw_mtu = match object.get("mtu") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(value.as_u64().and_then(|v| u32::try_from(v).ok()).ok_or_else(
+                || ChvError::Internal {
+                    reason: format!(
+                        "cannot read persisted network attachments: {} net[{index}].mtu is malformed",
+                        path.display()
+                    ),
+                },
+            )?),
+        };
+        let mtu = chv_hypervisor_api::normalize_net_mtu(raw_mtu).map_err(|error| {
+            ChvError::Internal {
+                reason: format!(
+                    "cannot read persisted network attachments: {} net[{index}] has invalid mtu: {error}",
+                    path.display()
+                ),
+            }
+        })?;
+        ports.push(PersistedNetworkPort { id, mac, tap, mtu });
     }
     Ok(ports)
 }
@@ -9325,6 +9582,7 @@ where
                 ),
             ]);
             insert_non_default_queue_fields(&mut object, queues, NET_DEFAULT_QUEUES);
+            write_optional_mtu_field(&mut object, entry.mtu)?;
             if let Some(index) = find_persisted_network_entry(net, attachment_id, Some(&entry.mac))
             {
                 if let Some(existing) = net[index].as_object_mut() {
@@ -9351,6 +9609,7 @@ where
                     existing.insert("mac".into(), serde_json::Value::from(entry.mac.clone()));
                     existing.insert("tap".into(), serde_json::Value::from(entry.tap.clone()));
                     write_normalized_queue_fields(existing, queues, NET_DEFAULT_QUEUES);
+                    write_optional_mtu_field(existing, entry.mtu)?;
                     changed = true;
                 } else {
                     return Err(ChvError::Internal {
@@ -9401,6 +9660,7 @@ where
                 ("tap".to_string(), serde_json::Value::from(new.tap.clone())),
             ]);
             insert_non_default_queue_fields(&mut desired_map, queues, NET_DEFAULT_QUEUES);
+            write_optional_mtu_field(&mut desired_map, new.mtu)?;
             let desired = serde_json::Value::Object(desired_map);
             if net[index] == desired {
                 changed = false;
@@ -9417,6 +9677,7 @@ where
                 target.insert("mac".into(), serde_json::Value::from(new.mac.clone()));
                 target.insert("tap".into(), serde_json::Value::from(new.tap.clone()));
                 write_normalized_queue_fields(target, queues, NET_DEFAULT_QUEUES);
+                write_optional_mtu_field(target, new.mtu)?;
             }
         }
     }
@@ -9539,6 +9800,25 @@ fn verify_persisted_network_change(
                     ),
                 });
             }
+        }
+        let persisted_mtu = read_optional_mtu_field(entry, path)?;
+        let expected_mtu = chv_hypervisor_api::normalize_net_mtu(expected.mtu).map_err(|error| {
+            ChvError::Internal {
+                reason: format!(
+                    "cannot persist network attachment for the next boot: {} expected network mtu is invalid: {error}",
+                    path.display()
+                ),
+            }
+        })?;
+        if persisted_mtu != expected_mtu {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist network attachment for the next boot: {} net entry mtu {:?} does not match expected {:?}",
+                    path.display(),
+                    persisted_mtu,
+                    expected_mtu
+                ),
+            });
         }
         Ok(())
     };
@@ -9732,7 +10012,7 @@ async fn build_cloud_init_seed(
     write_cloud_init_userdata(&seed_dir, userdata).await?;
 
     // Generate network-config v2 with MAC-matched static IPs from the control plane IPAM.
-    let network_config = render_cloud_init_network_config(nics);
+    let network_config = render_cloud_init_network_config(nics)?;
 
     tokio::fs::write(seed_dir.join("network-config"), network_config.as_bytes())
         .await
@@ -9757,6 +10037,23 @@ async fn build_cloud_init_seed(
     }
 
     Ok(seed_iso)
+}
+
+/// Build the cloud-init seed from a runtime `VmConfig` using the same
+/// production path as `ProcessCloudHypervisorAdapter::create_vm`. Exposed for
+/// cross-crate integration tests whose mock adapter does not spawn a VMM.
+#[doc(hidden)]
+pub async fn build_cloud_init_seed_for_tests(
+    vm_dir: &Path,
+    config: &crate::adapter::VmConfig,
+) -> Result<std::path::PathBuf, ChvError> {
+    build_cloud_init_seed(
+        vm_dir,
+        &config.vm_id,
+        config.cloud_init_userdata.as_deref(),
+        &config.nics,
+    )
+    .await
 }
 
 /// Runs `genisoimage` to build the cloud-init seed ISO. Resolved through
@@ -15227,6 +15524,12 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| api_socket.clone());
         let expected_queues = read_persisted_device_queues(&vm_dir)?.net;
+        let requested_mtu = chv_hypervisor_api::normalize_net_mtu(params.mtu).map_err(|error| {
+            ChvError::InvalidArgument {
+                field: "network.mtu".to_string(),
+                reason: error.to_string(),
+            }
+        })?;
 
         info!(vm_id = %vm_id, tap = %params.tap_name, mac = %params.mac_address, op = operation_id.unwrap_or("-"), "hot-adding net via ch api");
 
@@ -15249,7 +15552,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                     ));
                 }
             };
-            match net_replay_decision(live, expected_queues) {
+            match net_replay_decision(live, expected_queues, requested_mtu) {
                 NetReplayDecision::NotPresent => {}
                 NetReplayDecision::Accept => {
                     info!(vm_id = %vm_id, tap = %params.tap_name, mac = %params.mac_address, op = operation_id.unwrap_or("-"), "NIC already present in the VMM; treating vm.add-net as an idempotent replay");
@@ -15271,6 +15574,22 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                         net_queue_mismatch_reason(live, expected),
                     ));
                 }
+                NetReplayDecision::RefuseMtuMismatch { live, expected } => {
+                    warn!(
+                        vm_id = %vm_id,
+                        tap = %params.tap_name,
+                        mac = %params.mac_address,
+                        op = operation_id.unwrap_or("-"),
+                        marker = "ATTACH_NET_MTU_MISMATCH",
+                        live_mtu = ?live,
+                        expected_mtu = ?expected,
+                        "refusing vm.add-net: live NIC MTU does not match the requested effective network MTU"
+                    );
+                    return Err(net_live_spec_refusal(
+                        params,
+                        net_mtu_mismatch_reason(live, expected),
+                    ));
+                }
                 NetReplayDecision::RefuseUninspectable => {
                     warn!(
                         vm_id = %vm_id,
@@ -15288,7 +15607,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             }
         }
 
-        let body = add_net_body(params, expected_queues);
+        let body = add_net_body(params, requested_mtu, expected_queues);
 
         let response =
             Self::ch_api_request_with_body(&api_socket, "PUT", "/api/v1/vm.add-net", Some(&body))
@@ -15300,13 +15619,19 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 // Re-inspection is the single-writer guard: only proven
                 // present converges; only proven absent is unwindable.
                 return match inspect_live_net(&api_socket, params).await {
-                    Ok(state) => match net_replay_decision(state, expected_queues) {
+                    Ok(state) => match net_replay_decision(state, expected_queues, requested_mtu) {
                         NetReplayDecision::Accept => Ok(String::new()),
                         NetReplayDecision::NotPresent => Err(net_not_applied(error)),
                         NetReplayDecision::RefuseQueueMismatch { live, expected } => {
                             Err(net_live_spec_refusal(
                                 params,
                                 net_queue_mismatch_reason(live, expected),
+                            ))
+                        }
+                        NetReplayDecision::RefuseMtuMismatch { live, expected } => {
+                            Err(net_live_spec_refusal(
+                                params,
+                                net_mtu_mismatch_reason(live, expected),
                             ))
                         }
                         NetReplayDecision::RefuseUninspectable => Err(net_live_state_unknown(
@@ -15329,13 +15654,19 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         if let Err(error) = Self::expect_status(status, "vm.add-net") {
             if explicit_id.is_some() {
                 return match inspect_live_net(&api_socket, params).await {
-                    Ok(state) => match net_replay_decision(state, expected_queues) {
+                    Ok(state) => match net_replay_decision(state, expected_queues, requested_mtu) {
                         NetReplayDecision::Accept => Ok(response_body),
                         NetReplayDecision::NotPresent => Err(net_not_applied(error)),
                         NetReplayDecision::RefuseQueueMismatch { live, expected } => {
                             Err(net_live_spec_refusal(
                                 params,
                                 net_queue_mismatch_reason(live, expected),
+                            ))
+                        }
+                        NetReplayDecision::RefuseMtuMismatch { live, expected } => {
+                            Err(net_live_spec_refusal(
+                                params,
+                                net_mtu_mismatch_reason(live, expected),
                             ))
                         }
                         NetReplayDecision::RefuseUninspectable => Err(net_live_state_unknown(
@@ -15389,6 +15720,12 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| api_socket.clone());
         let expected_queues = read_persisted_device_queues(&vm_dir)?.net;
+        let expected_mtu = chv_hypervisor_api::normalize_net_mtu(params.mtu).map_err(|error| {
+            ChvError::InvalidArgument {
+                field: "network.mtu".to_string(),
+                reason: error.to_string(),
+            }
+        })?;
         let live = inspect_live_net(&api_socket, params).await.map_err(|error| {
             warn!(vm_id = %vm_id, op = operation_id.unwrap_or("-"), error = %error, "could not observe the hot-added NIC");
             net_live_state_unknown(
@@ -15396,14 +15733,17 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 format!("live VMM inspection failed after vm.add-net: {error}"),
             )
         })?;
-        Ok(match net_replay_decision(live, expected_queues) {
-            NetReplayDecision::Accept => chv_hypervisor_api::AddedNetObservation::Present,
-            NetReplayDecision::NotPresent => chv_hypervisor_api::AddedNetObservation::Absent,
-            NetReplayDecision::RefuseQueueMismatch { .. }
-            | NetReplayDecision::RefuseUninspectable => {
-                chv_hypervisor_api::AddedNetObservation::Uninspectable
-            }
-        })
+        Ok(
+            match net_replay_decision(live, expected_queues, expected_mtu) {
+                NetReplayDecision::Accept => chv_hypervisor_api::AddedNetObservation::Present,
+                NetReplayDecision::NotPresent => chv_hypervisor_api::AddedNetObservation::Absent,
+                NetReplayDecision::RefuseQueueMismatch { .. }
+                | NetReplayDecision::RefuseMtuMismatch { .. }
+                | NetReplayDecision::RefuseUninspectable => {
+                    chv_hypervisor_api::AddedNetObservation::Uninspectable
+                }
+            },
+        )
     }
 
     async fn resize_disk(
@@ -19401,6 +19741,7 @@ done
             id: super::network_port_id(attachment_id, network_ref),
             mac: mac.to_string(),
             tap: tap.to_string(),
+            mtu: None,
         }
     }
 
@@ -21509,6 +21850,7 @@ done
             tap_name: "tap-nic".to_string(),
             mac_address: "02:00:00:00:00:10".to_string(),
             id: Some("nic-1::net-a".to_string()),
+            mtu: None,
         };
         let state = |nets: serde_json::Value| {
             live_net_state_from_info(&serde_json::json!({"config": {"net": nets}}), &params)
@@ -21519,7 +21861,8 @@ done
                 {"id": "nic-1::net-a", "tap": "tap-nic", "mac": "02:00:00:00:00:10"}
             ])),
             LiveNetState::Present {
-                queues: NET_DEFAULT_QUEUES
+                queues: NET_DEFAULT_QUEUES,
+                mtu: None,
             }
         );
         // A MAC mismatch on an otherwise matching id/tap is partial identity.
@@ -21532,6 +21875,7 @@ done
         // MAC comparison is case-insensitive when the intent matches.
         let case_params = AddNetParams {
             mac_address: "02:00:00:00:00:aa".to_string(),
+            mtu: None,
             ..params.clone()
         };
         assert_eq!(
@@ -21542,7 +21886,8 @@ done
                 &case_params,
             ),
             LiveNetState::Present {
-                queues: NET_DEFAULT_QUEUES
+                queues: NET_DEFAULT_QUEUES,
+                mtu: None,
             }
         );
         // Unrelated legacy NIC (no id) is not a match and does not block.
@@ -21582,6 +21927,7 @@ done
         );
         let idless = AddNetParams {
             id: None,
+            mtu: None,
             ..params.clone()
         };
         assert_eq!(
@@ -21605,6 +21951,7 @@ done
             tap_name: "tap-nic-with-id".to_string(),
             mac_address: "02:00:00:00:00:10".to_string(),
             id: Some("nic-1::net-a".to_string()),
+            mtu: None,
         };
 
         adapter
@@ -21659,6 +22006,7 @@ done
             tap_name: "tap-nic-lost".to_string(),
             mac_address: "02:00:00:00:00:11".to_string(),
             id: Some("nic-lost::net-a".to_string()),
+            mtu: None,
         };
         let applied = serde_json::json!({
             "id": "nic-lost::net-a",
@@ -21759,6 +22107,7 @@ done
             tap_name: "tap-nic".to_string(),
             mac_address: "02:00:00:00:00:10".to_string(),
             id: Some("nic-1::net-a".to_string()),
+            mtu: None,
         };
         for nets in cases {
             mock.set_vm_info_nets(vec![nets.clone()]);
@@ -21791,6 +22140,7 @@ done
             tap_name: "tap-nic".to_string(),
             mac_address: "02:00:00:00:00:10".to_string(),
             id: Some("nic-1::net-a".to_string()),
+            mtu: None,
         };
         let (adapter, mock, _console_peer, _vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 3).await;
@@ -27647,7 +27997,7 @@ done
                                 serde_json::from_str::<serde_json::Value>(body.trim())
                             {
                                 let mut live = serde_json::Map::new();
-                                for key in ["id", "mac", "tap", "num_queues", "queue_size"] {
+                                for key in ["id", "mac", "tap", "mtu", "num_queues", "queue_size"] {
                                     if let Some(value) = parsed.get(key) {
                                         live.insert(key.to_string(), value.clone());
                                     }
@@ -31124,6 +31474,7 @@ done
             ip_address: ip_address.to_string(),
             cidr: "10.43.0.0/24".to_string(),
             gateway: "10.43.0.1".to_string(),
+            mtu: None,
         }
     }
 
@@ -33074,6 +33425,7 @@ done
                         id: "nic-1::net-a".to_string(),
                         mac: "02:00:00:00:00:02".to_string(),
                         tap: "tap-a".to_string(),
+                        mtu: None,
                     },
                 },
                 &super::PersistedNetworkMetadataChange::Upsert(
@@ -33085,6 +33437,7 @@ done
                         ip_address: "10.44.0.20".to_string(),
                         cidr: "10.44.0.0/24".to_string(),
                         gateway: "10.44.0.1".to_string(),
+                        mtu: None,
                     },
                 ),
             )
@@ -33587,6 +33940,7 @@ done
                 tap_name: "tap-a".to_string(),
                 cidr: "10.44.0.0/24".to_string(),
                 gateway: "10.44.0.1".to_string(),
+                mtu: None,
             },
             VmNicConfig {
                 id: None,
@@ -33596,9 +33950,10 @@ done
                 tap_name: "tap-b".to_string(),
                 cidr: "10.45.0.0/23".to_string(),
                 gateway: String::new(),
+                mtu: None,
             },
         ];
-        let rendered = super::render_cloud_init_network_config(&nics);
+        let rendered = super::render_cloud_init_network_config(&nics).unwrap();
         assert!(rendered.contains("id0:"));
         assert!(rendered.contains("macaddress: \"02:00:00:00:00:01\""));
         assert!(rendered.contains("- 10.44.0.10/24"));
@@ -33611,9 +33966,653 @@ done
             "an empty gateway derives the first usable host for the guest network"
         );
 
-        let fallback = super::render_cloud_init_network_config(&[]);
+        let fallback = super::render_cloud_init_network_config(&[]).unwrap();
         assert!(fallback.contains("driver: virtio*"));
         assert!(fallback.contains("dhcp4: true"));
+    }
+
+    #[test]
+    fn cloud_init_network_config_emits_nondefault_mtu_and_rejects_invalid() {
+        let mut nic = VmNicConfig {
+            id: None,
+            network_id: "net-a".to_string(),
+            mac_address: "02:00:00:00:00:01".to_string(),
+            ip_address: "10.44.0.10".to_string(),
+            tap_name: "tap-a".to_string(),
+            cidr: "10.44.0.0/24".to_string(),
+            gateway: "10.44.0.1".to_string(),
+            mtu: None,
+        };
+
+        // Default/absent MTU must not perturb legacy network-config bytes.
+        assert!(!super::render_cloud_init_network_config(&[nic.clone()])
+            .unwrap()
+            .contains("mtu:"));
+        for default_mtu in [Some(0), Some(1500)] {
+            let mut default_nic = nic.clone();
+            default_nic.mtu = default_mtu;
+            let rendered = super::render_cloud_init_network_config(&[default_nic]).unwrap();
+            assert!(
+                !rendered.contains("mtu:"),
+                "default MTU {default_mtu:?} must be omitted: {rendered}"
+            );
+        }
+
+        nic.mtu = Some(1400);
+        let rendered = super::render_cloud_init_network_config(&[nic.clone()]).unwrap();
+        assert!(
+            rendered.contains(
+                "      macaddress: \"02:00:00:00:00:01\"\n    mtu: 1400\n    dhcp4: false\n"
+            ),
+            "{rendered}"
+        );
+
+        // The DHCP fallback renders one MAC-matched entry per NIC with its
+        // own MTU when no NIC has static IPAM data.
+        let mut dhcp_default = nic.clone();
+        dhcp_default.mac_address = "02:00:00:00:00:02".to_string();
+        dhcp_default.ip_address.clear();
+        dhcp_default.mtu = None;
+        let mut dhcp_mtu = nic.clone();
+        dhcp_mtu.mac_address = "02:00:00:00:00:03".to_string();
+        dhcp_mtu.ip_address.clear();
+        let fallback =
+            super::render_cloud_init_network_config(&[dhcp_default.clone(), dhcp_mtu]).unwrap();
+        assert!(fallback.contains("id0:"), "{fallback}");
+        assert!(
+            fallback.contains("macaddress: \"02:00:00:00:00:02\"\n    dhcp4: true\n"),
+            "{fallback}"
+        );
+        assert!(fallback.contains("id1:"), "{fallback}");
+        assert!(
+            fallback
+                .contains("macaddress: \"02:00:00:00:00:03\"\n    dhcp4: true\n    mtu: 1400\n"),
+            "{fallback}"
+        );
+
+        // Two different non-default per-NIC MTUs stay on their own NIC instead
+        // of collapsing to the first value in one global fallback entry.
+        let mut dhcp_a = dhcp_default.clone();
+        dhcp_a.mac_address = "02:00:00:00:00:04".to_string();
+        dhcp_a.mtu = Some(1380);
+        let mut dhcp_b = dhcp_default.clone();
+        dhcp_b.mac_address = "02:00:00:00:00:05".to_string();
+        dhcp_b.mtu = Some(1400);
+        let multi = super::render_cloud_init_network_config(&[dhcp_a, dhcp_b]).unwrap();
+        assert!(
+            multi.contains(
+                "id0:\n    match:\n      macaddress: \"02:00:00:00:00:04\"\n    dhcp4: true\n    mtu: 1380\n"
+            ),
+            "{multi}"
+        );
+        assert!(
+            multi.contains(
+                "id1:\n    match:\n      macaddress: \"02:00:00:00:00:05\"\n    dhcp4: true\n    mtu: 1400\n"
+            ),
+            "{multi}"
+        );
+        assert!(!multi.contains("driver: virtio*"), "{multi}");
+
+        // MAC-less DHCP NICs with conflicting MTUs fail closed instead of
+        // guessing which MTU applies to the shared virtio* match.
+        let mut no_mac_a = dhcp_default.clone();
+        no_mac_a.mac_address.clear();
+        no_mac_a.mtu = Some(1380);
+        let mut no_mac_b = dhcp_default.clone();
+        no_mac_b.mac_address.clear();
+        no_mac_b.mtu = Some(1400);
+        let err = super::render_cloud_init_network_config(&[no_mac_a.clone(), no_mac_b])
+            .expect_err("conflicting MAC-less DHCP MTUs must fail closed");
+        match err {
+            ChvError::InvalidArgument { field, .. } => assert_eq!(field, "network.mtu"),
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+
+        // A MAC-less fallback entry coexisting with MAC-addressed fallback
+        // entries carrying a different MTU is ambiguous (wildcard virtio*
+        // plus a MAC match) and must fail closed.
+        let mut mac_with_different_mtu = dhcp_default.clone();
+        mac_with_different_mtu.mac_address = "02:00:00:00:00:06".to_string();
+        mac_with_different_mtu.mtu = Some(1400);
+        let err =
+            super::render_cloud_init_network_config(&[no_mac_a.clone(), mac_with_different_mtu])
+                .expect_err("mixed MAC-less/MAC-addressed DHCP MTUs must fail closed");
+        match err {
+            ChvError::InvalidArgument { field, .. } => assert_eq!(field, "network.mtu"),
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+
+        // Same MTU across mixed fallback entries remains renderable.
+        let mut mac_with_same_mtu = dhcp_default;
+        mac_with_same_mtu.mac_address = "02:00:00:00:00:07".to_string();
+        mac_with_same_mtu.mtu = Some(1380);
+        let mixed_same =
+            super::render_cloud_init_network_config(&[no_mac_a, mac_with_same_mtu]).unwrap();
+        assert!(mixed_same.contains("driver: virtio*"), "{mixed_same}");
+        assert!(
+            mixed_same.contains("macaddress: \"02:00:00:00:00:07\""),
+            "{mixed_same}"
+        );
+
+        // Every NIC MTU is validated up front before any config is rendered.
+        for invalid_mtu in [Some(1), Some(1279), Some(9001)] {
+            let mut valid = nic.clone();
+            valid.mtu = None;
+            let mut invalid = nic.clone();
+            invalid.mtu = invalid_mtu;
+            let error = super::render_cloud_init_network_config(&[valid, invalid])
+                .expect_err("invalid MTU must fail closed");
+            match error {
+                ChvError::InvalidArgument { field, .. } => {
+                    assert_eq!(field, "network.mtu");
+                }
+                other => panic!("expected InvalidArgument, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn create_payload_and_artifacts_emit_nondefault_net_mtu_only() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_dir = dir.path().join("vms/vm-mtu-create");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let mut config = multiqueue_payload_config("vm-mtu-create", 1, &vm_dir);
+        config.nics[0].id = Some("nic-mq::net-mq".to_string());
+        let seed = vm_dir.join("seed.iso");
+
+        let payload = build_vm_create_payload(&config, Some(&seed), &vm_dir).unwrap();
+        assert!(payload["net"][0].get("mtu").is_none());
+        for default_mtu in [Some(0), Some(1500)] {
+            config.nics[0].mtu = default_mtu;
+            let payload = build_vm_create_payload(&config, Some(&seed), &vm_dir).unwrap();
+            assert!(
+                payload["net"][0].get("mtu").is_none(),
+                "default MTU {default_mtu:?} must be omitted: {payload}"
+            );
+        }
+
+        config.nics[0].mtu = Some(1400);
+        let payload = build_vm_create_payload(&config, Some(&seed), &vm_dir).unwrap();
+        assert_eq!(payload["net"][0]["mtu"], serde_json::json!(1400));
+        super::persist_create_vm_artifacts(&config, &vm_dir, Some(&seed)).unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        assert_eq!(persisted["net"][0]["mtu"], serde_json::json!(1400));
+        let sidecar: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sidecar["attachments"][0]["mtu"], serde_json::json!(1400));
+
+        // Explicit 1500 canonicalizes to omitted in both config and sidecar.
+        let default_dir = dir.path().join("vms/vm-mtu-default");
+        std::fs::create_dir_all(&default_dir).unwrap();
+        let mut default_config = multiqueue_payload_config("vm-mtu-default", 1, &default_dir);
+        default_config.nics[0].id = Some("nic-mq::net-mq".to_string());
+        default_config.nics[0].mtu = Some(1500);
+        super::persist_create_vm_artifacts(
+            &default_config,
+            &default_dir,
+            Some(&default_dir.join("seed.iso")),
+        )
+        .unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&default_dir)).unwrap())
+                .unwrap();
+        assert!(persisted["net"][0].get("mtu").is_none());
+        let sidecar: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(default_dir.join(super::VM_NETWORK_METADATA_FILE_NAME))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(sidecar["attachments"][0].get("mtu").is_none());
+
+        // Out-of-range MTU fails before writing any create artifact.
+        let invalid_dir = dir.path().join("vms/vm-mtu-invalid");
+        std::fs::create_dir_all(&invalid_dir).unwrap();
+        let mut invalid = multiqueue_payload_config("vm-mtu-invalid", 1, &invalid_dir);
+        invalid.nics[0].id = Some("nic-mq::net-mq".to_string());
+        invalid.nics[0].mtu = Some(1279);
+        let error = super::persist_create_vm_artifacts(
+            &invalid,
+            &invalid_dir,
+            Some(&invalid_dir.join("seed.iso")),
+        )
+        .expect_err("invalid create MTU must fail closed");
+        match error {
+            ChvError::InvalidArgument { field, .. } => assert_eq!(field, "network.mtu"),
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+        assert!(!vm_config_file(&invalid_dir).exists());
+        assert!(!invalid_dir
+            .join(super::VM_NETWORK_METADATA_FILE_NAME)
+            .exists());
+    }
+
+    #[tokio::test]
+    async fn hot_add_net_mtu_wire_body_persistence_and_replay_mismatch() {
+        use chv_hypervisor_api::{AddNetParams, AddedNetObservation};
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-mtu-net";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 64).await;
+        let params = AddNetParams {
+            tap_name: "tap-mtu".to_string(),
+            mac_address: "02:00:00:00:00:10".to_string(),
+            id: Some("nic-mtu::net-a".to_string()),
+            mtu: Some(1400),
+        };
+
+        adapter
+            .add_net(vm_id, &params, Some("op-mtu-net"))
+            .await
+            .expect("non-default MTU add-net must succeed");
+        let bodies = mock.request_bodies();
+        let put = bodies
+            .iter()
+            .find(|req| req.starts_with("PUT /api/v1/vm.add-net"))
+            .expect("add-net request");
+        let wire_body = put.split_once("\r\n\r\n").unwrap().1.trim();
+        let wire: serde_json::Value = serde_json::from_str(wire_body).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "tap": "tap-mtu",
+                "mac": "02:00:00:00:00:10",
+                "id": "nic-mtu::net-a",
+                "mtu": 1400,
+            }),
+            "exact non-default add-net wire body"
+        );
+
+        // Default MTU requests keep the exact legacy wire body.
+        let default_params = AddNetParams {
+            mtu: None,
+            ..params.clone()
+        };
+        let default_body: serde_json::Value = serde_json::from_str(&super::add_net_body(
+            &default_params,
+            None,
+            NET_DEFAULT_QUEUES,
+        ))
+        .unwrap();
+        assert!(default_body.get("mtu").is_none());
+
+        let replay = adapter
+            .add_net(vm_id, &params, Some("op-mtu-replay"))
+            .await
+            .expect("matching live MTU must replay idempotently");
+        assert_eq!(replay, "already-present");
+        assert_eq!(
+            adapter
+                .observe_added_net(vm_id, &params, Some("op-mtu-observe"))
+                .await
+                .unwrap(),
+            AddedNetObservation::Present
+        );
+        assert_eq!(
+            adapter
+                .observe_added_net(vm_id, &default_params, Some("op-mtu-observe-default"))
+                .await
+                .unwrap(),
+            AddedNetObservation::Uninspectable,
+            "live 1400 vs default request 1500 must not observe Present"
+        );
+
+        // Existing live NIC at default MTU vs requested 1400 refuses.
+        mock.set_vm_info_nets(vec![serde_json::json!({
+            "id": "nic-mtu::net-a",
+            "tap": "tap-mtu",
+            "mac": "02:00:00:00:00:10",
+        })]);
+        let error = adapter
+            .add_net(vm_id, &params, Some("op-mtu-live-default"))
+            .await
+            .expect_err("live default MTU must not replay as requested 1400");
+        match error {
+            ChvError::AttachNetLiveSpecUnresolved {
+                attachment_id,
+                reason,
+            } => {
+                assert_eq!(attachment_id, "nic-mtu::net-a");
+                assert!(reason.contains("live NIC MTU is 1500"), "{reason}");
+                assert!(
+                    reason.contains("requested effective network MTU is 1400"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected MTU mismatch refusal, got {other:?}"),
+        }
+        assert_eq!(
+            adapter
+                .observe_added_net(vm_id, &default_params, Some("op-mtu-observe-live-default"))
+                .await
+                .unwrap(),
+            AddedNetObservation::Present,
+            "live absent MTU matches the default request"
+        );
+
+        // Reverse mismatch: live 1500 vs requested 1400, including explicit 1500.
+        mock.set_vm_info_nets(vec![serde_json::json!({
+            "id": "nic-mtu::net-a",
+            "tap": "tap-mtu",
+            "mac": "02:00:00:00:00:10",
+            "mtu": 1500,
+        })]);
+        let error = adapter
+            .add_net(vm_id, &params, Some("op-mtu-live-explicit-default"))
+            .await
+            .expect_err("explicit live 1500 must not replay as requested 1400");
+        assert!(matches!(
+            error,
+            ChvError::AttachNetLiveSpecUnresolved { .. }
+        ));
+
+        // Malformed/zero/out-of-range live MTU is uninspectable, never absent
+        // or accepted, and never triggers another PUT add-net.
+        let put_count = mock.request_count("PUT /api/v1/vm.add-net");
+        for (label, live_mtu) in [
+            ("zero", serde_json::json!(0)),
+            ("below minimum", serde_json::json!(1279)),
+            ("above maximum", serde_json::json!(9001)),
+            ("string", serde_json::json!("1400")),
+            ("fractional", serde_json::json!(1400.5)),
+        ] {
+            mock.set_vm_info_nets(vec![serde_json::json!({
+                "id": "nic-mtu::net-a",
+                "tap": "tap-mtu",
+                "mac": "02:00:00:00:00:10",
+                "mtu": live_mtu,
+            })]);
+            let error = adapter
+                .add_net(vm_id, &params, Some("op-mtu-live-malformed"))
+                .await
+                .expect_err("malformed live MTU must fail closed");
+            match error {
+                ChvError::AttachNetLiveSpecUnresolved { reason, .. } => {
+                    assert!(reason.contains("malformed, ambiguous"), "{label}: {reason}");
+                }
+                other => panic!("{label}: expected live-spec refusal, got {other:?}"),
+            }
+            assert_eq!(
+                adapter
+                    .observe_added_net(vm_id, &params, Some("op-mtu-observe-malformed"))
+                    .await
+                    .unwrap(),
+                AddedNetObservation::Uninspectable,
+                "{label}"
+            );
+        }
+        assert_eq!(
+            mock.request_count("PUT /api/v1/vm.add-net"),
+            put_count,
+            "malformed/mismatched replays must not issue another add-net"
+        );
+
+        // Persisted next-boot payload carries the same non-default MTU.
+        super::persist_network_config_change(
+            &vm_dir,
+            &super::PersistedNetworkConfigChange::Upsert {
+                attachment_id: "nic-mtu".to_string(),
+                entry: super::NetworkPortEntry {
+                    id: "nic-mtu::net-a".to_string(),
+                    mac: "02:00:00:00:00:10".to_string(),
+                    tap: "tap-mtu".to_string(),
+                    mtu: Some(1400),
+                },
+            },
+        )
+        .unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        assert_eq!(
+            persisted["net"][0],
+            serde_json::json!({
+                "id": "nic-mtu::net-a",
+                "mac": "02:00:00:00:00:10",
+                "tap": "tap-mtu",
+                "mtu": 1400,
+            })
+        );
+
+        // Invalid requested MTU is rejected before any CH HTTP request.
+        let before = mock.requests().len();
+        let invalid_params = AddNetParams {
+            mtu: Some(1279),
+            ..params.clone()
+        };
+        let error = adapter
+            .add_net(vm_id, &invalid_params, Some("op-mtu-invalid"))
+            .await
+            .expect_err("invalid add-net MTU must fail closed");
+        match error {
+            ChvError::InvalidArgument { field, .. } => assert_eq!(field, "network.mtu"),
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+        let error = adapter
+            .observe_added_net(vm_id, &invalid_params, Some("op-mtu-invalid-observe"))
+            .await
+            .expect_err("invalid observe MTU must fail closed");
+        match error {
+            ChvError::InvalidArgument { field, .. } => assert_eq!(field, "network.mtu"),
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+        assert_eq!(
+            mock.requests().len(),
+            before,
+            "invalid MTU must not reach Cloud Hypervisor"
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn network_attachment_mtu_persists_in_sidecar_config_and_seed_rebuild() {
+        install_fake_genisoimage();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-net-mtu-persist";
+        let vm_dir = dir.path().join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+        std::fs::write(
+            &config_path,
+            serde_json::json!({"cpus": {"boot_vcpus": 1}, "net": []}).to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(vm_dir.join("seed")).unwrap();
+        std::fs::write(
+            vm_dir.join("seed").join("network-config"),
+            "version: 2\nethernets:\n  id0:\n    dhcp4: true\n",
+        )
+        .unwrap();
+
+        let metadata = |mtu: Option<u32>| super::PersistedNetworkAttachmentMetadata {
+            port_id: "nic-mtu::net-a".to_string(),
+            attachment_id: "nic-mtu".to_string(),
+            network_id: "net-a".to_string(),
+            mac_address: "02:00:00:00:00:02".to_string(),
+            ip_address: "10.44.0.20".to_string(),
+            cidr: "10.44.0.0/24".to_string(),
+            gateway: "10.44.0.1".to_string(),
+            mtu,
+        };
+        let entry = |mtu: Option<u32>| super::NetworkPortEntry {
+            id: "nic-mtu::net-a".to_string(),
+            mac: "02:00:00:00:00:02".to_string(),
+            tap: "tap-mtu".to_string(),
+            mtu,
+        };
+
+        super::persist_network_attachment_update(
+            &vm_dir,
+            vm_id,
+            &super::PersistedNetworkConfigChange::Upsert {
+                attachment_id: "nic-mtu".to_string(),
+                entry: entry(Some(1400)),
+            },
+            &super::PersistedNetworkMetadataChange::Upsert(metadata(Some(1400))),
+        )
+        .await
+        .expect("attach MTU persistence must succeed");
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(config["net"][0]["mtu"], serde_json::json!(1400));
+        let sidecar: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sidecar["attachments"][0]["mtu"], serde_json::json!(1400));
+        assert_eq!(
+            super::read_network_attachment_metadata(&vm_dir).unwrap()[0].mtu,
+            Some(1400)
+        );
+        let network_config =
+            std::fs::read_to_string(vm_dir.join("seed").join("network-config")).unwrap();
+        assert!(
+            network_config.contains("    mtu: 1400\n"),
+            "{network_config}"
+        );
+        assert!(std::fs::read_to_string(vm_dir.join("seed.iso"))
+            .unwrap()
+            .contains("mtu: 1400"));
+
+        // MTU-only change must rewrite config/sidecar and rebuild seed/ISO.
+        super::persist_network_attachment_update(
+            &vm_dir,
+            vm_id,
+            &super::PersistedNetworkConfigChange::Upsert {
+                attachment_id: "nic-mtu".to_string(),
+                entry: entry(Some(1450)),
+            },
+            &super::PersistedNetworkMetadataChange::Upsert(metadata(Some(1450))),
+        )
+        .await
+        .expect("MTU-only update must succeed");
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(config["net"][0]["mtu"], serde_json::json!(1450));
+        let sidecar: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sidecar["attachments"][0]["mtu"], serde_json::json!(1450));
+        let network_config =
+            std::fs::read_to_string(vm_dir.join("seed").join("network-config")).unwrap();
+        assert!(
+            network_config.contains("    mtu: 1450\n"),
+            "{network_config}"
+        );
+        assert!(!network_config.contains("mtu: 1400"), "{network_config}");
+        assert!(std::fs::read_to_string(vm_dir.join("seed.iso"))
+            .unwrap()
+            .contains("mtu: 1450"));
+
+        // Return to default removes MTU from config/sidecar/seed while keeping
+        // the seeded attachment.
+        super::persist_network_attachment_update(
+            &vm_dir,
+            vm_id,
+            &super::PersistedNetworkConfigChange::Upsert {
+                attachment_id: "nic-mtu".to_string(),
+                entry: entry(Some(1500)),
+            },
+            &super::PersistedNetworkMetadataChange::Upsert(metadata(Some(1500))),
+        )
+        .await
+        .expect("default MTU update must succeed");
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert!(config["net"][0].get("mtu").is_none());
+        let sidecar: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME)).unwrap(),
+        )
+        .unwrap();
+        assert!(sidecar["attachments"][0].get("mtu").is_none());
+        assert_eq!(
+            super::read_network_attachment_metadata(&vm_dir).unwrap()[0].mtu,
+            None
+        );
+        let network_config =
+            std::fs::read_to_string(vm_dir.join("seed").join("network-config")).unwrap();
+        assert!(network_config.contains("10.44.0.20/24"), "{network_config}");
+        assert!(!network_config.contains("mtu:"), "{network_config}");
+
+        // Old sidecar without an mtu field defaults to None; the persisted
+        // config net[].mtu is recovered as the fallback seed MTU.
+        let legacy_dir = dir.path().join("vms/vm-net-mtu-legacy");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(
+            vm_config_file(&legacy_dir),
+            serde_json::json!({
+                "cpus": {"boot_vcpus": 1},
+                "net": [{
+                    "id": "nic-mtu::net-a",
+                    "mac": "02:00:00:00:00:02",
+                    "tap": "tap-mtu",
+                    "mtu": 1400,
+                }],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            legacy_dir.join(super::VM_NETWORK_METADATA_FILE_NAME),
+            serde_json::json!({
+                "version": 1,
+                "attachments": [{
+                    "port_id": "nic-mtu::net-a",
+                    "attachment_id": "nic-mtu",
+                    "network_id": "net-a",
+                    "mac_address": "02:00:00:00:00:02",
+                    "ip_address": "10.44.0.20",
+                    "cidr": "10.44.0.0/24",
+                    "gateway": "10.44.0.1"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let legacy_metadata = super::read_network_attachment_metadata(&legacy_dir).unwrap();
+        assert_eq!(legacy_metadata[0].mtu, None);
+        let seed_nics = super::seed_nics_from_persisted(&legacy_dir, &legacy_metadata).unwrap();
+        assert_eq!(seed_nics[0].mtu, Some(1400));
+
+        // Invalid persisted config/sidecar MTUs fail closed.
+        std::fs::write(
+            vm_config_file(&legacy_dir),
+            serde_json::json!({
+                "cpus": {"boot_vcpus": 1},
+                "net": [{
+                    "id": "nic-mtu::net-a",
+                    "mac": "02:00:00:00:00:02",
+                    "tap": "tap-mtu",
+                    "mtu": 1279,
+                }],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(super::read_persisted_network_ports(&legacy_dir).is_err());
+        std::fs::write(
+            legacy_dir.join(super::VM_NETWORK_METADATA_FILE_NAME),
+            serde_json::json!({
+                "version": 1,
+                "attachments": [{
+                    "port_id": "nic-mtu::net-a",
+                    "attachment_id": "nic-mtu",
+                    "network_id": "net-a",
+                    "mac_address": "02:00:00:00:00:02",
+                    "ip_address": "10.44.0.20",
+                    "cidr": "10.44.0.0/24",
+                    "gateway": "10.44.0.1",
+                    "mtu": 9001
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(super::read_network_attachment_metadata(&legacy_dir).is_err());
     }
 
     #[test]
@@ -33721,6 +34720,7 @@ done
                     id: "nic-new::net-a".to_string(),
                     mac: "02:00:00:00:00:02".to_string(),
                     tap: "tap-a".to_string(),
+                    mtu: None,
                 },
             },
             &super::PersistedNetworkMetadataChange::Upsert(
@@ -33732,6 +34732,7 @@ done
                     ip_address: "10.44.0.20".to_string(),
                     cidr: "10.44.0.0/24".to_string(),
                     gateway: "10.44.0.1".to_string(),
+                    mtu: None,
                 },
             ),
         )
@@ -33775,6 +34776,7 @@ done
                     id: "nic-new::net-b".to_string(),
                     mac: "02:00:00:00:00:03".to_string(),
                     tap: "tap-b".to_string(),
+                    mtu: None,
                 },
             },
             &super::PersistedNetworkMetadataChange::Upsert(
@@ -33786,6 +34788,7 @@ done
                     ip_address: "10.45.0.30".to_string(),
                     cidr: "10.45.0.0/24".to_string(),
                     gateway: "10.45.0.1".to_string(),
+                    mtu: None,
                 },
             ),
         )
@@ -33898,6 +34901,7 @@ done
                     id: "nic-a::net-a".to_string(),
                     mac: "02:00:00:00:00:a1".to_string(),
                     tap: "tap-nic-a".to_string(),
+                    mtu: None,
                 },
             },
             &super::PersistedNetworkMetadataChange::Upsert(
@@ -33909,6 +34913,7 @@ done
                     ip_address: "10.70.0.11".to_string(),
                     cidr: "10.70.0.0/24".to_string(),
                     gateway: "10.70.0.1".to_string(),
+                    mtu: None,
                 },
             ),
         )
@@ -33954,6 +34959,7 @@ done
                     id: "nic-a::net-b".to_string(),
                     mac: "02:00:00:00:00:a2".to_string(),
                     tap: "tap-nic-a".to_string(),
+                    mtu: None,
                 },
             },
             &super::PersistedNetworkMetadataChange::Upsert(
@@ -33965,6 +34971,7 @@ done
                     ip_address: "10.71.0.12".to_string(),
                     cidr: "10.71.0.0/24".to_string(),
                     gateway: "10.71.0.1".to_string(),
+                    mtu: None,
                 },
             ),
         )
@@ -34036,6 +35043,7 @@ done
                 ip_address: "10.43.0.10".to_string(),
                 cidr: "10.43.0.0/24".to_string(),
                 gateway: "10.43.0.1".to_string(),
+                mtu: None,
             }],
         };
         let old_metadata_bytes = serde_json::to_vec(&old_metadata).unwrap();
@@ -34060,6 +35068,7 @@ done
                     id: "nic-new::net-new".to_string(),
                     mac: "02:00:00:00:00:02".to_string(),
                     tap: "tap-new".to_string(),
+                    mtu: None,
                 },
             },
             &super::PersistedNetworkMetadataChange::Upsert(
@@ -34071,6 +35080,7 @@ done
                     ip_address: "10.46.0.20".to_string(),
                     cidr: "10.46.0.0/24".to_string(),
                     gateway: "10.46.0.1".to_string(),
+                    mtu: None,
                 },
             ),
         )
@@ -34130,6 +35140,7 @@ done
                 ip_address: "10.43.0.10".to_string(),
                 cidr: "10.43.0.0/24".to_string(),
                 gateway: "10.43.0.1".to_string(),
+                mtu: None,
             }],
         };
         let old_metadata_bytes = serde_json::to_vec(&old_metadata).unwrap();
@@ -34164,6 +35175,7 @@ done
                     id: "nic-new::net-new".to_string(),
                     mac: "02:00:00:00:00:02".to_string(),
                     tap: "tap-new".to_string(),
+                    mtu: None,
                 },
             },
             &super::PersistedNetworkMetadataChange::Upsert(
@@ -34175,6 +35187,7 @@ done
                     ip_address: "10.46.0.20".to_string(),
                     cidr: "10.46.0.0/24".to_string(),
                     gateway: "10.46.0.1".to_string(),
+                    mtu: None,
                 },
             ),
         )
@@ -40959,6 +41972,7 @@ while True:
                 tap_name: "tap-mq".to_string(),
                 cidr: "10.0.0.0/24".to_string(),
                 gateway: "10.0.0.1".to_string(),
+                mtu: None,
             }],
             api_socket_path: vm_dir.join("vm.sock"),
             cloud_init_userdata: None,
@@ -41102,9 +42116,10 @@ while True:
             tap_name: "tap-mq".to_string(),
             mac_address: "02:00:00:00:00:10".to_string(),
             id: Some("nic-mq::net-a".to_string()),
+            mtu: None,
         };
         let default_net: serde_json::Value =
-            serde_json::from_str(&add_net_body(&net, NET_DEFAULT_QUEUES)).unwrap();
+            serde_json::from_str(&add_net_body(&net, None, NET_DEFAULT_QUEUES)).unwrap();
         assert_eq!(
             default_net,
             serde_json::json!({
@@ -41115,6 +42130,7 @@ while True:
         );
         let mq_net: serde_json::Value = serde_json::from_str(&add_net_body(
             &net,
+            None,
             DeviceQueueConfig {
                 num_queues: 8,
                 queue_size: 256,
@@ -41132,6 +42148,7 @@ while True:
         );
         let both_net: serde_json::Value = serde_json::from_str(&add_net_body(
             &net,
+            None,
             DeviceQueueConfig {
                 num_queues: 8,
                 queue_size: 512,
@@ -41396,6 +42413,7 @@ while True:
             tap_name: "tap-mq".to_string(),
             mac_address: "02:00:00:00:00:10".to_string(),
             id: Some("nic-mq::net-a".to_string()),
+            mtu: None,
         };
 
         adapter
@@ -41581,6 +42599,7 @@ while True:
             tap_name: "tap-mq".to_string(),
             mac_address: "02:00:00:00:00:10".to_string(),
             id: Some("nic-mq::net-a".to_string()),
+            mtu: None,
         };
         let error = adapter
             .add_net(vm_id, &net, Some("op-mq-net-mismatch"))
@@ -41682,6 +42701,7 @@ while True:
             tap_name: "tap-old".to_string(),
             mac_address: "02:00:00:00:00:01".to_string(),
             id: Some("nic-old::net-a".to_string()),
+            mtu: None,
         };
         assert_eq!(
             adapter
@@ -41723,6 +42743,7 @@ while True:
             tap_name: "tap-mq-bad".to_string(),
             mac_address: "02:00:00:00:00:10".to_string(),
             id: Some("nic-mq-bad::net-a".to_string()),
+            mtu: None,
         };
         let config = vm_config_file(&vm_dir);
 
@@ -41938,6 +42959,7 @@ while True:
                 tap_name: "tap-mq".to_string(),
                 cidr: "10.0.0.0/24".to_string(),
                 gateway: "10.0.0.1".to_string(),
+                mtu: None,
             }],
             api_socket_path: vm_dir.join("vm.sock"),
             cloud_init_userdata: None,
@@ -44380,6 +45402,7 @@ while True:
             tap_name: "tap-mq-observe".to_string(),
             mac_address: "02:00:00:00:00:40".to_string(),
             id: Some("nic-mq-observe::net-a".to_string()),
+            mtu: None,
         };
         let adapter = Arc::new(adapter);
         let held = adapter.vm_op_lock(vm_id).lock_owned().await;
