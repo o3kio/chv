@@ -592,16 +592,21 @@ is unchanged and owned by
    CHV/CH versions and host count ([qualification spec](cluster-qualification-spec.md)).
 6. Native TLS migration stream (ADR-056, issue #1246): nested-KVM qualification
    evidence under `docs/evidence/` with exact CHV commit and CH v53 hash shows
-   TCP migration succeeds with mTLS on both sides; packet capture at a point
-   where plaintext would be visible absent TLS (inside/decapsulated from the
-   operator tunnel or on the exclusive migration segment before encapsulation)
-   shows TLS records and **no plaintext guest memory**; missing/invalid/expired
-   material is refused before journaling/`migration_intent` with the VM
-   untouched; a mismatched CA fails the handshake with source `Running`/
-   resumable and attributable logs; rotation during an in-flight migration does
-   not break its pinned snapshot; `unix:` same-node migration remains
-   unchanged; D-CL7 isolation is still enforced with no toggle/downgrade. Keep
-   #1246 open without this evidence.
+   TCP `shared_storage_memory` migration succeeds with mTLS on both sides;
+   packet capture at a point where plaintext would be visible absent TLS
+   (inside/decapsulated from the operator tunnel or on the exclusive migration
+   segment before encapsulation) shows TLS records and **no plaintext guest
+   memory**; missing/invalid/expired material is refused before journaling/
+   `migration_intent` with the VM untouched; a mismatched CA fails the handshake
+   with source `Running`/resumable and attributable logs; rotation during an
+   in-flight migration does not break its pinned snapshot; `unix:` same-node
+   migration remains unchanged; D-CL7 isolation is still enforced with no
+   toggle/downgrade. The `local_precopy` (pause-first disk+memory) `tcp:` path
+   requires its own separate nested-KVM evidence with the same checks and
+   no-plaintext packet capture; shared-storage evidence does not substitute for
+   it, and until it is recorded `local_precopy` `tcp:` TLS remains explicitly
+   unqualified/blocked with no encrypted-migration claim covering that path.
+   Keep #1246 open without this evidence.
 
 ## 15. Open questions
 

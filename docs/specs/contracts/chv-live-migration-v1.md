@@ -286,6 +286,14 @@ decision and CH v53 assumptions requiring verification.
   cover only stord per-volume authorization tokens and MUST NOT bypass
   memory-stream TLS. The stord disk-migration channel (already mTLS) is
   unchanged.
+- Qualification evidence MUST cover the `shared_storage_memory` and
+  `local_precopy` `tcp:` paths separately (nested-KVM packet capture showing
+  TLS records and no plaintext guest memory, plus the preflight/refusal,
+  mismatched-CA handshake/source-running, rotation, and `unix:` checks).
+  Shared-storage evidence does not qualify the `local_precopy` path; until
+  separate evidence for `local_precopy` is recorded under `docs/evidence/`,
+  `local_precopy` `tcp:` TLS remains explicitly unqualified/blocked and no
+  encrypted-migration claim may cover it.
 
 ## 4. Data model and invariants
 
@@ -501,7 +509,7 @@ automatic source resume without observed proof.
    private keys are never reused, migration private keys never reach the CP,
    and `tls_dir` snapshots are confined `0700`/`0600` immutable per-migration
    copies with rotation-safe cleanup. Runtime handshake failures MUST be logged
-   attributeably (`migration_id`/`operation_id`, role, peer, stage and
+   attributably (`migration_id`/`operation_id`, role, peer, stage and
    classification where CH exposes it) without PEM/key material, must leave
    the source `Running`/resumable only with observed proof, and must never
    silently retry in plaintext or auto-resume on a TLS error string (compare
@@ -593,7 +601,10 @@ Cutover:
    preflight.
 6. Resolved (design-only) by ADR-056: `tcp:` memory streams use Cloud
    Hypervisor v53 native mTLS via `tls_dir` with a dedicated migration CA,
-   fail-closed preflight refusal codes, immobilized per-migration snapshots,
+   fail-closed preflight refusal codes, immutable per-migration snapshots,
    and mandatory D-CL7 isolation; `unix:` and stord are unchanged. L3b must
    verify the pinned CH v53 runtime assumptions listed in ADR-056 §12 before
    implementation/qualification; the current tree remains plaintext until then.
+   Qualification evidence must cover `shared_storage_memory` and
+   `local_precopy` `tcp:` paths separately; absence of `local_precopy`
+   evidence keeps that path explicitly unqualified/blocked.

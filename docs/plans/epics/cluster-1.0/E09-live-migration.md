@@ -162,7 +162,11 @@ otherwise ambiguous/no-source-resume; never a plaintext retry).
   journaling/`migration_intent`; mismatched CA fails the handshake with the
   source `Running`/resumable and attributable logs; rotation during an in-flight
   migration leaves its pinned snapshot intact; `unix:` unchanged; D-CL7 still
-  enforced. Evidence goes under `docs/evidence/`; keep #1246 open without it.
+  enforced. Cover `shared_storage_memory` and `local_precopy` `tcp:` paths
+  separately; shared-storage evidence does not qualify `local_precopy`, and
+  absent separate `local_precopy` evidence keeps that path explicitly
+  unqualified/blocked. Evidence goes under `docs/evidence/`; keep #1246 open
+  without it.
 
 ### 9.1 Lane split (E09-lab vs E09-qual)
 

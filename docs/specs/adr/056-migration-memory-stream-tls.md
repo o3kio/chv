@@ -54,11 +54,11 @@ the runtime assumptions listed in §12.
 
 - **Send (source):** the request body is
   `{"destination_url":"tcp:<host>:<port>","tls_dir":"<path>", ...tuning...}`.
-  The directory MUST contain exactly the required role files:
-  `ca-cert.pem`, `client-cert.pem`, `client-key.pem`.
+  The required role files are `ca-cert.pem`, `client-cert.pem`,
+  `client-key.pem`.
 - **Receive (destination):** the request body is
-  `{"receiver_url":"tcp:<host>:<port>","tls_dir":"<path>"}`. The directory MUST
-  contain `ca-cert.pem`, `server-cert.pem`, `server-key.pem`.
+  `{"receiver_url":"tcp:<host>:<port>","tls_dir":"<path>"}`. The required role
+  files are `ca-cert.pem`, `server-cert.pem`, `server-key.pem`.
 - The client verifies the destination certificate chain against
   `ca-cert.pem` **and** verifies the certificate SAN against the host in the
   TCP URL (`tcp_address_to_server_name`: IPv4/hostname or bracketed IPv6). It
@@ -68,17 +68,33 @@ the runtime assumptions listed in §12.
   certificate that chains to that CA. v53 does **not** pin the client's
   node id/CN at the TLS layer.
 - CH validates that `tls_dir` is a directory and that the role-required files
-  are regular, readable files. TLS applies only to `tcp:` URLs; CH rejects
-  `tls_dir` combined with `unix:`.
+  exist, are regular, and are readable; extra files in the directory are
+  ignored. TLS applies only to `tcp:` URLs; CH rejects `tls_dir` combined with
+  `unix:`. The stricter requirement to materialize **exactly** the
+  role-required files with no extra or unused-role files is a CHV snapshot rule
+  in §3, not a CH v53 `validate_tls_dir` rule.
 - All CH migration connections for one request (the transfer connection,
   additional `connections` connections, and fault/data connections as
   applicable) use the same `tls_dir` configuration. No connection may fall
   back to plaintext.
-- CH returns TLS failures as `MigratableError::Tls` (handshake stall/no progress
-  is classified as `HandshakeError`). The CHV adapter MUST add attributable
-  migration-side classification because CH's generic error surface does not
-  distinguish CA mismatch, name mismatch, expired cert, and peer rejection
-  (the same gap recorded as #402 for the stord migration listener).
+- CH's runtime TLS error shape in v53 is `MigratableError::Tls(TlsError)`
+  (handshake stall/no progress is `TlsError::HandshakeError`), but that inner
+  `Tls` error is carried as a source inside an `anyhow::Error` wrapped by
+  `MigratableError::MigrateSend` / `MigrateReceive`, then by API
+  `ApiError::VmSendMigration` / `VmReceiveMigration`. `tls_dir` configuration
+  validation errors occur earlier at the config/validation stage
+  (`VmSendMigrationData::validate` / `VmReceiveMigrationData::validate`,
+  producing `Vm*MigrationConfigError::ValidationError` wrapped by
+  `MigrateSend`/`MigrateReceive` with config-validation context and with no
+  inner `MigratableError::Tls`, and likewise surfaced through API
+  `ApiError::VmSendMigration` / `VmReceiveMigration`), not as a runtime
+  handshake `Tls` variant. The
+  CHV adapter MUST inspect the error source chain and validation/config stage
+  rather than matching only a top-level `MigratableError::Tls` variant, and
+  MUST add attributable migration-side classification because CH's generic API
+  error surface does not distinguish CA mismatch, name mismatch, expired cert,
+  and peer rejection (the same gap recorded as #402 for the stord migration
+  listener).
 
 ### 3. Why not reuse the node identity or the stord identity
 
@@ -546,6 +562,15 @@ CH v53 hash, topology, and exact pass/fail/gaps; keep #1246 open without it):
   absent TLS (inside/decapsulated from the operator tunnel or on the exclusive
   migration segment before encapsulation) shows TLS records and **no plaintext
   guest memory**.
+- TCP `local_precopy` (pause-first disk+memory) migration succeeds with TLS on
+  both sides through the same CH v53 `tls_dir` path, with the same guest memory
+  canary and packet-capture proof showing TLS records and **no plaintext guest
+  memory**, plus preflight refusal, mismatched-CA handshake failure with the
+  source running/resumable, and attributable logs on that path. This leg is
+  recorded separately; shared-storage evidence does not substitute for it. If
+  the `local_precopy` case is not recorded, `local_precopy` `tcp:` TLS remains
+  explicitly unqualified/blocked and no encrypted-migration claim may cover that
+  path.
 - Missing/invalid/expired material refusal before journaling/intent with VM
   untouched; mismatched-CA runtime handshake failure with source running/
   resumable and attributable logs; rotation during in-flight transfer; `unix:`
@@ -557,9 +582,10 @@ L3b MUST verify these against the pinned v53.0 binary/tests before claiming
 completion; if any is false, update this ADR/contract before implementation:
 
 1. `SendMigrationData`/`ReceiveMigrationData` JSON `tls_dir` is accepted by
-   the pinned binary with the exact role file names; `tls_dir` with `unix:` is
-   rejected; missing/non-regular/unreadable files are rejected; exact
-   validation error text/status.
+   the pinned binary with the role-required file names (extra files ignored);
+   `tls_dir` with `unix:` is rejected; missing/non-regular/unreadable files are
+   rejected; exact validation error text/status and config/validation-vs-TLS
+   error stage.
 2. Client hostname verification accepts the IPv4 literal destination host
    against the server leaf IP SAN (and rejects wrong/missing IP SAN); DNS SAN
    is not used for the IP destination.
@@ -568,9 +594,11 @@ completion; if any is false, update this ADR/contract before implementation:
    CH rustls; certificate chain/CA constraints and EKUs are enforced.
 4. On a mismatched CA or peer rejection, CH v53 source handshake fails before
    pause/config transfer and the source VMM returns to owned/Running/resumable
-   state; exact destination HTTP error/VMM liveness and stderr diagnostics;
-   whether #402-style generic error masking applies and what attributable
-   classification CHV can log without relying on unstable text.
+   state; exact destination HTTP error/VMM liveness and stderr diagnostics,
+   including the `MigrateSend`/`MigrateReceive` -> `anyhow` source chain and
+   config-validation vs runtime-TLS stage; whether #402-style generic error
+   masking applies and what attributable classification CHV can log without
+   relying on unstable text.
 5. All migration connections (main, `connections > 1`, fault/data connections)
    use TLS; no late handshake path bypasses `tls_dir`; `connections` tuning
    interacts safely with TLS handshakes.
