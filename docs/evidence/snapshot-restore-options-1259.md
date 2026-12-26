@@ -3,7 +3,10 @@
 **Date:** 2026-12-26
 **Verdict:** Functional qualification passed for the pinned Cloud Hypervisor v53.0
 `ProcessCloudHypervisorAdapter` snapshot/restore path on a 4 GiB guest in both
-debug and optimized release test binaries. A `memory-ranges` artifact of
+debug and optimized release test binaries. **Performance acceptance criterion
+NOT MET:** the release-build evidence does not show `OnDemand` restoring a
+large-memory VM measurably faster than `Copy`; issue #1259 remains open for that
+unproven acceptance item and no speedup is claimed. A `memory-ranges` artifact of
 4,294,967,296 bytes was snapshotted and accepted by the bounded restore
 inspection. Fresh `Copy` and `OnDemand` restores reached `Paused`, retained the
 expected durable OnDemand pin/staging state (OnDemand only), resumed to
