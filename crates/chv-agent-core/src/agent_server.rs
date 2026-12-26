@@ -48,7 +48,29 @@ fn legacy_create_failure_status(error: &ChvError) -> Status {
 
 /// E03: decode the access-mode L2 identity from a cached network fragment.
 /// Returns `None` when the fragment carries the historical tenant topology.
-fn network_l2_from_fragment(spec: &serde_json::Value) -> Option<NetworkL2Spec> {
+/// A present `mtu` is parsed strictly: non-integers, negatives, values above
+/// `u32::MAX` and out-of-range MTUs all fail closed instead of truncating or
+/// silently defaulting. Missing/0/1500 use the historical default semantics.
+fn network_l2_from_fragment(spec: &serde_json::Value) -> Result<Option<NetworkL2Spec>, ChvError> {
+    let mtu = match spec.get("mtu") {
+        None => None,
+        Some(value) => {
+            let raw = value.as_u64().ok_or_else(|| ChvError::InvalidArgument {
+                field: "network.mtu".to_string(),
+                reason: format!("network MTU must be a non-negative integer, got {value}"),
+            })?;
+            let mtu = u32::try_from(raw).map_err(|_| ChvError::InvalidArgument {
+                field: "network.mtu".to_string(),
+                reason: format!("network MTU {raw} exceeds u32::MAX"),
+            })?;
+            chv_hypervisor_api::normalize_net_mtu(Some(mtu)).map_err(|error| {
+                ChvError::InvalidArgument {
+                    field: "network.mtu".to_string(),
+                    reason: error.to_string(),
+                }
+            })?
+        }
+    };
     let l2 = NetworkL2Spec {
         vlan_id: spec
             .get("vlan_id")
@@ -62,7 +84,7 @@ fn network_l2_from_fragment(spec: &serde_json::Value) -> Option<NetworkL2Spec> {
             .get("l2_segment_id")
             .and_then(|v| v.as_str())
             .map(str::to_string),
-        mtu: spec.get("mtu").and_then(|v| v.as_u64()).map(|v| v as u32),
+        mtu,
         dhcp_mode: spec
             .get("dhcp_mode")
             .and_then(|v| v.as_str())
@@ -76,7 +98,7 @@ fn network_l2_from_fragment(spec: &serde_json::Value) -> Option<NetworkL2Spec> {
             .and_then(|v| v.as_str())
             .map(str::to_string),
     };
-    (l2 != NetworkL2Spec::default()).then_some(l2)
+    Ok((l2 != NetworkL2Spec::default()).then_some(l2))
 }
 
 /// Resolve the effective network MTU for a legacy hot-add when the cached
@@ -96,7 +118,11 @@ fn legacy_add_net_mtu_from_cache(
     let Ok(spec) = serde_json::from_slice::<serde_json::Value>(&fragment.spec_json) else {
         return Ok(None);
     };
-    let effective_mtu = network_l2_from_fragment(&spec)
+    let l2 = network_l2_from_fragment(&spec).map_err(|error| ChvError::InvalidArgument {
+        field: "network.mtu".to_string(),
+        reason: format!("network {network_id}: {error}"),
+    })?;
+    let effective_mtu = l2
         .map(|l2| l2.effective_mtu())
         .unwrap_or(chv_hypervisor_api::DEFAULT_NET_MTU);
     chv_hypervisor_api::normalize_net_mtu(Some(effective_mtu)).map_err(|error| {
@@ -2940,12 +2966,29 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
 
-        let (spec_json_for_nwd, observed_generation) = {
+        let (spec_for_nwd, observed_generation) = {
             let mut cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(meta, &cache, "network", &inner.network_id)
                 .map_err(|e| Status::failed_precondition(e.to_string()))?;
-            let mut spec_json_out = None;
+            let mut spec_out = None;
             if let Some(ref frag) = inner.fragment {
+                let spec = match serde_json::from_slice::<serde_json::Value>(&frag.spec_json) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warn!(
+                            network_id = %inner.network_id,
+                            error = %e,
+                            fragment = %String::from_utf8_lossy(&frag.spec_json),
+                            "failed to parse network spec_json, falling back to defaults (bridge=br0, cidr=10.0.0.0/24)"
+                        );
+                        serde_json::Value::default()
+                    }
+                };
+                // Validate the fragment MTU before recording/applying the
+                // fragment or touching nwd, so malformed values fail closed
+                // with no provider side effect.
+                let l2 = network_l2_from_fragment(&spec)
+                    .map_err(|error| Status::invalid_argument(error.to_string()))?;
                 cache.observe_generation("network", &inner.network_id, &frag.generation);
                 cache.store_fragment(
                     "network",
@@ -2961,25 +3004,13 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                     },
                 );
                 self.persist_cache(&cache).await;
-                spec_json_out = Some(frag.spec_json.clone());
+                spec_out = Some((spec, l2));
             }
-            (spec_json_out, cache.observed_generation.clone())
+            (spec_out, cache.observed_generation.clone())
             // lock dropped here
         };
 
-        if let Some(spec_json) = spec_json_for_nwd {
-            let spec = match serde_json::from_slice::<serde_json::Value>(&spec_json) {
-                Ok(v) => v,
-                Err(e) => {
-                    warn!(
-                        network_id = %inner.network_id,
-                        error = %e,
-                        fragment = %String::from_utf8_lossy(&spec_json),
-                        "failed to parse network spec_json, falling back to defaults (bridge=br0, cidr=10.0.0.0/24)"
-                    );
-                    serde_json::Value::default()
-                }
-            };
+        if let Some((spec, l2)) = spec_for_nwd {
             let bridge = spec
                 .get("bridge_name")
                 .and_then(|v| v.as_str())
@@ -2989,7 +3020,6 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                 .and_then(|v| v.as_str())
                 .unwrap_or("10.0.0.0/24");
             let gateway = spec.get("gateway").and_then(|v| v.as_str()).unwrap_or("");
-            let l2 = network_l2_from_fragment(&spec);
 
             let mut nwd = crate::daemon_clients::NwdClient::connect(&self.nwd_socket)
                 .await
@@ -9336,7 +9366,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .and_then(|v| v.as_str())
             .unwrap_or("10.0.0.0/24");
         let gateway = spec.get("gateway").and_then(|v| v.as_str()).unwrap_or("");
-        let l2 = network_l2_from_fragment(&spec);
+        let l2 = network_l2_from_fragment(&spec)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
         drop(cache);
 
         let mut nwd = crate::daemon_clients::NwdClient::connect(&self.nwd_socket)
@@ -9446,7 +9477,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .and_then(|v| v.as_str())
             .unwrap_or("10.0.0.0/24");
         let gateway = spec.get("gateway").and_then(|v| v.as_str()).unwrap_or("");
-        let l2 = network_l2_from_fragment(&spec);
+        let l2 = network_l2_from_fragment(&spec)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
         drop(cache);
 
         let mut nwd = crate::daemon_clients::NwdClient::connect(&self.nwd_socket)
@@ -11674,6 +11706,31 @@ mod tests {
             mock.add_net_calls.lock().unwrap().is_empty(),
             "invalid cached MTU must not reach the runtime"
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_add_net_refuses_truncated_or_non_integer_mtu_before_runtime() {
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        for (index, raw_mtu) in ["4294968696", "\"1400\""].into_iter().enumerate() {
+            let net_id = format!("net-mtu-malformed-{index}");
+            store_network_fragment(&server, &net_id, &format!(r#"{{"mtu":{raw_mtu}}}"#)).await;
+            let error = proto::lifecycle_service_server::LifecycleService::add_net(
+                &server,
+                Request::new(legacy_add_net_request(
+                    "vm-bad-mtu",
+                    &net_id,
+                    &format!("tap-bad-{index}"),
+                )),
+            )
+            .await
+            .expect_err("malformed cached MTU must fail closed");
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+            assert!(error.message().contains("network.mtu"), "{error}");
+            assert!(
+                mock.add_net_calls.lock().unwrap().is_empty(),
+                "malformed cached MTU must not reach the runtime"
+            );
+        }
     }
 
     /// #985: the declared `image_type` reaches `AddDiskParams`, so a
@@ -23249,6 +23306,16 @@ mod tests {
     }
 
     async fn apply_network_with_spec(spec_json: &str) -> (NetworkPolicyTracker, bool) {
+        let (tracker, resp) = apply_network_with_spec_result(spec_json).await;
+        (tracker, resp.is_ok())
+    }
+
+    async fn apply_network_with_spec_result(
+        spec_json: &str,
+    ) -> (
+        NetworkPolicyTracker,
+        Result<Response<proto::AckResponse>, Status>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let nwd_socket = dir.path().join("nwd.sock");
         let tracker = NetworkPolicyTracker::default();
@@ -23309,7 +23376,26 @@ mod tests {
             Request::new(req),
         )
         .await;
-        (tracker, resp.is_ok())
+        (tracker, resp)
+    }
+
+    fn assert_no_network_policy_side_effects(tracker: &NetworkPolicyTracker) {
+        assert!(
+            tracker.ensured_networks.lock().unwrap().is_empty(),
+            "malformed MTU must not call nwd ensure_network_topology"
+        );
+        assert!(
+            tracker.topology_mtus.lock().unwrap().is_empty(),
+            "malformed MTU must not reach topology MTU propagation"
+        );
+        assert!(
+            tracker.dhcp_mtus.lock().unwrap().is_empty(),
+            "malformed MTU must not call nwd ensure_dhcp_scope"
+        );
+        assert!(
+            tracker.firewall_calls.lock().unwrap().is_empty(),
+            "malformed MTU must not dispatch network policies"
+        );
     }
 
     #[tokio::test]
@@ -23412,6 +23498,59 @@ mod tests {
             [("net-1".to_string(), 0)],
             "unspecified fragment MTU must let nwd resolve the effective MTU"
         );
+    }
+
+    #[tokio::test]
+    async fn apply_network_desired_state_rejects_malformed_fragment_mtu_before_nwd() {
+        for raw_mtu in ["4294968696", "\"1400\""] {
+            let spec = format!(
+                r#"{{"cidr":"10.0.0.0/24","mtu":{raw_mtu},"dhcp_enabled":true,"dhcp_scope":{{"range_start":"10.0.0.50","range_end":"10.0.0.100","dns_servers":["1.1.1.1"]}}}}"#
+            );
+            let (tracker, result) = apply_network_with_spec_result(&spec).await;
+            let error = result.expect_err("malformed fragment MTU must fail closed");
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+            assert!(error.message().contains("network.mtu"), "{error}");
+            assert_no_network_policy_side_effects(&tracker);
+        }
+    }
+
+    #[tokio::test]
+    async fn start_and_restart_network_reject_malformed_fragment_mtu_before_nwd() {
+        for raw_mtu in ["4294968696", "\"1400\""] {
+            let spec = format!(
+                r#"{{"cidr":"10.0.0.0/24","mtu":{raw_mtu},"dhcp_enabled":true,"dhcp_scope":{{"range_start":"10.0.0.50","range_end":"10.0.0.100","dns_servers":["1.1.1.1"]}}}}"#
+            );
+            let (_dir, tracker, server) = policy_carrier_harness(false, None).await;
+            store_network_fragment(&server, "net-1", &spec).await;
+
+            let error = proto::lifecycle_service_server::LifecycleService::start_network(
+                &server,
+                Request::new(proto::StartNetworkRequest {
+                    meta: Some(test_meta("1")),
+                    node_id: "node-1".to_string(),
+                    network_id: "net-1".to_string(),
+                }),
+            )
+            .await
+            .expect_err("start_network must refuse a malformed fragment MTU");
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+            assert!(error.message().contains("network.mtu"), "{error}");
+            assert_no_network_policy_side_effects(&tracker);
+
+            let error = proto::lifecycle_service_server::LifecycleService::restart_network(
+                &server,
+                Request::new(proto::RestartNetworkRequest {
+                    meta: Some(test_meta("1")),
+                    node_id: "node-1".to_string(),
+                    network_id: "net-1".to_string(),
+                }),
+            )
+            .await
+            .expect_err("restart_network must refuse a malformed fragment MTU");
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+            assert!(error.message().contains("network.mtu"), "{error}");
+            assert_no_network_policy_side_effects(&tracker);
+        }
     }
 
     #[tokio::test]

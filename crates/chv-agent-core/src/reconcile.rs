@@ -885,9 +885,28 @@ impl Reconciler {
                     let l2 = network_l2.entry(net_id.clone()).or_default();
                     l2.l2_segment_id = value.as_str().map(str::to_string);
                 }
-                if let Some(value) = spec.as_ref().and_then(|v| v.get("mtu")).cloned() {
-                    let l2 = network_l2.entry(net_id.clone()).or_default();
-                    l2.mtu = value.as_u64().map(|v| v as u32);
+                if let Some(value) = spec.as_ref().and_then(|v| v.get("mtu")) {
+                    let raw = value.as_u64().ok_or_else(|| ChvError::InvalidArgument {
+                        field: "network.mtu".to_string(),
+                        reason: format!(
+                            "network {net_id}: MTU must be a non-negative integer, got {value}"
+                        ),
+                    })?;
+                    let mtu = u32::try_from(raw).map_err(|_| ChvError::InvalidArgument {
+                        field: "network.mtu".to_string(),
+                        reason: format!("network {net_id}: MTU {raw} exceeds u32::MAX"),
+                    })?;
+                    let mtu =
+                        chv_hypervisor_api::normalize_net_mtu(Some(mtu)).map_err(|error| {
+                            ChvError::InvalidArgument {
+                                field: "network.mtu".to_string(),
+                                reason: format!("network {net_id}: {error}"),
+                            }
+                        })?;
+                    if let Some(mtu) = mtu {
+                        let l2 = network_l2.entry(net_id.clone()).or_default();
+                        l2.mtu = Some(mtu);
+                    }
                 }
                 if let Some(value) = spec.as_ref().and_then(|v| v.get("dhcp_mode")).cloned() {
                     let l2 = network_l2.entry(net_id.clone()).or_default();
@@ -7622,7 +7641,9 @@ mod tests {
         }
     }
 
-    async fn reconcile_network_with_spec_json(spec_json: &str) -> NwdCallLog {
+    async fn reconcile_network_with_spec_json_result(
+        spec_json: &str,
+    ) -> (NwdCallLog, Result<(), ChvError>) {
         use crate::cache::DesiredStateFragment;
         let dir = tempfile::tempdir().unwrap();
         let stord_socket = dir.path().join("stord.sock");
@@ -7660,7 +7681,13 @@ mod tests {
             Arc::new(MigrationTaskRegistry::new()),
         )
         .await;
-        rec.reconcile_networks().await.unwrap();
+        let result = rec.reconcile_networks().await;
+        (calls, result)
+    }
+
+    async fn reconcile_network_with_spec_json(spec_json: &str) -> NwdCallLog {
+        let (calls, result) = reconcile_network_with_spec_json_result(spec_json).await;
+        result.unwrap();
         calls
     }
 
@@ -7693,6 +7720,25 @@ mod tests {
             [("net-1".to_string(), 0)],
             "unspecified fragment MTU must let nwd resolve the effective MTU"
         );
+    }
+
+    #[tokio::test]
+    async fn reconcile_networks_rejects_malformed_fragment_mtu_before_nwd() {
+        for raw_mtu in ["4294968696", "\"1400\""] {
+            let spec = format!(
+                r#"{{"cidr":"10.0.0.0/24","mtu":{raw_mtu},"dhcp_enabled":true,"dhcp_scope":{{"range_start":"10.0.0.50","range_end":"10.0.0.100","dns_servers":["1.1.1.1"]}}}}"#
+            );
+            let (calls, result) = reconcile_network_with_spec_json_result(&spec).await;
+            let error = result.expect_err("malformed fragment MTU must fail closed");
+            let ChvError::InvalidArgument { field, .. } = &error else {
+                panic!("expected InvalidArgument, got {error:?}");
+            };
+            assert_eq!(field, "network.mtu");
+            assert!(calls.ensured_networks.lock().unwrap().is_empty());
+            assert!(calls.topology_mtus.lock().unwrap().is_empty());
+            assert!(calls.dhcp_mtus.lock().unwrap().is_empty());
+            assert!(calls.firewall_calls.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
