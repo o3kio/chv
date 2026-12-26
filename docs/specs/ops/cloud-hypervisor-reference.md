@@ -392,3 +392,40 @@ The CHV agent uses direct HTTP requests; operators can use `ch-remote` for manua
    unsupported: it is intentionally not exposed via BFF, CLI, or UI, and the
    legacy `coredump_vm` agent handler fails closed (`unimplemented`) in
    core-managed mode.
+
+## CHV dual VM boot model (ADR-022 / boot contract v1)
+
+CHV maps two Cloud Hypervisor boot paths through the durable
+[`chv-vm-boot-contract-v1`](../contracts/chv-vm-boot-contract-v1.md) contract
+([ADR-022](../adr/022-dual-vm-boot-model.md)):
+
+- **Firmware boot** remains the default and maps only to Cloud Hypervisor
+  `payload.firmware` from a verified firmware artifact reference
+  (`application/vnd.chv.boot.firmware`). New v1 firmware VM rows persist the
+  firmware content identity (digest, size, media type, architecture), not the
+  configured host path. Firmware boot keeps its existing qualification status;
+  ADR-022 does not upgrade or downgrade it.
+- **Direct kernel boot** (`boot_mode = direct_kernel`) is Linux-only v1 and
+  maps to `payload.kernel`, optional `payload.initramfs`, and `payload.cmdline`
+  from one atomic verified boot-set manifest. It is **CODE-SUPPORTED,
+  UNQUALIFIED** until the real-KVM qualification gates in contract §22 pass.
+  Firmware remains the default. Direct-kernel failures (missing artifact,
+  digest/size mismatch, wrong architecture, missing set) fail closed with typed
+  preconditions before VMM mutation and never fall back to firmware.
+
+Boot artifacts are resolved from a node-local managed content-addressed store
+(default `/var/lib/chv/boot-artifacts`, derived from the agent runtime
+directory). The public API/CLI selects artifacts by durable image/boot-set
+identity only; it does not accept kernel, initramfs, or firmware host paths.
+
+**High-risk disclosure / non-claims:** boot artifact trust, digest verification,
+snapshot/restore, and migration destination resolution are high-risk paths.
+Verification here proves local content identity and fail-closed refusal, not
+supply-chain signatures. Direct-kernel v1 does not claim Windows support,
+Secure Boot, artifact signatures, automatic tracking of in-kernel updates
+installed inside a mutable guest root, arbitrary host-path operator escape
+hatches, or a boot-time SLO/default-mode change. Multi-node artifact
+distribution/remote fetch is not implemented in v1: a destination or restored
+node without the exact referenced local artifact refuses with a typed
+precondition. See [`docs/evidence/adr-022-direct-kernel-1253.md`](../../evidence/adr-022-direct-kernel-1253.md)
+for the qualification evidence and exact blockers.

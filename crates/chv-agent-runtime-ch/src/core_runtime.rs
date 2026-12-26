@@ -606,6 +606,15 @@ struct MigrationPostReceiverReadyGate {
 }
 
 /// The production Cloud Hypervisor effector runtime.
+/// Runtime-only resolved boot fields for a Core `VmDefinition`.
+struct ResolvedDefinitionBoot {
+    kernel_path: PathBuf,
+    firmware_path: Option<PathBuf>,
+    boot_mode: Option<cellhv_core_types::BootMode>,
+    initramfs_path: Option<PathBuf>,
+    cmdline: Option<String>,
+}
+
 pub struct CloudHypervisorCoreRuntime {
     adapter: Arc<dyn CloudHypervisorAdapter>,
     resources: Arc<dyn HostResourceController>,
@@ -675,6 +684,10 @@ pub struct CloudHypervisorCoreRuntime {
     /// Core-managed delete equality gate. Fail-closed by default; production
     /// wires the NodeCache-backed oracle.
     volume_generation: Arc<dyn VolumeGenerationOracle>,
+    /// ADR-022 node-local managed boot artifact store. Defaults under the
+    /// node's `/var/lib/chv/boot-artifacts` (derived from the runtime root);
+    /// tests and composition may override with `with_boot_artifact_store`.
+    boot_artifacts: crate::boot_artifacts::BootArtifactStore,
 }
 
 /// Liveness verdict for a restore-marker retry. `adapter.vm_info` gives the
@@ -707,10 +720,13 @@ impl CloudHypervisorCoreRuntime {
         resources: Arc<dyn HostResourceController>,
         runtime_dir: PathBuf,
     ) -> Self {
+        let boot_artifacts =
+            crate::boot_artifacts::boot_artifact_store_for_runtime_dir(&runtime_dir);
         Self {
             adapter,
             resources,
             runtime_dir,
+            boot_artifacts,
             network_usage: Arc::new(AlwaysInUse),
             side_effects: Mutex::new(HashMap::new()),
             observed_attachments: Arc::new(NoObservedAttachments),
@@ -780,6 +796,56 @@ impl CloudHypervisorCoreRuntime {
     pub fn with_lvm_volume_group(mut self, volume_group: impl Into<String>) -> Self {
         self.lvm_volume_group = volume_group.into();
         self
+    }
+
+    /// Override the node-local managed boot artifact root.
+    pub fn with_boot_artifact_store(
+        mut self,
+        store: crate::boot_artifacts::BootArtifactStore,
+    ) -> Self {
+        self.boot_artifacts = store;
+        self
+    }
+
+    /// Resolve a VmDefinition boot identity into runtime-only local paths.
+    ///
+    /// Legacy path-based definitions preserve their existing behavior; v1
+    /// direct-kernel definitions resolve kernel/optional initramfs from one
+    /// verified boot-set manifest and never fall back to firmware.
+    fn resolve_definition_boot(
+        &self,
+        definition: &cellhv_core_types::VmDefinition,
+    ) -> Result<ResolvedDefinitionBoot, ChvError> {
+        use cellhv_core_types::VmBootSpecV1;
+        match &definition.boot.v1 {
+            Some(VmBootSpecV1::Firmware { firmware }) => {
+                let path = self.boot_artifacts.resolve_firmware(firmware)?;
+                Ok(ResolvedDefinitionBoot {
+                    kernel_path: PathBuf::new(),
+                    firmware_path: Some(path),
+                    boot_mode: Some(cellhv_core_types::BootMode::Firmware),
+                    initramfs_path: None,
+                    cmdline: None,
+                })
+            }
+            Some(VmBootSpecV1::DirectKernel { boot_set, cmdline }) => {
+                let resolved = self.boot_artifacts.resolve_boot_set(boot_set)?;
+                Ok(ResolvedDefinitionBoot {
+                    kernel_path: resolved.kernel_path,
+                    firmware_path: None,
+                    boot_mode: Some(cellhv_core_types::BootMode::DirectKernel),
+                    initramfs_path: resolved.initramfs_path,
+                    cmdline: Some(cmdline.clone()),
+                })
+            }
+            None => Ok(ResolvedDefinitionBoot {
+                kernel_path: PathBuf::from(&definition.boot.kernel),
+                firmware_path: definition.boot.firmware.as_ref().map(PathBuf::from),
+                boot_mode: None,
+                initramfs_path: None,
+                cmdline: None,
+            }),
+        }
     }
 
     /// Wire the durable lease-fence oracle (D-CL1 rule 3, executor half).
@@ -946,6 +1012,7 @@ impl CloudHypervisorCoreRuntime {
             | ChvError::FeatureDisabled { .. } => RuntimeFailure::Unsupported,
             ChvError::Precondition { code, .. } => Self::migration_failure_for_code(&code)
                 .or_else(|| Self::inject_nmi_failure_for_code(&code))
+                .or_else(|| Self::boot_artifact_failure_for_code(&code))
                 .unwrap_or(RuntimeFailure::Conflict),
             ChvError::MigrationSourceResumed { .. } => RuntimeFailure::MigrationSourceResumed,
             ChvError::MigrationTimeoutCanceled { .. } => RuntimeFailure::MigrationTimeoutCanceled,
@@ -1023,6 +1090,17 @@ impl CloudHypervisorCoreRuntime {
             "MIGRATION_DEST_UNREACHABLE" => Some(RuntimeFailure::MigrationDestUnreachable),
             "MIGRATION_DID_NOT_CONVERGE" => Some(RuntimeFailure::MigrationDidNotConverge),
             "AMBIGUOUS" => Some(RuntimeFailure::Ambiguous),
+            _ => None,
+        }
+    }
+
+    /// Map ADR-022 boot artifact refusal codes to their typed Core codes.
+    fn boot_artifact_failure_for_code(code: &str) -> Option<RuntimeFailure> {
+        match code {
+            "BOOT_ARTIFACT_UNAVAILABLE" => Some(RuntimeFailure::BootArtifactUnavailable),
+            "BOOT_ARTIFACT_DIGEST_MISMATCH" => Some(RuntimeFailure::BootArtifactDigestMismatch),
+            "BOOT_ARTIFACT_SET_MISSING" => Some(RuntimeFailure::BootArtifactSetMissing),
+            "BOOT_ARCHITECTURE_MISMATCH" => Some(RuntimeFailure::BootArchitectureMismatch),
             _ => None,
         }
     }
@@ -1397,6 +1475,18 @@ impl CloudHypervisorCoreRuntime {
         // free of side effects. The check is unconditional: even a `Stopped`
         // create would open and attach storage on behalf of a fenced VM.
         self.consult_start_fence(vm_id, op_id).await?;
+        // Resolve and verify boot artifacts before any runtime-dir/volume/NIC/
+        // VMM side effect. A missing, corrupt, or wrong-architecture artifact
+        // fails closed; there is never a firmware fallback.
+        let ResolvedDefinitionBoot {
+            kernel_path: boot_kernel,
+            firmware_path: boot_firmware,
+            boot_mode,
+            initramfs_path: boot_initramfs,
+            cmdline: boot_cmdline,
+        } = self
+            .resolve_definition_boot(&definition)
+            .map_err(Self::map_err)?;
         let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
         ensure_vm_runtime_dir(&vm_dir)
             .await
@@ -1523,8 +1613,8 @@ impl CloudHypervisorCoreRuntime {
             vm_id: vm_id.to_string(),
             cpus: definition.compute.vcpus,
             memory_bytes: definition.compute.memory_bytes,
-            kernel_path: PathBuf::from(&definition.boot.kernel),
-            firmware_path: definition.boot.firmware.as_ref().map(PathBuf::from),
+            kernel_path: boot_kernel,
+            firmware_path: boot_firmware,
             disks,
             nics,
             api_socket_path: vm_api_socket(&vm_dir),
@@ -1532,6 +1622,9 @@ impl CloudHypervisorCoreRuntime {
             hypervisor_overrides: definition.hypervisor_tuning.as_ref().map(tuning_to_legacy),
             vsock,
             platform_identity: definition.platform.clone(),
+            boot_mode,
+            initramfs_path: boot_initramfs,
+            cmdline: boot_cmdline,
         };
 
         if let Err(e) = self.adapter.create_vm(&config, Some(op_id)).await {
@@ -7447,13 +7540,15 @@ impl CloudHypervisorCoreRuntime {
                 RuntimeFailure::MigrationDestConflict
             }
             ChvError::Precondition { code, .. } => {
-                Self::migration_failure_for_code(&code).unwrap_or_else(|| {
-                    warn!(
-                        code = %code,
-                        "unknown migration precondition code; refusing as MIGRATION_PRECONDITION_FAILED"
-                    );
-                    RuntimeFailure::MigrationPreconditionFailed
-                })
+                Self::migration_failure_for_code(&code)
+                    .or_else(|| Self::boot_artifact_failure_for_code(&code))
+                    .unwrap_or_else(|| {
+                        warn!(
+                            code = %code,
+                            "unknown migration precondition code; refusing as MIGRATION_PRECONDITION_FAILED"
+                        );
+                        RuntimeFailure::MigrationPreconditionFailed
+                    })
             }
             other => Self::map_err(other),
         }
@@ -7469,6 +7564,7 @@ impl CloudHypervisorCoreRuntime {
     fn migration_error_code(error: &ChvError) -> &'static str {
         match error {
             ChvError::Precondition { code, .. } => Self::migration_failure_for_code(code)
+                .or_else(|| Self::boot_artifact_failure_for_code(code))
                 .map_or("MIGRATION_PRECONDITION_FAILED", |failure| failure.code()),
             ChvError::MigrationSourceResumed { .. } => {
                 RuntimeFailure::MigrationSourceResumed.code()
@@ -10681,6 +10777,42 @@ impl CloudHypervisorCoreRuntime {
                 )
                 .await);
         }
+        // #1253 / ADR-022: resolve and verify the exact boot artifacts before
+        // any destination side effect (staging marker, runtime dir, volumes,
+        // NICs, VMM). A missing/corrupt/wrong-arch artifact is a typed
+        // precondition refusal and never falls back to a local default.
+        let ResolvedDefinitionBoot {
+            kernel_path: boot_kernel,
+            firmware_path: boot_firmware,
+            boot_mode,
+            initramfs_path: boot_initramfs,
+            cmdline: boot_cmdline,
+        } = match self.resolve_definition_boot(&definition) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                let (code, reason) = Self::migration_error_record(&error);
+                warn!(
+                    vm_id = vm_id.as_str(),
+                    operation_id = op_id,
+                    migration_id = migration_id.as_str(),
+                    code = %code,
+                    reason = %reason,
+                    "destination boot artifact preflight refused"
+                );
+                let mapped = Self::map_migration_pre_send_err(error);
+                return Err(self
+                    .refuse_migration_or_park(
+                        &authority,
+                        &migration_id,
+                        MigrationRole::Destination,
+                        &operation_id,
+                        &code,
+                        reason,
+                        mapped,
+                    )
+                    .await);
+            }
+        };
         // #1252a: derive the destination NIC tap multi_queue requirement from
         // the definition's boot vCPUs before any destination side effect. The
         // shared derivation fails closed on an invalid vCPU count.
@@ -11106,8 +11238,8 @@ impl CloudHypervisorCoreRuntime {
             vm_id: vm_id.as_str().to_string(),
             cpus: definition.compute.vcpus,
             memory_bytes: definition.compute.memory_bytes,
-            kernel_path: PathBuf::from(&definition.boot.kernel),
-            firmware_path: definition.boot.firmware.as_ref().map(PathBuf::from),
+            kernel_path: boot_kernel,
+            firmware_path: boot_firmware,
             disks,
             nics,
             api_socket_path: vm_api_socket(&vm_dir),
@@ -11115,6 +11247,9 @@ impl CloudHypervisorCoreRuntime {
             hypervisor_overrides: Some(overrides),
             vsock,
             platform_identity: definition.platform.clone(),
+            boot_mode,
+            initramfs_path: boot_initramfs,
+            cmdline: boot_cmdline,
         };
         if let Err(error) = self.adapter.create_vm(&config, Some(op_id)).await {
             let (code, reason) = Self::migration_error_record(&error);
@@ -12874,5 +13009,207 @@ mod tests {
             verify_vm_dir_within_base(&base.join("ghost"), &base),
             Err(RuntimeFailure::Internal)
         ));
+    }
+
+    fn boot_test_store(runtime_dir: &Path) -> crate::boot_artifacts::BootArtifactStore {
+        crate::boot_artifacts::boot_artifact_store_for_runtime_dir(runtime_dir)
+    }
+
+    fn register_boot_set(
+        store: &crate::boot_artifacts::BootArtifactStore,
+        arch: &str,
+        with_initramfs: bool,
+    ) -> cellhv_core_types::BootArtifactSetRef {
+        use cellhv_core_types::{BootArtifactMediaType, BootArtifactRef, BootArtifactSetManifest};
+        let kernel_bytes = b"runtime-test-kernel";
+        let kernel = BootArtifactRef {
+            digest: format!("sha256:{}", chv_common::sha256_hex_bytes(kernel_bytes)),
+            size_bytes: kernel_bytes.len() as u64,
+            media_type: BootArtifactMediaType::Kernel,
+            architecture: arch.to_string(),
+        };
+        store
+            .register_artifact_bytes(&kernel, kernel_bytes)
+            .expect("register kernel");
+        let initramfs = if with_initramfs {
+            let bytes = b"runtime-test-initramfs";
+            let artifact = BootArtifactRef {
+                digest: format!("sha256:{}", chv_common::sha256_hex_bytes(bytes)),
+                size_bytes: bytes.len() as u64,
+                media_type: BootArtifactMediaType::Initramfs,
+                architecture: arch.to_string(),
+            };
+            store
+                .register_artifact_bytes(&artifact, bytes)
+                .expect("register initramfs");
+            Some(artifact)
+        } else {
+            None
+        };
+        let manifest = BootArtifactSetManifest {
+            version: 1,
+            architecture: arch.to_string(),
+            kernel_release: "6.8.0-test".to_string(),
+            source_image_digest: format!("sha256:{}", "a".repeat(64)),
+            kernel,
+            initramfs,
+        };
+        store
+            .register_manifest(&manifest)
+            .expect("register manifest")
+    }
+
+    #[test]
+    fn resolve_definition_boot_v1_resolves_verified_artifacts_without_host_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let runtime_dir = tmp.path().join("agent");
+        let store = boot_test_store(&runtime_dir);
+        let arch = crate::boot_artifacts::current_boot_architecture();
+        let set_ref = register_boot_set(&store, arch, true);
+        let runtime = CloudHypervisorCoreRuntime::new(
+            Arc::new(crate::mock::MockCloudHypervisorAdapter::default()),
+            Arc::new(crate::mock::MockHostResourceController::new()),
+            runtime_dir.clone(),
+        )
+        .with_boot_artifact_store(store.clone());
+
+        let mut direct = migration_preflight_definition("vm-direct-boot");
+        direct.boot = BootSpec::direct_kernel(set_ref.clone(), "console=hvc0 root=/dev/vda1 rw")
+            .expect("direct boot");
+        let direct_boot = runtime
+            .resolve_definition_boot(&direct)
+            .expect("resolve direct");
+        assert_eq!(
+            direct_boot.boot_mode,
+            Some(cellhv_core_types::BootMode::DirectKernel)
+        );
+        assert!(direct_boot.kernel_path.is_file());
+        assert!(direct_boot.firmware_path.is_none());
+        assert!(direct_boot.initramfs_path.expect("initramfs").is_file());
+        assert_eq!(
+            direct_boot.cmdline.as_deref(),
+            Some("console=hvc0 root=/dev/vda1 rw")
+        );
+
+        // Firmware v1 resolves from the managed store, never a legacy path.
+        let firmware_bytes = b"runtime-test-firmware";
+        let firmware_ref = cellhv_core_types::BootArtifactRef {
+            digest: format!("sha256:{}", chv_common::sha256_hex_bytes(firmware_bytes)),
+            size_bytes: firmware_bytes.len() as u64,
+            media_type: cellhv_core_types::BootArtifactMediaType::Firmware,
+            architecture: arch.to_string(),
+        };
+        store
+            .register_artifact_bytes(&firmware_ref, firmware_bytes)
+            .expect("register firmware");
+        let mut firmware_def = migration_preflight_definition("vm-firmware-boot");
+        firmware_def.boot = BootSpec::firmware_v1(firmware_ref.clone()).expect("firmware boot");
+        let firmware_boot = runtime
+            .resolve_definition_boot(&firmware_def)
+            .expect("resolve firmware");
+        assert!(firmware_boot.kernel_path.as_os_str().is_empty());
+        assert!(firmware_boot
+            .firmware_path
+            .expect("firmware path")
+            .is_file());
+        assert_eq!(
+            firmware_boot.boot_mode,
+            Some(cellhv_core_types::BootMode::Firmware)
+        );
+        assert!(firmware_boot.initramfs_path.is_none());
+        assert!(firmware_boot.cmdline.is_none());
+    }
+
+    #[test]
+    fn resolve_definition_boot_v1_failures_are_typed_and_never_fallback() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let runtime_dir = tmp.path().join("agent");
+        let store = boot_test_store(&runtime_dir);
+        let arch = crate::boot_artifacts::current_boot_architecture();
+        let runtime = CloudHypervisorCoreRuntime::new(
+            Arc::new(crate::mock::MockCloudHypervisorAdapter::default()),
+            Arc::new(crate::mock::MockHostResourceController::new()),
+            runtime_dir.clone(),
+        )
+        .with_boot_artifact_store(store.clone());
+
+        // Missing boot set: typed BOOT_ARTIFACT_SET_MISSING, no fallback to
+        // the definition's legacy path-based boot fields.
+        let missing =
+            cellhv_core_types::BootArtifactSetRef::new(format!("sha256:{}", "9".repeat(64)))
+                .unwrap();
+        let mut def = migration_preflight_definition("vm-missing-set");
+        def.boot = BootSpec::direct_kernel(missing, "root=/dev/vda1").expect("direct boot");
+        assert!(matches!(
+            runtime.resolve_definition_boot(&def),
+            Err(ChvError::Precondition { ref code, .. }) if code == "BOOT_ARTIFACT_SET_MISSING"
+        ));
+
+        // Wrong architecture.
+        let wrong_arch = if arch == "x86_64" {
+            "aarch64"
+        } else {
+            "x86_64"
+        };
+        let wrong_ref = register_boot_set(&store, wrong_arch, false);
+        let mut wrong = migration_preflight_definition("vm-wrong-arch");
+        wrong.boot = BootSpec::direct_kernel(wrong_ref, "root=/dev/vda1").expect("direct boot");
+        assert!(matches!(
+            runtime.resolve_definition_boot(&wrong),
+            Err(ChvError::Precondition { ref code, .. }) if code == "BOOT_ARCHITECTURE_MISMATCH"
+        ));
+
+        // Corrupted kernel bytes fail digest mismatch.
+        let good_ref = register_boot_set(&store, arch, false);
+        let mut corrupt = migration_preflight_definition("vm-corrupt");
+        corrupt.boot = BootSpec::direct_kernel(good_ref, "root=/dev/vda1").expect("direct boot");
+        let kernel_path = runtime
+            .resolve_definition_boot(&corrupt)
+            .expect("baseline resolve")
+            .kernel_path;
+        std::fs::write(&kernel_path, b"tampered-kernel").unwrap();
+        assert!(matches!(
+            runtime.resolve_definition_boot(&corrupt),
+            Err(ChvError::Precondition { ref code, .. }) if code == "BOOT_ARTIFACT_DIGEST_MISMATCH"
+        ));
+
+        // Firmware absent from managed store fails closed with no default
+        // firmware substitution.
+        let missing_firmware = cellhv_core_types::BootArtifactRef {
+            digest: format!("sha256:{}", "8".repeat(64)),
+            size_bytes: 16,
+            media_type: cellhv_core_types::BootArtifactMediaType::Firmware,
+            architecture: arch.to_string(),
+        };
+        let mut fw = migration_preflight_definition("vm-missing-fw");
+        fw.boot = BootSpec::firmware_v1(missing_firmware).expect("firmware boot");
+        assert!(matches!(
+            runtime.resolve_definition_boot(&fw),
+            Err(ChvError::Precondition { ref code, .. }) if code == "BOOT_ARTIFACT_UNAVAILABLE"
+        ));
+
+        // Destination pre-send mapping preserves the typed boot refusal code.
+        for (code, expected) in [
+            ("BOOT_ARTIFACT_UNAVAILABLE", "BOOT_ARTIFACT_UNAVAILABLE"),
+            (
+                "BOOT_ARTIFACT_DIGEST_MISMATCH",
+                "BOOT_ARTIFACT_DIGEST_MISMATCH",
+            ),
+            ("BOOT_ARTIFACT_SET_MISSING", "BOOT_ARTIFACT_SET_MISSING"),
+            ("BOOT_ARCHITECTURE_MISMATCH", "BOOT_ARCHITECTURE_MISMATCH"),
+        ] {
+            let error = ChvError::Precondition {
+                code: code.to_string(),
+                reason: "destination boot refusal".to_string(),
+            };
+            assert_eq!(
+                CloudHypervisorCoreRuntime::migration_error_code(&error),
+                expected
+            );
+            assert_eq!(
+                CloudHypervisorCoreRuntime::map_migration_pre_send_err(error).code(),
+                expected
+            );
+        }
     }
 }

@@ -75,6 +75,73 @@ impl Drop for VmOpGuard {
     }
 }
 
+/// Derive the bounded ADR-022 boot-mode label from a resolved VmConfig.
+/// Legacy configs keep their historical semantic interpretation so the label
+/// remains bounded to `firmware` / `direct_kernel`.
+fn boot_mode_label_from_config(config: &VmConfig) -> chv_observability::VmBootModeLabel {
+    use chv_observability::VmBootModeLabel;
+    match config.boot_mode {
+        Some(chv_common::BootMode::Firmware) => VmBootModeLabel::Firmware,
+        Some(chv_common::BootMode::DirectKernel) => VmBootModeLabel::DirectKernel,
+        None if config.firmware_path.is_some() => VmBootModeLabel::Firmware,
+        None => VmBootModeLabel::DirectKernel,
+    }
+}
+
+/// Derive the bounded boot-mode label from a persisted `vm-config.json`
+/// payload directory. Unknown/unreadable payloads fall back to `firmware`
+/// (the historical default) rather than inventing an unbounded label.
+fn boot_mode_label_from_vm_dir(vm_dir: &Path) -> chv_observability::VmBootModeLabel {
+    use chv_observability::VmBootModeLabel;
+    let Ok(body) = std::fs::read_to_string(vm_config_file(vm_dir)) else {
+        return VmBootModeLabel::Firmware;
+    };
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return VmBootModeLabel::Firmware;
+    };
+    if payload
+        .get("firmware")
+        .is_some_and(|value| !value.is_null())
+    {
+        VmBootModeLabel::Firmware
+    } else if payload.get("kernel").is_some_and(|value| !value.is_null()) {
+        VmBootModeLabel::DirectKernel
+    } else {
+        VmBootModeLabel::Firmware
+    }
+}
+
+/// RAII guard that records bounded ADR-022 boot operation metrics.
+struct VmBootOpGuard {
+    boot_mode: chv_observability::VmBootModeLabel,
+    start: std::time::Instant,
+    succeeded: bool,
+}
+
+impl VmBootOpGuard {
+    fn new(boot_mode: chv_observability::VmBootModeLabel) -> Self {
+        Self {
+            boot_mode,
+            start: std::time::Instant::now(),
+            succeeded: false,
+        }
+    }
+
+    fn mark_succeeded(&mut self) {
+        self.succeeded = true;
+    }
+
+    fn record_stage(&self, stage: chv_observability::VmBootStage) {
+        chv_observability::record_vm_boot_stage(self.boot_mode, stage, self.start.elapsed());
+    }
+}
+
+impl Drop for VmBootOpGuard {
+    fn drop(&mut self) {
+        chv_observability::record_vm_boot_operation(self.boot_mode, self.succeeded);
+    }
+}
+
 use crate::adapter::{
     AddDiskParams, AddNetParams, BootObservation, CloudHypervisorAdapter, ComputeUpdateOutcome,
     LiveVmNetworkAttachMutation, LiveVmNetworkAttachMutationError, StoppedVmNetworkMutation,
@@ -3424,6 +3491,7 @@ impl ProcessCloudHypervisorAdapter {
     /// recorded before the first poll, so a caller cancelled by a control-plane
     /// deadline still leaves the already-running retry path evidence to
     /// re-probe instead of returning idempotent success.
+    #[cfg(test)]
     async fn await_fresh_boot_liveness(
         &self,
         vm_id: &str,
@@ -3431,6 +3499,30 @@ impl ProcessCloudHypervisorAdapter {
         watermark: u64,
         console_log: &Path,
     ) -> Result<(), ChvError> {
+        self.await_fresh_boot_liveness_timed(
+            vm_id,
+            vmm_pid,
+            watermark,
+            console_log,
+            std::time::Instant::now(),
+        )
+        .await
+    }
+
+    /// Timed variant used by lifecycle paths so the measured stage starts
+    /// before the `vm.boot`/`vm.reboot` request, not after it.
+    async fn await_fresh_boot_liveness_timed(
+        &self,
+        vm_id: &str,
+        vmm_pid: Option<u32>,
+        watermark: u64,
+        console_log: &Path,
+        boot_started: std::time::Instant,
+    ) -> Result<(), ChvError> {
+        let boot_mode = console_log
+            .parent()
+            .map(boot_mode_label_from_vm_dir)
+            .unwrap_or(chv_observability::VmBootModeLabel::Firmware);
         let deadline = std::time::Instant::now()
             .checked_add(self.boot_liveness_timeout)
             .ok_or_else(|| ChvError::InvalidArgument {
@@ -3450,9 +3542,19 @@ impl ProcessCloudHypervisorAdapter {
                 .await
             {
                 self.clear_boot_liveness_pending(vm_id);
+                chv_observability::record_vm_boot_stage(
+                    boot_mode,
+                    chv_observability::VmBootStage::BootStartToKernelBanner,
+                    boot_started.elapsed(),
+                );
                 return Ok(());
             }
             if std::time::Instant::now() >= deadline {
+                chv_observability::record_vm_boot_stage(
+                    boot_mode,
+                    chv_observability::VmBootStage::BootStartToKernelBanner,
+                    boot_started.elapsed(),
+                );
                 warn!(
                     vm_id = %vm_id,
                     watermark,
@@ -4940,7 +5042,68 @@ impl ProcessCloudHypervisorAdapter {
                 ),
             });
         }
-        if let Some(ref fw) = config.firmware_path {
+        if matches!(
+            config.boot_mode,
+            Some(cellhv_core_types::BootMode::DirectKernel)
+        ) {
+            if config.firmware_path.is_some() {
+                return Err(ChvError::InvalidArgument {
+                    field: "firmware_path".to_string(),
+                    reason: "direct_kernel boot must not carry a firmware path".to_string(),
+                });
+            }
+            let cmdline = config
+                .cmdline
+                .as_deref()
+                .ok_or_else(|| ChvError::InvalidArgument {
+                    field: "cmdline".to_string(),
+                    reason: "direct_kernel boot requires cmdline".to_string(),
+                })?;
+            cellhv_core_types::validate_boot_cmdline("cmdline", cmdline)?;
+            if !config.kernel_path.exists() {
+                return Err(ChvError::InvalidArgument {
+                    field: "kernel_path".to_string(),
+                    reason: format!("kernel not found: {}", config.kernel_path.display()),
+                });
+            }
+            if let Some(ref initramfs) = config.initramfs_path {
+                if !initramfs.exists() {
+                    return Err(ChvError::InvalidArgument {
+                        field: "initramfs_path".to_string(),
+                        reason: format!("initramfs not found: {}", initramfs.display()),
+                    });
+                }
+            }
+        } else if matches!(
+            config.boot_mode,
+            Some(cellhv_core_types::BootMode::Firmware)
+        ) {
+            if config.cmdline.is_some() || config.initramfs_path.is_some() {
+                return Err(ChvError::InvalidArgument {
+                    field: "boot_mode".to_string(),
+                    reason: "firmware boot forbids cmdline and initramfs".to_string(),
+                });
+            }
+            if !config.kernel_path.as_os_str().is_empty() {
+                return Err(ChvError::InvalidArgument {
+                    field: "kernel_path".to_string(),
+                    reason: "firmware boot must not carry a kernel path".to_string(),
+                });
+            }
+            let fw = config
+                .firmware_path
+                .as_ref()
+                .ok_or_else(|| ChvError::InvalidArgument {
+                    field: "firmware_path".to_string(),
+                    reason: "firmware boot requires a resolved firmware path".to_string(),
+                })?;
+            if !fw.exists() {
+                return Err(ChvError::InvalidArgument {
+                    field: "firmware_path".to_string(),
+                    reason: format!("firmware not found: {}", fw.display()),
+                });
+            }
+        } else if let Some(ref fw) = config.firmware_path {
             if !fw.exists() {
                 return Err(ChvError::InvalidArgument {
                     field: "firmware_path".to_string(),
@@ -5565,16 +5728,66 @@ fn build_vm_create_payload(
     }
 
     let mut payload = serde_json::Map::new();
-    if let Some(ref fw) = config.firmware_path {
-        payload.insert(
-            "firmware".into(),
-            serde_json::Value::from(fw.to_string_lossy().to_string()),
-        );
-    } else {
-        payload.insert(
-            "kernel".into(),
-            serde_json::Value::from(config.kernel_path.to_string_lossy().to_string()),
-        );
+    match config.boot_mode {
+        Some(cellhv_core_types::BootMode::DirectKernel) => {
+            if config.firmware_path.is_some() {
+                return Err(ChvError::InvalidArgument {
+                    field: "firmware_path".to_string(),
+                    reason: "direct_kernel boot must not carry a firmware path".to_string(),
+                });
+            }
+            let cmdline = config
+                .cmdline
+                .as_deref()
+                .ok_or_else(|| ChvError::InvalidArgument {
+                    field: "cmdline".to_string(),
+                    reason: "direct_kernel boot requires cmdline".to_string(),
+                })?;
+            cellhv_core_types::validate_boot_cmdline("cmdline", cmdline)?;
+            payload.insert(
+                "kernel".into(),
+                serde_json::Value::from(config.kernel_path.to_string_lossy().to_string()),
+            );
+            if let Some(ref initramfs) = config.initramfs_path {
+                payload.insert(
+                    "initramfs".into(),
+                    serde_json::Value::from(initramfs.to_string_lossy().to_string()),
+                );
+            }
+            payload.insert("cmdline".into(), serde_json::Value::from(cmdline));
+        }
+        Some(cellhv_core_types::BootMode::Firmware) => {
+            if config.cmdline.is_some() || config.initramfs_path.is_some() {
+                return Err(ChvError::InvalidArgument {
+                    field: "boot_mode".to_string(),
+                    reason: "firmware boot forbids cmdline and initramfs".to_string(),
+                });
+            }
+            let fw = config
+                .firmware_path
+                .as_ref()
+                .ok_or_else(|| ChvError::InvalidArgument {
+                    field: "firmware_path".to_string(),
+                    reason: "firmware boot requires a resolved firmware path".to_string(),
+                })?;
+            payload.insert(
+                "firmware".into(),
+                serde_json::Value::from(fw.to_string_lossy().to_string()),
+            );
+        }
+        None => {
+            if let Some(ref fw) = config.firmware_path {
+                payload.insert(
+                    "firmware".into(),
+                    serde_json::Value::from(fw.to_string_lossy().to_string()),
+                );
+            } else {
+                payload.insert(
+                    "kernel".into(),
+                    serde_json::Value::from(config.kernel_path.to_string_lossy().to_string()),
+                );
+            }
+        }
     }
 
     let hv = config.hypervisor_overrides.as_ref();
@@ -12190,6 +12403,7 @@ impl ProcessCloudHypervisorAdapter {
             current_generation,
         );
 
+        let boot_started = std::time::Instant::now();
         let (boot_status, boot_body) =
             Self::ch_api_request_with_body(&api_socket, "PUT", "/api/v1/vm.boot", None).await?;
         if boot_status != 200 && boot_status != 204 {
@@ -12208,11 +12422,12 @@ impl ProcessCloudHypervisorAdapter {
         // pending state and require a kernel banner at/after the watermark.
         self.clear_boot_liveness_pending(vm_id);
         let observation = if capture_enabled {
-            self.await_fresh_boot_liveness(
+            self.await_fresh_boot_liveness_timed(
                 vm_id,
                 vmm_pid,
                 boot_watermark,
                 &vm_console_log(&vm_dir),
+                boot_started,
             )
             .await?;
             BootObservation::Observed
@@ -12323,6 +12538,7 @@ impl ProcessCloudHypervisorAdapter {
         // producer was already retired. The failure path below re-establishes
         // capture forward on a fresh generation; it never restores the old
         // runtime handle.
+        let boot_started = std::time::Instant::now();
         let reboot_result = async {
             let (status, boot_body) =
                 Self::ch_api_request_with_body(&api_socket, "PUT", "/api/v1/vm.reboot", None)
@@ -12455,8 +12671,14 @@ impl ProcessCloudHypervisorAdapter {
             let vm_dir = vm_dir
                 .as_deref()
                 .ok_or_else(|| self.missing_console_generation_error(vm_id))?;
-            self.await_fresh_boot_liveness(vm_id, vmm_pid, boot_watermark, &vm_console_log(vm_dir))
-                .await?;
+            self.await_fresh_boot_liveness_timed(
+                vm_id,
+                vmm_pid,
+                boot_watermark,
+                &vm_console_log(vm_dir),
+                boot_started,
+            )
+            .await?;
             BootObservation::Observed
         } else {
             self.warn_unobservable_liveness_once(vm_id);
@@ -14098,6 +14320,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         operation_id: Option<&str>,
     ) -> Result<String, ChvError> {
         let mut __guard = VmOpGuard::new("create");
+        let mut __boot_guard = VmBootOpGuard::new(boot_mode_label_from_config(config));
         // Serialize with the other lifecycle ops for this VM (see
         // `lifecycle_locks`): a concurrent stop/delete/start while this
         // create runs must not interleave process spawns and socket
@@ -14355,6 +14578,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 ),
             });
         }
+        __boot_guard.record_stage(chv_observability::VmBootStage::CreateToVmmCreated);
 
         // Acquire the guest serial-console I/O endpoint — guest output is
         // read from it and user keystrokes are written to it. Socket mode
@@ -14481,6 +14705,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         self.ensure_vsock_relay(&config.vm_id, Some(vm_runtime_dir))
             .await;
 
+        __boot_guard.mark_succeeded();
         __guard.succeeded = true;
         Ok(config.vm_id.clone())
     }
@@ -14500,9 +14725,14 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // is re-restored from the confined snapshot (never `/vm.create`), and
         // a malformed/inconsistent marker fails closed.
         if let Some((vm_dir, marker)) = self.read_restore_marker_for_vm(vm_id)? {
-            return self
+            let mut __boot_guard = VmBootOpGuard::new(boot_mode_label_from_vm_dir(&vm_dir));
+            let result = self
                 .start_vm_from_restore_marker(vm_id, &vm_dir, &marker, operation_id, &mut __guard)
                 .await;
+            if result.is_ok() {
+                __boot_guard.mark_succeeded();
+            }
+            return result;
         }
 
         // Clean guest poweroff normally leaves the VMM alive under
@@ -14522,6 +14752,13 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         if !self.vms.read().await.contains_key(vm_id) {
             self.readopt_stopped_vm(vm_id, operation_id).await?;
         }
+        let boot_mode_label = {
+            let vms = self.vms.read().await;
+            vms.get(vm_id)
+                .and_then(|proc| proc.api_socket.parent().map(boot_mode_label_from_vm_dir))
+                .unwrap_or(chv_observability::VmBootModeLabel::Firmware)
+        };
+        let mut __boot_guard = VmBootOpGuard::new(boot_mode_label);
         let liveness = {
             let mut vms = self.vms.write().await;
             let Some(proc) = vms.get_mut(vm_id) else {
@@ -14537,6 +14774,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             Liveness::Exited => {
                 info!(vm_id = %vm_id, op = operation_id.unwrap_or("-"), "vmm process exited, re-spawning");
                 let observation = self.respawn_vmm(vm_id, operation_id).await?;
+                __boot_guard.mark_succeeded();
                 __guard.succeeded = true;
                 return Ok(observation);
             }
@@ -14661,6 +14899,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 // Idempotent success: VM is already in the desired state.
                 // The guard's succeeded flag must be set on every Ok return
                 // so RED metrics classify this as ok, not err.
+                __boot_guard.mark_succeeded();
                 __guard.succeeded = true;
                 return Ok(observation);
             }
@@ -14738,6 +14977,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         let boot_generation =
             self.require_capture_generation(vm_id, capture_enabled, boot_generation)?;
 
+        let boot_started = std::time::Instant::now();
         let (boot_status, boot_body) =
             Self::ch_api_request_with_body(&api_socket, "PUT", "/api/v1/vm.boot", None).await?;
         if boot_status != 200 && boot_status != 204 {
@@ -14792,8 +15032,14 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         let observation = if capture_enabled {
             let (vmm_pid, watermark, console_log) =
                 boot_generation.ok_or_else(|| self.missing_console_generation_error(vm_id))?;
-            self.await_fresh_boot_liveness(vm_id, vmm_pid, watermark, &console_log)
-                .await?;
+            self.await_fresh_boot_liveness_timed(
+                vm_id,
+                vmm_pid,
+                watermark,
+                &console_log,
+                boot_started,
+            )
+            .await?;
             BootObservation::Observed
         } else {
             self.warn_unobservable_liveness_once(vm_id);
@@ -14806,6 +15052,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // idempotent path below).
         self.ensure_vsock_relay(vm_id, api_socket.parent()).await;
 
+        __boot_guard.mark_succeeded();
         __guard.succeeded = true;
         Ok(observation)
     }
@@ -19219,6 +19466,10 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         let rebuilt = build_vm_create_payload(&resumed, None, &vm_dir).unwrap();
         assert_eq!(rebuilt["disks"][0]["image_type"], "Qcow2");
@@ -19347,6 +19598,10 @@ done
                 hypervisor_overrides: None,
                 vsock: None,
                 platform_identity: None,
+
+                boot_mode: None,
+                initramfs_path: None,
+                cmdline: None,
             },
             None,
             &vm_dir,
@@ -19486,6 +19741,10 @@ done
                 hypervisor_overrides: None,
                 vsock: None,
                 platform_identity: None,
+
+                boot_mode: None,
+                initramfs_path: None,
+                cmdline: None,
             },
             None,
             &vm_dir,
@@ -31469,6 +31728,10 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         let err = adapter.ensure_no_live_vmm(&cfg).await.unwrap_err();
         match &err {
@@ -31512,6 +31775,10 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         let err = adapter.ensure_no_live_vmm(&cfg_anon).await.unwrap_err();
         match &err {
@@ -31545,6 +31812,10 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         let err = adapter.validate_vm_config(&cfg).unwrap_err();
         assert!(matches!(err, ChvError::InvalidArgument { field, .. } if field == "kernel_path"));
@@ -31581,6 +31852,10 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         adapter.validate_vm_config(&cfg).unwrap();
     }
@@ -31628,6 +31903,10 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
 
         let adapter = ProcessCloudHypervisorAdapter::new(chv_bin);
@@ -31665,6 +31944,10 @@ done
                 socket_path: dir.path().join("vms/vm-vsock/vsock.sock"),
             }),
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         let payload =
             build_vm_create_payload(&cfg, None, dir.path().join("vms/vm-vsock").as_path()).unwrap();
@@ -31705,6 +31988,10 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         let payload =
             build_vm_create_payload(&cfg, None, dir.path().join("vms/vm-plain").as_path()).unwrap();
@@ -31743,6 +32030,10 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         let payload = build_vm_create_payload(&cfg, None, &vm_dir).unwrap();
         assert_eq!(
@@ -31825,6 +32116,10 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         let disk = |path: &str, image_type: Option<&str>| VmDiskConfig {
             path: PathBuf::from(path),
@@ -31891,6 +32186,10 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         let payload = build_vm_create_payload(&cfg, Some(&seed_path), &vm_dir).unwrap();
         assert_eq!(
@@ -31958,6 +32257,10 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
 
         let plain = build_vm_create_payload(&base, None, &vm_dir).unwrap();
@@ -37531,6 +37834,10 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         let body = build_vm_create_payload(&cfg, None, &vm_dir)
             .unwrap()
@@ -38039,6 +38346,10 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
 
         // Reserved CID (0-2): rejected — our API layer is the only
@@ -38106,6 +38417,10 @@ done
             }),
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
 
         let cpus = build_cpus_config(&cfg);
@@ -42399,6 +42714,10 @@ while True:
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         match adapter.ensure_no_live_vmm(&linked_cfg).await {
             Err(ChvError::Internal { reason }) => assert!(
@@ -42691,6 +43010,10 @@ while True:
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         let expected = |vcpus: u32, queue_fields: Option<(u32, u32)>| {
             let mut disk = serde_json::json!({
@@ -43678,6 +44001,9 @@ while True:
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         }
     }
 
@@ -47487,5 +47813,151 @@ while True:
             .is_symlink());
         assert!(symlink_target.join("foreign.bin").is_file());
         assert!(fixture.adapter.vms.read().await.is_empty());
+    }
+
+    fn boot_test_config(vm_dir: &Path) -> VmConfig {
+        VmConfig {
+            vm_id: "vm-boot".to_string(),
+            cpus: 1,
+            memory_bytes: 512 * 1024 * 1024,
+            kernel_path: PathBuf::new(),
+            firmware_path: None,
+            disks: vec![],
+            nics: vec![],
+            api_socket_path: vm_dir.join("vm.sock"),
+            cloud_init_userdata: None,
+            hypervisor_overrides: None,
+            vsock: None,
+            platform_identity: None,
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+        }
+    }
+
+    #[test]
+    fn vm_create_payload_firmware_v1_is_firmware_only() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-boot");
+        let mut cfg = boot_test_config(&vm_dir);
+        cfg.boot_mode = Some(cellhv_core_types::BootMode::Firmware);
+        cfg.firmware_path = Some(PathBuf::from(
+            "/var/lib/chv/boot-artifacts/objects/sha256/fw",
+        ));
+        let payload = build_vm_create_payload(&cfg, None, &vm_dir).unwrap();
+        assert_eq!(
+            payload["payload"],
+            serde_json::json!({
+                "firmware": "/var/lib/chv/boot-artifacts/objects/sha256/fw"
+            }),
+            "firmware v1 maps only to Cloud Hypervisor payload.firmware"
+        );
+        let boot = payload["payload"].as_object().unwrap();
+        assert!(!boot.contains_key("kernel"));
+        assert!(!boot.contains_key("initramfs"));
+        assert!(!boot.contains_key("cmdline"));
+    }
+
+    #[test]
+    fn vm_create_payload_direct_kernel_with_initramfs_carries_exact_fields() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-boot");
+        let mut cfg = boot_test_config(&vm_dir);
+        cfg.boot_mode = Some(cellhv_core_types::BootMode::DirectKernel);
+        cfg.kernel_path = PathBuf::from("/var/lib/chv/boot-artifacts/objects/sha256/k");
+        cfg.initramfs_path = Some(PathBuf::from(
+            "/var/lib/chv/boot-artifacts/objects/sha256/i",
+        ));
+        cfg.cmdline = Some("console=hvc0 root=/dev/vda1 rw".to_string());
+        let payload = build_vm_create_payload(&cfg, None, &vm_dir).unwrap();
+        assert_eq!(
+            payload["payload"],
+            serde_json::json!({
+                "kernel": "/var/lib/chv/boot-artifacts/objects/sha256/k",
+                "initramfs": "/var/lib/chv/boot-artifacts/objects/sha256/i",
+                "cmdline": "console=hvc0 root=/dev/vda1 rw"
+            }),
+            "direct-kernel v1 carries exactly kernel, optional initramfs, and cmdline"
+        );
+        assert!(payload["payload"].get("firmware").is_none());
+    }
+
+    #[test]
+    fn vm_create_payload_direct_kernel_without_initramfs_omits_it() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-boot");
+        let mut cfg = boot_test_config(&vm_dir);
+        cfg.boot_mode = Some(cellhv_core_types::BootMode::DirectKernel);
+        cfg.kernel_path = PathBuf::from("/managed/kernel");
+        cfg.cmdline = Some("root=/dev/vda1 rw".to_string());
+        let payload = build_vm_create_payload(&cfg, None, &vm_dir).unwrap();
+        assert_eq!(
+            payload["payload"],
+            serde_json::json!({
+                "kernel": "/managed/kernel",
+                "cmdline": "root=/dev/vda1 rw"
+            })
+        );
+        assert!(payload["payload"].get("initramfs").is_none());
+        assert!(payload["payload"].get("firmware").is_none());
+    }
+
+    #[test]
+    fn vm_create_payload_rejects_mixed_or_incomplete_v1_boot_payloads() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-boot");
+
+        // Direct kernel + firmware path (mixed modes) refused.
+        let mut mixed = boot_test_config(&vm_dir);
+        mixed.boot_mode = Some(cellhv_core_types::BootMode::DirectKernel);
+        mixed.kernel_path = PathBuf::from("/k");
+        mixed.firmware_path = Some(PathBuf::from("/fw"));
+        mixed.cmdline = Some("root=/dev/vda1".to_string());
+        assert!(matches!(
+            build_vm_create_payload(&mixed, None, &vm_dir),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "firmware_path"
+        ));
+
+        // Direct kernel without cmdline refused.
+        let mut missing_cmdline = boot_test_config(&vm_dir);
+        missing_cmdline.boot_mode = Some(cellhv_core_types::BootMode::DirectKernel);
+        missing_cmdline.kernel_path = PathBuf::from("/k");
+        assert!(matches!(
+            build_vm_create_payload(&missing_cmdline, None, &vm_dir),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "cmdline"
+        ));
+
+        // Firmware + cmdline/initramfs refused (no silently ignored fields).
+        let mut fw_cmdline = boot_test_config(&vm_dir);
+        fw_cmdline.boot_mode = Some(cellhv_core_types::BootMode::Firmware);
+        fw_cmdline.firmware_path = Some(PathBuf::from("/fw"));
+        fw_cmdline.cmdline = Some("root=/dev/vda1".to_string());
+        assert!(matches!(
+            build_vm_create_payload(&fw_cmdline, None, &vm_dir),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "boot_mode"
+        ));
+        let mut fw_initramfs = boot_test_config(&vm_dir);
+        fw_initramfs.boot_mode = Some(cellhv_core_types::BootMode::Firmware);
+        fw_initramfs.firmware_path = Some(PathBuf::from("/fw"));
+        fw_initramfs.initramfs_path = Some(PathBuf::from("/i"));
+        assert!(matches!(
+            build_vm_create_payload(&fw_initramfs, None, &vm_dir),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "boot_mode"
+        ));
+
+        // Firmware without firmware path refused.
+        let mut fw_missing = boot_test_config(&vm_dir);
+        fw_missing.boot_mode = Some(cellhv_core_types::BootMode::Firmware);
+        assert!(matches!(
+            build_vm_create_payload(&fw_missing, None, &vm_dir),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "firmware_path"
+        ));
+
+        // Control characters in cmdline refused.
+        let mut control = boot_test_config(&vm_dir);
+        control.boot_mode = Some(cellhv_core_types::BootMode::DirectKernel);
+        control.kernel_path = PathBuf::from("/k");
+        control.cmdline = Some("root=/dev/vda1\nreboot".to_string());
+        assert!(build_vm_create_payload(&control, None, &vm_dir).is_err());
     }
 }

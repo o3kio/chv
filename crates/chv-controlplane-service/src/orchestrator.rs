@@ -11705,6 +11705,13 @@ impl Orchestrator {
                 vds.cloud_init_userdata,
                 vds.vsock_enabled,
                 vds.platform_uuid,
+                vds.boot_contract_version,
+                vds.boot_v1_mode,
+                vds.boot_ref_digest,
+                vds.boot_cmdline,
+                vds.boot_ref_size_bytes,
+                vds.boot_ref_media_type,
+                vds.boot_ref_architecture,
                 vds.target_node_id,
                 v.hv_cpu_nested,
                 v.hv_cpu_amx,
@@ -11850,7 +11857,120 @@ impl Orchestrator {
             reason: format!("failed to query vm nic desired state: {e}"),
         })?;
 
-        let kernel_path = if let Some(ref image_ref) = vm_row.image_ref {
+        // #1253 / ADR-022: explicit v1 desired state dispatches solely from
+        // durable content identity; legacy rows retain the historical
+        // path-based dispatch byte-for-byte.
+        let v1_boot = match (vm_row.boot_contract_version, vm_row.boot_v1_mode.as_deref()) {
+            (Some(1), Some("direct_kernel")) => {
+                let digest = vm_row.boot_ref_digest.clone().ok_or_else(|| {
+                    ChvError::Precondition {
+                        code: "BOOT_ARTIFACT_SET_MISSING".to_string(),
+                        reason: format!(
+                            "vm {vm_id} has v1 direct_kernel desired state without a boot_set digest"
+                        ),
+                    }
+                })?;
+                cellhv_core_types::BootArtifactSetRef::new(&digest)?;
+                let cmdline =
+                    vm_row
+                        .boot_cmdline
+                        .clone()
+                        .ok_or_else(|| ChvError::Precondition {
+                            code: "BOOT_ARTIFACT_SET_MISSING".to_string(),
+                            reason: format!(
+                                "vm {vm_id} has v1 direct_kernel desired state without a cmdline"
+                            ),
+                        })?;
+                cellhv_core_types::validate_boot_cmdline("cmdline", &cmdline)?;
+                Some(V1BootDispatch::DirectKernel {
+                    boot_set_digest: digest,
+                    cmdline,
+                })
+            }
+            (Some(1), Some("firmware")) => {
+                let digest = vm_row.boot_ref_digest.clone().ok_or_else(|| {
+                    ChvError::Precondition {
+                        code: "BOOT_ARTIFACT_UNAVAILABLE".to_string(),
+                        reason: format!(
+                            "vm {vm_id} has v1 firmware desired state without a firmware artifact digest"
+                        ),
+                    }
+                })?;
+                let size_bytes =
+                    vm_row
+                        .boot_ref_size_bytes
+                        .ok_or_else(|| ChvError::Precondition {
+                            code: "BOOT_ARTIFACT_UNAVAILABLE".to_string(),
+                            reason: format!(
+                                "vm {vm_id} has v1 firmware desired state without a firmware size"
+                            ),
+                        })?;
+                let size_bytes = u64::try_from(size_bytes).map_err(|_| ChvError::Precondition {
+                    code: "BOOT_ARTIFACT_UNAVAILABLE".to_string(),
+                    reason: format!("vm {vm_id} has an invalid firmware artifact size"),
+                })?;
+                let media_type =
+                    vm_row
+                        .boot_ref_media_type
+                        .clone()
+                        .ok_or_else(|| ChvError::Precondition {
+                            code: "BOOT_ARTIFACT_UNAVAILABLE".to_string(),
+                            reason: format!(
+                            "vm {vm_id} has v1 firmware desired state without a firmware media type"
+                        ),
+                        })?;
+                let media_type: cellhv_core_types::BootArtifactMediaType = serde_json::from_value(
+                    serde_json::Value::String(media_type),
+                )
+                .map_err(|_| ChvError::Precondition {
+                    code: "BOOT_ARTIFACT_UNAVAILABLE".to_string(),
+                    reason: format!("vm {vm_id} has an unsupported firmware artifact media type"),
+                })?;
+                let architecture = vm_row.boot_ref_architecture.clone().ok_or_else(|| {
+                    ChvError::Precondition {
+                        code: "BOOT_ARTIFACT_UNAVAILABLE".to_string(),
+                        reason: format!(
+                            "vm {vm_id} has v1 firmware desired state without a firmware architecture"
+                        ),
+                    }
+                })?;
+                let firmware = cellhv_core_types::BootArtifactRef {
+                    digest,
+                    size_bytes,
+                    media_type,
+                    architecture,
+                };
+                firmware
+                    .validate(
+                        "boot.firmware",
+                        cellhv_core_types::BootArtifactMediaType::Firmware,
+                    )
+                    .map_err(|error| ChvError::Precondition {
+                        code: "BOOT_ARTIFACT_UNAVAILABLE".to_string(),
+                        reason: format!(
+                            "vm {vm_id} has an invalid v1 firmware artifact identity: {error}"
+                        ),
+                    })?;
+                Some(V1BootDispatch::Firmware(firmware))
+            }
+            (Some(1), other) => {
+                return Err(ChvError::InvalidArgument {
+                    field: "boot_v1_mode".to_string(),
+                    reason: format!("unsupported v1 boot mode {other:?}"),
+                });
+            }
+            (None, _) => None,
+            (Some(version), _) => {
+                return Err(ChvError::InvalidArgument {
+                    field: "boot_contract_version".to_string(),
+                    reason: format!("unsupported boot contract version {version}"),
+                });
+            }
+        };
+
+        let kernel_path = if v1_boot.is_some() {
+            String::new()
+        } else if let Some(ref image_ref) = vm_row.image_ref {
             self.resolve_kernel_path(image_ref)?
         } else {
             self.kernel_path.clone()
@@ -12325,7 +12445,28 @@ impl Orchestrator {
             cpus: vm_row.cpu_count.unwrap_or(1) as u32,
             memory_bytes: vm_row.memory_bytes.unwrap_or(512 * 1024 * 1024) as u64,
             kernel_path,
-            firmware_path: Some(self.firmware_path.clone()),
+            firmware_path: v1_boot
+                .as_ref()
+                .map(|_| None)
+                .unwrap_or_else(|| Some(self.firmware_path.clone())),
+            boot_mode: v1_boot.as_ref().map(|boot| match boot {
+                V1BootDispatch::DirectKernel { .. } => cellhv_core_types::BootMode::DirectKernel,
+                V1BootDispatch::Firmware(_) => cellhv_core_types::BootMode::Firmware,
+            }),
+            boot_set_digest: v1_boot.as_ref().and_then(|boot| match boot {
+                V1BootDispatch::DirectKernel {
+                    boot_set_digest, ..
+                } => Some(boot_set_digest.clone()),
+                V1BootDispatch::Firmware(_) => None,
+            }),
+            cmdline: v1_boot.as_ref().and_then(|boot| match boot {
+                V1BootDispatch::DirectKernel { cmdline, .. } => Some(cmdline.clone()),
+                V1BootDispatch::Firmware(_) => None,
+            }),
+            firmware_artifact: v1_boot.as_ref().and_then(|boot| match boot {
+                V1BootDispatch::Firmware(firmware) => Some(firmware.clone()),
+                V1BootDispatch::DirectKernel { .. } => None,
+            }),
             disk_seed_path,
             disks,
             nics,
@@ -12611,6 +12752,14 @@ struct VmDesiredStateRow {
     /// #1250: stable SMBIOS platform UUID (backfilled by migration 0110;
     /// ensured at dispatch if NULL).
     platform_uuid: Option<String>,
+    /// #1253 / ADR-022 additive v1 boot identity columns (migration 0112).
+    boot_contract_version: Option<i64>,
+    boot_v1_mode: Option<String>,
+    boot_ref_digest: Option<String>,
+    boot_cmdline: Option<String>,
+    boot_ref_size_bytes: Option<i64>,
+    boot_ref_media_type: Option<String>,
+    boot_ref_architecture: Option<String>,
     /// E07.2b: the node the VM is placed on — the node whose fresh `nfs`
     /// facts shape every `nfs` disk's export identity.
     target_node_id: Option<String>,
@@ -12693,6 +12842,14 @@ struct NetworkNicConfig {
     role: Option<String>,
 }
 
+enum V1BootDispatch {
+    DirectKernel {
+        boot_set_digest: String,
+        cmdline: String,
+    },
+    Firmware(cellhv_core_types::BootArtifactRef),
+}
+
 #[derive(serde::Serialize)]
 struct AgentVmSpec {
     name: String,
@@ -12707,6 +12864,16 @@ struct AgentVmSpec {
     kernel_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     firmware_path: Option<String>,
+    /// #1253 / ADR-022 additive v1 boot fields; omitted for legacy rows so
+    /// their serialized spec bytes stay unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boot_mode: Option<cellhv_core_types::BootMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boot_set_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cmdline: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    firmware_artifact: Option<cellhv_core_types::BootArtifactRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     disk_seed_path: Option<String>,
     disks: Vec<AgentDiskSpec>,
@@ -44573,5 +44740,107 @@ mod tests {
         assert_eq!(status, "Running");
         assert_eq!(retry_count, 0);
         assert!(next_retry_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn build_agent_vm_spec_dispatches_v1_boot_identity_and_preserves_legacy_rows() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-v1-direct", "node-a").await;
+        seed_vm(&pool, "vm-v1-fw", "node-a").await;
+        seed_vm(&pool, "vm-legacy", "node-a").await;
+        let digest = format!("sha256:{}", "d".repeat(64));
+        let fw_digest = format!("sha256:{}", "f".repeat(64));
+        sqlx::query(
+            "UPDATE vm_desired_state SET boot_contract_version = 1, boot_v1_mode = 'direct_kernel', \
+             boot_ref_digest = ?, boot_cmdline = 'console=hvc0 root=/dev/vda1 rw' \
+             WHERE vm_id = 'vm-v1-direct'",
+        )
+        .bind(&digest)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE vm_desired_state SET boot_contract_version = 1, boot_v1_mode = 'firmware', \
+             boot_ref_digest = ?, boot_ref_size_bytes = 4194304, \
+             boot_ref_media_type = 'application/vnd.chv.boot.firmware', \
+             boot_ref_architecture = ? WHERE vm_id = 'vm-v1-fw'",
+        )
+        .bind(&fw_digest)
+        .bind(std::env::consts::ARCH)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let orchestrator = Orchestrator::new(
+            pool.clone(),
+            OperationRepository::new(pool.clone()),
+            String::new(),
+            "/configured/kernel".to_string(),
+            "/configured/firmware".to_string(),
+            NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        );
+
+        let direct: serde_json::Value = serde_json::from_str(
+            &orchestrator
+                .build_agent_vm_spec("vm-v1-direct")
+                .await
+                .expect("direct spec"),
+        )
+        .unwrap();
+        assert_eq!(direct["boot_mode"], "direct_kernel");
+        assert_eq!(direct["boot_set_digest"], digest);
+        assert_eq!(direct["cmdline"], "console=hvc0 root=/dev/vda1 rw");
+        assert_eq!(direct["kernel_path"], "");
+        assert!(direct.get("firmware_path").is_none());
+        assert!(direct.get("firmware_artifact").is_none());
+        let direct_text = direct.to_string();
+        assert!(!direct_text.contains("/configured/kernel"));
+        assert!(!direct_text.contains("/configured/firmware"));
+
+        let fw: serde_json::Value = serde_json::from_str(
+            &orchestrator
+                .build_agent_vm_spec("vm-v1-fw")
+                .await
+                .expect("firmware spec"),
+        )
+        .unwrap();
+        assert_eq!(fw["boot_mode"], "firmware");
+        assert_eq!(fw["kernel_path"], "");
+        assert!(fw.get("firmware_path").is_none());
+        assert_eq!(fw["firmware_artifact"]["digest"], fw_digest);
+        assert_eq!(fw["firmware_artifact"]["size_bytes"], 4194304);
+        assert_eq!(
+            fw["firmware_artifact"]["media_type"],
+            "application/vnd.chv.boot.firmware"
+        );
+        assert_eq!(
+            fw["firmware_artifact"]["architecture"],
+            std::env::consts::ARCH
+        );
+        let fw_text = fw.to_string();
+        assert!(!fw_text.contains("/configured/firmware"));
+
+        let legacy: serde_json::Value = serde_json::from_str(
+            &orchestrator
+                .build_agent_vm_spec("vm-legacy")
+                .await
+                .expect("legacy spec"),
+        )
+        .unwrap();
+        assert_eq!(legacy["kernel_path"], "/configured/kernel");
+        assert_eq!(legacy["firmware_path"], "/configured/firmware");
+        for absent in [
+            "boot_mode",
+            "boot_set_digest",
+            "cmdline",
+            "firmware_artifact",
+        ] {
+            assert!(
+                legacy.get(absent).is_none(),
+                "legacy rows must keep the historical spec shape: {legacy}"
+            );
+        }
     }
 }

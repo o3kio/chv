@@ -281,6 +281,10 @@ pub fn bff_router_unaudited(state: AppState) -> Router<AppState> {
         .route("/v1/events", post(crate::handlers::events::list_events))
         .route("/v1/images", post(crate::handlers::images::list_images))
         .route(
+            "/v1/images/prepare-boot",
+            post(crate::handlers::images::prepare_image_boot),
+        )
+        .route(
             "/v1/maintenance",
             post(crate::handlers::maintenance::get_maintenance),
         )

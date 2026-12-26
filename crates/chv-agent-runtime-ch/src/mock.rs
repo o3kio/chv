@@ -1812,6 +1812,10 @@ impl MockCloudHypervisorAdapter {
                 hypervisor_overrides: None,
                 vsock: None,
                 platform_identity: None,
+
+                boot_mode: None,
+                initramfs_path: None,
+                cmdline: None,
             });
         self.vm_states
             .lock()
@@ -2625,6 +2629,10 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
                 hypervisor_overrides: None,
                 vsock: None,
                 platform_identity: None,
+
+                boot_mode: None,
+                initramfs_path: None,
+                cmdline: None,
             });
         self.vm_states
             .lock()

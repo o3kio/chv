@@ -1,5 +1,14 @@
 use axum::{extract::State, response::Json};
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use cellhv_core_types::{
+    BootArtifactMediaType, BootArtifactRef, BootArtifactSetManifest, BootArtifactSetRef,
+};
+use chv_agent_runtime_ch::boot_artifacts::{
+    boot_artifact_store_for_runtime_dir, current_boot_architecture, BootArtifactStore,
+};
 
 use crate::audit::{commit_adopted_mutation, AuditTicket};
 use crate::router::AppState;
@@ -42,7 +51,9 @@ pub async fn list_images(
             COALESCE(os, '') AS os,
             COALESCE(version, '') AS version,
             usage_count,
-            updated_at AS last_updated
+            updated_at AS last_updated,
+            boot_firmware_capable,
+            boot_direct_kernel_capable
         FROM images
         WHERE status != 'deleted'
         ORDER BY updated_at DESC
@@ -67,6 +78,12 @@ pub async fn list_images(
                 "version": r.version,
                 "usage_count": r.usage_count,
                 "last_updated": r.last_updated,
+                "boot_capabilities": {
+                    "firmware": r.boot_firmware_capable != 0,
+                    "direct_kernel": r.boot_direct_kernel_capable != 0,
+                },
+                "boot_firmware_capable": r.boot_firmware_capable != 0,
+                "boot_direct_kernel_capable": r.boot_direct_kernel_capable != 0,
             })
         })
         .collect();
@@ -245,6 +262,597 @@ pub async fn delete_image(
     })))
 }
 
+fn boot_artifact_store(state: &AppState) -> BootArtifactStore {
+    boot_artifact_store_for_runtime_dir(&state.agent_runtime_dir)
+}
+
+fn boot_prep_error(status: u16, code: &str, message: impl Into<String>) -> BffError {
+    BffError::ClusterApi {
+        status,
+        code: code.to_string(),
+        message: message.into(),
+    }
+}
+
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_private_tempdir() -> Result<TempDirGuard, BffError> {
+    use std::os::unix::fs::DirBuilderExt;
+    let path =
+        std::env::temp_dir().join(format!("chv-boot-prep-{}", chv_common::gen_resource_id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&path)
+        .map_err(|e| BffError::Internal(format!("failed to create boot prep temp dir: {e}")))?;
+    Ok(TempDirGuard(path))
+}
+
+fn sha256_file_blocking(path: &Path) -> Result<String, BffError> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        boot_prep_error(
+            422,
+            "BOOT_ARTIFACT_UNAVAILABLE",
+            format!("source image is unreadable: {e}"),
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(boot_prep_error(
+            422,
+            "BOOT_IMAGE_UNSUPPORTED",
+            "source image must be a regular file",
+        ));
+    }
+    const MAX_SOURCE_IMAGE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+    if meta.len() > MAX_SOURCE_IMAGE_BYTES {
+        return Err(boot_prep_error(
+            422,
+            "BOOT_IMAGE_UNSUPPORTED",
+            "source image exceeds the bounded 64 GiB preparation limit",
+        ));
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| {
+        boot_prep_error(
+            422,
+            "BOOT_ARTIFACT_UNAVAILABLE",
+            format!("source image is unreadable: {e}"),
+        )
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 128 * 1024];
+    loop {
+        let read = file.read(&mut buf).map_err(|e| {
+            boot_prep_error(
+                422,
+                "BOOT_ARTIFACT_UNAVAILABLE",
+                format!("failed to read source image: {e}"),
+            )
+        })?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+}
+
+fn validate_image_link_target(target: &str, prefix: &str) -> Result<String, BffError> {
+    let target = target.trim();
+    if target.is_empty()
+        || target.contains('/')
+        || target.contains('\\')
+        || target.contains("..")
+        || target.chars().any(|c| c.is_control())
+    {
+        return Err(boot_prep_error(
+            422,
+            "BOOT_IMAGE_UNSUPPORTED",
+            "image boot link target is not a bounded basename",
+        ));
+    }
+    let release = target.strip_prefix(prefix).ok_or_else(|| {
+        boot_prep_error(
+            422,
+            "BOOT_IMAGE_UNSUPPORTED",
+            "image boot link does not use the supported profile",
+        )
+    })?;
+    cellhv_core_types::validate_boot_kernel_release(release).map_err(|e| {
+        boot_prep_error(
+            422,
+            "BOOT_IMAGE_UNSUPPORTED",
+            format!("invalid kernel release: {e}"),
+        )
+    })?;
+    Ok(release.to_string())
+}
+
+async fn run_guestfish(
+    image: &Path,
+    format: &str,
+    extra_args: &[String],
+) -> Result<std::process::Output, BffError> {
+    let mut cmd = tokio::process::Command::new("guestfish");
+    cmd.arg("--ro");
+    if format == "raw" || format == "qcow2" {
+        cmd.arg(format!("--format={format}"));
+    }
+    cmd.arg("-a").arg(image).arg("-i").arg("--no-progress");
+    for arg in extra_args {
+        cmd.arg(arg);
+    }
+    cmd.kill_on_drop(true);
+    match tokio::time::timeout(Duration::from_secs(300), cmd.output()).await {
+        Err(_) => Err(boot_prep_error(
+            503,
+            "BOOT_ARTIFACT_UNAVAILABLE",
+            "image inspection timed out",
+        )),
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Err(boot_prep_error(
+            503,
+            "BOOT_ARTIFACT_UNAVAILABLE",
+            "guestfish is not available on this node",
+        )),
+        Ok(Err(error)) => Err(boot_prep_error(
+            503,
+            "BOOT_ARTIFACT_UNAVAILABLE",
+            format!("image inspection helper failed to start: {error}"),
+        )),
+        Ok(Ok(output)) => Ok(output),
+    }
+}
+
+async fn guestfish_readlink(
+    image: &Path,
+    format: &str,
+    guest_path: &str,
+) -> Result<String, BffError> {
+    let output = run_guestfish(
+        image,
+        format,
+        &["readlink".to_string(), guest_path.to_string()],
+    )
+    .await?;
+    if !output.status.success() {
+        return Err(boot_prep_error(
+            422,
+            "BOOT_IMAGE_UNSUPPORTED",
+            "image does not expose the supported Linux boot links",
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+async fn guestfish_exists(image: &Path, format: &str, guest_path: &str) -> Result<bool, BffError> {
+    let output = run_guestfish(
+        image,
+        format,
+        &["exists".to_string(), guest_path.to_string()],
+    )
+    .await?;
+    if !output.status.success() {
+        return Err(boot_prep_error(
+            422,
+            "BOOT_IMAGE_UNSUPPORTED",
+            "image inspection could not determine required boot metadata",
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim() == "true")
+}
+
+fn register_prepared_boot_set(
+    store: BootArtifactStore,
+    kernel_file: String,
+    initramfs_file: Option<String>,
+    architecture: String,
+    kernel_release: String,
+    source_image_digest: String,
+    temp_dir: PathBuf,
+) -> Result<(BootArtifactSetRef, BootArtifactSetManifest), BffError> {
+    use sha2::{Digest, Sha256};
+    let read_artifact = |name: &str,
+                         media_type: BootArtifactMediaType|
+     -> Result<(BootArtifactRef, Vec<u8>), BffError> {
+        let path = temp_dir.join(name);
+        let bytes = std::fs::read(&path).map_err(|e| {
+            boot_prep_error(
+                422,
+                "BOOT_ARTIFACT_UNAVAILABLE",
+                format!("failed to read extracted boot artifact: {e}"),
+            )
+        })?;
+        if bytes.is_empty() {
+            return Err(boot_prep_error(
+                422,
+                "BOOT_IMAGE_UNSUPPORTED",
+                "extracted boot artifact is empty",
+            ));
+        }
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
+        Ok((
+            BootArtifactRef {
+                digest,
+                size_bytes: bytes.len() as u64,
+                media_type,
+                architecture: architecture.clone(),
+            },
+            bytes,
+        ))
+    };
+    let (kernel_ref, kernel_bytes) = read_artifact(&kernel_file, BootArtifactMediaType::Kernel)?;
+    let initramfs = match initramfs_file.as_deref() {
+        Some(name) => {
+            let (iref, ibytes) = read_artifact(name, BootArtifactMediaType::Initramfs)?;
+            Some((iref, ibytes))
+        }
+        None => None,
+    };
+    let manifest = BootArtifactSetManifest {
+        version: 1,
+        architecture: architecture.clone(),
+        kernel_release,
+        source_image_digest,
+        kernel: kernel_ref.clone(),
+        initramfs: initramfs.as_ref().map(|(iref, _)| iref.clone()),
+    };
+    manifest.validate().map_err(|e| {
+        boot_prep_error(
+            422,
+            "BOOT_IMAGE_UNSUPPORTED",
+            format!("invalid boot set manifest: {e}"),
+        )
+    })?;
+    store
+        .register_artifact_bytes(&kernel_ref, &kernel_bytes)
+        .map_err(map_boot_store_error)?;
+    if let Some((iref, ibytes)) = initramfs.as_ref() {
+        store
+            .register_artifact_bytes(iref, ibytes)
+            .map_err(map_boot_store_error)?;
+    }
+    let set_ref = store
+        .register_manifest(&manifest)
+        .map_err(map_boot_store_error)?;
+    store
+        .resolve_boot_set_for_architecture(&set_ref, &architecture)
+        .map_err(map_boot_store_error)?;
+    Ok((set_ref, manifest))
+}
+
+fn map_boot_store_error(error: cellhv_core_types::ChvError) -> BffError {
+    match error {
+        cellhv_core_types::ChvError::Precondition { code, reason } => {
+            let status = match code.as_str() {
+                "BOOT_ARCHITECTURE_MISMATCH" => 422,
+                "BOOT_ARTIFACT_SET_MISSING" | "BOOT_ARTIFACT_UNAVAILABLE" => 503,
+                _ => 422,
+            };
+            boot_prep_error(
+                status,
+                &code,
+                format!("boot artifact preparation refused: {reason}"),
+            )
+        }
+        other => boot_prep_error(
+            422,
+            "BOOT_ARTIFACT_UNAVAILABLE",
+            format!("boot artifact preparation refused: {other}"),
+        ),
+    }
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct ImagePrepareRow {
+    image_id: String,
+    source_url: Option<String>,
+    format: Option<String>,
+    version: Option<String>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct ExistingBootSetRow {
+    boot_set_digest: String,
+    boot_set_digest_arch: String,
+    kernel_release: String,
+}
+
+pub async fn prepare_image_boot(
+    crate::auth::BearerToken(claims): crate::auth::BearerToken,
+    State(state): State<AppState>,
+    ticket: AuditTicket,
+    axum::Json(payload): axum::Json<Value>,
+) -> Result<Json<Value>, BffError> {
+    crate::auth::require_operator_or_admin(&claims)?;
+    let image_ref = payload
+        .get("image_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| BffError::BadRequest("missing image_id".into()))?;
+    let requested_arch = payload
+        .get("architecture")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let image = sqlx::query_as::<_, ImagePrepareRow>(
+        "SELECT image_id, source_url, format, version FROM images WHERE image_id = ? AND status != 'deleted'",
+    )
+    .bind(image_ref)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to look up image: {e}")))?;
+    let image = match image {
+        Some(row) => row,
+        None => sqlx::query_as::<_, ImagePrepareRow>(
+            "SELECT image_id, source_url, format, version FROM images WHERE display_name = ? AND status != 'deleted' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        )
+        .bind(image_ref)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to look up image by name: {e}")))?
+        .ok_or_else(|| BffError::NotFound(format!("image {image_ref} not found")))?,
+    };
+    let source_url = image
+        .source_url
+        .as_deref()
+        .map(normalize_source_url)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            boot_prep_error(
+                422,
+                "BOOT_IMAGE_UNSUPPORTED",
+                "image has no recorded local source path",
+            )
+        })?;
+    if !source_url.starts_with('/') {
+        return Err(boot_prep_error(
+            422,
+            "BOOT_IMAGE_UNSUPPORTED",
+            "image source must be a local path to prepare boot artifacts",
+        ));
+    }
+    let source_path = std::fs::canonicalize(&source_url).map_err(|_| {
+        boot_prep_error(
+            422,
+            "BOOT_ARTIFACT_UNAVAILABLE",
+            "image source path is not accessible on this node",
+        )
+    })?;
+    let format = image
+        .format
+        .as_deref()
+        .unwrap_or("qcow2")
+        .trim()
+        .to_ascii_lowercase();
+    if format != "raw" && format != "qcow2" {
+        return Err(boot_prep_error(
+            422,
+            "BOOT_IMAGE_UNSUPPORTED",
+            "image format is not supported by the bounded read-only preparation profile",
+        ));
+    }
+    let current_arch = current_boot_architecture().to_string();
+    let image_arch = image
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let target_arch = requested_arch
+        .or(image_arch)
+        .unwrap_or_else(|| current_arch.clone());
+    if target_arch != current_arch {
+        return Err(boot_prep_error(
+            422,
+            "BOOT_ARCHITECTURE_MISMATCH",
+            format!(
+                "image architecture '{target_arch}' differs from execution architecture '{current_arch}'"
+            ),
+        ));
+    }
+
+    let source_digest = {
+        let source_path = source_path.clone();
+        tokio::task::spawn_blocking(move || sha256_file_blocking(&source_path))
+            .await
+            .map_err(|e| BffError::Internal(format!("image digest task failed: {e}")))??
+    };
+
+    let store = boot_artifact_store(&state);
+    // Idempotent no-op when this exact source image already has a verified
+    // boot set present in the node-local store.
+    if let Some(existing) = sqlx::query_as::<_, ExistingBootSetRow>(
+        r#"
+        SELECT boot_set_digest, architecture AS boot_set_digest_arch, kernel_release
+        FROM image_boot_sets
+        WHERE image_id = ? AND architecture = ? AND source_image_digest = ?
+        ORDER BY created_at DESC, rowid DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(&image.image_id)
+    .bind(&target_arch)
+    .bind(&source_digest)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to look up existing boot set: {e}")))?
+    {
+        if let Ok(set_ref) = BootArtifactSetRef::new(&existing.boot_set_digest) {
+            let store_check = store.clone();
+            let arch = target_arch.clone();
+            let verified = tokio::task::spawn_blocking(move || {
+                store_check.resolve_boot_set_for_architecture(&set_ref, &arch)
+            })
+            .await
+            .map_err(|e| BffError::Internal(format!("boot set verification task failed: {e}")))?;
+            if verified.is_ok() {
+                let mut tx = state
+                    .pool
+                    .begin_with("BEGIN IMMEDIATE;")
+                    .await
+                    .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
+                sqlx::query(
+                    "UPDATE images SET boot_direct_kernel_capable = 1, updated_at = datetime('now') WHERE image_id = ?",
+                )
+                .bind(&image.image_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BffError::Internal(format!("failed to update image capability: {e}"))
+                })?;
+                ticket.set_resource(Some("image"), Some(&image.image_id));
+                crate::audit::commit_adopted_mutation(tx, ticket.as_ref()).await?;
+                state.cache.invalidate("overview").await;
+                return Ok(Json(json!({
+                    "image_id": image.image_id,
+                    "boot_mode": "direct_kernel",
+                    "boot_set_digest": existing.boot_set_digest,
+                    "kernel_release": existing.kernel_release,
+                    "architecture": existing.boot_set_digest_arch,
+                    "created": false,
+                })));
+            }
+        }
+    }
+
+    let kernel_target = guestfish_readlink(&source_path, &format, "/boot/vmlinuz").await?;
+    let kernel_release = validate_image_link_target(&kernel_target, "vmlinuz-")?;
+    let has_initrd = guestfish_exists(&source_path, &format, "/boot/initrd.img").await?;
+    let initrd_target = if has_initrd {
+        let target = guestfish_readlink(&source_path, &format, "/boot/initrd.img").await?;
+        let initrd_release = validate_image_link_target(&target, "initrd.img-")?;
+        if initrd_release != kernel_release {
+            return Err(boot_prep_error(
+                422,
+                "BOOT_SET_MISMATCH",
+                "image initramfs link does not match the selected kernel release",
+            ));
+        }
+        Some(target.trim().to_string())
+    } else {
+        None
+    };
+    let modules_present = guestfish_exists(
+        &source_path,
+        &format,
+        &format!("/lib/modules/{kernel_release}"),
+    )
+    .await?;
+    if !modules_present {
+        return Err(boot_prep_error(
+            422,
+            "BOOT_SET_MISMATCH",
+            "selected kernel release has no matching /lib/modules tree in the image",
+        ));
+    }
+
+    let temp = create_private_tempdir()?;
+    let kernel_file = "kernel".to_string();
+    let initramfs_file = initrd_target.as_ref().map(|_| "initramfs".to_string());
+    let script_path = temp.0.join("commands");
+    let mut script = format!(
+        "download /boot/{} {}\n",
+        kernel_target.trim(),
+        temp.0.join(&kernel_file).display()
+    );
+    if let (Some(target), Some(name)) = (initrd_target.as_ref(), initramfs_file.as_ref()) {
+        script.push_str(&format!(
+            "download /boot/{} {}\n",
+            target.trim(),
+            temp.0.join(name).display()
+        ));
+    }
+    std::fs::write(&script_path, script)
+        .map_err(|e| BffError::Internal(format!("failed to write image extraction script: {e}")))?;
+    let output = run_guestfish(
+        &source_path,
+        &format,
+        &["-f".to_string(), script_path.display().to_string()],
+    )
+    .await?;
+    if !output.status.success() {
+        return Err(boot_prep_error(
+            422,
+            "BOOT_ARTIFACT_UNAVAILABLE",
+            "read-only image extraction failed",
+        ));
+    }
+
+    let store_for_register = store.clone();
+    let temp_dir = temp.0.clone();
+    let arch = target_arch.clone();
+    let release = kernel_release.clone();
+    let source_digest_for_register = source_digest.clone();
+    let (set_ref, manifest) = tokio::task::spawn_blocking(move || {
+        register_prepared_boot_set(
+            store_for_register,
+            kernel_file,
+            initramfs_file,
+            arch,
+            release,
+            source_digest_for_register,
+            temp_dir,
+        )
+    })
+    .await
+    .map_err(|e| BffError::Internal(format!("boot set registration task failed: {e}")))??;
+    drop(temp);
+
+    let kernel_ref = manifest.kernel;
+    let initramfs_digest = manifest.initramfs.map(|artifact| artifact.digest);
+
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
+    let inserted = sqlx::query(
+        r#"
+        INSERT OR IGNORE INTO image_boot_sets
+            (image_id, boot_set_digest, architecture, kernel_release,
+             source_image_digest, kernel_digest, initramfs_digest, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        "#,
+    )
+    .bind(&image.image_id)
+    .bind(&set_ref.digest)
+    .bind(&target_arch)
+    .bind(&kernel_release)
+    .bind(&source_digest)
+    .bind(&kernel_ref.digest)
+    .bind(&initramfs_digest)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to store image boot set: {e}")))?;
+    sqlx::query(
+        "UPDATE images SET boot_direct_kernel_capable = 1, updated_at = datetime('now') WHERE image_id = ?",
+    )
+    .bind(&image.image_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to update image capability: {e}")))?;
+    ticket.set_resource(Some("image"), Some(&image.image_id));
+    crate::audit::commit_adopted_mutation(tx, ticket.as_ref()).await?;
+    state.cache.invalidate("overview").await;
+
+    Ok(Json(json!({
+        "image_id": image.image_id,
+        "boot_mode": "direct_kernel",
+        "boot_set_digest": set_ref.digest,
+        "kernel_release": kernel_release,
+        "architecture": target_arch,
+        "initramfs_present": initrd_target.is_some(),
+        "created": inserted.rows_affected() > 0,
+    })))
+}
+
 #[derive(sqlx::FromRow)]
 struct ImageRow {
     image_id: String,
@@ -255,4 +863,6 @@ struct ImageRow {
     version: String,
     usage_count: i64,
     last_updated: String,
+    boot_firmware_capable: i64,
+    boot_direct_kernel_capable: i64,
 }

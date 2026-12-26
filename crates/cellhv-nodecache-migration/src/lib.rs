@@ -344,6 +344,7 @@ fn convert_vm(
             kernel: spec.kernel_path,
             firmware: spec.firmware_path,
             initial_disk: seed_path,
+            v1: None,
         },
         compute: ComputeSpec::new(spec.cpus, spec.memory_bytes)
             .map_err(|error| malformed(&error.to_string()))?,

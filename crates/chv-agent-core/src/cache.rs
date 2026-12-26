@@ -866,6 +866,21 @@ fn projected_vm_spec(def: &cellhv_core_types::VmDefinition) -> serde_json::Value
             projected["platform"] = value;
         }
     }
+    // #1253 / ADR-022: preserve explicit v1 direct-kernel boot identity across
+    // NodeCache projection/rebuild. Only logical digest + cmdline are carried;
+    // node-local resolved paths remain runtime-only.
+    match &def.boot.v1 {
+        Some(cellhv_core_types::VmBootSpecV1::DirectKernel { boot_set, cmdline }) => {
+            projected["boot_mode"] = serde_json::json!(cellhv_core_types::BootMode::DirectKernel);
+            projected["boot_set_digest"] = serde_json::json!(boot_set.digest);
+            projected["cmdline"] = serde_json::json!(cmdline);
+        }
+        Some(cellhv_core_types::VmBootSpecV1::Firmware { firmware }) => {
+            projected["boot_mode"] = serde_json::json!(cellhv_core_types::BootMode::Firmware);
+            projected["firmware_artifact"] = serde_json::json!(firmware);
+        }
+        None => {}
+    }
     projected
 }
 
@@ -4627,5 +4642,73 @@ mod tests {
                 .get("vol-0"),
             Some(&"5".to_string())
         );
+    }
+
+    #[test]
+    fn projected_vm_spec_preserves_v1_boot_identity_across_rebuild() {
+        let mut direct = projected_definition("vm-boot-direct");
+        let digest = format!("sha256:{}", "d".repeat(64));
+        direct.boot = cellhv_core_types::BootSpec::direct_kernel(
+            cellhv_core_types::BootArtifactSetRef::new(&digest).unwrap(),
+            "console=hvc0 root=/dev/vda1 rw",
+        )
+        .unwrap();
+        let mut cache = NodeCache::new("node-1");
+        cache.project_vm(
+            &direct,
+            "1700000000000".to_string(),
+            "requester".to_string(),
+        );
+        let frag = cache.get_fragment("vm", "vm-boot-direct").unwrap();
+        let spec: crate::spec::VmSpec =
+            serde_json::from_slice(&frag.spec_json).expect("projected direct spec parses");
+        assert_eq!(
+            spec.boot_mode,
+            Some(cellhv_core_types::BootMode::DirectKernel)
+        );
+        assert_eq!(spec.boot_set_digest.as_deref(), Some(digest.as_str()));
+        assert_eq!(
+            spec.cmdline.as_deref(),
+            Some("console=hvc0 root=/dev/vda1 rw")
+        );
+        assert!(spec.firmware_path.is_none());
+        assert!(spec.kernel_path.is_empty());
+        spec.validate().expect("projected direct spec validates");
+
+        cache.rebuild_from_core(&[direct]);
+        let rebuilt = cache.get_fragment("vm", "vm-boot-direct").unwrap();
+        let rebuilt_spec: crate::spec::VmSpec =
+            serde_json::from_slice(&rebuilt.spec_json).expect("rebuilt direct spec parses");
+        assert_eq!(rebuilt_spec.boot_mode, spec.boot_mode);
+        assert_eq!(rebuilt_spec.boot_set_digest, spec.boot_set_digest);
+        assert_eq!(rebuilt_spec.cmdline, spec.cmdline);
+
+        let firmware_ref = cellhv_core_types::BootArtifactRef {
+            digest: format!("sha256:{}", "f".repeat(64)),
+            size_bytes: 4194304,
+            media_type: cellhv_core_types::BootArtifactMediaType::Firmware,
+            architecture: "x86_64".to_string(),
+        };
+        let mut firmware = projected_definition("vm-boot-firmware");
+        firmware.boot = cellhv_core_types::BootSpec::firmware_v1(firmware_ref.clone()).unwrap();
+        cache.project_vm(
+            &firmware,
+            "1700000000001".to_string(),
+            "requester".to_string(),
+        );
+        let frag = cache.get_fragment("vm", "vm-boot-firmware").unwrap();
+        let fw_spec: crate::spec::VmSpec =
+            serde_json::from_slice(&frag.spec_json).expect("projected firmware spec parses");
+        assert_eq!(
+            fw_spec.boot_mode,
+            Some(cellhv_core_types::BootMode::Firmware)
+        );
+        assert_eq!(fw_spec.firmware_artifact, Some(firmware_ref));
+        assert!(fw_spec.kernel_path.is_empty());
+        assert!(fw_spec.boot_set_digest.is_none());
+        assert!(fw_spec.cmdline.is_none());
+        fw_spec
+            .validate()
+            .expect("projected firmware spec validates");
     }
 }

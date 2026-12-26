@@ -738,6 +738,17 @@ impl Harness {
         chv_controlplane_store::run_migrations(&pool, None)
             .await
             .expect("run migrations");
+        sqlx::query(
+            "INSERT OR REPLACE INTO boot_firmware_artifacts \
+             (digest, size_bytes, media_type, architecture, created_at) \
+             VALUES (?, 4194304, 'application/vnd.chv.boot.firmware', ?, \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(format!("sha256:{}", "a".repeat(64)))
+        .bind(std::env::consts::ARCH)
+        .execute(&pool)
+        .await
+        .expect("seed test firmware artifact");
 
         let mutations = Arc::new(RecordingMutations::default());
         let state = build_state(pool.clone(), mutations.clone(), agent_runtime_dir.clone());
@@ -3446,6 +3457,8 @@ async fn vm_create_row() {
             storage_class: None,
             disk_size_gb: None,
             cloud_init: None,
+            boot_mode: None,
+            cmdline: None,
         },
         &OutputFormat::Json,
     )
@@ -3504,6 +3517,8 @@ async fn vm_create_placement_row() {
             storage_class: None,
             disk_size_gb: None,
             cloud_init: None,
+            boot_mode: None,
+            cmdline: None,
         },
         &OutputFormat::Json,
     )
@@ -3545,6 +3560,8 @@ async fn vm_create_placement_row() {
             storage_class: None,
             disk_size_gb: None,
             cloud_init: None,
+            boot_mode: None,
+            cmdline: None,
         },
         &OutputFormat::Json,
     )
@@ -3595,6 +3612,8 @@ async fn vm_create_storage_class_row() {
             storage_class: Some("local ".to_string()),
             disk_size_gb: Some(5),
             cloud_init: Some("#cloud-config\n".to_string()),
+            boot_mode: None,
+            cmdline: None,
         },
         &OutputFormat::Json,
     )
@@ -3679,6 +3698,8 @@ async fn vm_create_storage_class_rejection_row() {
             storage_class: Some("lvm".to_string()),
             disk_size_gb: Some(5),
             cloud_init: None,
+            boot_mode: None,
+            cmdline: None,
         },
         &OutputFormat::Json,
     )
@@ -10607,5 +10628,154 @@ async fn vm_detail_attached_volume_projection_exposes_qos() {
             "max_bytes_burst": 2_097_152,
             "max_iops_burst": 100
         })
+    );
+}
+
+/// #1253 / ADR-022: `chvctl vm create --boot-mode/--cmdline` wire contract.
+#[tokio::test]
+async fn vm_create_boot_mode_direct_kernel_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    let digest = format!("sha256:{}", "d".repeat(64));
+    sqlx::query(
+        "INSERT INTO images (image_id, display_name, format, source_url, version, status, boot_direct_kernel_capable) \
+         VALUES ('img-boot', 'img-boot', 'raw', '/tmp/img-boot.raw', ?, 'available', 1)",
+    )
+    .bind(std::env::consts::ARCH)
+    .execute(&h.pool)
+    .await
+    .expect("seed capable image");
+    sqlx::query(
+        "INSERT INTO image_boot_sets \
+         (image_id, boot_set_digest, architecture, kernel_release, source_image_digest, kernel_digest, initramfs_digest) \
+         VALUES ('img-boot', ?, ?, '6.8.0-147-generic', ?, ?, ?)",
+    )
+    .bind(&digest)
+    .bind(std::env::consts::ARCH)
+    .bind(format!("sha256:{}", "a".repeat(64)))
+    .bind(format!("sha256:{}", "b".repeat(64)))
+    .bind(format!("sha256:{}", "c".repeat(64)))
+    .execute(&h.pool)
+    .await
+    .expect("seed boot set");
+
+    vm::execute(
+        &client,
+        vm::VmCommands::Create {
+            name: "contract-boot-dk".to_string(),
+            cpu: Some(1),
+            memory: Some("512M".to_string()),
+            image: Some("img-boot".to_string()),
+            network: Some("default".to_string()),
+            node: None,
+            placement: None,
+            anti_affinity_group: None,
+            storage_class: None,
+            disk_size_gb: None,
+            cloud_init: None,
+            boot_mode: Some("direct-kernel".to_string()),
+            cmdline: Some("console=hvc0 root=/dev/vda1 rw".to_string()),
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("direct-kernel create accepted");
+
+    let create_req = h
+        .recorded_requests
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(method, path, _)| method == "POST" && path == "/v1/vms/create")
+        .cloned()
+        .expect("create request recorded");
+    assert_eq!(create_req.2["boot_mode"], "direct_kernel");
+    assert_eq!(create_req.2["cmdline"], "console=hvc0 root=/dev/vda1 rw");
+    for forbidden in [
+        "kernel_path",
+        "initramfs_path",
+        "firmware_path",
+        "boot_set_digest",
+    ] {
+        assert!(
+            create_req.2.get(forbidden).is_none(),
+            "CLI must not inject host paths/digests: {forbidden}"
+        );
+    }
+
+    let row = sqlx::query_as::<_, (Option<i64>, Option<String>, Option<String>, Option<String>)>(
+        "SELECT vds.boot_contract_version, vds.boot_v1_mode, vds.boot_ref_digest, vds.boot_cmdline \
+         FROM vm_desired_state vds JOIN vms v ON v.vm_id = vds.vm_id WHERE v.display_name = 'contract-boot-dk'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .expect("persisted boot row");
+    assert_eq!(row.0, Some(1));
+    assert_eq!(row.1.as_deref(), Some("direct_kernel"));
+    assert_eq!(row.2.as_deref(), Some(digest.as_str()));
+    assert_eq!(row.3.as_deref(), Some("console=hvc0 root=/dev/vda1 rw"));
+
+    // Show alias parses to Get, and detail exposes the logical boot identity.
+    let cli = chvctl::cli::Cli::try_parse_from(["chvctl", "vm", "show", "vm-boot-any"])
+        .expect("vm show alias parses");
+    match cli.command {
+        chvctl::cli::Commands::Vm { command } => {
+            assert!(matches!(command, vm::VmCommands::Get { .. }));
+        }
+        _ => panic!("unexpected command"),
+    }
+}
+
+#[tokio::test]
+async fn vm_create_boot_mode_validation_rows() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+    let before = h.request_count.load(Ordering::SeqCst);
+
+    let cases = [
+        (Some("direct_kernel"), Some("root=/dev/vda1")),
+        (None, Some("root=/dev/vda1")),
+        (Some("direct-kernel"), None),
+        (Some("firmware"), Some("root=/dev/vda1")),
+        (Some("bogus"), None),
+        (Some("direct-kernel"), Some("root=/dev/vda1\nreboot")),
+    ];
+    for (boot_mode, cmdline) in cases {
+        let err = vm::execute(
+            &client,
+            vm::VmCommands::Create {
+                name: "contract-boot-bad".to_string(),
+                cpu: Some(1),
+                memory: Some("512M".to_string()),
+                image: Some("default".to_string()),
+                network: Some("default".to_string()),
+                node: None,
+                placement: None,
+                anti_affinity_group: None,
+                storage_class: None,
+                disk_size_gb: None,
+                cloud_init: None,
+                boot_mode: boot_mode.map(str::to_string),
+                cmdline: cmdline.map(str::to_string),
+            },
+            &OutputFormat::Json,
+        )
+        .await
+        .expect_err("invalid boot selection must fail client-side");
+        assert!(
+            matches!(err, CliError::Parse(_)),
+            "unexpected error: {err:?}"
+        );
+    }
+    assert_eq!(
+        h.request_count.load(Ordering::SeqCst),
+        before,
+        "client-side boot validation must not send requests"
     );
 }

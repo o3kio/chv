@@ -1268,6 +1268,7 @@ name = "chv-controlplane"
 version = "0.4.0"
 dependencies = [
  "axum 0.7.9",
+ "chv-agent-runtime-ch",
  "chv-common",
  "chv-config",
  "chv-controlplane-seed",
@@ -1684,6 +1685,7 @@ dependencies = [
  "axum 0.7.9",
  "bcrypt",
  "cellhv-core-types",
+ "chv-agent-runtime-ch",
  "chv-architecture-reconcile",
  "chv-architecture-validate",
  "chv-common",

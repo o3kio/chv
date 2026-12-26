@@ -18,10 +18,10 @@ use chv_controlplane_service::{
 };
 use chv_controlplane_store::{
     connect_pool, run_migrations, AlertRepository, AlertRuleRepository, AuditLogRepository,
-    AuditOutboxRepository, BackupRepository, BootstrapTokenRepository, ControlPlaneStoreConfig,
-    DesiredStateRepository, EventRepository, NfsMountRepository, NodeRepository,
-    NotificationOutboxRepository, ObservedStateRepository, OperationRepository,
-    VolumeLeaseRepository, VtepRepository,
+    AuditOutboxRepository, BackupRepository, BootFirmwareArtifact, BootFirmwareArtifactRepository,
+    BootstrapTokenRepository, ControlPlaneStoreConfig, DesiredStateRepository, EventRepository,
+    NfsMountRepository, NodeRepository, NotificationOutboxRepository, ObservedStateRepository,
+    OperationRepository, VolumeLeaseRepository, VtepRepository,
 };
 use sqlx::SqlitePool;
 use std::collections::HashMap;
@@ -426,6 +426,41 @@ pub async fn build_service(
 
     let pool = connect_pool(&store_config).await?;
     run_migrations(&pool, Some(&store_config)).await?;
+
+    // #1253 / ADR-022: verify and materialize the node's configured firmware
+    // into the node-local managed boot-artifact store, then persist its
+    // content identity. New v1 firmware VM rows reference this digest; the
+    // configured host path is never stored as VM boot identity. A missing or
+    // invalid configured firmware does not silently downgrade the old
+    // path-based compatibility path during the migration window, but is
+    // reported so v1 firmware creates fail closed at dispatch.
+    let boot_store = chv_agent_runtime_ch::boot_artifacts::boot_artifact_store_for_runtime_dir(
+        &config.agent_runtime_dir,
+    );
+    let firmware_repo = BootFirmwareArtifactRepository::new(pool.clone());
+    match boot_store.register_firmware_file(Path::new(&config.firmware_path)) {
+        Ok(artifact) => {
+            let record = BootFirmwareArtifact {
+                digest: artifact.digest.clone(),
+                size_bytes: artifact.size_bytes,
+                media_type: artifact.media_type.as_str().to_string(),
+                architecture: artifact.architecture.clone(),
+            };
+            firmware_repo.register(&record).await?;
+            tracing::info!(
+                digest = %artifact.digest,
+                size_bytes = artifact.size_bytes,
+                architecture = %artifact.architecture,
+                "registered configured firmware boot artifact identity"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "configured firmware artifact is unavailable; v1 firmware boot dispatch will fail closed"
+            );
+        }
+    }
 
     // Restart reconciliation (#656): the migration state machine is an
     // in-process future, so any non-terminal row at this point belongs to a

@@ -1,4 +1,5 @@
 pub mod adapter;
+pub mod boot_artifacts;
 pub mod ch_api;
 pub mod core_runtime;
 #[cfg(target_os = "linux")]

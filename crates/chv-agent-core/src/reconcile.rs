@@ -1716,6 +1716,10 @@ async fn prepare_vm_resources(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // #1253: resolve/verify v1 boot identity from the node-local managed
+    // artifact store before any stord/nwd/filesystem side effect. Failures
+    // are typed and never fall back to the other boot mode.
+    let resolved_boot = vm_spec.resolve_boot_config(runtime_dir)?;
     let vm_dir = vm_runtime_dir(runtime_dir, vm_id);
     tokio::fs::create_dir_all(&vm_dir)
         .await
@@ -2188,8 +2192,8 @@ async fn prepare_vm_resources(
             vm_id: vm_id.to_string(),
             cpus: vm_spec.cpus,
             memory_bytes: vm_spec.memory_bytes,
-            kernel_path: PathBuf::from(&vm_spec.kernel_path),
-            firmware_path: vm_spec.firmware_path.as_ref().map(PathBuf::from),
+            kernel_path: resolved_boot.kernel_path,
+            firmware_path: resolved_boot.firmware_path,
             disks,
             nics,
             api_socket_path: vm_dir.join("vm.sock"),
@@ -2197,6 +2201,9 @@ async fn prepare_vm_resources(
             hypervisor_overrides: vm_spec.hypervisor_overrides.clone(),
             vsock,
             platform_identity: vm_spec.platform.clone(),
+            boot_mode: resolved_boot.boot_mode,
+            initramfs_path: resolved_boot.initramfs_path,
+            cmdline: resolved_boot.cmdline,
         },
         prepared,
     ))
@@ -2471,6 +2478,7 @@ fn create_failure_last_error(error: &ChvError) -> String {
         ChvError::BootArtifactMissingEsp { .. } | ChvError::BootArtifactProbeFailed { .. } => {
             error.error_code().to_string()
         }
+        ChvError::Precondition { code, .. } if code.starts_with("BOOT_") => code.clone(),
         _ => error.to_string(),
     }
 }
@@ -7845,6 +7853,10 @@ mod tests {
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         runtime
             .create_vm("vm-orphan", "1", &config, None)
@@ -7886,6 +7898,10 @@ mod tests {
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         runtime
             .create_vm("vm-drain-1", "1", &config1, None)
@@ -7906,6 +7922,10 @@ mod tests {
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         runtime
             .create_vm("vm-drain-2", "1", &config2, None)
@@ -8003,6 +8023,10 @@ mod tests {
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         runtime
             .create_vm("vm-already", "1", &config, None)
@@ -8070,6 +8094,10 @@ mod tests {
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         runtime.create_vm("vm-1", "1", &config, None).await.unwrap();
         runtime.stop_vm("vm-1", false, None).await.unwrap();
@@ -8120,6 +8148,10 @@ mod tests {
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         runtime.create_vm("vm-1", "1", &config, None).await.unwrap();
         runtime.stop_vm("vm-1", false, None).await.unwrap();
@@ -8184,6 +8216,10 @@ mod tests {
                 hypervisor_overrides: None,
                 vsock: None,
                 platform_identity: None,
+
+                boot_mode: None,
+                initramfs_path: None,
+                cmdline: None,
             };
             runtime.create_vm("vm-1", "1", &config, None).await.unwrap();
             runtime.stop_vm("vm-1", false, None).await.unwrap();
@@ -8396,6 +8432,10 @@ mod tests {
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         runtime.create_vm("vm-1", "1", &config, None).await.unwrap();
         runtime.stop_vm("vm-1", false, None).await.unwrap();
@@ -8913,6 +8953,10 @@ mod tests {
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         runtime
             .create_vm("vm-flip", "1", &config, None)
@@ -8964,6 +9008,10 @@ mod tests {
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         runtime
             .create_vm("vm-1", "1", &config, None)
@@ -9067,6 +9115,10 @@ mod tests {
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
         };
         runtime
             .create_vm("vm-bad", "1", &config, None)

@@ -55,6 +55,35 @@ The following are non-breaking and may ship in a minor release:
 Examples of additive changes in the current surface include new read
 endpoints and new typed error codes. They do not require a `/v2`.
 
+### ADR-022 boot contract additions (additive within `/v1`)
+
+The dual VM boot model adds only optional fields and routes within `/v1`:
+
+- `POST /v1/vms/create` accepts optional `boot_mode` (`firmware` or
+  `direct_kernel`) and `cmdline` (required for `direct_kernel`, forbidden
+  otherwise). Omitted `boot_mode` preserves the historical default (`firmware`).
+  Unknown modes, forbidden field combinations, and host-path or digest override
+  fields (`kernel_path`, `initramfs_path`, `firmware_path`, `boot_set_digest`,
+  `boot_ref_digest`) are refused with `400`/typed codes; the route never accepts
+  arbitrary host paths. New v1 rows persist `boot_contract_version = 1` with
+  content identity; legacy rows continue to dispatch through the historical
+  path compatibility path.
+- `POST /v1/vms` and `POST /v1/vms/get` add optional logical boot identity
+  fields (`boot_mode`, `boot_contract_version`, `boot_set_digest`,
+  `firmware_digest`, `kernel_release`, `cmdline`). Legacy rows report
+  `boot_mode = firmware` and null v1 fields. Managed host artifact paths are
+  never exposed.
+- `POST /v1/images/prepare-boot` (admin/operator) inspects a local registered
+  image read-only and registers a verified kernel/optional-initramfs boot set
+  for direct-kernel boot. It accepts the image id/name selector only (no host
+  path override), is idempotent for an already prepared matching image, and
+  refuses unsupported images, mismatched kernel/initramfs sets, unsupported
+  architectures, or unavailable artifacts with typed `422` codes.
+
+All new fields and response metadata are additive; clients that ignore unknown
+fields keep working. Direct-kernel boot is code-supported and unqualified;
+firmware remains the default.
+
 ## What is breaking and requires a new major path
 
 The following require a new major HTTP prefix (for example `/v2`) and a

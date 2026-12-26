@@ -48,7 +48,15 @@ INSERT INTO vm_desired_state (
     vsock_enabled,
     requested_at,
     updated_at,
-    platform_uuid
+    platform_uuid,
+    boot_contract_version,
+    boot_v1_mode,
+    boot_ref_digest,
+    boot_cmdline,
+    boot_kernel_release,
+    boot_ref_size_bytes,
+    boot_ref_media_type,
+    boot_ref_architecture
 )
 VALUES (
     $1,
@@ -65,7 +73,15 @@ VALUES (
     COALESCE($12, 0),
     strftime('%Y-%m-%dT%H:%M:%SZ', $13 / 1000.0, 'unixepoch'),
     strftime('%Y-%m-%dT%H:%M:%SZ', $13 / 1000.0, 'unixepoch'),
-    $14
+    $14,
+    $15,
+    $16,
+    $17,
+    $18,
+    $19,
+    $20,
+    $21,
+    $22
 )
 ON CONFLICT (vm_id) DO UPDATE SET
     desired_generation = EXCLUDED.desired_generation,
@@ -82,7 +98,43 @@ ON CONFLICT (vm_id) DO UPDATE SET
     requested_at = EXCLUDED.requested_at,
     updated_at = EXCLUDED.updated_at,
     -- #1250: identity is assigned once and never regenerated/client-overwritable.
-    platform_uuid = COALESCE(vm_desired_state.platform_uuid, EXCLUDED.platform_uuid)
+    platform_uuid = COALESCE(vm_desired_state.platform_uuid, EXCLUDED.platform_uuid),
+    -- #1253 / ADR-022: v1 boot identity is preserved when an unrelated
+    -- fragment/update omits it; an explicit v1 write replaces the whole
+    -- boot tuple atomically (including clearing fields that the new mode
+    -- does not carry, e.g. cmdline on a firmware switch).
+    boot_contract_version = CASE
+        WHEN EXCLUDED.boot_contract_version IS NULL THEN vm_desired_state.boot_contract_version
+        ELSE EXCLUDED.boot_contract_version
+    END,
+    boot_v1_mode = CASE
+        WHEN EXCLUDED.boot_contract_version IS NULL THEN vm_desired_state.boot_v1_mode
+        ELSE EXCLUDED.boot_v1_mode
+    END,
+    boot_ref_digest = CASE
+        WHEN EXCLUDED.boot_contract_version IS NULL THEN vm_desired_state.boot_ref_digest
+        ELSE EXCLUDED.boot_ref_digest
+    END,
+    boot_cmdline = CASE
+        WHEN EXCLUDED.boot_contract_version IS NULL THEN vm_desired_state.boot_cmdline
+        ELSE EXCLUDED.boot_cmdline
+    END,
+    boot_kernel_release = CASE
+        WHEN EXCLUDED.boot_contract_version IS NULL THEN vm_desired_state.boot_kernel_release
+        ELSE EXCLUDED.boot_kernel_release
+    END,
+    boot_ref_size_bytes = CASE
+        WHEN EXCLUDED.boot_contract_version IS NULL THEN vm_desired_state.boot_ref_size_bytes
+        ELSE EXCLUDED.boot_ref_size_bytes
+    END,
+    boot_ref_media_type = CASE
+        WHEN EXCLUDED.boot_contract_version IS NULL THEN vm_desired_state.boot_ref_media_type
+        ELSE EXCLUDED.boot_ref_media_type
+    END,
+    boot_ref_architecture = CASE
+        WHEN EXCLUDED.boot_contract_version IS NULL THEN vm_desired_state.boot_ref_architecture
+        ELSE EXCLUDED.boot_ref_architecture
+    END
 WHERE vm_desired_state.desired_generation <= EXCLUDED.desired_generation
 "#;
 
@@ -766,6 +818,35 @@ impl DesiredStateRepository {
             .bind(input.vsock_enabled)
             .bind(input.requested_unix_ms)
             .bind(input.platform_uuid.as_deref())
+            .bind(input.boot.as_ref().map(|boot| boot.contract_version))
+            .bind(input.boot.as_ref().map(|boot| boot.mode.as_str()))
+            .bind(input.boot.as_ref().map(|boot| boot.ref_digest.as_str()))
+            .bind(input.boot.as_ref().and_then(|boot| boot.cmdline.as_deref()))
+            .bind(
+                input
+                    .boot
+                    .as_ref()
+                    .and_then(|boot| boot.kernel_release.as_deref()),
+            )
+            .bind(
+                input
+                    .boot
+                    .as_ref()
+                    .and_then(|boot| boot.ref_size_bytes)
+                    .map(|size| size as i64),
+            )
+            .bind(
+                input
+                    .boot
+                    .as_ref()
+                    .and_then(|boot| boot.ref_media_type.as_deref()),
+            )
+            .bind(
+                input
+                    .boot
+                    .as_ref()
+                    .and_then(|boot| boot.ref_architecture.as_deref()),
+            )
             .execute(&mut *tx)
             .await?;
 
@@ -2385,7 +2466,43 @@ pub struct VmDesiredStateInput {
     /// an existing persisted value and leaves a new row NULL for
     /// [`DesiredStateRepository::ensure_vm_platform_uuid`] to fill at dispatch.
     pub platform_uuid: Option<String>,
+    /// #1253 / ADR-022 explicit v1 boot identity. `None` leaves existing v1
+    /// columns untouched (legacy rows stay NULL and dispatch compatibly).
+    pub boot: Option<VmBootDesiredState>,
     pub requested_unix_ms: i64,
+}
+
+/// Normalized durable v1 boot identity persisted on `vm_desired_state`.
+///
+/// Only content identity and the direct-kernel command line are stored; no
+/// node-local artifact paths ever cross the control-plane store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VmBootDesiredState {
+    pub contract_version: i64,
+    pub mode: VmBootDesiredStateMode,
+    pub ref_digest: String,
+    /// Full v1 firmware artifact metadata for firmware boot; direct-kernel
+    /// boot carries only the content-addressed boot-set digest above.
+    pub ref_size_bytes: Option<u64>,
+    pub ref_media_type: Option<String>,
+    pub ref_architecture: Option<String>,
+    pub cmdline: Option<String>,
+    pub kernel_release: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VmBootDesiredStateMode {
+    Firmware,
+    DirectKernel,
+}
+
+impl VmBootDesiredStateMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Firmware => "firmware",
+            Self::DirectKernel => "direct_kernel",
+        }
+    }
 }
 
 #[derive(Clone)]

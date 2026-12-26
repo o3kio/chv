@@ -26,6 +26,7 @@ pub enum VmCommands {
         label: Option<String>,
     },
     /// Get details of a specific VM
+    #[command(alias = "show")]
     Get {
         /// VM identifier
         vm_id: String,
@@ -70,6 +71,16 @@ pub enum VmCommands {
         /// Cloud-init userdata, or `@file` to read it from a file (#372 DP9)
         #[arg(long)]
         cloud_init: Option<String>,
+        /// Boot mode: `firmware` (default) or `direct-kernel` (ADR-022).
+        /// Firmware boot remains the default; direct kernel requires an image
+        /// with a verified boot artifact set prepared.
+        #[arg(long, value_name = "MODE")]
+        boot_mode: Option<String>,
+        /// Direct-kernel command line (required with `--boot-mode direct-kernel`;
+        /// forbidden otherwise). Kernel/initramfs/firmware host paths are not
+        /// accepted by the API.
+        #[arg(long, value_name = "CMDLINE")]
+        cmdline: Option<String>,
     },
     /// Start a virtual machine
     Start {
@@ -632,6 +643,8 @@ pub async fn execute_with_confirmation(
             storage_class,
             disk_size_gb,
             cloud_init,
+            boot_mode,
+            cmdline,
         } => {
             // Field names follow the BFF create_vm contract: cpu_count,
             // memory_bytes, image_ref, network_id (the legacy "cpu"/"memory"/
@@ -726,6 +739,37 @@ pub async fn execute_with_confirmation(
             }
             if let Some(userdata) = cloud_init {
                 body["cloud_init_userdata"] = json!(resolve_cloud_init_userdata(&userdata)?);
+            }
+            // ADR-022 explicit boot selection. CLI spelling is `direct-kernel`;
+            // the HTTP/JSON contract value is `direct_kernel`.
+            if let Some(raw_mode) = boot_mode {
+                let mode = match raw_mode.trim() {
+                    "firmware" => "firmware",
+                    "direct-kernel" => "direct_kernel",
+                    other => {
+                        return Err(CliError::Parse(format!(
+                            "invalid --boot-mode {other:?}: must be 'firmware' or 'direct-kernel'"
+                        )))
+                    }
+                };
+                body["boot_mode"] = json!(mode);
+            }
+            if let Some(cmdline) = cmdline {
+                if body.get("boot_mode").and_then(Value::as_str) != Some("direct_kernel") {
+                    return Err(CliError::Parse(
+                        "--cmdline requires --boot-mode direct-kernel".into(),
+                    ));
+                }
+                cellhv_core_types::validate_boot_cmdline("cmdline", &cmdline)
+                    .map_err(|e| CliError::Parse(format!("invalid --cmdline: {e}")))?;
+                body["cmdline"] = json!(cmdline);
+            }
+            if body.get("boot_mode").and_then(Value::as_str) == Some("direct_kernel")
+                && body.get("cmdline").is_none()
+            {
+                return Err(CliError::Parse(
+                    "--boot-mode direct-kernel requires --cmdline".into(),
+                ));
             }
             let resp = client.post("/v1/vms/create", &body).await?;
             output::print_status(format, create_acceptance_line(&name, &resp)?);

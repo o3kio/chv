@@ -52,6 +52,7 @@ mod architectures;
 mod audit_log;
 pub mod audit_outbox;
 mod backups;
+mod boot_artifacts;
 mod bootstrap_tokens;
 mod certificate_revocations;
 mod credential_crypto;
@@ -118,6 +119,7 @@ pub use backups::{
     BackupRepository, BackupRestoreCreateInput, BackupRestoreRow, BackupScheduleCreateInput,
     BackupScheduleRow, BackupScheduleUpdateInput,
 };
+pub use boot_artifacts::{BootFirmwareArtifact, BootFirmwareArtifactRepository};
 pub use bootstrap_tokens::{BootstrapTokenRepository, BootstrapTokenValidation};
 pub use certificate_revocations::{
     normalize_chv_certificate_serial, CertificateRevocationRepository, NodeCertificateRevocation,
@@ -130,10 +132,10 @@ pub use db::{
 };
 pub use desired_state::{
     CloneTargetMaterialization, CloneTargetSpec, DesiredStateRepository, NetworkDesiredStateInput,
-    NetworkL2Input, NetworkStatusPatchInput, VmDesiredStateInput, VmMetadataPatchInput,
-    VmNicDesiredStateRow, VmPowerStatePatchInput, VmResourcesPatchInput,
-    VolumeAttachmentPatchInput, VolumeDesiredStateInput, VolumeResizePatchInput,
-    VolumeSnapshotPatchInput, VolumeSummaryRow,
+    NetworkL2Input, NetworkStatusPatchInput, VmBootDesiredState, VmBootDesiredStateMode,
+    VmDesiredStateInput, VmMetadataPatchInput, VmNicDesiredStateRow, VmPowerStatePatchInput,
+    VmResourcesPatchInput, VolumeAttachmentPatchInput, VolumeDesiredStateInput,
+    VolumeResizePatchInput, VolumeSnapshotPatchInput, VolumeSummaryRow,
 };
 pub use enrollment::{
     commit_enrollment, EnrollmentCommit, EnrollmentCommitOutcome, FabricIdentityCommit,

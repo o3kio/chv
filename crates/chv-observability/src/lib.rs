@@ -35,6 +35,87 @@ pub const CHV_GRPC_SERVER_DURATION_SECONDS: &str = "chv_grpc_server_duration_sec
 pub const CHV_VM_OPS_TOTAL: &str = "chv_vm_ops_total";
 pub const CHV_VM_OP_DURATION_SECONDS: &str = "chv_vm_op_duration_seconds";
 
+// ---------------------------------------------------------------------------
+// ADR-022 VM boot observability (contract §21)
+//
+// Labels are deliberately bounded and never include VM ID, image ID, artifact
+// digest, host path, or kernel release.
+//   * `chv_vm_boot_operations_total{boot_mode, result}`
+//   * `chv_vm_boot_stage_duration_seconds{boot_mode, stage}`
+// ---------------------------------------------------------------------------
+pub const CHV_VM_BOOT_OPERATIONS_TOTAL: &str = "chv_vm_boot_operations_total";
+pub const CHV_VM_BOOT_STAGE_DURATION_SECONDS: &str = "chv_vm_boot_stage_duration_seconds";
+
+/// Bounded boot-mode label values (contract §3/§21).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmBootModeLabel {
+    Firmware,
+    DirectKernel,
+}
+
+impl VmBootModeLabel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Firmware => "firmware",
+            Self::DirectKernel => "direct_kernel",
+        }
+    }
+}
+
+/// Bounded lifecycle timing stages (ADR-022 §13). Stages that cannot be
+/// observed in the current runtime are declared but never emitted with
+/// invented values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmBootStage {
+    /// Create acceptance to VMM-created (`vm.create` accepted).
+    CreateToVmmCreated,
+    /// Start request to first serial-console output.
+    StartToFirstConsoleOutput,
+    /// Boot request (`vm.boot`/`vm.reboot`) to observed Linux kernel banner.
+    BootStartToKernelBanner,
+    /// Kernel banner to the configured userspace-ready marker.
+    KernelBannerToUserspaceReady,
+}
+
+impl VmBootStage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CreateToVmmCreated => "create_to_vmm_created",
+            Self::StartToFirstConsoleOutput => "start_to_first_console_output",
+            Self::BootStartToKernelBanner => "boot_start_to_kernel_banner",
+            Self::KernelBannerToUserspaceReady => "kernel_banner_to_userspace_ready",
+        }
+    }
+}
+
+/// Record one completed boot-mode operation with bounded labels.
+pub fn record_vm_boot_operation(boot_mode: VmBootModeLabel, succeeded: bool) {
+    metrics::counter!(
+        CHV_VM_BOOT_OPERATIONS_TOTAL,
+        "boot_mode" => boot_mode.as_str(),
+        "result" => if succeeded { "ok" } else { "err" }
+    )
+    .increment(1);
+}
+
+/// Record one separated lifecycle stage duration with bounded labels.
+pub fn record_vm_boot_stage(
+    boot_mode: VmBootModeLabel,
+    stage: VmBootStage,
+    duration: std::time::Duration,
+) {
+    metrics::histogram!(
+        CHV_VM_BOOT_STAGE_DURATION_SECONDS,
+        "boot_mode" => boot_mode.as_str(),
+        "stage" => stage.as_str()
+    )
+    .record(duration.as_secs_f64());
+}
+
+const VM_BOOT_STAGE_DURATION_BUCKETS: &[f64] = &[
+    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 45.0, 60.0, 120.0, 300.0,
+];
+
 /// Buckets for the VM lifecycle duration histogram.
 ///
 /// The Prometheus alert and recording rules read
@@ -265,12 +346,16 @@ pub fn install_prometheus_recorder() -> Result<(), Box<dyn std::error::Error>> {
         });
     let builder = with_buckets(
         with_buckets(
-            with_buckets(builder, CHV_VM_OP_DURATION_SECONDS, VM_OP_DURATION_BUCKETS),
-            CHV_GRPC_SERVER_DURATION_SECONDS,
-            GRPC_SERVER_DURATION_BUCKETS,
+            with_buckets(
+                with_buckets(builder, CHV_VM_OP_DURATION_SECONDS, VM_OP_DURATION_BUCKETS),
+                CHV_GRPC_SERVER_DURATION_SECONDS,
+                GRPC_SERVER_DURATION_BUCKETS,
+            ),
+            HTTP_REQUEST_DURATION_SECONDS,
+            HTTP_REQUEST_DURATION_BUCKETS,
         ),
-        HTTP_REQUEST_DURATION_SECONDS,
-        HTTP_REQUEST_DURATION_BUCKETS,
+        CHV_VM_BOOT_STAGE_DURATION_SECONDS,
+        VM_BOOT_STAGE_DURATION_BUCKETS,
     );
     let recorder = builder.build_recorder();
     let handle = recorder.handle();
@@ -423,5 +508,74 @@ impl Metrics {
             "action" => action.to_string()
         )
         .increment(bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vm_boot_metric_labels_are_bounded_and_never_carry_identity() {
+        assert_eq!(VmBootModeLabel::Firmware.as_str(), "firmware");
+        assert_eq!(VmBootModeLabel::DirectKernel.as_str(), "direct_kernel");
+        let stages = [
+            VmBootStage::CreateToVmmCreated.as_str(),
+            VmBootStage::StartToFirstConsoleOutput.as_str(),
+            VmBootStage::BootStartToKernelBanner.as_str(),
+            VmBootStage::KernelBannerToUserspaceReady.as_str(),
+        ];
+        assert_eq!(
+            stages,
+            [
+                "create_to_vmm_created",
+                "start_to_first_console_output",
+                "boot_start_to_kernel_banner",
+                "kernel_banner_to_userspace_ready",
+            ]
+        );
+
+        install_prometheus_recorder().expect("install recorder");
+        record_vm_boot_operation(VmBootModeLabel::Firmware, true);
+        record_vm_boot_operation(VmBootModeLabel::DirectKernel, false);
+        record_vm_boot_stage(
+            VmBootModeLabel::DirectKernel,
+            VmBootStage::BootStartToKernelBanner,
+            std::time::Duration::from_millis(250),
+        );
+        let rendered = prometheus_handle().expect("handle").render();
+        assert!(rendered
+            .contains("chv_vm_boot_operations_total{boot_mode=\"firmware\",result=\"ok\"} 1"));
+        assert!(rendered.contains(
+            "chv_vm_boot_operations_total{boot_mode=\"direct_kernel\",result=\"err\"} 1"
+        ));
+        assert!(
+            rendered.contains("chv_vm_boot_stage_duration_seconds_bucket{boot_mode=\"direct_kernel\",stage=\"boot_start_to_kernel_banner\""),
+            "stage histogram must export bounded boot_mode/stage labels: {rendered}"
+        );
+        // Only the declared bounded label keys are present on these metrics.
+        for line in rendered.lines().filter(|line| {
+            line.starts_with("chv_vm_boot_operations_total{")
+                || line.starts_with("chv_vm_boot_stage_duration_seconds_")
+        }) {
+            let labels = line
+                .split_once('{')
+                .and_then(|(_, rest)| rest.split_once('}'))
+                .map(|(labels, _)| labels)
+                .unwrap_or("");
+            for forbidden in [
+                "vm_id",
+                "image_id",
+                "digest",
+                "path",
+                "kernel_release",
+                "cmdline",
+            ] {
+                assert!(
+                    !labels.contains(forbidden),
+                    "unbounded boot label {forbidden} in {line}"
+                );
+            }
+        }
     }
 }

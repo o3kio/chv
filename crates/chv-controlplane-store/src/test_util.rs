@@ -46,6 +46,28 @@ pub async fn seed_test_users(pool: &StorePool) {
     }
 }
 
+/// Seed a deterministic firmware artifact identity for BFF create tests.
+///
+/// Production v1 firmware creates reference the identity persisted by
+/// control-plane bootstrap from the node's managed boot-artifact store.
+/// Integration tests do not materialize a firmware file, so they seed an
+/// equivalent content-addressed row for the host architecture.
+pub async fn seed_test_firmware_artifact(pool: &StorePool) {
+    let architecture = std::env::consts::ARCH;
+    let digest = format!("sha256:{}", "a".repeat(64));
+    sqlx::query(
+        "INSERT OR REPLACE INTO boot_firmware_artifacts \
+         (digest, size_bytes, media_type, architecture, created_at) \
+         VALUES (?, 4194304, 'application/vnd.chv.boot.firmware', ?, \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .bind(&digest)
+    .bind(architecture)
+    .execute(pool)
+    .await
+    .unwrap_or_else(|e| panic!("failed to seed test firmware artifact: {e}"));
+}
+
 pub struct TestDb {
     pub pool: StorePool,
 }

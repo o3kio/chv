@@ -281,7 +281,12 @@ pub async fn list_vms(
                  WHERE resource_kind = 'vm' AND resource_id = v.vm_id
                  ORDER BY requested_at DESC, operation_id ASC LIMIT 1),
                 ''
-            ) AS last_task
+            ) AS last_task,
+            vds.boot_contract_version AS boot_contract_version,
+            vds.boot_v1_mode AS boot_v1_mode,
+            vds.boot_ref_digest AS boot_ref_digest,
+            vds.boot_cmdline AS boot_cmdline,
+            vds.boot_kernel_release AS boot_kernel_release
         {from_sql}
         {where_sql}
         ORDER BY {order_clause}
@@ -302,6 +307,21 @@ pub async fn list_vms(
     let items: Vec<Value> = rows
         .into_iter()
         .map(|r| {
+            let boot_mode = r
+                .boot_v1_mode
+                .clone()
+                .filter(|mode| mode == "firmware" || mode == "direct_kernel")
+                .unwrap_or_else(|| "firmware".to_string());
+            let boot_set_digest = if boot_mode == "direct_kernel" {
+                r.boot_ref_digest.clone()
+            } else {
+                None
+            };
+            let firmware_digest = if boot_mode == "firmware" {
+                r.boot_ref_digest.clone()
+            } else {
+                None
+            };
             json!({
                 "vm_id": r.vm_id,
                 "name": r.name,
@@ -322,6 +342,12 @@ pub async fn list_vms(
                 "volume_count": r.volume_count,
                 "nic_count": r.nic_count,
                 "last_task": r.last_task,
+                "boot_mode": boot_mode,
+                "boot_contract_version": r.boot_contract_version,
+                "boot_set_digest": boot_set_digest,
+                "firmware_digest": firmware_digest,
+                "kernel_release": r.boot_kernel_release,
+                "cmdline": r.boot_cmdline,
             })
         })
         .collect();
@@ -473,6 +499,11 @@ pub async fn get_vm(
                  WHEN vds.memory_bytes >= 1024 THEN printf('%.1f KiB', CAST(vds.memory_bytes AS REAL)/1024.0)
                  ELSE printf('%d B', vds.memory_bytes) END AS memory,
             vds.platform_uuid AS platform_uuid,
+            vds.boot_contract_version AS boot_contract_version,
+            vds.boot_v1_mode AS boot_v1_mode,
+            vds.boot_ref_digest AS boot_ref_digest,
+            vds.boot_cmdline AS boot_cmdline,
+            vds.boot_kernel_release AS boot_kernel_release,
             COALESCE(snapshot_counts.snapshot_count, 0) AS snapshot_count
         FROM live_vms v
         LEFT JOIN vm_desired_state vds ON v.vm_id = vds.vm_id
@@ -641,6 +672,21 @@ pub async fn get_vm(
                 })
                 .collect();
 
+            let boot_mode = r
+                .boot_v1_mode
+                .clone()
+                .filter(|mode| mode == "firmware" || mode == "direct_kernel")
+                .unwrap_or_else(|| "firmware".to_string());
+            let boot_set_digest = if boot_mode == "direct_kernel" {
+                r.boot_ref_digest.clone()
+            } else {
+                None
+            };
+            let firmware_digest = if boot_mode == "firmware" {
+                r.boot_ref_digest.clone()
+            } else {
+                None
+            };
             Ok(Json(json!({
                 "summary": {
                     "vm_id": r.vm_id,
@@ -665,6 +711,13 @@ pub async fn get_vm(
                     "snapshot_count": r.snapshot_count,
                     // #1250: read-only stable SMBIOS platform UUID.
                     "platform_uuid": r.platform_uuid,
+                    // ADR-022 boot identity: logical mode/digests only.
+                    "boot_mode": boot_mode,
+                    "boot_contract_version": r.boot_contract_version,
+                    "boot_set_digest": boot_set_digest,
+                    "firmware_digest": firmware_digest,
+                    "kernel_release": r.boot_kernel_release,
+                    "cmdline": r.boot_cmdline,
                 }
             })))
         }
@@ -952,6 +1005,124 @@ pub(crate) fn placement_error(error: PlacementError) -> BffError {
     }
 }
 
+/// Explicit boot-mode selection parsed from the create payload (ADR-022).
+#[derive(Debug, Clone)]
+struct BootSelection {
+    mode: cellhv_core_types::BootMode,
+    direct_kernel: bool,
+    cmdline: Option<String>,
+}
+
+fn parse_boot_selection(payload: &Value) -> Result<BootSelection, BffError> {
+    for forbidden in [
+        "kernel_path",
+        "initramfs_path",
+        "firmware_path",
+        "boot_set_digest",
+        "boot_ref_digest",
+    ] {
+        if payload.get(forbidden).is_some() {
+            return Err(BffError::ClusterApi {
+                status: 400,
+                code: "BOOT_REQUEST_INVALID".into(),
+                message: format!(
+                    "field '{forbidden}' is not accepted: VM boot artifacts are selected by image/boot-set identity, not host paths or client-supplied digests"
+                ),
+            });
+        }
+    }
+    let mode = match payload.get("boot_mode") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => match raw.as_str() {
+            "firmware" => Some(cellhv_core_types::BootMode::Firmware),
+            "direct_kernel" => Some(cellhv_core_types::BootMode::DirectKernel),
+            other => {
+                return Err(BffError::ClusterApi {
+                    status: 400,
+                    code: "BOOT_REQUEST_INVALID".into(),
+                    message: format!(
+                        "unknown boot_mode '{other}': expected 'firmware' or 'direct_kernel'"
+                    ),
+                })
+            }
+        },
+        Some(_) => {
+            return Err(BffError::ClusterApi {
+                status: 400,
+                code: "BOOT_REQUEST_INVALID".into(),
+                message: "boot_mode must be a string ('firmware' or 'direct_kernel')".into(),
+            })
+        }
+    };
+    let cmdline = match payload.get("cmdline") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => {
+            return Err(BffError::ClusterApi {
+                status: 400,
+                code: "BOOT_REQUEST_INVALID".into(),
+                message: "cmdline must be a string".into(),
+            })
+        }
+    };
+    match mode {
+        Some(cellhv_core_types::BootMode::DirectKernel) => {
+            let cmdline = cmdline.ok_or_else(|| BffError::ClusterApi {
+                status: 400,
+                code: "BOOT_REQUEST_INVALID".into(),
+                message: "direct_kernel boot requires cmdline".into(),
+            })?;
+            cellhv_core_types::validate_boot_cmdline("cmdline", &cmdline).map_err(|e| {
+                BffError::ClusterApi {
+                    status: 400,
+                    code: "BOOT_REQUEST_INVALID".into(),
+                    message: format!("invalid cmdline: {e}"),
+                }
+            })?;
+            Ok(BootSelection {
+                mode: cellhv_core_types::BootMode::DirectKernel,
+                direct_kernel: true,
+                cmdline: Some(cmdline),
+            })
+        }
+        Some(cellhv_core_types::BootMode::Firmware) | None => {
+            if cmdline.is_some() {
+                return Err(BffError::ClusterApi {
+                    status: 400,
+                    code: "BOOT_REQUEST_INVALID".into(),
+                    message: "cmdline is only valid with boot_mode 'direct_kernel'".into(),
+                });
+            }
+            Ok(BootSelection {
+                mode: cellhv_core_types::BootMode::Firmware,
+                direct_kernel: false,
+                cmdline: None,
+            })
+        }
+    }
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct ImageBootLookupRow {
+    image_id: String,
+    source_url: Option<String>,
+    boot_direct_kernel_capable: Option<i64>,
+    version: Option<String>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct ImageBootSetRow {
+    boot_set_digest: String,
+    architecture: String,
+    kernel_release: String,
+}
+
+#[derive(Debug, Clone)]
+struct DirectBootResolution {
+    boot_set_digest: String,
+    kernel_release: String,
+}
+
 pub async fn create_vm(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
@@ -961,6 +1132,7 @@ pub async fn create_vm(
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
     tracing::info!("create_vm handler started");
+    let boot_selection = parse_boot_selection(&payload)?;
 
     // Support both legacy BFF payload and CreateVMModal payload
     let display_name = payload
@@ -1030,6 +1202,9 @@ pub async fn create_vm(
     tracing::info!(%image_ref, "create_vm: initial image_ref");
 
     // If image_ref is a real image UUID (not "default"), look up its source_url/path.
+    let mut resolved_image_id: Option<String> = None;
+    let mut resolved_direct_kernel_capable = false;
+    let mut resolved_image_architecture: Option<String> = None;
     if image_ref != "default" && !image_ref.is_empty() {
         tracing::info!(%image_ref, "create_vm: looking up image in DB");
         // Resolve by image_id first; if that misses, by display name —
@@ -1040,30 +1215,40 @@ pub async fn create_vm(
         // source: falling through to the name match could silently
         // resolve a DIFFERENT image whose display_name collides with
         // the id string.
-        let id_row = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT source_url FROM images WHERE image_id = ?",
+        let id_row = sqlx::query_as::<_, ImageBootLookupRow>(
+            "SELECT image_id, source_url, boot_direct_kernel_capable, version FROM images WHERE image_id = ?",
         )
         .bind(&image_ref)
         .fetch_optional(&state.pool)
         .await
         .map_err(|e| BffError::Internal(format!("failed to look up image: {}", e)))?;
-        let (id_hit, source_url) = match id_row {
-            Some(source_url) => (true, source_url),
+        let (id_hit, image_row) = match id_row {
+            Some(row) => (true, Some(row)),
             None => (
                 false,
-                sqlx::query_scalar::<_, Option<String>>(
+                sqlx::query_as::<_, ImageBootLookupRow>(
                     // rowid tiebreaker: created_at has second granularity and
                     // imports within the same second must still resolve
                     // deterministically to the most recently inserted row.
-                    "SELECT source_url FROM images WHERE display_name = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    "SELECT image_id, source_url, boot_direct_kernel_capable, version FROM images WHERE display_name = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 )
                 .bind(&image_ref)
                 .fetch_optional(&state.pool)
                 .await
-                .map_err(|e| BffError::Internal(format!("failed to look up image by name: {}", e)))?
-                .flatten(),
+                .map_err(|e| BffError::Internal(format!("failed to look up image by name: {}", e)))?,
             ),
         };
+        let source_url = image_row.as_ref().and_then(|row| row.source_url.clone());
+        if let Some(row) = image_row.as_ref() {
+            resolved_image_id = Some(row.image_id.clone());
+            resolved_direct_kernel_capable = row.boot_direct_kernel_capable.unwrap_or(0) == 1;
+            resolved_image_architecture = row
+                .version
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+        }
         match source_url {
             // A matched id row with an empty source cannot be a disk
             // seed — and must NOT fall through to the name match
@@ -1102,6 +1287,123 @@ pub async fn create_vm(
             }
         }
     }
+
+    // ADR-022 / #1253: resolve direct-kernel boot capability metadata before
+    // scheduling or host mutation. The server persists only the boot-set
+    // digest and cmdline; node-local paths never cross the API.
+    let direct_boot = if boot_selection.direct_kernel {
+        if resolved_image_id.is_none() {
+            return Err(BffError::ClusterApi {
+                status: 422,
+                code: "BOOT_CAPABILITY_UNSUPPORTED".into(),
+                message: "direct_kernel boot requires a registered image with a verified boot artifact set".into(),
+            });
+        }
+        if !resolved_direct_kernel_capable {
+            return Err(BffError::ClusterApi {
+                status: 422,
+                code: "BOOT_CAPABILITY_UNSUPPORTED".into(),
+                message: "selected image does not advertise direct_kernel boot capability (prepare its boot artifact set first)".into(),
+            });
+        }
+        let image_id = resolved_image_id.as_deref().unwrap_or_default();
+        let row = sqlx::query_as::<_, ImageBootSetRow>(
+            r#"
+            SELECT boot_set_digest, architecture, kernel_release
+            FROM image_boot_sets
+            WHERE image_id = ?
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(image_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to look up image boot set: {}", e)))?
+        .ok_or_else(|| BffError::ClusterApi {
+            status: 422,
+            code: "BOOT_ARTIFACT_SET_MISSING".into(),
+            message:
+                "selected image has direct_kernel capability but no recorded boot artifact set"
+                    .into(),
+        })?;
+        if let Err(error) = cellhv_core_types::BootArtifactSetRef::new(&row.boot_set_digest) {
+            return Err(BffError::Internal(format!(
+                "stored image boot-set digest is invalid: {error}"
+            )));
+        }
+        let current_arch = std::env::consts::ARCH;
+        let declared_arch = resolved_image_architecture
+            .as_deref()
+            .unwrap_or(row.architecture.as_str());
+        if row.architecture != current_arch || declared_arch != row.architecture {
+            return Err(BffError::ClusterApi {
+                status: 422,
+                code: "BOOT_ARCHITECTURE_MISMATCH".into(),
+                message: format!(
+                    "boot set architecture '{}' does not match execution architecture '{current_arch}'",
+                    row.architecture
+                ),
+            });
+        }
+        Some(DirectBootResolution {
+            boot_set_digest: row.boot_set_digest,
+            kernel_release: row.kernel_release,
+        })
+    } else {
+        None
+    };
+
+    // ADR-022 firmware boot: resolve the node's registered firmware content
+    // identity. The configured host path is never accepted from or returned to
+    // the API; only the content-addressed reference is persisted. When no
+    // firmware identity has been registered (e.g. deployments without a
+    // configured firmware file), refuse the create fail-closed rather than
+    // persisting an incomplete v1 boot identity or falling back to a path.
+    let firmware_boot = if boot_selection.direct_kernel {
+        None
+    } else {
+        let repo = chv_controlplane_store::BootFirmwareArtifactRepository::new(state.pool.clone());
+        match repo
+            .latest_for_architecture(std::env::consts::ARCH)
+            .await
+            .map_err(|e| BffError::Internal(format!("failed to look up firmware artifact: {e}")))?
+        {
+            Some(row) => {
+                let media_type: cellhv_core_types::BootArtifactMediaType =
+                    serde_json::from_value(serde_json::Value::String(row.media_type.clone()))
+                        .map_err(|_| {
+                            BffError::Internal(
+                                "registered firmware artifact has an invalid media type".into(),
+                            )
+                        })?;
+                let artifact = cellhv_core_types::BootArtifactRef {
+                    digest: row.digest,
+                    size_bytes: row.size_bytes,
+                    media_type,
+                    architecture: row.architecture,
+                };
+                artifact
+                    .validate(
+                        "boot.firmware",
+                        cellhv_core_types::BootArtifactMediaType::Firmware,
+                    )
+                    .map_err(|e| {
+                        BffError::Internal(format!(
+                            "registered firmware artifact identity is invalid: {e}"
+                        ))
+                    })?;
+                Some(artifact)
+            }
+            None => {
+                return Err(BffError::ClusterApi {
+                    status: 422,
+                    code: "BOOT_ARTIFACT_UNAVAILABLE".into(),
+                    message: "firmware boot requires a registered firmware artifact identity for this architecture".into(),
+                });
+            }
+        }
+    };
 
     let requested_by = claims.sub.clone();
 
@@ -1306,10 +1608,38 @@ pub async fn create_vm(
     // Insert VM desired state. #1250: the stable SMBIOS platform UUID is
     // assigned once by the server at create time.
     let platform_uuid = chv_common::platform::generate_platform_uuid();
+    let boot_contract_version: Option<i64> = Some(1);
+    let boot_v1_mode: Option<&str> = Some(boot_selection.mode.as_str());
+    let boot_ref_digest: Option<&str> = direct_boot
+        .as_ref()
+        .map(|boot| boot.boot_set_digest.as_str())
+        .or_else(|| firmware_boot.as_ref().map(|fw| fw.digest.as_str()));
+    let boot_ref_size_bytes: Option<i64> = firmware_boot.as_ref().map(|fw| fw.size_bytes as i64);
+    let boot_ref_media_type: Option<&str> = firmware_boot.as_ref().map(|fw| fw.media_type.as_str());
+    let boot_ref_architecture: Option<&str> =
+        firmware_boot.as_ref().map(|fw| fw.architecture.as_str());
+    let boot_cmdline: Option<&str> = direct_boot.as_ref().and(boot_selection.cmdline.as_deref());
+    let boot_kernel_release: Option<&str> = direct_boot
+        .as_ref()
+        .map(|boot| boot.kernel_release.as_str());
     sqlx::query(
         r#"
-        INSERT INTO vm_desired_state (vm_id, desired_generation, desired_status, desired_power_state, requested_by, target_node_id, cpu_count, memory_bytes, image_ref, cloud_init_userdata, vsock_enabled, platform_uuid, requested_at, updated_at)
-        VALUES (?, 1, 'Pending', 'Running', ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        INSERT INTO vm_desired_state (
+            vm_id, desired_generation, desired_status, desired_power_state,
+            requested_by, target_node_id, cpu_count, memory_bytes, image_ref,
+            cloud_init_userdata, vsock_enabled, platform_uuid,
+            boot_contract_version, boot_v1_mode, boot_ref_digest, boot_cmdline,
+            boot_kernel_release, boot_ref_size_bytes, boot_ref_media_type,
+            boot_ref_architecture, requested_at, updated_at
+        )
+        VALUES (
+            ?, 1, 'Pending', 'Running',
+            ?, ?, ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?,
+            ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now')
+        )
         "#,
     )
     .bind(&vm_id)
@@ -1321,6 +1651,14 @@ pub async fn create_vm(
     .bind(&cloud_init_userdata)
     .bind(vsock_enabled)
     .bind(&platform_uuid)
+    .bind(boot_contract_version)
+    .bind(boot_v1_mode)
+    .bind(boot_ref_digest)
+    .bind(boot_cmdline)
+    .bind(boot_kernel_release)
+    .bind(boot_ref_size_bytes)
+    .bind(boot_ref_media_type)
+    .bind(boot_ref_architecture)
     .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to insert vm_desired_state: {}", e)))?;
@@ -1664,6 +2002,9 @@ pub async fn create_vm(
         "vm_id": vm_id,
         "summary": format!("Creating VM '{}'", display_name),
         "next_refresh_path": format!("/api/v1/tasks/{}", operation_id),
+        "boot_mode": boot_selection.mode.as_str(),
+        "boot_set_digest": direct_boot.as_ref().map(|boot| boot.boot_set_digest.clone()),
+        "kernel_release": direct_boot.as_ref().map(|boot| boot.kernel_release.clone()),
     })))
 }
 
@@ -3032,6 +3373,11 @@ struct VmRow {
     volume_count: i32,
     nic_count: i32,
     last_task: String,
+    boot_contract_version: Option<i64>,
+    boot_v1_mode: Option<String>,
+    boot_ref_digest: Option<String>,
+    boot_cmdline: Option<String>,
+    boot_kernel_release: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -3053,6 +3399,11 @@ struct VmSummaryRow {
     cpu: String,
     memory: String,
     platform_uuid: Option<String>,
+    boot_contract_version: Option<i64>,
+    boot_v1_mode: Option<String>,
+    boot_ref_digest: Option<String>,
+    boot_cmdline: Option<String>,
+    boot_kernel_release: Option<String>,
     snapshot_count: i32,
 }
 
