@@ -12717,6 +12717,23 @@ impl ProcessCloudHypervisorAdapter {
         vm_id: &str,
         vm_dir: &Path,
     ) -> Result<(), ChvError> {
+        // Do not create the shared guard lock file on every adoption/stop of a
+        // VM that has no restore residue. Only staging entries or a durable pin
+        // can require cleanup or pin validation; when neither is present this
+        // is a no-op. If the directory scan fails, fall through so the guarded
+        // path preserves its existing fail-closed error behavior.
+        let has_restore_residue = match std::fs::read_dir(vm_dir) {
+            Ok(entries) => entries.flatten().any(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with(".restore-staging-")
+                    || name == chv_common::restore_pin::RESTORE_PIN_FILE
+            }),
+            Err(_) => true,
+        };
+        if !has_restore_residue {
+            return Ok(());
+        }
         let _restore_guard_lock = Self::acquire_restore_guard_lock_at(vm_dir).await?;
         match self.liveness_for_marker_vm(vm_id, vm_dir).await? {
             Liveness::Exited => {}
