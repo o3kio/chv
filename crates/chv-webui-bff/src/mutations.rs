@@ -221,6 +221,33 @@ pub trait MutationService: Send + Sync {
             .await
     }
 
+    /// `restore_snapshot` with validated optional CH v53 restore options
+    /// (#1259) and the request's audit-outbox ticket.
+    ///
+    /// Omitted options preserve the legacy path byte-for-byte. The default
+    /// fails closed for explicit overrides so an alternate adapter/test double
+    /// can never silently drop them.
+    async fn restore_snapshot_with_options_and_audit(
+        &self,
+        vm_id: String,
+        source: String,
+        expected_generation: Option<u64>,
+        restore_options: chv_common::restore_options::RestoreOptions,
+        requested_by: String,
+        audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        restore_options
+            .validate()
+            .map_err(|error| BffError::BadRequest(format!("invalid restore options: {error}")))?;
+        if restore_options.is_some() {
+            return Err(BffError::BadRequest(
+                "restore options are not supported by this mutation adapter".into(),
+            ));
+        }
+        self.restore_snapshot_with_audit(vm_id, source, expected_generation, requested_by, audit)
+            .await
+    }
+
     async fn mutate_node(
         &self,
         node_id: String,

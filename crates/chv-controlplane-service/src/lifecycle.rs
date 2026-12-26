@@ -160,13 +160,35 @@ fn validate_restore_snapshot_path(snapshot_path: &str) -> Result<(), ControlPlan
     require_strict_safe_restore_id(file_name, "snapshot_path")
 }
 
-fn restore_snapshot_source_from_correlation(correlation_id: Option<&str>) -> Option<&str> {
-    let value = correlation_id.map(str::trim)?;
-    let value = value.strip_prefix("source=").unwrap_or(value).trim();
-    if value.is_empty() {
-        return None;
-    }
-    Some(value)
+/// Map additive proto restore options to the shared validated options type.
+/// Unknown enum values and invalid combinations fail closed as InvalidArgument.
+pub(crate) fn restore_options_from_proto(
+    request: &proto::RestoreSnapshotRequest,
+) -> Result<chv_common::restore_options::RestoreOptions, ControlPlaneServiceError> {
+    let memory_restore_mode = match proto::MemoryRestoreMode::try_from(request.memory_restore_mode)
+    {
+        Ok(proto::MemoryRestoreMode::Unspecified) => None,
+        Ok(proto::MemoryRestoreMode::Copy) => {
+            Some(chv_common::restore_options::MemoryRestoreMode::Copy)
+        }
+        Ok(proto::MemoryRestoreMode::Ondemand) => {
+            Some(chv_common::restore_options::MemoryRestoreMode::OnDemand)
+        }
+        Err(_) => {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "unknown memory_restore_mode enum value {}",
+                request.memory_restore_mode
+            )))
+        }
+    };
+    let options = chv_common::restore_options::RestoreOptions {
+        prefault: request.prefault,
+        memory_restore_mode,
+    };
+    options
+        .validate()
+        .map_err(|error| ControlPlaneServiceError::InvalidArgument(error.to_string()))?;
+    Ok(options)
 }
 
 #[async_trait]
@@ -4090,6 +4112,7 @@ impl LifecycleServiceImplementation {
         vm_node_id: &NodeId,
         vm_id: &ResourceId,
         source: &str,
+        restore_options: chv_common::restore_options::RestoreOptions,
         expected_generation: u64,
     ) -> Result<Option<CoreRestoreSnapshotReplay>, ControlPlaneServiceError> {
         if expected_generation == 0 {
@@ -4119,13 +4142,41 @@ impl LifecycleServiceImplementation {
             matches.pop()
         } else {
             let dispatch_generation = Self::desired_generation_from_meta(meta)?;
-            let key = format!(
-                "RestoreSnapshot:{}:{}:{}:source={}",
-                vm_node_id, vm_id, dispatch_generation, source
+            let discriminator = chv_common::restore_options::restore_correlation_discriminator(
+                source,
+                restore_options,
             );
-            self.operation_repo
+            let key = format!(
+                "RestoreSnapshot:{}:{}:{}:{}",
+                vm_node_id, vm_id, dispatch_generation, discriminator
+            );
+            let by_key = self
+                .operation_repo
                 .find_restore_snapshot_replay_by_key(&key)
-                .await?
+                .await?;
+            if by_key.is_some() {
+                by_key
+            } else {
+                // A changed options override under the same explicit dispatch
+                // generation must conflict with the original natural identity,
+                // not allocate a second operation.
+                let mut matches = self
+                    .operation_repo
+                    .find_restore_snapshot_replays_by_observation(
+                        vm_id,
+                        source,
+                        Generation::new(expected_generation),
+                    )
+                    .await?;
+                if matches.len() > 1 {
+                    return Err(ControlPlaneServiceError::Conflict(format!(
+                        "multiple RestoreSnapshot operations for vm {vm_id} and source '{source}' \
+                         were journaled with expected_generation {expected_generation}; refusing \
+                         an ambiguous replay"
+                    )));
+                }
+                matches.pop()
+            }
         };
         record
             .map(|record| {
@@ -4134,6 +4185,7 @@ impl LifecycleServiceImplementation {
                     meta,
                     vm_id,
                     source,
+                    restore_options,
                     expected_generation,
                 )
             })
@@ -4146,6 +4198,7 @@ impl LifecycleServiceImplementation {
         meta: &proto::RequestMeta,
         vm_id: &ResourceId,
         source: &str,
+        restore_options: chv_common::restore_options::RestoreOptions,
         expected_generation: u64,
     ) -> Result<CoreRestoreSnapshotReplay, ControlPlaneServiceError> {
         if record.operation_type != "RestoreSnapshot" || record.resource_id.as_ref() != Some(vm_id)
@@ -4163,16 +4216,37 @@ impl LifecycleServiceImplementation {
                 vm_id
             )));
         }
-        let recorded_source =
-            restore_snapshot_source_from_correlation(record.correlation_id.as_deref());
-        if recorded_source != Some(source) {
+        let decoded = chv_common::restore_options::decode_restore_correlation(
+            record.correlation_id.as_deref(),
+        )
+        .map_err(|error| {
+            ControlPlaneServiceError::Conflict(format!(
+                "operation {} has a malformed RestoreSnapshot correlation payload: {error}",
+                record.operation_id
+            ))
+        })?;
+        let Some((recorded_source, recorded_options)) = decoded else {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} already exists for RestoreSnapshot on vm {} with source \
+                 '<missing>', not '{}'",
+                record.operation_id, vm_id, source
+            )));
+        };
+        if recorded_source != source {
             return Err(ControlPlaneServiceError::Conflict(format!(
                 "operation {} already exists for RestoreSnapshot on vm {} with source '{}', \
                  not '{}'",
+                record.operation_id, vm_id, recorded_source, source
+            )));
+        }
+        if recorded_options != restore_options {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} already exists for RestoreSnapshot on vm {} with restore options \
+                 {}, not {}; a replay must repeat the original restore options",
                 record.operation_id,
                 vm_id,
-                recorded_source.unwrap_or("<missing>"),
-                source
+                recorded_options.canonical_token(),
+                restore_options.canonical_token()
             )));
         }
         let recorded_expected = record.expected_generation.ok_or_else(|| {
@@ -12824,6 +12898,14 @@ impl LifecycleService for LifecycleServiceImplementation {
         let request_node_id = Self::parse_node_id(request.node_id.clone())?;
         let vm_id = Self::parse_vm_id(request.vm_id.clone())?;
         let source = request.source.clone();
+        let restore_options = restore_options_from_proto(&request)?;
+        let correlation_payload =
+            chv_common::restore_options::encode_restore_correlation(&source, restore_options);
+        let idempotency_discriminator =
+            chv_common::restore_options::restore_correlation_discriminator(
+                &source,
+                restore_options,
+            );
 
         // Row 4: resolve the durable VM authority explicitly. The historical
         // legacy path (request-node admission, dispatch via durable VM
@@ -12860,6 +12942,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                         &vm_node_id,
                         &vm_id,
                         &source,
+                        restore_options,
                         request.expected_generation,
                     )
                     .await?;
@@ -12927,8 +13010,8 @@ impl LifecycleService for LifecycleServiceImplementation {
                 ResourceKind::Vm,
                 Some(vm_id.clone()),
                 &meta,
-                Some(format!("source={source}")),
-                (!source.is_empty()).then(|| source.clone()),
+                Some(idempotency_discriminator),
+                (!source.is_empty()).then(|| correlation_payload.clone()),
                 None,
                 None,
                 expected_generation,
@@ -12954,6 +13037,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                 &meta,
                 &vm_id,
                 &source,
+                restore_options,
                 request.expected_generation,
             )?;
             match replay.status {
@@ -12998,7 +13082,7 @@ impl LifecycleService for LifecycleServiceImplementation {
         }
 
         if !source.is_empty() {
-            self.backfill_dispatch_payload(&operation_id, operation_created, &source)
+            self.backfill_dispatch_payload(&operation_id, operation_created, &correlation_payload)
                 .await?;
         }
 

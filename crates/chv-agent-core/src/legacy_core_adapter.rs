@@ -184,6 +184,7 @@ pub enum LegacyVmMutation {
         vm_id: String,
         snapshot_path: String,
         expected_generation: u64,
+        restore_options: chv_common::restore_options::RestoreOptions,
     },
 }
 
@@ -463,6 +464,7 @@ pub fn adapt_legacy_vm_mutation(
             vm_id,
             snapshot_path,
             expected_generation,
+            restore_options,
         } => {
             if !chv_common::is_safe_id(&vm_id) {
                 return invalid(
@@ -484,12 +486,16 @@ pub fn adapt_legacy_vm_mutation(
                 );
             }
             let expected_generation = ResourceVersion::new(expected_generation)?;
+            if let Err(error) = restore_options.validate() {
+                return invalid(error.field, &error.reason);
+            }
             (
                 vm_id.clone(),
                 MutationCommand::RestoreSnapshot {
                     vm_id,
                     snapshot_path,
                     expected_generation,
+                    restore_options,
                 },
             )
         }
@@ -2751,6 +2757,42 @@ fn require_non_empty(field: &str, value: &str) -> Result<(), ChvError> {
     Ok(())
 }
 
+/// Parse and validate additive proto restore options (#1259).
+///
+/// Unknown enum values and invalid `prefault=true` + `OnDemand` combinations
+/// fail closed as InvalidArgument before any journal/runtime side effect.
+pub(crate) fn restore_options_from_proto(
+    prefault: Option<bool>,
+    memory_restore_mode: i32,
+) -> Result<chv_common::restore_options::RestoreOptions, ChvError> {
+    let memory_restore_mode = match proto::MemoryRestoreMode::try_from(memory_restore_mode) {
+        Ok(proto::MemoryRestoreMode::Unspecified) => None,
+        Ok(proto::MemoryRestoreMode::Copy) => {
+            Some(chv_common::restore_options::MemoryRestoreMode::Copy)
+        }
+        Ok(proto::MemoryRestoreMode::Ondemand) => {
+            Some(chv_common::restore_options::MemoryRestoreMode::OnDemand)
+        }
+        Err(_) => {
+            return invalid(
+                "memory_restore_mode",
+                &format!("unknown memory_restore_mode enum value {memory_restore_mode}"),
+            )
+        }
+    };
+    let options = chv_common::restore_options::RestoreOptions {
+        prefault,
+        memory_restore_mode,
+    };
+    options
+        .validate()
+        .map_err(|error| ChvError::InvalidArgument {
+            field: error.field.to_string(),
+            reason: error.reason,
+        })?;
+    Ok(options)
+}
+
 fn invalid<T>(field: &str, reason: &str) -> Result<T, ChvError> {
     Err(ChvError::InvalidArgument {
         field: field.to_owned(),
@@ -4479,6 +4521,7 @@ mod tests {
                     vm_id: bad_vm_id.into(),
                     snapshot_path: "snap-1".into(),
                     expected_generation: 1,
+                    restore_options: Default::default(),
                 },
                 version(3),
             )
@@ -5641,6 +5684,7 @@ mod tests {
                 vm_id: "vm-core-restore".into(),
                 snapshot_path: "snap-01".into(),
                 expected_generation: 7,
+                restore_options: Default::default(),
             },
             version(7),
         )
@@ -5649,6 +5693,7 @@ mod tests {
             vm_id,
             snapshot_path,
             expected_generation,
+            restore_options,
         } = relative.submission.command.clone()
         else {
             panic!("expected RestoreSnapshot");
@@ -5656,6 +5701,10 @@ mod tests {
         assert_eq!(vm_id.as_str(), "vm-core-restore");
         assert_eq!(snapshot_path, "snap-01");
         assert_eq!(expected_generation, version(7));
+        assert_eq!(
+            restore_options,
+            chv_common::restore_options::RestoreOptions::default()
+        );
         assert_eq!(
             relative.submission.idempotency_scope,
             "control-plane-node.v1/node/6:node-a/vm/15:vm-core-restore"
@@ -5676,6 +5725,7 @@ mod tests {
                 vm_id: "vm-core-restore".into(),
                 snapshot_path: absolute_path.into(),
                 expected_generation: 7,
+                restore_options: Default::default(),
             },
             version(7),
         )
@@ -5686,6 +5736,7 @@ mod tests {
                 vm_id: VmId::new("vm-core-restore").unwrap(),
                 snapshot_path: absolute_path.into(),
                 expected_generation: version(7),
+                restore_options: Default::default(),
             }
         );
         assert_ne!(
@@ -5694,6 +5745,7 @@ mod tests {
                 vm_id: VmId::new("vm-core-restore").unwrap(),
                 snapshot_path: absolute_path.into(),
                 expected_generation: version(8),
+                restore_options: Default::default(),
             },
             "a changed expected generation must change the command identity"
         );
@@ -5705,6 +5757,7 @@ mod tests {
                 vm_id: "vm-core-restore".into(),
                 snapshot_path: absolute_path.into(),
                 expected_generation: 7,
+                restore_options: Default::default(),
             },
             version(7),
         )
@@ -5720,6 +5773,7 @@ mod tests {
                 vm_id: "vm-core-restore".into(),
                 snapshot_path: boundary_path,
                 expected_generation: 7,
+                restore_options: Default::default(),
             },
             version(7),
         )
@@ -5781,6 +5835,7 @@ mod tests {
                     vm_id: vm_id.into(),
                     snapshot_path,
                     expected_generation,
+                    restore_options: Default::default(),
                 },
                 version(1),
             )
@@ -5790,6 +5845,117 @@ mod tests {
                 "{label} must be InvalidArgument, got {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn restore_options_from_proto_maps_valid_and_refuses_invalid_before_side_effects() {
+        use chv_common::restore_options::{MemoryRestoreMode, RestoreOptions};
+
+        let default = restore_options_from_proto(None, 0).expect("omitted options");
+        assert_eq!(default, RestoreOptions::default());
+        assert!(!default.is_some());
+
+        let copy = restore_options_from_proto(Some(true), proto::MemoryRestoreMode::Copy as i32)
+            .expect("explicit Copy");
+        assert_eq!(
+            copy,
+            RestoreOptions {
+                prefault: Some(true),
+                memory_restore_mode: Some(MemoryRestoreMode::Copy),
+            }
+        );
+
+        let ondemand =
+            restore_options_from_proto(Some(false), proto::MemoryRestoreMode::Ondemand as i32)
+                .expect("explicit OnDemand");
+        assert_eq!(
+            ondemand,
+            RestoreOptions {
+                prefault: Some(false),
+                memory_restore_mode: Some(MemoryRestoreMode::OnDemand),
+            }
+        );
+
+        let conflict =
+            restore_options_from_proto(Some(true), proto::MemoryRestoreMode::Ondemand as i32)
+                .expect_err("prefault + OnDemand must be refused");
+        assert!(
+            matches!(&conflict, ChvError::InvalidArgument { field, reason }
+                if *field == "memory_restore_mode"
+                    && reason.contains("'prefault' cannot be combined with 'memory_restore_mode=ondemand'")),
+            "unexpected conflict: {conflict:?}"
+        );
+
+        let unknown = restore_options_from_proto(None, 99).expect_err("unknown enum must fail");
+        assert!(
+            matches!(&unknown, ChvError::InvalidArgument { field, reason }
+                if *field == "memory_restore_mode"
+                    && reason.contains("unknown memory_restore_mode enum value 99")),
+            "unexpected unknown enum error: {unknown:?}"
+        );
+    }
+
+    #[test]
+    fn restore_snapshot_carrier_adapts_explicit_options_and_refuses_conflict() {
+        use chv_common::restore_options::{MemoryRestoreMode, RestoreOptions};
+
+        let options = RestoreOptions {
+            prefault: Some(false),
+            memory_restore_mode: Some(MemoryRestoreMode::OnDemand),
+        };
+        let adapted = adapt_legacy_vm_mutation(
+            &meta(),
+            "node-a",
+            LegacyVmMutation::RestoreSnapshot {
+                vm_id: "vm-core-restore-opt".into(),
+                snapshot_path: "snap-01".into(),
+                expected_generation: 7,
+                restore_options: options,
+            },
+            version(7),
+        )
+        .expect("explicit restore options must adapt");
+        assert_eq!(
+            adapted.submission.command,
+            MutationCommand::RestoreSnapshot {
+                vm_id: VmId::new("vm-core-restore-opt").unwrap(),
+                snapshot_path: "snap-01".into(),
+                expected_generation: version(7),
+                restore_options: options,
+            }
+        );
+        assert_ne!(
+            adapted.submission.command,
+            MutationCommand::RestoreSnapshot {
+                vm_id: VmId::new("vm-core-restore-opt").unwrap(),
+                snapshot_path: "snap-01".into(),
+                expected_generation: version(7),
+                restore_options: Default::default(),
+            },
+            "explicit options must change command identity"
+        );
+
+        let invalid = adapt_legacy_vm_mutation(
+            &meta(),
+            "node-a",
+            LegacyVmMutation::RestoreSnapshot {
+                vm_id: "vm-core-restore-opt".into(),
+                snapshot_path: "snap-01".into(),
+                expected_generation: 7,
+                restore_options: RestoreOptions {
+                    prefault: Some(true),
+                    memory_restore_mode: Some(MemoryRestoreMode::OnDemand),
+                },
+            },
+            version(7),
+        )
+        .expect_err("invalid options must refuse before journaling");
+        assert!(
+            matches!(&invalid, ChvError::InvalidArgument { field, reason }
+                if *field == "memory_restore_mode"
+                    && reason.contains("'prefault' cannot be combined with 'memory_restore_mode=ondemand'")),
+            "unexpected invalid error: {invalid:?}"
+        );
     }
 
     fn migrate_input(role: proto::MigrationRole) -> CoreMigrateVmInput {

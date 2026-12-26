@@ -2280,6 +2280,7 @@ impl OperationRepository {
     ) -> Result<Vec<RestoreSnapshotReplayRecord>, StoreError> {
         let expected = generation_to_i64(expected_generation)?;
         let prefixed_source = format!("source={source}");
+        let encoded_source_suffix = format!(";source={source}");
         let rows: Vec<RestoreSnapshotReplayRow> = sqlx::query_as(
             "SELECT operation_id, idempotency_key, status, operation_type, resource_kind, \
                     resource_id, desired_generation, expected_generation, correlation_id, \
@@ -2288,7 +2289,9 @@ impl OperationRepository {
              WHERE operation_type = 'RestoreSnapshot' \
                AND resource_id = $1 \
                AND expected_generation = $2 \
-               AND (correlation_id = $3 OR correlation_id = $4) \
+               AND (correlation_id = $3 OR correlation_id = $4 \
+                    OR (correlation_id LIKE 'restore_options_v1=%' \
+                        AND substr(correlation_id, -length($5)) = $5)) \
              ORDER BY requested_at ASC, operation_id ASC \
              LIMIT 2",
         )
@@ -2296,6 +2299,7 @@ impl OperationRepository {
         .bind(expected)
         .bind(source)
         .bind(prefixed_source)
+        .bind(&encoded_source_suffix)
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
@@ -9207,12 +9211,7 @@ async fn validate_restore_expected_generation(
 }
 
 fn restore_snapshot_source_from_correlation(correlation_id: Option<&str>) -> Option<&str> {
-    let value = correlation_id.map(str::trim)?;
-    let value = value.strip_prefix("source=").unwrap_or(value).trim();
-    if value.is_empty() {
-        return None;
-    }
-    Some(value)
+    chv_common::restore_options::decode_restore_correlation_source(correlation_id)
 }
 
 #[allow(clippy::too_many_arguments)] // mirrors the restore replay identity tuple
@@ -9262,15 +9261,21 @@ async fn find_restore_snapshot_natural_replay_tx(
             reason: format!("operation subject {resource_id} does not match vm {vm_id}"),
         });
     }
-    let Some(source) = restore_snapshot_source_from_correlation(correlation_id) else {
-        return Err(StoreError::Conflict {
-            entity: "vm_restore",
-            id: vm_id.to_string(),
-            reason: "RestoreSnapshot natural replay requires a non-empty source".to_string(),
-        });
-    };
+    let (source, requested_options) =
+        chv_common::restore_options::decode_restore_correlation(correlation_id)
+            .map_err(|error| StoreError::Conflict {
+                entity: "vm_restore",
+                id: vm_id.to_string(),
+                reason: format!("malformed RestoreSnapshot correlation payload: {error}"),
+            })?
+            .ok_or_else(|| StoreError::Conflict {
+                entity: "vm_restore",
+                id: vm_id.to_string(),
+                reason: "RestoreSnapshot natural replay requires a non-empty source".to_string(),
+            })?;
     let expected = generation_to_i64(expected_generation)?;
     let prefixed_source = format!("source={source}");
+    let encoded_source_suffix = format!(";source={source}");
     let rows: Vec<RestoreSnapshotReplayRow> = sqlx::query_as(
         "SELECT operation_id, idempotency_key, status, operation_type, resource_kind, \
                 resource_id, desired_generation, expected_generation, correlation_id, \
@@ -9279,7 +9284,9 @@ async fn find_restore_snapshot_natural_replay_tx(
          WHERE operation_type = 'RestoreSnapshot' \
            AND resource_id = $1 \
            AND expected_generation = $2 \
-           AND (correlation_id = $3 OR correlation_id = $4) \
+           AND (correlation_id = $3 OR correlation_id = $4 \
+                OR (correlation_id LIKE 'restore_options_v1=%' \
+                    AND substr(correlation_id, -length($5)) = $5)) \
          ORDER BY requested_at ASC, operation_id ASC \
          LIMIT 2",
     )
@@ -9287,6 +9294,7 @@ async fn find_restore_snapshot_natural_replay_tx(
     .bind(expected)
     .bind(source)
     .bind(prefixed_source)
+    .bind(&encoded_source_suffix)
     .fetch_all(&mut *conn)
     .await?;
     let mut matches = rows
@@ -9302,9 +9310,28 @@ async fn find_restore_snapshot_natural_replay_tx(
             validate_restore_snapshot_replay_record(&record)?;
             validate_restore_snapshot_replay_subject(&record, vm_id)?;
             validate_restore_snapshot_replay_node(&record, vm_id, node_id)?;
-            if restore_snapshot_source_from_correlation(record.correlation_id.as_deref())
-                != Some(source)
-            {
+            let (recorded_source, recorded_options) =
+                chv_common::restore_options::decode_restore_correlation(
+                    record.correlation_id.as_deref(),
+                )
+                .map_err(|error| StoreError::Conflict {
+                    entity: "vm_restore",
+                    id: vm_id.to_string(),
+                    reason: format!(
+                        "operation {} has a malformed RestoreSnapshot correlation payload: \
+                         {error}",
+                        record.operation_id
+                    ),
+                })?
+                .ok_or_else(|| StoreError::Conflict {
+                    entity: "vm_restore",
+                    id: vm_id.to_string(),
+                    reason: format!(
+                        "operation {} has no RestoreSnapshot source",
+                        record.operation_id
+                    ),
+                })?;
+            if recorded_source != source {
                 return Err(StoreError::Conflict {
                     entity: "vm_restore",
                     id: vm_id.to_string(),
@@ -9312,6 +9339,18 @@ async fn find_restore_snapshot_natural_replay_tx(
                         "operation {} was journaled for a different RestoreSnapshot source \
                          than '{source}'",
                         record.operation_id
+                    ),
+                });
+            }
+            if recorded_options != requested_options {
+                return Err(StoreError::Conflict {
+                    entity: "vm_restore",
+                    id: vm_id.to_string(),
+                    reason: format!(
+                        "operation {} was journaled with restore options {}, not {}",
+                        record.operation_id,
+                        recorded_options.canonical_token(),
+                        requested_options.canonical_token()
                     ),
                 });
             }
@@ -11634,6 +11673,137 @@ mod tests {
             .await
             .expect("count operations");
         assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn restore_snapshot_encoded_options_match_by_observation_and_reject_changes() {
+        use chv_common::restore_options::{
+            encode_restore_correlation, MemoryRestoreMode, RestoreOptions,
+        };
+
+        let pool = create_test_pool().await;
+        seed_restore_snapshot_natural_key_case(&pool, "vm-restore-opts", "node-restore-opts").await;
+        let repo = OperationRepository::new(pool.clone());
+        let vm_id = ResourceId::new("vm-restore-opts").unwrap();
+        let options = RestoreOptions {
+            prefault: Some(false),
+            memory_restore_mode: Some(MemoryRestoreMode::OnDemand),
+        };
+        let encoded = encode_restore_correlation("snap-source", options);
+        let first = repo
+            .create_or_get_for_restore_snapshot(
+                &restore_snapshot_operation_input(
+                    "op-restore-opts",
+                    "request:op-restore-opts",
+                    5,
+                    "vm-restore-opts",
+                    &encoded,
+                ),
+                "node-restore-opts",
+                &vm_id,
+                Generation::new(1),
+            )
+            .await
+            .expect("initial restore with encoded options");
+        assert!(first.created);
+
+        let by_observation = repo
+            .find_restore_snapshot_replays_by_observation(&vm_id, "snap-source", Generation::new(1))
+            .await
+            .expect("encoded options row must be observable by its source suffix");
+        assert_eq!(by_observation.len(), 1);
+        assert_eq!(
+            by_observation[0].correlation_id.as_deref(),
+            Some(encoded.as_str())
+        );
+
+        let same = repo
+            .create_or_get_for_restore_snapshot(
+                &restore_snapshot_operation_input(
+                    "op-restore-opts-replay",
+                    "request:op-restore-opts-replay",
+                    5,
+                    "vm-restore-opts",
+                    &encoded,
+                ),
+                "node-restore-opts",
+                &vm_id,
+                Generation::new(1),
+            )
+            .await
+            .expect("identical explicit options replay converges");
+        assert!(!same.created);
+        assert_eq!(same.operation_id.as_str(), "op-restore-opts");
+
+        let changed_options = RestoreOptions {
+            prefault: Some(true),
+            memory_restore_mode: Some(MemoryRestoreMode::Copy),
+        };
+        let changed = encode_restore_correlation("snap-source", changed_options);
+        let conflict = match repo
+            .create_or_get_for_restore_snapshot(
+                &restore_snapshot_operation_input(
+                    "op-restore-opts-changed",
+                    "request:op-restore-opts-changed",
+                    5,
+                    "vm-restore-opts",
+                    &changed,
+                ),
+                "node-restore-opts",
+                &vm_id,
+                Generation::new(1),
+            )
+            .await
+        {
+            Ok(_) => panic!("changed restore options must conflict"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(conflict, StoreError::Conflict { ref reason, .. }
+                if reason.contains("restore options")),
+            "unexpected changed-options conflict: {conflict:?}"
+        );
+
+        sqlx::query("UPDATE operations SET correlation_id = ? WHERE operation_id = ?")
+            .bind("restore_options_v1=garbage;source=snap-source")
+            .bind("op-restore-opts")
+            .execute(&pool)
+            .await
+            .expect("corrupt encoded correlation");
+        let malformed_observation = repo
+            .find_restore_snapshot_replays_by_observation(&vm_id, "snap-source", Generation::new(1))
+            .await;
+        assert!(
+            matches!(malformed_observation, Err(StoreError::Conflict { .. })),
+            "malformed encoded observation must fail closed: {malformed_observation:?}"
+        );
+        let malformed_replay = repo
+            .create_or_get_for_restore_snapshot(
+                &restore_snapshot_operation_input(
+                    "op-restore-opts-malformed",
+                    "request:op-restore-opts-malformed",
+                    5,
+                    "vm-restore-opts",
+                    "snap-source",
+                ),
+                "node-restore-opts",
+                &vm_id,
+                Generation::new(1),
+            )
+            .await;
+        assert!(
+            matches!(malformed_replay, Err(StoreError::Conflict { ref reason, .. })
+                if reason.contains("malformed RestoreSnapshot correlation payload")),
+            "malformed encoded replay must fail closed: {malformed_replay:?}"
+        );
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .expect("count operations");
+        assert_eq!(
+            count, 1,
+            "no option change or malformed row may add operations"
+        );
     }
 
     #[tokio::test]

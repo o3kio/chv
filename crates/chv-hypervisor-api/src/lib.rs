@@ -960,6 +960,35 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
         operation_id: Option<&str>,
     ) -> Result<(), ChvError>;
 
+    /// Restore a snapshot with validated optional Cloud Hypervisor v53
+    /// restore options. Omitted options preserve the legacy behavior.
+    ///
+    /// Adapters that cannot forward explicit options must refuse them fail
+    /// closed instead of silently dropping them; the default does exactly
+    /// that and only delegates when no override was supplied.
+    async fn restore_snapshot_with_options(
+        &self,
+        vm_id: &str,
+        source: &str,
+        options: &chv_common::restore_options::RestoreOptions,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        options
+            .validate()
+            .map_err(|error| ChvError::InvalidArgument {
+                field: error.field.to_string(),
+                reason: error.reason,
+            })?;
+        if options.is_some() {
+            return Err(ChvError::InvalidArgument {
+                field: "restore_options".to_string(),
+                reason: "this hypervisor adapter does not support explicit restore options"
+                    .to_string(),
+            });
+        }
+        self.restore_snapshot(vm_id, source, operation_id).await
+    }
+
     /// Restore a snapshot directory into a freshly spawned VM process,
     /// leaving the VM paused for a supervised resume.
     ///
@@ -978,6 +1007,33 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
         Err(ChvError::Unimplemented {
             reason: "fresh snapshot restore is unsupported by this hypervisor adapter".to_string(),
         })
+    }
+
+    /// Fresh restore with validated optional restore options. Adapters that
+    /// cannot honor explicit overrides refuse them fail closed; omitted
+    /// options delegate to the legacy fresh restore.
+    async fn restore_snapshot_fresh_with_options(
+        &self,
+        vm_id: &str,
+        snapshot_dir: &str,
+        options: &chv_common::restore_options::RestoreOptions,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        options
+            .validate()
+            .map_err(|error| ChvError::InvalidArgument {
+                field: error.field.to_string(),
+                reason: error.reason,
+            })?;
+        if options.is_some() {
+            return Err(ChvError::InvalidArgument {
+                field: "restore_options".to_string(),
+                reason: "this hypervisor adapter does not support explicit restore options"
+                    .to_string(),
+            });
+        }
+        self.restore_snapshot_fresh(vm_id, snapshot_dir, operation_id)
+            .await
     }
 
     // --- Migration ---

@@ -129,8 +129,40 @@ pub mod hypervisor;
 pub mod migration_auth;
 pub mod migration_tuning;
 pub mod platform;
+pub mod restore_options;
+pub mod restore_pin;
 
 pub use clock::{Clock, ManualClock, SystemClock};
+
+/// Streaming SHA-256 helper used by bounded snapshot-artifact fingerprinting.
+pub struct Sha256Hasher {
+    inner: sha2::Sha256,
+}
+
+impl Sha256Hasher {
+    pub fn new() -> Self {
+        use sha2::Digest;
+        Self {
+            inner: sha2::Sha256::new(),
+        }
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        use sha2::Digest;
+        self.inner.update(bytes);
+    }
+
+    pub fn finalize_hex(self) -> String {
+        use sha2::Digest;
+        hex::encode(self.inner.finalize())
+    }
+}
+
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 pub mod types {
     use std::collections::HashMap;

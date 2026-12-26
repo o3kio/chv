@@ -12755,6 +12755,7 @@ fn restore_snapshot_entry(vm_id: &str, op_id: &str, snapshot_path: &str) -> Oper
             vm_id: VmId::new(vm_id).unwrap(),
             snapshot_path: snapshot_path.to_string(),
             expected_generation: ResourceVersion::ONE,
+            restore_options: Default::default(),
         }),
     )
 }
@@ -12766,9 +12767,229 @@ fn write_restore_marker(h: &Harness, vm_id: &str, phase: RestorePhase, path: &st
         &RestoreMarker {
             phase,
             snapshot_path: path.to_string(),
+            restore_options: Default::default(),
         },
     )
     .expect("write restore marker");
+}
+
+fn restore_snapshot_entry_with_options(
+    vm_id: &str,
+    op_id: &str,
+    snapshot_path: &str,
+    restore_options: chv_common::restore_options::RestoreOptions,
+) -> OperationJournalEntry {
+    entry(
+        OperationKind::RestoreSnapshot,
+        vm_id,
+        op_id,
+        envelope(MutationCommand::RestoreSnapshot {
+            vm_id: VmId::new(vm_id).unwrap(),
+            snapshot_path: snapshot_path.to_string(),
+            expected_generation: ResourceVersion::ONE,
+            restore_options,
+        }),
+    )
+}
+
+fn on_demand_restore_pin(canonical_snapshot: &Path) -> chv_common::restore_pin::RestorePin {
+    chv_common::restore_pin::RestorePin {
+        schema_version: chv_common::restore_pin::RESTORE_PIN_SCHEMA_VERSION,
+        memory_restore_mode: chv_common::restore_options::MemoryRestoreMode::OnDemand,
+        canonical_snapshot_path: canonical_snapshot
+            .to_str()
+            .expect("utf8 canonical snapshot")
+            .to_string(),
+        staging_snapshot_path: None,
+        canonical_artifacts: chv_agent_runtime_ch::restore_marker::fingerprint_snapshot_dir(
+            canonical_snapshot,
+        )
+        .expect("fingerprint snapshot"),
+        staging_artifacts: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn restore_snapshot_forwards_explicit_options_and_records_them_in_marker() {
+    use chv_common::restore_options::{MemoryRestoreMode, RestoreOptions};
+
+    let h = harness(None);
+    let vm_id = "vm-restore-options";
+    let snapshot_dir = seed_snapshot_restore(&h, vm_id, "snap-1");
+    let canonical = std::fs::canonicalize(&snapshot_dir).expect("canonical snapshot");
+    let canonical_text = canonical.to_str().expect("utf8 snapshot").to_string();
+    let options = RestoreOptions {
+        prefault: Some(true),
+        memory_restore_mode: Some(MemoryRestoreMode::Copy),
+    };
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry_with_options(
+            vm_id,
+            "op-restore-options",
+            "snap-1",
+            options,
+        ))
+        .await;
+    assert!(result.is_ok(), "explicit options must restore: {result:?}");
+    assert_eq!(
+        h.adapter
+            .restore_snapshot_fresh_options
+            .lock()
+            .unwrap()
+            .as_slice(),
+        &[options],
+        "Core runtime must forward validated options to the adapter"
+    );
+    let marker = read_marker(&vm_dir_path(&h, vm_id))
+        .expect("read marker")
+        .expect("restored marker");
+    assert_eq!(marker.phase, RestorePhase::RestoredPaused);
+    assert_eq!(marker.snapshot_path, canonical_text);
+    assert_eq!(marker.restore_options, options);
+}
+
+#[tokio::test]
+async fn restore_snapshot_option_mismatch_conflicts_before_adapter_call() {
+    use chv_common::restore_options::{MemoryRestoreMode, RestoreOptions};
+
+    let h = harness(None);
+    let vm_id = "vm-restore-options-mismatch";
+    let snapshot_dir = seed_snapshot_restore(&h, vm_id, "snap-1");
+    let canonical = std::fs::canonicalize(&snapshot_dir).expect("canonical snapshot");
+    let canonical_text = canonical.to_str().expect("utf8 snapshot").to_string();
+    let marker_options = RestoreOptions {
+        prefault: Some(true),
+        memory_restore_mode: Some(MemoryRestoreMode::Copy),
+    };
+    write_marker(
+        &vm_dir_path(&h, vm_id),
+        &RestoreMarker {
+            phase: RestorePhase::RestoreIntent,
+            snapshot_path: canonical_text,
+            restore_options: marker_options,
+        },
+    )
+    .expect("write marker");
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry_with_options(
+            vm_id,
+            "op-restore-options-mismatch",
+            "snap-1",
+            RestoreOptions {
+                prefault: Some(false),
+                memory_restore_mode: Some(MemoryRestoreMode::OnDemand),
+            },
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Conflict)),
+        "changed options on recovery must fail closed with Conflict: {result:?}"
+    );
+    assert!(
+        h.adapter
+            .restore_snapshot_fresh_calls
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "option mismatch must refuse before any fresh restore"
+    );
+}
+
+#[tokio::test]
+async fn on_demand_restore_recovery_fails_closed_on_missing_or_tampered_pin() {
+    use chv_common::restore_options::{MemoryRestoreMode, RestoreOptions};
+
+    let h = harness(None);
+    let vm_id = "vm-restore-ondemand-guard";
+    let snapshot_dir = seed_snapshot_restore(&h, vm_id, "snap-1");
+    let canonical = std::fs::canonicalize(&snapshot_dir).expect("canonical snapshot");
+    let canonical_text = canonical.to_str().expect("utf8 snapshot").to_string();
+    let options = RestoreOptions {
+        prefault: Some(false),
+        memory_restore_mode: Some(MemoryRestoreMode::OnDemand),
+    };
+    let vm_dir = vm_dir_path(&h, vm_id);
+    write_marker(
+        &vm_dir,
+        &RestoreMarker {
+            phase: RestorePhase::RestoreIntent,
+            snapshot_path: canonical_text.clone(),
+            restore_options: options,
+        },
+    )
+    .expect("write marker");
+
+    // Missing pin: fail closed before any adapter call.
+    let missing = h
+        .runtime
+        .execute(restore_snapshot_entry_with_options(
+            vm_id,
+            "op-ondemand-missing-pin",
+            "snap-1",
+            options,
+        ))
+        .await;
+    assert!(
+        matches!(missing, Err(RuntimeFailure::Conflict)),
+        "missing OnDemand pin must fail closed: {missing:?}"
+    );
+    assert!(h
+        .adapter
+        .restore_snapshot_fresh_calls
+        .lock()
+        .unwrap()
+        .is_empty());
+
+    // Valid pin but tampered snapshot artifact: fail closed before restore.
+    let pin = on_demand_restore_pin(&canonical);
+    chv_agent_runtime_ch::restore_marker::write_pin(&vm_dir, &pin).expect("write restore pin");
+    let original_state = std::fs::read(canonical.join("state.json")).unwrap();
+    std::fs::write(canonical.join("state.json"), br#"{"tampered":true}"#)
+        .expect("tamper snapshot state");
+    let tampered = h
+        .runtime
+        .execute(restore_snapshot_entry_with_options(
+            vm_id,
+            "op-ondemand-tampered",
+            "snap-1",
+            options,
+        ))
+        .await;
+    assert!(
+        matches!(tampered, Err(RuntimeFailure::Conflict)),
+        "tampered OnDemand backing artifact must fail closed: {tampered:?}"
+    );
+    assert!(h
+        .adapter
+        .restore_snapshot_fresh_calls
+        .lock()
+        .unwrap()
+        .is_empty());
+
+    // Restore bytes: matching pin lets the retry complete and preserves pin.
+    std::fs::write(canonical.join("state.json"), &original_state).expect("restore state");
+    let recovered = h
+        .runtime
+        .execute(restore_snapshot_entry_with_options(
+            vm_id,
+            "op-ondemand-recovered",
+            "snap-1",
+            options,
+        ))
+        .await;
+    assert!(
+        recovered.is_ok(),
+        "matching OnDemand pin must allow recovery: {recovered:?}"
+    );
+    assert_eq!(
+        chv_agent_runtime_ch::restore_marker::read_pin(&vm_dir)
+            .expect("read pin")
+            .as_ref(),
+        Some(&pin),
+        "recovery must not clear the active OnDemand pin"
+    );
 }
 
 #[tokio::test]
@@ -12816,6 +13037,7 @@ async fn restore_snapshot_executes_fresh_restore_and_records_restored_paused_mar
         Some(RestoreMarker {
             phase: RestorePhase::RestoredPaused,
             snapshot_path: canonical_text,
+            restore_options: Default::default(),
         })
     );
 }
@@ -12845,6 +13067,7 @@ async fn restore_snapshot_accepts_authorized_absolute_snapshot_path() {
         Some(RestoreMarker {
             phase: RestorePhase::RestoredPaused,
             snapshot_path: canonical.to_string_lossy().into_owned(),
+            restore_options: Default::default(),
         })
     );
 }
@@ -12877,6 +13100,7 @@ async fn restore_snapshot_refuses_kind_and_subject_mismatches_before_side_effect
             vm_id: VmId::new(vm_id).unwrap(),
             snapshot_path: "snap-1".to_string(),
             expected_generation: ResourceVersion::ONE,
+            restore_options: Default::default(),
         }),
     );
     let result = h.runtime.execute(wrong_subject).await;
@@ -12891,6 +13115,7 @@ async fn restore_snapshot_refuses_kind_and_subject_mismatches_before_side_effect
             vm_id: VmId::new("..").unwrap(),
             snapshot_path: "snap-1".to_string(),
             expected_generation: ResourceVersion::ONE,
+            restore_options: Default::default(),
         }),
     );
     let result = h.runtime.execute(unsafe_vm).await;
@@ -13219,6 +13444,7 @@ async fn restore_snapshot_retry_re_restores_from_restore_intent_and_is_idempoten
         Some(RestoreMarker {
             phase: RestorePhase::RestoredPaused,
             snapshot_path: canonical_text.clone(),
+            restore_options: Default::default(),
         })
     );
     assert_eq!(h.adapter.vm_info(vm_id).await.unwrap().state, "Paused");
@@ -13249,6 +13475,7 @@ async fn restore_snapshot_retry_re_restores_from_restore_intent_and_is_idempoten
         Some(RestoreMarker {
             phase: RestorePhase::RestoredPaused,
             snapshot_path: canonical_text,
+            restore_options: Default::default(),
         })
     );
     assert!(h.adapter.start_calls.lock().unwrap().is_empty());
@@ -13287,6 +13514,7 @@ async fn restore_snapshot_marker_failures_and_wrong_states_fail_closed() {
             Some(RestoreMarker {
                 phase: RestorePhase::RestoreIntent,
                 snapshot_path: canonical_text,
+                restore_options: Default::default(),
             })
         );
     }
@@ -13519,6 +13747,7 @@ async fn restore_snapshot_restored_paused_dead_vmm_retries_fresh_restore() {
         Some(RestoreMarker {
             phase: RestorePhase::RestoredPaused,
             snapshot_path: canonical.clone(),
+            restore_options: Default::default(),
         })
     );
     assert_eq!(h.adapter.vm_info(vm_id).await.unwrap().state, "Paused");
@@ -13571,6 +13800,7 @@ async fn restore_snapshot_adapter_marker_write_failure_leaves_retryable_intent()
         Some(RestoreMarker {
             phase: RestorePhase::RestoreIntent,
             snapshot_path: canonical.clone(),
+            restore_options: Default::default(),
         }),
         "marker-write failure must leave the retryable restore_intent"
     );
@@ -13597,6 +13827,7 @@ async fn restore_snapshot_adapter_marker_write_failure_leaves_retryable_intent()
         Some(RestoreMarker {
             phase: RestorePhase::RestoredPaused,
             snapshot_path: canonical,
+            restore_options: Default::default(),
         })
     );
     assert_eq!(
@@ -13634,6 +13865,7 @@ async fn restore_snapshot_rejects_adapter_success_without_expected_marker() {
         Some(RestoreMarker {
             phase: RestorePhase::RestoreIntent,
             snapshot_path: canonical,
+            restore_options: Default::default(),
         }),
         "Core must not synthesize or advance the marker when the adapter skipped it"
     );
@@ -13672,6 +13904,7 @@ async fn restore_snapshot_adapter_failure_leaves_retryable_intent_marker() {
         Some(RestoreMarker {
             phase: RestorePhase::RestoreIntent,
             snapshot_path: canonical.clone(),
+            restore_options: Default::default(),
         }),
         "failed fresh restore must leave the fail-closed retryable intent"
     );
@@ -13712,6 +13945,7 @@ async fn restore_snapshot_adapter_failure_leaves_retryable_intent_marker() {
         Some(RestoreMarker {
             phase: RestorePhase::RestoredPaused,
             snapshot_path: canonical,
+            restore_options: Default::default(),
         })
     );
     assert!(h.adapter.start_calls.lock().unwrap().is_empty());
@@ -13808,6 +14042,7 @@ async fn restore_snapshot_marker_intent_vm_info_error_proven_dead_retries() {
         Some(RestoreMarker {
             phase: RestorePhase::RestoredPaused,
             snapshot_path: canonical,
+            restore_options: Default::default(),
         })
     );
     assert_eq!(h.adapter.vm_info(vm_id).await.unwrap().state, "Paused");
@@ -13867,6 +14102,7 @@ async fn restore_snapshot_marker_live_process_conflicts_when_vm_info_fails_or_no
             Some(RestoreMarker {
                 phase: RestorePhase::RestoreIntent,
                 snapshot_path: canonical.clone(),
+                restore_options: Default::default(),
             }),
             "{label}: refusal must leave the marker unchanged"
         );

@@ -7,7 +7,8 @@
 //! role denials recorded, reads not recorded, admin-only query/export,
 //! filtering, pagination, and credential redaction.
 
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -62,6 +63,8 @@ struct NoopMutations {
     /// #1249: selects the NMI stub's result so typed refusals are exercised
     /// without journaling or committing the audit ticket.
     nmi_outcome: NmiStubOutcome,
+    /// #1259: records the validated restore options that reach the adapter.
+    restore_options_calls: Arc<Mutex<Vec<chv_common::restore_options::RestoreOptions>>>,
 }
 
 /// #1017 reclaim stub result. Keep `Success` as the default used by
@@ -311,6 +314,23 @@ impl MutationService for NoopMutations {
             vm_id,
             summary: "restore accepted".into(),
         })
+    }
+
+    async fn restore_snapshot_with_options_and_audit(
+        &self,
+        vm_id: String,
+        source: String,
+        expected_generation: Option<u64>,
+        restore_options: chv_common::restore_options::RestoreOptions,
+        requested_by: String,
+        audit: Option<&AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        self.restore_options_calls
+            .lock()
+            .expect("restore options capture poisoned")
+            .push(restore_options);
+        self.restore_snapshot_with_audit(vm_id, source, expected_generation, requested_by, audit)
+            .await
     }
 
     async fn migrate_vm_with_mode_and_audit(
@@ -621,6 +641,24 @@ async fn build_state_with_outcomes(
     reclaim_outcome: ReclaimStubOutcome,
     nmi_outcome: NmiStubOutcome,
 ) -> AppState {
+    build_state_with_runtime_dir(
+        reclaim_outcome,
+        nmi_outcome,
+        PathBuf::from("/var/lib/chv/agent"),
+    )
+    .await
+    .0
+}
+
+async fn build_state_with_runtime_dir(
+    reclaim_outcome: ReclaimStubOutcome,
+    nmi_outcome: NmiStubOutcome,
+    agent_runtime_dir: PathBuf,
+) -> (
+    AppState,
+    Arc<Mutex<Vec<chv_common::restore_options::RestoreOptions>>>,
+) {
+    let restore_options_calls = Arc::new(Mutex::new(Vec::new()));
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -633,7 +671,7 @@ async fn build_state_with_outcomes(
     // test JWTs, so synthetic `sub`s must have rows.
     chv_controlplane_store::test_util::seed_test_users(&pool).await;
 
-    AppState {
+    let state = AppState {
         network_vlan_enabled: false,
         pool: pool.clone(),
         node_repo: NodeRepository::new(pool.clone()),
@@ -666,15 +704,17 @@ async fn build_state_with_outcomes(
             pool: pool.clone(),
             reclaim_outcome,
             nmi_outcome,
+            restore_options_calls: restore_options_calls.clone(),
         }),
         jwt_secret: "test-secret".to_string(),
         console_jwt_secret: "test-console-secret".to_string(),
         monitoring: None,
         monitoring_health: chv_webui_bff::MonitoringHealth::new(),
-        agent_runtime_dir: std::path::PathBuf::from("/var/lib/chv/agent"),
+        agent_runtime_dir,
         cache: chv_webui_bff::BffCache::new(5),
         clock: Arc::new(SystemClock),
-    }
+    };
+    (state, restore_options_calls)
 }
 
 fn token(state: &AppState, sub: &str, username: &str, role: &str) -> String {
@@ -6074,4 +6114,196 @@ async fn fenced_and_read_shaped_bff_routes_write_no_outbox_rows() {
         assert!(all_rows(&state).await.is_empty());
         assert!(outbox_rows(&state).await.is_empty());
     }
+}
+
+#[tokio::test]
+async fn routed_restore_with_explicit_options_reaches_adapter_and_commits_outbox() {
+    use chv_common::restore_options::{MemoryRestoreMode, RestoreOptions};
+
+    let (state, captured) = build_state_with_runtime_dir(
+        ReclaimStubOutcome::Success,
+        NmiStubOutcome::Success,
+        PathBuf::from("/var/lib/chv/agent"),
+    )
+    .await;
+    seed_lifecycle_rows(&state).await;
+    let admin = token(&state, "u-admin", "admin", "admin");
+    let path = "/v1/vms/snapshots/restore";
+
+    let response = send(
+        &state,
+        post_json(
+            path,
+            Some(&admin),
+            serde_json::json!({
+                "snapshot_id": "snap-routed",
+                "prefault": true,
+                "memory_restore_mode": "Copy"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(&body_bytes(response).await);
+    assert_eq!(body["accepted"], serde_json::json!(true));
+    assert!(body.get("warning").is_none());
+
+    let recorded = captured.lock().expect("capture lock").clone();
+    assert_eq!(
+        recorded,
+        vec![RestoreOptions {
+            prefault: Some(true),
+            memory_restore_mode: Some(MemoryRestoreMode::Copy),
+        }],
+        "explicit restore options must reach the adapter"
+    );
+    assert!(
+        all_rows(&state).await.is_empty(),
+        "no direct row; the ticket must be adopted"
+    );
+    let outbox = outbox_rows(&state).await;
+    assert_eq!(outbox.len(), 1, "exactly one committed outbox row");
+    assert_eq!(outbox[0].status, AUDIT_OUTBOX_PENDING);
+    let payload = outbox[0].parse_payload().expect("payload parses");
+    assert_eq!(payload.action, "snapshot.restore");
+    assert_eq!(payload.resource_kind.as_deref(), Some("snapshot"));
+    assert_eq!(payload.resource_id.as_deref(), Some("snap-routed"));
+    assert_eq!(payload.outcome, "success");
+    assert_eq!(payload.status_code, 200);
+}
+
+#[tokio::test]
+async fn routed_ondemand_restore_warns_about_delete_and_commits_outbox() {
+    use chv_common::restore_options::{MemoryRestoreMode, RestoreOptions};
+
+    let (state, captured) = build_state_with_runtime_dir(
+        ReclaimStubOutcome::Success,
+        NmiStubOutcome::Success,
+        PathBuf::from("/var/lib/chv/agent"),
+    )
+    .await;
+    seed_lifecycle_rows(&state).await;
+    let admin = token(&state, "u-admin", "admin", "admin");
+    let path = "/v1/vms/snapshots/restore";
+
+    let response = send(
+        &state,
+        post_json(
+            path,
+            Some(&admin),
+            serde_json::json!({
+                "snapshot_id": "snap-routed",
+                "memory_restore_mode": "OnDemand"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(&body_bytes(response).await);
+    let warning = body["warning"].as_str().expect("OnDemand warning");
+    assert!(warning.contains("OnDemand"), "{warning}");
+    assert!(warning.contains("snap-routed"), "{warning}");
+    assert!(warning.contains("refused"), "{warning}");
+
+    let recorded = captured.lock().expect("capture lock").clone();
+    assert_eq!(
+        recorded,
+        vec![RestoreOptions {
+            prefault: None,
+            memory_restore_mode: Some(MemoryRestoreMode::OnDemand),
+        }]
+    );
+    assert_eq!(outbox_rows(&state).await.len(), 1);
+    assert!(all_rows(&state).await.is_empty());
+}
+
+fn write_valid_ondemand_pin(runtime_dir: &Path, vm_id: &str, snapshot_path: &Path) {
+    let vm_dir = runtime_dir.join("vms").join(vm_id);
+    std::fs::create_dir_all(&vm_dir).expect("vm runtime dir");
+    let pin = chv_common::restore_pin::RestorePin {
+        schema_version: chv_common::restore_pin::RESTORE_PIN_SCHEMA_VERSION,
+        memory_restore_mode: chv_common::restore_options::MemoryRestoreMode::OnDemand,
+        canonical_snapshot_path: snapshot_path.to_string_lossy().to_string(),
+        staging_snapshot_path: None,
+        canonical_artifacts: chv_common::restore_pin::PIN_SNAPSHOT_ARTIFACTS
+            .iter()
+            .map(|name| chv_common::restore_pin::SnapshotFileFingerprint {
+                name: (*name).to_string(),
+                size: 0,
+                sha256: "0".repeat(64),
+            })
+            .collect(),
+        staging_artifacts: Vec::new(),
+    };
+    std::fs::write(
+        vm_dir.join(chv_common::restore_pin::RESTORE_PIN_FILE),
+        serde_json::to_vec(&pin).expect("serialize pin"),
+    )
+    .expect("write pin");
+}
+
+#[tokio::test]
+async fn refused_delete_of_ondemand_pinned_snapshot_records_failed_audit_and_no_side_effects() {
+    let temp = tempfile::tempdir().expect("runtime tempdir");
+    let runtime_dir = temp.path().to_path_buf();
+    let (state, _captured) = build_state_with_runtime_dir(
+        ReclaimStubOutcome::Success,
+        NmiStubOutcome::Success,
+        runtime_dir.clone(),
+    )
+    .await;
+    seed_lifecycle_rows(&state).await;
+    let snapshot_path = runtime_dir
+        .join("vms")
+        .join("abc123")
+        .join("snapshots")
+        .join("snap-routed");
+    std::fs::create_dir_all(&snapshot_path).expect("snapshot dir");
+    std::fs::write(snapshot_path.join("state.json"), b"{}").expect("snapshot state");
+    write_valid_ondemand_pin(&runtime_dir, "abc123", &snapshot_path);
+    let pin_path = runtime_dir
+        .join("vms")
+        .join("abc123")
+        .join(chv_common::restore_pin::RESTORE_PIN_FILE);
+    let admin = token(&state, "u-admin", "admin", "admin");
+    let path = "/v1/vms/snapshots/delete";
+
+    let response = send(
+        &state,
+        post_json(
+            path,
+            Some(&admin),
+            serde_json::json!({"snapshot_id": "snap-routed"}),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = body_json(&body_bytes(response).await);
+    assert_eq!(body["code"], "SNAPSHOT_IN_USE_BY_ONDEMAND_RESTORE");
+
+    assert!(
+        outbox_rows(&state).await.is_empty(),
+        "a refusal must not commit an adopted outbox row"
+    );
+    let rows = rows_for_path(&state, path).await;
+    assert_eq!(rows.len(), 1, "refusal is audited once");
+    assert_eq!(rows[0].action, "snapshot.delete");
+    assert_eq!(rows[0].resource_id.as_deref(), Some("snap-routed"));
+    assert_eq!(rows[0].outcome, "failed");
+    assert_eq!(rows[0].status_code, 409);
+
+    assert_eq!(
+        scalar_count(
+            &state,
+            "SELECT COUNT(*) FROM vm_snapshots WHERE snapshot_id = 'snap-routed'"
+        )
+        .await,
+        1,
+        "refused delete must keep the snapshot row"
+    );
+    assert!(
+        snapshot_path.join("state.json").exists(),
+        "refused delete must keep snapshot artifacts"
+    );
+    assert!(pin_path.exists(), "refused delete must keep the active pin");
 }

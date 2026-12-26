@@ -417,6 +417,29 @@ impl MutationService for RecordingMutations {
         ));
         Ok(vm_response(&vm_id))
     }
+
+    async fn restore_snapshot_with_options_and_audit(
+        &self,
+        vm_id: String,
+        source: String,
+        expected_generation: Option<u64>,
+        restore_options: chv_common::restore_options::RestoreOptions,
+        _requested_by: String,
+        _audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        self.record(format!("restore_snapshot:{vm_id}:{source}"));
+        self.record(format!(
+            "restore_snapshot_options:expected_generation={expected_generation:?}"
+        ));
+        self.record(format!(
+            "restore_snapshot_restore_options:prefault={:?}:memory_restore_mode={:?}",
+            restore_options.prefault,
+            restore_options
+                .memory_restore_mode
+                .map(|mode| mode.as_str())
+        ));
+        Ok(vm_response(&vm_id))
+    }
     async fn mutate_node(
         &self,
         node_id: String,
@@ -2494,6 +2517,8 @@ async fn destructive_confirmation_vm_snapshot_restore_matrix_row() {
                 command: vm::VmSnapshotCommands::Restore {
                     snapshot_id: "snap-1".to_string(),
                     expected_generation: Some(7),
+                    prefault: false,
+                    memory_restore_mode: None,
                     wait: false,
                     timeout: 900,
                 },
@@ -8302,6 +8327,8 @@ async fn vm_snapshot_restore_row() {
             command: vm::VmSnapshotCommands::Restore {
                 snapshot_id: "snap-1".to_string(),
                 expected_generation: Some(7),
+                prefault: false,
+                memory_restore_mode: None,
                 wait: false,
                 timeout: 900,
             },
@@ -8331,6 +8358,8 @@ async fn vm_snapshot_restore_row() {
             command: vm::VmSnapshotCommands::Restore {
                 snapshot_id: "snap-1".to_string(),
                 expected_generation: None,
+                prefault: false,
+                memory_restore_mode: None,
                 wait: false,
                 timeout: 900,
             },
@@ -8346,6 +8375,232 @@ async fn vm_snapshot_restore_row() {
     assert!(bodies[1].get("expected_generation").is_none());
     h.mutations
         .assert_recorded("restore_snapshot_options:expected_generation=None");
+}
+
+/// #1259: advanced restore flags are forwarded only when supplied, validated
+/// locally before confirmation, and OnDemand prints the snapshot-retention
+/// warning without making OnDemand the default.
+#[tokio::test]
+async fn vm_snapshot_restore_options_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    h.seed_vm_observed_state("vm-1", "Stopped", Some("Healthy"), None)
+        .await;
+    h.seed_snapshot("snap-1", "vm-1", "snap-1", false).await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    // Explicit prefault + Copy: both fields forwarded and canonicalized.
+    vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Snapshot {
+            command: vm::VmSnapshotCommands::Restore {
+                snapshot_id: "snap-1".to_string(),
+                expected_generation: Some(7),
+                prefault: true,
+                memory_restore_mode: Some("copy".to_string()),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &Confirmation::assume_yes(),
+    )
+    .await
+    .expect("prefault + Copy restore must dispatch");
+    let bodies = h.request_bodies("POST", "/v1/vms/snapshots/restore");
+    assert_eq!(
+        bodies.last().unwrap(),
+        &serde_json::json!({
+            "snapshot_id": "snap-1",
+            "expected_generation": 7,
+            "prefault": true,
+            "memory_restore_mode": "Copy",
+        })
+    );
+    h.mutations.assert_recorded(
+        "restore_snapshot_restore_options:prefault=Some(true):memory_restore_mode=Some(\"Copy\")",
+    );
+
+    // OnDemand canonicalizes variants and forwards only the supplied field.
+    vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Snapshot {
+            command: vm::VmSnapshotCommands::Restore {
+                snapshot_id: "snap-1".to_string(),
+                expected_generation: None,
+                prefault: false,
+                memory_restore_mode: Some("on_demand".to_string()),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &Confirmation::assume_yes(),
+    )
+    .await
+    .expect("OnDemand restore must dispatch");
+    let bodies = h.request_bodies("POST", "/v1/vms/snapshots/restore");
+    assert_eq!(
+        bodies.last().unwrap(),
+        &serde_json::json!({
+            "snapshot_id": "snap-1",
+            "memory_restore_mode": "OnDemand",
+        })
+    );
+    h.mutations.assert_recorded(
+        "restore_snapshot_restore_options:prefault=None:memory_restore_mode=Some(\"OnDemand\")",
+    );
+
+    // Invalid mode and invalid combination fail before confirmation/request.
+    let requests_before = h.request_count();
+    let calls_before = h.mutations.calls().len();
+    let invalid_mode = vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Snapshot {
+            command: vm::VmSnapshotCommands::Restore {
+                snapshot_id: "snap-1".to_string(),
+                expected_generation: Some(7),
+                prefault: false,
+                memory_restore_mode: Some("Bogus".to_string()),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &Confirmation::non_interactive(),
+    )
+    .await
+    .expect_err("invalid mode must fail locally before confirmation");
+    let message = invalid_mode.to_string();
+    assert!(
+        message.contains("invalid --memory-restore-mode") && message.contains("Copy"),
+        "unexpected invalid mode error: {message}"
+    );
+
+    let conflict = vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Snapshot {
+            command: vm::VmSnapshotCommands::Restore {
+                snapshot_id: "snap-1".to_string(),
+                expected_generation: Some(7),
+                prefault: true,
+                memory_restore_mode: Some("OnDemand".to_string()),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &Confirmation::non_interactive(),
+    )
+    .await
+    .expect_err("prefault + OnDemand must fail locally before confirmation");
+    let message = conflict.to_string();
+    assert!(
+        message.contains("'prefault' cannot be combined with 'memory_restore_mode=ondemand'"),
+        "unexpected conflict error: {message}"
+    );
+    assert_eq!(
+        h.request_count(),
+        requests_before,
+        "local validation failures must send zero requests"
+    );
+    assert_eq!(
+        h.mutations.calls().len(),
+        calls_before,
+        "local validation failures must not dispatch mutations"
+    );
+}
+
+/// #1259 binary-level: OnDemand prints the retention/delete-refusal note; a
+/// default restore omits it.
+#[tokio::test]
+async fn cli_snapshot_restore_ondemand_warning_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    h.seed_vm_observed_state("vm-1", "Stopped", Some("Healthy"), None)
+        .await;
+    h.seed_snapshot("snap-1", "vm-1", "snap-1", false).await;
+    let token = h.seed_jwt_as("operator").await;
+
+    let run = |extra: Vec<&'static str>| {
+        let url = h.url.clone();
+        let token = token.clone();
+        async move {
+            let mut args = vec![
+                "--server",
+                url.as_str(),
+                "--token",
+                token.as_str(),
+                "--yes",
+                "--allow-version-mismatch",
+                "vm",
+                "snapshot",
+                "restore",
+                "snap-1",
+            ];
+            args.extend(extra);
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+                .env(
+                    "XDG_CONFIG_HOME",
+                    "/nonexistent/chvctl-snapshot-restore-options-test",
+                )
+                .args(args)
+                .output()
+                .await
+                .expect("run chvctl vm snapshot restore")
+        }
+    };
+
+    let ondemand = run(vec!["--memory-restore-mode", "OnDemand"]).await;
+    assert!(
+        ondemand.status.success(),
+        "stderr {}",
+        String::from_utf8_lossy(&ondemand.stderr)
+    );
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&ondemand.stdout),
+        String::from_utf8_lossy(&ondemand.stderr)
+    );
+    assert!(
+        combined.contains(
+            "OnDemand restore: keep this snapshot until the VM is stopped or deleted; deleting it is refused while the restore is active."
+        ),
+        "OnDemand restore must surface the delete-refusal warning: {combined}"
+    );
+    let bodies = h.request_bodies("POST", "/v1/vms/snapshots/restore");
+    assert_eq!(
+        bodies.last().unwrap(),
+        &serde_json::json!({
+            "snapshot_id": "snap-1",
+            "memory_restore_mode": "OnDemand",
+        })
+    );
+
+    let default = run(Vec::new()).await;
+    assert!(
+        default.status.success(),
+        "stderr {}",
+        String::from_utf8_lossy(&default.stderr)
+    );
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&default.stdout),
+        String::from_utf8_lossy(&default.stderr)
+    );
+    assert!(
+        !combined.contains("OnDemand restore"),
+        "default restore must not print an OnDemand warning: {combined}"
+    );
+    let bodies = h.request_bodies("POST", "/v1/vms/snapshots/restore");
+    assert_eq!(
+        bodies.last().unwrap(),
+        &serde_json::json!({ "snapshot_id": "snap-1" }),
+        "omitted restore flags must preserve the legacy request body"
+    );
 }
 
 /// Running-VM restore is refused by the BFF power-state gate and surfaced as
@@ -8366,6 +8621,8 @@ async fn vm_snapshot_restore_running_rejected_row() {
             command: vm::VmSnapshotCommands::Restore {
                 snapshot_id: "snap-1".to_string(),
                 expected_generation: Some(7),
+                prefault: false,
+                memory_restore_mode: None,
                 wait: false,
                 timeout: 900,
             },
@@ -9045,6 +9302,8 @@ async fn new_wait_commands_timeout_overflow_sends_no_request() {
                     command: vm::VmSnapshotCommands::Restore {
                         snapshot_id: "snap-1".to_string(),
                         expected_generation: Some(1),
+                        prefault: false,
+                        memory_restore_mode: None,
                         wait: true,
                         timeout: u64::MAX,
                     },
@@ -9430,6 +9689,8 @@ async fn new_commands_local_validation_sends_no_request() {
             command: vm::VmSnapshotCommands::Restore {
                 snapshot_id: "snap-1".to_string(),
                 expected_generation: Some(0),
+                prefault: false,
+                memory_restore_mode: None,
                 wait: false,
                 timeout: 900,
             },
@@ -9528,6 +9789,8 @@ async fn destructive_local_validation_precedes_confirmation_row() {
                     command: vm::VmSnapshotCommands::Restore {
                         snapshot_id: "snap-1".to_string(),
                         expected_generation: Some(0),
+                        prefault: false,
+                        memory_restore_mode: None,
                         wait: false,
                         timeout: 900,
                     },

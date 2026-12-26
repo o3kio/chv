@@ -590,6 +590,55 @@ async fn remove_snapshot_artifact(
     remove_snapshot_artifact_path(&path).await
 }
 
+/// Refuse snapshot deletion while an active OnDemand restore pin protects the
+/// snapshot backing file. Runs before any artifact/row/audit side effect and
+/// fails closed on malformed/unreadable pin state.
+fn ensure_snapshot_not_pinned_for_delete(
+    state: &AppState,
+    snapshot: &SnapshotRow,
+) -> Result<(), BffError> {
+    let pin = chv_common::restore_pin::read_restore_pin(&state.agent_runtime_dir, &snapshot.vm_id)
+        .map_err(|error| BffError::ClusterApi {
+            status: 409,
+            code: "SNAPSHOT_RESTORE_GUARD_INVALID".to_string(),
+            message: format!(
+                "cannot verify the OnDemand restore guard for VM {}: {error}; \
+                 refusing snapshot delete",
+                snapshot.vm_id
+            ),
+        })?;
+    let Some(pin) = pin else {
+        return Ok(());
+    };
+    let protects = chv_common::restore_pin::pin_protects_snapshot(
+        &pin,
+        &state.agent_runtime_dir,
+        &snapshot.vm_id,
+        &snapshot.snapshot_path,
+    )
+    .map_err(|error| BffError::ClusterApi {
+        status: 409,
+        code: "SNAPSHOT_RESTORE_GUARD_INVALID".to_string(),
+        message: format!(
+            "cannot compare the OnDemand restore guard for VM {} with snapshot {}: {error}; \
+             refusing snapshot delete",
+            snapshot.vm_id, snapshot.snapshot_id
+        ),
+    })?;
+    if protects {
+        return Err(BffError::ClusterApi {
+            status: 409,
+            code: "SNAPSHOT_IN_USE_BY_ONDEMAND_RESTORE".to_string(),
+            message: format!(
+                "snapshot {} is backing an active OnDemand restore of VM {}; \
+                 stop or delete the VM before deleting this snapshot",
+                snapshot.snapshot_id, snapshot.vm_id
+            ),
+        });
+    }
+    Ok(())
+}
+
 pub async fn delete_snapshot(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
@@ -630,6 +679,10 @@ pub async fn delete_snapshot(
     )
     .await?;
     drop(conn);
+
+    // Fail closed before any destructive side effect when an active OnDemand
+    // restore depends on this snapshot backing file.
+    ensure_snapshot_not_pinned_for_delete(&state, &snapshot)?;
 
     // Remove the backing artifact before the row that points at it. If the
     // removal fails, keep the row so a retry is possible; deleting the row
@@ -686,6 +739,48 @@ fn parse_expected_generation(payload: &Value) -> Result<Option<u64>, BffError> {
     Ok(Some(value))
 }
 
+/// Parse optional CH v53 restore overrides from the BFF restore payload.
+///
+/// Absent/null fields mean "omitted" and preserve the pre-#1259 defaults.
+/// Explicit values are validated before any lookup, authorization, audit, or
+/// dispatch side effect.
+fn parse_restore_options(
+    payload: &Value,
+) -> Result<chv_common::restore_options::RestoreOptions, BffError> {
+    let prefault = match payload.get("prefault") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => {
+            return Err(BffError::BadRequest(
+                "prefault must be a JSON boolean when supplied".into(),
+            ))
+        }
+    };
+    let memory_restore_mode = match payload.get("memory_restore_mode") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let mode = chv_common::restore_options::MemoryRestoreMode::parse(raw.trim())
+                .ok_or_else(|| {
+                    BffError::BadRequest("memory_restore_mode must be 'Copy' or 'OnDemand'".into())
+                })?;
+            Some(mode)
+        }
+        Some(_) => {
+            return Err(BffError::BadRequest(
+                "memory_restore_mode must be a string ('Copy' or 'OnDemand') when supplied".into(),
+            ))
+        }
+    };
+    let options = chv_common::restore_options::RestoreOptions {
+        prefault,
+        memory_restore_mode,
+    };
+    options
+        .validate()
+        .map_err(|error| BffError::BadRequest(format!("invalid restore options: {error}")))?;
+    Ok(options)
+}
+
 pub async fn restore_snapshot(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
@@ -700,6 +795,7 @@ pub async fn restore_snapshot(
         .to_string();
     ticket.set_resource(Some("snapshot"), Some(&snapshot_id));
     let expected_generation = parse_expected_generation(&payload)?;
+    let restore_options = parse_restore_options(&payload)?;
 
     let row = sqlx::query_as::<_, SnapshotRow>(
         r#"
@@ -795,10 +891,11 @@ pub async fn restore_snapshot(
     // Dispatch restore operation through control plane
     let response = state
         .mutations
-        .restore_snapshot_with_audit(
+        .restore_snapshot_with_options_and_audit(
             snapshot.vm_id.clone(),
             snapshot.snapshot_path.clone(),
             expected_generation,
+            restore_options,
             claims.sub.clone(),
             ticket.as_ref(),
         )
@@ -808,19 +905,30 @@ pub async fn restore_snapshot(
         snapshot_id = %snapshot_id,
         vm_id = %snapshot.vm_id,
         task_id = %response.task_id,
+        restore_options = %restore_options.canonical_token(),
         "restore dispatched"
     );
     state.cache.invalidate("vms:").await;
     state.cache.invalidate("overview").await;
 
-    Ok(Json(json!({
+    let mut body = json!({
         "accepted": true,
         "task_id": response.task_id,
         "snapshot_id": snapshot_id,
         "vm_id": snapshot.vm_id,
         "summary": format!("Snapshot restore accepted for VM {}", snapshot.vm_id),
         "next_refresh_path": format!("/v1/tasks/{}", response.task_id),
-    })))
+    });
+    if restore_options.memory_restore_mode
+        == Some(chv_common::restore_options::MemoryRestoreMode::OnDemand)
+    {
+        body["warning"] = json!(format!(
+            "OnDemand restore: keep snapshot {} until VM {} is stopped or deleted; \
+             deleting this snapshot is refused while the restore is active",
+            snapshot_id, snapshot.vm_id
+        ));
+    }
+    Ok(Json(body))
 }
 
 #[cfg(test)]

@@ -20,7 +20,7 @@ use cellhv_core_types::{
     canonical_request_fingerprint, parse_migration_receiver_url, HostId, IdempotencyKey,
     ObservedPowerState, Operation, OperationEvent, OperationId, OperationKind,
     OperationRequestMetadata, OperationStatus, OperationSubject, RequestedPowerState,
-    ResourceVersion, VmDefinition, VmId, VolumeId, LEGACY_OPERATION_ID_PREFIX,
+    ResourceVersion, RestoreOptions, VmDefinition, VmId, VolumeId, LEGACY_OPERATION_ID_PREFIX,
 };
 pub use cellhv_core_types::{
     MigrationId, MigrationMode, MigrationPhase, MigrationRestartClass, MigrationRole,
@@ -307,6 +307,10 @@ pub enum MutationCommand {
         /// Caller-observed VM generation the restore is fenced on. Must be
         /// positive and match the submission's expected VM version.
         expected_generation: ResourceVersion,
+        /// Optional Cloud Hypervisor v53 restore overrides. Omitted preserves
+        /// the pre-#1259 request shape and behavior.
+        #[serde(default, skip_serializing_if = "RestoreOptions::is_none")]
+        restore_options: RestoreOptions,
     },
     /// Core-managed shared-storage memory live migration, one node-local role.
     ///
@@ -2154,9 +2158,16 @@ impl OperationService {
                 vm_id,
                 snapshot_path,
                 expected_generation,
+                restore_options,
             } => {
                 require_strict_safe_id(vm_id.as_str(), "vm_id")?;
                 validate_restore_snapshot_path(snapshot_path)?;
+                restore_options.validate().map_err(|error| {
+                    OperationServiceError::Invalid(format!(
+                        "invalid restore_options: {}: {}",
+                        error.field, error.reason
+                    ))
+                })?;
                 if expected_generation.get() == 0 {
                     return Err(OperationServiceError::Invalid(
                         "expected_generation must be greater than zero".to_owned(),
@@ -3469,10 +3480,17 @@ fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
                 vm_id,
                 snapshot_path,
                 expected_generation,
+                restore_options,
             } = &submission.command
             {
                 require_strict_safe_id(vm_id.as_str(), "vm_id")?;
                 validate_restore_snapshot_path(snapshot_path)?;
+                restore_options.validate().map_err(|error| {
+                    OperationServiceError::Invalid(format!(
+                        "invalid restore_options: {}: {}",
+                        error.field, error.reason
+                    ))
+                })?;
                 if expected_generation.get() == 0 {
                     return Err(OperationServiceError::Invalid(
                         "expected_generation must be greater than zero".to_owned(),
@@ -8314,6 +8332,7 @@ mod tests {
             vm_id: VmId::new(vm_id).unwrap(),
             snapshot_path: snapshot_path.to_owned(),
             expected_generation,
+            restore_options: Default::default(),
         }
     }
 

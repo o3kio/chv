@@ -9191,6 +9191,11 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        let restore_options = crate::legacy_core_adapter::restore_options_from_proto(
+            inner.prefault,
+            inner.memory_restore_mode,
+        )
+        .map_err(|error| Status::invalid_argument(error.to_string()))?;
         // Row 4: on a core-managed node a qualified VM snapshot restore is
         // journaled and executed by Core under the VM's single-writer lock.
         // The runtime owns snapshot confinement, configuration cross-checks,
@@ -9259,6 +9264,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     vm_id: inner.vm_id.clone(),
                     snapshot_path: inner.source.clone(),
                     expected_generation: inner.expected_generation,
+                    restore_options,
                 },
                 expected_version,
             )
@@ -9289,7 +9295,12 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         drop(cache);
         if let Err(error) = self
             .vm_runtime
-            .restore_snapshot(&inner.vm_id, &inner.source, Some(&meta.operation_id))
+            .restore_snapshot_with_options(
+                &inner.vm_id,
+                &inner.source,
+                &restore_options,
+                Some(&meta.operation_id),
+            )
             .await
         {
             self.record_legacy_observed_power_state(&inner.vm_id, "failed")
@@ -25995,6 +26006,8 @@ mod tests {
             vm_id: vm_id.to_string(),
             source: source.to_string(),
             expected_generation,
+            prefault: None,
+            memory_restore_mode: 0,
         }
     }
 
@@ -26061,6 +26074,7 @@ mod tests {
             vm_id: command_vm,
             snapshot_path,
             expected_generation,
+            restore_options,
         } = command
         else {
             panic!("expected RestoreSnapshot command");
@@ -26068,6 +26082,10 @@ mod tests {
         assert_eq!(command_vm, vm_id);
         assert_eq!(snapshot_path, "snap-1");
         assert_eq!(expected_generation, cellhv_core_types::ResourceVersion::ONE);
+        assert_eq!(
+            restore_options,
+            chv_common::restore_options::RestoreOptions::default()
+        );
 
         let observation = observed_operation(
             observe_core_status(
@@ -26371,6 +26389,8 @@ mod tests {
                 vm_id: "vm-1".to_string(),
                 source: "snap-legacy".to_string(),
                 expected_generation: 0,
+                prefault: None,
+                memory_restore_mode: 0,
             }),
         )
         .await
@@ -26394,6 +26414,8 @@ mod tests {
                 vm_id: "vm-stale-restore".to_string(),
                 source: "snap-legacy".to_string(),
                 expected_generation: 0,
+                prefault: None,
+                memory_restore_mode: 0,
             }),
         )
         .await
@@ -26416,6 +26438,187 @@ mod tests {
         assert_eq!(
             mock.snapshot_calls.lock().unwrap().as_slice(),
             [("vm-1".to_string(), "/tmp/snap-legacy".to_string())]
+        );
+    }
+
+    /// #1259: explicit restore options are validated before journaling and
+    /// preserved in the Core RestoreSnapshot command.
+    #[tokio::test]
+    async fn core_managed_restore_snapshot_forwards_options_and_refuses_invalid_before_journal() {
+        use chv_common::restore_options::{MemoryRestoreMode, RestoreOptions};
+
+        let (server, authority, _dir, join) = shim_server().await;
+        submit_restore_test_vm(&authority, "vm-core-restore-opts").await;
+        let options = RestoreOptions {
+            prefault: Some(false),
+            memory_restore_mode: Some(MemoryRestoreMode::OnDemand),
+        };
+        let mut request = core_restore_snapshot_request(
+            "op-core-restore-opts",
+            "vm-core-restore-opts",
+            "snap-1",
+            1,
+        );
+        request.prefault = options.prefault;
+        request.memory_restore_mode = proto::MemoryRestoreMode::Ondemand as i32;
+        let response = proto::lifecycle_service_server::LifecycleService::restore_snapshot(
+            &server,
+            Request::new(request),
+        )
+        .await
+        .expect("valid explicit restore options must journal");
+        assert_eq!(
+            response.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS
+        );
+        let operations = authority.operations().await.unwrap();
+        let entries: Vec<_> = operations
+            .iter()
+            .filter(|entry| {
+                entry.operation.kind == cellhv_core_types::OperationKind::RestoreSnapshot
+            })
+            .collect();
+        assert_eq!(entries.len(), 1);
+        let command: cellhv_core_operations::MutationCommand =
+            serde_json::from_value(entries[0].request["command"].clone()).expect("command decodes");
+        match command {
+            cellhv_core_operations::MutationCommand::RestoreSnapshot {
+                restore_options, ..
+            } => assert_eq!(restore_options, options),
+            other => panic!("expected RestoreSnapshot command, got {other:?}"),
+        }
+
+        for (label, prefault, mode, expected) in [
+            (
+                "prefault + OnDemand",
+                Some(true),
+                proto::MemoryRestoreMode::Ondemand as i32,
+                "'prefault' cannot be combined with 'memory_restore_mode=ondemand'",
+            ),
+            (
+                "unknown enum",
+                None,
+                99,
+                "unknown memory_restore_mode enum value 99",
+            ),
+        ] {
+            let mut invalid = core_restore_snapshot_request(
+                &format!("op-core-restore-opts-invalid-{label}"),
+                "vm-core-restore-opts",
+                "snap-1",
+                1,
+            );
+            invalid.prefault = prefault;
+            invalid.memory_restore_mode = mode;
+            let error = proto::lifecycle_service_server::LifecycleService::restore_snapshot(
+                &server,
+                Request::new(invalid),
+            )
+            .await
+            .expect_err(label);
+            assert_eq!(
+                error.code(),
+                tonic::Code::InvalidArgument,
+                "{label}: {error}"
+            );
+            assert!(
+                error.message().contains(expected),
+                "{label}: expected {expected:?}, got {}",
+                error.message()
+            );
+        }
+        let after = authority.operations().await.unwrap();
+        assert_eq!(
+            after
+                .iter()
+                .filter(|entry| entry.operation.kind
+                    == cellhv_core_types::OperationKind::RestoreSnapshot)
+                .count(),
+            1,
+            "refused options must not journal another restore row"
+        );
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    /// #1259: the legacy direct-runtime restore validates options before any
+    /// side effect and forwards validated options to the runtime seam.
+    #[tokio::test]
+    async fn legacy_restore_snapshot_forwards_options_and_refuses_invalid_before_runtime() {
+        use chv_common::restore_options::{MemoryRestoreMode, RestoreOptions};
+
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        let options = RestoreOptions {
+            prefault: Some(true),
+            memory_restore_mode: Some(MemoryRestoreMode::Copy),
+        };
+        let response = proto::lifecycle_service_server::LifecycleService::restore_snapshot(
+            &server,
+            Request::new(proto::RestoreSnapshotRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm_id: "vm-1".to_string(),
+                source: "snap-legacy-opts".to_string(),
+                expected_generation: 0,
+                prefault: options.prefault,
+                memory_restore_mode: proto::MemoryRestoreMode::Copy as i32,
+            }),
+        )
+        .await
+        .expect("legacy explicit options must forward");
+        assert_eq!(
+            response.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_OK
+        );
+        assert_eq!(
+            mock.restore_snapshot_options.lock().unwrap().as_slice(),
+            &[options],
+            "legacy runtime must receive the exact validated options"
+        );
+
+        for (label, prefault, mode, expected) in [
+            (
+                "prefault + OnDemand",
+                Some(true),
+                proto::MemoryRestoreMode::Ondemand as i32,
+                "'prefault' cannot be combined with 'memory_restore_mode=ondemand'",
+            ),
+            (
+                "unknown enum",
+                None,
+                42,
+                "unknown memory_restore_mode enum value 42",
+            ),
+        ] {
+            let error = proto::lifecycle_service_server::LifecycleService::restore_snapshot(
+                &server,
+                Request::new(proto::RestoreSnapshotRequest {
+                    meta: Some(test_meta("1")),
+                    node_id: "node-1".to_string(),
+                    vm_id: "vm-1".to_string(),
+                    source: "snap-legacy-opts".to_string(),
+                    expected_generation: 0,
+                    prefault,
+                    memory_restore_mode: mode,
+                }),
+            )
+            .await
+            .expect_err(label);
+            assert_eq!(
+                error.code(),
+                tonic::Code::InvalidArgument,
+                "{label}: {error}"
+            );
+            assert!(
+                error.message().contains(expected),
+                "{label}: expected {expected:?}, got {}",
+                error.message()
+            );
+        }
+        assert_eq!(
+            mock.restore_snapshot_options.lock().unwrap().len(),
+            1,
+            "invalid options must not reach the runtime"
         );
     }
 
@@ -27250,6 +27453,7 @@ mod tests {
                         vm_id,
                         snapshot_path: "vm-restore-snapshot-status".to_owned(),
                         expected_generation: cellhv_core_types::ResourceVersion::ONE,
+                        restore_options: Default::default(),
                     },
                 )
             }

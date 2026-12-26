@@ -1013,6 +1013,7 @@ mod tests {
                     vm_id: VmId::new("vm-b").unwrap(),
                     snapshot_path: "snap-0".to_string(),
                     expected_generation: ResourceVersion::ONE,
+                    restore_options: Default::default(),
                 },
             ),
         ];
@@ -1596,6 +1597,7 @@ mod tests {
                 vm_id: VmId::new("vm-a").unwrap(),
                 snapshot_path: "snap-1".to_owned(),
                 expected_generation: ResourceVersion::ONE,
+                restore_options: Default::default(),
             }),
         );
         assert!(matching.operation.validate().is_ok());
@@ -1609,6 +1611,7 @@ mod tests {
                 vm_id: VmId::new("vm-a").unwrap(),
                 snapshot_path: "snap-1".to_owned(),
                 expected_generation: ResourceVersion::ONE,
+                restore_options: Default::default(),
             }),
         );
         assert!(wrong_class.operation.validate().is_err());
@@ -1622,6 +1625,7 @@ mod tests {
                 vm_id: VmId::new("vm-b").unwrap(),
                 snapshot_path: "snap-1".to_owned(),
                 expected_generation: ResourceVersion::ONE,
+                restore_options: Default::default(),
             }),
         );
         let f = fixture();

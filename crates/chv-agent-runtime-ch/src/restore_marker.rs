@@ -59,6 +59,14 @@ pub enum RestorePhase {
 pub struct RestoreMarker {
     pub phase: RestorePhase,
     pub snapshot_path: String,
+    /// Additive restore options recorded for crash recovery. Absent on
+    /// pre-existing markers (defaults to Copy/no prefault). An OnDemand
+    /// marker must never lose its durable restore pin.
+    #[serde(
+        default,
+        skip_serializing_if = "chv_common::restore_options::RestoreOptions::is_none"
+    )]
+    pub restore_options: chv_common::restore_options::RestoreOptions,
 }
 
 #[derive(Debug)]
@@ -184,7 +192,11 @@ pub fn validate_snapshot_path(snapshot_path: &str) -> Result<(), MarkerReadError
 
 /// Validate a marker record's shape and path.
 pub fn validate_marker(marker: &RestoreMarker) -> Result<(), MarkerReadError> {
-    validate_snapshot_path(&marker.snapshot_path)
+    validate_snapshot_path(&marker.snapshot_path)?;
+    marker
+        .restore_options
+        .validate()
+        .map_err(|error| MarkerReadError::Invalid(format!("invalid restore options: {error}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -576,6 +588,266 @@ pub fn clear_marker(vm_dir: &Path) -> Result<(), MarkerReadError> {
             vm_dir = %vm_dir.display(),
             "restore marker removed but directory fsync failed; treating clear as complete"
         );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Durable OnDemand restore pin read/write/clear and artifact fingerprints
+// ---------------------------------------------------------------------------
+
+/// Path of the OnDemand restore pin inside the VM runtime directory.
+pub fn pin_path(vm_dir: &Path) -> PathBuf {
+    vm_dir.join(chv_common::restore_pin::RESTORE_PIN_FILE)
+}
+
+fn validate_existing_pin_entry(dir_fd: RawFd) -> Result<Option<libc::stat>, MarkerReadError> {
+    let stat = fstatat_nofollow(dir_fd, chv_common::restore_pin::RESTORE_PIN_FILE)
+        .map_err(MarkerReadError::Io)?;
+    if let Some(stat) = &stat {
+        if stat_is_type(stat, libc::S_IFLNK) {
+            return Err(MarkerReadError::Invalid(
+                "restore pin path is a symlink".to_string(),
+            ));
+        }
+        if !stat_is_type(stat, libc::S_IFREG) {
+            return Err(MarkerReadError::Invalid(
+                "restore pin path is not a regular file".to_string(),
+            ));
+        }
+    }
+    Ok(stat)
+}
+
+/// Read the durable OnDemand restore pin for `vm_dir`.
+///
+/// `Ok(None)` means no pin file exists. Symlinks, non-regular files,
+/// oversized/malformed content, and invalid records all fail closed.
+pub fn read_pin(
+    vm_dir: &Path,
+) -> Result<Option<chv_common::restore_pin::RestorePin>, MarkerReadError> {
+    let dir = match open_marker_dir(vm_dir) {
+        Ok(dir) => dir,
+        Err(DirOpenError::NotFound) => return Ok(None),
+        Err(DirOpenError::Invalid(reason)) => return Err(MarkerReadError::Invalid(reason)),
+        Err(DirOpenError::Io(error)) => return Err(MarkerReadError::Io(error)),
+    };
+    let Some(stat) = validate_existing_pin_entry(dir.as_raw_fd())? else {
+        return Ok(None);
+    };
+    if stat_size(&stat) > chv_common::restore_pin::MAX_RESTORE_PIN_BYTES {
+        return Err(MarkerReadError::Invalid(
+            "restore pin file exceeds size limit".to_string(),
+        ));
+    }
+    let cname =
+        cstring_name(chv_common::restore_pin::RESTORE_PIN_FILE).map_err(MarkerReadError::Io)?;
+    // SAFETY: `dir` is a live directory fd and `cname` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            cname.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(MarkerReadError::Io(io::Error::last_os_error()));
+    }
+    // SAFETY: `openat` returned a fresh owned descriptor transferred once.
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    let metadata = file.metadata().map_err(MarkerReadError::Io)?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err(MarkerReadError::Invalid(
+            "restore pin path is not a regular file".to_string(),
+        ));
+    }
+    if metadata.len() > chv_common::restore_pin::MAX_RESTORE_PIN_BYTES {
+        return Err(MarkerReadError::Invalid(
+            "restore pin file exceeds size limit".to_string(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    let mut limited = (&mut file).take(chv_common::restore_pin::MAX_RESTORE_PIN_BYTES + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(MarkerReadError::Io)?;
+    if bytes.len() as u64 > chv_common::restore_pin::MAX_RESTORE_PIN_BYTES {
+        return Err(MarkerReadError::Invalid(
+            "restore pin file exceeds size limit".to_string(),
+        ));
+    }
+    let pin = chv_common::restore_pin::parse_restore_pin_bytes(&bytes)
+        .map_err(|error| MarkerReadError::Invalid(error.to_string()))?;
+    Ok(Some(pin))
+}
+
+/// Atomically write a validated OnDemand restore pin into `vm_dir`.
+pub fn write_pin(
+    vm_dir: &Path,
+    pin: &chv_common::restore_pin::RestorePin,
+) -> Result<(), MarkerReadError> {
+    pin.validate()
+        .map_err(|error| MarkerReadError::Invalid(error.to_string()))?;
+    let dir = match open_marker_dir(vm_dir) {
+        Ok(dir) => dir,
+        Err(DirOpenError::NotFound) => {
+            return Err(MarkerReadError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "vm runtime directory does not exist",
+            )));
+        }
+        Err(DirOpenError::Invalid(reason)) => return Err(MarkerReadError::Invalid(reason)),
+        Err(DirOpenError::Io(error)) => return Err(MarkerReadError::Io(error)),
+    };
+    let _ = validate_existing_pin_entry(dir.as_raw_fd())?;
+    let bytes = serde_json::to_vec(pin)
+        .map_err(|error| MarkerReadError::Invalid(format!("serialize restore pin: {error}")))?;
+    if bytes.len() as u64 > chv_common::restore_pin::MAX_RESTORE_PIN_BYTES {
+        return Err(MarkerReadError::Invalid(
+            "serialized restore pin exceeds size limit".to_string(),
+        ));
+    }
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_name = format!(
+        ".{}.{}.{}.tmp",
+        chv_common::restore_pin::RESTORE_PIN_FILE,
+        std::process::id(),
+        counter
+    );
+    let temp_c = cstring_name(&temp_name).map_err(MarkerReadError::Io)?;
+    let pin_c =
+        cstring_name(chv_common::restore_pin::RESTORE_PIN_FILE).map_err(MarkerReadError::Io)?;
+    // SAFETY: `dir` is a live directory fd and `temp_c` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            temp_c.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600u32,
+        )
+    };
+    if fd < 0 {
+        return Err(MarkerReadError::Io(io::Error::last_os_error()));
+    }
+    // SAFETY: `openat` returned a fresh owned descriptor transferred once.
+    let mut temp = unsafe { File::from_raw_fd(fd) };
+    let write_result = (|| -> io::Result<()> {
+        temp.write_all(&bytes)?;
+        temp.sync_all()?;
+        drop(temp);
+        // SAFETY: both fds are the same live directory and both names are
+        // NUL-terminated C strings valid for the call.
+        let rc = unsafe {
+            libc::renameat(
+                dir.as_raw_fd(),
+                temp_c.as_ptr(),
+                dir.as_raw_fd(),
+                pin_c.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        sync_marker_dir(&dir)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        // SAFETY: best-effort cleanup of the temporary entry we created.
+        unsafe {
+            libc::unlinkat(dir.as_raw_fd(), temp_c.as_ptr(), 0);
+        }
+    }
+    write_result.map_err(MarkerReadError::Io)
+}
+
+/// Clear the durable OnDemand restore pin. Missing vm directory or pin is
+/// already clear (`Ok`); symlink/non-regular entries fail closed.
+pub fn clear_pin(vm_dir: &Path) -> Result<(), MarkerReadError> {
+    let dir = match open_marker_dir(vm_dir) {
+        Ok(dir) => dir,
+        Err(DirOpenError::NotFound) => return Ok(()),
+        Err(DirOpenError::Invalid(reason)) => return Err(MarkerReadError::Invalid(reason)),
+        Err(DirOpenError::Io(error)) => return Err(MarkerReadError::Io(error)),
+    };
+    if validate_existing_pin_entry(dir.as_raw_fd())?.is_none() {
+        return Ok(());
+    }
+    let pin_c =
+        cstring_name(chv_common::restore_pin::RESTORE_PIN_FILE).map_err(MarkerReadError::Io)?;
+    // SAFETY: `dir` is a live directory fd and `pin_c` is NUL-terminated.
+    let rc = unsafe { libc::unlinkat(dir.as_raw_fd(), pin_c.as_ptr(), 0) };
+    if rc != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(());
+        }
+        return Err(MarkerReadError::Io(error));
+    }
+    if let Err(error) = sync_marker_dir(&dir) {
+        tracing::warn!(
+            error = %error,
+            vm_dir = %vm_dir.display(),
+            "restore pin removed but directory fsync failed; treating clear as complete"
+        );
+    }
+    Ok(())
+}
+
+/// Stream-fingerprint the three required snapshot artifacts in `snapshot_dir`
+/// through no-follow directory/file descriptors.
+pub fn fingerprint_snapshot_dir(
+    snapshot_dir: &Path,
+) -> Result<Vec<chv_common::restore_pin::SnapshotFileFingerprint>, String> {
+    let dir_fd = open_dir_path_no_follow(snapshot_dir, "snapshot directory")?;
+    let mut out = Vec::with_capacity(SNAPSHOT_ARTIFACTS.len());
+    let mut buffer = vec![0u8; STAGE_COPY_CHUNK_BYTES];
+    for (name, max_bytes, label) in SNAPSHOT_ARTIFACTS {
+        let (file, expected_len) =
+            open_named_regular_file(dir_fd.as_raw_fd(), name, max_bytes, label)?;
+        let mut file = file;
+        let mut hasher = chv_common::Sha256Hasher::new();
+        let mut total = 0u64;
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .map_err(|error| format!("cannot read {label}: {error}"))?;
+            if read == 0 {
+                break;
+            }
+            total = total
+                .checked_add(read as u64)
+                .ok_or_else(|| format!("{label} exceeds the {max_bytes} byte limit"))?;
+            if total > max_bytes {
+                return Err(format!("{label} exceeds the {max_bytes} byte limit"));
+            }
+            hasher.update(&buffer[..read]);
+        }
+        if total != expected_len {
+            return Err(format!("{label} changed while being fingerprinted"));
+        }
+        out.push(chv_common::restore_pin::SnapshotFileFingerprint {
+            name: name.to_string(),
+            size: total,
+            sha256: hasher.finalize_hex(),
+        });
+    }
+    Ok(out)
+}
+
+/// Verify a pin's recorded artifacts still match the files on disk.
+pub fn verify_restore_pin_artifacts(
+    pin: &chv_common::restore_pin::RestorePin,
+) -> Result<(), String> {
+    pin.validate().map_err(|error| error.to_string())?;
+    let canonical = fingerprint_snapshot_dir(Path::new(&pin.canonical_snapshot_path))?;
+    if canonical != pin.canonical_artifacts {
+        return Err("canonical snapshot artifacts no longer match the restore pin".to_string());
+    }
+    if let Some(staging) = &pin.staging_snapshot_path {
+        let staged = fingerprint_snapshot_dir(Path::new(staging))?;
+        if staged != pin.staging_artifacts {
+            return Err("staged snapshot artifacts no longer match the restore pin".to_string());
+        }
     }
     Ok(())
 }
@@ -1573,6 +1845,99 @@ impl ConfinedVmDir {
             Some(_) => Ok(ConfinedRegularFileCleanup::NotRegular),
         }
     }
+
+    /// Remove a retained private restore staging directory by its exact
+    /// confined path: it must be a single child of this VM runtime dir with
+    /// the `.restore-staging-` prefix. Only the three known snapshot artifact
+    /// names are unlinked before the directory entry is removed; never
+    /// recursive and never follows links.
+    pub fn remove_retained_staging(&self, staging_path: &Path) -> Result<(), String> {
+        let staging_text = staging_path
+            .to_str()
+            .ok_or_else(|| "staging path must be valid UTF-8".to_string())?;
+        if !is_clean_absolute_path(staging_text) {
+            return Err(format!(
+                "staging path {staging_text:?} must be a clean absolute path"
+            ));
+        }
+        let clean = absolute_clean_path(staging_path, "staging path")?;
+        let suffix = clean.strip_prefix(&self.canonical_path).map_err(|_| {
+            format!(
+                "staging path {} is outside the vm runtime dir {}",
+                staging_path.display(),
+                self.canonical_path.display()
+            )
+        })?;
+        let mut components = suffix.components();
+        let leaf = match (components.next(), components.next()) {
+            (Some(Component::Normal(name)), None) => name
+                .to_str()
+                .ok_or_else(|| "staging path leaf is not valid UTF-8".to_string())?,
+            _ => {
+                return Err(format!(
+                    "staging path {} must be a direct child of the vm runtime dir",
+                    staging_path.display()
+                ))
+            }
+        };
+        if !leaf.starts_with(".restore-staging-") {
+            return Err(format!(
+                "refusing to remove non-restore-staging directory {leaf:?}"
+            ));
+        }
+        let dir_fd = match openat_dir_child_raw(self.dir_fd.as_raw_fd(), leaf) {
+            Ok(dir_fd) => dir_fd,
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => return Ok(()),
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ELOOP) | Some(libc::ENOTDIR)
+                ) =>
+            {
+                return Err(format!(
+                    "staging path {} is a symlink or not a directory",
+                    staging_path.display()
+                ))
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot open staging directory {}: {error}",
+                    staging_path.display()
+                ))
+            }
+        };
+        for (name, _max, _label) in SNAPSHOT_ARTIFACTS {
+            let cname = cstring_name(name).map_err(|e| format!("{name} is invalid: {e}"))?;
+            // SAFETY: `dir_fd` is a live staging directory fd and `cname` is
+            // NUL-terminated; unlinkat removes only this known entry.
+            let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), cname.as_ptr(), 0) };
+            if rc != 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ENOENT) {
+                    return Err(format!("cannot remove staged artifact {name}: {error}"));
+                }
+            }
+        }
+        let _ = dir_fd.sync_all();
+        drop(dir_fd);
+        let cname = cstring_name(leaf).map_err(|e| format!("staging leaf is invalid: {e}"))?;
+        // SAFETY: `dir_fd` on self is live and `cname` is NUL-terminated;
+        // AT_REMOVEDIR removes only the now-empty known staging entry.
+        let rc =
+            unsafe { libc::unlinkat(self.dir_fd.as_raw_fd(), cname.as_ptr(), libc::AT_REMOVEDIR) };
+        if rc != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ENOENT) {
+                return Err(format!(
+                    "cannot remove staging directory {}: {error}",
+                    staging_path.display()
+                ));
+            }
+        }
+        self.dir_fd
+            .sync_all()
+            .map_err(|e| format!("cannot fsync vm runtime dir: {e}"))
+    }
 }
 
 /// Private staging directory handle. Cleanup only removes the three known
@@ -1646,6 +2011,17 @@ pub struct StagedSnapshot {
 }
 
 impl StagedSnapshot {
+    /// Keep the private staging copy on disk after this handle drops so an
+    /// active OnDemand restore keeps its backing files. Cleanup is later
+    /// performed through the durable pin after proven VMM teardown.
+    pub fn retain(&self) {
+        let mut guard = self
+            .cleanup_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.take();
+    }
+
     /// Idempotent best-effort cleanup of the private staging copy.
     pub fn cleanup(&self) {
         let mut guard = self
@@ -4465,6 +4841,7 @@ mod tests {
         let marker = RestoreMarker {
             phase: RestorePhase::RestoreIntent,
             snapshot_path: "/var/lib/chv/vms/vm-1/snapshots/snap-1".to_string(),
+            restore_options: Default::default(),
         };
         write_marker(&vm_dir, &marker).unwrap();
         assert_eq!(read_marker(&vm_dir).unwrap(), Some(marker.clone()));
@@ -4476,6 +4853,7 @@ mod tests {
         let next = RestoreMarker {
             phase: RestorePhase::RestoredPaused,
             snapshot_path: marker.snapshot_path.clone(),
+            restore_options: Default::default(),
         };
         write_marker(&vm_dir, &next).unwrap();
         assert_eq!(read_marker(&vm_dir).unwrap(), Some(next));
@@ -4532,7 +4910,8 @@ mod tests {
                 &vm_dir,
                 &RestoreMarker {
                     phase: RestorePhase::RestoreIntent,
-                    snapshot_path: "/a/b".to_string()
+                    snapshot_path: "/a/b".to_string(),
+                    restore_options: Default::default(),
                 }
             ),
             Err(MarkerReadError::Invalid(_))
@@ -4552,6 +4931,7 @@ mod tests {
         let marker = RestoreMarker {
             phase: RestorePhase::Resuming,
             snapshot_path: "/a/b".to_string(),
+            restore_options: Default::default(),
         };
         assert!(matches!(
             write_marker(&link, &marker),
@@ -4899,6 +5279,7 @@ mod tests {
         let marker = RestoreMarker {
             phase: RestorePhase::RestoreIntent,
             snapshot_path: "/a/b".to_string(),
+            restore_options: Default::default(),
         };
         write_marker(&real_vm, &marker).unwrap();
         assert!(matches!(
@@ -4928,6 +5309,7 @@ mod tests {
         let marker = RestoreMarker {
             phase: RestorePhase::RestoreIntent,
             snapshot_path: "/a/b".to_string(),
+            restore_options: Default::default(),
         };
         write_marker(&target, &marker).unwrap();
         assert!(matches!(
@@ -4954,6 +5336,7 @@ mod tests {
         let marker = RestoreMarker {
             phase: RestorePhase::RestoreIntent,
             snapshot_path: "/a/b".to_string(),
+            restore_options: Default::default(),
         };
         match write_marker(&vm_dir, &marker) {
             Err(MarkerReadError::Io(error)) => {
@@ -4970,6 +5353,7 @@ mod tests {
         let marker = RestoreMarker {
             phase: RestorePhase::RestoredPaused,
             snapshot_path: "/a/b".to_string(),
+            restore_options: Default::default(),
         };
         write_marker(&vm_dir, &marker).unwrap();
         FAIL_MARKER_DIR_FSYNC.with(|flag| flag.set(true));

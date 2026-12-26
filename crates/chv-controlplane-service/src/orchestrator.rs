@@ -1582,6 +1582,35 @@ enum VolumeCopyDispatchAuthority {
     CoreManaged,
 }
 
+/// Decode the durable RestoreSnapshot dispatch correlation payload.
+///
+/// Legacy raw payloads are preserved byte-for-byte (including empty values);
+/// only the explicit-options prefix is decoded, and malformed encoded payloads
+/// fail closed rather than falling back to a raw source path.
+fn decode_restore_dispatch_correlation(
+    raw: &str,
+) -> Result<(String, chv_common::restore_options::RestoreOptions), ChvError> {
+    if raw
+        .trim()
+        .starts_with(chv_common::restore_options::ENCODED_RESTORE_CORRELATION_PREFIX)
+    {
+        let decoded = chv_common::restore_options::decode_restore_correlation(Some(raw))
+            .map_err(|error| ChvError::Precondition {
+                code: "RESTORE_CORRELATION_INVALID".to_string(),
+                reason: format!("malformed RestoreSnapshot correlation payload: {error}"),
+            })?
+            .ok_or_else(|| ChvError::Precondition {
+                code: "RESTORE_CORRELATION_INVALID".to_string(),
+                reason: "encoded RestoreSnapshot correlation payload has no source".to_string(),
+            })?;
+        return Ok((decoded.0.to_string(), decoded.1));
+    }
+    Ok((
+        raw.to_string(),
+        chv_common::restore_options::RestoreOptions::default(),
+    ))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RestoreSnapshotDispatchAuthority {
     Legacy,
@@ -6556,7 +6585,8 @@ impl Orchestrator {
             "RestoreSnapshot" => {
                 // Preserve the historical raw correlation payload on the
                 // legacy path exactly (including a NULL column -> "").
-                let source = row.correlation_id.as_deref().unwrap_or("");
+                let raw_source = row.correlation_id.as_deref().unwrap_or("");
+                let (source, restore_options) = decode_restore_dispatch_correlation(raw_source)?;
                 match self.restore_snapshot_dispatch_authority(node_id).await? {
                     RestoreSnapshotDispatchAuthority::Legacy => {
                         // A Core-managed restore is durably identifiable by its
@@ -6576,12 +6606,13 @@ impl Orchestrator {
                             });
                         }
                         client
-                            .restore_snapshot(
+                            .restore_snapshot_with_options(
                                 node_id,
                                 &row.resource_id,
                                 &generation,
                                 0,
-                                source,
+                                &source,
+                                &restore_options,
                                 &row.operation_id,
                                 None,
                             )
@@ -6624,12 +6655,13 @@ impl Orchestrator {
                                 ),
                             })?;
                         client
-                            .restore_snapshot(
+                            .restore_snapshot_with_options(
                                 node_id,
                                 &row.resource_id,
                                 &generation,
                                 expected_generation,
-                                source,
+                                &source,
+                                &restore_options,
                                 &row.operation_id,
                                 None,
                             )
@@ -29696,6 +29728,152 @@ mod tests {
             1,
             "terminal replay must not issue another restore snapshot RPC"
         );
+    }
+
+    /// #1259: encoded correlation payloads decode both the exact source and
+    /// restore options before the RPC, while malformed encoded payloads fail
+    /// closed without issuing any dispatch.
+    #[tokio::test]
+    async fn restore_snapshot_dispatch_decodes_encoded_options_and_fails_closed_on_malformed() {
+        for core_managed in [false, true] {
+            let pool = create_test_pool().await;
+            let vm_node = if core_managed {
+                "node-rs-opt-core"
+            } else {
+                "node-rs-opt-legacy"
+            };
+            let vm_id = "vm-rs-opt";
+            let op_id = if core_managed {
+                "op-rs-opt-core"
+            } else {
+                "op-rs-opt-legacy"
+            };
+            let encoded = if core_managed {
+                "restore_options_v1=prefault=false;memory_restore_mode=OnDemand;source=snap-opt"
+            } else {
+                "restore_options_v1=prefault=true;memory_restore_mode=Copy;source=snap-opt"
+            };
+            if core_managed {
+                seed_core_restore_snapshot_dispatch_op(
+                    &pool, vm_node, vm_node, vm_id, op_id, 3, 7, encoded,
+                )
+                .await;
+            } else {
+                seed_legacy_restore_snapshot_dispatch_op(
+                    &pool,
+                    vm_node,
+                    vm_id,
+                    op_id,
+                    Some(encoded),
+                    true,
+                )
+                .await;
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            agent.set_ack(
+                "restore_snapshot",
+                chv_common::ACK_STATUS_OK,
+                "",
+                "restore accepted",
+            );
+            let calls = agent.restore_snapshot_calls.clone();
+            spawn_mock_lifecycle_agent(&pattern, vm_node, agent);
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            orchestrator
+                .tick()
+                .await
+                .expect("tick dispatches encoded restore snapshot");
+
+            let captured = calls.lock().unwrap().clone();
+            assert_eq!(captured.len(), 1, "core={core_managed}");
+            let request = &captured[0];
+            assert_eq!(request.source, "snap-opt", "core={core_managed}");
+            if core_managed {
+                assert_eq!(request.prefault, Some(false));
+                assert_eq!(
+                    request.memory_restore_mode,
+                    proto::MemoryRestoreMode::Ondemand as i32
+                );
+                assert_eq!(request.expected_generation, 3);
+            } else {
+                assert_eq!(request.prefault, Some(true));
+                assert_eq!(
+                    request.memory_restore_mode,
+                    proto::MemoryRestoreMode::Copy as i32
+                );
+                assert_eq!(request.expected_generation, 0);
+            }
+        }
+
+        for core_managed in [false, true] {
+            let pool = create_test_pool().await;
+            let vm_node = if core_managed {
+                "node-rs-opt-bad-core"
+            } else {
+                "node-rs-opt-bad-legacy"
+            };
+            let vm_id = "vm-rs-opt-bad";
+            let op_id = if core_managed {
+                "op-rs-opt-bad-core"
+            } else {
+                "op-rs-opt-bad-legacy"
+            };
+            let malformed = "restore_options_v1=garbage;source=snap-opt";
+            if core_managed {
+                seed_core_restore_snapshot_dispatch_op(
+                    &pool, vm_node, vm_node, vm_id, op_id, 3, 7, malformed,
+                )
+                .await;
+            } else {
+                seed_legacy_restore_snapshot_dispatch_op(
+                    &pool,
+                    vm_node,
+                    vm_id,
+                    op_id,
+                    Some(malformed),
+                    true,
+                )
+                .await;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            agent.set_ack(
+                "restore_snapshot",
+                chv_common::ACK_STATUS_OK,
+                "",
+                "restore accepted",
+            );
+            let calls = agent.restore_snapshot_calls.clone();
+            spawn_mock_lifecycle_agent(&pattern, vm_node, agent);
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            orchestrator
+                .tick()
+                .await
+                .expect("malformed encoded row is handled without panic");
+            assert!(
+                calls.lock().unwrap().is_empty(),
+                "core={core_managed}: malformed encoded correlation must not dispatch"
+            );
+            let (status, _, _, _, _, _) = op_row(&pool, op_id).await;
+            assert_ne!(
+                status, "Succeeded",
+                "core={core_managed}: malformed encoded correlation must never succeed"
+            );
+        }
     }
 
     /// Row 4: legacy validation preserves the raw `correlation_id` payload

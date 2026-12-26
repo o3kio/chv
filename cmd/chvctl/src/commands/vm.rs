@@ -410,6 +410,17 @@ pub enum VmSnapshotCommands {
         /// restore; read it from `chvctl vm get <vm_id>`)
         #[arg(long, value_name = "GENERATION")]
         expected_generation: Option<u64>,
+        /// Pre-fault guest memory during restore (Cloud Hypervisor v53
+        /// `prefault`). Omitted means the CHV default `false`; cannot be
+        /// combined with `--memory-restore-mode OnDemand`.
+        #[arg(long)]
+        prefault: bool,
+        /// Memory restore mode for Cloud Hypervisor v53: `Copy` (default) or
+        /// `OnDemand`. OnDemand keeps the snapshot backing file in use while
+        /// the restored VM runs, so deleting that snapshot is refused until
+        /// the VM is stopped or deleted. Omitted preserves the default `Copy`.
+        #[arg(long, value_name = "MODE")]
+        memory_restore_mode: Option<String>,
         /// Wait for the restore task to reach a terminal status
         #[arg(long)]
         wait: bool,
@@ -1496,6 +1507,8 @@ async fn execute_snapshot(
         VmSnapshotCommands::Restore {
             snapshot_id,
             expected_generation,
+            prefault,
+            memory_restore_mode,
             wait,
             timeout,
         } => {
@@ -1504,6 +1517,24 @@ async fn execute_snapshot(
                     "--expected-generation must be greater than zero".into(),
                 ));
             }
+            let memory_restore_mode = match memory_restore_mode.as_deref() {
+                None => None,
+                Some(raw) => Some(
+                    chv_common::restore_options::MemoryRestoreMode::parse(raw.trim())
+                        .ok_or_else(|| {
+                            CliError::Usage(format!(
+                                "invalid --memory-restore-mode {raw:?}: expected 'Copy' or 'OnDemand'"
+                            ))
+                        })?,
+                ),
+            };
+            let restore_options = chv_common::restore_options::RestoreOptions {
+                prefault: prefault.then_some(true),
+                memory_restore_mode,
+            };
+            restore_options
+                .validate()
+                .map_err(|error| CliError::Usage(format!("invalid restore options: {error}")))?;
             let deadline = if wait {
                 Some(super::timeout_deadline(timeout)?)
             } else {
@@ -1514,17 +1545,30 @@ async fn execute_snapshot(
             if let Some(generation) = expected_generation {
                 body["expected_generation"] = json!(generation);
             }
+            if prefault {
+                body["prefault"] = json!(true);
+            }
+            if let Some(mode) = memory_restore_mode {
+                body["memory_restore_mode"] = json!(mode.as_str());
+            }
             let resp = client.post("/v1/vms/snapshots/restore", &body).await?;
             if resp.get("accepted").and_then(Value::as_bool) != Some(true) {
                 return Err(CliError::Task(format!(
                     "snapshot restore for {snapshot_id} was not accepted: {resp}"
                 )));
             }
+            let ondemand_note = if memory_restore_mode
+                == Some(chv_common::restore_options::MemoryRestoreMode::OnDemand)
+            {
+                " OnDemand restore: keep this snapshot until the VM is stopped or deleted; deleting it is refused while the restore is active."
+            } else {
+                ""
+            };
             output::print_status(
                 format,
                 format!(
                     "Snapshot {snapshot_id} restore accepted{}; \
-                     acceptance is not proof the restore completed.",
+                     acceptance is not proof the restore completed.{ondemand_note}",
                     task_suffix(&resp)
                 ),
             );
