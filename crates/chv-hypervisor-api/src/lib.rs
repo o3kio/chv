@@ -422,6 +422,31 @@ pub struct VmNicConfig {
     pub tap_name: String,
     pub cidr: String,
     pub gateway: String,
+    /// Effective network MTU when it differs from Cloud Hypervisor's default
+    /// 1500. `None`/1500 is omitted from the CH payload and legacy configs
+    /// stay byte-identical.
+    pub mtu: Option<u32>,
+}
+
+/// Cloud Hypervisor's default virtio-net MTU.
+pub const DEFAULT_NET_MTU: u32 = 1500;
+/// Cloud Hypervisor v53 net MTU lower bound (`MIN_MTU`).
+pub const MIN_NET_MTU: u32 = 1280;
+/// CHV/network L2 MTU upper bound.
+pub const MAX_NET_MTU: u32 = 9000;
+
+/// Normalize a network MTU for Cloud Hypervisor/runtime propagation. Unset,
+/// zero, and the explicit default 1500 all collapse to `None` (omitted);
+/// non-default values must stay within the supported 1280-9000 range.
+pub fn normalize_net_mtu(mtu: Option<u32>) -> Result<Option<u32>, ChvError> {
+    match mtu {
+        None | Some(0) | Some(DEFAULT_NET_MTU) => Ok(None),
+        Some(mtu) if (MIN_NET_MTU..=MAX_NET_MTU).contains(&mtu) => Ok(Some(mtu)),
+        Some(mtu) => Err(ChvError::InvalidArgument {
+            field: "mtu".to_string(),
+            reason: format!("mtu {mtu} is outside the valid range 1280-9000"),
+        }),
+    }
 }
 
 /// ADR-053 O2b: post-add observation of the live VMM's device set.
@@ -476,6 +501,8 @@ pub struct AddNetParams {
     pub tap_name: String,
     pub mac_address: String,
     pub id: Option<String>,
+    /// Effective network MTU when it differs from the default 1500.
+    pub mtu: Option<u32>,
 }
 
 /// Failure phase for [`HypervisorAdapter::snapshot_vm_lifecycle`].

@@ -225,7 +225,14 @@ mod tests {
         let dhcp_store = store.clone();
         let dhcp_task = tokio::spawn(async move {
             dhcp_store
-                .ensure_dhcp_scope(network_id, "10.0.0.0/24", "10.0.0.10", "10.0.0.20", &[])
+                .ensure_dhcp_scope(
+                    network_id,
+                    "10.0.0.0/24",
+                    "10.0.0.10",
+                    "10.0.0.20",
+                    &[],
+                    Some(1500),
+                )
                 .await
         });
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;

@@ -18,9 +18,9 @@ use async_trait::async_trait;
 use chv_errors::ChvError;
 use chv_nwd_api::chv_nwd_api::{
     network_service_client::NetworkServiceClient, AttachVmNicRequest, DeleteNetworkTopologyRequest,
-    EnsureNetworkTopologyRequest, FabricPeer, FabricPlan, FirewallPolicy, GetFabricIdentityRequest,
-    GetOverlayStatusRequest, NatPolicy, NicSpec, OverlayType, SetFirewallPolicyRequest,
-    SetNatPolicyRequest, TopologySpec, UpdateOverlayRequest,
+    DhcpScope, EnsureDhcpScopeRequest, EnsureNetworkTopologyRequest, FabricPeer, FabricPlan,
+    FirewallPolicy, GetFabricIdentityRequest, GetOverlayStatusRequest, NatPolicy, NicSpec,
+    OverlayType, SetFirewallPolicyRequest, SetNatPolicyRequest, TopologySpec, UpdateOverlayRequest,
 };
 use chv_nwd_core::executor::{
     DeleteOutcome, FabricOwnership, NetworkExecutor, OverlayStatusInfo, TopologyApplyResult,
@@ -324,12 +324,17 @@ impl NetworkExecutor for FabricExecutor {
 
     async fn ensure_dhcp_scope(
         &self,
-        _network_id: &str,
+        network_id: &str,
         _cidr: &str,
         _range_start: &str,
         _range_end: &str,
         _dns_servers: &[String],
+        mtu: Option<u32>,
     ) -> Result<(), ChvError> {
+        let mtu = mtu
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| "none".to_string());
+        self.record(format!("dhcp_scope:{network_id}:{mtu}"));
         Ok(())
     }
 
@@ -478,7 +483,7 @@ impl NetworkExecutor for FabricExecutor {
         tenant_mtu: Option<u32>,
     ) -> Result<(), ChvError> {
         // `none` marks the bridge-only reset (m7 residue): port MTUs back
-        // to the default and dnsmasq restarted without DHCP option 26.
+        // to the default 1500 and dnsmasq restarted with DHCP option 26 1500.
         let mtu = tenant_mtu
             .map(|m| m.to_string())
             .unwrap_or_else(|| "none".to_string());
@@ -1893,16 +1898,32 @@ async fn fabric_to_bridge_only_reensure_removes_fabric_overlay() {
         executor.calls().iter().any(|c| c == "remove_fabric:net-m7"),
         "the applied fabric object must be removed on bridge-only re-ensure"
     );
-    // m7 residue cleanup: the fabric MTU (1380) and DHCP option 26 must
-    // not survive the transition — the re-assert machinery must reset the
-    // bridge/port MTUs to the bridge-only default and restart dnsmasq
-    // without option 26 (`none` marks the reset invocation).
+    // m7 residue cleanup: the fabric MTU (1380) must not survive the
+    // transition — the re-assert machinery must reset the bridge/port MTUs
+    // to the bridge-only default 1500 and restart dnsmasq with DHCP option
+    // 26 1500 (`none` marks the reset invocation).
     assert!(
         executor
             .calls()
             .iter()
             .any(|c| c == "reassert_mtu:net-m7:none"),
         "the bridge-only re-ensure must reset the fabric tenant MTU residue, \
+         got {:?}",
+        executor.calls()
+    );
+    assert_eq!(
+        executor.count("reassert_mtu:net-m7:"),
+        1,
+        "the explicit bridge-only reset must not be duplicated by the \
+         post-apply effective-MTU re-assert, got {:?}",
+        executor.calls()
+    );
+    assert!(
+        !executor
+            .calls()
+            .iter()
+            .any(|c| c == "reassert_mtu:net-m7:1500"),
+        "the already-applied bridge-only reset must not re-assert 1500 again, \
          got {:?}",
         executor.calls()
     );
@@ -2107,6 +2128,184 @@ async fn tenant_mtu_change_reasserts_mtu_on_running_topology() {
         "a changed tenant MTU must be re-asserted, got {:?}",
         executor.calls()
     );
+}
+
+// ---- #1252b: plain/access L2 MTU and DHCP scope MTU propagation -----------
+
+#[tokio::test]
+async fn plain_topology_l2_mtu_reasserts_and_attaches_effective_mtu() {
+    let executor = FabricExecutor::enabled();
+    let (service, _table) = direct_service(executor.clone());
+
+    let mut spec = TopologySpec {
+        network_id: "net-plain-mtu".to_string(),
+        tenant_id: "t1".to_string(),
+        bridge_name: "br-plain-mtu".to_string(),
+        namespace_name: "ns-plain-mtu".to_string(),
+        subnet_cidr: "10.0.80.0/24".to_string(),
+        gateway_ip: "10.0.80.1".to_string(),
+        mtu: 1400,
+        ..Default::default()
+    };
+    let first = service
+        .ensure_network_topology(TonicRequest::new(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(spec.clone()),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(first.status, "OK");
+    assert_eq!(executor.count("reassert_mtu:"), 0);
+
+    // A plain (non-fabric, non-access) topology attaches with its effective
+    // l2.mtu, not with `None`.
+    let attach = service
+        .attach_vm_nic(TonicRequest::new(AttachVmNicRequest {
+            meta: None,
+            nic: Some(NicSpec {
+                nic_id: "nic-plain-mtu".to_string(),
+                vm_id: "vm-plain-mtu".to_string(),
+                network_id: "net-plain-mtu".to_string(),
+                mac_address: "02:00:00:00:00:11".to_string(),
+                tap_name: "tap-plain-mtu".to_string(),
+                ip_address: "10.0.80.50".to_string(),
+            }),
+            replace_mac_address: String::new(),
+            multi_queue: false,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(attach.result.as_ref().unwrap().status, "OK");
+    assert!(
+        executor
+            .calls()
+            .iter()
+            .any(|c| c == "attach:nic-plain-mtu:1400"),
+        "plain topology attach must carry l2.mtu, got {:?}",
+        executor.calls()
+    );
+
+    // Changing l2.mtu must re-assert the new effective MTU on the running
+    // topology even with no fabric plan.
+    spec.mtu = 1450;
+    let changed = service
+        .ensure_network_topology(TonicRequest::new(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(spec),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(changed.status, "OK");
+    assert!(
+        executor
+            .calls()
+            .iter()
+            .any(|c| c == "reassert_mtu:net-plain-mtu:1450"),
+        "plain l2.mtu change must re-assert 1450, got {:?}",
+        executor.calls()
+    );
+}
+
+#[tokio::test]
+async fn ensure_dhcp_scope_resolves_or_honors_effective_mtu() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService as _;
+
+    let executor = FabricExecutor::enabled();
+    let (service, table) = direct_service(executor.clone());
+    let state = TopologyState {
+        network_id: "net-scope-mtu".to_string(),
+        tenant_id: "t1".to_string(),
+        bridge_name: "br-scope-mtu".to_string(),
+        namespace_name: "ns-scope-mtu".to_string(),
+        subnet_cidr: "10.0.81.0/24".to_string(),
+        gateway_ip: "10.0.81.1".to_string(),
+        runtime_status: "ensured".to_string(),
+        vni: None,
+        tenant_mtu: None,
+        fabric_plan_generation: None,
+        binding_generation: None,
+        l2: chv_nwd_core::TopologyL2 {
+            mtu: 1400,
+            dhcp_mode: "chv".to_string(),
+            ..Default::default()
+        },
+    };
+    table.upsert(state);
+
+    let request = |network_id: &str, mtu: u32| {
+        TonicRequest::new(EnsureDhcpScopeRequest {
+            meta: None,
+            scope: Some(DhcpScope {
+                network_id: network_id.to_string(),
+                cidr: "10.0.81.0/24".to_string(),
+                range_start: "10.0.81.50".to_string(),
+                range_end: "10.0.81.100".to_string(),
+                dns_servers: vec!["10.0.81.1".to_string()],
+                mtu,
+            }),
+        })
+    };
+
+    // mtu 0 resolves from the persisted topology's effective l2.mtu.
+    let resolved = service
+        .ensure_dhcp_scope(request("net-scope-mtu", 0))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resolved.status, "OK", "{resolved:?}");
+    assert!(
+        executor
+            .calls()
+            .iter()
+            .any(|c| c == "dhcp_scope:net-scope-mtu:1400"),
+        "scope mtu 0 must resolve to topology effective 1400, got {:?}",
+        executor.calls()
+    );
+
+    // An explicit valid scope.mtu wins over the topology value.
+    let explicit = service
+        .ensure_dhcp_scope(request("net-scope-mtu", 1380))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(explicit.status, "OK", "{explicit:?}");
+    assert!(
+        executor
+            .calls()
+            .iter()
+            .any(|c| c == "dhcp_scope:net-scope-mtu:1380"),
+        "an explicit valid scope.mtu must be honored, got {:?}",
+        executor.calls()
+    );
+
+    // Out-of-range explicit MTU fails closed before the executor.
+    let before = executor.count("dhcp_scope:");
+    for invalid in [1, 1279, 9001] {
+        let rejected = service
+            .ensure_dhcp_scope(request("net-scope-mtu", invalid))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_ne!(rejected.status, "OK");
+        assert_eq!(rejected.error_code, "INVALID_ARGUMENT", "{rejected:?}");
+    }
+    assert_eq!(
+        executor.count("dhcp_scope:"),
+        before,
+        "invalid scope MTUs must never reach the executor"
+    );
+
+    // Absent topology is refused rather than guessed.
+    let unknown = service
+        .ensure_dhcp_scope(request("net-scope-missing", 0))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(unknown.status, "OK");
+    assert_eq!(unknown.error_code, "NOT_FOUND", "{unknown:?}");
 }
 
 // ---- M3: delete after a restart cleans orphaned fabric state ---------------

@@ -2429,6 +2429,7 @@ impl NwdClient {
         Ok(resp)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn ensure_dhcp_scope(
         &mut self,
         network_id: &str,
@@ -2436,8 +2437,17 @@ impl NwdClient {
         range_start: &str,
         range_end: &str,
         dns_servers: Vec<String>,
+        mtu: u32,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        // Effective network MTU is propagated into DHCP option 26 by nwd;
+        // zero means unspecified on the wire, so resolve the historical
+        // default explicitly instead of forwarding 0.
+        let effective_mtu = if mtu == 0 {
+            chv_hypervisor_api::DEFAULT_NET_MTU
+        } else {
+            mtu
+        };
         let req = EnsureDhcpScopeRequest {
             meta: Some(chv_nwd_api::chv_nwd_api::Meta {
                 operation_id: operation_id.unwrap_or("").to_string(),
@@ -2452,7 +2462,7 @@ impl NwdClient {
                 range_start: range_start.to_string(),
                 range_end: range_end.to_string(),
                 dns_servers,
-                mtu: 0,
+                mtu: effective_mtu,
             }),
         };
         let span = tracing::info_span!(
@@ -3594,6 +3604,10 @@ mod tests {
         /// the guest MAC and network id are threaded (not left empty).
         detach_calls:
             std::sync::Arc<std::sync::Mutex<Vec<chv_nwd_api::chv_nwd_api::DetachVmNicRequest>>>,
+        /// Captured EnsureDhcpScope requests so tests can pin that the agent
+        /// propagates the effective network MTU instead of hard-coded 0.
+        dhcp_calls:
+            std::sync::Arc<std::sync::Mutex<Vec<chv_nwd_api::chv_nwd_api::EnsureDhcpScopeRequest>>>,
         /// When true, DHCP/DNS scope calls answer a refused `proto::Result`
         /// instead of gRPC-unimplemented. Pins that the agent client inspects
         /// `status` instead of treating any RPC response as success.
@@ -3674,8 +3688,9 @@ mod tests {
         }
         async fn ensure_dhcp_scope(
             &self,
-            _req: Request<chv_nwd_api::chv_nwd_api::EnsureDhcpScopeRequest>,
+            req: Request<chv_nwd_api::chv_nwd_api::EnsureDhcpScopeRequest>,
         ) -> Result<Response<chv_nwd_api::chv_nwd_api::Result>, Status> {
+            self.dhcp_calls.lock().unwrap().push(req.into_inner());
             if self.refuse_scope {
                 return Ok(Response::new(chv_nwd_api::chv_nwd_api::Result {
                     status: "error".to_string(),
@@ -3684,7 +3699,11 @@ mod tests {
                         .to_string(),
                 }));
             }
-            Err(Status::unimplemented(""))
+            Ok(Response::new(chv_nwd_api::chv_nwd_api::Result {
+                status: "ok".to_string(),
+                error_code: String::new(),
+                human_summary: String::new(),
+            }))
         }
         async fn ensure_dns_scope(
             &self,
@@ -4512,6 +4531,7 @@ mod tests {
                 "10.0.0.10",
                 "10.0.0.20",
                 vec![],
+                1500,
                 Some("op-1"),
             )
             .await
@@ -4528,6 +4548,61 @@ mod tests {
             .expect_err("a non-OK nwd DNS scope result must be an error, not silent success");
         assert!(err.to_string().contains("ensure_dns_scope failed"), "{err}");
         assert!(err.to_string().contains("DHCP_SCOPE_NOT_CHV"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn nwd_ensure_dhcp_scope_sends_effective_mtu_and_defaults_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("nwd.sock");
+
+        let nwd = MockNwd::default();
+        let captured = nwd.dhcp_calls.clone();
+        let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    chv_nwd_api::chv_nwd_api::network_service_server::NetworkServiceServer::new(
+                        nwd,
+                    ),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                .await
+                .ok();
+        });
+
+        let mut client = NwdClient::connect(&socket).await.unwrap();
+        client
+            .ensure_dhcp_scope(
+                "net-1",
+                "10.0.0.0/24",
+                "10.0.0.10",
+                "10.0.0.20",
+                vec![],
+                1400,
+                Some("op-mtu"),
+            )
+            .await
+            .unwrap();
+        client
+            .ensure_dhcp_scope(
+                "net-1",
+                "10.0.0.0/24",
+                "10.0.0.10",
+                "10.0.0.20",
+                vec![],
+                0,
+                Some("op-default"),
+            )
+            .await
+            .unwrap();
+        let captured = captured.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].scope.as_ref().unwrap().mtu, 1400);
+        assert_eq!(
+            captured[1].scope.as_ref().unwrap().mtu,
+            chv_hypervisor_api::DEFAULT_NET_MTU,
+            "zero must resolve to the historical default 1500 on the wire"
+        );
     }
 
     #[tokio::test]

@@ -535,6 +535,14 @@ impl VmSpec {
                     });
                 }
             }
+            if nic.mtu.is_some() {
+                chv_hypervisor_api::normalize_net_mtu(nic.mtu).map_err(|error| {
+                    ChvError::InvalidArgument {
+                        field: "network.mtu".to_string(),
+                        reason: format!("nic network '{}': {error}", nic.network_id),
+                    }
+                })?;
+            }
         }
         // Volume ids become path components of stord locators
         // (`{volume_id}.img`): reject anything that is not a single safe

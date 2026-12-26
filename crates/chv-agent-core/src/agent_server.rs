@@ -79,6 +79,34 @@ fn network_l2_from_fragment(spec: &serde_json::Value) -> Option<NetworkL2Spec> {
     (l2 != NetworkL2Spec::default()).then_some(l2)
 }
 
+/// Resolve the effective network MTU for a legacy hot-add when the cached
+/// network fragment supplies context. Missing/unparseable fragments keep the
+/// historical default (omitted 1500); a valid fragment with an out-of-range
+/// MTU fails closed before any CH request is sent.
+fn legacy_add_net_mtu_from_cache(
+    cache: &NodeCache,
+    network_id: &str,
+) -> Result<Option<u32>, ChvError> {
+    if network_id.is_empty() {
+        return Ok(None);
+    }
+    let Some(fragment) = cache.get_fragment("network", network_id) else {
+        return Ok(None);
+    };
+    let Ok(spec) = serde_json::from_slice::<serde_json::Value>(&fragment.spec_json) else {
+        return Ok(None);
+    };
+    let effective_mtu = network_l2_from_fragment(&spec)
+        .map(|l2| l2.effective_mtu())
+        .unwrap_or(chv_hypervisor_api::DEFAULT_NET_MTU);
+    chv_hypervisor_api::normalize_net_mtu(Some(effective_mtu)).map_err(|error| {
+        ChvError::InvalidArgument {
+            field: "network.mtu".to_string(),
+            reason: format!("network {network_id}: {error}"),
+        }
+    })
+}
+
 /// Report a terminal source/destination migration outcome to the control
 /// plane.
 ///
@@ -3000,6 +3028,10 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let effective_mtu = l2
+                        .as_ref()
+                        .map(|l2| l2.effective_mtu())
+                        .unwrap_or(chv_hypervisor_api::DEFAULT_NET_MTU);
                     if let Err(e) = nwd
                         .ensure_dhcp_scope(
                             &inner.network_id,
@@ -3007,6 +3039,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                             range_start,
                             range_end,
                             dns_servers,
+                            effective_mtu,
                             Some(&dhcp_op_id),
                         )
                         .await
@@ -4616,6 +4649,21 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 .map_err(|reason| {
                     Status::invalid_argument(format!("invalid cpus for network tap: {reason}"))
                 })?;
+        // #1252b: normalize/validate every NIC's effective MTU before any
+        // stord/nwd side effect; invalid MTUs fail closed with no resources
+        // opened. Default/1500 canonicalizes to None (omitted).
+        let nic_mtus = vm_spec
+            .nics
+            .iter()
+            .map(|nic| {
+                chv_hypervisor_api::normalize_net_mtu(nic.mtu).map_err(|error| {
+                    Status::invalid_argument(format!(
+                        "invalid network.mtu for network '{}': {error}",
+                        nic.network_id
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let op_id = meta.operation_id.as_str();
         let mut disks = Vec::new();
         let mut prepared = PreparedVolumes::new();
@@ -4922,7 +4970,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 op_id,
                 REASON_VM_DELETE,
             );
-            for nic in &vm_spec.nics {
+            for (nic_index, nic) in vm_spec.nics.iter().enumerate() {
+                let nic_mtu = nic_mtus[nic_index];
                 let nic_cidr = if nic.cidr.is_empty() {
                     "10.0.0.0/24".to_string()
                 } else {
@@ -4934,7 +4983,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     vlan_id: nic.vlan_id,
                     uplink_iface: nic.uplink_iface.clone(),
                     l2_segment_id: nic.l2_segment_id.clone(),
-                    mtu: nic.mtu,
+                    mtu: nic_mtu,
                     dhcp_mode: nic.dhcp_mode.clone(),
                     migratable: nic.migratable.unwrap_or(false),
                     role: nic.role.clone(),
@@ -5000,6 +5049,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     tap_name: tap_handle,
                     cidr: nic.cidr.clone(),
                     gateway: nic.gateway.clone(),
+                    mtu: nic_mtu,
                 });
             }
             nwd_client = Some(nwd);
@@ -8615,6 +8665,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         let cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        let mtu = legacy_add_net_mtu_from_cache(&cache, &inner.net_id)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         drop(cache);
         let params = chv_hypervisor_api::AddNetParams {
             tap_name: inner.tap_name.clone(),
@@ -8624,6 +8676,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             } else {
                 Some(inner.net_id.clone())
             },
+            mtu,
         };
         self.vm_runtime
             .add_net(&inner.vm_id, &params, Some(&meta.operation_id))
@@ -11408,6 +11461,97 @@ mod tests {
         assert_eq!(error.code(), tonic::Code::Unimplemented);
     }
 
+    fn legacy_add_net_request(vm_id: &str, net_id: &str, tap_name: &str) -> proto::AddNetRequest {
+        proto::AddNetRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm_id: vm_id.to_string(),
+            tap_name: tap_name.to_string(),
+            mac_address: "02:00:00:00:00:21".to_string(),
+            net_id: net_id.to_string(),
+        }
+    }
+
+    async fn store_network_fragment(server: &AgentServer, id: &str, spec_json: &str) {
+        let mut cache = server.cache.lock().await;
+        cache.store_fragment(
+            "network",
+            id,
+            crate::cache::DesiredStateFragment {
+                id: id.to_string(),
+                kind: "network".to_string(),
+                generation: "1".to_string(),
+                spec_json: spec_json.as_bytes().to_vec(),
+                policy_json: vec![],
+                updated_at: String::new(),
+                updated_by: String::new(),
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_add_net_resolves_cached_network_mtu_and_omits_default() {
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        store_network_fragment(&server, "net-mtu-1400", r#"{"mtu":1400}"#).await;
+        store_network_fragment(&server, "net-mtu-default", r#"{"cidr":"10.0.0.0/24"}"#).await;
+        store_network_fragment(&server, "net-mtu-malformed", "not-json").await;
+
+        proto::lifecycle_service_server::LifecycleService::add_net(
+            &server,
+            Request::new(legacy_add_net_request("vm-1", "net-mtu-1400", "tap-1")),
+        )
+        .await
+        .expect("add_net with a valid cached MTU must succeed");
+        {
+            let calls = mock.add_net_calls.lock().unwrap();
+            assert_eq!(calls.last().unwrap().1.mtu, Some(1400));
+        }
+
+        // No MTU in the fragment / malformed / missing fragment all keep the
+        // canonical default omitted (None).
+        for (net_id, tap) in [
+            ("net-mtu-default", "tap-2"),
+            ("net-mtu-malformed", "tap-3"),
+            ("net-missing", "tap-4"),
+        ] {
+            proto::lifecycle_service_server::LifecycleService::add_net(
+                &server,
+                Request::new(legacy_add_net_request("vm-1", net_id, tap)),
+            )
+            .await
+            .expect("missing/default/malformed fragment must keep the default");
+            let calls = mock.add_net_calls.lock().unwrap();
+            assert_eq!(
+                calls.last().unwrap().1.mtu,
+                None,
+                "{net_id} must omit the default MTU"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_add_net_refuses_out_of_range_cached_mtu_before_runtime() {
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        store_network_fragment(&server, "net-mtu-bad", r#"{"mtu":9001}"#).await;
+
+        let error = proto::lifecycle_service_server::LifecycleService::add_net(
+            &server,
+            Request::new(legacy_add_net_request(
+                "vm-bad-mtu",
+                "net-mtu-bad",
+                "tap-bad",
+            )),
+        )
+        .await
+        .expect_err("out-of-range cached MTU must fail closed");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+        assert!(error.message().contains("9001"), "{error}");
+        assert!(
+            mock.add_net_calls.lock().unwrap().is_empty(),
+            "invalid cached MTU must not reach the runtime"
+        );
+    }
+
     /// #985: the declared `image_type` reaches `AddDiskParams`, so a
     /// hot-added qcow2 disk is not re-inferred from its `.img` extension.
     #[tokio::test]
@@ -13637,6 +13781,145 @@ mod tests {
         }
     }
 
+    async fn create_vm_nic_mtu_test_server() -> (
+        AgentServer,
+        Arc<MockCloudHypervisorAdapter>,
+        CleanupTracker,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let nwd_socket = dir.path().join("nwd.sock");
+        let tracker = CleanupTracker::default();
+        {
+            let tracker = tracker.clone();
+            let uds = tokio::net::UnixListener::bind(&nwd_socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_nwd_api::chv_nwd_api::network_service_server::NetworkServiceServer::new(
+                            MockCleanupNwd {
+                                tracker,
+                                fail_attach: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                            },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let mock = Arc::new(MockCloudHypervisorAdapter::default());
+        let server = AgentServer::new(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(mock.clone()),
+            dir.path().join("stord.sock"),
+            nwd_socket,
+            None,
+            dir.path().to_path_buf(),
+        );
+        (server, mock, tracker, dir)
+    }
+
+    fn create_vm_request_with_nic_mtu(vm_id: &str, mtu: Option<u32>) -> proto::CreateVmRequest {
+        let mut nic = serde_json::json!({
+            "network_id": "net-1",
+            "mac_address": "02:00:00:00:00:31",
+            "ip_address": "10.0.0.31",
+        });
+        if let Some(mtu) = mtu {
+            nic["mtu"] = serde_json::json!(mtu);
+        }
+        let spec = serde_json::json!({
+            "name": vm_id,
+            "cpus": 1,
+            "memory_bytes": 1024,
+            "kernel_path": "/dev/null",
+            "disks": [],
+            "nics": [nic],
+            "desired_state": "Stopped",
+        });
+        proto::CreateVmRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm: Some(proto::VmMutationSpec {
+                vm_id: vm_id.to_string(),
+                vm_spec_json: spec.to_string().into_bytes(),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn create_vm_propagates_nic_mtu_to_adapter_config_and_nwd_topology() {
+        let (server, mock, tracker, _dir) = create_vm_nic_mtu_test_server().await;
+
+        for (vm_id, mtu) in [
+            ("vm-nic-mtu-1400", Some(1400)),
+            ("vm-nic-mtu-default", Some(1500)),
+            ("vm-nic-mtu-omitted", None),
+        ] {
+            let resp = proto::lifecycle_service_server::LifecycleService::create_vm(
+                &server,
+                Request::new(create_vm_request_with_nic_mtu(vm_id, mtu)),
+            )
+            .await;
+            assert!(
+                resp.is_ok(),
+                "{vm_id} create must succeed: {:?}",
+                resp.err()
+            );
+        }
+
+        {
+            let vms = mock.vms.lock().unwrap();
+            let nondefault = vms.get("vm-nic-mtu-1400").expect("1400 config");
+            assert_eq!(nondefault.nics.len(), 1);
+            assert_eq!(nondefault.nics[0].mtu, Some(1400));
+            let default = vms.get("vm-nic-mtu-default").expect("default config");
+            assert_eq!(
+                default.nics[0].mtu, None,
+                "explicit default 1500 must canonicalize to omitted"
+            );
+            let omitted = vms.get("vm-nic-mtu-omitted").expect("omitted config");
+            assert_eq!(omitted.nics[0].mtu, None);
+        }
+        assert_eq!(
+            tracker.topology_mtus.lock().unwrap().as_slice(),
+            [
+                ("net-1".to_string(), 1400),
+                ("net-1".to_string(), 0),
+                ("net-1".to_string(), 0),
+            ],
+            "non-default MTU must reach TopologySpec.mtu; default/omitted stays unspecified 0"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_vm_invalid_nic_mtu_fails_closed_before_nwd_or_adapter_side_effects() {
+        let (server, mock, tracker, _dir) = create_vm_nic_mtu_test_server().await;
+        let error = proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(create_vm_request_with_nic_mtu("vm-nic-mtu-bad", Some(9001))),
+        )
+        .await
+        .expect_err("out-of-range NIC MTU must fail closed");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+        assert!(error.message().contains("9001"), "{error}");
+        assert!(
+            tracker.topology_mtus.lock().unwrap().is_empty(),
+            "invalid MTU must not ensure topology"
+        );
+        assert!(
+            mock.vms.lock().unwrap().is_empty(),
+            "invalid MTU must not create a VM"
+        );
+        assert!(mock.start_calls.lock().unwrap().is_empty());
+    }
+
     /// #1036: the legacy create path must boot a VM whose spec requests
     /// `Running`, so `runtime_status` is not left at `Created` behind an API
     /// that already reports Running.
@@ -14890,6 +15173,8 @@ mod tests {
         detached_volumes: Arc<std::sync::Mutex<Vec<String>>>,
         closed_volumes: Arc<std::sync::Mutex<Vec<String>>>,
         detached_nics: Arc<std::sync::Mutex<Vec<String>>>,
+        /// `(network_id, mtu)` for every ensured topology request.
+        topology_mtus: Arc<std::sync::Mutex<Vec<(String, u32)>>>,
     }
 
     struct MockCleanupStord {
@@ -15126,9 +15411,21 @@ mod tests {
 
         async fn ensure_network_topology(
             &self,
-            _req: Request<chv_nwd_api::chv_nwd_api::EnsureNetworkTopologyRequest>,
+            req: Request<chv_nwd_api::chv_nwd_api::EnsureNetworkTopologyRequest>,
         ) -> Result<Response<chv_nwd_api::chv_nwd_api::Result>, Status> {
-            Err(Status::unimplemented(""))
+            let inner = req.into_inner();
+            if let Some(topology) = inner.topology {
+                self.tracker
+                    .topology_mtus
+                    .lock()
+                    .unwrap()
+                    .push((topology.network_id, topology.mtu));
+            }
+            Ok(Response::new(chv_nwd_api::chv_nwd_api::Result {
+                status: "ok".to_string(),
+                error_code: String::new(),
+                human_summary: String::new(),
+            }))
         }
 
         async fn delete_network_topology(
@@ -22587,6 +22884,8 @@ mod tests {
     #[derive(Clone, Default)]
     struct NetworkPolicyTracker {
         ensured_networks: Arc<std::sync::Mutex<Vec<String>>>,
+        topology_mtus: Arc<std::sync::Mutex<Vec<(String, u32)>>>,
+        dhcp_mtus: Arc<std::sync::Mutex<Vec<(String, u32)>>>,
         firewall_calls: Arc<std::sync::Mutex<Vec<FirewallCall>>>,
     }
 
@@ -22619,11 +22918,20 @@ mod tests {
             req: Request<chv_nwd_api::chv_nwd_api::EnsureNetworkTopologyRequest>,
         ) -> Result<Response<chv_nwd_api::chv_nwd_api::Result>, Status> {
             let inner = req.into_inner();
+            let (network_id, mtu) = inner
+                .topology
+                .map(|t| (t.network_id, t.mtu))
+                .unwrap_or_default();
+            self.tracker
+                .topology_mtus
+                .lock()
+                .unwrap()
+                .push((network_id.clone(), mtu));
             self.tracker
                 .ensured_networks
                 .lock()
                 .unwrap()
-                .push(inner.topology.map(|t| t.network_id).unwrap_or_default());
+                .push(network_id);
             Ok(Response::new(chv_nwd_api::chv_nwd_api::Result {
                 status: "ok".to_string(),
                 error_code: "".to_string(),
@@ -22705,9 +23013,21 @@ mod tests {
 
         async fn ensure_dhcp_scope(
             &self,
-            _req: Request<chv_nwd_api::chv_nwd_api::EnsureDhcpScopeRequest>,
+            req: Request<chv_nwd_api::chv_nwd_api::EnsureDhcpScopeRequest>,
         ) -> Result<Response<chv_nwd_api::chv_nwd_api::Result>, Status> {
-            Err(Status::unimplemented(""))
+            let inner = req.into_inner();
+            if let Some(scope) = inner.scope {
+                self.tracker
+                    .dhcp_mtus
+                    .lock()
+                    .unwrap()
+                    .push((scope.network_id, scope.mtu));
+            }
+            Ok(Response::new(chv_nwd_api::chv_nwd_api::Result {
+                status: "ok".to_string(),
+                error_code: "".to_string(),
+                human_summary: "".to_string(),
+            }))
         }
 
         async fn ensure_dns_scope(
@@ -22779,6 +23099,11 @@ mod tests {
     /// closed in core-managed mode) against a recording mock nwd and returns
     /// what was dispatched, keyed by the spec's `firewall_rules` JSON.
     async fn apply_network_with_rules(firewall_rules: &str) -> (NetworkPolicyTracker, bool) {
+        let spec_json = format!(r#"{{"cidr":"10.0.0.0/24","firewall_rules":{firewall_rules}}}"#);
+        apply_network_with_spec(&spec_json).await
+    }
+
+    async fn apply_network_with_spec(spec_json: &str) -> (NetworkPolicyTracker, bool) {
         let dir = tempfile::tempdir().unwrap();
         let nwd_socket = dir.path().join("nwd.sock");
         let tracker = NetworkPolicyTracker::default();
@@ -22828,8 +23153,7 @@ mod tests {
                 id: "net-1".to_string(),
                 kind: "network".to_string(),
                 generation: "1".to_string(),
-                spec_json: format!(r#"{{"cidr":"10.0.0.0/24","firewall_rules":{firewall_rules}}}"#)
-                    .into_bytes(),
+                spec_json: spec_json.as_bytes().to_vec(),
                 policy_json: vec![],
                 updated_at: "".to_string(),
                 updated_by: "".to_string(),
@@ -22892,6 +23216,54 @@ mod tests {
                 "protocol": "icmp"
             }]))
             .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_network_desired_state_propagates_fragment_mtu_to_topology_and_dhcp() {
+        let spec = r#"{
+            "cidr":"10.0.0.0/24",
+            "mtu":1400,
+            "dhcp_enabled":true,
+            "dhcp_scope":{
+                "range_start":"10.0.0.50",
+                "range_end":"10.0.0.100",
+                "dns_servers":["1.1.1.1"]
+            }
+        }"#;
+        let (tracker, acked) = apply_network_with_spec(spec).await;
+        assert!(acked);
+        assert_eq!(
+            tracker.topology_mtus.lock().unwrap().as_slice(),
+            [("net-1".to_string(), 1400)],
+            "TopologySpec.mtu must carry the fragment network MTU"
+        );
+        assert_eq!(
+            tracker.dhcp_mtus.lock().unwrap().as_slice(),
+            [("net-1".to_string(), 1400)],
+            "DhcpScope.mtu must carry the effective network MTU, not 0"
+        );
+
+        // A fragment without an explicit MTU resolves to the default 1500
+        // for DHCP option 26 (topology keeps the proto 0 unspecified).
+        let spec = r#"{
+            "cidr":"10.0.0.0/24",
+            "dhcp_enabled":true,
+            "dhcp_scope":{
+                "range_start":"10.0.0.50",
+                "range_end":"10.0.0.100",
+                "dns_servers":["1.1.1.1"]
+            }
+        }"#;
+        let (tracker, acked) = apply_network_with_spec(spec).await;
+        assert!(acked);
+        assert_eq!(
+            tracker.topology_mtus.lock().unwrap().as_slice(),
+            [("net-1".to_string(), 0)]
+        );
+        assert_eq!(
+            tracker.dhcp_mtus.lock().unwrap().as_slice(),
+            [("net-1".to_string(), 1500)]
         );
     }
 

@@ -118,6 +118,9 @@ pub enum MockStandbyHintState {
 /// One recorded `(nic_id, vm_id, network_id, mac, ip, replace_mac)` attach call.
 pub type NicAttachRequestRecord = (String, String, String, String, String, String);
 
+/// One recorded `(network_id, mtu)` topology-ensure request.
+pub type NetworkL2MtuRecord = (String, Option<u32>);
+
 /// One recorded `(nic_id, vm_id, network_id, mac, operation_id)` detach call.
 pub type NicDetachRequestRecord = (String, String, String, String, Option<String>);
 
@@ -236,6 +239,9 @@ pub struct MockHostResourceController {
     /// `tap_created` reported by each successful NIC attach/replace call, in
     /// the same order as `nic_attach_multi_queue`.
     pub nic_attach_tap_created: Arc<Mutex<Vec<bool>>>,
+    /// Network id and propagated L2 MTU passed to each
+    /// `ensure_network_topology` call, in call order.
+    pub network_l2_mtus: Arc<Mutex<Vec<NetworkL2MtuRecord>>>,
 }
 
 impl Default for MockHostResourceController {
@@ -277,6 +283,7 @@ impl Default for MockHostResourceController {
             pause_step_reached: Arc::new(tokio::sync::Notify::new()),
             pause_step_release: Arc::new(tokio::sync::Notify::new()),
             nic_attach_tap_created: Arc::new(Mutex::new(Vec::new())),
+            network_l2_mtus: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -1027,11 +1034,15 @@ impl HostResourceController for MockHostResourceController {
         _bridge_name: &str,
         _subnet_cidr: &str,
         _gateway_ip: &str,
-        _l2: Option<&chv_hypervisor_api::resources::NetworkL2Spec>,
+        l2: Option<&chv_hypervisor_api::resources::NetworkL2Spec>,
         _operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
         self.begin_step("ensure")?;
         self.record("ensure", network_id);
+        self.network_l2_mtus
+            .lock()
+            .unwrap()
+            .push((network_id.to_string(), l2.and_then(|l2| l2.mtu)));
         Ok(())
     }
 

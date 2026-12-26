@@ -2888,7 +2888,18 @@ fn normalize_net_nic(value: &serde_json::Value, path: &str) -> Result<serde_json
                 serde_json::Value::Null => {}
                 _ => {
                     let mtu = expect_u16(value, &field_path)?;
-                    out.insert(key.clone(), serde_json::Value::Number(mtu.into()));
+                    let mtu = u64::from(mtu);
+                    if !(MIN_NET_MTU..=MAX_NET_MTU).contains(&mtu) {
+                        return Err(format!(
+                            "{field_path} must be within {MIN_NET_MTU}-{MAX_NET_MTU}"
+                        ));
+                    }
+                    // Cloud Hypervisor's default net MTU is 1500; canonicalize
+                    // an explicit default to omission so absent and explicit
+                    // 1500 compare equal while non-default mismatches refuse.
+                    if mtu != DEFAULT_NET_MTU {
+                        out.insert(key.clone(), serde_json::Value::Number(mtu.into()));
+                    }
                 }
             },
             "num_queues" => insert_usize_with_default(&mut out, key, value, 2, &field_path)?,
@@ -3368,8 +3379,11 @@ fn validate_debug_console(value: &serde_json::Value, label: &str) -> Result<(), 
     Ok(())
 }
 
-// Cloud Hypervisor v53 `devices::net::MIN_MTU` (virtio-devices/src/net.rs).
+// Cloud Hypervisor v53 `devices::net::MIN_MTU` (virtio-devices/src/net.rs)
+// and the CHV/network L2 maximum, plus Cloud Hypervisor's default net MTU.
 const MIN_NET_MTU: u64 = 1280;
+const MAX_NET_MTU: u64 = 9000;
+const DEFAULT_NET_MTU: u64 = 1500;
 
 fn validate_pci_common_fields(
     object: &serde_json::Map<String, serde_json::Value>,
@@ -3598,8 +3612,10 @@ fn validate_config_semantics(
                 }
             }
             if let Some(mtu) = net.get("mtu").and_then(serde_json::Value::as_u64) {
-                if mtu < MIN_NET_MTU {
-                    return Err(format!("{path}.mtu must be at least {MIN_NET_MTU}"));
+                if !(MIN_NET_MTU..=MAX_NET_MTU).contains(&mtu) {
+                    return Err(format!(
+                        "{path}.mtu must be within {MIN_NET_MTU}-{MAX_NET_MTU}"
+                    ));
                 }
             }
             let offload_csum = normalized_bool(net, "offload_csum", true);
@@ -7734,5 +7750,91 @@ mod tests {
         assert_schema_patch(&vm_dir, "disk zero num_queues", false, &|value| {
             value["disks"] = json!([{ "path": "/disk.img", "num_queues": 0 }]);
         });
+    }
+
+    /// #1252b: MTU normalization must make absent and explicit CH default
+    /// 1500 compare equal, round-trip non-default values exactly, refuse
+    /// mismatch in either direction, and fail closed on malformed values.
+    #[test]
+    fn net_mtu_defaults_nondefault_round_trip_and_mismatch_are_exact() {
+        let (_dir, vm_dir) = config_vm_fixture();
+
+        let mut persisted = base_persisted(&vm_dir);
+        persisted["net"] = json!([{ "tap": "tap0", "mac": "02:00:00:00:00:01" }]);
+        let mut explicit_default = persisted.clone();
+        explicit_default["net"][0]["mtu"] = json!(1500);
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&explicit_default, &persisted, &vm_dir),
+            Ok(()),
+            "absent MTU and explicit CH default 1500 must compare equal"
+        );
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&persisted, &explicit_default, &vm_dir),
+            Ok(())
+        );
+
+        let mut nondefault = persisted.clone();
+        nondefault["net"][0]["mtu"] = json!(1400);
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&nondefault, &nondefault.clone(), &vm_dir),
+            Ok(()),
+            "non-default MTU must round-trip"
+        );
+        assert!(
+            validate_snapshot_config_against_persisted(&nondefault, &persisted, &vm_dir).is_err(),
+            "non-default snapshot MTU must not match absent persisted MTU"
+        );
+        assert!(
+            validate_snapshot_config_against_persisted(&persisted, &nondefault, &vm_dir).is_err(),
+            "absent snapshot MTU must not match non-default persisted MTU"
+        );
+
+        for (snapshot_mtu, persisted_mtu) in [(1400, 1450), (1450, 1400)] {
+            let mut snapshot = persisted.clone();
+            snapshot["net"][0]["mtu"] = json!(snapshot_mtu);
+            let mut expected = persisted.clone();
+            expected["net"][0]["mtu"] = json!(persisted_mtu);
+            assert!(
+                validate_snapshot_config_against_persisted(&snapshot, &expected, &vm_dir).is_err(),
+                "MTU {snapshot_mtu} must not match {persisted_mtu}"
+            );
+        }
+
+        for (label, mtu) in [
+            ("zero", json!(0)),
+            ("below minimum", json!(1279)),
+            ("above maximum", json!(9001)),
+            ("string", json!("1400")),
+            ("negative", json!(-1)),
+            ("fractional", json!(1400.5)),
+        ] {
+            let mut invalid = persisted.clone();
+            invalid["net"][0]["mtu"] = mtu.clone();
+            assert!(
+                validate_snapshot_config_against_persisted(&invalid, &persisted, &vm_dir).is_err(),
+                "{label} snapshot MTU must fail closed"
+            );
+            assert!(
+                validate_snapshot_config_against_persisted(&persisted, &invalid, &vm_dir).is_err(),
+                "{label} persisted MTU must fail closed"
+            );
+            assert_schema_patch(&vm_dir, &format!("net mtu {label}"), false, &|value| {
+                value["net"] = json!([{
+                    "tap": "tap0",
+                    "mac": "02:00:00:00:00:01",
+                    "mtu": mtu.clone()
+                }]);
+            });
+        }
+
+        for mtu in [1280, 9000] {
+            let mut valid = persisted.clone();
+            valid["net"][0]["mtu"] = json!(mtu);
+            assert_eq!(
+                validate_snapshot_config_against_persisted(&valid, &valid.clone(), &vm_dir),
+                Ok(()),
+                "boundary MTU {mtu} must round-trip"
+            );
+        }
     }
 }
