@@ -320,16 +320,17 @@ demand (read-only, with loading/error/truncation truth and no optimistic
 progress), and maintenance windows, scheduling pause, health failure, or
 unreachable hosts never start a plan. Re-home plan cancel/resume/retry controls
 are not exposed in this surface. Drain host defaults to
-`allow_workload_stop=false`: preflight-clean migratable instances follow the
-re-home path, while non-evacuable/refused instances stay running and block
-drain. With the explicit stop opt-in, preflight-clean migratable instances
-still follow the re-home path; preflight-refused/Blocked entries are explicitly
-stopped rather than converted into migrations, while existing
-failed/rolled-back/cancelled migration outcomes are neither migrated nor
-silently stopped. Exit maintenance requires fresh host evidence. Actions never
-hide the resulting tasks, events, or alerts, and no automatic evacuation, HA
-failover, self-healing, or cluster-wide re-home scheduling control is claimed
-in this release.
+`allow_workload_stop=false`: on core-managed hosts, preflight-clean migratable
+instances follow the re-home path, while preflight-refused or Blocked instances
+stay running and block drain. With the explicit stop opt-in, core-managed hosts
+still re-home preflight-clean migratable instances and explicitly stop only
+preflight-refused or Blocked entries rather than converting them into
+migrations, while failed/rolled-back/cancelled migration outcomes are neither
+migrated nor silently stopped; legacy hosts stop affected instances. Exit
+maintenance requires fresh host evidence. Actions never hide the resulting
+tasks, events, or alerts, and no automatic evacuation, HA failover,
+self-healing, or cluster-wide re-home scheduling control is claimed in this
+release.
 
 ## Settings page
 Covers environment information, users and access (roles, display names, last

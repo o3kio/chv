@@ -204,7 +204,10 @@ describe('MaintenanceHostActions', () => {
 		expect(screen.getByText(/Enter maintenance forces only with a reason/i)).toBeTruthy();
 		expect(screen.getByText(/persisted re-home\/drain status blocks entry/i)).toBeTruthy();
 		expect(screen.getByText(/Drain host defaults to no stop opt-in/i)).toBeTruthy();
-		expect(screen.getByText(/opt-in is never silently converted into migration/i)).toBeTruthy();
+		expect(
+			screen.getByText(/failed\/rolled-back\/cancelled outcomes are neither migrated nor stopped/i)
+		).toBeTruthy();
+		expect(screen.getByText(/legacy hosts stop affected instances/i)).toBeTruthy();
 		expect(screen.getByText(/Exit maintenance requires fresh host evidence/i)).toBeTruthy();
 		expect(screen.getByText(/plan cancel, resume, or retry controls are not exposed/i)).toBeTruthy();
 		expect(screen.getAllByText('Requires operator or admin role')).toHaveLength(2);
@@ -228,7 +231,9 @@ describe('MaintenanceHostActions', () => {
 		const dialog = await screen.findByRole('dialog');
 		expect(await within(dialog).findByText(/web-server \(vm-1\) — Running/)).toBeTruthy();
 		await fireEvent.click(
-			within(dialog).getByLabelText(/Stop opt-in: explicitly stop only preflight-refused/i)
+			within(dialog).getByLabelText(
+				/On core-managed hosts, stop opt-in explicitly stops only preflight-refused or Blocked instances/i
+			)
 		);
 		await fireEvent.click(within(dialog).getByRole('button', { name: /^Drain host$/ }));
 

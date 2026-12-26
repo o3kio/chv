@@ -2731,12 +2731,13 @@ proven; live migration is rejected at the user-facing API, UI, and chvctl).
 On core-managed nodes an explicit `DrainNode` request creates/reuses a bounded
 control-plane re-home plan. By default (`allow_workload_stop=false`), only
 preflight-clean eligible VMs migrate via the Core shared-migration path;
-non-migratable/refused VMs stay running as `Blocked` and the drain is refused
-with `DRAIN_BLOCKED`. With explicit `allow_workload_stop=true`, preflight-clean
-migratable VMs still follow the re-home migration path while
-non-evacuable/refused workloads are explicitly stopped (journalled `StopVm`),
-never silently converted into migration. A `Completed` plan leaves the node
-`Draining` rather than automatically entering maintenance. No health failure,
+preflight-refused or Blocked entries stay running and the drain is refused with
+`DRAIN_BLOCKED`. With explicit `allow_workload_stop=true`, preflight-clean
+migratable VMs still follow the re-home migration path while preflight-refused
+or Blocked entries are explicitly stopped (journalled `StopVm`); failed,
+rolled-back, or cancelled migration outcomes are neither migrated nor silently
+stopped. A `Completed` plan leaves the node `Draining` rather than
+automatically entering maintenance. No health failure,
 scheduling pause, window activation, or unreachable node auto-starts a plan;
 no HA/auto-failover or automatic evacuation is claimed. The WebUI maintenance
 page reads persisted re-home status per host
@@ -2763,12 +2764,13 @@ curl -X POST http://127.0.0.1:8080/v1/nodes/mutate \
 2. **Core-managed mode:** the agent is observe-only and issues **no**
    migration requests. An explicit operator `DrainNode` drives a bounded
    re-home plan. By default (`allow_workload_stop=false`), preflight-refused or
-   unsupported VMs remain running as `Blocked` entries and the drain is refused.
-   With `allow_workload_stop=true`, preflight-clean migratable VMs still follow
-   the re-home migration path while only non-evacuable/refused workloads are
-   explicitly stopped, never silently converted into migration. Post-send
-   ambiguity becomes `NeedsAttention`, and the node stays `Draining` after
-   `Completed` until an operator explicitly enters maintenance.
+   Blocked entries remain running and the drain is refused. With
+   `allow_workload_stop=true`, preflight-clean migratable VMs still follow the
+   re-home migration path while only preflight-refused or Blocked entries are
+   explicitly stopped; failed, rolled-back, or cancelled migration outcomes are
+   neither migrated nor silently stopped. Post-send ambiguity becomes
+   `NeedsAttention`, and the node stays `Draining` after `Completed` until an
+   operator explicitly enters maintenance.
    `EnterMaintenance` is refused while persisted re-home/drain status blocks
    entry (unresolved plan, in-flight or needs-attention entries, or
    non-terminal migrations); `force=true` requires a non-empty reason and never

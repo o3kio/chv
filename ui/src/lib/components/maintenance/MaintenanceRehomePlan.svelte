@@ -24,8 +24,9 @@
 	{/if}
 	{#if plan.allowWorkloadStop}
 		<p class="rehome-meta">
-			Stop opt-in recorded; migratable instances still follow the re-home path, and only
-			non-evacuable/refused workloads are explicitly stopped.
+			Stop opt-in recorded; preflight-clean migratable instances still follow the re-home path,
+			preflight-refused or Blocked entries are explicitly stopped, and failed/rolled-back/cancelled
+			outcomes are neither migrated nor stopped.
 		</p>
 	{/if}
 	{#if plan.refusalCode || plan.refusalReason}

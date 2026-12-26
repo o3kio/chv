@@ -74,14 +74,17 @@ describe('NodeLifecycleDialog', () => {
 			'preflight-clean migratable instances still follow the re-home path'
 		);
 		expect(description).toContain(
-			'stop opt-in only explicitly stops preflight-refused, Blocked, or non-evacuable instances'
+			'stop opt-in only explicitly stops preflight-refused or Blocked instances'
+		);
+		expect(description).toContain(
+			'failed/rolled-back/cancelled outcomes are neither migrated nor stopped'
 		);
 		expect(description).toContain(
 			'On legacy hosts, the control plane refuses the request unless you opt in'
 		);
 		const note = normalized(screen.getByText(/Without the stop opt-in/i));
 		expect(note).toContain(
-			'core-managed hosts keep preflight-refused, Blocked, or non-evacuable instances running'
+			'core-managed hosts keep preflight-refused or Blocked instances running'
 		);
 		expect(note).toContain(
 			'preflight-clean migratable instances still follow the re-home path'
@@ -91,8 +94,20 @@ describe('NodeLifecycleDialog', () => {
 		);
 		expect(note).toContain('Volumes are not deleted');
 
+		const label = normalized(
+			screen.getByText(/On core-managed hosts, stop opt-in/i)
+		);
+		expect(label).toContain(
+			'On core-managed hosts, stop opt-in explicitly stops only preflight-refused or Blocked instances'
+		);
+		expect(label).toContain(
+			'preflight-clean migratable instances still re-home (failed/rolled-back/cancelled outcomes are neither migrated nor stopped)'
+		);
+		expect(label).toContain(
+			'On legacy hosts, opt-in stops affected instances (graceful stop; causes downtime)'
+		);
 		const checkbox = screen.getByLabelText(
-			/Stop opt-in: explicitly stop only preflight-refused, Blocked, or non-evacuable instances/i
+			/On core-managed hosts, stop opt-in explicitly stops only preflight-refused or Blocked instances/i
 		);
 		await fireEvent.click(checkbox);
 		await fireEvent.click(screen.getByRole('button', { name: /^Drain host$/ }));

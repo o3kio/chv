@@ -1063,13 +1063,17 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		const drainNote = dialog.getByText(/Without the stop opt-in/i);
 		await expect(drainNote).toBeVisible();
 		await expect(drainNote).toContainText(
-			'core-managed hosts keep preflight-refused, Blocked, or non-evacuable instances running'
+			'core-managed hosts keep preflight-refused or Blocked instances running'
 		);
 		await expect(drainNote).toContainText(
 			'preflight-clean migratable instances still follow the re-home path'
 		);
 		await expect(drainNote).toContainText('Volumes are not deleted');
-		await dialog.getByLabel(/Stop opt-in: explicitly stop only preflight-refused/i).check();
+		await dialog
+			.getByLabel(
+				/On core-managed hosts, stop opt-in explicitly stops only preflight-refused or Blocked instances/i
+			)
+			.check();
 		await dialog.getByRole('button', { name: 'Drain host', exact: true }).click();
 
 		await expect.poll(() => mutations.length).toBe(1);
