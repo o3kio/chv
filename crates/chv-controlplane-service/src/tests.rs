@@ -15857,6 +15857,8 @@ fn restore_snapshot_request(node: &str, vm: &str) -> proto::RestoreSnapshotReque
         vm_id: vm.into(),
         source: "vm-snap-1".into(),
         expected_generation: 0,
+        prefault: None,
+        memory_restore_mode: 0,
     }
 }
 
@@ -38289,5 +38291,168 @@ async fn fabric_vxlan_conflicting_explicit_row_mtu_fails_projection_closed() {
                 if field == "mtu" && reason.contains("1400") && reason.contains("1380")
         ),
         "conflicting explicit VXLAN row MTU must fail closed at projection, got: {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn restore_snapshot_rejects_invalid_restore_options_before_journaling() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-opt-invalid", Some("legacy")).await;
+    seed_restore_snapshot_vm(&pool, "vm-opt-invalid", "node-opt-invalid").await;
+
+    let cases = [
+        (
+            "prefault plus OnDemand",
+            Some(true),
+            proto::MemoryRestoreMode::Ondemand as i32,
+            "'prefault' cannot be combined with 'memory_restore_mode=ondemand'",
+        ),
+        (
+            "unknown enum value",
+            None,
+            proto::MemoryRestoreMode::Ondemand as i32 + 41,
+            "unknown memory_restore_mode enum value",
+        ),
+    ];
+    for (label, prefault, memory_restore_mode, expected) in cases {
+        let mut request = restore_snapshot_request("node-opt-invalid", "vm-opt-invalid");
+        request.prefault = prefault;
+        request.memory_restore_mode = memory_restore_mode;
+        let error = match service.restore_snapshot(request, None).await {
+            Ok(_) => panic!("{label}: invalid restore options must be refused"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(&error, ControlPlaneServiceError::InvalidArgument(message)
+                if message.contains(expected)),
+            "{label}: expected InvalidArgument containing {expected:?}, got {error:?}"
+        );
+        assert_eq!(operation_count(&pool).await, 0, "{label}: no journal row");
+        assert_eq!(
+            vm_desired_power_and_generation(&pool, "vm-opt-invalid").await,
+            (1, Some("Stopped".to_string())),
+            "{label}: no desired-state mutation"
+        );
+    }
+}
+
+#[tokio::test]
+async fn restore_snapshot_legacy_explicit_options_journal_canonical_correlation() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-vm-opt", Some("legacy")).await;
+    seed_restore_snapshot_vm(&pool, "vm-leg-opt", "node-vm-opt").await;
+
+    let mut request = restore_snapshot_request("node-vm-opt", "vm-leg-opt");
+    request.source = "snap-legacy-opt".into();
+    request.prefault = Some(true);
+    request.memory_restore_mode = proto::MemoryRestoreMode::Copy as i32;
+    let ack = service
+        .restore_snapshot(request, None)
+        .await
+        .expect("legacy restore with explicit options must be accepted");
+    assert_eq!(ack.result.expect("ack result").status, "OK");
+
+    let (correlation, idempotency_key): (Option<String>, String) = sqlx::query_as(
+        "SELECT correlation_id, idempotency_key FROM operations \
+         WHERE operation_type = 'RestoreSnapshot'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        correlation.as_deref(),
+        Some("restore_options_v1=prefault=true;memory_restore_mode=Copy;source=snap-legacy-opt"),
+        "explicit options must be durably encoded with the exact source suffix"
+    );
+    assert!(
+        idempotency_key.ends_with(
+            ":restore_options_v1=prefault=true;memory_restore_mode=Copy;source=snap-legacy-opt"
+        ),
+        "explicit options must participate in the natural replay identity: {idempotency_key}"
+    );
+}
+
+#[tokio::test]
+async fn restore_snapshot_core_replays_same_explicit_options_and_fails_closed_on_changes() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-cm-opt", Some("core-managed")).await;
+    seed_restore_snapshot_vm(&pool, "vm-cm-opt", "node-cm-opt").await;
+
+    let mut request = core_restore_snapshot_request("node-cm-opt", "vm-cm-opt", 1);
+    request.source = "snap-cm-opt".into();
+    request.prefault = Some(false);
+    request.memory_restore_mode = proto::MemoryRestoreMode::Ondemand as i32;
+    request.meta.as_mut().unwrap().desired_state_version = "auto".into();
+    request.meta.as_mut().unwrap().operation_id = "".into();
+
+    let first = service
+        .restore_snapshot(request.clone(), None)
+        .await
+        .expect("Core restore with explicit options must be accepted");
+    let operation_id = first.result.expect("ack result").operation_id;
+    let correlation: Option<String> =
+        sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+            .bind(&operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        correlation.as_deref(),
+        Some("restore_options_v1=prefault=false;memory_restore_mode=OnDemand;source=snap-cm-opt")
+    );
+    sqlx::query(
+        "UPDATE operations SET status = 'Succeeded', error_code = NULL, \
+         error_message = NULL WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let operations_before = operation_count(&pool).await;
+    let events_before = operation_event_count(&pool, &operation_id).await;
+
+    let replay = service
+        .restore_snapshot(request.clone(), None)
+        .await
+        .expect("a replay with identical restore options must succeed");
+    assert_eq!(
+        replay.result.expect("ack result").operation_id,
+        operation_id
+    );
+    assert_eq!(operation_count(&pool).await, operations_before);
+    assert_eq!(
+        operation_event_count(&pool, &operation_id).await,
+        events_before
+    );
+
+    let mut changed = request.clone();
+    changed.memory_restore_mode = proto::MemoryRestoreMode::Copy as i32;
+    let changed_result = service.restore_snapshot(changed, None).await;
+    assert!(
+        matches!(changed_result, Err(ControlPlaneServiceError::Conflict(ref message))
+            if message.contains("restore options")),
+        "changed restore options on replay must conflict: {changed_result:?}"
+    );
+    assert_eq!(
+        operation_count(&pool).await,
+        operations_before,
+        "changed options must not allocate another operation"
+    );
+
+    sqlx::query("UPDATE operations SET correlation_id = ? WHERE operation_id = ?")
+        .bind("restore_options_v1=garbage;source=snap-cm-opt")
+        .bind(&operation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let malformed_result = service.restore_snapshot(request, None).await;
+    assert!(
+        matches!(malformed_result, Err(ControlPlaneServiceError::Conflict(_))),
+        "malformed encoded correlation must fail closed: {malformed_result:?}"
+    );
+    assert_eq!(operation_count(&pool).await, operations_before);
+    assert_eq!(
+        vm_desired_power_and_generation(&pool, "vm-cm-opt").await,
+        (1, Some("Stopped".to_string()))
     );
 }

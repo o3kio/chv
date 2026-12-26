@@ -585,6 +585,12 @@ message SnapshotVmRequest {
   string destination = 4;
 }
 
+enum MemoryRestoreMode {
+  MEMORY_RESTORE_MODE_UNSPECIFIED = 0;
+  MEMORY_RESTORE_MODE_COPY = 1;
+  MEMORY_RESTORE_MODE_ONDEMAND = 2;
+}
+
 message RestoreSnapshotRequest {
   RequestMeta meta = 1;
   string node_id = 2;
@@ -595,6 +601,12 @@ message RestoreSnapshotRequest {
   // desired generation and must be positive for Core-managed requests. Legacy
   // behavior is preserved when the field is 0/absent.
   uint64 expected_generation = 5;
+  // Issue #1259 Cloud Hypervisor v53 restore options. Additive and optional;
+  // omission preserves the pre-#1259 defaults (`prefault=false`,
+  // `memory_restore_mode=Copy`). `prefault=true` with OnDemand is invalid and
+  // fails closed; unknown enum values fail closed.
+  optional bool prefault = 6;
+  MemoryRestoreMode memory_restore_mode = 7;
 }
 
 message CoredumpVmRequest {

@@ -1196,6 +1196,46 @@ impl NodeClient {
         operation_id: &str,
         requested_by: Option<&str>,
     ) -> Result<proto::AckResponse, ChvError> {
+        self.restore_snapshot_with_options(
+            node_id,
+            vm_id,
+            generation,
+            expected_generation,
+            source,
+            &chv_common::restore_options::RestoreOptions::default(),
+            operation_id,
+            requested_by,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn restore_snapshot_with_options(
+        &mut self,
+        node_id: &str,
+        vm_id: &str,
+        generation: &str,
+        expected_generation: u64,
+        source: &str,
+        restore_options: &chv_common::restore_options::RestoreOptions,
+        operation_id: &str,
+        requested_by: Option<&str>,
+    ) -> Result<proto::AckResponse, ChvError> {
+        restore_options
+            .validate()
+            .map_err(|error| ChvError::InvalidArgument {
+                field: error.field.to_string(),
+                reason: error.reason,
+            })?;
+        let memory_restore_mode = match restore_options.memory_restore_mode {
+            None => proto::MemoryRestoreMode::Unspecified as i32,
+            Some(chv_common::restore_options::MemoryRestoreMode::Copy) => {
+                proto::MemoryRestoreMode::Copy as i32
+            }
+            Some(chv_common::restore_options::MemoryRestoreMode::OnDemand) => {
+                proto::MemoryRestoreMode::Ondemand as i32
+            }
+        };
         let req = proto::RestoreSnapshotRequest {
             meta: Some(proto::RequestMeta {
                 operation_id: operation_id.to_string(),
@@ -1208,6 +1248,8 @@ impl NodeClient {
             vm_id: vm_id.to_string(),
             source: source.to_string(),
             expected_generation,
+            prefault: restore_options.prefault,
+            memory_restore_mode,
         };
         let method = "restore_snapshot";
         let span = tracing::info_span!("restore_snapshot", operation_id);
@@ -5970,5 +6012,44 @@ mod tests {
                 .admit_inject_nmi_vm()
                 .expect("an answered RPC must close the half-open breaker");
         }
+    }
+
+    /// #1259: restore option validation happens before any agent RPC. Using a
+    /// lazy channel with no server proves an invalid combination returns a
+    /// typed InvalidArgument instead of BackendUnavailable.
+    #[tokio::test]
+    async fn restore_snapshot_with_options_rejects_invalid_options_before_rpc() {
+        let channel = tonic::transport::Channel::from_static("http://127.0.0.1:1").connect_lazy();
+        let mut client = super::NodeClient::from_channel_with_auth(
+            channel,
+            Arc::new(super::CircuitBreaker::new()),
+            super::DispatchAuth::legacy(None),
+        );
+        let options = chv_common::restore_options::RestoreOptions {
+            prefault: Some(true),
+            memory_restore_mode: Some(chv_common::restore_options::MemoryRestoreMode::OnDemand),
+        };
+        let err = client
+            .restore_snapshot_with_options(
+                "node-opt-invalid",
+                "vm-opt-invalid",
+                "1",
+                1,
+                "snap-opt-invalid",
+                &options,
+                "op-opt-invalid",
+                None,
+            )
+            .await
+            .expect_err("invalid restore options must be refused before RPC");
+        assert!(
+            matches!(
+                &err,
+                ChvError::InvalidArgument { field, reason }
+                    if field == "memory_restore_mode"
+                        && reason.contains("'prefault' cannot be combined with 'memory_restore_mode=ondemand'")
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 }

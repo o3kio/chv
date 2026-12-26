@@ -1264,12 +1264,81 @@ impl CloudHypervisorCoreRuntime {
         vm_dir: &Path,
         phase: RestorePhase,
         snapshot_path: &str,
+        restore_options: chv_common::restore_options::RestoreOptions,
     ) -> Result<(), RuntimeFailure> {
         let marker = RestoreMarker {
             phase,
             snapshot_path: snapshot_path.to_string(),
+            restore_options,
         };
         restore_marker::write_marker(vm_dir, &marker).map_err(Self::map_marker_error)
+    }
+
+    /// Fail-closed recovery validation for the durable OnDemand restore pin.
+    /// An OnDemand marker must keep a matching pin whose canonical and staged
+    /// artifacts are present and unmodified; non-OnDemand markers must not
+    /// carry an unexpected pin.
+    fn validate_restore_pin_for_marker(
+        vm_dir: &Path,
+        marker: &RestoreMarker,
+    ) -> Result<(), RuntimeFailure> {
+        let resolved = marker
+            .restore_options
+            .resolve()
+            .map_err(|_| RuntimeFailure::InvalidRequest)?;
+        let pin = restore_marker::read_pin(vm_dir).map_err(|error| {
+            warn!(error = %error, "restore pin failed validation; failing closed");
+            match error {
+                MarkerReadError::Invalid(_) => RuntimeFailure::Conflict,
+                MarkerReadError::Io(_) => RuntimeFailure::Internal,
+            }
+        })?;
+        if !resolved.requires_snapshot_backing() {
+            if pin.is_some() {
+                warn!(
+                    snapshot = %marker.snapshot_path,
+                    "non-OnDemand restore marker has an unexpected durable restore pin; failing closed"
+                );
+                return Err(RuntimeFailure::Conflict);
+            }
+            return Ok(());
+        }
+        let Some(pin) = pin else {
+            // A failed fresh OnDemand attempt rolls back to RestoreIntent and
+            // (usually) restores the previous pin, which is None on a first
+            // attempt. Only RestoreIntent may retry without a pin, and only
+            // after the phase-specific liveness probe proves the VMM dead;
+            // RestoredPaused/Resuming still require the durable pin here.
+            if marker.phase == RestorePhase::RestoreIntent {
+                warn!(
+                    snapshot = %marker.snapshot_path,
+                    "OnDemand restore_intent marker has no durable pin after rollback; deferring to proven-dead liveness check"
+                );
+                return Ok(());
+            }
+            warn!(
+                snapshot = %marker.snapshot_path,
+                "OnDemand restore marker is missing its durable restore pin; failing closed"
+            );
+            return Err(RuntimeFailure::Conflict);
+        };
+        if pin.canonical_snapshot_path != marker.snapshot_path {
+            warn!(
+                marker_path = %marker.snapshot_path,
+                pin_path = %pin.canonical_snapshot_path,
+                "OnDemand restore pin path differs from restore marker; failing closed"
+            );
+            return Err(RuntimeFailure::Conflict);
+        }
+        restore_marker::verify_restore_pin_artifacts(&pin).map_err(|reason| {
+            warn!(
+                snapshot = %marker.snapshot_path,
+                reason = %reason,
+                "OnDemand restore pin artifacts are unavailable or modified; failing closed"
+            );
+            RuntimeFailure::Conflict
+        })?;
+        Ok(())
     }
 
     async fn create_vm(
@@ -6934,10 +7003,14 @@ impl CloudHypervisorCoreRuntime {
             vm_id,
             snapshot_path,
             expected_generation: _,
+            restore_options,
         } = Self::request_command(&operation.request)?
         else {
             return Err(RuntimeFailure::InvalidRequest);
         };
+        restore_options
+            .validate()
+            .map_err(|_| RuntimeFailure::InvalidRequest)?;
         let journal_vm_id = operation
             .operation
             .require_vm_id()
@@ -6954,6 +7027,15 @@ impl CloudHypervisorCoreRuntime {
         // not be masked by artifact/config errors (mirrors adapter ordering).
         let marker = restore_marker::read_marker(&vm_dir).map_err(Self::map_marker_error)?;
         if let Some(marker) = &marker {
+            if marker.restore_options != restore_options {
+                warn!(
+                    vm_id = vm_id.as_str(),
+                    operation_id = op_id,
+                    "refusing snapshot restore retry: restore options differ from the existing restore marker"
+                );
+                return Err(RuntimeFailure::Conflict);
+            }
+            Self::validate_restore_pin_for_marker(&vm_dir, marker)?;
             if marker.phase == RestorePhase::Resuming {
                 match self.probe_marker_vm_liveness(vm_id.as_str(), &vm_dir).await {
                     CoreMarkerVmProbe::Live { state } => {
@@ -7080,11 +7162,13 @@ impl CloudHypervisorCoreRuntime {
                     &vm_dir,
                     RestorePhase::RestoreIntent,
                     &canonical_path,
+                    restore_options,
                 )?;
                 self.complete_fresh_snapshot_restore(
                     vm_id.as_str(),
                     &canonical_path,
                     &vm_dir,
+                    restore_options,
                     op_id,
                 )
                 .await?;
@@ -7144,6 +7228,7 @@ impl CloudHypervisorCoreRuntime {
                             vm_id.as_str(),
                             &canonical_path,
                             &vm_dir,
+                            restore_options,
                             op_id,
                         )
                         .await?;
@@ -7194,6 +7279,7 @@ impl CloudHypervisorCoreRuntime {
                                     vm_id.as_str(),
                                     &canonical_path,
                                     &vm_dir,
+                                    restore_options,
                                     op_id,
                                 )
                                 .await?;
@@ -7235,10 +7321,16 @@ impl CloudHypervisorCoreRuntime {
         vm_id: &str,
         canonical_path: &str,
         vm_dir: &Path,
+        restore_options: chv_common::restore_options::RestoreOptions,
         op_id: &str,
     ) -> Result<(), RuntimeFailure> {
         self.adapter
-            .restore_snapshot_fresh(vm_id, canonical_path, Some(op_id))
+            .restore_snapshot_fresh_with_options(
+                vm_id,
+                canonical_path,
+                &restore_options,
+                Some(op_id),
+            )
             .await
             .map_err(Self::map_err)?;
         // The adapter owns the durable transition to restored_paused after it
@@ -7247,13 +7339,14 @@ impl CloudHypervisorCoreRuntime {
         match restore_marker::read_marker(vm_dir).map_err(Self::map_marker_error)? {
             Some(marker)
                 if marker.phase == RestorePhase::RestoredPaused
-                    && marker.snapshot_path == canonical_path => {}
+                    && marker.snapshot_path == canonical_path
+                    && marker.restore_options == restore_options => {}
             Some(marker) => {
                 warn!(
                     vm_id = vm_id,
                     operation_id = op_id,
                     phase = ?marker.phase,
-                    "fresh restore returned success but restore marker is not restored_paused"
+                    "fresh restore returned success but restore marker does not match restored_paused"
                 );
                 return Err(RuntimeFailure::Conflict);
             }

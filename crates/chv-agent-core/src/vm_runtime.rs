@@ -341,8 +341,24 @@ impl VmRuntime {
         source: &str,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        self.restore_snapshot_with_options(
+            vm_id,
+            source,
+            &chv_common::restore_options::RestoreOptions::default(),
+            operation_id,
+        )
+        .await
+    }
+
+    pub async fn restore_snapshot_with_options(
+        &self,
+        vm_id: &str,
+        source: &str,
+        restore_options: &chv_common::restore_options::RestoreOptions,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
         self.adapter
-            .restore_snapshot(vm_id, source, operation_id)
+            .restore_snapshot_with_options(vm_id, source, restore_options, operation_id)
             .await
     }
 

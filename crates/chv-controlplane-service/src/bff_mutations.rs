@@ -2028,9 +2028,13 @@ impl ControlPlaneMutationService {
         vm_id: String,
         source: String,
         expected_generation: Option<u64>,
+        restore_options: chv_common::restore_options::RestoreOptions,
         requested_by: String,
         audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<MutateVmResponse, BffError> {
+        restore_options
+            .validate()
+            .map_err(|error| BffError::BadRequest(format!("invalid restore options: {error}")))?;
         if let Some(expected) = expected_generation {
             if i64::try_from(expected).is_err() {
                 return Err(BffError::BadRequest(format!(
@@ -2050,6 +2054,15 @@ impl ControlPlaneMutationService {
                 .ok_or_else(|| BffError::NotFound(format!("vm {} not found", vm_id)))?;
 
         let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
+        let memory_restore_mode = match restore_options.memory_restore_mode {
+            None => proto::MemoryRestoreMode::Unspecified as i32,
+            Some(chv_common::restore_options::MemoryRestoreMode::Copy) => {
+                proto::MemoryRestoreMode::Copy as i32
+            }
+            Some(chv_common::restore_options::MemoryRestoreMode::OnDemand) => {
+                proto::MemoryRestoreMode::Ondemand as i32
+            }
+        };
         let ack = self
             .lifecycle_service
             .restore_snapshot(
@@ -2059,6 +2072,8 @@ impl ControlPlaneMutationService {
                     vm_id: vm_id.clone(),
                     source,
                     expected_generation: expected_generation.unwrap_or(0),
+                    prefault: restore_options.prefault,
+                    memory_restore_mode,
                 },
                 coupling.as_ref(),
             )
@@ -2719,8 +2734,15 @@ impl MutationService for ControlPlaneMutationService {
         expected_generation: Option<u64>,
         requested_by: String,
     ) -> Result<MutateVmResponse, BffError> {
-        self.restore_snapshot_inner(vm_id, source, expected_generation, requested_by, None)
-            .await
+        self.restore_snapshot_inner(
+            vm_id,
+            source,
+            expected_generation,
+            Default::default(),
+            requested_by,
+            None,
+        )
+        .await
     }
 
     async fn restore_snapshot_with_audit(
@@ -2731,8 +2753,35 @@ impl MutationService for ControlPlaneMutationService {
         requested_by: String,
         audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<MutateVmResponse, BffError> {
-        self.restore_snapshot_inner(vm_id, source, expected_generation, requested_by, audit)
-            .await
+        self.restore_snapshot_inner(
+            vm_id,
+            source,
+            expected_generation,
+            Default::default(),
+            requested_by,
+            audit,
+        )
+        .await
+    }
+
+    async fn restore_snapshot_with_options_and_audit(
+        &self,
+        vm_id: String,
+        source: String,
+        expected_generation: Option<u64>,
+        restore_options: chv_common::restore_options::RestoreOptions,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        self.restore_snapshot_inner(
+            vm_id,
+            source,
+            expected_generation,
+            restore_options,
+            requested_by,
+            audit,
+        )
+        .await
     }
 
     async fn attach_vm_nic(
@@ -7047,6 +7096,119 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(operations, 0, "no operation row");
+        assert_eq!(outbox_rows(&pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn restore_snapshot_forwards_restore_options_and_rejects_invalid_before_dispatch() {
+        use chv_common::restore_options::{MemoryRestoreMode, RestoreOptions};
+
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) \
+             VALUES ('node-bff-restore-options', 'host', 'host')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vms (vm_id, display_name, node_id) \
+             VALUES ('vm-bff-restore-options', 'vm', 'node-bff-restore-options')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let restore_snapshot_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = ControlPlaneMutationService::new(
+            pool.clone(),
+            std::sync::Arc::new(RecordingLifecycle {
+                attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_calls: restore_snapshot_calls.clone(),
+                restore_snapshot_error: None,
+                attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                replace_network_attachment_calls: std::sync::Arc::new(std::sync::Mutex::new(
+                    Vec::new(),
+                )),
+            }),
+        );
+
+        let source = "/var/lib/chv/vms/vm-bff-restore-options/snapshots/snap-1".to_string();
+        let cases = [
+            (
+                RestoreOptions {
+                    prefault: Some(true),
+                    memory_restore_mode: Some(MemoryRestoreMode::Copy),
+                },
+                Some(true),
+                proto::MemoryRestoreMode::Copy as i32,
+            ),
+            (
+                RestoreOptions {
+                    prefault: Some(false),
+                    memory_restore_mode: Some(MemoryRestoreMode::OnDemand),
+                },
+                Some(false),
+                proto::MemoryRestoreMode::Ondemand as i32,
+            ),
+            (
+                RestoreOptions::default(),
+                None,
+                proto::MemoryRestoreMode::Unspecified as i32,
+            ),
+        ];
+        for (options, expected_prefault, expected_mode) in cases {
+            service
+                .restore_snapshot_with_options_and_audit(
+                    "vm-bff-restore-options".into(),
+                    source.clone(),
+                    Some(1),
+                    options,
+                    "user-1".into(),
+                    None,
+                )
+                .await
+                .expect("valid restore options must dispatch");
+            let calls = restore_snapshot_calls.lock().unwrap().clone();
+            let request = calls.last().expect("captured restore request");
+            assert_eq!(request.prefault, expected_prefault, "{options:?}");
+            assert_eq!(request.memory_restore_mode, expected_mode, "{options:?}");
+        }
+
+        let calls_before = restore_snapshot_calls.lock().unwrap().len();
+        let error = service
+            .restore_snapshot_with_options_and_audit(
+                "vm-bff-restore-options".into(),
+                source,
+                Some(1),
+                RestoreOptions {
+                    prefault: Some(true),
+                    memory_restore_mode: Some(MemoryRestoreMode::OnDemand),
+                },
+                "user-1".into(),
+                None,
+            )
+            .await
+            .expect_err("invalid restore options must be rejected");
+        assert!(
+            matches!(&error, BffError::BadRequest(message)
+                if message.contains("'prefault' cannot be combined with 'memory_restore_mode=ondemand'")),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            restore_snapshot_calls.lock().unwrap().len(),
+            calls_before,
+            "invalid options must not dispatch a lifecycle RPC"
+        );
+        let operations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(operations, 0);
         assert_eq!(outbox_rows(&pool).await, 0);
     }
 

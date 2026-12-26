@@ -1560,6 +1560,13 @@ pub struct MockCloudHypervisorAdapter {
     /// `(vm_id, snapshot_dir, operation_id)` passed to
     /// `restore_snapshot_fresh`, in call order (Row 4 Core-managed restore).
     pub restore_snapshot_fresh_calls: Arc<Mutex<Vec<RestoreSnapshotFreshCall>>>,
+    /// Validated restore options passed to `restore_snapshot_fresh_with_options`,
+    /// in call order.
+    pub restore_snapshot_fresh_options:
+        Arc<Mutex<Vec<chv_common::restore_options::RestoreOptions>>>,
+    /// Validated restore options passed to the legacy `restore_snapshot_with_options`
+    /// path, in call order (#1259).
+    pub restore_snapshot_options: Arc<Mutex<Vec<chv_common::restore_options::RestoreOptions>>>,
     /// When true, `restore_snapshot_fresh` fails deterministically with a
     /// generic `Internal` error without recording the call or changing state.
     pub fail_restore_snapshot_fresh: Arc<Mutex<bool>>,
@@ -2500,12 +2507,58 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         Ok(())
     }
 
+    async fn restore_snapshot_with_options(
+        &self,
+        vm_id: &str,
+        source: &str,
+        restore_options: &chv_common::restore_options::RestoreOptions,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        restore_options
+            .validate()
+            .map_err(|error| ChvError::InvalidArgument {
+                field: error.field.to_string(),
+                reason: error.reason,
+            })?;
+        self.restore_snapshot_options
+            .lock()
+            .unwrap()
+            .push(*restore_options);
+        self.restore_snapshot(vm_id, source, operation_id).await
+    }
+
     async fn restore_snapshot_fresh(
         &self,
         vm_id: &str,
         snapshot_dir: &str,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        self.restore_snapshot_fresh_with_options(
+            vm_id,
+            snapshot_dir,
+            &chv_common::restore_options::RestoreOptions::default(),
+            operation_id,
+        )
+        .await
+    }
+
+    async fn restore_snapshot_fresh_with_options(
+        &self,
+        vm_id: &str,
+        snapshot_dir: &str,
+        restore_options: &chv_common::restore_options::RestoreOptions,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        restore_options
+            .validate()
+            .map_err(|error| ChvError::InvalidArgument {
+                field: error.field.to_string(),
+                reason: error.reason,
+            })?;
+        self.restore_snapshot_fresh_options
+            .lock()
+            .unwrap()
+            .push(*restore_options);
         let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
         if let Some(error) = self
             .next_restore_snapshot_fresh_error
@@ -2542,6 +2595,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
                 let marker = RestoreMarker {
                     phase: RestorePhase::RestoredPaused,
                     snapshot_path: snapshot_dir.to_string(),
+                    restore_options: *restore_options,
                 };
                 restore_marker::write_marker(&vm_dir, &marker).map_err(|error| match error {
                     restore_marker::MarkerReadError::Invalid(reason) => ChvError::Precondition {

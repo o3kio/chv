@@ -12,6 +12,9 @@ pub use chv_common::migration_tuning::{
 pub use chv_common::platform::{
     generate_platform_uuid, validate_platform_identity_transition, PlatformIdentity,
 };
+pub use chv_common::restore_options::{
+    MemoryRestoreMode, ResolvedRestoreOptions, RestoreOptions, RestoreOptionsError,
+};
 pub use chv_errors::ChvError;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};

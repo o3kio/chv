@@ -13,6 +13,7 @@
 //! rather than being masked as a 500), and server-side derivation of snapshot
 //! memory metadata from VM state.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -39,8 +40,19 @@ enum StubOutcome {
     BadRequest,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordedRestore {
+    vm_id: String,
+    source: String,
+    expected_generation: Option<u64>,
+    restore_options: chv_common::restore_options::RestoreOptions,
+    requested_by: String,
+    has_audit_ticket: bool,
+}
+
 struct RecordingMutations {
     calls: Mutex<Vec<String>>,
+    restore_calls: Mutex<Vec<RecordedRestore>>,
     outcome: StubOutcome,
 }
 
@@ -48,12 +60,52 @@ impl RecordingMutations {
     fn new(outcome: StubOutcome) -> Self {
         Self {
             calls: Mutex::new(Vec::new()),
+            restore_calls: Mutex::new(Vec::new()),
             outcome,
         }
     }
 
     fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
+    }
+
+    fn restore_calls(&self) -> Vec<RecordedRestore> {
+        self.restore_calls.lock().unwrap().clone()
+    }
+
+    fn record_restore(
+        &self,
+        vm_id: String,
+        source: String,
+        expected_generation: Option<u64>,
+        restore_options: chv_common::restore_options::RestoreOptions,
+        requested_by: String,
+        has_audit_ticket: bool,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        let generation = expected_generation
+            .map(|g| g.to_string())
+            .unwrap_or_else(|| "none".to_string());
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("{vm_id}:{source}:{generation}:{requested_by}"));
+        self.restore_calls.lock().unwrap().push(RecordedRestore {
+            vm_id: vm_id.clone(),
+            source,
+            expected_generation,
+            restore_options,
+            requested_by,
+            has_audit_ticket,
+        });
+        match self.outcome {
+            StubOutcome::Ok => Ok(restore_response(&vm_id)),
+            StubOutcome::Conflict => Err(BffError::Conflict(
+                "snapshot restore conflicts with the current VM generation".into(),
+            )),
+            StubOutcome::BadRequest => Err(BffError::BadRequest(
+                "snapshot restore is not permitted for this VM".into(),
+            )),
+        }
     }
 }
 
@@ -111,22 +163,33 @@ impl MutationService for RecordingMutations {
         expected_generation: Option<u64>,
         requested_by: String,
     ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
-        let generation = expected_generation
-            .map(|g| g.to_string())
-            .unwrap_or_else(|| "none".to_string());
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("{vm_id}:{source}:{generation}:{requested_by}"));
-        match self.outcome {
-            StubOutcome::Ok => Ok(restore_response(&vm_id)),
-            StubOutcome::Conflict => Err(BffError::Conflict(
-                "snapshot restore conflicts with the current VM generation".into(),
-            )),
-            StubOutcome::BadRequest => Err(BffError::BadRequest(
-                "snapshot restore is not permitted for this VM".into(),
-            )),
-        }
+        self.record_restore(
+            vm_id,
+            source,
+            expected_generation,
+            chv_common::restore_options::RestoreOptions::default(),
+            requested_by,
+            false,
+        )
+    }
+
+    async fn restore_snapshot_with_options_and_audit(
+        &self,
+        vm_id: String,
+        source: String,
+        expected_generation: Option<u64>,
+        restore_options: chv_common::restore_options::RestoreOptions,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        self.record_restore(
+            vm_id,
+            source,
+            expected_generation,
+            restore_options,
+            requested_by,
+            audit.is_some(),
+        )
     }
     async fn mutate_node(
         &self,
@@ -194,6 +257,13 @@ impl MutationService for RecordingMutations {
 }
 
 async fn build_state(mutations: Arc<RecordingMutations>) -> AppState {
+    build_state_with_runtime_dir(mutations, PathBuf::from("/var/lib/chv/agent")).await
+}
+
+async fn build_state_with_runtime_dir(
+    mutations: Arc<RecordingMutations>,
+    agent_runtime_dir: PathBuf,
+) -> AppState {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -236,10 +306,66 @@ async fn build_state(mutations: Arc<RecordingMutations>) -> AppState {
         console_jwt_secret: "test-secret".to_string(),
         monitoring: None,
         monitoring_health: chv_webui_bff::MonitoringHealth::new(),
-        agent_runtime_dir: std::path::PathBuf::from("/var/lib/chv/agent"),
+        agent_runtime_dir,
         cache: chv_webui_bff::BffCache::new(5),
         clock: Arc::new(SystemClock),
     }
+}
+
+async fn seed_snapshot_with_path(state: &AppState, snapshot_path: &Path) -> String {
+    let token = seed_snapshot(state).await;
+    sqlx::query("UPDATE vm_snapshots SET snapshot_path = ? WHERE snapshot_id = 'snap-1'")
+        .bind(snapshot_path.to_string_lossy().to_string())
+        .execute(&state.pool)
+        .await
+        .expect("update snapshot path");
+    token
+}
+
+fn seed_snapshot_artifact(snapshot_path: &Path) {
+    std::fs::create_dir_all(snapshot_path).expect("snapshot artifact dir");
+    std::fs::write(snapshot_path.join("config.json"), b"{}").expect("config artifact");
+    std::fs::write(snapshot_path.join("state.json"), b"{}").expect("state artifact");
+    std::fs::write(snapshot_path.join("memory-ranges"), b"").expect("memory-ranges artifact");
+}
+
+fn valid_restore_pin(canonical_snapshot_path: &Path) -> chv_common::restore_pin::RestorePin {
+    let canonical_snapshot_path = canonical_snapshot_path.to_string_lossy().to_string();
+    chv_common::restore_pin::RestorePin {
+        schema_version: chv_common::restore_pin::RESTORE_PIN_SCHEMA_VERSION,
+        memory_restore_mode: chv_common::restore_options::MemoryRestoreMode::OnDemand,
+        canonical_snapshot_path,
+        staging_snapshot_path: None,
+        canonical_artifacts: chv_common::restore_pin::PIN_SNAPSHOT_ARTIFACTS
+            .iter()
+            .map(|name| chv_common::restore_pin::SnapshotFileFingerprint {
+                name: (*name).to_string(),
+                size: 0,
+                sha256: "0".repeat(64),
+            })
+            .collect(),
+        staging_artifacts: Vec::new(),
+    }
+}
+
+fn write_restore_pin(
+    runtime_dir: &Path,
+    vm_id: &str,
+    pin: &chv_common::restore_pin::RestorePin,
+) -> PathBuf {
+    let vm_dir = runtime_dir.join("vms").join(vm_id);
+    std::fs::create_dir_all(&vm_dir).expect("vm runtime dir");
+    let path = vm_dir.join(chv_common::restore_pin::RESTORE_PIN_FILE);
+    std::fs::write(&path, serde_json::to_vec(pin).expect("serialize pin")).expect("write pin");
+    path
+}
+
+async fn snapshot_row_count(state: &AppState, snapshot_id: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM vm_snapshots WHERE snapshot_id = ?")
+        .bind(snapshot_id)
+        .fetch_one(&state.pool)
+        .await
+        .expect("count snapshot rows")
 }
 
 async fn seed_jwt_as_user(state: &AppState, user_id: &str, role: &str) -> String {
@@ -721,4 +847,458 @@ async fn vm_snapshot_restore_enforces_auth_ownership_and_forwards_admin_generati
         mutations.calls(),
         vec![format!("vm-snap-1:{SNAPSHOT_PATH}:1:u-admin-restore")]
     );
+}
+
+#[tokio::test]
+async fn vm_snapshot_restore_forwards_restore_options_and_warns_for_ondemand() {
+    use chv_common::restore_options::{MemoryRestoreMode, RestoreOptions};
+
+    let cases = [
+        (
+            "omitted",
+            serde_json::json!({}),
+            RestoreOptions::default(),
+            false,
+        ),
+        (
+            "explicit defaults",
+            serde_json::json!({"prefault": false, "memory_restore_mode": "Copy"}),
+            RestoreOptions {
+                prefault: Some(false),
+                memory_restore_mode: Some(MemoryRestoreMode::Copy),
+            },
+            false,
+        ),
+        (
+            "prefault override",
+            serde_json::json!({"prefault": true}),
+            RestoreOptions {
+                prefault: Some(true),
+                memory_restore_mode: None,
+            },
+            false,
+        ),
+        (
+            "prefault null plus canonicalized copy",
+            serde_json::json!({"prefault": null, "memory_restore_mode": "copy"}),
+            RestoreOptions {
+                prefault: None,
+                memory_restore_mode: Some(MemoryRestoreMode::Copy),
+            },
+            false,
+        ),
+        (
+            "ondemand case-insensitive alias",
+            serde_json::json!({"memory_restore_mode": "on_demand"}),
+            RestoreOptions {
+                prefault: None,
+                memory_restore_mode: Some(MemoryRestoreMode::OnDemand),
+            },
+            true,
+        ),
+        (
+            "ondemand canonical",
+            serde_json::json!({"prefault": false, "memory_restore_mode": "OnDemand"}),
+            RestoreOptions {
+                prefault: Some(false),
+                memory_restore_mode: Some(MemoryRestoreMode::OnDemand),
+            },
+            true,
+        ),
+    ];
+
+    for (label, fields, expected_options, expect_warning) in cases {
+        let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+        let state = build_state(mutations.clone()).await;
+        let token = seed_snapshot(&state).await;
+        let mut body = serde_json::json!({"snapshot_id": "snap-1"});
+        if let Some(object) = fields.as_object() {
+            for (key, value) in object {
+                body[key] = value.clone();
+            }
+        }
+
+        let (status, response) = post_restore(state, &token, body).await;
+        assert_eq!(status, StatusCode::OK, "{label}: {response}");
+        assert_eq!(response["accepted"], serde_json::json!(true), "{label}");
+        if expect_warning {
+            let warning = response["warning"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{label}: expected OnDemand warning: {response}"));
+            assert!(warning.contains("OnDemand"), "{label}: {warning}");
+            assert!(warning.contains("snap-1"), "{label}: {warning}");
+            assert!(warning.contains("refused"), "{label}: {warning}");
+        } else {
+            assert!(
+                response.get("warning").is_none(),
+                "{label}: omitted/default restore must not add warning: {response}"
+            );
+        }
+
+        let recorded = mutations.restore_calls();
+        assert_eq!(recorded.len(), 1, "{label}: one dispatch");
+        assert_eq!(recorded[0].vm_id, "vm-snap-1", "{label}");
+        assert_eq!(recorded[0].source, SNAPSHOT_PATH, "{label}");
+        assert_eq!(recorded[0].expected_generation, None, "{label}");
+        assert_eq!(recorded[0].restore_options, expected_options, "{label}");
+        assert_eq!(recorded[0].requested_by, "u-operator", "{label}");
+        assert!(
+            recorded[0].has_audit_ticket,
+            "{label}: audit ticket must reach adapter"
+        );
+    }
+}
+
+#[tokio::test]
+async fn vm_snapshot_restore_rejects_invalid_restore_options_before_lookup_or_dispatch() {
+    let invalid_cases: [(&str, serde_json::Value, &str); 6] = [
+        (
+            "prefault string",
+            serde_json::json!({"prefault": "true"}),
+            "prefault must be a JSON boolean",
+        ),
+        (
+            "prefault number",
+            serde_json::json!({"prefault": 1}),
+            "prefault must be a JSON boolean",
+        ),
+        (
+            "mode number",
+            serde_json::json!({"memory_restore_mode": 1}),
+            "memory_restore_mode must be a string",
+        ),
+        (
+            "unknown mode",
+            serde_json::json!({"memory_restore_mode": "Bogus"}),
+            "memory_restore_mode must be 'Copy' or 'OnDemand'",
+        ),
+        (
+            "empty mode",
+            serde_json::json!({"memory_restore_mode": ""}),
+            "memory_restore_mode must be 'Copy' or 'OnDemand'",
+        ),
+        (
+            "prefault plus ondemand",
+            serde_json::json!({"prefault": true, "memory_restore_mode": "OnDemand"}),
+            "'prefault' cannot be combined with 'memory_restore_mode=ondemand'",
+        ),
+    ];
+
+    for (label, fields, expected_message) in invalid_cases {
+        let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+        let state = build_state(mutations.clone()).await;
+        let token = seed_snapshot(&state).await;
+        let mut body = serde_json::json!({"snapshot_id": "snap-1"});
+        if let Some(object) = fields.as_object() {
+            for (key, value) in object {
+                body[key] = value.clone();
+            }
+        }
+
+        let (status, response) = post_restore(state, &token, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {response}");
+        let message = response["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(expected_message),
+            "{label}: rejection must explain {expected_message:?}: {response}"
+        );
+        assert!(
+            mutations.restore_calls().is_empty(),
+            "{label}: invalid restore options must not dispatch"
+        );
+    }
+
+    // Validation precedes snapshot lookup: an invalid options payload with an
+    // unknown snapshot id is still a 400, not a 404.
+    let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+    let state = build_state(mutations.clone()).await;
+    let token = seed_jwt_as(&state, "operator").await;
+    let (status, response) = post_restore(
+        state,
+        &token,
+        serde_json::json!({
+            "snapshot_id": "snap-missing",
+            "prefault": true,
+            "memory_restore_mode": "OnDemand"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert!(
+        response["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("'prefault' cannot be combined with 'memory_restore_mode=ondemand'"),
+        "{response}"
+    );
+    assert!(mutations.restore_calls().is_empty());
+}
+
+#[tokio::test]
+async fn vm_snapshot_restore_explicit_options_enforce_auth_and_ownership() {
+    use chv_common::restore_options::{MemoryRestoreMode, RestoreOptions};
+
+    let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+    let state = build_state(mutations.clone()).await;
+    let owner_token = seed_snapshot(&state).await;
+    let viewer_token = seed_jwt_as_user(&state, "u-viewer-options", "viewer").await;
+    let other_operator_token = seed_jwt_as_user(&state, "u-other-options", "operator").await;
+    let admin_token = seed_jwt_as_user(&state, "u-admin-options", "admin").await;
+    let body = serde_json::json!({
+        "snapshot_id": "snap-1",
+        "prefault": true,
+        "memory_restore_mode": "Copy"
+    });
+    let expected_options = RestoreOptions {
+        prefault: Some(true),
+        memory_restore_mode: Some(MemoryRestoreMode::Copy),
+    };
+
+    for (role, token) in [
+        ("viewer", &viewer_token),
+        ("non-owner operator", &other_operator_token),
+    ] {
+        let (status, response) = post_restore(state.clone(), token, body.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{role}: {response}");
+        assert!(
+            mutations.restore_calls().is_empty(),
+            "{role}: refusal must not dispatch explicit restore options"
+        );
+    }
+
+    let (status, response) = post_restore(state.clone(), &owner_token, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(
+        mutations.restore_calls()[0].restore_options,
+        expected_options
+    );
+    assert_eq!(mutations.restore_calls()[0].requested_by, "u-operator");
+    mutations.calls.lock().unwrap().clear();
+    mutations.restore_calls.lock().unwrap().clear();
+
+    let (status, response) = post_restore(state, &admin_token, body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(
+        mutations.restore_calls()[0].restore_options,
+        expected_options
+    );
+    assert_eq!(mutations.restore_calls()[0].requested_by, "u-admin-options");
+}
+
+#[tokio::test]
+async fn vm_snapshot_delete_refuses_while_ondemand_pin_protects_snapshot() {
+    let temp = tempfile::tempdir().expect("runtime tempdir");
+    let runtime_dir = temp.path().to_path_buf();
+    let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+    let state = build_state_with_runtime_dir(mutations.clone(), runtime_dir.clone()).await;
+    let snapshot_path = runtime_dir.join("vms/vm-snap-1/snapshots/snap-1");
+    let token = seed_snapshot_with_path(&state, &snapshot_path).await;
+    seed_snapshot_artifact(&snapshot_path);
+    let pin = valid_restore_pin(&snapshot_path);
+    let pin_path = write_restore_pin(&runtime_dir, "vm-snap-1", &pin);
+
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/snapshots/delete",
+        &token,
+        serde_json::json!({"snapshot_id": "snap-1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert_eq!(
+        response["code"],
+        serde_json::json!("SNAPSHOT_IN_USE_BY_ONDEMAND_RESTORE"),
+        "{response}"
+    );
+    let message = response["message"].as_str().unwrap_or_default();
+    assert!(message.contains("OnDemand"), "{response}");
+    assert!(message.contains("snap-1"), "{response}");
+    assert!(message.contains("stop or delete"), "{response}");
+    assert_eq!(
+        snapshot_row_count(&state, "snap-1").await,
+        1,
+        "refused delete must keep the snapshot row"
+    );
+    assert!(
+        snapshot_path.join("state.json").exists(),
+        "refused delete must keep the snapshot artifacts"
+    );
+    assert!(pin_path.exists(), "refused delete must not clear the pin");
+    assert!(mutations.calls().is_empty());
+}
+
+#[tokio::test]
+async fn vm_snapshot_delete_fails_closed_on_invalid_or_unsafe_pin() {
+    #[derive(Clone, Copy)]
+    enum BadPin {
+        Malformed,
+        Symlink,
+        Oversized,
+    }
+
+    for (label, kind) in [
+        ("malformed JSON", BadPin::Malformed),
+        ("symlink", BadPin::Symlink),
+        ("oversized", BadPin::Oversized),
+    ] {
+        let temp = tempfile::tempdir().expect("runtime tempdir");
+        let runtime_dir = temp.path().to_path_buf();
+        let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+        let state = build_state_with_runtime_dir(mutations.clone(), runtime_dir.clone()).await;
+        let snapshot_path = runtime_dir.join("vms/vm-snap-1/snapshots/snap-1");
+        let token = seed_snapshot_with_path(&state, &snapshot_path).await;
+        seed_snapshot_artifact(&snapshot_path);
+        let vm_dir = runtime_dir.join("vms/vm-snap-1");
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        let pin_path = vm_dir.join(chv_common::restore_pin::RESTORE_PIN_FILE);
+        match kind {
+            BadPin::Malformed => {
+                std::fs::write(&pin_path, b"{not-json").expect("write malformed pin");
+            }
+            BadPin::Symlink => {
+                let external = runtime_dir.join("external-pin.json");
+                std::fs::write(
+                    &external,
+                    serde_json::to_vec(&valid_restore_pin(&snapshot_path)).expect("pin json"),
+                )
+                .expect("write external pin");
+                std::os::unix::fs::symlink(&external, &pin_path).expect("symlink pin");
+            }
+            BadPin::Oversized => {
+                let oversized = vec![
+                    b'a';
+                    usize::try_from(chv_common::restore_pin::MAX_RESTORE_PIN_BYTES)
+                        .unwrap()
+                        + 1
+                ];
+                std::fs::write(&pin_path, oversized).expect("write oversized pin");
+            }
+        }
+
+        let (status, response) = post_json(
+            state.clone(),
+            "/v1/vms/snapshots/delete",
+            &token,
+            serde_json::json!({"snapshot_id": "snap-1"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{label}: {response}");
+        assert_eq!(
+            response["code"],
+            serde_json::json!("SNAPSHOT_RESTORE_GUARD_INVALID"),
+            "{label}: {response}"
+        );
+        assert!(
+            response["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("refusing snapshot delete"),
+            "{label}: {response}"
+        );
+        assert_eq!(
+            snapshot_row_count(&state, "snap-1").await,
+            1,
+            "{label}: invalid pin state must keep the snapshot row"
+        );
+        assert!(
+            snapshot_path.join("state.json").exists(),
+            "{label}: invalid pin state must keep snapshot artifacts"
+        );
+        assert!(mutations.calls().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn vm_snapshot_delete_waits_for_shared_restore_guard_and_then_refuses_pin() {
+    let temp = tempfile::tempdir().expect("runtime tempdir");
+    let runtime_dir = temp.path().to_path_buf();
+    let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+    let state = build_state_with_runtime_dir(mutations.clone(), runtime_dir.clone()).await;
+    let snapshot_path = runtime_dir.join("vms/vm-snap-1/snapshots/snap-1");
+    let token = seed_snapshot_with_path(&state, &snapshot_path).await;
+    seed_snapshot_artifact(&snapshot_path);
+    let vm_dir = runtime_dir.join("vms/vm-snap-1");
+    std::fs::create_dir_all(&vm_dir).expect("vm dir");
+
+    // Simulate a runtime restore critical section: hold the shared lock from
+    // before pin creation, then publish the durable pin before releasing it.
+    let guard = chv_common::restore_pin::acquire_restore_guard_lock_at_vm_dir(&vm_dir)
+        .expect("acquire shared restore guard");
+    let delete_state = state.clone();
+    let delete_token = token.clone();
+    let mut delete = tokio::spawn(async move {
+        post_json(
+            delete_state,
+            "/v1/vms/snapshots/delete",
+            &delete_token,
+            serde_json::json!({"snapshot_id": "snap-1"}),
+        )
+        .await
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(250), &mut delete)
+            .await
+            .is_err(),
+        "snapshot delete must block while the shared restore guard is held"
+    );
+    let pin = valid_restore_pin(&snapshot_path);
+    write_restore_pin(&runtime_dir, "vm-snap-1", &pin);
+    drop(guard);
+
+    let (status, response) = delete.await.expect("delete task");
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert_eq!(
+        response["code"],
+        serde_json::json!("SNAPSHOT_IN_USE_BY_ONDEMAND_RESTORE"),
+        "{response}"
+    );
+    assert_eq!(snapshot_row_count(&state, "snap-1").await, 1);
+    assert!(snapshot_path.join("state.json").is_file());
+    assert!(mutations.calls().is_empty());
+}
+
+#[tokio::test]
+async fn vm_snapshot_delete_without_matching_pin_is_unchanged() {
+    let temp = tempfile::tempdir().expect("runtime tempdir");
+    let runtime_dir = temp.path().to_path_buf();
+    let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+    let state = build_state_with_runtime_dir(mutations.clone(), runtime_dir.clone()).await;
+    let snapshot_path = runtime_dir.join("vms/vm-snap-1/snapshots/snap-1");
+    let token = seed_snapshot_with_path(&state, &snapshot_path).await;
+    seed_snapshot_artifact(&snapshot_path);
+
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/snapshots/delete",
+        &token,
+        serde_json::json!({"snapshot_id": "snap-1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["accepted"], serde_json::json!(true));
+    assert_eq!(snapshot_row_count(&state, "snap-1").await, 0);
+    assert!(
+        !snapshot_path.exists(),
+        "default delete must still remove the snapshot artifact"
+    );
+
+    // A pin protecting a different snapshot of the same VM must not block
+    // deleting this snapshot.
+    let state = build_state_with_runtime_dir(mutations, runtime_dir.clone()).await;
+    let snapshot_path = runtime_dir.join("vms/vm-snap-1/snapshots/snap-1");
+    let token = seed_snapshot_with_path(&state, &snapshot_path).await;
+    seed_snapshot_artifact(&snapshot_path);
+    let other_path = runtime_dir.join("vms/vm-snap-1/snapshots/snap-2");
+    let pin = valid_restore_pin(&other_path);
+    write_restore_pin(&runtime_dir, "vm-snap-1", &pin);
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/snapshots/delete",
+        &token,
+        serde_json::json!({"snapshot_id": "snap-1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(snapshot_row_count(&state, "snap-1").await, 0);
+    assert!(!snapshot_path.exists());
 }

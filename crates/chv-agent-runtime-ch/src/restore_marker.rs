@@ -59,6 +59,14 @@ pub enum RestorePhase {
 pub struct RestoreMarker {
     pub phase: RestorePhase,
     pub snapshot_path: String,
+    /// Additive restore options recorded for crash recovery. Absent on
+    /// pre-existing markers (defaults to Copy/no prefault). An OnDemand
+    /// marker must never lose its durable restore pin.
+    #[serde(
+        default,
+        skip_serializing_if = "chv_common::restore_options::RestoreOptions::is_none"
+    )]
+    pub restore_options: chv_common::restore_options::RestoreOptions,
 }
 
 #[derive(Debug)]
@@ -184,7 +192,11 @@ pub fn validate_snapshot_path(snapshot_path: &str) -> Result<(), MarkerReadError
 
 /// Validate a marker record's shape and path.
 pub fn validate_marker(marker: &RestoreMarker) -> Result<(), MarkerReadError> {
-    validate_snapshot_path(&marker.snapshot_path)
+    validate_snapshot_path(&marker.snapshot_path)?;
+    marker
+        .restore_options
+        .validate()
+        .map_err(|error| MarkerReadError::Invalid(format!("invalid restore options: {error}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -581,6 +593,294 @@ pub fn clear_marker(vm_dir: &Path) -> Result<(), MarkerReadError> {
 }
 
 // ---------------------------------------------------------------------------
+// Durable OnDemand restore pin read/write/clear and artifact fingerprints
+// ---------------------------------------------------------------------------
+
+/// Path of the OnDemand restore pin inside the VM runtime directory.
+pub fn pin_path(vm_dir: &Path) -> PathBuf {
+    vm_dir.join(chv_common::restore_pin::RESTORE_PIN_FILE)
+}
+
+fn validate_existing_pin_entry(dir_fd: RawFd) -> Result<Option<libc::stat>, MarkerReadError> {
+    let stat = fstatat_nofollow(dir_fd, chv_common::restore_pin::RESTORE_PIN_FILE)
+        .map_err(MarkerReadError::Io)?;
+    if let Some(stat) = &stat {
+        if stat_is_type(stat, libc::S_IFLNK) {
+            return Err(MarkerReadError::Invalid(
+                "restore pin path is a symlink".to_string(),
+            ));
+        }
+        if !stat_is_type(stat, libc::S_IFREG) {
+            return Err(MarkerReadError::Invalid(
+                "restore pin path is not a regular file".to_string(),
+            ));
+        }
+    }
+    Ok(stat)
+}
+
+/// Read the durable OnDemand restore pin for `vm_dir`.
+///
+/// Delegates to the shared single-open confined reader in `chv-common` so the
+/// runtime and BFF never diverge or retain a symlink-check/read TOCTOU window.
+/// `Ok(None)` means no pin file exists. Symlinks, non-regular files,
+/// oversized/malformed content, and invalid records all fail closed.
+pub fn read_pin(
+    vm_dir: &Path,
+) -> Result<Option<chv_common::restore_pin::RestorePin>, MarkerReadError> {
+    chv_common::restore_pin::read_restore_pin_at_vm_dir(vm_dir).map_err(|error| match error {
+        chv_common::restore_pin::RestorePinError::Invalid(reason) => {
+            MarkerReadError::Invalid(reason)
+        }
+        chv_common::restore_pin::RestorePinError::Io(reason) => {
+            MarkerReadError::Io(io::Error::other(reason))
+        }
+    })
+}
+
+/// Atomically write a validated OnDemand restore pin into `vm_dir`.
+pub fn write_pin(
+    vm_dir: &Path,
+    pin: &chv_common::restore_pin::RestorePin,
+) -> Result<(), MarkerReadError> {
+    pin.validate()
+        .map_err(|error| MarkerReadError::Invalid(error.to_string()))?;
+    let dir = match open_marker_dir(vm_dir) {
+        Ok(dir) => dir,
+        Err(DirOpenError::NotFound) => {
+            return Err(MarkerReadError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "vm runtime directory does not exist",
+            )));
+        }
+        Err(DirOpenError::Invalid(reason)) => return Err(MarkerReadError::Invalid(reason)),
+        Err(DirOpenError::Io(error)) => return Err(MarkerReadError::Io(error)),
+    };
+    let _ = validate_existing_pin_entry(dir.as_raw_fd())?;
+    let bytes = serde_json::to_vec(pin)
+        .map_err(|error| MarkerReadError::Invalid(format!("serialize restore pin: {error}")))?;
+    if bytes.len() as u64 > chv_common::restore_pin::MAX_RESTORE_PIN_BYTES {
+        return Err(MarkerReadError::Invalid(
+            "serialized restore pin exceeds size limit".to_string(),
+        ));
+    }
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_name = format!(
+        ".{}.{}.{}.tmp",
+        chv_common::restore_pin::RESTORE_PIN_FILE,
+        std::process::id(),
+        counter
+    );
+    let temp_c = cstring_name(&temp_name).map_err(MarkerReadError::Io)?;
+    let pin_c =
+        cstring_name(chv_common::restore_pin::RESTORE_PIN_FILE).map_err(MarkerReadError::Io)?;
+    // SAFETY: `dir` is a live directory fd and `temp_c` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            temp_c.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600u32,
+        )
+    };
+    if fd < 0 {
+        return Err(MarkerReadError::Io(io::Error::last_os_error()));
+    }
+    // SAFETY: `openat` returned a fresh owned descriptor transferred once.
+    let mut temp = unsafe { File::from_raw_fd(fd) };
+    let write_result = (|| -> io::Result<()> {
+        temp.write_all(&bytes)?;
+        temp.sync_all()?;
+        drop(temp);
+        // SAFETY: both fds are the same live directory and both names are
+        // NUL-terminated C strings valid for the call.
+        let rc = unsafe {
+            libc::renameat(
+                dir.as_raw_fd(),
+                temp_c.as_ptr(),
+                dir.as_raw_fd(),
+                pin_c.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        sync_marker_dir(&dir)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        // SAFETY: best-effort cleanup of the temporary entry we created.
+        unsafe {
+            libc::unlinkat(dir.as_raw_fd(), temp_c.as_ptr(), 0);
+        }
+    }
+    write_result.map_err(MarkerReadError::Io)
+}
+
+/// Clear the durable OnDemand restore pin. Missing vm directory or pin is
+/// already clear (`Ok`); symlink/non-regular entries fail closed.
+pub fn clear_pin(vm_dir: &Path) -> Result<(), MarkerReadError> {
+    let dir = match open_marker_dir(vm_dir) {
+        Ok(dir) => dir,
+        Err(DirOpenError::NotFound) => return Ok(()),
+        Err(DirOpenError::Invalid(reason)) => return Err(MarkerReadError::Invalid(reason)),
+        Err(DirOpenError::Io(error)) => return Err(MarkerReadError::Io(error)),
+    };
+    if validate_existing_pin_entry(dir.as_raw_fd())?.is_none() {
+        return Ok(());
+    }
+    let pin_c =
+        cstring_name(chv_common::restore_pin::RESTORE_PIN_FILE).map_err(MarkerReadError::Io)?;
+    // SAFETY: `dir` is a live directory fd and `pin_c` is NUL-terminated.
+    let rc = unsafe { libc::unlinkat(dir.as_raw_fd(), pin_c.as_ptr(), 0) };
+    if rc != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(());
+        }
+        return Err(MarkerReadError::Io(error));
+    }
+    if let Err(error) = sync_marker_dir(&dir) {
+        tracing::warn!(
+            error = %error,
+            vm_dir = %vm_dir.display(),
+            "restore pin removed but directory fsync failed; treating clear as complete"
+        );
+    }
+    Ok(())
+}
+
+/// Derive the allowed `memory-ranges` artifact size from the snapshot config.
+///
+/// Cloud Hypervisor v53 writes a guest-memory image whose length matches the
+/// configured RAM (plus any hotplug allocations). Parsing the strict config
+/// here ties the bound to the snapshot being validated instead of imposing a
+/// fixed small-VM cap that made realistic guests unrestorable. The result is
+/// clamped to an independent absolute ceiling so an untrusted snapshot config
+/// cannot make the bound unbounded.
+fn snapshot_memory_ranges_max_bytes(config_bytes: &[u8]) -> Result<u64, String> {
+    let config = parse_strict_json(config_bytes, "snapshot config.json")?;
+    let Some(memory) = config.get("memory") else {
+        return Ok(MAX_SNAPSHOT_MEMORY_RANGES_BYTES);
+    };
+    let object = memory
+        .as_object()
+        .ok_or_else(|| "snapshot config.json memory must be an object".to_string())?;
+    let Some(size) = object.get("size") else {
+        return Ok(MAX_SNAPSHOT_MEMORY_RANGES_BYTES);
+    };
+    let size = size.as_u64().ok_or_else(|| {
+        "snapshot config.json memory.size must be a non-negative integer".to_string()
+    })?;
+    let mut bound = size.max(MAX_SNAPSHOT_MEMORY_RANGES_BYTES);
+    for key in ["hotplug_size", "hotplugged_size"] {
+        let Some(value) = object.get(key) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        let extra = value.as_u64().ok_or_else(|| {
+            format!("snapshot config.json memory.{key} must be a non-negative integer")
+        })?;
+        bound = bound
+            .checked_add(extra)
+            .ok_or_else(|| "snapshot memory-ranges size bound overflow".to_string())?;
+    }
+    Ok(bound.min(MAX_SNAPSHOT_MEMORY_RANGES_ABSOLUTE_BYTES))
+}
+
+/// Stream-fingerprint the three required snapshot artifacts in `snapshot_dir`
+/// through no-follow directory/file descriptors.
+pub fn fingerprint_snapshot_dir(
+    snapshot_dir: &Path,
+) -> Result<Vec<chv_common::restore_pin::SnapshotFileFingerprint>, String> {
+    let dir_fd = open_dir_path_no_follow(snapshot_dir, "snapshot directory")?;
+    let config_bytes = read_named_regular_file(
+        dir_fd.as_raw_fd(),
+        SNAPSHOT_CONFIG_FILE,
+        MAX_SNAPSHOT_JSON_BYTES,
+        "snapshot config.json",
+    )?;
+    let memory_ranges_max = snapshot_memory_ranges_max_bytes(&config_bytes)?;
+    let mut out = Vec::with_capacity(SNAPSHOT_ARTIFACTS.len());
+    let mut buffer = vec![0u8; STAGE_COPY_CHUNK_BYTES];
+    for (name, max_bytes, label) in SNAPSHOT_ARTIFACTS {
+        let max_bytes = if name == SNAPSHOT_MEMORY_RANGES_FILE {
+            memory_ranges_max
+        } else {
+            max_bytes
+        };
+        let (mut file, expected_len) =
+            open_named_regular_file(dir_fd.as_raw_fd(), name, max_bytes, label)?;
+        let mut hasher = chv_common::Sha256Hasher::new();
+        if name == SNAPSHOT_CONFIG_FILE {
+            // Hash the same config bytes that derived the memory-ranges bound;
+            // reject a config that changed after that read instead of pinning
+            // a fingerprint that does not match the derived limit.
+            let mut current = Vec::new();
+            (&file)
+                .take(MAX_SNAPSHOT_JSON_BYTES.saturating_add(1))
+                .read_to_end(&mut current)
+                .map_err(|error| format!("cannot read {label}: {error}"))?;
+            if expected_len != config_bytes.len() as u64 || current != config_bytes {
+                return Err(format!("{label} changed while being fingerprinted"));
+            }
+            hasher.update(&config_bytes);
+            out.push(chv_common::restore_pin::SnapshotFileFingerprint {
+                name: name.to_string(),
+                size: config_bytes.len() as u64,
+                sha256: hasher.finalize_hex(),
+            });
+            continue;
+        }
+        let mut total = 0u64;
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .map_err(|error| format!("cannot read {label}: {error}"))?;
+            if read == 0 {
+                break;
+            }
+            total = total
+                .checked_add(read as u64)
+                .ok_or_else(|| format!("{label} exceeds the {max_bytes} byte limit"))?;
+            if total > max_bytes {
+                return Err(format!("{label} exceeds the {max_bytes} byte limit"));
+            }
+            hasher.update(&buffer[..read]);
+        }
+        if total != expected_len {
+            return Err(format!("{label} changed while being fingerprinted"));
+        }
+        out.push(chv_common::restore_pin::SnapshotFileFingerprint {
+            name: name.to_string(),
+            size: total,
+            sha256: hasher.finalize_hex(),
+        });
+    }
+    Ok(out)
+}
+
+/// Verify a pin's recorded artifacts still match the files on disk.
+pub fn verify_restore_pin_artifacts(
+    pin: &chv_common::restore_pin::RestorePin,
+) -> Result<(), String> {
+    pin.validate().map_err(|error| error.to_string())?;
+    let canonical = fingerprint_snapshot_dir(Path::new(&pin.canonical_snapshot_path))?;
+    if canonical != pin.canonical_artifacts {
+        return Err("canonical snapshot artifacts no longer match the restore pin".to_string());
+    }
+    if let Some(staging) = &pin.staging_snapshot_path {
+        let staged = fingerprint_snapshot_dir(Path::new(staging))?;
+        if staged != pin.staging_artifacts {
+            return Err("staged snapshot artifacts no longer match the restore pin".to_string());
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Snapshot artifacts, strict JSON parsing, and pinned confinement
 // ---------------------------------------------------------------------------
 
@@ -590,8 +890,16 @@ pub const SNAPSHOT_STATE_FILE: &str = "state.json";
 pub const SNAPSHOT_MEMORY_RANGES_FILE: &str = "memory-ranges";
 /// Bounded read limit for snapshot JSON artifacts.
 pub const MAX_SNAPSHOT_JSON_BYTES: u64 = 4 * 1024 * 1024;
-/// Bound on the opaque memory-ranges metadata file.
+/// Minimum bound on the Cloud Hypervisor v53 `memory-ranges` guest-memory
+/// image. In CH v53 the artifact length tracks configured guest RAM (not a
+/// small metadata header), so the real limit is derived from the validated
+/// snapshot config's memory size; this floor keeps small fixtures bounded and
+/// rejects clearly oversized files even when config memory lacks a size.
 pub const MAX_SNAPSHOT_MEMORY_RANGES_BYTES: u64 = 256 * 1024 * 1024;
+/// Independent absolute ceiling (1 TiB) for the config-derived
+/// `memory-ranges` bound. The snapshot config is untrusted input, so its
+/// declared memory size must never make the bound unbounded.
+pub const MAX_SNAPSHOT_MEMORY_RANGES_ABSOLUTE_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 const MAX_SNAPSHOT_PATH_BYTES_FOR_RESOLVE: usize = 4096;
 const SNAPSHOT_ARTIFACTS: [(&str, u64, &str); 3] = [
     (
@@ -1206,13 +1514,14 @@ pub fn inspect_confined_snapshot(
         MAX_SNAPSHOT_JSON_BYTES,
         "snapshot state.json",
     )?;
+    let config = validate_snapshot_artifacts(&config_bytes, &state_bytes)?;
+    let memory_ranges_max = snapshot_memory_ranges_max_bytes(&config_bytes)?;
     validate_named_regular_file(
         pinned.leaf_fd.as_raw_fd(),
         SNAPSHOT_MEMORY_RANGES_FILE,
-        MAX_SNAPSHOT_MEMORY_RANGES_BYTES,
+        memory_ranges_max,
         "snapshot memory-ranges",
     )?;
-    let config = validate_snapshot_artifacts(&config_bytes, &state_bytes)?;
     Ok(InspectedSnapshot {
         canonical_path: pinned.canonical_path,
         config,
@@ -1573,6 +1882,262 @@ impl ConfinedVmDir {
             Some(_) => Ok(ConfinedRegularFileCleanup::NotRegular),
         }
     }
+
+    /// List direct child staging directories by name using the pinned dir fd.
+    /// Symlinks and non-directory entries with the staging prefix are ignored
+    /// (never followed or removed).
+    pub fn list_restore_staging_dirs(&self) -> Result<Vec<String>, String> {
+        let names = self.read_confined_dir_names(self.dir_fd.as_raw_fd())?;
+        let mut out = Vec::new();
+        for name in names {
+            if !name.starts_with(".restore-staging-") {
+                continue;
+            }
+            match fstatat_nofollow(self.dir_fd.as_raw_fd(), &name) {
+                Ok(Some(stat)) if stat_is_type(&stat, libc::S_IFDIR) => out.push(name),
+                Ok(Some(_)) | Ok(None) => {}
+                Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {}
+                Err(error) => {
+                    return Err(format!("cannot inspect staging entry {name:?}: {error}"));
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    fn read_confined_dir_names(&self, dir_fd: RawFd) -> Result<Vec<String>, String> {
+        // SAFETY: `dir_fd` is a live directory fd; `dup` returns a fresh fd
+        // that `fdopendir` takes ownership of on success.
+        let dup_fd = unsafe { libc::dup(dir_fd) };
+        if dup_fd < 0 {
+            return Err(format!(
+                "cannot duplicate directory fd: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `dup_fd` is a fresh owned descriptor; `fdopendir` either
+        // consumes it on success or leaves it owned by us on failure.
+        let dirp = unsafe { libc::fdopendir(dup_fd) };
+        if dirp.is_null() {
+            let error = io::Error::last_os_error();
+            // SAFETY: `fdopendir` failed without taking ownership.
+            unsafe {
+                libc::close(dup_fd);
+            }
+            return Err(format!("cannot enumerate directory: {error}"));
+        }
+        let mut names = Vec::new();
+        loop {
+            // SAFETY: `dirp` is a valid open directory stream; `readdir`
+            // returns either NULL at end/error or a valid entry pointer until
+            // the next call.
+            let entry = unsafe { libc::readdir(dirp) };
+            if entry.is_null() {
+                break;
+            }
+            // SAFETY: `entry` is non-null and points at the `d_name` field.
+            let raw = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+            let Ok(name) = raw.to_str() else {
+                continue;
+            };
+            if name == "." || name == ".." {
+                continue;
+            }
+            names.push(name.to_string());
+        }
+        // SAFETY: `dirp` is the live directory stream returned by `fdopendir`.
+        unsafe {
+            libc::closedir(dirp);
+        }
+        Ok(names)
+    }
+
+    /// Remove one staging directory only when every entry inside it is one of
+    /// the known snapshot artifact regular files (or the directory is empty).
+    /// Returns `Ok(false)` when unexpected entries or invalid file types are
+    /// present so the directory is preserved untouched.
+    fn remove_unreferenced_staging_dir(&self, name: &str) -> Result<bool, String> {
+        let dir_fd = match openat_dir_child_raw(self.dir_fd.as_raw_fd(), name) {
+            Ok(dir_fd) => dir_fd,
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => return Ok(false),
+            Err(error) => {
+                return Err(format!(
+                    "cannot open unreferenced staging directory {name:?}: {error}"
+                ))
+            }
+        };
+        let entries = self.read_confined_dir_names(dir_fd.as_raw_fd())?;
+        for entry in &entries {
+            let known = SNAPSHOT_ARTIFACTS
+                .iter()
+                .any(|(artifact, _, _)| artifact == entry);
+            if !known {
+                return Ok(false);
+            }
+            match fstatat_nofollow(dir_fd.as_raw_fd(), entry) {
+                Ok(Some(stat)) if stat_is_type(&stat, libc::S_IFREG) => {}
+                Ok(Some(_)) => return Ok(false),
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(format!(
+                        "cannot inspect staged entry {entry:?} in {name:?}: {error}"
+                    ))
+                }
+            }
+        }
+        for (artifact, _, _) in SNAPSHOT_ARTIFACTS {
+            if !entries.iter().any(|entry| entry == artifact) {
+                continue;
+            }
+            let cname = cstring_name(artifact).map_err(|e| format!("{artifact} invalid: {e}"))?;
+            // SAFETY: `dir_fd` is a live staging directory fd and `cname` is
+            // NUL-terminated; unlinkat removes only this already-validated
+            // regular-file entry without following links.
+            let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), cname.as_ptr(), 0) };
+            if rc != 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ENOENT) {
+                    return Err(format!(
+                        "cannot remove unreferenced staged artifact {artifact}: {error}"
+                    ));
+                }
+            }
+        }
+        let _ = dir_fd.sync_all();
+        drop(dir_fd);
+        let cname = cstring_name(name).map_err(|e| format!("staging leaf invalid: {e}"))?;
+        // SAFETY: `self.dir_fd` is a live directory fd and `cname` is
+        // NUL-terminated; AT_REMOVEDIR removes only the verified empty staging
+        // directory entry.
+        let rc =
+            unsafe { libc::unlinkat(self.dir_fd.as_raw_fd(), cname.as_ptr(), libc::AT_REMOVEDIR) };
+        if rc != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(false);
+            }
+            return Err(format!(
+                "cannot remove unreferenced staging directory {name:?}: {error}"
+            ));
+        }
+        let _ = self.dir_fd.sync_all();
+        Ok(true)
+    }
+
+    /// Remove unreferenced `.restore-staging-*` directories beneath this
+    /// pinned VM runtime directory. Names in `referenced` (leaf names owned
+    /// by a durable pin) are preserved; unexpected contents/symlinks are
+    /// preserved untouched. Only safe directories whose contents are a subset
+    /// of the three known snapshot artifacts are removed.
+    pub fn cleanup_unreferenced_staging(
+        &self,
+        referenced: &BTreeSet<String>,
+    ) -> Result<Vec<String>, String> {
+        let mut removed = Vec::new();
+        for name in self.list_restore_staging_dirs()? {
+            if referenced.contains(&name) {
+                continue;
+            }
+            if self.remove_unreferenced_staging_dir(&name)? {
+                removed.push(name);
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Remove a retained private restore staging directory by its exact
+    /// confined path: it must be a single child of this VM runtime dir with
+    /// the `.restore-staging-` prefix. Only the three known snapshot artifact
+    /// names are unlinked before the directory entry is removed; never
+    /// recursive and never follows links.
+    pub fn remove_retained_staging(&self, staging_path: &Path) -> Result<(), String> {
+        let staging_text = staging_path
+            .to_str()
+            .ok_or_else(|| "staging path must be valid UTF-8".to_string())?;
+        if !is_clean_absolute_path(staging_text) {
+            return Err(format!(
+                "staging path {staging_text:?} must be a clean absolute path"
+            ));
+        }
+        let clean = absolute_clean_path(staging_path, "staging path")?;
+        let suffix = clean.strip_prefix(&self.canonical_path).map_err(|_| {
+            format!(
+                "staging path {} is outside the vm runtime dir {}",
+                staging_path.display(),
+                self.canonical_path.display()
+            )
+        })?;
+        let mut components = suffix.components();
+        let leaf = match (components.next(), components.next()) {
+            (Some(Component::Normal(name)), None) => name
+                .to_str()
+                .ok_or_else(|| "staging path leaf is not valid UTF-8".to_string())?,
+            _ => {
+                return Err(format!(
+                    "staging path {} must be a direct child of the vm runtime dir",
+                    staging_path.display()
+                ))
+            }
+        };
+        if !leaf.starts_with(".restore-staging-") {
+            return Err(format!(
+                "refusing to remove non-restore-staging directory {leaf:?}"
+            ));
+        }
+        let dir_fd = match openat_dir_child_raw(self.dir_fd.as_raw_fd(), leaf) {
+            Ok(dir_fd) => dir_fd,
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => return Ok(()),
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ELOOP) | Some(libc::ENOTDIR)
+                ) =>
+            {
+                return Err(format!(
+                    "staging path {} is a symlink or not a directory",
+                    staging_path.display()
+                ))
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot open staging directory {}: {error}",
+                    staging_path.display()
+                ))
+            }
+        };
+        for (name, _max, _label) in SNAPSHOT_ARTIFACTS {
+            let cname = cstring_name(name).map_err(|e| format!("{name} is invalid: {e}"))?;
+            // SAFETY: `dir_fd` is a live staging directory fd and `cname` is
+            // NUL-terminated; unlinkat removes only this known entry.
+            let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), cname.as_ptr(), 0) };
+            if rc != 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ENOENT) {
+                    return Err(format!("cannot remove staged artifact {name}: {error}"));
+                }
+            }
+        }
+        let _ = dir_fd.sync_all();
+        drop(dir_fd);
+        let cname = cstring_name(leaf).map_err(|e| format!("staging leaf is invalid: {e}"))?;
+        // SAFETY: `dir_fd` on self is live and `cname` is NUL-terminated;
+        // AT_REMOVEDIR removes only the now-empty known staging entry.
+        let rc =
+            unsafe { libc::unlinkat(self.dir_fd.as_raw_fd(), cname.as_ptr(), libc::AT_REMOVEDIR) };
+        if rc != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ENOENT) {
+                return Err(format!(
+                    "cannot remove staging directory {}: {error}",
+                    staging_path.display()
+                ));
+            }
+        }
+        self.dir_fd
+            .sync_all()
+            .map_err(|e| format!("cannot fsync vm runtime dir: {e}"))
+    }
 }
 
 /// Private staging directory handle. Cleanup only removes the three known
@@ -1646,6 +2211,17 @@ pub struct StagedSnapshot {
 }
 
 impl StagedSnapshot {
+    /// Keep the private staging copy on disk after this handle drops so an
+    /// active OnDemand restore keeps its backing files. Cleanup is later
+    /// performed through the durable pin after proven VMM teardown.
+    pub fn retain(&self) {
+        let mut guard = self
+            .cleanup_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.take();
+    }
+
     /// Idempotent best-effort cleanup of the private staging copy.
     pub fn cleanup(&self) {
         let mut guard = self
@@ -1874,13 +2450,14 @@ pub fn stage_confined_snapshot(
         MAX_SNAPSHOT_JSON_BYTES,
         "snapshot state.json",
     )?;
+    validate_snapshot_artifacts(&config_bytes, &state_bytes)?;
+    let memory_ranges_max = snapshot_memory_ranges_max_bytes(&config_bytes)?;
     validate_named_regular_file(
         pinned.leaf_fd.as_raw_fd(),
         SNAPSHOT_MEMORY_RANGES_FILE,
-        MAX_SNAPSHOT_MEMORY_RANGES_BYTES,
+        memory_ranges_max,
         "snapshot memory-ranges",
     )?;
-    validate_snapshot_artifacts(&config_bytes, &state_bytes)?;
 
     let (staging_dir_fd, staging_name) = make_staging_dir(pinned.vm_dir_fd.as_raw_fd())?;
     let handle = StagingHandle {
@@ -1891,6 +2468,11 @@ pub fn stage_confined_snapshot(
     let staging_path = pinned.canonical_vm_dir.join(&staging_name);
     let result = (|| -> Result<serde_json::Value, String> {
         for (name, max_bytes, label) in SNAPSHOT_ARTIFACTS {
+            let max_bytes = if name == SNAPSHOT_MEMORY_RANGES_FILE {
+                memory_ranges_max
+            } else {
+                max_bytes
+            };
             let expected = match name {
                 SNAPSHOT_CONFIG_FILE => Some(config_bytes.as_slice()),
                 SNAPSHOT_STATE_FILE => Some(state_bytes.as_slice()),
@@ -4465,6 +5047,7 @@ mod tests {
         let marker = RestoreMarker {
             phase: RestorePhase::RestoreIntent,
             snapshot_path: "/var/lib/chv/vms/vm-1/snapshots/snap-1".to_string(),
+            restore_options: Default::default(),
         };
         write_marker(&vm_dir, &marker).unwrap();
         assert_eq!(read_marker(&vm_dir).unwrap(), Some(marker.clone()));
@@ -4476,6 +5059,7 @@ mod tests {
         let next = RestoreMarker {
             phase: RestorePhase::RestoredPaused,
             snapshot_path: marker.snapshot_path.clone(),
+            restore_options: Default::default(),
         };
         write_marker(&vm_dir, &next).unwrap();
         assert_eq!(read_marker(&vm_dir).unwrap(), Some(next));
@@ -4532,7 +5116,8 @@ mod tests {
                 &vm_dir,
                 &RestoreMarker {
                     phase: RestorePhase::RestoreIntent,
-                    snapshot_path: "/a/b".to_string()
+                    snapshot_path: "/a/b".to_string(),
+                    restore_options: Default::default(),
                 }
             ),
             Err(MarkerReadError::Invalid(_))
@@ -4552,6 +5137,7 @@ mod tests {
         let marker = RestoreMarker {
             phase: RestorePhase::Resuming,
             snapshot_path: "/a/b".to_string(),
+            restore_options: Default::default(),
         };
         assert!(matches!(
             write_marker(&link, &marker),
@@ -4899,6 +5485,7 @@ mod tests {
         let marker = RestoreMarker {
             phase: RestorePhase::RestoreIntent,
             snapshot_path: "/a/b".to_string(),
+            restore_options: Default::default(),
         };
         write_marker(&real_vm, &marker).unwrap();
         assert!(matches!(
@@ -4928,6 +5515,7 @@ mod tests {
         let marker = RestoreMarker {
             phase: RestorePhase::RestoreIntent,
             snapshot_path: "/a/b".to_string(),
+            restore_options: Default::default(),
         };
         write_marker(&target, &marker).unwrap();
         assert!(matches!(
@@ -4954,6 +5542,7 @@ mod tests {
         let marker = RestoreMarker {
             phase: RestorePhase::RestoreIntent,
             snapshot_path: "/a/b".to_string(),
+            restore_options: Default::default(),
         };
         match write_marker(&vm_dir, &marker) {
             Err(MarkerReadError::Io(error)) => {
@@ -4970,6 +5559,7 @@ mod tests {
         let marker = RestoreMarker {
             phase: RestorePhase::RestoredPaused,
             snapshot_path: "/a/b".to_string(),
+            restore_options: Default::default(),
         };
         write_marker(&vm_dir, &marker).unwrap();
         FAIL_MARKER_DIR_FSYNC.with(|flag| flag.set(true));
@@ -5179,6 +5769,81 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "failed staging must leave no staging dirs: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn staging_cleanup_removes_only_safe_unreferenced_directories() {
+        let ctx = snapshot_ctx("vm-1");
+        let staged_files = [
+            SNAPSHOT_CONFIG_FILE,
+            SNAPSHOT_STATE_FILE,
+            SNAPSHOT_MEMORY_RANGES_FILE,
+        ];
+        let make_known = |name: &str| {
+            let dir = ctx.vm_dir.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            for file in staged_files {
+                fs::write(dir.join(file), b"{}").unwrap();
+            }
+            dir
+        };
+        let empty = ctx.vm_dir.join(".restore-staging-empty");
+        fs::create_dir_all(&empty).unwrap();
+        let known = make_known(".restore-staging-known");
+        let referenced_dir = make_known(".restore-staging-referenced");
+
+        let extra = make_known(".restore-staging-extra");
+        fs::write(extra.join("foreign.bin"), b"keep").unwrap();
+
+        let external_target = ctx.runtime.join("outside-symlink-target");
+        fs::create_dir_all(&external_target).unwrap();
+        fs::write(external_target.join("config.json"), b"outside").unwrap();
+        let symlink_dir = ctx.vm_dir.join(".restore-staging-symlink-dir");
+        symlink(&external_target, &symlink_dir).unwrap();
+
+        let symlink_artifact = make_known(".restore-staging-symlink-artifact");
+        fs::remove_file(symlink_artifact.join("config.json")).unwrap();
+        symlink(
+            external_target.join("config.json"),
+            symlink_artifact.join("config.json"),
+        )
+        .unwrap();
+
+        let non_dir = ctx.vm_dir.join(".restore-staging-file");
+        fs::write(&non_dir, b"not a directory").unwrap();
+
+        let confined = ConfinedVmDir::open(&ctx.vm_dir).unwrap();
+        let referenced = BTreeSet::from([".restore-staging-referenced".to_string()]);
+        let removed = confined.cleanup_unreferenced_staging(&referenced).unwrap();
+        assert_eq!(
+            removed,
+            vec![
+                ".restore-staging-empty".to_string(),
+                ".restore-staging-known".to_string(),
+            ]
+        );
+        assert!(!empty.exists());
+        assert!(!known.exists());
+        assert!(referenced_dir.join("config.json").is_file());
+        assert!(extra.join("foreign.bin").is_file());
+        assert_eq!(fs::read(extra.join("config.json")).unwrap(), b"{}");
+        assert!(fs::symlink_metadata(&symlink_dir)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(external_target.join("config.json").is_file());
+        assert!(fs::symlink_metadata(symlink_artifact.join("config.json"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(fs::symlink_metadata(&non_dir)
+            .unwrap()
+            .file_type()
+            .is_file());
+        assert_eq!(
+            fs::read(external_target.join("config.json")).unwrap(),
+            b"outside"
         );
     }
 
@@ -7663,6 +8328,51 @@ mod tests {
             leftovers.is_empty(),
             "rejected oversized memory-ranges must leave no staging dirs: {leftovers:?}"
         );
+    }
+
+    #[test]
+    fn memory_ranges_limit_tracks_config_memory_size() {
+        assert_eq!(
+            snapshot_memory_ranges_max_bytes(br#"{"memory":{"size":4294967296}}"#).unwrap(),
+            4 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            snapshot_memory_ranges_max_bytes(
+                br#"{"memory":{"size":1073741824,"hotplug_size":1073741824,"hotplugged_size":1024}}"#
+            )
+            .unwrap(),
+            2 * 1024 * 1024 * 1024 + 1024
+        );
+        assert_eq!(
+            snapshot_memory_ranges_max_bytes(br#"{"cpus":{}}"#).unwrap(),
+            MAX_SNAPSHOT_MEMORY_RANGES_BYTES
+        );
+        assert_eq!(
+            snapshot_memory_ranges_max_bytes(br#"{"memory":{"size":18446744073709551615}}"#)
+                .unwrap(),
+            MAX_SNAPSHOT_MEMORY_RANGES_ABSOLUTE_BYTES,
+            "untrusted config memory must be clamped to the absolute ceiling"
+        );
+        assert!(snapshot_memory_ranges_max_bytes(br#"{"memory":{"size":-1}}"#).is_err());
+        assert!(snapshot_memory_ranges_max_bytes(
+            br#"{"memory":{"size":18446744073709551615,"hotplug_size":1}}"#
+        )
+        .is_err());
+
+        // Inspect accepts a CH-v53-sized guest memory image up to configured
+        // RAM without reading or buffering it, and rejects one page beyond.
+        let ctx = snapshot_ctx("vm-1");
+        let config_path = ctx.snapshot.join(SNAPSHOT_CONFIG_FILE);
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        let four_gib = 4u64 * 1024 * 1024 * 1024;
+        config["memory"]["size"] = serde_json::json!(four_gib);
+        fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let memory = File::create(ctx.snapshot.join(SNAPSHOT_MEMORY_RANGES_FILE)).unwrap();
+        memory.set_len(four_gib).unwrap();
+        assert!(inspect_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").is_ok());
+        memory.set_len(four_gib + 1).unwrap();
+        assert!(inspect_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").is_err());
     }
 
     /// #1252a: disk/net queue defaults normalize equal to absent, non-default
