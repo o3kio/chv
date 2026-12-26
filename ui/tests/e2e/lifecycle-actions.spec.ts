@@ -1237,13 +1237,18 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await expect(trigger).toHaveAttribute('aria-controls', 'vm-detail-actions-menu');
 		await expect(trigger).toHaveAttribute('aria-expanded', 'true');
 		const migrate = menu.getByRole('menuitem', { name: /Migrate/ });
+		const nmi = menu.getByRole('menuitem', { name: /Inject NMI/ });
 		const deleteItem = menu.getByRole('menuitem', { name: /Delete/ });
 		await expect(menu.getByRole('menuitem', { name: /Rename/ })).toHaveCount(0);
 		await expect(menu.getByRole('menuitem', { name: /Power Off/ })).toHaveCount(0);
 		await expect(migrate).toBeFocused();
 
 		await page.keyboard.press('ArrowDown');
+		await expect(nmi).toBeFocused();
+		await page.keyboard.press('ArrowDown');
 		await expect(deleteItem).toBeFocused();
+		await page.keyboard.press('ArrowUp');
+		await expect(nmi).toBeFocused();
 		await page.keyboard.press('ArrowUp');
 		await expect(migrate).toBeFocused();
 		await page.keyboard.press('End');

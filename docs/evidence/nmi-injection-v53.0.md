@@ -518,6 +518,7 @@ Medium, and Low, the complete repository gates passed:
 | `cd ui && npm run check` (Node v22.17.0) | size guard + svelte-check 0 errors/0 warnings |
 | `cd ui && npm test -- --run` | 190 files, 1789 tests passed |
 | `cd ui && npm run build` | passed |
+| `cd ui && PLAYWRIGHT_PORT=4174 npx playwright test tests/e2e/lifecycle-actions.spec.ts -g "VM detail More actions"` (Node v22.17.0) | 1 passed |
 
 The full workspace run covers the required NMI test suites
 (`chv-agent-runtime-ch` NMI, `chv-controlplane-service` NMI, Core operations
