@@ -306,14 +306,29 @@ maintenance, pause scheduling, drain, stop, or move instances. Operators and
 admins can create a window for a live host with a reason and UTC start/end
 times and cancel non-terminal windows; terminal/cancelled windows stay visible
 with truthful scope, affected-host known/unknown state, requester/updater, and
-timestamps. Labels use Hosts and Instances; host actions reuse familiar verbs
-(Enter maintenance, Exit maintenance, Drain host, Pause scheduling, Resume
-scheduling, and admin-only Remove host). Enter maintenance forces only with a
-reason and never stops or migrates instances; Drain host with the stop opt-in
-stops affected instances and does not migrate them in this release; exit
-requires fresh host evidence. Actions never hide the resulting tasks, events,
-or alerts, and no automatic evacuation, HA failover, or re-home plan controls
-are claimed in this release.
+timestamps. Only node-scoped windows are available: cluster/datacenter-scoped
+windows remain blocked on an authoritative cluster-membership contract and are
+not claimed by the API or UI. Labels use Hosts and Instances; host actions
+reuse familiar verbs (Enter maintenance, Exit maintenance, Drain host, Pause
+scheduling, Resume scheduling, and admin-only Remove host). Enter maintenance
+forces only with a reason, never stops or migrates instances, and is refused
+while persisted re-home/drain status blocks entry (unresolved plan, in-flight
+or needs-attention entries, or non-terminal migrations). Drain host is the
+explicit operator trigger for a bounded control-plane re-home plan where node
+authority supports it; only persisted plan/entry status is shown per host on
+demand (read-only, with loading/error/truncation truth and no optimistic
+progress), and maintenance windows, scheduling pause, health failure, or
+unreachable hosts never start a plan. Re-home plan cancel/resume/retry controls
+are not exposed in this surface. Drain host defaults to
+`allow_workload_stop=false`: preflight-clean migratable instances follow the
+re-home path, while non-evacuable/refused instances stay running and block
+drain. With the explicit stop opt-in, preflight-clean migratable instances
+still follow the re-home path and only non-evacuable/refused workloads are
+explicitly stopped; the opt-in is never silently converted into migration.
+Exit maintenance requires fresh host evidence. Actions never hide the resulting
+tasks, events, or alerts, and no automatic evacuation, HA failover,
+self-healing, or cluster-wide re-home scheduling control is claimed in this
+release.
 
 ## Settings page
 Covers environment information, users and access (roles, display names, last

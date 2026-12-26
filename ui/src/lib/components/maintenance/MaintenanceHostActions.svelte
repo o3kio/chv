@@ -5,10 +5,17 @@
 	import { mutateWithRefresh, isMutationOutcomeError } from '#lib/stores/mutation.svelte.ts';
 	import { operationOutcomes } from '#lib/stores/operation-outcome.svelte.ts';
 	import { nodeActionLabel, nodeOperationContext } from '#lib/webui/node-operation-context.ts';
-	import type { MaintenanceHostView } from '#lib/webui/maintenance.ts';
+	import type {
+		MaintenanceHostView,
+		MaintenanceRehomeLoadState,
+		MaintenanceRehomeView
+	} from '#lib/webui/maintenance.ts';
 	import OperationOutcomeNotice from '#lib/components/vms/OperationOutcomeNotice.svelte';
 	import NodeLifecycleActions from '#lib/components/nodes/NodeLifecycleActions.svelte';
 	import NodeLifecycleDialog from '#lib/components/nodes/NodeLifecycleDialog.svelte';
+	import MaintenanceHostRehome from './MaintenanceHostRehome.svelte';
+	import MaintenanceRehomeDialogNotice from './MaintenanceRehomeDialogNotice.svelte';
+	import MaintenanceCoordinationNote from './MaintenanceCoordinationNote.svelte';
 	import type { NodeLifecycleAction } from '#lib/components/nodes/node-lifecycle.ts';
 
 	interface Props {
@@ -28,11 +35,40 @@
 	let workloadsState = $state<'ready' | 'loading' | 'unavailable'>('ready');
 	let outcomeKey = $state<string | null>(null);
 	let actionError = $state('');
+	let rehomeByNode = $state<Record<string, MaintenanceRehomeView | null>>({});
+	let rehomeStateByNode = $state<Record<string, MaintenanceRehomeLoadState>>({});
+	let rehomeRefreshByNode = $state<Record<string, number>>({});
 	let dialogSeq = 0;
 	const outcome = $derived(operationOutcomes.byKey(outcomeKey));
+	const dialogRehomeState = $derived(
+		lifecycleHost ? (rehomeStateByNode[lifecycleHost.node_id] ?? 'idle') : 'idle'
+	);
+	const dialogRehome = $derived(
+		lifecycleHost && lifecycleAction === 'enter_maintenance' && dialogRehomeState === 'ready'
+			? (rehomeByNode[lifecycleHost.node_id] ?? null)
+			: null
+	);
 
 	function pendingFor(nodeId: string): string | null {
 		return pendingByNode[nodeId] ?? null;
+	}
+
+	function bumpRehome(nodeId: string) {
+		rehomeStateByNode = { ...rehomeStateByNode, [nodeId]: 'loading' };
+		rehomeByNode = { ...rehomeByNode, [nodeId]: null };
+		rehomeRefreshByNode = {
+			...rehomeRefreshByNode,
+			[nodeId]: (rehomeRefreshByNode[nodeId] ?? 0) + 1
+		};
+	}
+
+	function setRehomeStatus(
+		nodeId: string,
+		state: MaintenanceRehomeLoadState,
+		view: MaintenanceRehomeView | null
+	) {
+		rehomeStateByNode = { ...rehomeStateByNode, [nodeId]: state };
+		rehomeByNode = { ...rehomeByNode, [nodeId]: view };
 	}
 
 	function formatError(err: unknown, fallback: string): string {
@@ -74,6 +110,10 @@
 		} finally {
 			pendingByNode[host.node_id] = null;
 		}
+		// Reload persisted re-home status after the action outcome instead of
+		// predicting plan/entry state in the browser. A successful removal
+		// tombstones the node, so its re-home read would correctly 404.
+		if (!(succeeded && action === 'remove')) bumpRehome(host.node_id);
 		return succeeded;
 	}
 
@@ -86,6 +126,7 @@
 		dialogOpen = true;
 		workloads = [];
 		workloadsState = 'loading';
+		if (action === 'drain' || action === 'enter_maintenance') bumpRehome(host.node_id);
 		const seq = ++dialogSeq;
 		try {
 			const res = await getNode({ node_id: host.node_id }, getStoredToken() ?? undefined);
@@ -121,12 +162,7 @@
 </script>
 
 <div class="host-actions">
-	<p class="coordination-note">
-		Host actions are explicit operator actions and can be blocked; no automatic evacuation or HA
-		failover is performed. Enter maintenance forces only with a reason and never stops or migrates
-		instances. Drain host with the stop opt-in stops affected instances and does not migrate them in
-		this release. Exit maintenance requires fresh host evidence.
-	</p>
+	<MaintenanceCoordinationNote />
 
 	{#if outcome && !dialogOpen}
 		<OperationOutcomeNotice entry={outcome} fallbackTarget={lifecycleHost?.name ?? ''} />
@@ -143,17 +179,24 @@
 		<div class="host-list">
 			{#each hosts as host (host.node_id)}
 				<div class="host-row">
-					<div class="host-info">
-						<a class="host-name" href={`/nodes/${host.node_id}`}>{host.name}</a>
-						<span class="host-meta">{host.node_id} · {host.state}</span>
+					<div class="host-row-top">
+						<div class="host-info">
+							<a class="host-name" href={`/nodes/${host.node_id}`}>{host.name}</a>
+							<span class="host-meta">{host.node_id} · {host.state}</span>
+						</div>
+						<NodeLifecycleActions
+							maintenance={host.maintenance}
+							pendingAction={pendingFor(host.node_id)}
+							{role}
+							{roleResolved}
+							onAction={(action) => executeAction(host, action)}
+							onLifecycle={(action) => openLifecycle(host, action)}
+						/>
 					</div>
-					<NodeLifecycleActions
-						maintenance={host.maintenance}
-						pendingAction={pendingFor(host.node_id)}
-						{role}
-						{roleResolved}
-						onAction={(action) => executeAction(host, action)}
-						onLifecycle={(action) => openLifecycle(host, action)}
+					<MaintenanceHostRehome
+						{host}
+						refreshKey={rehomeRefreshByNode[host.node_id] ?? 0}
+						onStatus={(state, view) => setRehomeStatus(host.node_id, state, view)}
 					/>
 				</div>
 			{/each}
@@ -174,6 +217,12 @@
 	onCancel={cancelDialog}
 >
 	{#snippet notice()}
+		{#if lifecycleAction === 'enter_maintenance'}
+			<MaintenanceRehomeDialogNotice
+				state={dialogRehomeState}
+				summary={dialogRehome?.summary ?? null}
+			/>
+		{/if}
 		{#if outcome}
 			<OperationOutcomeNotice entry={outcome} fallbackTarget={lifecycleHost?.name ?? ''} />
 		{/if}
@@ -186,16 +235,6 @@
 		flex-direction: column;
 		gap: 0.5rem;
 	}
-	.coordination-note {
-		margin: 0;
-		padding: 0.5rem 0.75rem;
-		border: 1px solid var(--shell-line);
-		border-radius: 0.25rem;
-		background: var(--shell-surface-muted);
-		font-size: var(--chv-text-xs);
-		color: var(--shell-text-secondary);
-		line-height: 1.45;
-	}
 	.host-list {
 		display: flex;
 		flex-direction: column;
@@ -203,12 +242,17 @@
 	}
 	.host-row {
 		display: flex;
-		justify-content: space-between;
-		align-items: flex-start;
-		gap: 1rem;
+		flex-direction: column;
+		gap: 0.5rem;
 		padding: 0.5rem 0.75rem;
 		background: var(--bg-surface-muted);
 		border-radius: var(--radius-xs);
+	}
+	.host-row-top {
+		display: flex;
+		justify-content: space-between;
+		align-items: flex-start;
+		gap: 1rem;
 	}
 	.host-info {
 		display: flex;

@@ -98,7 +98,7 @@
 		<EmptyInfrastructureState
 			title="No maintenance activity"
 			description="No maintenance windows are recorded and no hosts are available."
-			hint="Windows are coordination records. Host actions are explicit operator actions on hosts."
+			hint="Windows are coordination records. Host actions and read-only re-home plan status are available per host."
 		/>
 	{:else}
 		{#if actionNotice}
@@ -123,7 +123,7 @@
 					onCancel={openCancel}
 				/>
 
-				<SectionCard title="Host maintenance" icon={Activity}>
+				<SectionCard title="Host maintenance and re-home" icon={Activity}>
 					<MaintenanceHostActions
 						hosts={maintenance.hosts}
 						{role}

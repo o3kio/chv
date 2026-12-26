@@ -1,5 +1,6 @@
 import type {
 	GetMaintenanceResponse,
+	GetNodeRehomeResponse,
 	MaintenanceWindow,
 	NodeListItem
 } from '#lib/bff/types.ts';
@@ -46,6 +47,211 @@ export type MaintenanceView = {
 	pendingActions: number;
 	empty: boolean;
 };
+
+export type MaintenanceRehomeEntryView = {
+	vmId: string;
+	state: string;
+	destinationNodeId: string | null;
+	migrationId: string | null;
+	operationId: string | null;
+	refusalCode: string | null;
+	refusalReason: string | null;
+	errorMessage: string | null;
+	preflightReportPresent: boolean;
+	preflightTruncated: boolean;
+	startedAt: string;
+	completedAt: string;
+	updatedAt: string;
+};
+
+export type MaintenanceRehomeLoadState = 'idle' | 'loading' | 'ready' | 'error';
+
+export type MaintenanceRehomePlanView = {
+	planId: string;
+	state: string;
+	targetNodeId: string | null;
+	reason: string;
+	requestedBy: string | null;
+	requestedAt: string;
+	operationId: string | null;
+	refusalCode: string | null;
+	refusalReason: string | null;
+	errorMessage: string | null;
+	allowWorkloadStop: boolean;
+	nodeEmptyProofPresent: boolean;
+	nodeEmptyProofRecordedAt: string;
+	nodeEmptyProofFreshUntil: string;
+	nodeEmptyProofEvidenceTruncated: boolean;
+	cancelRequestedAt: string;
+	cancelRequestedBy: string | null;
+	cancelReason: string | null;
+	cancelledAt: string;
+	cancelledBy: string | null;
+	resolvedAt: string;
+	resolvedBy: string | null;
+	resolutionReason: string | null;
+	resumedAt: string;
+	resumedBy: string | null;
+	resumeReason: string | null;
+	completedAt: string;
+	entries: MaintenanceRehomeEntryView[];
+	entryCount: number;
+	entriesTruncated: boolean;
+};
+
+export type MaintenanceRehomeSummaryView = {
+	unresolvedPlan: boolean;
+	unresolvedPlanId: string | null;
+	unresolvedPlanState: string | null;
+	blocksMaintenanceEntry: boolean;
+	planCount: number;
+	returnedPlanCount: number;
+	blockedEntryCount: number;
+	needsAttentionEntryCount: number;
+	inFlightEntryCount: number;
+	nonTerminalMigrationCount: number;
+};
+
+export type MaintenanceRehomeView = {
+	nodeId: string;
+	summary: MaintenanceRehomeSummaryView;
+	limit: number;
+	truncated: boolean;
+	plans: MaintenanceRehomePlanView[];
+};
+
+function normalizeNullableText(value: string | null | undefined): string | null {
+	const trimmed = value?.trim();
+	return trimmed ? trimmed : null;
+}
+
+function formatEpochMs(value: number | null | undefined): string {
+	// Date's valid range is ±8.64e15 ms; out-of-range persisted values stay unknown.
+	if (typeof value !== 'number' || !Number.isFinite(value) || Math.abs(value) > 8.64e15) {
+		return '—';
+	}
+	return formatMaintenanceTimestamp(new Date(value).toISOString());
+}
+
+/**
+ * Map the read-only re-home response to the UI view model. Every state,
+ * refusal, destination, migration/operation id, proof, and timestamp comes
+ * from persisted backend values; truncation is preserved and progress is
+ * never inferred or fabricated.
+ */
+export function buildMaintenanceRehomeView(res: GetNodeRehomeResponse): MaintenanceRehomeView {
+	const summary = res.summary;
+	const plans = (res.plans ?? []).map((plan) => {
+		const proof = plan.node_empty_proof;
+		const entries = (plan.entries ?? []).map((entry) => ({
+			vmId: entry.vm_id,
+			state: entry.state,
+			destinationNodeId: normalizeNullableText(entry.destination_node_id),
+			migrationId: normalizeNullableText(entry.migration_id),
+			operationId: normalizeNullableText(entry.operation_id),
+			refusalCode: normalizeNullableText(entry.refusal_code),
+			refusalReason: normalizeNullableText(entry.refusal_reason),
+			errorMessage: normalizeNullableText(entry.error_message),
+			preflightReportPresent: entry.preflight_report?.present === true,
+			preflightTruncated: entry.preflight_report?.truncated === true,
+			startedAt: formatMaintenanceTimestamp(entry.started_at),
+			completedAt: formatMaintenanceTimestamp(entry.completed_at),
+			updatedAt: formatMaintenanceTimestamp(entry.updated_at)
+		}));
+		return {
+			planId: plan.plan_id,
+			state: plan.state,
+			targetNodeId: normalizeNullableText(plan.target_node_id),
+			reason: plan.reason ?? '',
+			requestedBy: normalizeNullableText(plan.requested_by),
+			requestedAt: formatMaintenanceTimestamp(plan.requested_at),
+			operationId: normalizeNullableText(plan.operation_id),
+			refusalCode: normalizeNullableText(plan.refusal_code),
+			refusalReason: normalizeNullableText(plan.refusal_reason),
+			errorMessage: normalizeNullableText(plan.error_message),
+			allowWorkloadStop: plan.allow_workload_stop === true,
+			nodeEmptyProofPresent: proof?.present === true,
+			nodeEmptyProofRecordedAt: formatMaintenanceTimestamp(proof?.recorded_at),
+			nodeEmptyProofFreshUntil: formatEpochMs(proof?.fresh_until_ms),
+			nodeEmptyProofEvidenceTruncated: proof?.evidence_truncated === true,
+			cancelRequestedAt: formatMaintenanceTimestamp(plan.cancel_requested_at),
+			cancelRequestedBy: normalizeNullableText(plan.cancel_requested_by),
+			cancelReason: normalizeNullableText(plan.cancel_reason),
+			cancelledAt: formatMaintenanceTimestamp(plan.cancelled_at),
+			cancelledBy: normalizeNullableText(plan.cancelled_by),
+			resolvedAt: formatMaintenanceTimestamp(plan.resolved_at),
+			resolvedBy: normalizeNullableText(plan.resolved_by),
+			resolutionReason: normalizeNullableText(plan.resolution_reason),
+			resumedAt: formatMaintenanceTimestamp(plan.resumed_at),
+			resumedBy: normalizeNullableText(plan.resumed_by),
+			resumeReason: normalizeNullableText(plan.resume_reason),
+			completedAt: formatMaintenanceTimestamp(plan.completed_at),
+			entries,
+			entryCount: typeof plan.entry_count === 'number' ? plan.entry_count : entries.length,
+			entriesTruncated: plan.entries_truncated === true
+		};
+	});
+	return {
+		nodeId: res.node_id,
+		summary: {
+			unresolvedPlan: summary?.unresolved_plan === true,
+			unresolvedPlanId: normalizeNullableText(summary?.unresolved_plan_id),
+			unresolvedPlanState: normalizeNullableText(summary?.unresolved_plan_state),
+			blocksMaintenanceEntry: summary?.blocks_maintenance_entry === true,
+			planCount: typeof summary?.plan_count === 'number' ? summary.plan_count : plans.length,
+			returnedPlanCount:
+				typeof summary?.returned_plan_count === 'number'
+					? summary.returned_plan_count
+					: plans.length,
+			blockedEntryCount:
+				typeof summary?.blocked_entry_count === 'number' ? summary.blocked_entry_count : 0,
+			needsAttentionEntryCount:
+				typeof summary?.needs_attention_entry_count === 'number'
+					? summary.needs_attention_entry_count
+					: 0,
+			inFlightEntryCount:
+				typeof summary?.in_flight_entry_count === 'number' ? summary.in_flight_entry_count : 0,
+			nonTerminalMigrationCount:
+				typeof summary?.non_terminal_migration_count === 'number'
+					? summary.non_terminal_migration_count
+					: 0
+		},
+		limit: typeof res.limit === 'number' ? res.limit : 0,
+		truncated: res.truncated === true,
+		plans
+	};
+}
+
+/**
+ * Describe the persisted summary fields that block Enter maintenance. The BFF
+ * sets blocks_maintenance_entry for an unresolved plan, in-flight or
+ * needs-attention entries, or non-terminal migrations, so never attribute the
+ * block to a subset that the summary does not report.
+ */
+export function maintenanceEntryBlockReasons(
+	summary: MaintenanceRehomeSummaryView
+): string[] {
+	if (!summary.blocksMaintenanceEntry) return [];
+	const reasons: string[] = [];
+	if (summary.unresolvedPlan) {
+		reasons.push(
+			`unresolved plan (${summary.unresolvedPlanId ?? 'unknown'} · ${summary.unresolvedPlanState ?? 'unknown'})`
+		);
+	}
+	if (summary.inFlightEntryCount > 0) {
+		reasons.push(`in-flight plan entries (${summary.inFlightEntryCount})`);
+	}
+	if (summary.needsAttentionEntryCount > 0) {
+		reasons.push(`plan entries needing attention (${summary.needsAttentionEntryCount})`);
+	}
+	if (summary.nonTerminalMigrationCount > 0) {
+		reasons.push(`non-terminal migrations (${summary.nonTerminalMigrationCount})`);
+	}
+	if (reasons.length === 0) {
+		reasons.push('persisted maintenance-entry blocking activity');
+	}
+	return reasons;
+}
 
 /**
  * Format a BFF timestamp without inventing one. An absent/invalid value is

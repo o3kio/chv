@@ -2717,12 +2717,31 @@ the mutations through. The operations journal shows these rows as
 
 ## Maintenance Windows
 
+Maintenance windows are operator coordination records for one live host
+(node-scoped only). Creating, activating, ending, or cancelling a window never
+enters maintenance, pauses scheduling, drains, stops, or moves instances.
+Cluster-scoped windows are not supported: they remain blocked on an
+authoritative cluster-membership contract.
+
 ### Graceful Node Drain
 
-Draining a node evacuates all VMs via migration before allowing maintenance.
-Until #394 is proven, migration is **stop-the-world**: the VM is paused for
-the full disk+memory transfer (live migration is rejected at the user-facing
-API, UI, and chvctl).
+Draining a node depends on node authority mode. Legacy drain requests
+migrations through the agent reconcile loop (stop-the-world until #394 is
+proven; live migration is rejected at the user-facing API, UI, and chvctl).
+On core-managed nodes an explicit `DrainNode` request creates/reuses a bounded
+control-plane re-home plan. By default (`allow_workload_stop=false`), only
+preflight-clean eligible VMs migrate via the Core shared-migration path;
+non-migratable/refused VMs stay running as `Blocked` and the drain is refused
+with `DRAIN_BLOCKED`. With explicit `allow_workload_stop=true`, preflight-clean
+migratable VMs still follow the re-home migration path while
+non-evacuable/refused workloads are explicitly stopped (journalled `StopVm`),
+never silently converted into migration. A `Completed` plan leaves the node
+`Draining` rather than automatically entering maintenance. No health failure,
+scheduling pause, window activation, or unreachable node auto-starts a plan;
+no HA/auto-failover or automatic evacuation is claimed. The WebUI maintenance
+page reads persisted re-home status per host
+(`GET /v1/nodes/{node_id}/rehome`) and exposes no plan cancel/resume/retry
+controls.
 
 > **Qualification status:** The drain machinery is code-supported but
 > unqualified; no multi-host evidence exists.
@@ -2741,20 +2760,24 @@ curl -X POST http://127.0.0.1:8080/v1/nodes/mutate \
 
 **What happens:**
 1. Node transitions to `Draining` — scheduling is paused immediately
-2. Agent reconcile loop issues migration requests for each running VM.
-   **Core-managed mode:** the agent is observe-only and issues **no**
-   migration requests — the control plane must re-home the VMs. While any
-   desired-Running VM (or an undecodable fragment) remains, the agent blocks
-   the `Maintenance` transition and raises a `drain_blocked` control-plane
-   alert (on change, not per tick). The control-plane-driven re-home path is
-   not implemented yet, so a core-managed node stays blocked in `Draining`
-   until VMs are stopped/removed or the node returns to service; see
+2. **Core-managed mode:** the agent is observe-only and issues **no**
+   migration requests. An explicit operator `DrainNode` drives a bounded
+   re-home plan. By default (`allow_workload_stop=false`), preflight-refused or
+   unsupported VMs remain running as `Blocked` entries and the drain is refused.
+   With `allow_workload_stop=true`, preflight-clean migratable VMs still follow
+   the re-home migration path while only non-evacuable/refused workloads are
+   explicitly stopped, never silently converted into migration. Post-send
+   ambiguity becomes `NeedsAttention`, and the node stays `Draining` after
+   `Completed` until an operator explicitly enters maintenance.
+   `EnterMaintenance` is refused while persisted re-home/drain status blocks
+   entry (unresolved plan, in-flight or needs-attention entries, or
+   non-terminal migrations); `force=true` requires a non-empty reason and never
+   hides, cancels, or resolves a plan. See
    [`legacy-authority-retirement.md`](specs/ops/legacy-authority-retirement.md)
-   (open parity gap).
-3. VMs are migrated to other `TenantReady` nodes (legacy mode; stop-the-world
-   until #394 is proven). Core-managed control-plane-driven re-homing is not
-   yet implemented.
-4. When all VMs are evacuated, node transitions to `Maintenance` automatically
+   (qualification/operator-enablement pending).
+3. **Legacy mode:** the agent reconcile loop migrates VMs to other
+   `TenantReady` nodes (stop-the-world until #394 is proven).
+4. When all eligible VMs are evacuated, enter maintenance explicitly
 5. Perform maintenance (kernel update, hardware swap, etc.)
 6. Restart agent: `sudo systemctl start chv-agent`
 7. Mark node ready: set desired state to `TenantReady` via API or Web UI
