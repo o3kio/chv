@@ -215,6 +215,7 @@ fn vm_tap_lands_untagged_on_the_deterministic_bridge_and_never_moves() {
         "02:00:00:00:00:2a",
         "10.99.0.10",
         "",
+        true,
     ))
     .expect("attach nic")
     .tap_handle;
@@ -246,6 +247,7 @@ fn vm_tap_lands_untagged_on_the_deterministic_bridge_and_never_moves() {
         "02:00:00:00:00:2a",
         "10.99.0.10",
         "",
+        true,
     ))
     .expect_err("a tap must never move to a second bridge");
     assert!(

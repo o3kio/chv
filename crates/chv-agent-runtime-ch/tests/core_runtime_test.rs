@@ -24,8 +24,10 @@ use cellhv_core_types::{
     OperationStatus, OperationSubject, RequestedPowerState, ResourceVersion, StorageAttachmentRef,
     VmDefinition, VmId, VolumeId,
 };
+use chv_agent_runtime_ch::adapter::ComputeUpdateOutcome;
 use chv_agent_runtime_ch::core_runtime::CloudHypervisorCoreRuntime;
 use chv_agent_runtime_ch::mock::{MockCloudHypervisorAdapter, MockHostResourceController};
+use chv_agent_runtime_ch::process::ProcessCloudHypervisorAdapter;
 use chv_agent_runtime_ch::CloudHypervisorAdapter;
 use chv_errors::ChvError;
 use chv_hypervisor_api::resources::{
@@ -420,7 +422,7 @@ async fn create_vm_performs_full_side_effects() {
         "volume open/attach ordering: {log:?}"
     );
     assert!(
-        is_subsequence(&log, &["ensure:net-0", "attach_nic:vm-a-net-0"]),
+        is_subsequence(&log, &["ensure:net-0", "attach_nic:vm-a-net0::net-0"]),
         "network ensure/attach ordering: {log:?}"
     );
 
@@ -442,7 +444,7 @@ async fn create_vm_performs_full_side_effects() {
     assert_eq!(config.disks[1].path, PathBuf::from("/dev/mock/vol-1"));
     assert_eq!(config.disks[1].id.as_deref(), Some("vol-1"));
     assert_eq!(config.nics.len(), 1, "one nic");
-    assert_eq!(config.nics[0].tap_name, "tap-vm-a-net-0");
+    assert_eq!(config.nics[0].tap_name, "tap-vm-a-net0::net-0");
     assert_eq!(config.nics[0].mac_address, "02:00:00:00:00:00");
     assert_eq!(config.nics[0].cidr, "10.0.0.0/24");
     // Without control-plane addressing the NIC stays unassigned and the
@@ -467,6 +469,121 @@ async fn create_vm_performs_full_side_effects() {
         0o775,
         "vm dir must be 0o775"
     );
+}
+
+/// #1252a: a normal CreateVm must persist the encoded NIC id into both
+/// `vm-config.json` and the durable `network-attachments.json` sidecar so a
+/// later stopped compute update crossing 1<->2 vCPUs (plain <-> multi_queue
+/// TAP) reconciles TAPs and queues through the production persistence path
+/// without hand-seeded fixtures.
+#[tokio::test]
+async fn create_vm_then_stopped_compute_update_crossing_vcpus_uses_persisted_nic_identity() {
+    let h = harness(None);
+    let vm_id = "vm-create-mq-update";
+    let mut def = definition(vm_id, 0, 1);
+    def.compute = ComputeSpec::new(1, 1024).expect("1 vCPU compute");
+    def.networks[0].addressing = Some(cellhv_core_types::NicAddressing {
+        ip_address: "10.200.0.50".to_string(),
+        cidr: "10.200.0.0/24".to_string(),
+        gateway: "10.200.0.1".to_string(),
+    });
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-mq-update",
+            envelope(MutationCommand::CreateVm { definition: def }),
+        ))
+        .await;
+    assert!(result.is_ok(), "create must succeed: {result:?}");
+
+    let expected_port_id = format!("{vm_id}-net0::net-0");
+    let vm_dir = vm_dir_path(&h, vm_id);
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(vm_dir.join("vm-config.json")).unwrap())
+            .unwrap();
+    assert_eq!(config["cpus"]["boot_vcpus"], 1);
+    assert_eq!(config["net"][0]["id"], expected_port_id);
+    assert_eq!(config["net"][0]["mac"], "02:00:00:00:00:00");
+    assert!(config["net"][0].get("num_queues").is_none());
+    let metadata_path = vm_dir.join("network-attachments.json");
+    let metadata_before = std::fs::read(&metadata_path).expect("create persisted sidecar");
+    let metadata: serde_json::Value = serde_json::from_slice(&metadata_before).unwrap();
+    assert_eq!(metadata["attachments"][0]["port_id"], expected_port_id);
+    assert_eq!(
+        metadata["attachments"][0]["attachment_id"],
+        format!("{vm_id}-net0")
+    );
+    assert_eq!(metadata["attachments"][0]["network_id"], "net-0");
+    assert_eq!(
+        metadata["attachments"][0]["mac_address"],
+        "02:00:00:00:00:00"
+    );
+    assert_eq!(metadata["attachments"][0]["ip_address"], "10.200.0.50");
+
+    // 1 -> 2 vCPUs: plain TAP -> multi_queue TAP, net queues 2 -> 4.
+    let resources_up = Arc::new(MockHostResourceController::new());
+    let adapter_up = ProcessCloudHypervisorAdapter::new(h.runtime_dir.join("chv"));
+    adapter_up.set_host_resources(resources_up.clone());
+    adapter_up.adopt_running_vms(&h.runtime_dir).await.unwrap();
+    let outcome = adapter_up
+        .update_vm_compute(vm_id, 2, 1024, None, Some("op-mq-up"))
+        .await
+        .expect("stopped 1->2 compute update must converge");
+    assert_eq!(outcome, ComputeUpdateOutcome::PersistedForNextBoot);
+    assert_eq!(
+        resources_up.calls.lock().unwrap().clone(),
+        vec![
+            format!("detach_nic:{expected_port_id}"),
+            format!("attach_nic:{expected_port_id}"),
+        ],
+        "1->2 vCPU update must recreate the TAP with multi_queue through the persisted id"
+    );
+    assert_eq!(
+        *resources_up.nic_attach_multi_queue.lock().unwrap(),
+        vec![true]
+    );
+    let config_up: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(vm_dir.join("vm-config.json")).unwrap())
+            .unwrap();
+    assert_eq!(config_up["cpus"]["boot_vcpus"], 2);
+    assert_eq!(config_up["net"][0]["id"], expected_port_id);
+    assert_eq!(config_up["net"][0]["num_queues"], 4);
+    assert_eq!(std::fs::read(&metadata_path).unwrap(), metadata_before);
+
+    // 2 -> 1 vCPUs: multi_queue TAP -> plain TAP, default net queues omitted.
+    let resources_down = Arc::new(MockHostResourceController::new());
+    let adapter_down = ProcessCloudHypervisorAdapter::new(h.runtime_dir.join("chv"));
+    adapter_down.set_host_resources(resources_down.clone());
+    adapter_down
+        .adopt_running_vms(&h.runtime_dir)
+        .await
+        .unwrap();
+    let outcome = adapter_down
+        .update_vm_compute(vm_id, 1, 1024, None, Some("op-mq-down"))
+        .await
+        .expect("stopped 2->1 compute update must converge");
+    assert_eq!(outcome, ComputeUpdateOutcome::PersistedForNextBoot);
+    assert_eq!(
+        resources_down.calls.lock().unwrap().clone(),
+        vec![
+            format!("detach_nic:{expected_port_id}"),
+            format!("attach_nic:{expected_port_id}"),
+        ],
+        "2->1 vCPU update must restore the plain TAP through the persisted id"
+    );
+    assert_eq!(
+        *resources_down.nic_attach_multi_queue.lock().unwrap(),
+        vec![false]
+    );
+    let config_down: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(vm_dir.join("vm-config.json")).unwrap())
+            .unwrap();
+    assert_eq!(config_down["cpus"]["boot_vcpus"], 1);
+    assert_eq!(config_down["net"][0]["id"], expected_port_id);
+    assert!(config_down["net"][0].get("num_queues").is_none());
+    assert_eq!(std::fs::read(&metadata_path).unwrap(), metadata_before);
 }
 
 /// #1036: a create requesting `Running` must issue the boot before the
@@ -1471,8 +1588,8 @@ async fn create_vm_vsock_preparation_failure_unwinds_prepared_resources() {
                 "open:vol-0",
                 "attach:vol-0",
                 "ensure:net-0",
-                "attach_nic:vm-vsock-fail-net-0",
-                "detach_nic:vm-vsock-fail-net-0",
+                "attach_nic:vm-vsock-fail-net0::net-0",
+                "detach_nic:vm-vsock-fail-net0::net-0",
                 "detach:vol-0",
                 "close:vol-0",
             ]
@@ -1605,7 +1722,7 @@ async fn delete_vm_drains_side_effects() {
                 "close:vol-1",
                 "detach:vol-0",
                 "close:vol-0",
-                "detach_nic:vm-c-net-0",
+                "detach_nic:vm-c-net0::net-0",
             ]
         ),
         "delete drain ordering: {log:?}"
@@ -1709,12 +1826,12 @@ impl TestAttachmentSource {
 
 #[async_trait::async_trait]
 impl ObservedAttachmentSource for TestAttachmentSource {
-    async fn observed_attachments(&self, vm_id: &str) -> ObservedVmAttachments {
+    async fn observed_attachments(&self, vm_id: &str) -> Result<ObservedVmAttachments, ChvError> {
         self.queries
             .lock()
             .expect("queries lock")
             .push(vm_id.to_string());
-        self.attachments.clone()
+        Ok(self.attachments.clone())
     }
 }
 
@@ -2011,7 +2128,7 @@ async fn tracked_delete_never_consults_the_fallback_source() {
                 "close:vol-1",
                 "detach:vol-0",
                 "close:vol-0",
-                "detach_nic:vm-tracked-net-0",
+                "detach_nic:vm-tracked-net0::net-0",
             ]
         ),
         "tracked drain ordering must be unchanged: {log:?}"
@@ -3083,17 +3200,27 @@ async fn running_vm_network_attachment_commands_are_refused_without_side_effects
     assert!(controller.resize_calls.lock().unwrap().is_empty());
 }
 
-fn seed_network_config(h: &Harness, vm_id: &str, state: &str, net: serde_json::Value) {
+fn seed_network_config_with_cpus(
+    h: &Harness,
+    vm_id: &str,
+    state: &str,
+    net: serde_json::Value,
+    boot_vcpus: u32,
+) {
     h.adapter.seed_vm(vm_id, state);
     let dir = vm_dir_path(h, vm_id);
     std::fs::create_dir_all(&dir).expect("vm dir");
     let payload = serde_json::json!({
-        "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
+        "cpus": {"boot_vcpus": boot_vcpus, "max_vcpus": boot_vcpus},
         "memory": {"size": 1024},
         "disks": [],
         "net": net,
     });
     std::fs::write(dir.join("vm-config.json"), payload.to_string()).expect("write config");
+}
+
+fn seed_network_config(h: &Harness, vm_id: &str, state: &str, net: serde_json::Value) {
+    seed_network_config_with_cpus(h, vm_id, state, net, 1);
 }
 
 fn network_attachment(attachment_id: &str, network_ref: &str, mac: &str) -> NetworkAttachmentRef {
@@ -3142,12 +3269,114 @@ async fn stopped_vm_network_attach_writes_config_and_nwd_port() {
     assert_eq!(net[0]["id"], "nic-a::net-a");
     assert_eq!(net[0]["mac"], "02:00:00:00:00:01");
     assert_eq!(net[0]["tap"], "tap-nic-a::net-a");
+    assert!(
+        net[0].get("num_queues").is_none() && net[0].get("queue_size").is_none(),
+        "1-vCPU Core attach must omit default net queue keys: {:?}",
+        net[0]
+    );
     let log = calls(&h.controller);
     assert!(
         is_subsequence(&log, &["ensure:net-a", "attach_nic:nic-a::net-a",]),
         "topology then nwd attach: {log:?}"
     );
     assert!(log.iter().any(|call| call.starts_with("policy:net-a:")));
+    assert_eq!(
+        *h.controller.nic_attach_multi_queue.lock().unwrap(),
+        vec![false],
+        "1-vCPU Core attach must create a plain tap"
+    );
+}
+
+#[tokio::test]
+async fn stopped_vm_network_attach_persists_derived_net_queues_for_boot_vcpus() {
+    let h = harness(None);
+    let vm_id = "vm-net-attach-mq";
+    seed_network_config_with_cpus(&h, vm_id, "Stopped", serde_json::json!([]), 4);
+    let attachment = network_attachment("nic-mq", "net-mq", "02:00:00:00:00:11");
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::AttachNetwork,
+            vm_id,
+            "op-net-attach-mq",
+            envelope(MutationCommand::AttachNetwork {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+                attachment,
+                online: false,
+            }),
+        ))
+        .await;
+    assert!(result.is_ok(), "stopped attach must converge: {result:?}");
+    let config: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(vm_dir_path(&h, vm_id).join("vm-config.json")).expect("config"),
+    )
+    .expect("config json");
+    let net = config["net"].as_array().expect("net array");
+    assert_eq!(net.len(), 1);
+    assert_eq!(
+        net[0],
+        serde_json::json!({
+            "id": "nic-mq::net-mq",
+            "mac": "02:00:00:00:00:11",
+            "tap": "tap-nic-mq::net-mq",
+            "num_queues": 8,
+        }),
+        "Core stopped attach must persist the 4-vCPU derived NIC queue layout"
+    );
+    assert_eq!(
+        *h.controller.nic_attach_multi_queue.lock().unwrap(),
+        vec![true],
+        "4-vCPU Core attach must create a multi_queue tap"
+    );
+}
+
+#[tokio::test]
+async fn stopped_vm_network_attach_malformed_persisted_cpus_fails_closed_before_nwd() {
+    let h = harness(None);
+    let vm_id = "vm-net-attach-bad-cpus";
+    h.adapter.seed_vm(vm_id, "Stopped");
+    let dir = vm_dir_path(&h, vm_id);
+    std::fs::create_dir_all(&dir).expect("vm dir");
+    let payload = serde_json::json!({
+        "cpus": {"boot_vcpus": 0, "max_vcpus": 1},
+        "memory": {"size": 1024},
+        "disks": [],
+        "net": [],
+    });
+    let config_path = dir.join("vm-config.json");
+    std::fs::write(&config_path, payload.to_string()).expect("write config");
+    let before = std::fs::read_to_string(&config_path).expect("read config");
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::AttachNetwork,
+            vm_id,
+            "op-net-attach-bad-cpus",
+            envelope(MutationCommand::AttachNetwork {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+                attachment: network_attachment("nic-a", "net-a", "02:00:00:00:00:31"),
+                online: false,
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Internal)),
+        "malformed persisted boot vCPUs must fail closed, got {result:?}"
+    );
+    assert!(
+        calls(&h.controller).is_empty(),
+        "malformed persisted config must fail before topology/policy/nwd side effects: {:?}",
+        calls(&h.controller)
+    );
+    assert!(
+        h.controller.nic_attach_requests.lock().unwrap().is_empty(),
+        "malformed persisted config must not reach nwd attach"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config_path).expect("read config"),
+        before,
+        "refusal must leave persisted config untouched"
+    );
 }
 
 #[tokio::test]
@@ -3302,7 +3531,10 @@ async fn stopped_vm_network_mutations_reject_colon_ids_and_ambiguous_legacy_port
 async fn stopped_vm_network_attach_rolls_back_nwd_port_when_config_write_fails() {
     let h = harness(None);
     let vm_id = "vm-net-attach-rollback";
-    h.adapter.seed_vm(vm_id, "Stopped");
+    seed_network_config(&h, vm_id, "Stopped", serde_json::json!([]));
+    // Make the post-attach seed rebuild fail so config persistence fails
+    // after nwd has already created the tap.
+    std::fs::write(vm_dir_path(&h, vm_id).join("seed"), b"blocking-file").unwrap();
     let result = h
         .runtime
         .execute(entry(
@@ -3316,7 +3548,10 @@ async fn stopped_vm_network_attach_rolls_back_nwd_port_when_config_write_fails()
             }),
         ))
         .await;
-    assert!(result.is_err(), "missing config must fail: {result:?}");
+    assert!(
+        result.is_err(),
+        "config persistence failure must fail: {result:?}"
+    );
     let log = calls(&h.controller);
     assert!(
         is_subsequence(
@@ -3693,6 +3928,381 @@ async fn stopped_vm_network_same_port_replace_failure_compensates_previous_port(
 }
 
 #[tokio::test]
+async fn stopped_vm_network_same_port_config_rollback_recreates_old_plain_tap_for_legacy_net_entry()
+{
+    let h = harness(None);
+    let vm_id = "vm-net-same-port-legacy-queue-rollback";
+    // Legacy persisted entry without queue keys normalizes to CH's default
+    // 2 net queues (a plain TAP), even though 4 vCPUs derive a multi_queue TAP
+    // for a newly attached NIC.
+    seed_network_config_with_cpus(
+        &h,
+        vm_id,
+        "Stopped",
+        serde_json::json!([
+            {"id": "nic-a::net-a", "mac": "02:00:00:00:00:01", "tap": "tap-old"}
+        ]),
+        4,
+    );
+    seed_sidecar_metadata(
+        &h,
+        vm_id,
+        serde_json::json!([{
+            "port_id": "nic-a::net-a",
+            "attachment_id": "nic-a",
+            "network_id": "net-a",
+            "mac_address": "02:00:00:00:00:01",
+            "ip_address": "10.200.0.11",
+            "cidr": "10.200.0.0/24",
+            "gateway": "10.200.0.1",
+        }]),
+    );
+    let dir = vm_dir_path(&h, vm_id);
+    let before_config = std::fs::read_to_string(dir.join("vm-config.json")).unwrap();
+    let before_sidecar = std::fs::read_to_string(dir.join("network-attachments.json")).unwrap();
+    // The old TAP is absent, so the new 4-vCPU same-port attach creates a
+    // fresh multi_queue TAP (new_tap_created=true). Block the seed rebuild so
+    // config persistence fails after that attach.
+    std::fs::write(dir.join("seed"), b"blocking-file").unwrap();
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::ReplaceNetworkAttachment,
+            vm_id,
+            "op-net-same-port-legacy-queue-rollback",
+            envelope(MutationCommand::ReplaceNetworkAttachment {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+                attachment_id: "nic-a".to_string(),
+                attachment: network_attachment_with_addressing(
+                    "nic-a",
+                    "net-a",
+                    "02:00:00:00:00:02",
+                    "10.200.0.22",
+                    "10.200.0.0/24",
+                    "10.200.0.1",
+                ),
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Internal)),
+        "config persistence failure must preserve the original typed failure, got {result:?}"
+    );
+    let log = calls(&h.controller);
+    assert!(
+        is_subsequence(
+            &log,
+            &[
+                "attach_nic:nic-a::net-a",
+                "detach_nic:nic-a::net-a",
+                "attach_nic:nic-a::net-a",
+            ]
+        ),
+        "same-port config rollback must detach the newly created TAP before reattaching the old port: {log:?}"
+    );
+    assert_eq!(
+        *h.controller.nic_attach_multi_queue.lock().unwrap(),
+        vec![true, false],
+        "new 4-vCPU attach must request multi_queue, then restore the old legacy entry as a plain TAP"
+    );
+    let requests = h.controller.nic_attach_requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[0].3, "02:00:00:00:00:02");
+    assert_eq!(
+        requests[1],
+        (
+            "nic-a::net-a".to_string(),
+            vm_id.to_string(),
+            "net-a".to_string(),
+            "02:00:00:00:00:01".to_string(),
+            "10.200.0.11".to_string(),
+            "02:00:00:00:00:02".to_string(),
+        ),
+        "rollback must reattach the durable old MAC/IP and release the attempted new MAC"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("vm-config.json")).unwrap(),
+        before_config,
+        "failed replace rollback must preserve vm-config"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("network-attachments.json")).unwrap(),
+        before_sidecar,
+        "failed replace rollback must preserve sidecar metadata"
+    );
+}
+
+#[tokio::test]
+async fn stopped_vm_network_same_port_replace_queue_change_recreates_preexisting_tap() {
+    let h = harness(None);
+    let vm_id = "vm-net-same-port-legacy-queue-success";
+    // Legacy persisted entry without queue keys normalizes to CH's default
+    // 2 net queues (plain TAP), while 4 vCPUs derive a multi_queue TAP.
+    seed_network_config_with_cpus(
+        &h,
+        vm_id,
+        "Stopped",
+        serde_json::json!([
+            {"id": "nic-a::net-a", "mac": "02:00:00:00:00:01", "tap": "tap-old"}
+        ]),
+        4,
+    );
+    seed_sidecar_metadata(
+        &h,
+        vm_id,
+        serde_json::json!([{
+            "port_id": "nic-a::net-a",
+            "attachment_id": "nic-a",
+            "network_id": "net-a",
+            "mac_address": "02:00:00:00:00:01",
+            "ip_address": "10.200.0.11",
+            "cidr": "10.200.0.0/24",
+            "gateway": "10.200.0.1",
+        }]),
+    );
+    // The same-port TAP already exists (nwd would reuse it as-is without the
+    // pre-detach, leaving a plain TAP behind a multi_queue persisted config).
+    h.controller.mark_existing_tap_nic("nic-a::net-a");
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::ReplaceNetworkAttachment,
+            vm_id,
+            "op-net-same-port-legacy-queue-success",
+            envelope(MutationCommand::ReplaceNetworkAttachment {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+                attachment_id: "nic-a".to_string(),
+                attachment: network_attachment_with_addressing(
+                    "nic-a",
+                    "net-a",
+                    "02:00:00:00:00:02",
+                    "10.200.0.22",
+                    "10.200.0.0/24",
+                    "10.200.0.1",
+                ),
+            }),
+        ))
+        .await;
+    assert!(
+        result.is_ok(),
+        "same-port replace with a queue layout change must converge: {result:?}"
+    );
+    let log = calls(&h.controller);
+    assert!(
+        is_subsequence(
+            &log,
+            &["detach_nic:nic-a::net-a", "attach_nic:nic-a::net-a"]
+        ),
+        "same-port replace with a queue layout change must detach the old TAP before recreating it: {log:?}"
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|call| call.starts_with("detach_nic:"))
+            .count(),
+        1,
+        "successful replace should pre-detach the old TAP exactly once: {log:?}"
+    );
+    assert_eq!(
+        *h.controller.nic_attach_multi_queue.lock().unwrap(),
+        vec![true],
+        "pre-detached replacement TAP must be created with multi_queue requested"
+    );
+    let requests = h.controller.nic_attach_requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].3, "02:00:00:00:00:02");
+    assert_eq!(
+        requests[0].5, "02:00:00:00:00:01",
+        "same-port replace must release the previous MAC's DHCP reservation"
+    );
+    assert!(
+        h.controller.existing_tap_nic_ids.lock().unwrap().is_empty(),
+        "detach must clear the pre-existing TAP marker so the replacement is not reused"
+    );
+    let config: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(vm_dir_path(&h, vm_id).join("vm-config.json")).expect("config"),
+    )
+    .expect("config json");
+    assert_eq!(config["net"][0]["id"], "nic-a::net-a");
+    assert_eq!(config["net"][0]["mac"], "02:00:00:00:00:02");
+    assert_eq!(
+        config["net"][0]["num_queues"], 8,
+        "persisted config must carry the 4-vCPU multi-queue layout"
+    );
+}
+
+#[tokio::test]
+async fn stopped_vm_network_same_port_pre_detach_failure_restores_old_plain_tap() {
+    let h = harness(Some("detach_nic:1"));
+    let vm_id = "vm-net-same-port-queue-pre-detach-failure";
+    seed_network_config_with_cpus(
+        &h,
+        vm_id,
+        "Stopped",
+        serde_json::json!([
+            {"id": "nic-a::net-a", "mac": "02:00:00:00:00:01", "tap": "tap-old"}
+        ]),
+        4,
+    );
+    seed_sidecar_metadata(
+        &h,
+        vm_id,
+        serde_json::json!([{
+            "port_id": "nic-a::net-a",
+            "attachment_id": "nic-a",
+            "network_id": "net-a",
+            "mac_address": "02:00:00:00:00:01",
+            "ip_address": "10.200.0.11",
+            "cidr": "10.200.0.0/24",
+            "gateway": "10.200.0.1",
+        }]),
+    );
+    let dir = vm_dir_path(&h, vm_id);
+    let before_config = std::fs::read_to_string(dir.join("vm-config.json")).unwrap();
+    let before_sidecar = std::fs::read_to_string(dir.join("network-attachments.json")).unwrap();
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::ReplaceNetworkAttachment,
+            vm_id,
+            "op-net-same-port-queue-pre-detach-failure",
+            envelope(MutationCommand::ReplaceNetworkAttachment {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+                attachment_id: "nic-a".to_string(),
+                attachment: network_attachment_with_addressing(
+                    "nic-a",
+                    "net-a",
+                    "02:00:00:00:00:02",
+                    "10.200.0.22",
+                    "10.200.0.0/24",
+                    "10.200.0.1",
+                ),
+            }),
+        ))
+        .await;
+    assert!(
+        result.is_err(),
+        "injected pre-detach failure must surface an error: {result:?}"
+    );
+    let log = calls(&h.controller);
+    assert!(
+        log.iter().any(|call| call == "attach_nic:nic-a::net-a"),
+        "pre-detach failure must restore the previous port: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|call| call.starts_with("replace_nic_dhcp:")),
+        "no new attach was attempted, so rollback must not rewrite DHCP reservations: {log:?}"
+    );
+    assert_eq!(
+        *h.controller.nic_attach_multi_queue.lock().unwrap(),
+        vec![false],
+        "restored old port must keep the legacy entry's plain TAP"
+    );
+    let requests = h.controller.nic_attach_requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(
+        requests[0],
+        (
+            "nic-a::net-a".to_string(),
+            vm_id.to_string(),
+            "net-a".to_string(),
+            "02:00:00:00:00:01".to_string(),
+            "10.200.0.11".to_string(),
+            String::new(),
+        ),
+        "restore must reattach the durable old MAC/IP without claiming a new MAC replacement"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("vm-config.json")).unwrap(),
+        before_config,
+        "failed replace must preserve vm-config"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("network-attachments.json")).unwrap(),
+        before_sidecar,
+        "failed replace must preserve sidecar metadata"
+    );
+}
+
+#[tokio::test]
+async fn stopped_vm_network_same_port_attach_failure_with_queue_change_recreates_old_plain_tap() {
+    let h = harness(Some("attach_nic:1"));
+    let vm_id = "vm-net-same-port-queue-attach-failure";
+    seed_network_config_with_cpus(
+        &h,
+        vm_id,
+        "Stopped",
+        serde_json::json!([
+            {"id": "nic-a::net-a", "mac": "02:00:00:00:00:01", "tap": "tap-old"}
+        ]),
+        4,
+    );
+    seed_sidecar_metadata(
+        &h,
+        vm_id,
+        serde_json::json!([{
+            "port_id": "nic-a::net-a",
+            "attachment_id": "nic-a",
+            "network_id": "net-a",
+            "mac_address": "02:00:00:00:00:01",
+            "ip_address": "10.200.0.11",
+            "cidr": "10.200.0.0/24",
+            "gateway": "10.200.0.1",
+        }]),
+    );
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::ReplaceNetworkAttachment,
+            vm_id,
+            "op-net-same-port-queue-attach-failure",
+            envelope(MutationCommand::ReplaceNetworkAttachment {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+                attachment_id: "nic-a".to_string(),
+                attachment: network_attachment_with_addressing(
+                    "nic-a",
+                    "net-a",
+                    "02:00:00:00:00:02",
+                    "10.200.0.22",
+                    "10.200.0.0/24",
+                    "10.200.0.1",
+                ),
+            }),
+        ))
+        .await;
+    assert!(
+        result.is_err(),
+        "injected same-port attach failure must surface an error: {result:?}"
+    );
+    let log = calls(&h.controller);
+    assert!(
+        is_subsequence(
+            &log,
+            &["detach_nic:nic-a::net-a", "attach_nic:nic-a::net-a"]
+        ),
+        "same-port attach failure with a queue-flag change must detach before restoring the old port: {log:?}"
+    );
+    assert_eq!(
+        *h.controller.nic_attach_multi_queue.lock().unwrap(),
+        vec![false],
+        "rollback must recreate the legacy entry's plain TAP after a multi_queue attach attempt fails"
+    );
+    let requests = h.controller.nic_attach_requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(
+        requests[0],
+        (
+            "nic-a::net-a".to_string(),
+            vm_id.to_string(),
+            "net-a".to_string(),
+            "02:00:00:00:00:01".to_string(),
+            "10.200.0.11".to_string(),
+            "02:00:00:00:00:02".to_string(),
+        ),
+        "compensation must reattach the durable old MAC/IP and release the attempted new MAC"
+    );
+}
+
+#[tokio::test]
 async fn stopped_vm_network_replace_rolls_back_new_port_when_old_detach_fails() {
     let h = harness(Some("detach_nic:1"));
     let vm_id = "vm-net-replace-rollback";
@@ -4064,6 +4674,242 @@ async fn legacy_id_less_network_detach_fails_closed_without_metadata() {
             .exists(),
         "failing closed must not create metadata"
     );
+}
+
+struct NetworkAuthority {
+    _dir: TempDir,
+    authority: AuthorityHandle,
+    join: Option<AuthorityActorJoin>,
+}
+
+impl NetworkAuthority {
+    async fn with_attachment(vm_id: &str, attachment: NetworkAttachmentRef) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core_dir = dir.path().join("core");
+        std::fs::create_dir_all(&core_dir).expect("core dir");
+        std::fs::set_permissions(&core_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("core dir mode");
+        let host = HostIdentity {
+            id: HostId::new("node-1").unwrap(),
+            resource_version: ResourceVersion::ONE,
+        };
+        let mut service =
+            OperationService::create_new(&core_dir.join("core.db"), &host).expect("core service");
+        let mut definition = definition(vm_id, 0, 0);
+        definition.networks = vec![attachment];
+        service
+            .submit(online_seed_submission(
+                MutationCommand::CreateVm { definition },
+                &format!("seed-create-{vm_id}"),
+                &format!("seed-create-key-{vm_id}"),
+                Some(ResourceVersion::ONE),
+            ))
+            .expect("create authority VM");
+        let (authority, join) = AuthorityActor::spawn(service, 16).expect("authority actor");
+        Self {
+            _dir: dir,
+            authority,
+            join: Some(join),
+        }
+    }
+
+    async fn finish(mut self) {
+        let _ = self.authority.shutdown().await;
+        if let Some(join) = self.join.take() {
+            join.join().await.unwrap();
+        }
+    }
+}
+
+/// #1252a Low: the migration-authority metadata fallback must derive the
+/// attachment identity version from durable artifacts (encoded for new VMs,
+/// bare legacy for id-less pre-#1252a payloads) and fail closed on ambiguity.
+#[tokio::test]
+async fn network_metadata_authority_fallback_uses_persisted_identity_version() {
+    // New encoded attachment: explicit encoded `net[].id` resolves to the
+    // encoded nwd port id and detach converges on that port.
+    let h = harness(None);
+    let vm_id = "vm-auth-encoded";
+    let fixture = NetworkAuthority::with_attachment(
+        vm_id,
+        network_attachment_with_addressing(
+            "nic-auth",
+            "net-auth",
+            "02:00:00:00:00:a1",
+            "10.201.0.11",
+            "10.201.0.0/24",
+            "10.201.0.1",
+        ),
+    )
+    .await;
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    seed_network_config(
+        &h,
+        vm_id,
+        "Stopped",
+        serde_json::json!([
+            {"id": "nic-auth::net-auth", "mac": "02:00:00:00:00:a1", "tap": "tap-auth"}
+        ]),
+    );
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::DetachNetwork,
+            vm_id,
+            "op-auth-encoded",
+            envelope(MutationCommand::DetachNetwork {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+                attachment_id: "nic-auth".to_string(),
+            }),
+        ))
+        .await;
+    assert!(
+        result.is_ok(),
+        "encoded attachment detach must resolve its encoded authority identity: {result:?}"
+    );
+    assert!(
+        calls(&h.controller)
+            .iter()
+            .any(|call| call == "detach_nic:nic-auth::net-auth"),
+        "encoded persisted identity must reach nwd: {:?}",
+        calls(&h.controller)
+    );
+    fixture.finish().await;
+
+    // Legacy id-less attachment: authority fallback resolves the legacy bare
+    // `{vm_id}-{network_id}` nwd id from the unique persisted MAC.
+    let h = harness(None);
+    let vm_id = "vm-auth-legacy";
+    let fixture = NetworkAuthority::with_attachment(
+        vm_id,
+        network_attachment_with_addressing(
+            "nic-auth",
+            "net-auth",
+            "02:00:00:00:00:a2",
+            "10.201.0.12",
+            "10.201.0.0/24",
+            "10.201.0.1",
+        ),
+    )
+    .await;
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    seed_network_config(
+        &h,
+        vm_id,
+        "Stopped",
+        serde_json::json!([
+            {"mac": "02:00:00:00:00:a2", "tap": "tap-auth-legacy"}
+        ]),
+    );
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::DetachNetwork,
+            vm_id,
+            "op-auth-legacy",
+            envelope(MutationCommand::DetachNetwork {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+                attachment_id: "nic-auth".to_string(),
+            }),
+        ))
+        .await;
+    assert!(
+        result.is_ok(),
+        "legacy id-less attachment detach must resolve its legacy authority identity: {result:?}"
+    );
+    assert!(
+        calls(&h.controller)
+            .iter()
+            .any(|call| call == "detach_nic:vm-auth-legacy-net-auth"),
+        "legacy id-less attachment must detach the bare legacy nwd id: {:?}",
+        calls(&h.controller)
+    );
+    fixture.finish().await;
+
+    // Ambiguous identity: two legacy id-less entries claim the attachment MAC,
+    // so the authority fallback must fail closed instead of guessing.
+    let h = harness(None);
+    let vm_id = "vm-auth-ambiguous";
+    let fixture = NetworkAuthority::with_attachment(
+        vm_id,
+        network_attachment_with_addressing(
+            "nic-auth",
+            "net-auth",
+            "02:00:00:00:00:a3",
+            "10.201.0.13",
+            "10.201.0.0/24",
+            "10.201.0.1",
+        ),
+    )
+    .await;
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    seed_network_config(
+        &h,
+        vm_id,
+        "Stopped",
+        serde_json::json!([
+            {"mac": "02:00:00:00:00:a3", "tap": "tap-auth-a"},
+            {"mac": "02:00:00:00:00:a3", "tap": "tap-auth-b"}
+        ]),
+    );
+    let before = std::fs::read_to_string(vm_dir_path(&h, vm_id).join("vm-config.json")).unwrap();
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::DetachNetwork,
+            vm_id,
+            "op-auth-ambiguous",
+            envelope(MutationCommand::DetachNetwork {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+                attachment_id: "nic-auth".to_string(),
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Conflict)),
+        "ambiguous persisted identity must fail closed typed Conflict, got {result:?}"
+    );
+    assert!(
+        calls(&h.controller).is_empty(),
+        "ambiguous identity must not touch nwd: {:?}",
+        calls(&h.controller)
+    );
+    assert_eq!(
+        std::fs::read_to_string(vm_dir_path(&h, vm_id).join("vm-config.json")).unwrap(),
+        before
+    );
+
+    // Missing identity evidence (empty persisted net[]) is equally ambiguous:
+    // the authority fallback must not guess either identity version.
+    seed_network_config(&h, vm_id, "Stopped", serde_json::json!([]));
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::DetachNetwork,
+            vm_id,
+            "op-auth-missing-evidence",
+            envelope(MutationCommand::DetachNetwork {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+                attachment_id: "nic-auth".to_string(),
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Conflict)),
+        "missing durable identity evidence must fail closed typed Conflict, got {result:?}"
+    );
+    assert!(
+        calls(&h.controller).is_empty(),
+        "missing evidence must not touch nwd: {:?}",
+        calls(&h.controller)
+    );
+    fixture.finish().await;
 }
 
 #[tokio::test]
@@ -7284,7 +8130,7 @@ async fn delete_drains_side_effects_when_adapter_delete_fails() {
                 "close:vol-1",
                 "detach:vol-0",
                 "close:vol-0",
-                "detach_nic:vm-drainfail-net-0",
+                "detach_nic:vm-drainfail-net0::net-0",
             ]
         ),
         "failed delete must still drain side effects: {log:?}"
@@ -8031,7 +8877,12 @@ async fn stopped_vm_attach_persists_the_disk_for_the_next_boot() {
     std::fs::create_dir_all(&vm_dir).expect("vm dir");
     std::fs::write(
         vm_config_file(&vm_dir),
-        serde_json::json!({"cpus": 2, "memory_bytes": 1024, "disks": []}).to_string(),
+        serde_json::json!({
+            "cpus": {"boot_vcpus": 2, "max_vcpus": 2},
+            "memory": {"size": 1024},
+            "disks": []
+        })
+        .to_string(),
     )
     .expect("persisted payload");
 
@@ -8105,6 +8956,11 @@ async fn stopped_vm_attach_persists_the_disk_for_the_next_boot() {
     assert_eq!(
         disks[0].get("path").and_then(|v| v.as_str()),
         Some("/dev/mock/vol-stopped")
+    );
+    assert_eq!(
+        disks[0].get("num_queues").and_then(|v| v.as_u64()),
+        Some(2),
+        "the derived multiqueue layout must survive into the next boot"
     );
     assert_eq!(
         disks[0].get("direct").and_then(|v| v.as_bool()),
@@ -13350,6 +14206,90 @@ async fn detach_preflight_refuses_malformed_persisted_and_legacy_metadata_withou
 }
 
 #[tokio::test]
+async fn detach_and_replace_preflight_refuse_malformed_persisted_net_queue_without_side_effects() {
+    for mode in ["detach", "replace"] {
+        let h = harness(None);
+        let vm_id = format!("vm-net-{mode}-malformed-queue");
+        seed_network_config_with_cpus(
+            &h,
+            &vm_id,
+            "Stopped",
+            serde_json::json!([
+                {
+                    "id": "nic-a::net-a",
+                    "mac": "02:00:00:00:00:51",
+                    "tap": "tap-nic-a::net-a",
+                    "num_queues": 3
+                }
+            ]),
+            4,
+        );
+        seed_sidecar_metadata(
+            &h,
+            &vm_id,
+            serde_json::json!([{
+                "port_id": "nic-a::net-a",
+                "attachment_id": "nic-a",
+                "network_id": "net-a",
+                "mac_address": "02:00:00:00:00:51",
+                "ip_address": "10.200.0.51",
+                "cidr": "10.200.0.0/24",
+                "gateway": "10.200.0.1",
+            }]),
+        );
+        let vm_dir = vm_dir_path(&h, &vm_id);
+        let config_before = std::fs::read_to_string(vm_dir.join("vm-config.json")).unwrap();
+        let metadata_path = vm_dir.join("network-attachments.json");
+        let metadata_before = std::fs::read_to_string(&metadata_path).unwrap();
+        let operation = match mode {
+            "detach" => entry(
+                OperationKind::DetachNetwork,
+                &vm_id,
+                &format!("op-net-{mode}-malformed-queue"),
+                envelope(MutationCommand::DetachNetwork {
+                    vm_id: VmId::new(&vm_id).expect("vm id"),
+                    attachment_id: "nic-a".to_string(),
+                }),
+            ),
+            _ => entry(
+                OperationKind::ReplaceNetworkAttachment,
+                &vm_id,
+                &format!("op-net-{mode}-malformed-queue"),
+                envelope(MutationCommand::ReplaceNetworkAttachment {
+                    vm_id: VmId::new(&vm_id).expect("vm id"),
+                    attachment_id: "nic-a".to_string(),
+                    attachment: network_attachment("nic-a", "net-a", "02:00:00:00:00:52"),
+                }),
+            ),
+        };
+        let result = h.runtime.execute(operation).await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::Internal)),
+            "{mode}: malformed persisted net queue fields must fail closed in preflight, got {result:?}"
+        );
+        assert!(
+            calls(&h.controller).is_empty(),
+            "{mode}: preflight refusal must not touch topology/policy/nwd: {:?}",
+            calls(&h.controller)
+        );
+        assert!(
+            h.controller.nic_attach_requests.lock().unwrap().is_empty(),
+            "{mode}: preflight refusal must not issue an nwd attach request"
+        );
+        assert_eq!(
+            std::fs::read_to_string(vm_dir.join("vm-config.json")).unwrap(),
+            config_before,
+            "{mode}: preflight refusal must leave persisted config untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&metadata_path).unwrap(),
+            metadata_before,
+            "{mode}: preflight refusal must leave sidecar metadata untouched"
+        );
+    }
+}
+
+#[tokio::test]
 async fn stopped_vm_network_attach_reused_tap_is_preserved_when_config_persistence_fails() {
     let h = harness(None);
     let vm_id = "vm-net-reused-tap-rollback";
@@ -13575,7 +14515,10 @@ async fn stopped_vm_network_replace_config_failure_attempts_new_port_detach_afte
 async fn stopped_vm_network_attach_rollback_failure_reports_combined_error() {
     let h = harness(Some("detach_nic:1"));
     let vm_id = "vm-net-attach-rollback-fails";
-    h.adapter.seed_vm(vm_id, "Stopped");
+    seed_network_config(&h, vm_id, "Stopped", serde_json::json!([]));
+    // Make the post-attach seed rebuild fail so config persistence fails
+    // after nwd attach and triggers the failing rollback detach.
+    std::fs::write(vm_dir_path(&h, vm_id).join("seed"), b"blocking-file").unwrap();
     let result = h
         .runtime
         .execute(entry(
@@ -14860,6 +15803,56 @@ async fn online_network_attach_uses_live_path_and_replay_never_duplicates_nic() 
         )
         .await
         .expect("finish online NIC attach");
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn online_vm_network_attach_persists_derived_net_queues_for_boot_vcpus() {
+    let fixture = OnlineAuthority::running().await;
+    let h = harness(None);
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    seed_network_config_with_cpus(&h, ONLINE_NIC_VM, "Running", serde_json::json!([]), 4);
+    let attachment = online_network_attachment("nic-online-mq", "net-mq", "02:00:00:00:00:22");
+    let (_, _, entry) = submit_and_claim_online_attach(
+        &fixture.authority,
+        online_network_attach_command(attachment),
+        "op-online-net-attach-mq",
+        "online-net-attach-mq-key",
+        "attempt-online-net-attach-mq",
+    )
+    .await;
+    let result = h
+        .runtime
+        .execute(entry)
+        .await
+        .expect("online NIC attach succeeds")
+        .expect("online NIC attach returns metadata");
+    assert_eq!(result["observed_device_present"], serde_json::json!(true));
+
+    let config: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(vm_dir_path(&h, ONLINE_NIC_VM).join("vm-config.json"))
+            .expect("config"),
+    )
+    .expect("config json");
+    let net = config["net"].as_array().expect("net array");
+    assert_eq!(net.len(), 1);
+    assert_eq!(
+        net[0],
+        serde_json::json!({
+            "id": "nic-online-mq::net-mq",
+            "mac": "02:00:00:00:00:22",
+            "tap": "tap-nic-online-mq::net-mq",
+            "num_queues": 8,
+        }),
+        "Core online attach must persist the 4-vCPU derived NIC queue layout"
+    );
+    assert_eq!(
+        *h.controller.nic_attach_multi_queue.lock().unwrap(),
+        vec![true],
+        "4-vCPU online attach must create a multi_queue tap"
+    );
     fixture.finish().await;
 }
 

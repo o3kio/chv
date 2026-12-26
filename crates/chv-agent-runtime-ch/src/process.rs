@@ -18,7 +18,7 @@ use crate::restore_marker::{self, MarkerReadError, RestoreMarker, RestorePhase};
 use chv_hypervisor_api::boot_image::validate_firmware_boot_target;
 use chv_hypervisor_api::resources::{
     rotate_console_log, vm_api_socket, vm_config_file, vm_console_log, vm_pid_file, vm_runtime_dir,
-    DEFAULT_NIC_CIDR,
+    HostResourceController, DEFAULT_NIC_CIDR,
 };
 
 // Poisoned std locks in this module (`boot_watchdog`, `lifecycle_locks`,
@@ -84,6 +84,22 @@ use crate::ch_api::{parse_http_status, CloudHypervisorApiClient};
 const CONSOLE_SCROLLBACK_BYTES: usize = 256 * 1024;
 static NETWORK_SEED_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static GENISOIMAGE_BIN_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+// The live NIC attach wrapper already holds the per-VM lifecycle lock while
+// invoking the Core mutation callback, which calls `add_net` on the same task.
+// Mark that task-local ownership so `add_net` does not self-deadlock while
+// still acquiring the lock for any direct caller outside that wrapper.
+tokio::task_local! {
+    pub(crate) static LIVE_NETWORK_ATTACH_LIFECYCLE_VM: String;
+}
+
+/// Whether this task already holds the per-VM lifecycle lock for `vm_id`
+/// through an outer adapter wrapper that marked task-local ownership.
+pub(crate) fn task_holds_vm_lifecycle_lock(vm_id: &str) -> bool {
+    LIVE_NETWORK_ATTACH_LIFECYCLE_VM
+        .try_with(|held| held.as_str() == vm_id)
+        .unwrap_or(false)
+}
 
 /// Test-only override for the `genisoimage` binary used to build cloud-init
 /// seed ISOs. Integration tests point this at a deterministic stand-in so the
@@ -2077,6 +2093,531 @@ fn bounded_ch_api_response_body(body: &str) -> String {
     rendered
 }
 
+#[derive(Debug, Clone)]
+struct PersistedNetTapReconcileNic {
+    port_id: String,
+    network_id: String,
+    mac_address: String,
+    ip_address: String,
+    /// Effective TAP `IFF_MULTI_QUEUE` requirement of this NIC's persisted
+    /// pre-update queue layout, normalized against [`NET_DEFAULT_QUEUES`].
+    old_multi_queue: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ComputeUpdateTarget {
+    cpus: u32,
+    memory_bytes: u64,
+}
+
+struct ComputeUpdateReconcile<'a> {
+    vm_id: &'a str,
+    vm_dir: &'a Path,
+    target: ComputeUpdateTarget,
+    platform: Option<&'a chv_common::platform::PlatformIdentity>,
+    operation_id: Option<&'a str>,
+}
+
+struct PreparedNetTapReconciliation {
+    resources: Arc<dyn HostResourceController>,
+    target_multi_queue: bool,
+    /// Only NICs whose effective old TAP flag differs from the target derived
+    /// flag are touched; unchanged-flag NICs stay on their existing TAPs.
+    plan: Vec<PersistedNetTapReconcileNic>,
+}
+
+#[derive(Clone)]
+struct NetTapRestoreEntry {
+    nic: PersistedNetTapReconcileNic,
+    /// True once a target attach may have created/reused a TAP for this NIC,
+    /// so restoring the old flag must delete that TAP first.
+    detach_before_restore: bool,
+    /// A failed target attach may leave a target-flag TAP whose detach can
+    /// itself fail; in that specific restore path record the detach failure
+    /// and still attempt the old-flag TAP restore.
+    attach_after_detach_failure: bool,
+}
+
+/// Restore one NIC to its own persisted pre-update TAP flag. Each NIC carries
+/// its effective old flag, so mixed legacy/explicit entries roll back to their
+/// individual layouts rather than a global derived flag.
+async fn restore_net_tap_entry(
+    resources: &Arc<dyn HostResourceController>,
+    vm_id: &str,
+    operation_id: Option<&str>,
+    entry: &NetTapRestoreEntry,
+) -> Vec<String> {
+    let nic = &entry.nic;
+    let mut failures = Vec::new();
+    if entry.detach_before_restore {
+        // A target-flag TAP may exist (created target attach or a failed
+        // attach whose compensation failed). Delete it first; nwd reuses an
+        // existing same-port TAP as-is, so an old-flag attach without a
+        // successful detach would leave the wrong TAP flag in place.
+        if let Err(error) = resources
+            .detach_vm_nic(
+                &nic.port_id,
+                vm_id,
+                &nic.network_id,
+                &nic.mac_address,
+                operation_id,
+            )
+            .await
+        {
+            let failure = format!("nic {} target TAP detach failed: {error}", nic.port_id);
+            if entry.attach_after_detach_failure {
+                warn!(
+                    vm_id = %vm_id,
+                    port_id = %nic.port_id,
+                    op = operation_id.unwrap_or("-"),
+                    %error,
+                    "network TAP multi_queue rollback: target TAP detach failed after failed target attach; continuing best-effort with old-flag TAP restore"
+                );
+            } else {
+                warn!(
+                    vm_id = %vm_id,
+                    port_id = %nic.port_id,
+                    op = operation_id.unwrap_or("-"),
+                    %error,
+                    "network TAP multi_queue rollback: target TAP detach failed; leaving TAP in place instead of reusing it with the old flag"
+                );
+            }
+            failures.push(failure);
+            if !entry.attach_after_detach_failure {
+                return failures;
+            }
+        }
+    }
+    if let Err(error) = resources
+        .attach_vm_nic(
+            &nic.port_id,
+            vm_id,
+            &nic.network_id,
+            &nic.mac_address,
+            &nic.ip_address,
+            nic.old_multi_queue,
+            operation_id,
+        )
+        .await
+    {
+        let failure = format!("nic {} old-flag TAP reattach failed: {error}", nic.port_id);
+        warn!(
+            vm_id = %vm_id,
+            port_id = %nic.port_id,
+            op = operation_id.unwrap_or("-"),
+            %error,
+            "network TAP multi_queue rollback: old-flag TAP reattach failed"
+        );
+        failures.push(failure);
+    }
+    failures
+}
+
+/// Cancellation guard for the stopped-VM compute-update TAP reconcile window.
+///
+/// The detach/attach loop awaits external nwd operations before `persist`, and
+/// a definitive persist failure awaits rollback. If the RPC future is dropped
+/// in that window, `Drop` moves the per-VM lifecycle guard into a detached
+/// rollback task: lifecycle serialization stays held until every touched NIC
+/// is restored to its own old flag (or the restore failure is logged for
+/// operator attention), so a concurrent start/stop/delete cannot observe or
+/// race a half-reconciled TAP layout.
+struct NetTapReconciliationGuard<'a> {
+    resources: Arc<dyn HostResourceController>,
+    vm_id: String,
+    operation_id: Option<String>,
+    entries: Vec<NetTapRestoreEntry>,
+    lifecycle: &'a mut Option<tokio::sync::OwnedMutexGuard<()>>,
+    armed: bool,
+}
+
+impl<'a> NetTapReconciliationGuard<'a> {
+    fn new(
+        resources: Arc<dyn HostResourceController>,
+        vm_id: &str,
+        operation_id: Option<&str>,
+        lifecycle: &'a mut Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Self {
+        Self {
+            resources,
+            vm_id: vm_id.to_string(),
+            operation_id: operation_id.map(str::to_string),
+            entries: Vec::new(),
+            lifecycle,
+            armed: true,
+        }
+    }
+
+    /// Track the current NIC before its old TAP is detached. Cancellation or
+    /// a detach failure while `detach_before_restore` is false restores the
+    /// old flag directly: no target attach has run for this NIC yet, so an
+    /// existing old TAP is reused as-is and a deleted one is recreated.
+    fn push_pending(&mut self, nic: PersistedNetTapReconcileNic) {
+        self.entries.push(NetTapRestoreEntry {
+            nic,
+            detach_before_restore: false,
+            attach_after_detach_failure: false,
+        });
+    }
+
+    /// The old TAP is detached and a target attach is about to issue. From
+    /// now on rollback must delete a possibly-created target TAP before
+    /// restoring the old flag.
+    fn mark_target_attach_started(&mut self) {
+        if let Some(entry) = self.entries.last_mut() {
+            entry.detach_before_restore = true;
+            entry.attach_after_detach_failure = true;
+        }
+    }
+
+    /// The target attach succeeded. A later rollback (persist failure) still
+    /// detaches the target TAP first, but restores the old flag only if that
+    /// detach succeeds (preserving the established rollback failure policy).
+    fn mark_target_attached(&mut self) {
+        if let Some(entry) = self.entries.last_mut() {
+            entry.detach_before_restore = true;
+            entry.attach_after_detach_failure = false;
+        }
+    }
+
+    fn touched_nics(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Restore every tracked NIC in reverse order, returning any rollback
+    /// failures while preserving the original error classification for the
+    /// caller.
+    ///
+    /// Once rollback starts, the restoration runs in a detached task that owns
+    /// both the entries and the lifecycle guard until every restore completes.
+    /// Dropping/cancelling this future mid-restore therefore cannot re-run a
+    /// restoration from scratch (which would detach an already-restored TAP) or
+    /// release lifecycle serialization early.
+    async fn rollback_all(&mut self) -> Vec<String> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        let entries = std::mem::take(&mut self.entries);
+        let lifecycle = self.lifecycle.take();
+        let resources = Arc::clone(&self.resources);
+        let vm_id = self.vm_id.clone();
+        let operation_id = self.operation_id.clone();
+        let task = tokio::spawn(async move {
+            let mut failures = Vec::new();
+            for entry in entries.into_iter().rev() {
+                failures.extend(
+                    restore_net_tap_entry(&resources, &vm_id, operation_id.as_deref(), &entry)
+                        .await,
+                );
+            }
+            (lifecycle, failures)
+        });
+        match task.await {
+            Ok((lifecycle, failures)) => {
+                *self.lifecycle = lifecycle;
+                failures
+            }
+            Err(error) => {
+                warn!(
+                    vm_id = %self.vm_id,
+                    %error,
+                    "network TAP rollback task failed before returning lifecycle ownership"
+                );
+                vec![format!("network TAP rollback task failed: {error}")]
+            }
+        }
+    }
+
+    /// Persistence succeeded (or its outcome is ambiguous and target TAPs must
+    /// remain): stop cancellation cleanup and release the lifecycle guard's
+    /// ownership back to the caller.
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.entries.clear();
+    }
+}
+
+impl Drop for NetTapReconciliationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let entries = std::mem::take(&mut self.entries);
+        if entries.is_empty() {
+            return;
+        }
+        let lifecycle_guard = self.lifecycle.take();
+        let resources = Arc::clone(&self.resources);
+        let vm_id = self.vm_id.clone();
+        let operation_id = self.operation_id.clone();
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            warn!(
+                vm_id = %vm_id,
+                nics = entries.len(),
+                "cancelled compute update network TAP reconciliation has no async runtime to roll back TAPs; operator attention required"
+            );
+            return;
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle.spawn(async move {
+                let _lifecycle_guard = lifecycle_guard;
+                let mut failures = Vec::new();
+                let mut index = entries.len();
+                while index > 0 {
+                    index -= 1;
+                    let entry = entries[index].clone();
+                    failures.extend(
+                        restore_net_tap_entry(
+                            &resources,
+                            &vm_id,
+                            operation_id.as_deref(),
+                            &entry,
+                        )
+                        .await,
+                    );
+                }
+                if failures.is_empty() {
+                    info!(
+                        vm_id = %vm_id,
+                        nics = entries.len(),
+                        "rolled back network TAPs after cancelled compute update reconciliation"
+                    );
+                } else {
+                    warn!(
+                        vm_id = %vm_id,
+                        nics = entries.len(),
+                        failures = %failures.join("; "),
+                        "network TAP rollback after cancelled compute update reconciliation had failures"
+                    );
+                }
+            });
+        }));
+    }
+}
+
+/// Preserve the original typed failure classification while surfacing every
+/// TAP rollback failure. `OutcomeUnknown` and `Timeout` stay in the ambiguous
+/// outcome-unknown class instead of collapsing into `Internal`.
+fn net_tap_rollback_error(original: ChvError, rollback_failures: &[String]) -> ChvError {
+    if rollback_failures.is_empty() {
+        return original;
+    }
+    let suffix = format!(
+        "; network TAP rollback also failed: {}",
+        rollback_failures.join("; ")
+    );
+    match original {
+        ChvError::BadRequest { reason } => ChvError::BadRequest {
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::InvalidArgument { field, reason } => ChvError::InvalidArgument {
+            field,
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::AlreadyExists { resource, id } => ChvError::AlreadyExists {
+            resource,
+            id: format!("{id}{suffix}"),
+        },
+        ChvError::Conflict { resource, id } => ChvError::Conflict {
+            resource,
+            id: format!("{id}{suffix}"),
+        },
+        ChvError::Precondition { code, reason } => ChvError::Precondition {
+            code,
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::NotFound { resource, id } => ChvError::NotFound {
+            resource,
+            id: format!("{id}{suffix}"),
+        },
+        ChvError::NetworkUnavailable { resource, reason } => ChvError::NetworkUnavailable {
+            resource,
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::Unauthorized { reason } => ChvError::Unauthorized {
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::AccessDenied { resource, reason } => ChvError::AccessDenied {
+            resource,
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::BackendUnavailable { backend, reason } => ChvError::BackendUnavailable {
+            backend,
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::ResourceExhausted { reason } => ChvError::ResourceExhausted {
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::Internal { reason } => ChvError::Internal {
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::Io { path, source } => ChvError::Io {
+            path,
+            source: std::io::Error::other(format!("{source}{suffix}")),
+        },
+        ChvError::GrpcStatus { code, message } => ChvError::GrpcStatus {
+            code,
+            message: format!("{message}{suffix}"),
+        },
+        ChvError::OutcomeUnknown { operation, reason } => ChvError::OutcomeUnknown {
+            operation,
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::Timeout { operation, secs } => ChvError::Timeout {
+            operation: format!("{operation}{suffix}"),
+            secs,
+        },
+        ChvError::QuotaExceeded {
+            resource,
+            limit,
+            used,
+            requested,
+        } => ChvError::QuotaExceeded {
+            resource: format!("{resource}{suffix}"),
+            limit,
+            used,
+            requested,
+        },
+        ChvError::Unimplemented { reason } => ChvError::Unimplemented {
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::FeatureDisabled { feature } => ChvError::FeatureDisabled {
+            feature: format!("{feature}{suffix}"),
+        },
+        ChvError::TopologyMismatch { reason } => ChvError::TopologyMismatch {
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::AttachDiskBufferedIo {
+            attachment_id,
+            reason,
+        } => ChvError::AttachDiskBufferedIo {
+            attachment_id,
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::AttachDiskLiveSpecUnresolved {
+            attachment_id,
+            reason,
+        } => ChvError::AttachDiskLiveSpecUnresolved {
+            attachment_id,
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::AttachDiskSerialMismatch {
+            attachment_id,
+            reason,
+        } => ChvError::AttachDiskSerialMismatch {
+            attachment_id,
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::AttachDiskLiveStateUnknown {
+            attachment_id,
+            reason,
+        } => ChvError::AttachDiskLiveStateUnknown {
+            attachment_id,
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::AttachDiskNotApplied { reason } => ChvError::AttachDiskNotApplied {
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::AttachNetLiveSpecUnresolved {
+            attachment_id,
+            reason,
+        } => ChvError::AttachNetLiveSpecUnresolved {
+            attachment_id,
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::AttachNetLiveStateUnknown {
+            attachment_id,
+            reason,
+        } => ChvError::AttachNetLiveStateUnknown {
+            attachment_id,
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::AttachNetNotApplied { reason } => ChvError::AttachNetNotApplied {
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::StaleGeneration {
+            resource,
+            id,
+            expected,
+            got,
+        } => ChvError::StaleGeneration {
+            resource,
+            id: format!("{id}{suffix}"),
+            expected,
+            got,
+        },
+        ChvError::StaleGenerationRefused { reason } => ChvError::StaleGenerationRefused {
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::BootDidNotExecute { vm_id, detail } => ChvError::BootDidNotExecute {
+            vm_id,
+            detail: format!("{detail}{suffix}"),
+        },
+        ChvError::CoreOperationPending {
+            operation_id,
+            waited_secs,
+        } => ChvError::CoreOperationPending {
+            operation_id: format!("{operation_id}{suffix}"),
+            waited_secs,
+        },
+        ChvError::SnapshotInUse { volume_id, reason } => ChvError::SnapshotInUse {
+            volume_id,
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::VolumeInUse { volume_id, reason } => ChvError::VolumeInUse {
+            volume_id,
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::SnapshotUnsupportedBackend {
+            volume_id,
+            backend,
+            reason,
+        } => ChvError::SnapshotUnsupportedBackend {
+            volume_id,
+            backend,
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::CloneCapacity { volume_id, reason } => ChvError::CloneCapacity {
+            volume_id,
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::OperationInDoubt {
+            operation_id,
+            reason,
+        } => ChvError::OperationInDoubt {
+            operation_id,
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::BootArtifactMissingEsp { detail } => ChvError::BootArtifactMissingEsp {
+            detail: format!("{detail}{suffix}"),
+        },
+        ChvError::BootArtifactProbeFailed { reason } => ChvError::BootArtifactProbeFailed {
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::LeaseRefused {
+            code,
+            volume_id,
+            message,
+        } => ChvError::LeaseRefused {
+            code,
+            volume_id,
+            message: format!("{message}{suffix}"),
+        },
+        ChvError::ControlPlaneUnavailable { reason } => ChvError::ControlPlaneUnavailable {
+            reason: format!("{reason}{suffix}"),
+        },
+        ChvError::MigrationSourceResumed { vm_id } => ChvError::MigrationSourceResumed {
+            vm_id: format!("{vm_id}{suffix}"),
+        },
+        ChvError::MigrationTimeoutCanceled { vm_id, timeout_s } => {
+            ChvError::MigrationTimeoutCanceled {
+                vm_id: format!("{vm_id}{suffix}"),
+                timeout_s,
+            }
+        }
+    }
+}
+
 pub struct ProcessCloudHypervisorAdapter {
     chv_binary: std::path::PathBuf,
     vms: Arc<tokio::sync::RwLock<HashMap<String, VmProcess>>>,
@@ -2152,6 +2693,13 @@ pub struct ProcessCloudHypervisorAdapter {
     /// through. `None` (tests, or an unparseable CP address at wiring
     /// time) disables relays entirely; VMs are unaffected.
     vsock_relay: Option<Arc<crate::vsock_relay::VsockRelayManager>>,
+    /// #1252a: host-resource controller wired from the agent startup paths.
+    /// Used only by stopped-VM compute updates whose persisted NIC queue
+    /// layout crosses the multi-queue TAP requirement boundary, to
+    /// detach/re-attach each port with the target TAP flag under the per-VM
+    /// lifecycle lock. `None` fails such cross-boundary updates closed
+    /// before any nwd or config side effect.
+    host_resources: std::sync::RwLock<Option<Arc<dyn HostResourceController>>>,
     /// Test-only pause after an explicit stop removes its runtime-map
     /// entry (see `stop_vm_cancellation_after_map_removal_does_not_orphan_vmm`).
     #[cfg(test)]
@@ -2423,6 +2971,7 @@ impl ProcessCloudHypervisorAdapter {
             boot_liveness_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             unobservable_liveness_warned: std::sync::Mutex::new(HashSet::new()),
             vsock_relay: None,
+            host_resources: std::sync::RwLock::new(None),
             #[cfg(test)]
             stop_teardown_gate: Arc::new(StopTeardownGate::default()),
             #[cfg(test)]
@@ -2928,6 +3477,25 @@ impl ProcessCloudHypervisorAdapter {
     ) -> Self {
         self.vsock_relay = relay;
         self
+    }
+
+    /// #1252a: wire the host-resource controller used to reconcile stopped-VM
+    /// NIC TAP `multi_queue` flags on cross-boundary compute updates.
+    pub fn with_host_resources(
+        mut self,
+        resources: Option<Arc<dyn HostResourceController>>,
+    ) -> Self {
+        self.host_resources = std::sync::RwLock::new(resources);
+        self
+    }
+
+    /// #1252a: late-wire the host-resource controller (core-native startup
+    /// builds the adapter before the shared controller exists).
+    pub fn set_host_resources(&self, resources: Arc<dyn HostResourceController>) {
+        *self
+            .host_resources
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(resources);
     }
 
     /// Idempotently start this VM's vsock relay, gated on the persisted
@@ -4454,6 +5022,344 @@ fn boot_disk_image_type(disk: &VmDiskConfig) -> &'static str {
         .unwrap_or_else(|| disk_image_type(&disk.path))
 }
 
+/// #1252a: deterministic virtio multiqueue derivation shared by create and
+/// live hot-add.
+///
+/// The concurrency cap and queue sizes are fixed CHV defaults derived from the
+/// VM's boot vCPU count; there is no per-VM override. Disk queues match the
+/// boot vCPU count up to the cap, and each NIC gets one RX/TX pair per cap
+/// slot. The constants are Cloud Hypervisor v53's own disk/net defaults so
+/// default queueing can be omitted to keep legacy payload bytes stable.
+const MULTIQUEUE_MAX_VCPUS: u32 = 4;
+const DISK_DEFAULT_QUEUE_SIZE: u16 = 128;
+const NET_DEFAULT_QUEUE_SIZE: u16 = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeviceQueueConfig {
+    num_queues: u32,
+    queue_size: u16,
+}
+
+const DISK_DEFAULT_QUEUES: DeviceQueueConfig = DeviceQueueConfig {
+    num_queues: 1,
+    queue_size: DISK_DEFAULT_QUEUE_SIZE,
+};
+const NET_DEFAULT_QUEUES: DeviceQueueConfig = DeviceQueueConfig {
+    num_queues: 2,
+    queue_size: NET_DEFAULT_QUEUE_SIZE,
+};
+
+impl DeviceQueueConfig {
+    fn describe(self) -> String {
+        format!(
+            "num_queues={}, queue_size={}",
+            self.num_queues, self.queue_size
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DerivedDeviceQueues {
+    disk: DeviceQueueConfig,
+    net: DeviceQueueConfig,
+}
+
+fn validate_disk_queue_config(spec: DeviceQueueConfig, boot_vcpus: u32) -> Result<(), String> {
+    if spec.num_queues == 0 {
+        return Err("disk num_queues must be at least 1".to_string());
+    }
+    if spec.num_queues > boot_vcpus {
+        return Err(format!(
+            "disk num_queues ({}) must not exceed boot_vcpus ({boot_vcpus})",
+            spec.num_queues
+        ));
+    }
+    if spec.queue_size == 0 || !spec.queue_size.is_power_of_two() {
+        return Err("disk queue_size must be a power of two".to_string());
+    }
+    if spec.queue_size <= 2 {
+        return Err(
+            "disk queue_size must be greater than the minimum block queue size (2)".to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_net_queue_config(spec: DeviceQueueConfig, boot_vcpus: u32) -> Result<(), String> {
+    if spec.num_queues < 2 {
+        return Err("net num_queues must be at least 2 for virtio-net".to_string());
+    }
+    if !spec.num_queues.is_multiple_of(2) {
+        return Err("net num_queues must be even (RX/TX queue pairs)".to_string());
+    }
+    let pairs = spec.num_queues / 2;
+    if pairs > boot_vcpus {
+        return Err(format!(
+            "net num_queues/2 ({pairs}) must not exceed boot_vcpus ({boot_vcpus})"
+        ));
+    }
+    if spec.queue_size == 0 || !spec.queue_size.is_power_of_two() {
+        return Err("net queue_size must be a power of two".to_string());
+    }
+    Ok(())
+}
+
+/// Derive and validate the effective disk/net queueing for a boot vCPU count.
+/// Every value is checked against CH/restore bounds before it can be emitted
+/// into a payload or request.
+fn derive_boot_vcpu_queues(boot_vcpus: u32) -> Result<DerivedDeviceQueues, String> {
+    if boot_vcpus == 0 {
+        return Err("boot_vcpus must be at least 1".to_string());
+    }
+    let disk_queues = boot_vcpus.min(MULTIQUEUE_MAX_VCPUS);
+    let disk = DeviceQueueConfig {
+        num_queues: disk_queues,
+        queue_size: DISK_DEFAULT_QUEUE_SIZE,
+    };
+    let net = DeviceQueueConfig {
+        num_queues: disk_queues
+            .checked_mul(2)
+            .ok_or_else(|| "net num_queues overflowed".to_string())?,
+        queue_size: NET_DEFAULT_QUEUE_SIZE,
+    };
+    validate_disk_queue_config(disk, boot_vcpus)?;
+    validate_net_queue_config(net, boot_vcpus)?;
+    Ok(DerivedDeviceQueues { disk, net })
+}
+
+fn persisted_boot_vcpus_from_payload(payload: &serde_json::Value) -> Result<u32, String> {
+    let cpus = payload
+        .get("cpus")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| "cpus must be an object".to_string())?;
+    let boot_vcpus = cpus
+        .get("boot_vcpus")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| "cpus.boot_vcpus must be a non-negative integer".to_string())?;
+    u32::try_from(boot_vcpus).map_err(|_| "cpus.boot_vcpus is out of range".to_string())
+}
+
+fn derive_persisted_device_queues(
+    payload: &serde_json::Value,
+    path: &Path,
+) -> Result<DerivedDeviceQueues, ChvError> {
+    let boot_vcpus =
+        persisted_boot_vcpus_from_payload(payload).map_err(|reason| ChvError::Internal {
+            reason: format!(
+                "cannot derive device queues from persisted config {}: {reason}",
+                path.display()
+            ),
+        })?;
+    derive_boot_vcpu_queues(boot_vcpus).map_err(|reason| ChvError::Internal {
+        reason: format!(
+            "cannot derive device queues from persisted config {}: {reason}",
+            path.display()
+        ),
+    })
+}
+
+/// Whether a NIC's derived net queue layout needs a tap created with
+/// IFF_MULTI_QUEUE. Pinned Cloud Hypervisor v53 requires multi_queue iff the
+/// virtio-net queue-pair count (`net.num_queues / 2`) is greater than 1; a
+/// single pair (including CH's default `num_queues == 2`) requires a plain tap.
+fn net_queues_require_multi_queue(net: DeviceQueueConfig) -> bool {
+    net.num_queues / 2 > 1
+}
+
+/// Derive whether a newly attached NIC for a VM with `boot_vcpus` requires a
+/// multi_queue tap. Uses the same single-source-of-truth queue derivation as
+/// create/hotplug and fails closed on an invalid vCPU count.
+pub fn multi_queue_required_for_boot_vcpus(boot_vcpus: u32) -> Result<bool, String> {
+    let derived = derive_boot_vcpu_queues(boot_vcpus)?;
+    Ok(net_queues_require_multi_queue(derived.net))
+}
+
+/// Read and validate the persisted config for a newly upserted/replaced
+/// online-attached NIC and derive its required `multi_queue` tap instruction.
+/// Any unreadable, unparseable, or malformed `cpus.boot_vcpus` fails closed
+/// before any nwd/topology side effect.
+pub(crate) fn read_persisted_new_nic_multi_queue(vm_dir: &Path) -> Result<bool, ChvError> {
+    let queues = read_persisted_device_queues(vm_dir)?;
+    Ok(net_queues_require_multi_queue(queues.net))
+}
+
+/// Determine the effective `multi_queue` requirement for an existing persisted
+/// `net` entry matching `port_id`, for rollback re-attachment. Absent queue
+/// keys normalize to CH's default net `num_queues == 2` (one queue pair =>
+/// plain tap). Malformed queue fields fail closed. A metadata-only legacy port
+/// with no matching config entry uses the legacy plain-tap default (`false`).
+pub(crate) fn persisted_network_port_multi_queue(
+    vm_dir: &Path,
+    port_id: &str,
+) -> Result<bool, ChvError> {
+    let path = vm_config_file(vm_dir);
+    let body = std::fs::read_to_string(&path).map_err(|error| ChvError::Internal {
+        reason: format!(
+            "cannot derive network port multi_queue from persisted config {}: {error}",
+            path.display()
+        ),
+    })?;
+    let payload: serde_json::Value =
+        serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot derive network port multi_queue from persisted config {}: {error}",
+                path.display()
+            ),
+        })?;
+    let Some(net) = payload.get("net") else {
+        return Ok(false);
+    };
+    let Some(net) = net.as_array() else {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "cannot derive network port multi_queue from persisted config {}: net is not an array",
+                path.display()
+            ),
+        });
+    };
+    let exact: Vec<&serde_json::Value> = net
+        .iter()
+        .filter(|entry| entry.get("id").and_then(serde_json::Value::as_str) == Some(port_id))
+        .collect();
+    let matches = if exact.is_empty() {
+        net.iter()
+            .filter(|entry| {
+                entry
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|id| network_port_matches_attachment(id, port_id))
+            })
+            .collect()
+    } else {
+        exact
+    };
+    match matches.as_slice() {
+        [] => Ok(false),
+        [entry] => {
+            let queues =
+                normalized_persisted_queue_config(entry, NET_DEFAULT_QUEUES, &path, "network")?;
+            Ok(net_queues_require_multi_queue(queues))
+        }
+        _ => Err(ChvError::Internal {
+            reason: format!(
+                "cannot derive network port multi_queue from persisted config {}: multiple net entries match port {port_id}",
+                path.display()
+            ),
+        }),
+    }
+}
+
+/// Read the durable persisted config and derive effective queueing from its
+/// `cpus.boot_vcpus`. Any unreadable, unparseable, or malformed config fails
+/// closed before the caller can issue a CH request.
+fn read_persisted_device_queues(vm_dir: &Path) -> Result<DerivedDeviceQueues, ChvError> {
+    let path = vm_config_file(vm_dir);
+    let body = std::fs::read_to_string(&path).map_err(|error| ChvError::Internal {
+        reason: format!(
+            "cannot derive device queues from persisted config {}: {error}",
+            path.display()
+        ),
+    })?;
+    let payload: serde_json::Value =
+        serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot derive device queues from persisted config {}: {error}",
+                path.display()
+            ),
+        })?;
+    derive_persisted_device_queues(&payload, &path)
+}
+
+fn insert_non_default_queue_fields(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    spec: DeviceQueueConfig,
+    defaults: DeviceQueueConfig,
+) {
+    if spec.num_queues != defaults.num_queues {
+        object.insert(
+            "num_queues".to_string(),
+            serde_json::Value::from(spec.num_queues),
+        );
+    }
+    if spec.queue_size != defaults.queue_size {
+        object.insert(
+            "queue_size".to_string(),
+            serde_json::Value::from(spec.queue_size),
+        );
+    }
+}
+
+fn write_normalized_queue_fields(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    spec: DeviceQueueConfig,
+    defaults: DeviceQueueConfig,
+) {
+    if spec.num_queues == defaults.num_queues {
+        object.remove("num_queues");
+    } else {
+        object.insert(
+            "num_queues".to_string(),
+            serde_json::Value::from(spec.num_queues),
+        );
+    }
+    if spec.queue_size == defaults.queue_size {
+        object.remove("queue_size");
+    } else {
+        object.insert(
+            "queue_size".to_string(),
+            serde_json::Value::from(spec.queue_size),
+        );
+    }
+}
+
+/// Parse a live/persisted device entry's queue fields, normalizing absent
+/// fields to CH defaults. A present field of the wrong type/range returns None
+/// so callers fail closed instead of guessing.
+fn parse_normalized_queue_config(
+    entry: &serde_json::Value,
+    defaults: DeviceQueueConfig,
+) -> Option<DeviceQueueConfig> {
+    let num_queues = match entry.get("num_queues") {
+        None => defaults.num_queues,
+        Some(value) => u32::try_from(value.as_u64()?).ok()?,
+    };
+    let queue_size = match entry.get("queue_size") {
+        None => defaults.queue_size,
+        Some(value) => u16::try_from(value.as_u64()?).ok()?,
+    };
+    // Structural CH bounds that do not depend on boot vCPUs. A malformed
+    // value is unresolved/uninspectable rather than a valid queue layout we
+    // could compare or persist.
+    if num_queues == 0 || queue_size == 0 || !queue_size.is_power_of_two() {
+        return None;
+    }
+    if defaults == DISK_DEFAULT_QUEUES {
+        if queue_size <= 2 {
+            return None;
+        }
+    } else if num_queues < 2 || !num_queues.is_multiple_of(2) {
+        return None;
+    }
+    Some(DeviceQueueConfig {
+        num_queues,
+        queue_size,
+    })
+}
+
+fn normalized_persisted_queue_config(
+    entry: &serde_json::Value,
+    defaults: DeviceQueueConfig,
+    path: &Path,
+    kind: &str,
+) -> Result<DeviceQueueConfig, ChvError> {
+    parse_normalized_queue_config(entry, defaults).ok_or_else(|| ChvError::Internal {
+        reason: format!(
+            "persisted config {} {kind} entry has malformed num_queues/queue_size",
+            path.display()
+        ),
+    })
+}
+
 /// Build the `vm.create` REST payload (the exact JSON persisted as
 /// `vm-config.json` and replayed on VMM respawn). Pure so the device
 /// surface is unit-testable end to end.
@@ -4472,6 +5378,11 @@ fn build_vm_create_payload(
                 reason,
             })?;
     }
+    let derived_queues =
+        derive_boot_vcpu_queues(config.cpus).map_err(|reason| ChvError::InvalidArgument {
+            field: "cpus".to_string(),
+            reason,
+        })?;
     let mut disks_json = Vec::new();
     for disk in &config.disks {
         let mut disk_obj = serde_json::Map::new();
@@ -4503,6 +5414,9 @@ fn build_vm_create_payload(
         if disk.direct {
             disk_obj.insert("direct".into(), serde_json::Value::from(true));
         }
+        // #1252a: emit derived multiqueue only when non-default. The seed ISO
+        // below is intentionally not a multiqueue data disk.
+        insert_non_default_queue_fields(&mut disk_obj, derived_queues.disk, DISK_DEFAULT_QUEUES);
         disks_json.push(serde_json::Value::Object(disk_obj));
     }
     if let Some(seed_path) = seed_iso_path {
@@ -4523,11 +5437,19 @@ fn build_vm_create_payload(
             continue;
         }
         let mut net_obj = serde_json::Map::new();
+        // #1252a: persist the stable NIC/port identity so stopped-VM compute
+        // updates and later detach/replace can address the exact port without
+        // guessing from network_id. Omitted when absent so pre-change payloads
+        // stay byte-identical.
+        if let Some(ref id) = nic.id {
+            net_obj.insert("id".into(), serde_json::Value::from(id.clone()));
+        }
         net_obj.insert(
             "mac".into(),
             serde_json::Value::from(nic.mac_address.clone()),
         );
         net_obj.insert("tap".into(), serde_json::Value::from(nic.tap_name.clone()));
+        insert_non_default_queue_fields(&mut net_obj, derived_queues.net, NET_DEFAULT_QUEUES);
         net_json.push(serde_json::Value::Object(net_obj));
     }
 
@@ -4706,6 +5628,7 @@ enum LiveDiskState {
         direct: bool,
         image_type: Option<LiveDiskImageType>,
         serial: Option<String>,
+        queues: DeviceQueueConfig,
     },
     /// The disk matched, but its live `config.direct` is missing or not a
     /// boolean, or a requested `serial` is missing/malformed. Refuse rather
@@ -4734,6 +5657,12 @@ enum DiskReplayDecision {
         live: Option<String>,
         declared: String,
     },
+    /// The live device exists but its normalized queueing differs from the
+    /// effective queueing derived from the persisted boot vCPU count.
+    RefuseQueueMismatch {
+        live: DeviceQueueConfig,
+        expected: DeviceQueueConfig,
+    },
     /// The live device exists but its open mode or requested serial cannot be
     /// read.
     RefuseUninspectable,
@@ -4758,14 +5687,25 @@ enum DiskReplayDecision {
 /// would make the persisted payload lie about the running device. An
 /// unresolved live type fails closed. With no declaration, the live type is a
 /// compatibility wildcard.
-fn disk_replay_decision(params: &AddDiskParams, live: LiveDiskState) -> DiskReplayDecision {
+fn disk_replay_decision(
+    params: &AddDiskParams,
+    expected_queues: DeviceQueueConfig,
+    live: LiveDiskState,
+) -> DiskReplayDecision {
     match live {
         LiveDiskState::Absent => DiskReplayDecision::NotPresent,
         LiveDiskState::Present {
             direct,
             image_type,
             serial,
+            queues,
         } => {
+            if queues != expected_queues {
+                return DiskReplayDecision::RefuseQueueMismatch {
+                    live: queues,
+                    expected: expected_queues,
+                };
+            }
             if let Some(declared) = params.serial.as_deref() {
                 match serial.as_deref() {
                     Some(actual) if actual == declared => {}
@@ -5075,11 +6015,16 @@ fn live_disk_state_from_info(info: &serde_json::Value, params: &AddDiskParams) -
         (None, LiveDiskSerial::Valid(serial)) => Some(serial),
         (None, LiveDiskSerial::Absent | LiveDiskSerial::Malformed) => None,
     };
+    let queues = match parse_normalized_queue_config(disk, DISK_DEFAULT_QUEUES) {
+        Some(queues) => queues,
+        None => return LiveDiskState::Uninspectable,
+    };
     match disk.get("direct").and_then(|v| v.as_bool()) {
         Some(direct) => LiveDiskState::Present {
             direct,
             image_type: live_disk_image_type(disk),
             serial,
+            queues,
         },
         // Cloud Hypervisor always serializes `DiskConfig.direct`; a missing or
         // non-boolean field means this config cannot be trusted to prove the
@@ -5178,6 +6123,28 @@ fn serial_mismatch_refusal(params: &AddDiskParams, live: Option<&str>, declared:
     }
 }
 
+/// Typed refusal when the live device queueing differs from the effective
+/// queueing derived from durable persisted `cpus.boot_vcpus`. Reporting
+/// success would let the guest keep the live queue layout while the persisted
+/// payload claims the derived one, so the refusal names only queue values (no
+/// host paths) and leaves the payload untouched.
+fn disk_queue_mismatch_refusal(
+    params: &AddDiskParams,
+    live: DeviceQueueConfig,
+    expected: DeviceQueueConfig,
+) -> ChvError {
+    ChvError::AttachDiskLiveSpecUnresolved {
+        attachment_id: disk_identity(params),
+        reason: format!(
+            "the live device queueing is {}, but the persisted boot vCPU configuration \
+             requires {}; refusing an idempotent replay that would report success while \
+             the device keeps its live queue layout; detach and re-attach to change queueing",
+            live.describe(),
+            expected.describe()
+        ),
+    }
+}
+
 /// The public-safe identity of a disk in refusals: the attachment id when the
 /// caller supplied one, otherwise the path (an add-disk without an id).
 fn disk_identity(params: &AddDiskParams) -> String {
@@ -5214,11 +6181,23 @@ enum LiveNetState {
     /// No live NIC entry matches any requested identity field.
     Absent,
     /// Exactly one live NIC entry matches the requested id, tap, and MAC.
-    Present,
+    Present { queues: DeviceQueueConfig },
     /// The live network config could not be read unambiguously (malformed,
     /// missing, partial, cross-matching, or duplicate entries). Fail closed:
     /// never treat this as absent or present.
     Uninspectable,
+}
+
+/// What an idempotent live NIC replay should do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NetReplayDecision {
+    NotPresent,
+    Accept,
+    RefuseQueueMismatch {
+        live: DeviceQueueConfig,
+        expected: DeviceQueueConfig,
+    },
+    RefuseUninspectable,
 }
 
 /// Pure parser for the live network device state carried by `vm.info`.
@@ -5289,9 +6268,37 @@ fn live_net_state_from_info(info: &serde_json::Value, params: &AddNetParams) -> 
         tap_matches.as_slice(),
         mac_matches.as_slice(),
     ) {
-        ([id], [tap], [mac]) if id == tap && tap == mac => LiveNetState::Present,
+        ([id], [tap], [mac]) if id == tap && tap == mac => {
+            let queues = match parse_normalized_queue_config(&nets[*id], NET_DEFAULT_QUEUES) {
+                Some(queues) => queues,
+                None => return LiveNetState::Uninspectable,
+            };
+            LiveNetState::Present { queues }
+        }
         _ => LiveNetState::Uninspectable,
     }
+}
+
+fn net_replay_decision(live: LiveNetState, expected: DeviceQueueConfig) -> NetReplayDecision {
+    match live {
+        LiveNetState::Absent => NetReplayDecision::NotPresent,
+        LiveNetState::Present { queues } if queues == expected => NetReplayDecision::Accept,
+        LiveNetState::Present { queues } => NetReplayDecision::RefuseQueueMismatch {
+            live: queues,
+            expected,
+        },
+        LiveNetState::Uninspectable => NetReplayDecision::RefuseUninspectable,
+    }
+}
+
+fn net_queue_mismatch_reason(live: DeviceQueueConfig, expected: DeviceQueueConfig) -> String {
+    format!(
+        "the live NIC queueing is {}, but the persisted boot vCPU configuration requires {}; \
+         refusing an idempotent replay that would report success while the device keeps its \
+         live queue layout; detach and re-attach to change queueing",
+        live.describe(),
+        expected.describe()
+    )
 }
 
 /// Inspect the live VMM's `vm.info` for a NIC matching `params`.
@@ -5331,7 +6338,7 @@ fn net_not_applied(reason: impl std::fmt::Display) -> ChvError {
     }
 }
 
-/// Build the body of a live `vm.add-net` request.
+/// Build the body of a live `vm.add-disk` request.
 ///
 /// `image_type` rides the live request only when the storage attachment
 /// declared one (`raw`/`qcow2`). When it is absent the key is omitted so Cloud
@@ -5345,7 +6352,7 @@ fn net_not_applied(reason: impl std::fmt::Display) -> ChvError {
 /// stale data from (B2). Cloud Hypervisor's `DiskConfig.direct` is
 /// `#[serde(default)]`, so the key is emitted only when the caller asked for
 /// O_DIRECT — a legacy buffered caller keeps the pre-B2 body bytes.
-fn add_disk_body(params: &AddDiskParams) -> String {
+fn add_disk_body(params: &AddDiskParams, queues: DeviceQueueConfig) -> String {
     let mut obj = serde_json::Map::new();
     obj.insert(
         "path".to_string(),
@@ -5379,6 +6386,26 @@ fn add_disk_body(params: &AddDiskParams) -> String {
     if params.direct {
         obj.insert("direct".to_string(), serde_json::Value::from(true));
     }
+    insert_non_default_queue_fields(&mut obj, queues, DISK_DEFAULT_QUEUES);
+    serde_json::Value::Object(obj).to_string()
+}
+
+/// Build the body of a live `vm.add-net` request, emitting derived multiqueue
+/// only when it differs from Cloud Hypervisor's defaults.
+fn add_net_body(params: &AddNetParams, queues: DeviceQueueConfig) -> String {
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "tap".to_string(),
+        serde_json::Value::from(params.tap_name.clone()),
+    );
+    obj.insert(
+        "mac".to_string(),
+        serde_json::Value::from(params.mac_address.clone()),
+    );
+    if let Some(ref id) = params.id {
+        obj.insert("id".to_string(), serde_json::Value::from(id.clone()));
+    }
+    insert_non_default_queue_fields(&mut obj, queues, NET_DEFAULT_QUEUES);
     serde_json::Value::Object(obj).to_string()
 }
 
@@ -5464,6 +6491,7 @@ fn verify_persisted_disk(
     payload: &serde_json::Value,
     config_path: &Path,
     params: &AddDiskParams,
+    expected_queues: DeviceQueueConfig,
 ) -> Result<(), ChvError> {
     let Some(disks) = payload.get("disks").and_then(|v| v.as_array()) else {
         return Err(ChvError::Internal {
@@ -5562,6 +6590,19 @@ fn verify_persisted_disk(
                 ),
             });
         }
+    }
+    let persisted_queues =
+        normalized_persisted_queue_config(disk, DISK_DEFAULT_QUEUES, config_path, "disk")?;
+    if persisted_queues != expected_queues {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "cannot persist disk for the next boot: {} entry queueing is {} but the \
+                 persisted boot vCPU configuration requires {}",
+                config_path.display(),
+                persisted_queues.describe(),
+                expected_queues.describe()
+            ),
+        });
     }
     Ok(())
 }
@@ -5680,13 +6721,19 @@ fn persisted_compute_from_payload(payload: &serde_json::Value) -> Option<(u32, u
     Some((cpus, memory_bytes))
 }
 
-/// Rewrite only the compute fields of a persisted `vm.create` payload,
-/// preserving disks, NICs, boot, vsock, cloud-init, and tuning byte-for-byte
-/// where they are not touched. Mirrors `build_vm_create_payload`'s shape:
-/// `boot_vcpus`/`max_vcpus` (and the nested-tuned topology core count) move
-/// with vCPUs, and `memory.size` moves with memory.
+/// Rewrite the compute fields of a persisted `vm.create` payload and, when
+/// the boot vCPU count changes, reconcile every data disk and NIC entry to
+/// the queueing derived from the target boot vCPUs. Disks, NICs, boot, vsock,
+/// cloud-init, and tuning remain byte-for-byte untouched when their queue
+/// layout does not change.
+///
+/// The cloud-init seed ISO is identified by exact path (`vm_dir/seed.iso`) and
+/// is never a multiqueue data disk. Any malformed device container/entry or
+/// queue field fails closed before the caller can replace the config.
 fn rewrite_persisted_compute_payload(
     payload: &mut serde_json::Value,
+    vm_dir: &Path,
+    existing_boot_vcpus: u32,
     cpus: u32,
     memory_bytes: u64,
 ) -> Result<(), ChvError> {
@@ -5714,6 +6761,357 @@ fn rewrite_persisted_compute_payload(
             reason: "persisted vm-config payload has no memory object".to_string(),
         })?;
     memory_object.insert("size".to_string(), serde_json::Value::from(memory_bytes));
+    if existing_boot_vcpus != cpus {
+        rewrite_persisted_device_queues(payload, vm_dir, existing_boot_vcpus, cpus)?;
+    }
+    Ok(())
+}
+
+/// Validate the persisted device projection and return whether the VM owns
+/// any non-seed data disk or NIC. Used by the legacy live-resize path before
+/// it may persist a vCPU change: a live `vm.resize` cannot renegotiate virtio
+/// queue counts, so a VM with queued devices must be stopped and updated for
+/// the next cold boot instead.
+fn persisted_vm_has_data_disk_or_nic(
+    payload: &serde_json::Value,
+    vm_dir: &Path,
+) -> Result<bool, ChvError> {
+    let path = vm_config_file(vm_dir);
+    let (existing_boot_vcpus, _) =
+        persisted_compute_from_payload(payload).ok_or_else(|| ChvError::Internal {
+            reason: format!(
+                "persisted config {} does not carry a verifiable cpus/memory shape",
+                path.display()
+            ),
+        })?;
+    derive_boot_vcpu_queues(existing_boot_vcpus)
+        .map_err(|reason| persisted_device_queue_error(&path, reason))?;
+    let seed_path = vm_dir.join("seed.iso");
+    let Some(object) = payload.as_object() else {
+        return Err(ChvError::Internal {
+            reason: "persisted vm-config payload is not a JSON object".to_string(),
+        });
+    };
+    let mut has_device = false;
+    if let Some(disks_value) = object.get("disks") {
+        let Some(disks) = disks_value.as_array() else {
+            return Err(persisted_device_queue_error(
+                &path,
+                "disks must be an array",
+            ));
+        };
+        for (index, entry) in disks.iter().enumerate() {
+            let Some(disk) = entry.as_object() else {
+                return Err(persisted_device_queue_error(
+                    &path,
+                    format!("disks[{index}] must be an object"),
+                ));
+            };
+            let Some(disk_path) = disk.get("path").and_then(serde_json::Value::as_str) else {
+                return Err(persisted_device_queue_error(
+                    &path,
+                    format!("disks[{index}].path must be a string"),
+                ));
+            };
+            if Path::new(disk_path) == seed_path {
+                if disk.contains_key("num_queues") || disk.contains_key("queue_size") {
+                    return Err(persisted_device_queue_error(
+                        &path,
+                        format!(
+                            "disks[{index}] cloud-init seed ISO entry must not carry queue fields"
+                        ),
+                    ));
+                }
+                continue;
+            }
+            let existing_value = serde_json::Value::Object(disk.clone());
+            let existing = normalized_persisted_queue_config(
+                &existing_value,
+                DISK_DEFAULT_QUEUES,
+                &path,
+                "disk",
+            )?;
+            validate_disk_queue_config(existing, existing_boot_vcpus).map_err(|reason| {
+                persisted_device_queue_error(
+                    &path,
+                    format!(
+                        "disks[{index}] queueing is invalid for {existing_boot_vcpus} boot vCPUs: {reason}"
+                    ),
+                )
+            })?;
+            has_device = true;
+        }
+    }
+    if let Some(net_value) = object.get("net") {
+        let Some(net) = net_value.as_array() else {
+            return Err(persisted_device_queue_error(&path, "net must be an array"));
+        };
+        for (index, entry) in net.iter().enumerate() {
+            let Some(nic) = entry.as_object() else {
+                return Err(persisted_device_queue_error(
+                    &path,
+                    format!("net[{index}] must be an object"),
+                ));
+            };
+            let existing_value = serde_json::Value::Object(nic.clone());
+            let existing = normalized_persisted_queue_config(
+                &existing_value,
+                NET_DEFAULT_QUEUES,
+                &path,
+                "network",
+            )?;
+            validate_net_queue_config(existing, existing_boot_vcpus).map_err(|reason| {
+                persisted_device_queue_error(
+                    &path,
+                    format!(
+                        "net[{index}] queueing is invalid for {existing_boot_vcpus} boot vCPUs: {reason}"
+                    ),
+                )
+            })?;
+            has_device = true;
+        }
+    }
+    Ok(has_device)
+}
+
+fn persisted_device_queue_error(path: &Path, detail: impl std::fmt::Display) -> ChvError {
+    ChvError::Internal {
+        reason: format!(
+            "cannot reconcile persisted device queues in {}: {detail}",
+            path.display()
+        ),
+    }
+}
+
+/// Rewrite every persisted data disk and NIC entry to the queueing derived
+/// from `target_boot_vcpus`, removing fields equal to Cloud Hypervisor's
+/// defaults while preserving every unrelated field. The existing queue fields
+/// are validated against the existing boot vCPU count first so a malformed or
+/// inconsistent projection fails closed instead of being guessed over.
+fn rewrite_persisted_device_queues(
+    payload: &mut serde_json::Value,
+    vm_dir: &Path,
+    existing_boot_vcpus: u32,
+    target_boot_vcpus: u32,
+) -> Result<(), ChvError> {
+    let path = vm_config_file(vm_dir);
+    derive_boot_vcpu_queues(existing_boot_vcpus)
+        .map_err(|reason| persisted_device_queue_error(&path, reason))?;
+    let target = derive_boot_vcpu_queues(target_boot_vcpus)
+        .map_err(|reason| persisted_device_queue_error(&path, reason))?;
+    let seed_path = vm_dir.join("seed.iso");
+    let Some(object) = payload.as_object_mut() else {
+        return Err(ChvError::Internal {
+            reason: "persisted vm-config payload is not a JSON object".to_string(),
+        });
+    };
+    if let Some(disks_value) = object.get_mut("disks") {
+        let Some(disks) = disks_value.as_array_mut() else {
+            return Err(persisted_device_queue_error(
+                &path,
+                "disks must be an array",
+            ));
+        };
+        for (index, entry) in disks.iter_mut().enumerate() {
+            let Some(disk) = entry.as_object_mut() else {
+                return Err(persisted_device_queue_error(
+                    &path,
+                    format!("disks[{index}] must be an object"),
+                ));
+            };
+            let Some(disk_path) = disk.get("path").and_then(serde_json::Value::as_str) else {
+                return Err(persisted_device_queue_error(
+                    &path,
+                    format!("disks[{index}].path must be a string"),
+                ));
+            };
+            if Path::new(disk_path) == seed_path {
+                if disk.contains_key("num_queues") || disk.contains_key("queue_size") {
+                    return Err(persisted_device_queue_error(
+                        &path,
+                        format!(
+                            "disks[{index}] cloud-init seed ISO entry must not carry queue fields"
+                        ),
+                    ));
+                }
+                continue;
+            }
+            let existing_value = serde_json::Value::Object(disk.clone());
+            let existing = normalized_persisted_queue_config(
+                &existing_value,
+                DISK_DEFAULT_QUEUES,
+                &path,
+                "disk",
+            )?;
+            validate_disk_queue_config(existing, existing_boot_vcpus).map_err(|reason| {
+                persisted_device_queue_error(
+                    &path,
+                    format!("disks[{index}] queueing is invalid for {existing_boot_vcpus} boot vCPUs: {reason}"),
+                )
+            })?;
+            write_normalized_queue_fields(disk, target.disk, DISK_DEFAULT_QUEUES);
+        }
+    }
+    if let Some(net_value) = object.get_mut("net") {
+        let Some(net) = net_value.as_array_mut() else {
+            return Err(persisted_device_queue_error(&path, "net must be an array"));
+        };
+        for (index, entry) in net.iter_mut().enumerate() {
+            let Some(nic) = entry.as_object_mut() else {
+                return Err(persisted_device_queue_error(
+                    &path,
+                    format!("net[{index}] must be an object"),
+                ));
+            };
+            let existing_value = serde_json::Value::Object(nic.clone());
+            let existing = normalized_persisted_queue_config(
+                &existing_value,
+                NET_DEFAULT_QUEUES,
+                &path,
+                "network",
+            )?;
+            validate_net_queue_config(existing, existing_boot_vcpus).map_err(|reason| {
+                persisted_device_queue_error(
+                    &path,
+                    format!("net[{index}] queueing is invalid for {existing_boot_vcpus} boot vCPUs: {reason}"),
+                )
+            })?;
+            write_normalized_queue_fields(nic, target.net, NET_DEFAULT_QUEUES);
+        }
+    }
+    Ok(())
+}
+
+fn verify_canonical_device_queue_entry(
+    entry: &serde_json::Map<String, serde_json::Value>,
+    defaults: DeviceQueueConfig,
+    expected: DeviceQueueConfig,
+    path: &Path,
+    label: &str,
+) -> Result<(), ChvError> {
+    let value = serde_json::Value::Object(entry.clone());
+    let normalized = normalized_persisted_queue_config(&value, defaults, path, label)?;
+    if normalized != expected {
+        return Err(persisted_device_queue_error(
+            path,
+            format!(
+                "{label} queueing is {} but the target boot vCPU configuration requires {}",
+                normalized.describe(),
+                expected.describe()
+            ),
+        ));
+    }
+    let canonical_num_queues = if expected.num_queues == defaults.num_queues {
+        entry.get("num_queues").is_none()
+    } else {
+        entry.get("num_queues").and_then(serde_json::Value::as_u64)
+            == Some(u64::from(expected.num_queues))
+    };
+    if !canonical_num_queues {
+        return Err(persisted_device_queue_error(
+            path,
+            format!(
+                "{label} num_queues must be present only when non-default for {} boot vCPUs",
+                expected.num_queues
+            ),
+        ));
+    }
+    let canonical_queue_size = if expected.queue_size == defaults.queue_size {
+        entry.get("queue_size").is_none()
+    } else {
+        entry.get("queue_size").and_then(serde_json::Value::as_u64)
+            == Some(u64::from(expected.queue_size))
+    };
+    if !canonical_queue_size {
+        return Err(persisted_device_queue_error(
+            path,
+            format!(
+                "{label} queue_size must be present only when non-default for {} boot vCPUs",
+                expected.queue_size
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Verify every persisted data disk and NIC entry carries the canonical queue
+/// layout derived from `target_boot_vcpus` (default keys omitted), and that
+/// the seed ISO remains excluded. Used before replacing the config and on the
+/// post-rename readback.
+fn verify_persisted_device_queues(
+    payload: &serde_json::Value,
+    vm_dir: &Path,
+    target_boot_vcpus: u32,
+) -> Result<(), ChvError> {
+    let path = vm_config_file(vm_dir);
+    let target = derive_boot_vcpu_queues(target_boot_vcpus)
+        .map_err(|reason| persisted_device_queue_error(&path, reason))?;
+    let seed_path = vm_dir.join("seed.iso");
+    let Some(object) = payload.as_object() else {
+        return Err(ChvError::Internal {
+            reason: "persisted vm-config payload is not a JSON object".to_string(),
+        });
+    };
+    if let Some(disks_value) = object.get("disks") {
+        let Some(disks) = disks_value.as_array() else {
+            return Err(persisted_device_queue_error(
+                &path,
+                "disks must be an array",
+            ));
+        };
+        for (index, entry) in disks.iter().enumerate() {
+            let Some(disk) = entry.as_object() else {
+                return Err(persisted_device_queue_error(
+                    &path,
+                    format!("disks[{index}] must be an object"),
+                ));
+            };
+            let Some(disk_path) = disk.get("path").and_then(serde_json::Value::as_str) else {
+                return Err(persisted_device_queue_error(
+                    &path,
+                    format!("disks[{index}].path must be a string"),
+                ));
+            };
+            if Path::new(disk_path) == seed_path {
+                if disk.contains_key("num_queues") || disk.contains_key("queue_size") {
+                    return Err(persisted_device_queue_error(
+                        &path,
+                        format!(
+                            "disks[{index}] cloud-init seed ISO entry must not carry queue fields"
+                        ),
+                    ));
+                }
+                continue;
+            }
+            verify_canonical_device_queue_entry(
+                disk,
+                DISK_DEFAULT_QUEUES,
+                target.disk,
+                &path,
+                &format!("disks[{index}]"),
+            )?;
+        }
+    }
+    if let Some(net_value) = object.get("net") {
+        let Some(net) = net_value.as_array() else {
+            return Err(persisted_device_queue_error(&path, "net must be an array"));
+        };
+        for (index, entry) in net.iter().enumerate() {
+            let Some(nic) = entry.as_object() else {
+                return Err(persisted_device_queue_error(
+                    &path,
+                    format!("net[{index}] must be an object"),
+                ));
+            };
+            verify_canonical_device_queue_entry(
+                nic,
+                NET_DEFAULT_QUEUES,
+                target.net,
+                &path,
+                &format!("net[{index}]"),
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -5796,7 +7194,15 @@ where
             path.display()
         ),
     })?;
+    let existing_boot_vcpus = existing.0;
+    // Validate the full persisted device projection before any no-op return,
+    // memory-only rewrite, or vCPU queue rewrite. Malformed disks/NICs/queues
+    // must fail closed even when the boot vCPU count does not change. This is
+    // read-only: valid memory-only updates keep device fields untouched and
+    // skip the queue rewrite below.
+    persisted_vm_has_data_disk_or_nic(&payload, vm_dir)?;
     let compute_matches = existing == (cpus, memory_bytes);
+    let reconcile_device_queues = existing_boot_vcpus != cpus;
     let platform_matches = match (platform, platform_vm_id) {
         (Some(identity), Some(vm_id)) => {
             persisted_platform_matches_identity(&payload, vm_id, identity)?
@@ -5807,7 +7213,13 @@ where
         return Ok(());
     }
     if !compute_matches {
-        rewrite_persisted_compute_payload(&mut payload, cpus, memory_bytes)?;
+        rewrite_persisted_compute_payload(
+            &mut payload,
+            vm_dir,
+            existing_boot_vcpus,
+            cpus,
+            memory_bytes,
+        )?;
     }
     if let (Some(identity), Some(vm_id)) = (platform, platform_vm_id) {
         rewrite_persisted_platform_payload(&mut payload, vm_id, identity)?;
@@ -5828,6 +7240,9 @@ where
                 path.display()
             ),
         });
+    }
+    if reconcile_device_queues {
+        verify_persisted_device_queues(&intended, vm_dir, cpus)?;
     }
     if let (Some(identity), Some(vm_id)) = (platform, platform_vm_id) {
         if !persisted_platform_matches_identity(&intended, vm_id, identity)? {
@@ -5883,15 +7298,38 @@ where
             ),
         });
     }
-    if let (Some(identity), Some(vm_id)) = (platform, platform_vm_id) {
-        if !persisted_platform_matches_identity(&readback_payload, vm_id, identity)? {
-            return Err(ChvError::OutcomeUnknown {
+    if reconcile_device_queues {
+        verify_persisted_device_queues(&readback_payload, vm_dir, cpus).map_err(|error| {
+            ChvError::OutcomeUnknown {
                 operation: "vm.update-compute".to_string(),
                 reason: format!(
-                    "updated vm-config {} readback did not converge to the target platform identity",
+                    "updated vm-config {} readback did not converge to the target device queues: {error}",
                     path.display()
                 ),
-            });
+            }
+        })?;
+    }
+    if let (Some(identity), Some(vm_id)) = (platform, platform_vm_id) {
+        match persisted_platform_matches_identity(&readback_payload, vm_id, identity) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(ChvError::OutcomeUnknown {
+                    operation: "vm.update-compute".to_string(),
+                    reason: format!(
+                        "updated vm-config {} readback did not converge to the target platform identity",
+                        path.display()
+                    ),
+                });
+            }
+            Err(error) => {
+                return Err(ChvError::OutcomeUnknown {
+                    operation: "vm.update-compute".to_string(),
+                    reason: format!(
+                        "updated vm-config {} readback could not verify the target platform identity: {error}",
+                        path.display()
+                    ),
+                });
+            }
         }
     }
     Ok(())
@@ -6216,6 +7654,7 @@ where
                 path.display()
             ),
         })?;
+    let expected_queues = derive_persisted_device_queues(&payload, &path)?.disk;
     let Some(object) = payload.as_object_mut() else {
         return Err(ChvError::Internal {
             reason: format!(
@@ -6279,6 +7718,25 @@ where
         } else {
             disk_obj.remove("direct");
         }
+        // #1252a: an existing projection is only rewritten when its normalized
+        // queueing already matches the effective boot intent. A conflicting
+        // live/persisted queue layout must fail closed instead of being
+        // silently rewritten to claim a layout the guest does not have.
+        let existing_value = serde_json::Value::Object(disk_obj.clone());
+        let existing_queues =
+            normalized_persisted_queue_config(&existing_value, DISK_DEFAULT_QUEUES, &path, "disk")?;
+        if existing_queues != expected_queues {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist disk for the next boot: {} existing entry queueing is {} but the \
+                     persisted boot vCPU configuration requires {}",
+                    path.display(),
+                    existing_queues.describe(),
+                    expected_queues.describe()
+                ),
+            });
+        }
+        write_normalized_queue_fields(disk_obj, expected_queues, DISK_DEFAULT_QUEUES);
     } else {
         let mut disk_obj = serde_json::Map::new();
         disk_obj.insert("path".into(), serde_json::Value::from(path_text));
@@ -6301,9 +7759,10 @@ where
         if params.direct {
             disk_obj.insert("direct".into(), serde_json::Value::from(true));
         }
+        insert_non_default_queue_fields(&mut disk_obj, expected_queues, DISK_DEFAULT_QUEUES);
         disks.push(serde_json::Value::Object(disk_obj));
     }
-    verify_persisted_disk(&payload, &path, params)?;
+    verify_persisted_disk(&payload, &path, params, expected_queues)?;
     let payload = payload.to_string();
     match write_config(&path, &payload) {
         Ok(()) => {}
@@ -6367,14 +7826,14 @@ where
                 path.display()
             ),
         })?;
-    verify_persisted_disk(&persisted, &path, params)
+    verify_persisted_disk(&persisted, &path, params, expected_queues)
 }
 
 /// Durable sidecar metadata for Core-managed network attachments, kept beside
-/// `vm-config.json` because CH's `net` entries must stay exactly
-/// `{id, mac, tap}`. Stores the addressing needed to rebuild the cloud-init
-/// seed after attach/detach/replace and to restore nwd DHCP reservations on
-/// rollback.
+/// `vm-config.json` because CH's `net` entries carry only the device contract
+/// (`id`, `mac`, `tap`, plus derived queueing when non-default). Stores the
+/// addressing needed to rebuild the cloud-init seed after attach/detach/
+/// replace and to restore nwd DHCP reservations on rollback.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PersistedNetworkAttachmentMetadata {
     pub port_id: String,
@@ -6388,7 +7847,7 @@ pub(crate) struct PersistedNetworkAttachmentMetadata {
     pub gateway: String,
 }
 
-const VM_NETWORK_METADATA_FILE_NAME: &str = "network-attachments.json";
+pub const VM_NETWORK_METADATA_FILE_NAME: &str = "network-attachments.json";
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct PersistedNetworkAttachmentsFile {
@@ -6433,7 +7892,7 @@ pub(crate) fn read_network_attachment_metadata(
     Ok(file.attachments)
 }
 
-fn write_network_attachment_metadata_confined(
+pub(crate) fn write_network_attachment_metadata_confined(
     vm_dir: &Path,
     metadata: &[PersistedNetworkAttachmentMetadata],
 ) -> Result<(), ChvError> {
@@ -6459,6 +7918,137 @@ fn write_network_attachment_metadata_confined(
                 vm_dir.display()
             ),
         })
+}
+
+/// Derive the durable network attachment sidecar entries from the exact NICs
+/// that are about to be persisted into `vm-config.json`. Every emitted NIC
+/// must carry its stable port id so the payload and sidecar cannot diverge.
+pub(crate) fn build_persisted_network_attachment_metadata(
+    config: &VmConfig,
+) -> Result<Vec<PersistedNetworkAttachmentMetadata>, ChvError> {
+    let mut metadata = Vec::new();
+    for (index, nic) in config.nics.iter().enumerate() {
+        if nic.tap_name.is_empty() {
+            continue;
+        }
+        let port_id = nic
+            .id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| ChvError::Internal {
+                reason: format!(
+                    "cannot persist network attachment metadata for vm {}: nics[{index}] has no stable id",
+                    config.vm_id
+                ),
+            })?;
+        if port_id.trim() != port_id {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist network attachment metadata for vm {}: nics[{index}] port id {port_id:?} has leading/trailing whitespace",
+                    config.vm_id
+                ),
+            });
+        }
+        if nic.network_id.is_empty() {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist network attachment metadata for vm {}: nics[{index}].network_id is empty",
+                    config.vm_id
+                ),
+            });
+        }
+        let attachment_id = match decode_network_port_id(port_id) {
+            Some((attachment_id, network_ref)) => {
+                if network_ref != nic.network_id {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "cannot persist network attachment metadata for vm {}: nics[{index}] port id {port_id:?} carries network {network_ref:?} but network_id is {:?}",
+                            config.vm_id, nic.network_id
+                        ),
+                    });
+                }
+                attachment_id.to_string()
+            }
+            None => {
+                if port_id.contains(':') {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "cannot persist network attachment metadata for vm {}: nics[{index}] port id {port_id:?} is ambiguous (colon-bearing but not encoded)",
+                            config.vm_id
+                        ),
+                    });
+                }
+                port_id.to_string()
+            }
+        };
+        if metadata
+            .iter()
+            .any(|entry: &PersistedNetworkAttachmentMetadata| entry.port_id == port_id)
+        {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist network attachment metadata for vm {}: duplicate port id {port_id:?}",
+                    config.vm_id
+                ),
+            });
+        }
+        metadata.push(PersistedNetworkAttachmentMetadata {
+            port_id: port_id.to_string(),
+            attachment_id,
+            network_id: nic.network_id.clone(),
+            mac_address: nic.mac_address.clone(),
+            ip_address: nic.ip_address.clone(),
+            cidr: nic.cidr.clone(),
+            gateway: nic.gateway.clone(),
+        });
+    }
+    Ok(metadata)
+}
+
+fn persist_create_vm_artifacts_with_payload(
+    config: &VmConfig,
+    vm_dir: &Path,
+    payload_body: &str,
+) -> Result<(), ChvError> {
+    let metadata = build_persisted_network_attachment_metadata(config)?;
+    let metadata_path = vm_dir.join(VM_NETWORK_METADATA_FILE_NAME);
+    let wrote_metadata = !metadata.is_empty();
+    if wrote_metadata {
+        write_network_attachment_metadata_confined(vm_dir, &metadata)?;
+    } else if let Err(error) = std::fs::remove_file(&metadata_path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            warn!(
+                vm_id = %config.vm_id,
+                path = %metadata_path.display(),
+                %error,
+                "failed to remove stale network attachment metadata during create"
+            );
+        }
+    }
+    if let Err(error) = write_vm_config_file_confined(vm_dir, payload_body) {
+        if wrote_metadata {
+            let _ = std::fs::remove_file(&metadata_path);
+        }
+        return Err(ChvError::Internal {
+            reason: format!(
+                "cannot persist vm-config.json for vm {}: {error}",
+                config.vm_id
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Build and durably persist the create-time `vm-config.json` plus the
+/// matching network attachment metadata sidecar. Used by the mock adapter so
+/// integration tests exercise the same durable artifacts as production.
+pub(crate) fn persist_create_vm_artifacts(
+    config: &VmConfig,
+    vm_dir: &Path,
+    seed_iso_path: Option<&Path>,
+) -> Result<(), ChvError> {
+    let payload = build_vm_create_payload(config, seed_iso_path, vm_dir)?;
+    persist_create_vm_artifacts_with_payload(config, vm_dir, &payload.to_string())
 }
 
 fn apply_network_metadata_change(
@@ -6795,6 +8385,7 @@ fn seed_nics_from_persisted(
                 .unwrap_or_else(|| (String::new(), DEFAULT_NIC_CIDR.to_string(), String::new())),
         };
         nics.push(crate::adapter::VmNicConfig {
+            id: port.id.clone(),
             network_id,
             mac_address: port.mac,
             ip_address,
@@ -7038,7 +8629,7 @@ pub(crate) struct PersistedNetworkPort {
 /// stopped VM's config without a second authority (the Core desired state has
 /// already moved on by execution time). nwd derives its compact tap name from
 /// this value by hashing, so length is not constrained.
-pub(crate) fn network_port_id(attachment_id: &str, network_ref: &str) -> String {
+pub fn network_port_id(attachment_id: &str, network_ref: &str) -> String {
     format!("{attachment_id}::{network_ref}")
 }
 
@@ -7048,7 +8639,7 @@ pub(crate) fn network_port_id(attachment_id: &str, network_ref: &str) -> String 
 /// containing a colon in either component (including ambiguous values such as
 /// attachment `a` + network `net::x`). Callers must fail closed rather than
 /// prefix-matching such values.
-pub(crate) fn decode_network_port_id(id: &str) -> Option<(&str, &str)> {
+pub fn decode_network_port_id(id: &str) -> Option<(&str, &str)> {
     let (attachment_id, network_ref) = id.split_once("::")?;
     if attachment_id.is_empty()
         || network_ref.is_empty()
@@ -7063,7 +8654,7 @@ pub(crate) fn decode_network_port_id(id: &str) -> Option<(&str, &str)> {
 /// Exact attachment match for a persisted port id: either the legacy bare
 /// attachment id, or an unambiguous `<attachment_id>::<network_ref>` id whose
 /// decoded attachment component equals `attachment_id`.
-pub(crate) fn network_port_matches_attachment(id: &str, attachment_id: &str) -> bool {
+pub fn network_port_matches_attachment(id: &str, attachment_id: &str) -> bool {
     if attachment_id.is_empty() || attachment_id.contains(':') {
         return false;
     }
@@ -7103,6 +8694,256 @@ mod network_port_id_tests {
         // Legacy bare attachment ids remain readable.
         assert!(network_port_matches_attachment("a", "a"));
     }
+}
+
+/// Identity version recovered from durable VM artifacts for one attachment.
+///
+/// `Encoded` is the #1252a `<attachment_id>::<network_ref>` port id;
+/// `Legacy` is either the literal pre-#1252a bare id or the deterministic
+/// legacy `{vm_id}-{network_ref}` id that older creates handed to nwd.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersistedNetworkPortIdentity {
+    Encoded(String),
+    Legacy(String),
+}
+
+impl PersistedNetworkPortIdentity {
+    pub fn port_id(&self) -> &str {
+        match self {
+            Self::Encoded(id) | Self::Legacy(id) => id,
+        }
+    }
+}
+
+fn network_attachment_identity_conflict(
+    attachment_id: &str,
+    reason: impl std::fmt::Display,
+) -> ChvError {
+    ChvError::Conflict {
+        resource: "network_attachment".to_string(),
+        id: format!("{attachment_id}: {reason}"),
+    }
+}
+
+fn classify_persisted_port_id(
+    attachment_id: &str,
+    network_id: &str,
+    vm_id: &str,
+    port_id: &str,
+) -> Result<PersistedNetworkPortIdentity, ChvError> {
+    if port_id.is_empty() {
+        return Err(network_attachment_identity_conflict(
+            attachment_id,
+            "empty persisted port id",
+        ));
+    }
+    if port_id.contains(':') {
+        let Some((stored_attachment, stored_network)) = decode_network_port_id(port_id) else {
+            return Err(network_attachment_identity_conflict(
+                attachment_id,
+                format!("ambiguous colon-containing persisted port id {port_id:?}"),
+            ));
+        };
+        if stored_attachment != attachment_id || stored_network != network_id {
+            return Err(network_attachment_identity_conflict(
+                attachment_id,
+                format!(
+                    "persisted encoded port id {port_id:?} does not match attachment {attachment_id:?} on network {network_id:?}"
+                ),
+            ));
+        }
+        return Ok(PersistedNetworkPortIdentity::Encoded(network_port_id(
+            attachment_id,
+            network_id,
+        )));
+    }
+    if port_id == attachment_id {
+        // A bare persisted id is old format. Older creates had no explicit
+        // `net[].id`; if one is present the attached id was literal, so keep
+        // it rather than guessing a different encoded id.
+        return Ok(PersistedNetworkPortIdentity::Legacy(port_id.to_string()));
+    }
+    // Legacy id-less entries derive their nwd id from vm + network.
+    if port_id == chv_hypervisor_api::resources::nic_id(vm_id, network_id) {
+        return Ok(PersistedNetworkPortIdentity::Legacy(port_id.to_string()));
+    }
+    Err(network_attachment_identity_conflict(
+        attachment_id,
+        format!("persisted port id {port_id:?} does not match attachment {attachment_id:?}"),
+    ))
+}
+
+/// Resolve one attachment's authoritative port id from durable VM artifacts.
+///
+/// Precedence is fail-closed: a matching sidecar entry or explicit
+/// `vm-config.json` `net[].id` is authoritative; id-less legacy entries are
+/// accepted only when exactly one entry matches the attachment MAC, and map to
+/// the legacy `{vm_id}-{network_ref}` nwd id. Ambiguous, conflicting, or
+/// colon-ambiguous persisted identities return [`ChvError::Conflict`] instead
+/// of guessing. `Ok(None)` means neither the config nor the sidecar contains
+/// evidence for this attachment.
+pub fn resolve_persisted_network_port_identity(
+    vm_id: &str,
+    vm_dir: &Path,
+    attachment_id: &str,
+    network_id: &str,
+    mac_address: &str,
+) -> Result<Option<PersistedNetworkPortIdentity>, ChvError> {
+    if attachment_id.is_empty() || attachment_id.contains(':') {
+        return Err(network_attachment_identity_conflict(
+            attachment_id,
+            "attachment id is empty or colon-ambiguous",
+        ));
+    }
+    let config_present = vm_config_file(vm_dir).is_file();
+    let ports = if config_present {
+        Some(read_persisted_network_ports(vm_dir)?)
+    } else {
+        None
+    };
+    let sidecar = read_network_attachment_metadata(vm_dir)?;
+    let mut sidecar_matches = sidecar.iter().filter(|entry| {
+        entry.attachment_id == attachment_id
+            || network_port_matches_attachment(&entry.port_id, attachment_id)
+    });
+    let sidecar_entry = sidecar_matches.next();
+    if sidecar_matches.next().is_some() {
+        return Err(network_attachment_identity_conflict(
+            attachment_id,
+            "multiple sidecar metadata entries match this attachment",
+        ));
+    }
+    if let Some(entry) = sidecar_entry {
+        // A sidecar mismatch against its own attachment/network is corrupt,
+        // not a reason to silently fall back to another id.
+        if !entry.attachment_id.is_empty() && entry.attachment_id != attachment_id {
+            return Err(network_attachment_identity_conflict(
+                attachment_id,
+                "sidecar metadata attachment mismatch",
+            ));
+        }
+        if !entry.network_id.is_empty() && entry.network_id != network_id {
+            return Err(network_attachment_identity_conflict(
+                attachment_id,
+                format!(
+                    "sidecar metadata network {:?} does not match attachment network {:?}",
+                    entry.network_id, network_id
+                ),
+            ));
+        }
+    }
+
+    if let Some(ports) = ports.as_ref() {
+        if let Some(ambiguous) = ports
+            .iter()
+            .filter_map(|port| port.id.as_deref())
+            .find(|id| id.contains(':') && decode_network_port_id(id).is_none())
+        {
+            return Err(network_attachment_identity_conflict(
+                attachment_id,
+                format!("ambiguous colon-containing persisted port id {ambiguous:?}"),
+            ));
+        }
+        let mut explicit_matches = ports.iter().filter(|port| {
+            port.id
+                .as_deref()
+                .is_some_and(|id| network_port_matches_attachment(id, attachment_id))
+        });
+        let explicit = explicit_matches.next();
+        if explicit_matches.next().is_some() {
+            return Err(network_attachment_identity_conflict(
+                attachment_id,
+                "multiple persisted net entries match this attachment",
+            ));
+        }
+        if let Some(entry) = explicit {
+            let id = entry.id.as_deref().unwrap_or_default();
+            let identity = classify_persisted_port_id(attachment_id, network_id, vm_id, id)?;
+            if let Some(sidecar_entry) = sidecar_entry {
+                if sidecar_entry.port_id != identity.port_id() {
+                    return Err(network_attachment_identity_conflict(
+                        attachment_id,
+                        format!(
+                            "sidecar port id {:?} disagrees with persisted net id {:?}",
+                            sidecar_entry.port_id,
+                            identity.port_id()
+                        ),
+                    ));
+                }
+            }
+            return Ok(Some(identity));
+        }
+
+        let id_less: Vec<_> = ports.iter().filter(|port| port.id.is_none()).collect();
+        if !id_less.is_empty() {
+            let mac = sidecar_entry
+                .map(|entry| entry.mac_address.as_str())
+                .filter(|mac| !mac.trim().is_empty())
+                .unwrap_or(mac_address)
+                .trim();
+            if mac.is_empty() {
+                return Err(network_attachment_identity_conflict(
+                    attachment_id,
+                    "legacy id-less persisted entry exists but no MAC is available to resolve it",
+                ));
+            }
+            let matches: Vec<_> = id_less
+                .iter()
+                .filter(|entry| entry.mac.eq_ignore_ascii_case(mac))
+                .collect();
+            if matches.len() > 1 {
+                return Err(network_attachment_identity_conflict(
+                    attachment_id,
+                    format!("multiple legacy id-less persisted entries match MAC {mac}"),
+                ));
+            }
+            if !matches.is_empty() {
+                if let Some(sidecar_entry) = sidecar_entry {
+                    let identity = classify_persisted_port_id(
+                        attachment_id,
+                        network_id,
+                        vm_id,
+                        &sidecar_entry.port_id,
+                    )?;
+                    return Ok(Some(identity));
+                }
+                return Ok(Some(PersistedNetworkPortIdentity::Legacy(
+                    chv_hypervisor_api::resources::nic_id(vm_id, network_id),
+                )));
+            }
+            return Err(network_attachment_identity_conflict(
+                attachment_id,
+                format!("legacy id-less persisted entry exists but none matches MAC {mac}"),
+            ));
+        }
+    }
+
+    if let Some(sidecar_entry) = sidecar_entry {
+        let identity =
+            classify_persisted_port_id(attachment_id, network_id, vm_id, &sidecar_entry.port_id)?;
+        return Ok(Some(identity));
+    }
+    Ok(None)
+}
+
+/// Resolve just the authoritative nwd port id for one attachment from durable
+/// VM artifacts, preserving the legacy `{vm_id}-{network_ref}` mapping for
+/// pre-#1252a id-less payloads and failing closed on ambiguity.
+pub fn resolve_persisted_network_port_id(
+    vm_id: &str,
+    vm_dir: &Path,
+    attachment_id: &str,
+    network_id: &str,
+    mac_address: &str,
+) -> Result<Option<String>, ChvError> {
+    Ok(resolve_persisted_network_port_identity(
+        vm_id,
+        vm_dir,
+        attachment_id,
+        network_id,
+        mac_address,
+    )?
+    .map(|identity| identity.port_id().to_string()))
 }
 
 /// A target `net` entry for attach/replace.
@@ -7274,6 +9115,13 @@ where
                 path.display()
             ),
         })?;
+    let expected_queues = match change {
+        PersistedNetworkConfigChange::Upsert { .. }
+        | PersistedNetworkConfigChange::Replace { .. } => {
+            Some(derive_persisted_device_queues(&payload, &path)?.net)
+        }
+        PersistedNetworkConfigChange::Remove { .. } => None,
+    };
     let Some(object) = payload.as_object_mut() else {
         return Err(ChvError::Internal {
             reason: format!(
@@ -7299,7 +9147,12 @@ where
             attachment_id,
             entry,
         } => {
-            let object = serde_json::Map::from_iter([
+            let Some(queues) = expected_queues else {
+                return Err(ChvError::Internal {
+                    reason: "cannot persist network attachment for the next boot: internal error: Upsert requires derived effective net queues".to_string(),
+                });
+            };
+            let mut object = serde_json::Map::from_iter([
                 ("id".to_string(), serde_json::Value::from(entry.id.clone())),
                 (
                     "mac".to_string(),
@@ -7310,12 +9163,33 @@ where
                     serde_json::Value::from(entry.tap.clone()),
                 ),
             ]);
+            insert_non_default_queue_fields(&mut object, queues, NET_DEFAULT_QUEUES);
             if let Some(index) = find_persisted_network_entry(net, attachment_id, Some(&entry.mac))
             {
                 if let Some(existing) = net[index].as_object_mut() {
+                    let existing_value = serde_json::Value::Object(existing.clone());
+                    let existing_queues = normalized_persisted_queue_config(
+                        &existing_value,
+                        NET_DEFAULT_QUEUES,
+                        &path,
+                        "network",
+                    )?;
+                    if existing_queues != queues {
+                        return Err(ChvError::Internal {
+                            reason: format!(
+                                "cannot persist network attachment for the next boot: {} existing net \
+                                 entry queueing is {} but the persisted boot vCPU \
+                                 configuration requires {}",
+                                path.display(),
+                                existing_queues.describe(),
+                                queues.describe()
+                            ),
+                        });
+                    }
                     existing.insert("id".into(), serde_json::Value::from(entry.id.clone()));
                     existing.insert("mac".into(), serde_json::Value::from(entry.mac.clone()));
                     existing.insert("tap".into(), serde_json::Value::from(entry.tap.clone()));
+                    write_normalized_queue_fields(existing, queues, NET_DEFAULT_QUEUES);
                     changed = true;
                 } else {
                     return Err(ChvError::Internal {
@@ -7355,11 +9229,18 @@ where
                     ),
                 });
             };
-            let desired = serde_json::json!({
-                "id": new.id,
-                "mac": new.mac,
-                "tap": new.tap,
-            });
+            let Some(queues) = expected_queues else {
+                return Err(ChvError::Internal {
+                    reason: "cannot persist network attachment for the next boot: internal error: Replace requires derived effective net queues".to_string(),
+                });
+            };
+            let mut desired_map = serde_json::Map::from_iter([
+                ("id".to_string(), serde_json::Value::from(new.id.clone())),
+                ("mac".to_string(), serde_json::Value::from(new.mac.clone())),
+                ("tap".to_string(), serde_json::Value::from(new.tap.clone())),
+            ]);
+            insert_non_default_queue_fields(&mut desired_map, queues, NET_DEFAULT_QUEUES);
+            let desired = serde_json::Value::Object(desired_map);
             if net[index] == desired {
                 changed = false;
             } else {
@@ -7374,10 +9255,11 @@ where
                 target.insert("id".into(), serde_json::Value::from(new.id.clone()));
                 target.insert("mac".into(), serde_json::Value::from(new.mac.clone()));
                 target.insert("tap".into(), serde_json::Value::from(new.tap.clone()));
+                write_normalized_queue_fields(target, queues, NET_DEFAULT_QUEUES);
             }
         }
     }
-    verify_persisted_network_change(&payload, &path, change)?;
+    verify_persisted_network_change(&payload, &path, change, expected_queues)?;
     if !changed {
         return Ok(());
     }
@@ -7389,7 +9271,7 @@ where
                 path.display()
             ),
         })?;
-    verify_persisted_network_change(&intended, &path, change)?;
+    verify_persisted_network_change(&intended, &path, change, expected_queues)?;
     match write_config(&path, &serialized) {
         Ok(()) => {}
         Err(AtomicWriteError::BeforeRename(error)) => {
@@ -7447,13 +9329,14 @@ where
                 path.display()
             ),
         })?;
-    verify_persisted_network_change(&persisted, &path, change)
+    verify_persisted_network_change(&persisted, &path, change, expected_queues)
 }
 
 fn verify_persisted_network_change(
     payload: &serde_json::Value,
     path: &Path,
     change: &PersistedNetworkConfigChange,
+    expected_queues: Option<DeviceQueueConfig>,
 ) -> Result<(), ChvError> {
     let net = payload
         .get("net")
@@ -7480,6 +9363,21 @@ fn verify_persisted_network_change(
                         expected
                     ),
                 });
+        }
+        if let Some(expected_queues) = expected_queues {
+            let persisted_queues =
+                normalized_persisted_queue_config(entry, NET_DEFAULT_QUEUES, path, "network")?;
+            if persisted_queues != expected_queues {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot persist network attachment for the next boot: {} net entry \
+                         queueing is {} but the persisted boot vCPU configuration requires {}",
+                        path.display(),
+                        persisted_queues.describe(),
+                        expected_queues.describe()
+                    ),
+                });
+            }
         }
         Ok(())
     };
@@ -11323,12 +13221,24 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 );
             }
         }
-        if let Err(error) = write_vm_config_file_confined(vm_runtime_dir, &body) {
+        if let Err(error) = persist_create_vm_artifacts_with_payload(config, vm_runtime_dir, &body)
+        {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            let _ = std::fs::remove_file(vm_config_file(vm_runtime_dir));
+            let _ = std::fs::remove_file(vm_runtime_dir.join(VM_NETWORK_METADATA_FILE_NAME));
+            let _ = std::fs::remove_file(vm_runtime_dir.join(VM_PID_FILE_NAME));
+            remove_confined_socket_best_effort(
+                &config.api_socket_path,
+                &config.vm_id,
+                "api socket cleanup after create persistence failure",
+            );
             warn!(
                 vm_id = %config.vm_id,
-                error = %error,
-                "failed to persist vm-config.json; vm restart after a VMM exit will require re-create"
+                %error,
+                "failed to persist create state; refusing create instead of stranding incomplete durable artifacts"
             );
+            return Err(error);
         }
 
         if let Err(e) =
@@ -12126,6 +14036,12 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 vm_id,
                 "deleted vm config",
             );
+            remove_confined_regular_file_best_effort(
+                &vm_dir,
+                VM_NETWORK_METADATA_FILE_NAME,
+                vm_id,
+                "deleted vm network attachment metadata",
+            );
         }
         // G5: the VM (and with it the vsock device and its host-side
         // relay endpoint) is gone.
@@ -12202,6 +14118,37 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             })?;
         let target_cpus = cpus.unwrap_or(live_cpus);
         let target_memory = memory_bytes.unwrap_or(live_memory);
+
+        // #1252a: a live `vm.resize` cannot change the virtio queue layout of
+        // already-attached disks/NICs. A vCPU change on a VM with any
+        // non-seed data disk or NIC must therefore be applied by stopping the
+        // VM and updating compute for the next cold boot. Refuse BEFORE any
+        // persisted-config write or `vm.resize` request. Memory-only resizes
+        // and vCPU changes on device-free VMs keep the legacy behavior.
+        if target_cpus != live_cpus {
+            let config_path = vm_config_file(vm_dir);
+            let body =
+                std::fs::read_to_string(&config_path).map_err(|error| ChvError::Internal {
+                    reason: format!(
+                        "cannot resize vm {vm_id}: persisted config {} is unreadable: {error}",
+                        config_path.display()
+                    ),
+                })?;
+            let persisted: serde_json::Value =
+                serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+                    reason: format!(
+                        "cannot resize vm {vm_id}: persisted config {} is unparseable: {error}",
+                        config_path.display()
+                    ),
+                })?;
+            if persisted_vm_has_data_disk_or_nic(&persisted, vm_dir)? {
+                return Err(ChvError::Unimplemented {
+                    reason: format!(
+                        "live vm.resize cannot change vCPUs for vm {vm_id} from {live_cpus} to {target_cpus}: attached disks/NICs use virtio queue layouts derived from the boot vCPU count and cannot be requeued live; stop the VM and update compute for the next cold boot"
+                    ),
+                });
+            }
+        }
 
         info!(vm_id = %vm_id, ?cpus, ?memory_bytes, op = operation_id.unwrap_or("-"), "resizing vm via ch api");
 
@@ -12736,11 +14683,20 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         params: &AddDiskParams,
         operation_id: Option<&str>,
     ) -> Result<String, ChvError> {
+        // #1252a: serialize hot-add and derive effective queueing from the
+        // durable persisted config under the lifecycle lock before any CH
+        // request. Unreadable/malformed persisted boot vCPUs fail closed.
+        let _lifecycle = if task_holds_vm_lifecycle_lock(vm_id) {
+            None
+        } else {
+            Some(self.vm_op_lock(vm_id).lock_owned().await)
+        };
         let api_socket = self.get_vm_socket(vm_id).await?;
         let vm_dir = api_socket
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| api_socket.clone());
+        let expected_queues = read_persisted_device_queues(&vm_dir)?.disk;
 
         // E07: make the hot-add idempotent across an agent restart. A
         // replayed AttachVolume whose first attempt already hot-plugged the
@@ -12763,7 +14719,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 ));
             }
         };
-        match disk_replay_decision(params, live_disk) {
+        match disk_replay_decision(params, expected_queues, live_disk) {
             DiskReplayDecision::NotPresent => {}
             DiskReplayDecision::Accept => {
                 info!(vm_id = %vm_id, path = %params.path.display(), op = operation_id.unwrap_or("-"), "disk already present in the VMM; treating hot-add as an idempotent replay");
@@ -12811,6 +14767,18 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 // serial, so the payload must not claim the requested one.
                 return Err(serial_mismatch_refusal(params, live.as_deref(), &declared));
             }
+            DiskReplayDecision::RefuseQueueMismatch { live, expected } => {
+                warn!(
+                    vm_id = %vm_id,
+                    path = %params.path.display(),
+                    op = operation_id.unwrap_or("-"),
+                    marker = "ATTACH_DISK_QUEUE_MISMATCH",
+                    live_queues = %live.describe(),
+                    expected_queues = %expected.describe(),
+                    "refusing an attach: the live device queueing does not match the derived persisted queueing"
+                );
+                return Err(disk_queue_mismatch_refusal(params, live, expected));
+            }
             DiskReplayDecision::RefuseUninspectable => {
                 warn!(
                     vm_id = %vm_id,
@@ -12825,7 +14793,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
 
         info!(vm_id = %vm_id, path = %params.path.display(), op = operation_id.unwrap_or("-"), "hot-adding disk via ch api");
 
-        let body = add_disk_body(params);
+        let body = add_disk_body(params, expected_queues);
 
         let (status, response_body) = match Self::ch_api_request_with_body(
             &api_socket,
@@ -12845,7 +14813,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 // still refuses (#936); an unreadable re-inspection is an
                 // indeterminate live state, never a safe unwind.
                 return match inspect_live_disk(&api_socket, params).await {
-                    Ok(state) => match disk_replay_decision(params, state) {
+                    Ok(state) => match disk_replay_decision(params, expected_queues, state) {
                         DiskReplayDecision::Accept => {
                             persist_hot_added_disk(&vm_dir, params)?;
                             Ok(String::new())
@@ -12858,6 +14826,9 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                         }
                         DiskReplayDecision::RefuseSerialMismatch { live, declared } => {
                             Err(serial_mismatch_refusal(params, live.as_deref(), &declared))
+                        }
+                        DiskReplayDecision::RefuseQueueMismatch { live, expected } => {
+                            Err(disk_queue_mismatch_refusal(params, live, expected))
                         }
                         DiskReplayDecision::RefuseUninspectable => {
                             Err(uninspectable_live_disk_refusal(params))
@@ -12879,7 +14850,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             // the add before returning a non-2xx or while the response was
             // dropped.
             return match inspect_live_disk(&api_socket, params).await {
-                Ok(state) => match disk_replay_decision(params, state) {
+                Ok(state) => match disk_replay_decision(params, expected_queues, state) {
                     DiskReplayDecision::Accept => {
                         persist_hot_added_disk(&vm_dir, params)?;
                         Ok(response_body)
@@ -12890,6 +14861,9 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                     }
                     DiskReplayDecision::RefuseSerialMismatch { live, declared } => {
                         Err(serial_mismatch_refusal(params, live.as_deref(), &declared))
+                    }
+                    DiskReplayDecision::RefuseQueueMismatch { live, expected } => {
+                        Err(disk_queue_mismatch_refusal(params, live, expected))
                     }
                     DiskReplayDecision::RefuseUninspectable => {
                         Err(uninspectable_live_disk_refusal(params))
@@ -12919,7 +14893,21 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         params: &AddDiskParams,
         operation_id: Option<&str>,
     ) -> Result<chv_hypervisor_api::AddedDiskObservation, ChvError> {
+        // #1252a: observation derives the expected queueing from durable
+        // persisted config; keep that read serialized with the lifecycle
+        // operation that wrote the config, unless an outer adapter wrapper
+        // already holds this VM's lock on our task.
+        let _lifecycle = if task_holds_vm_lifecycle_lock(vm_id) {
+            None
+        } else {
+            Some(self.vm_op_lock(vm_id).lock_owned().await)
+        };
         let api_socket = self.get_vm_socket(vm_id).await?;
+        let vm_dir = api_socket
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| api_socket.clone());
+        let expected_queues = read_persisted_device_queues(&vm_dir)?.disk;
         let live = inspect_live_disk(&api_socket, params).await.map_err(|error| {
             warn!(vm_id = %vm_id, op = operation_id.unwrap_or("-"), error = %error, "could not observe the hot-added disk");
             ChvError::AttachDiskLiveStateUnknown {
@@ -12927,12 +14915,13 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 reason: format!("live VMM inspection failed after vm.add-disk: {error}"),
             }
         })?;
-        Ok(match disk_replay_decision(params, live) {
+        Ok(match disk_replay_decision(params, expected_queues, live) {
             DiskReplayDecision::Accept => chv_hypervisor_api::AddedDiskObservation::Present,
             DiskReplayDecision::NotPresent => chv_hypervisor_api::AddedDiskObservation::Absent,
             DiskReplayDecision::RefuseBuffered
             | DiskReplayDecision::RefuseImageTypeMismatch { .. }
             | DiskReplayDecision::RefuseSerialMismatch { .. }
+            | DiskReplayDecision::RefuseQueueMismatch { .. }
             | DiskReplayDecision::RefuseUninspectable => {
                 chv_hypervisor_api::AddedDiskObservation::Uninspectable
             }
@@ -12970,7 +14959,21 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         params: &AddNetParams,
         operation_id: Option<&str>,
     ) -> Result<String, ChvError> {
+        // #1252a: hot-add derives queueing from the durable persisted config
+        // under the per-VM lifecycle lock before any CH request. The live
+        // network attach wrapper already holds that lock on this task; avoid
+        // self-deadlocking there while still locking every direct caller.
+        let _lifecycle = if task_holds_vm_lifecycle_lock(vm_id) {
+            None
+        } else {
+            Some(self.vm_op_lock(vm_id).lock_owned().await)
+        };
         let api_socket = self.get_vm_socket(vm_id).await?;
+        let vm_dir = api_socket
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| api_socket.clone());
+        let expected_queues = read_persisted_device_queues(&vm_dir)?.net;
 
         info!(vm_id = %vm_id, tap = %params.tap_name, mac = %params.mac_address, op = operation_id.unwrap_or("-"), "hot-adding net via ch api");
 
@@ -12993,13 +14996,29 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                     ));
                 }
             };
-            match live {
-                LiveNetState::Absent => {}
-                LiveNetState::Present => {
+            match net_replay_decision(live, expected_queues) {
+                NetReplayDecision::NotPresent => {}
+                NetReplayDecision::Accept => {
                     info!(vm_id = %vm_id, tap = %params.tap_name, mac = %params.mac_address, op = operation_id.unwrap_or("-"), "NIC already present in the VMM; treating vm.add-net as an idempotent replay");
                     return Ok("already-present".to_string());
                 }
-                LiveNetState::Uninspectable => {
+                NetReplayDecision::RefuseQueueMismatch { live, expected } => {
+                    warn!(
+                        vm_id = %vm_id,
+                        tap = %params.tap_name,
+                        mac = %params.mac_address,
+                        op = operation_id.unwrap_or("-"),
+                        marker = "ATTACH_NET_QUEUE_MISMATCH",
+                        live_queues = %live.describe(),
+                        expected_queues = %expected.describe(),
+                        "refusing vm.add-net: live NIC queueing does not match the derived persisted queueing"
+                    );
+                    return Err(net_live_spec_refusal(
+                        params,
+                        net_queue_mismatch_reason(live, expected),
+                    ));
+                }
+                NetReplayDecision::RefuseUninspectable => {
                     warn!(
                         vm_id = %vm_id,
                         tap = %params.tap_name,
@@ -13016,19 +15035,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             }
         }
 
-        let mut obj = serde_json::Map::new();
-        obj.insert(
-            "tap".to_string(),
-            serde_json::Value::from(params.tap_name.clone()),
-        );
-        obj.insert(
-            "mac".to_string(),
-            serde_json::Value::from(params.mac_address.clone()),
-        );
-        if let Some(ref id) = params.id {
-            obj.insert("id".to_string(), serde_json::Value::from(id.clone()));
-        }
-        let body = serde_json::Value::Object(obj).to_string();
+        let body = add_net_body(params, expected_queues);
 
         let response =
             Self::ch_api_request_with_body(&api_socket, "PUT", "/api/v1/vm.add-net", Some(&body))
@@ -13040,9 +15047,23 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 // Re-inspection is the single-writer guard: only proven
                 // present converges; only proven absent is unwindable.
                 return match inspect_live_net(&api_socket, params).await {
-                    Ok(LiveNetState::Present) => Ok(String::new()),
-                    Ok(LiveNetState::Absent) => Err(net_not_applied(error)),
-                    Ok(LiveNetState::Uninspectable) | Err(_) => Err(net_live_state_unknown(
+                    Ok(state) => match net_replay_decision(state, expected_queues) {
+                        NetReplayDecision::Accept => Ok(String::new()),
+                        NetReplayDecision::NotPresent => Err(net_not_applied(error)),
+                        NetReplayDecision::RefuseQueueMismatch { live, expected } => {
+                            Err(net_live_spec_refusal(
+                                params,
+                                net_queue_mismatch_reason(live, expected),
+                            ))
+                        }
+                        NetReplayDecision::RefuseUninspectable => Err(net_live_state_unknown(
+                            params,
+                            format!(
+                                "vm.add-net failed ({error}) and the follow-up inspection could not prove the live NIC state"
+                            ),
+                        )),
+                    },
+                    Err(_) => Err(net_live_state_unknown(
                         params,
                         format!(
                             "vm.add-net failed ({error}) and the follow-up inspection could not prove the live NIC state"
@@ -13055,9 +15076,23 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         if let Err(error) = Self::expect_status(status, "vm.add-net") {
             if explicit_id.is_some() {
                 return match inspect_live_net(&api_socket, params).await {
-                    Ok(LiveNetState::Present) => Ok(response_body),
-                    Ok(LiveNetState::Absent) => Err(net_not_applied(error)),
-                    Ok(LiveNetState::Uninspectable) | Err(_) => Err(net_live_state_unknown(
+                    Ok(state) => match net_replay_decision(state, expected_queues) {
+                        NetReplayDecision::Accept => Ok(response_body),
+                        NetReplayDecision::NotPresent => Err(net_not_applied(error)),
+                        NetReplayDecision::RefuseQueueMismatch { live, expected } => {
+                            Err(net_live_spec_refusal(
+                                params,
+                                net_queue_mismatch_reason(live, expected),
+                            ))
+                        }
+                        NetReplayDecision::RefuseUninspectable => Err(net_live_state_unknown(
+                            params,
+                            format!(
+                                "vm.add-net returned status {status} ({error}) and the follow-up inspection could not prove the live NIC state"
+                            ),
+                        )),
+                    },
+                    Err(_) => Err(net_live_state_unknown(
                         params,
                         format!(
                             "vm.add-net returned status {status} ({error}) and the follow-up inspection could not prove the live NIC state"
@@ -13076,6 +15111,14 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         params: &AddNetParams,
         operation_id: Option<&str>,
     ) -> Result<chv_hypervisor_api::AddedNetObservation, ChvError> {
+        // #1252a: observation derives the expected queueing from durable
+        // persisted config under the lifecycle lock (the live network attach
+        // wrapper marks that it already holds the lock on this task).
+        let _lifecycle = if task_holds_vm_lifecycle_lock(vm_id) {
+            None
+        } else {
+            Some(self.vm_op_lock(vm_id).lock_owned().await)
+        };
         let api_socket = self.get_vm_socket(vm_id).await?;
         let Some(_) = params
             .id
@@ -13088,6 +15131,11 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 reason: "added-net observation requires an explicit device id".to_string(),
             });
         };
+        let vm_dir = api_socket
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| api_socket.clone());
+        let expected_queues = read_persisted_device_queues(&vm_dir)?.net;
         let live = inspect_live_net(&api_socket, params).await.map_err(|error| {
             warn!(vm_id = %vm_id, op = operation_id.unwrap_or("-"), error = %error, "could not observe the hot-added NIC");
             net_live_state_unknown(
@@ -13095,10 +15143,13 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 format!("live VMM inspection failed after vm.add-net: {error}"),
             )
         })?;
-        Ok(match live {
-            LiveNetState::Present => chv_hypervisor_api::AddedNetObservation::Present,
-            LiveNetState::Absent => chv_hypervisor_api::AddedNetObservation::Absent,
-            LiveNetState::Uninspectable => chv_hypervisor_api::AddedNetObservation::Uninspectable,
+        Ok(match net_replay_decision(live, expected_queues) {
+            NetReplayDecision::Accept => chv_hypervisor_api::AddedNetObservation::Present,
+            NetReplayDecision::NotPresent => chv_hypervisor_api::AddedNetObservation::Absent,
+            NetReplayDecision::RefuseQueueMismatch { .. }
+            | NetReplayDecision::RefuseUninspectable => {
+                chv_hypervisor_api::AddedNetObservation::Uninspectable
+            }
         })
     }
 
@@ -13604,8 +15655,8 @@ impl ProcessCloudHypervisorAdapter {
             }
             Err(error) => return Err(LiveVmNetworkAttachMutationError::Failed(error)),
         }
-        mutation
-            .apply()
+        LIVE_NETWORK_ATTACH_LIFECYCLE_VM
+            .scope(vm_id.to_string(), mutation.apply())
             .await
             .map_err(LiveVmNetworkAttachMutationError::Failed)?;
         __guard.succeeded = true;
@@ -13715,7 +15766,9 @@ impl ProcessCloudHypervisorAdapter {
                                 }
                                 None => None,
                             };
-                            let apply_result = mutation.apply().await;
+                            let apply_result = LIVE_NETWORK_ATTACH_LIFECYCLE_VM
+                                .scope(vm_id.to_string(), mutation.apply())
+                                .await;
                             match rotate_console_log(&vm_dir).await {
                                 Ok(()) => info!(
                                     vm_id = %vm_id,
@@ -13811,7 +15864,9 @@ impl ProcessCloudHypervisorAdapter {
                             self.stop_vsock_relay(vm_id).await;
                             self.clear_boot_liveness_pending(vm_id);
                             teardown.complete();
-                            let apply_result = mutation.apply().await;
+                            let apply_result = LIVE_NETWORK_ATTACH_LIFECYCLE_VM
+                                .scope(vm_id.to_string(), mutation.apply())
+                                .await;
                             apply_result
                                 .map_err(StoppedVmNetworkMutationError::Failed)?;
                             __guard.succeeded = true;
@@ -13879,8 +15934,8 @@ impl ProcessCloudHypervisorAdapter {
                     });
                 }
             }
-            mutation
-                .apply()
+            LIVE_NETWORK_ATTACH_LIFECYCLE_VM
+                .scope(vm_id.to_string(), mutation.apply())
                 .await
                 .map_err(StoppedVmNetworkMutationError::Failed)?;
             __guard.succeeded = true;
@@ -13890,6 +15945,398 @@ impl ProcessCloudHypervisorAdapter {
                 "applied stopped-VM network mutation to absent/untracked vm"
             );
             Ok(())
+        }
+    }
+
+    /// Prepare the stopped-VM NIC TAP `multi_queue` reconciliation for a
+    /// compute update whose persisted boot vCPU count changes.
+    ///
+    /// Each persisted `net` entry is normalized against [`NET_DEFAULT_QUEUES`]
+    /// to derive its own effective pre-update TAP requirement: a legacy entry
+    /// omitting queue keys is a plain TAP (`num_queues = 2`), even when the
+    /// payload's vCPU count is 4 and fresh derivation would request
+    /// multiqueue. Reconciliation runs only when at least one entry's effective
+    /// old flag differs from the target derived flag; unchanged-flag entries
+    /// stay untouched with zero nwd calls for them.
+    ///
+    /// Every preflight check (payload/device queue rewrite shape, metadata
+    /// sidecar readability and exact identity/MAC/IP resolution) completes here
+    /// before the first detach/attach. When any entry needs reconciliation all
+    /// persisted entries are still validated so malformed/id-less/unresolvable
+    /// metadata fails closed before any nwd side effect.
+    fn prepare_persisted_net_tap_reconciliation_for_compute_update(
+        &self,
+        vm_id: &str,
+        vm_dir: &Path,
+        cpus: u32,
+    ) -> Result<Option<PreparedNetTapReconciliation>, ChvError> {
+        let config_path = vm_config_file(vm_dir);
+        let body = std::fs::read_to_string(&config_path).map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: {} is unreadable: {error}",
+                config_path.display()
+            ),
+        })?;
+        let payload: serde_json::Value =
+            serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+                reason: format!(
+                    "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: {} is unparseable: {error}",
+                    config_path.display()
+                ),
+            })?;
+        let (existing_boot_vcpus, _) =
+            persisted_compute_from_payload(&payload).ok_or_else(|| ChvError::Internal {
+                reason: format!(
+                    "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: {} does not carry a verifiable cpus/memory shape",
+                    config_path.display()
+                ),
+            })?;
+        // Validate the persisted device projection even when the boot vCPU
+        // count is unchanged (memory-only/no-op update), so malformed devices
+        // still fail closed before persistence or any no-op success.
+        persisted_vm_has_data_disk_or_nic(&payload, vm_dir)?;
+        if existing_boot_vcpus == cpus {
+            return Ok(None);
+        }
+        let new_queues = derive_boot_vcpu_queues(cpus)
+            .map_err(|reason| persisted_device_queue_error(&config_path, reason))?;
+        let target_multi_queue = net_queues_require_multi_queue(new_queues.net);
+
+        // Preflight the full persisted payload device rewrite on a clone so
+        // malformed queues/disks/net/seed fail closed before any nwd side
+        // effect or config replacement. The clone is discarded; persist
+        // performs the authoritative rewrite under its own validation.
+        let mut validated_payload = payload.clone();
+        rewrite_persisted_device_queues(&mut validated_payload, vm_dir, existing_boot_vcpus, cpus)?;
+
+        let Some(net_value) = payload.get("net") else {
+            return Ok(None);
+        };
+        let Some(net) = net_value.as_array() else {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: net must be an array"
+                ),
+            });
+        };
+        if net.is_empty() {
+            return Ok(None);
+        }
+
+        let mut old_flags = Vec::with_capacity(net.len());
+        let mut any_needs_reconcile = false;
+        for (index, entry) in net.iter().enumerate() {
+            if !entry.is_object() {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: net[{index}] must be an object"
+                    ),
+                });
+            }
+            let old_queues =
+                normalized_persisted_queue_config(entry, NET_DEFAULT_QUEUES, &config_path, "network")
+                    .map_err(|error| ChvError::Internal {
+                        reason: format!(
+                            "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: net[{index}] queueing is malformed: {error}"
+                        ),
+                    })?;
+            let old_flag = net_queues_require_multi_queue(old_queues);
+            any_needs_reconcile |= old_flag != target_multi_queue;
+            old_flags.push(old_flag);
+        }
+        if !any_needs_reconcile {
+            return Ok(None);
+        }
+
+        let resources = self
+            .host_resources
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or_else(|| ChvError::Internal {
+                reason: format!(
+                    "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: host resource controller is not configured"
+                ),
+            })?;
+
+        let metadata =
+            read_network_attachment_metadata(vm_dir).map_err(|error| ChvError::Internal {
+                reason: format!(
+                    "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: {error}"
+                ),
+            })?;
+        let mut seen_metadata_port_ids = HashSet::new();
+        for entry in &metadata {
+            if !seen_metadata_port_ids.insert(entry.port_id.as_str()) {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: duplicate network attachment metadata port_id {:?}",
+                        entry.port_id
+                    ),
+                });
+            }
+        }
+
+        let mut seen_net_ids = HashSet::new();
+        let mut plan: Vec<PersistedNetTapReconcileNic> = Vec::new();
+        for (index, entry) in net.iter().enumerate() {
+            let Some(object) = entry.as_object() else {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: net[{index}] must be an object"
+                    ),
+                });
+            };
+            let port_id = match object.get("id") {
+                Some(serde_json::Value::String(id)) if !id.is_empty() => id.clone(),
+                _ => {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: net[{index}].id must be a non-empty string (legacy id-less entries fail closed)"
+                        ),
+                    });
+                }
+            };
+            if !seen_net_ids.insert(port_id.clone()) {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: duplicate persisted net entry id {port_id:?}"
+                    ),
+                });
+            }
+            if !object
+                .get("tap")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|tap| !tap.is_empty())
+            {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: net[{index}].tap must be a non-empty string"
+                    ),
+                });
+            }
+            let persisted_mac = object
+                .get("mac")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| ChvError::Internal {
+                    reason: format!(
+                        "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: net[{index}].mac must be a string"
+                    ),
+                })?;
+            let persisted_mac = chv_common::canonical_mac_address(persisted_mac).map_err(
+                |reason| ChvError::Internal {
+                    reason: format!(
+                        "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: net[{index}].mac is invalid: {reason}"
+                    ),
+                },
+            )?;
+
+            let mut matches = metadata
+                .iter()
+                .filter(|candidate| candidate.port_id == port_id);
+            let metadata_entry = matches.next().ok_or_else(|| ChvError::Internal {
+                reason: format!(
+                    "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: net[{index}] port {port_id:?} has no durable network attachment metadata"
+                ),
+            })?;
+            if matches.next().is_some() {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: net[{index}] port {port_id:?} has ambiguous durable network attachment metadata"
+                    ),
+                });
+            }
+            if metadata_entry.port_id.is_empty()
+                || metadata_entry.attachment_id.is_empty()
+                || metadata_entry.network_id.is_empty()
+            {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: metadata for port {port_id:?} must carry non-empty port_id, attachment_id, and network_id"
+                    ),
+                });
+            }
+            let metadata_mac = chv_common::canonical_mac_address(&metadata_entry.mac_address)
+                .map_err(|reason| ChvError::Internal {
+                    reason: format!(
+                        "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: metadata for port {port_id:?} has invalid mac_address: {reason}"
+                    ),
+                })?;
+            if metadata_mac != persisted_mac {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: metadata mac_address {metadata_mac:?} does not match persisted net[{index}] mac {persisted_mac:?}"
+                    ),
+                });
+            }
+            chv_common::parse_canonical_ipv4_address(&metadata_entry.ip_address).map_err(
+                |reason| ChvError::Internal {
+                    reason: format!(
+                        "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: metadata for port {port_id:?} has invalid ip_address: {reason}"
+                    ),
+                },
+            )?;
+            if let Some((attachment_id, network_ref)) = decode_network_port_id(&port_id) {
+                if metadata_entry.attachment_id != attachment_id
+                    || metadata_entry.network_id != network_ref
+                {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: metadata ids (attachment_id={:?}, network_id={:?}) do not match persisted port {port_id:?}",
+                            metadata_entry.attachment_id, metadata_entry.network_id
+                        ),
+                    });
+                }
+            } else {
+                // Legacy bare ids are accepted only when the durable metadata
+                // matches the id as attachment_id and carries a non-empty
+                // network_id. Any colon-bearing ambiguous id fails closed.
+                if port_id.contains(':') || metadata_entry.attachment_id != port_id {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: legacy persisted port {port_id:?} does not match metadata attachment_id {:?}",
+                            metadata_entry.attachment_id
+                        ),
+                    });
+                }
+            }
+            if old_flags[index] != target_multi_queue {
+                plan.push(PersistedNetTapReconcileNic {
+                    port_id,
+                    network_id: metadata_entry.network_id.clone(),
+                    mac_address: persisted_mac,
+                    ip_address: metadata_entry.ip_address.clone(),
+                    old_multi_queue: old_flags[index],
+                });
+            }
+        }
+        if plan.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(PreparedNetTapReconciliation {
+            resources,
+            target_multi_queue,
+            plan,
+        }))
+    }
+
+    /// Reconcile per-NIC stopped-VM TAP flags, persist the target compute
+    /// payload, and roll back touched NICs to their own old flags on failure.
+    /// The cancellation guard spans the detach/attach loop, persist, and any
+    /// rollback await so a dropped future cannot release the per-VM lifecycle
+    /// lock before restoration finishes.
+    async fn reconcile_net_taps_and_persist_compute_update<F>(
+        &self,
+        request: &ComputeUpdateReconcile<'_>,
+        lifecycle: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
+        persist: &F,
+    ) -> Result<(), ChvError>
+    where
+        F: Fn(
+                &Path,
+                u32,
+                u64,
+                Option<&chv_common::platform::PlatformIdentity>,
+            ) -> Result<(), ChvError>
+            + Send
+            + Sync,
+    {
+        let ComputeUpdateReconcile {
+            vm_id,
+            vm_dir,
+            target,
+            platform,
+            operation_id,
+        } = *request;
+        let Some(prepared) = self.prepare_persisted_net_tap_reconciliation_for_compute_update(
+            vm_id,
+            vm_dir,
+            target.cpus,
+        )?
+        else {
+            return persist(vm_dir, target.cpus, target.memory_bytes, platform);
+        };
+        let PreparedNetTapReconciliation {
+            resources,
+            target_multi_queue,
+            plan,
+        } = prepared;
+        let mut guard =
+            NetTapReconciliationGuard::new(Arc::clone(&resources), vm_id, operation_id, lifecycle);
+        for nic in plan {
+            guard.push_pending(nic.clone());
+            if let Err(error) = resources
+                .detach_vm_nic(
+                    &nic.port_id,
+                    vm_id,
+                    &nic.network_id,
+                    &nic.mac_address,
+                    operation_id,
+                )
+                .await
+            {
+                // No target attach has run for the current NIC yet. Its old
+                // TAP may already be deleted (post-delete detach failure) or
+                // still be present (pre-delete failure); a direct old-flag
+                // attach recreates it or reuses the correct old TAP as-is.
+                // Previously recreated NICs are rolled back in reverse order.
+                let rollback_failures = guard.rollback_all().await;
+                guard.disarm();
+                return Err(net_tap_rollback_error(error, &rollback_failures));
+            }
+            guard.mark_target_attach_started();
+            match resources
+                .attach_vm_nic(
+                    &nic.port_id,
+                    vm_id,
+                    &nic.network_id,
+                    &nic.mac_address,
+                    &nic.ip_address,
+                    target_multi_queue,
+                    operation_id,
+                )
+                .await
+            {
+                Ok(_) => guard.mark_target_attached(),
+                Err(error) => {
+                    // A failed target attach can leave a target-flag TAP
+                    // behind (e.g. nwd compensation rollback itself failed).
+                    // Detach the shared port before restoring the current NIC
+                    // to its old flag so nwd does not reuse that wrong TAP.
+                    let rollback_failures = guard.rollback_all().await;
+                    guard.disarm();
+                    return Err(net_tap_rollback_error(error, &rollback_failures));
+                }
+            }
+        }
+        match persist(vm_dir, target.cpus, target.memory_bytes, platform) {
+            Ok(()) => {
+                guard.disarm();
+                Ok(())
+            }
+            Err(error) => {
+                if matches!(
+                    &error,
+                    ChvError::OutcomeUnknown { .. } | ChvError::Timeout { .. }
+                ) {
+                    warn!(
+                        vm_id = %vm_id,
+                        op = operation_id.unwrap_or("-"),
+                        reconciled_nics = guard.touched_nics(),
+                        error = %error,
+                        "persisted compute update outcome is ambiguous after network TAP reconciliation; leaving reconciled TAPs in place"
+                    );
+                    guard.disarm();
+                    return Err(error);
+                }
+                let rollback_failures = guard.rollback_all().await;
+                guard.disarm();
+                if rollback_failures.is_empty() {
+                    Err(error)
+                } else {
+                    Err(net_tap_rollback_error(error, &rollback_failures))
+                }
+            }
         }
     }
 
@@ -13923,8 +16370,10 @@ impl ProcessCloudHypervisorAdapter {
         }
         // Hold the per-VM lifecycle lock across inspection, persisted-config
         // convergence, and any VMM teardown so a concurrent start/stop/delete
-        // cannot interleave with the update's observations.
-        let lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        // cannot interleave with the update's observations. Keep it in an
+        // Option so the TAP reconciliation cancellation guard can move it into
+        // a detached rollback task if this future is dropped mid-reconcile.
+        let mut lifecycle = Some(self.vm_op_lock(vm_id).lock_owned().await);
         if !is_safe_resource_id(vm_id) {
             return Err(ChvError::NotFound {
                 resource: "vm".to_string(),
@@ -14015,9 +16464,20 @@ impl ProcessCloudHypervisorAdapter {
                         // start respawns from the updated payload. The teardown
                         // guard owns the lifecycle lock and cancellation cleanup
                         // until console rotation and relay teardown complete.
-                        persist(&vm_dir, cpus, memory_bytes, platform)?;
+                        let request = ComputeUpdateReconcile {
+                            vm_id,
+                            vm_dir: &vm_dir,
+                            target: ComputeUpdateTarget { cpus, memory_bytes },
+                            platform,
+                            operation_id,
+                        };
+                        self.reconcile_net_taps_and_persist_compute_update(
+                            &request,
+                            &mut lifecycle,
+                            &persist,
+                        )
+                        .await?;
                         let removed = self.vms.write().await.remove(vm_id);
-                        let mut lifecycle = Some(lifecycle);
                         let mut teardown = match removed {
                             Some(proc) => {
                                 proc.console_fanout.clear_scrollback();
@@ -14117,11 +16577,28 @@ impl ProcessCloudHypervisorAdapter {
                             // teardown guard keeps the lifecycle lock across
                             // every cleanup await and owns detached cleanup if
                             // this future is cancelled mid-cleanup.
-                            persist(&vm_dir, cpus, memory_bytes, platform)?;
+                            let request = ComputeUpdateReconcile {
+                                vm_id,
+                                vm_dir: &vm_dir,
+                                target: ComputeUpdateTarget { cpus, memory_bytes },
+                                platform,
+                                operation_id,
+                            };
+                            self.reconcile_net_taps_and_persist_compute_update(
+                                &request,
+                                &mut lifecycle,
+                                &persist,
+                            )
+                            .await?;
                             let removed = self.vms.write().await.remove(vm_id);
                             if let Some(proc) = &removed {
                                 proc.console_fanout.clear_scrollback();
                             }
+                            let guard = lifecycle.take().ok_or_else(|| ChvError::Internal {
+                                reason: format!(
+                                    "lifecycle lock missing during exited compute update teardown for vm {vm_id}"
+                                ),
+                            })?;
                             let mut teardown = RemovedVmmTeardown::new_removed(
                                 self,
                                 vm_id,
@@ -14133,7 +16610,7 @@ impl ProcessCloudHypervisorAdapter {
                                         &self.boot_liveness_pending,
                                     )),
                                 }),
-                                lifecycle,
+                                guard,
                             );
                             teardown.finish_dead();
                             match rotate_console_log(&vm_dir).await {
@@ -14220,7 +16697,15 @@ impl ProcessCloudHypervisorAdapter {
                 });
             }
         }
-        persist(&vm_dir, cpus, memory_bytes, platform)?;
+        let request = ComputeUpdateReconcile {
+            vm_id,
+            vm_dir: &vm_dir,
+            target: ComputeUpdateTarget { cpus, memory_bytes },
+            platform,
+            operation_id,
+        };
+        self.reconcile_net_taps_and_persist_compute_update(&request, &mut lifecycle, &persist)
+            .await?;
         __guard.succeeded = true;
         info!(
             vm_id = %vm_id,
@@ -14980,6 +17465,12 @@ impl ProcessCloudHypervisorAdapter {
             vm_id,
             "deleted untracked vm config",
         );
+        remove_confined_regular_file_best_effort(
+            &vm_dir,
+            VM_NETWORK_METADATA_FILE_NAME,
+            vm_id,
+            "deleted untracked vm network attachment metadata",
+        );
         info!(
             vm_id = %vm_id,
             op = operation_id.unwrap_or("-"),
@@ -15222,11 +17713,15 @@ impl ProcessCloudHypervisorAdapter {
 #[cfg(test)]
 mod tests {
     use super::add_disk_body;
+    use super::add_net_body;
     use super::build_cpus_config;
     use super::build_vm_create_payload;
     use super::cloud_init_default_userdata;
     use super::cloud_init_meta_data;
+    use super::derive_boot_vcpu_queues;
+    use super::derive_persisted_device_queues;
     use super::disk_replay_decision;
+    use super::insert_non_default_queue_fields;
     use super::live_disk_state_from_info;
     use super::live_net_state_from_info;
     use super::parse_http_status;
@@ -15237,10 +17732,13 @@ mod tests {
     use super::persisted_serial_transport;
     use super::probe_console_for_boot_banner;
     use super::read_migration_http_response;
+    use super::read_persisted_device_queues;
     use super::rewrite_persisted_platform_payload;
     use super::tcp_listener_present;
     use super::update_persisted_compute_config;
     use super::update_persisted_platform_config;
+    use super::validate_disk_queue_config;
+    use super::validate_net_queue_config;
     use super::verify_persisted_disk;
     use super::write_cloud_init_userdata;
     use super::BootBannerScanner;
@@ -15250,6 +17748,7 @@ mod tests {
     use super::ConsoleFanout;
     use super::ConsoleLogMessage;
     use super::ConsoleLogMode;
+    use super::DeviceQueueConfig;
     use super::DiskReplayDecision;
     use super::LiveDeviceState;
     use super::LiveDiskImageType;
@@ -15261,6 +17760,8 @@ mod tests {
     use super::VmProcess;
     use super::VmmChild;
     use super::BROADCASTER_START_TIMEOUT;
+    use super::DISK_DEFAULT_QUEUES;
+    use super::NET_DEFAULT_QUEUES;
     use crate::adapter::{
         CloudHypervisorAdapter, ComputeUpdateOutcome, LiveVmNetworkAttachMutationError,
         SnapshotResumeGate, SnapshotVmFailure, StoppedVmNetworkMutation,
@@ -15334,7 +17835,8 @@ done
         // No declared type: omit the key so Cloud Hypervisor autodetects
         // exactly as before this fix. In particular, never infer from the
         // `.img` extension — that is the qcow2-on-`.img` regression.
-        let body: serde_json::Value = serde_json::from_str(&add_disk_body(&base)).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(&add_disk_body(&base, DISK_DEFAULT_QUEUES)).unwrap();
         assert_eq!(body["path"], "/mnt/chv-shared/vol-live.img");
         assert_eq!(body["id"], "vol-live");
         assert_eq!(body["readonly"], false);
@@ -15353,7 +17855,8 @@ done
             direct: false,
             ..base.clone()
         };
-        let body: serde_json::Value = serde_json::from_str(&add_disk_body(&buffered)).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(&add_disk_body(&buffered, DISK_DEFAULT_QUEUES)).unwrap();
         assert!(
             body.get("direct").is_none(),
             "a buffered hot-plug must not invent a direct key: {body}"
@@ -15366,7 +17869,7 @@ done
             ..base.clone()
         };
         let body: serde_json::Value =
-            serde_json::from_str(&add_disk_body(&declared_qcow2)).unwrap();
+            serde_json::from_str(&add_disk_body(&declared_qcow2, DISK_DEFAULT_QUEUES)).unwrap();
         assert_eq!(body["image_type"], "Qcow2");
 
         // Declared raw wins over a `.qcow2` extension, and the declaration is
@@ -15380,7 +17883,8 @@ done
             image_type: Some("RAW".to_string()),
             direct: false,
         };
-        let body: serde_json::Value = serde_json::from_str(&add_disk_body(&declared_raw)).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(&add_disk_body(&declared_raw, DISK_DEFAULT_QUEUES)).unwrap();
         assert_eq!(body["image_type"], "Raw");
         assert_eq!(body["readonly"], true);
         assert!(body.get("id").is_none(), "{body}");
@@ -15392,7 +17896,8 @@ done
             image_type: Some("vmdk".to_string()),
             ..base
         };
-        let body: serde_json::Value = serde_json::from_str(&add_disk_body(&unknown)).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(&add_disk_body(&unknown, DISK_DEFAULT_QUEUES)).unwrap();
         assert!(
             body.get("image_type").is_none(),
             "an unknown declared type must not silently become Raw: {body}"
@@ -15416,11 +17921,16 @@ done
             direct: true,
         };
 
-        let live: serde_json::Value = serde_json::from_str(&add_disk_body(&params)).unwrap();
+        let live: serde_json::Value =
+            serde_json::from_str(&add_disk_body(&params, DISK_DEFAULT_QUEUES)).unwrap();
         assert_eq!(live["image_type"], "Qcow2");
 
         // New entry: the persisted payload must carry the live value.
-        std::fs::write(&config, r#"{"cpus":1,"disks":[]}"#).unwrap();
+        std::fs::write(
+            &config,
+            r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"disks":[]}"#,
+        )
+        .unwrap();
         persist_hot_added_disk(&vm_dir, &params).unwrap();
         let persisted_body = std::fs::read_to_string(&config).unwrap();
         let persisted: serde_json::Value = serde_json::from_str(&persisted_body).unwrap();
@@ -15466,7 +17976,7 @@ done
         std::fs::write(
             &config,
             serde_json::json!({
-                "cpus": 1,
+                "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
                 "disks": [{"id": "vol-agree", "path": path, "image_type": "Raw"}],
             })
             .to_string(),
@@ -15493,7 +18003,7 @@ done
         std::fs::write(
             &config,
             serde_json::json!({
-                "cpus": 1,
+                "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
                 "disks": [{"id": "vol-pre-fix", "path": path}],
             })
             .to_string(),
@@ -15521,7 +18031,7 @@ done
         std::fs::write(
             &config,
             serde_json::json!({
-                "cpus": 1,
+                "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
                 "disks": [{"id": "vol-pre-fix", "path": path, "image_type": "Qcow2"}],
             })
             .to_string(),
@@ -15555,7 +18065,8 @@ done
             direct: true,
         };
 
-        let live: serde_json::Value = serde_json::from_str(&add_disk_body(&params)).unwrap();
+        let live: serde_json::Value =
+            serde_json::from_str(&add_disk_body(&params, DISK_DEFAULT_QUEUES)).unwrap();
         assert_eq!(live["id"], volume_id);
         assert_eq!(live["serial"], serial);
 
@@ -15589,7 +18100,11 @@ done
         .unwrap();
         assert_eq!(create_payload["disks"][0]["serial"], live["serial"]);
 
-        std::fs::write(&config, r#"{"cpus":1,"disks":[]}"#).unwrap();
+        std::fs::write(
+            &config,
+            r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"disks":[]}"#,
+        )
+        .unwrap();
         persist_hot_added_disk(&vm_dir, &params).unwrap();
         let persisted_body = std::fs::read_to_string(&config).unwrap();
         let persisted: serde_json::Value = serde_json::from_str(&persisted_body).unwrap();
@@ -15598,7 +18113,8 @@ done
             persisted["disks"][0]["serial"], live["serial"],
             "respawn must replay the same serial the live device was given"
         );
-        verify_persisted_disk(&persisted, &config, &params).expect("matching serial verifies");
+        verify_persisted_disk(&persisted, &config, &params, DISK_DEFAULT_QUEUES)
+            .expect("matching serial verifies");
 
         // A divergent persisted serial is refused rather than silently
         // accepted as a successful next-boot convergence.
@@ -15606,7 +18122,7 @@ done
             serial: Some(chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-other").unwrap()),
             ..params.clone()
         };
-        let error = verify_persisted_disk(&persisted, &config, &mismatched)
+        let error = verify_persisted_disk(&persisted, &config, &mismatched, DISK_DEFAULT_QUEUES)
             .expect_err("persisted serial mismatch must fail closed");
         assert!(
             matches!(&error, ChvError::Internal { reason } if reason.contains("serial")),
@@ -15620,7 +18136,7 @@ done
         std::fs::write(
             &config,
             serde_json::json!({
-                "cpus": 1,
+                "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
                 "disks": [{"id": volume_id, "path": path, "image_type": "Raw", "direct": true}],
             })
             .to_string(),
@@ -15651,11 +18167,13 @@ done
             direct: true,
             image_type: None,
             serial: None,
+            queues: DISK_DEFAULT_QUEUES,
         };
         let buffered = LiveDiskState::Present {
             direct: false,
             image_type: None,
             serial: None,
+            queues: DISK_DEFAULT_QUEUES,
         };
         let request = |direct: bool| AddDiskParams {
             path: PathBuf::from("/mnt/chv-shared/vol-live.img"),
@@ -15667,34 +18185,42 @@ done
         };
 
         assert_eq!(
-            disk_replay_decision(&request(true), LiveDiskState::Absent),
+            disk_replay_decision(&request(true), DISK_DEFAULT_QUEUES, LiveDiskState::Absent),
             DiskReplayDecision::NotPresent
         );
         assert_eq!(
-            disk_replay_decision(&request(true), direct.clone()),
+            disk_replay_decision(&request(true), DISK_DEFAULT_QUEUES, direct.clone()),
             DiskReplayDecision::Accept
         );
         // A direct device satisfies a buffered request (stronger guarantee).
         assert_eq!(
-            disk_replay_decision(&request(false), direct),
+            disk_replay_decision(&request(false), DISK_DEFAULT_QUEUES, direct),
             DiskReplayDecision::Accept
         );
         assert_eq!(
-            disk_replay_decision(&request(false), buffered.clone()),
+            disk_replay_decision(&request(false), DISK_DEFAULT_QUEUES, buffered.clone()),
             DiskReplayDecision::Accept
         );
         // A buffered device can never satisfy a direct-intent attach.
         assert_eq!(
-            disk_replay_decision(&request(true), buffered),
+            disk_replay_decision(&request(true), DISK_DEFAULT_QUEUES, buffered),
             DiskReplayDecision::RefuseBuffered
         );
         // Unknown open mode refuses in both directions rather than assuming.
         assert_eq!(
-            disk_replay_decision(&request(true), LiveDiskState::Uninspectable),
+            disk_replay_decision(
+                &request(true),
+                DISK_DEFAULT_QUEUES,
+                LiveDiskState::Uninspectable
+            ),
             DiskReplayDecision::RefuseUninspectable
         );
         assert_eq!(
-            disk_replay_decision(&request(false), LiveDiskState::Uninspectable),
+            disk_replay_decision(
+                &request(false),
+                DISK_DEFAULT_QUEUES,
+                LiveDiskState::Uninspectable
+            ),
             DiskReplayDecision::RefuseUninspectable
         );
     }
@@ -15717,11 +18243,16 @@ done
             direct: false,
             image_type,
             serial: None,
+            queues: DISK_DEFAULT_QUEUES,
         };
 
         // Running Raw + declared Qcow2: refuse, not a false success.
         assert_eq!(
-            disk_replay_decision(&request(Some("qcow2")), live(Some(LiveDiskImageType::Raw))),
+            disk_replay_decision(
+                &request(Some("qcow2")),
+                DISK_DEFAULT_QUEUES,
+                live(Some(LiveDiskImageType::Raw))
+            ),
             DiskReplayDecision::RefuseImageTypeMismatch {
                 live: Some(LiveDiskImageType::Raw),
                 declared: "Qcow2",
@@ -15732,6 +18263,7 @@ done
         assert_eq!(
             disk_replay_decision(
                 &request(Some("QCOW2")),
+                DISK_DEFAULT_QUEUES,
                 live(Some(LiveDiskImageType::Qcow2))
             ),
             DiskReplayDecision::Accept
@@ -15739,7 +18271,7 @@ done
 
         // An unresolved live type cannot satisfy a declared one.
         assert_eq!(
-            disk_replay_decision(&request(Some("qcow2")), live(None)),
+            disk_replay_decision(&request(Some("qcow2")), DISK_DEFAULT_QUEUES, live(None)),
             DiskReplayDecision::RefuseImageTypeMismatch {
                 live: None,
                 declared: "Qcow2",
@@ -15748,11 +18280,15 @@ done
 
         // No declaration keeps the compatibility wildcard.
         assert_eq!(
-            disk_replay_decision(&request(None), live(Some(LiveDiskImageType::Qcow2))),
+            disk_replay_decision(
+                &request(None),
+                DISK_DEFAULT_QUEUES,
+                live(Some(LiveDiskImageType::Qcow2))
+            ),
             DiskReplayDecision::Accept
         );
         assert_eq!(
-            disk_replay_decision(&request(None), live(None)),
+            disk_replay_decision(&request(None), DISK_DEFAULT_QUEUES, live(None)),
             DiskReplayDecision::Accept
         );
     }
@@ -15776,14 +18312,23 @@ done
             direct: false,
             image_type: None,
             serial: serial.map(str::to_string),
+            queues: DISK_DEFAULT_QUEUES,
         };
 
         assert_eq!(
-            disk_replay_decision(&request(Some(&requested)), live(Some(&requested))),
+            disk_replay_decision(
+                &request(Some(&requested)),
+                DISK_DEFAULT_QUEUES,
+                live(Some(&requested))
+            ),
             DiskReplayDecision::Accept
         );
         assert_eq!(
-            disk_replay_decision(&request(Some(&requested)), live(Some(&other))),
+            disk_replay_decision(
+                &request(Some(&requested)),
+                DISK_DEFAULT_QUEUES,
+                live(Some(&other))
+            ),
             DiskReplayDecision::RefuseSerialMismatch {
                 live: Some(other.clone()),
                 declared: requested.clone(),
@@ -15791,16 +18336,16 @@ done
         );
         // A requested serial against an unresolved live serial fails closed.
         assert_eq!(
-            disk_replay_decision(&request(Some(&requested)), live(None)),
+            disk_replay_decision(&request(Some(&requested)), DISK_DEFAULT_QUEUES, live(None)),
             DiskReplayDecision::RefuseUninspectable
         );
         // Legacy callers without a requested serial keep the wildcard.
         assert_eq!(
-            disk_replay_decision(&request(None), live(Some(&other))),
+            disk_replay_decision(&request(None), DISK_DEFAULT_QUEUES, live(Some(&other))),
             DiskReplayDecision::Accept
         );
         assert_eq!(
-            disk_replay_decision(&request(None), live(None)),
+            disk_replay_decision(&request(None), DISK_DEFAULT_QUEUES, live(None)),
             DiskReplayDecision::Accept
         );
     }
@@ -15835,6 +18380,7 @@ done
                 direct: false,
                 image_type: Some(LiveDiskImageType::Raw),
                 serial: None,
+                queues: DISK_DEFAULT_QUEUES,
             }
         );
         assert_eq!(
@@ -15843,6 +18389,7 @@ done
                 direct: false,
                 image_type: Some(LiveDiskImageType::Qcow2),
                 serial: None,
+                queues: DISK_DEFAULT_QUEUES,
             }
         );
         // Unknown/absent is unresolved, never guessed.
@@ -15853,6 +18400,7 @@ done
                     direct: false,
                     image_type: None,
                     serial: None,
+                    queues: DISK_DEFAULT_QUEUES,
                 },
                 "{unknown}"
             );
@@ -15893,6 +18441,7 @@ done
                 direct: true,
                 image_type: None,
                 serial: Some(requested.clone()),
+                queues: DISK_DEFAULT_QUEUES,
             }
         );
         assert_eq!(
@@ -15901,6 +18450,7 @@ done
                 direct: true,
                 image_type: None,
                 serial: Some(other.clone()),
+                queues: DISK_DEFAULT_QUEUES,
             }
         );
 
@@ -15932,6 +18482,7 @@ done
                 direct: true,
                 image_type: None,
                 serial: Some(other),
+                queues: DISK_DEFAULT_QUEUES,
             }
         );
         for ignored in [
@@ -15945,6 +18496,7 @@ done
                     direct: true,
                     image_type: None,
                     serial: None,
+                    queues: DISK_DEFAULT_QUEUES,
                 },
                 "{ignored}"
             );
@@ -15971,6 +18523,7 @@ done
                 direct: false,
                 image_type: None,
                 serial: None,
+                queues: DISK_DEFAULT_QUEUES,
             }
         );
 
@@ -16257,7 +18810,7 @@ done
         let vm_dir = dir.path().join("vm-post-rename");
         std::fs::create_dir_all(&vm_dir).unwrap();
         let config = vm_config_file(&vm_dir);
-        let body = r#"{"cpus":1,"disks":[]}"#.to_string();
+        let body = r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"disks":[]}"#.to_string();
         std::fs::write(&config, &body).unwrap();
         let params = next_boot_params("/mnt/chv-shared/vol-post-rename.img");
 
@@ -16329,7 +18882,11 @@ done
         let vm_dir = dir.path().join("vm-net-config");
         std::fs::create_dir_all(&vm_dir).unwrap();
         let config = vm_config_file(&vm_dir);
-        std::fs::write(&config, r#"{"cpus":1,"net":[]}"#).unwrap();
+        std::fs::write(
+            &config,
+            r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"net":[]}"#,
+        )
+        .unwrap();
 
         let first = network_port("nic-a", "net-a", "02:00:00:00:00:01", "tap-a");
         super::persist_network_config_change(
@@ -16403,7 +18960,7 @@ done
         let vm_dir = dir.path().join("vm-net-pre-rename");
         std::fs::create_dir_all(&vm_dir).unwrap();
         let config = vm_config_file(&vm_dir);
-        let body = r#"{"cpus":1,"net":[]}"#.to_string();
+        let body = r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"net":[]}"#.to_string();
         std::fs::write(&config, &body).unwrap();
         let entry = network_port("nic-a", "net-a", "02:00:00:00:00:01", "tap-a");
         let error = super::persist_network_config_change_with_writer(
@@ -16431,7 +18988,7 @@ done
         let vm_dir = dir.path().join("vm-net-post-rename");
         std::fs::create_dir_all(&vm_dir).unwrap();
         let config = vm_config_file(&vm_dir);
-        let body = r#"{"cpus":1,"net":[]}"#.to_string();
+        let body = r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"net":[]}"#.to_string();
         std::fs::write(&config, &body).unwrap();
         let entry = network_port("nic-a", "net-a", "02:00:00:00:00:01", "tap-a");
         let change = super::PersistedNetworkConfigChange::Upsert {
@@ -16488,7 +19045,11 @@ done
         let vm_dir = dir.path().join("vm-post-rename-retry");
         std::fs::create_dir_all(&vm_dir).unwrap();
         let config = vm_config_file(&vm_dir);
-        std::fs::write(&config, r#"{"cpus":1,"disks":[]}"#).unwrap();
+        std::fs::write(
+            &config,
+            r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"disks":[]}"#,
+        )
+        .unwrap();
         let params = next_boot_params("/mnt/chv-shared/vol-post-rename.img");
 
         let directory_syncs = Cell::new(0usize);
@@ -16532,7 +19093,7 @@ done
         let vm_dir = dir.path().join("vm-post-rename-ambiguous");
         std::fs::create_dir_all(&vm_dir).unwrap();
         let config = vm_config_file(&vm_dir);
-        let body = r#"{"cpus":1,"disks":[]}"#.to_string();
+        let body = r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"disks":[]}"#.to_string();
         std::fs::write(&config, &body).unwrap();
         let params = next_boot_params("/mnt/chv-shared/vol-post-rename.img");
 
@@ -16590,7 +19151,7 @@ done
         let vm_dir = dir.path().join("vm-pre-rename");
         std::fs::create_dir_all(&vm_dir).unwrap();
         let config = vm_config_file(&vm_dir);
-        let body = r#"{"cpus":2,"disks":[]}"#.to_string();
+        let body = r#"{"cpus":{"boot_vcpus":2,"max_vcpus":2},"disks":[]}"#.to_string();
         std::fs::write(&config, &body).unwrap();
         let params = next_boot_params("/mnt/chv-shared/vol-pre-rename.img");
 
@@ -16643,6 +19204,22 @@ done
     ) {
         let vm_dir = root.join("vms").join(vm_id);
         std::fs::create_dir_all(&vm_dir).unwrap();
+        // Realistic persisted create payload: hot-add derives effective
+        // queueing from `cpus.boot_vcpus` before inspecting/sending any CH
+        // request. Individual tests may overwrite this fixture.
+        let config_path = vm_config_file(&vm_dir);
+        if !config_path.exists() {
+            std::fs::write(
+                &config_path,
+                serde_json::json!({
+                    "cpus": { "boot_vcpus": 1, "max_vcpus": 1 },
+                    "disks": [],
+                    "net": [],
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
         let api_socket = vm_dir.join("vm.sock");
         let mock = MockChApiHandle::spawn(&api_socket, max_requests);
         mock.set_vm_info_disks(disks);
@@ -16773,7 +19350,8 @@ done
             .collect();
         std::fs::write(
             vm_config_file(vm_dir),
-            serde_json::json!({"cpus": 1, "disks": disks}).to_string(),
+            serde_json::json!({"cpus": {"boot_vcpus": 1, "max_vcpus": 1}, "disks": disks})
+                .to_string(),
         )
         .unwrap();
     }
@@ -17287,7 +19865,7 @@ done
         std::fs::write(
             vm_config_file(&vm_dir),
             serde_json::json!({
-                "cpus": 1,
+                "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
                 "disks": [{"id": "vol-buffered", "path": path, "image_type": "Raw"}],
             })
             .to_string(),
@@ -17366,7 +19944,7 @@ done
         std::fs::write(
             vm_config_file(&vm_dir),
             serde_json::json!({
-                "cpus": 1,
+                "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
                 "disks": [{"id": "vol-direct", "path": path, "image_type": "Raw", "direct": true}],
             })
             .to_string(),
@@ -17426,7 +20004,7 @@ done
         std::fs::write(
             vm_config_file(&vm_dir),
             serde_json::json!({
-                "cpus": 1,
+                "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
                 "disks": [{"id": "vol-type-mismatch", "path": path, "image_type": "Raw"}],
             })
             .to_string(),
@@ -17505,7 +20083,7 @@ done
         std::fs::write(
             vm_config_file(&vm_dir),
             serde_json::json!({
-                "cpus": 1,
+                "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
                 "disks": [{"id": "vol-type-match", "path": path, "image_type": "Raw"}],
             })
             .to_string(),
@@ -17563,7 +20141,7 @@ done
         std::fs::write(
             vm_config_file(&vm_dir),
             serde_json::json!({
-                "cpus": 1,
+                "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
                 "disks": [{"id": "vol-type-unknown", "path": path, "image_type": "Raw"}],
             })
             .to_string(),
@@ -17623,7 +20201,7 @@ done
         std::fs::write(
             vm_config_file(&vm_dir),
             serde_json::json!({
-                "cpus": 1,
+                "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
                 "disks": [{"id": "vol-type-wildcard", "path": path, "image_type": "Raw"}],
             })
             .to_string(),
@@ -17719,7 +20297,7 @@ done
         std::fs::write(
             vm_config_file(&vm_dir),
             serde_json::json!({
-                "cpus": 1,
+                "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
                 "disks": [{"id": "vol-lost-buffered", "path": path, "image_type": "Raw"}],
             })
             .to_string(),
@@ -17790,7 +20368,7 @@ done
         std::fs::write(
             vm_config_file(&vm_dir),
             serde_json::json!({
-                "cpus": 1,
+                "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
                 "disks": [{"id": "vol-lost-direct", "path": path, "image_type": "Raw", "direct": true}],
             })
             .to_string(),
@@ -17845,7 +20423,11 @@ done
         let path = "/mnt/chv-shared/vol-wire.img";
         let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 3).await;
-        std::fs::write(vm_config_file(&vm_dir), r#"{"cpus":1,"disks":[]}"#).unwrap();
+        std::fs::write(
+            vm_config_file(&vm_dir),
+            r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"disks":[]}"#,
+        )
+        .unwrap();
         let params = AddDiskParams {
             path: PathBuf::from(path),
             read_only: false,
@@ -17889,7 +20471,11 @@ done
         let serial = chv_hypervisor_api::virtio_blk_serial_for_volume_id(volume_id).unwrap();
         let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 4).await;
-        std::fs::write(vm_config_file(&vm_dir), r#"{"cpus":1,"disks":[]}"#).unwrap();
+        std::fs::write(
+            vm_config_file(&vm_dir),
+            r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"disks":[]}"#,
+        )
+        .unwrap();
         let params = AddDiskParams {
             path: PathBuf::from(&path),
             read_only: false,
@@ -17948,7 +20534,7 @@ done
         )
         .await;
         let initial = serde_json::json!({
-            "cpus": 1,
+            "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
             "disks": [{"id": volume_id, "path": path, "image_type": "Raw", "direct": true}],
         })
         .to_string();
@@ -18017,7 +20603,7 @@ done
         )
         .await;
         let initial = serde_json::json!({
-            "cpus": 1,
+            "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
             "disks": [{
                 "id": volume_id,
                 "path": path,
@@ -18155,7 +20741,7 @@ done
         std::fs::write(
             vm_config_file(&vm_dir),
             serde_json::json!({
-                "cpus": 1,
+                "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
                 "disks": [{"path": root, "image_type": "Raw"}],
             })
             .to_string(),
@@ -18212,7 +20798,11 @@ done
         let path = "/mnt/chv-shared/vol-dropped.img";
         let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 3).await;
-        std::fs::write(vm_config_file(&vm_dir), r#"{"cpus":1,"disks":[]}"#).unwrap();
+        std::fs::write(
+            vm_config_file(&vm_dir),
+            r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"disks":[]}"#,
+        )
+        .unwrap();
         mock.drop_next_add_disk_response();
         let params = AddDiskParams {
             path: PathBuf::from(path),
@@ -18248,7 +20838,11 @@ done
         // follow-up vm.info is refused (listener gone).
         let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 2).await;
-        std::fs::write(vm_config_file(&vm_dir), r#"{"cpus":1,"disks":[]}"#).unwrap();
+        std::fs::write(
+            vm_config_file(&vm_dir),
+            r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"disks":[]}"#,
+        )
+        .unwrap();
         mock.set_add_disk_response(500, "");
         let params = AddDiskParams {
             path: PathBuf::from(path),
@@ -18286,7 +20880,11 @@ done
         let path = "/mnt/chv-shared/vol-lost-absent.img";
         let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 3).await;
-        std::fs::write(vm_config_file(&vm_dir), r#"{"cpus":1,"disks":[]}"#).unwrap();
+        std::fs::write(
+            vm_config_file(&vm_dir),
+            r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"disks":[]}"#,
+        )
+        .unwrap();
         mock.set_add_disk_response(500, "");
         let params = AddDiskParams {
             path: PathBuf::from(path),
@@ -18324,8 +20922,15 @@ done
         // No vm-config.json exists, so convergence must fail after the VMM
         // accepted the device. Only the initial inspection and the add-disk
         // are needed.
-        let (adapter, mock, _console_peer, _vm_dir) =
+        let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 2).await;
+        // Derivation succeeds from cpus.boot_vcpus, but the payload cannot be
+        // converged because its disks field has the wrong shape.
+        std::fs::write(
+            vm_config_file(&vm_dir),
+            r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"disks":"not-an-array"}"#,
+        )
+        .unwrap();
         let params = AddDiskParams {
             path: PathBuf::from(path),
             read_only: false,
@@ -18366,7 +20971,9 @@ done
             state(serde_json::json!([
                 {"id": "nic-1::net-a", "tap": "tap-nic", "mac": "02:00:00:00:00:10"}
             ])),
-            LiveNetState::Present
+            LiveNetState::Present {
+                queues: NET_DEFAULT_QUEUES
+            }
         );
         // A MAC mismatch on an otherwise matching id/tap is partial identity.
         assert_eq!(
@@ -18387,7 +20994,9 @@ done
                 ]}}),
                 &case_params,
             ),
-            LiveNetState::Present
+            LiveNetState::Present {
+                queues: NET_DEFAULT_QUEUES
+            }
         );
         // Unrelated legacy NIC (no id) is not a match and does not block.
         assert_eq!(
@@ -18686,7 +21295,7 @@ done
         std::fs::create_dir_all(&vm_dir).unwrap();
         std::fs::write(
             vm_config_file(&vm_dir),
-            r#"{"cpus":1,"disks":[{"path":"/a.img","image_type":"Raw"}]}"#,
+            r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"disks":[{"path":"/a.img","image_type":"Raw"}]}"#,
         )
         .unwrap();
         let params = AddDiskParams {
@@ -18738,7 +21347,7 @@ done
         std::fs::write(
             &config,
             serde_json::json!({
-                "cpus": 1,
+                "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
                 "disks": [{
                     "id": "vol-upsert",
                     "path": path,
@@ -18769,7 +21378,7 @@ done
 
         // Same id at a different path is a conflicting identity.
         let id_elsewhere = serde_json::json!({
-            "cpus": 1,
+            "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
             "disks": [{"id": "vol-upsert", "path": "/other.img", "image_type": "Raw"}],
         });
         std::fs::write(&config, id_elsewhere.to_string()).unwrap();
@@ -18782,7 +21391,7 @@ done
 
         // The requested path under a different id is also a conflict.
         let path_elsewhere = serde_json::json!({
-            "cpus": 1,
+            "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
             "disks": [{"id": "vol-other", "path": path, "image_type": "Raw"}],
         });
         std::fs::write(&config, path_elsewhere.to_string()).unwrap();
@@ -24158,6 +26767,7 @@ done
     #[derive(Clone)]
     struct MockChApiHandle {
         requests: Arc<std::sync::Mutex<Vec<String>>>,
+        request_bodies: Arc<std::sync::Mutex<Vec<String>>>,
         request_signal: Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
         vm_info_state: Arc<std::sync::Mutex<String>>,
         vm_info_nics: Arc<std::sync::Mutex<usize>>,
@@ -24199,6 +26809,7 @@ done
             let listener = std::os::unix::net::UnixListener::bind(api_sock_path).unwrap();
             let handle = MockChApiHandle {
                 requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+                request_bodies: Arc::new(std::sync::Mutex::new(Vec::new())),
                 request_signal: Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new())),
                 vm_info_state: Arc::new(std::sync::Mutex::new("Running".to_string())),
                 vm_info_nics: Arc::new(std::sync::Mutex::new(0)),
@@ -24235,6 +26846,7 @@ done
                 held_connections: Arc::new(std::sync::Mutex::new(Vec::new())),
             };
             let requests = handle.requests.clone();
+            let request_bodies = handle.request_bodies.clone();
             let request_signal = handle.request_signal.clone();
             let vm_info_state = handle.vm_info_state.clone();
             let vm_info_nics = handle.vm_info_nics.clone();
@@ -24274,6 +26886,7 @@ done
                     let request = String::from_utf8_lossy(&buf[..n]).into_owned();
                     let request_line = request.lines().next().unwrap_or("").to_string();
                     requests.lock().unwrap().push(request_line.clone());
+                    request_bodies.lock().unwrap().push(request.clone());
                     {
                         let (lock, cv) = &*request_signal;
                         *lock.lock().unwrap() += 1;
@@ -24425,7 +27038,9 @@ done
                                 serde_json::from_str::<serde_json::Value>(body.trim())
                             {
                                 let mut live = serde_json::Map::new();
-                                for key in ["id", "path", "direct", "serial"] {
+                                for key in
+                                    ["id", "path", "direct", "serial", "num_queues", "queue_size"]
+                                {
                                     if let Some(value) = parsed.get(key) {
                                         live.insert(key.to_string(), value.clone());
                                     }
@@ -24477,7 +27092,7 @@ done
                                 serde_json::from_str::<serde_json::Value>(body.trim())
                             {
                                 let mut live = serde_json::Map::new();
-                                for key in ["id", "mac", "tap"] {
+                                for key in ["id", "mac", "tap", "num_queues", "queue_size"] {
                                     if let Some(value) = parsed.get(key) {
                                         live.insert(key.to_string(), value.clone());
                                     }
@@ -24856,6 +27471,10 @@ done
 
         fn requests(&self) -> Vec<String> {
             self.requests.lock().unwrap().clone()
+        }
+
+        fn request_bodies(&self) -> Vec<String> {
+            self.request_bodies.lock().unwrap().clone()
         }
 
         fn pause(&self) {
@@ -27513,6 +30132,7 @@ done
                     "id": "5b0f3c7a-1d2e-4f6a-8b9c-0d1e2f3a4b5c",
                     "image_type": "Raw",
                     "direct": true,
+                    "num_queues": 2,
                 }],
                 "net": [],
                 "serial": {
@@ -27521,7 +30141,7 @@ done
                 },
                 "console": { "mode": "Off" },
             }),
-            "a direct disk must carry exactly one extra key: direct:true"
+            "a direct disk must carry direct and the derived non-default queue key"
         );
 
         // Unset: byte-identical to the pre-E07.2d payload — no
@@ -27539,6 +30159,7 @@ done
                     "path": "/mnt/chv-shared/vol-direct.img",
                     "id": "5b0f3c7a-1d2e-4f6a-8b9c-0d1e2f3a4b5c",
                     "image_type": "Raw",
+                    "num_queues": 2,
                 }],
                 "net": [],
                 "serial": {
@@ -27659,6 +30280,7 @@ done
                         "serial": serial,
                         "image_type": "Raw",
                         "direct": true,
+                        "num_queues": 2,
                     },
                     {
                         "path": seed_path.to_string_lossy(),
@@ -27816,6 +30438,10 @@ done
         }
     }
 
+    const COMPUTE_UPDATE_NET_ID: &str = "nic-update::net-update";
+    const COMPUTE_UPDATE_NET_MAC: &str = "02:00:00:00:00:20";
+    const COMPUTE_UPDATE_NET_IP: &str = "10.43.0.20";
+
     fn compute_update_payload(cpus: u32, memory_bytes: u64) -> serde_json::Value {
         serde_json::json!({
             "cpus": {
@@ -27841,12 +30467,118 @@ done
                     "direct": true,
                 }],
             },
-            "net": [{"tap": "tap-update"}],
+            "net": [{
+                "id": COMPUTE_UPDATE_NET_ID,
+                "tap": "tap-update",
+                "mac": COMPUTE_UPDATE_NET_MAC,
+            }],
             "cloud_init": {"userdata": "#cloud-config\n"},
             "vsock": {"cid": 1000, "socket": "/tmp/vsock.sock"},
             "serial": {"mode": "Socket", "socket": "/tmp/serial.sock"},
             "console": {"mode": "File", "file": "/tmp/console.log"},
         })
+    }
+
+    fn network_metadata_fixture(
+        port_id: &str,
+        attachment_id: &str,
+        network_id: &str,
+        mac_address: &str,
+        ip_address: &str,
+    ) -> super::PersistedNetworkAttachmentMetadata {
+        super::PersistedNetworkAttachmentMetadata {
+            port_id: port_id.to_string(),
+            attachment_id: attachment_id.to_string(),
+            network_id: network_id.to_string(),
+            mac_address: mac_address.to_string(),
+            ip_address: ip_address.to_string(),
+            cidr: "10.43.0.0/24".to_string(),
+            gateway: "10.43.0.1".to_string(),
+        }
+    }
+
+    fn compute_update_network_metadata() -> super::PersistedNetworkAttachmentMetadata {
+        network_metadata_fixture(
+            COMPUTE_UPDATE_NET_ID,
+            "nic-update",
+            "net-update",
+            COMPUTE_UPDATE_NET_MAC,
+            COMPUTE_UPDATE_NET_IP,
+        )
+    }
+
+    fn write_compute_update_network_metadata(vm_dir: &Path) {
+        let metadata = compute_update_network_metadata();
+        super::write_network_attachment_metadata_confined(vm_dir, std::slice::from_ref(&metadata))
+            .unwrap();
+    }
+
+    fn compute_update_net_entry(id: &str, tap: &str, mac: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "tap": tap,
+            "mac": mac,
+        })
+    }
+
+    async fn untracked_compute_update_fixture(
+        root: &Path,
+        vm_id: &str,
+        cpus: u32,
+        memory_bytes: u64,
+        net: serde_json::Value,
+    ) -> (ProcessCloudHypervisorAdapter, PathBuf) {
+        let vm_dir = root.join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let mut payload = compute_update_payload(cpus, memory_bytes);
+        payload["net"] = net;
+        std::fs::write(vm_config_file(&vm_dir), payload.to_string()).unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(root.join("chv"));
+        adapter.adopt_running_vms(root).await.unwrap();
+        (adapter, vm_dir)
+    }
+
+    const TWO_NIC_A_ID: &str = "nic-a::net-a";
+    const TWO_NIC_B_ID: &str = "nic-b::net-b";
+
+    fn two_nic_compute_update_network() -> (
+        serde_json::Value,
+        Vec<super::PersistedNetworkAttachmentMetadata>,
+    ) {
+        let net = serde_json::json!([
+            compute_update_net_entry(TWO_NIC_A_ID, "tap-nic-a", "02:00:00:00:00:31"),
+            compute_update_net_entry(TWO_NIC_B_ID, "tap-nic-b", "02:00:00:00:00:32"),
+        ]);
+        let metadata = vec![
+            network_metadata_fixture(
+                TWO_NIC_A_ID,
+                "nic-a",
+                "net-a",
+                "02:00:00:00:00:31",
+                "10.43.0.31",
+            ),
+            network_metadata_fixture(
+                TWO_NIC_B_ID,
+                "nic-b",
+                "net-b",
+                "02:00:00:00:00:32",
+                "10.43.0.32",
+            ),
+        ];
+        (net, metadata)
+    }
+
+    fn assert_no_net_tap_calls(resources: &MockHostResourceController) {
+        let calls = resources.calls.lock().unwrap().clone();
+        assert!(calls.is_empty(), "expected zero nwd calls, got {calls:?}");
+        assert!(
+            resources.nic_attach_multi_queue.lock().unwrap().is_empty(),
+            "expected zero attach flags"
+        );
+        assert!(
+            resources.nic_attach_requests.lock().unwrap().is_empty(),
+            "expected zero attach requests"
+        );
     }
 
     /// A stopped/untracked VM converges the persisted next-boot config
@@ -27862,14 +30594,29 @@ done
         let config_path = vm_config_file(&vm_dir);
         let original = compute_update_payload(2, 2048);
         std::fs::write(&config_path, original.to_string()).unwrap();
+        write_compute_update_network_metadata(&vm_dir);
 
         let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        let resources = Arc::new(MockHostResourceController::new());
+        adapter.set_host_resources(resources.clone());
         adapter.adopt_running_vms(runtime_root).await.unwrap();
         let outcome = adapter
             .update_vm_compute(vm_id, 4, 4096, None, Some("op-update-stopped"))
             .await
             .expect("stopped update must persist");
         assert_eq!(outcome, ComputeUpdateOutcome::PersistedForNextBoot);
+        assert_eq!(
+            resources.calls.lock().unwrap().clone(),
+            vec![
+                format!("detach_nic:{COMPUTE_UPDATE_NET_ID}"),
+                format!("attach_nic:{COMPUTE_UPDATE_NET_ID}"),
+            ],
+            "legacy plain TAP must be recreated for the derived multiqueue target"
+        );
+        assert_eq!(
+            *resources.nic_attach_multi_queue.lock().unwrap(),
+            vec![true]
+        );
 
         let persisted: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
@@ -27890,7 +30637,16 @@ done
             &serde_json::json!(4096)
         );
         assert_eq!(persisted["payload"], original["payload"]);
-        assert_eq!(persisted["net"], original["net"]);
+        assert_eq!(
+            persisted["net"],
+            serde_json::json!([{
+                "id": COMPUTE_UPDATE_NET_ID,
+                "tap": "tap-update",
+                "mac": COMPUTE_UPDATE_NET_MAC,
+                "num_queues": 8,
+            }]),
+            "vCPU change must reconcile persisted NIC queues to the derived target"
+        );
         assert_eq!(persisted["cloud_init"], original["cloud_init"]);
         assert_eq!(persisted["vsock"], original["vsock"]);
         assert_eq!(persisted["serial"], original["serial"]);
@@ -27899,11 +30655,19 @@ done
         // Respawn replays the persisted bytes verbatim.
         let replayed = std::fs::read_to_string(&config_path).unwrap();
         assert_eq!(replayed, persisted.to_string());
-        let names: Vec<String> = std::fs::read_dir(&vm_dir)
+        let mut names: Vec<String> = std::fs::read_dir(&vm_dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, vec!["vm-config.json".to_string()], "no temp debris");
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                super::VM_NETWORK_METADATA_FILE_NAME.to_string(),
+                "vm-config.json".to_string(),
+            ],
+            "no temp debris"
+        );
     }
 
     /// A malformed or incomplete persisted payload fails closed BEFORE any
@@ -28045,6 +30809,9 @@ done
             hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
         let config_path = vm_config_file(&vm_dir);
         std::fs::write(&config_path, compute_update_payload(1, 1024).to_string()).unwrap();
+        write_compute_update_network_metadata(&vm_dir);
+        let resources = Arc::new(MockHostResourceController::new());
+        adapter.set_host_resources(resources.clone());
         std::fs::write(vm_console_log(&vm_dir), b"created console evidence").unwrap();
         mock.set_vm_info_state("Created");
         mock.set_vm_info_compute(1, 1, 1024, None, 0);
@@ -28064,6 +30831,11 @@ done
         assert_eq!(
             persisted.pointer("/memory/size").unwrap(),
             &serde_json::json!(4096)
+        );
+        assert_eq!(
+            persisted["net"][0]["num_queues"],
+            serde_json::json!(8),
+            "vCPU change must reconcile persisted NIC queues before teardown"
         );
         assert!(
             !adapter.vms.read().await.contains_key(vm_id),
@@ -28103,6 +30875,18 @@ done
             }),
             "teardown must not resize or boot the non-running VMM: {requests:?}"
         );
+        assert_eq!(
+            resources.calls.lock().unwrap().clone(),
+            vec![
+                format!("detach_nic:{COMPUTE_UPDATE_NET_ID}"),
+                format!("attach_nic:{COMPUTE_UPDATE_NET_ID}"),
+            ],
+            "Created update must recreate the NIC TAP for the target multi_queue flag"
+        );
+        assert_eq!(
+            *resources.nic_attach_multi_queue.lock().unwrap(),
+            vec![true]
+        );
     }
 
     /// A pre-rename persistence failure for a `Created`/`Shutdown` VMM is
@@ -28118,6 +30902,8 @@ done
             let config_path = vm_config_file(&vm_dir);
             let original = compute_update_payload(1, 1024).to_string();
             std::fs::write(&config_path, &original).unwrap();
+            write_compute_update_network_metadata(&vm_dir);
+            adapter.set_host_resources(Arc::new(MockHostResourceController::new()));
             mock.set_vm_info_state(state);
             mock.set_vm_info_compute(1, 1, 1024, None, 0);
 
@@ -28173,6 +30959,8 @@ done
                 hotplug_test_adapter(dir.path(), &vm_id, vec![], 8).await;
             let config_path = vm_config_file(&vm_dir);
             std::fs::write(&config_path, compute_update_payload(1, 1024).to_string()).unwrap();
+            write_compute_update_network_metadata(&vm_dir);
+            adapter.set_host_resources(Arc::new(MockHostResourceController::new()));
             mock.set_vm_info_state(state);
             mock.set_vm_info_compute(1, 1, 1024, None, 0);
 
@@ -28235,9 +31023,11 @@ done
         mock.set_vm_info_compute(1, 1, 1024, None, 0);
         let config_path = vm_config_file(&vm_dir);
         std::fs::write(&config_path, compute_update_payload(1, 1024).to_string()).unwrap();
+        write_compute_update_network_metadata(&vm_dir);
         std::fs::write(vm_console_log(&vm_dir), b"live console evidence").unwrap();
 
         let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        adapter.set_host_resources(Arc::new(MockHostResourceController::new()));
         let (fanout, _) = ConsoleFanout::new(Vec::new());
         let console_io = std::fs::File::open("/dev/null").unwrap().into();
         let mut stand_in = spawn_shell_standin("sleep 30; true", &api_socket);
@@ -28353,12 +31143,14 @@ done
         });
         let config_path = vm_config_file(&vm_dir);
         std::fs::write(&config_path, payload.to_string()).unwrap();
+        write_compute_update_network_metadata(&vm_dir);
         std::fs::write(vm_console_log(&vm_dir), b"exited console evidence").unwrap();
 
         let manager =
             Arc::new(crate::vsock_relay::VsockRelayManager::new("http://127.0.0.1:1").unwrap());
         let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"))
             .with_vsock_relay(Some(Arc::clone(&manager)));
+        adapter.set_host_resources(Arc::new(MockHostResourceController::new()));
         let relay_socket =
             crate::vsock_relay::relay_socket_path(device_socket.to_string_lossy().as_ref());
         manager.ensure_started(vm_id, &vm_dir).await;
@@ -28489,7 +31281,10 @@ done
             "num_pci_segments": 3,
         });
         std::fs::write(&config_path, original.to_string()).unwrap();
+        write_compute_update_network_metadata(&vm_dir);
         let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        let resources = Arc::new(MockHostResourceController::new());
+        adapter.set_host_resources(resources.clone());
         adapter.adopt_running_vms(runtime_root).await.unwrap();
         let identity = platform_identity_fixture(vm_id);
 
@@ -28504,6 +31299,18 @@ done
             .await
             .expect("stopped compute + platform update must persist atomically");
         assert_eq!(outcome, ComputeUpdateOutcome::PersistedForNextBoot);
+        assert_eq!(
+            resources.calls.lock().unwrap().clone(),
+            vec![
+                format!("detach_nic:{COMPUTE_UPDATE_NET_ID}"),
+                format!("attach_nic:{COMPUTE_UPDATE_NET_ID}"),
+            ],
+            "legacy plain TAP must be recreated for the derived multiqueue target"
+        );
+        assert_eq!(
+            *resources.nic_attach_multi_queue.lock().unwrap(),
+            vec![true]
+        );
         let persisted: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
         assert_eq!(
@@ -28529,19 +31336,38 @@ done
             })
         );
         assert_eq!(persisted["payload"], original["payload"]);
-        assert_eq!(persisted["net"], original["net"]);
+        assert_eq!(
+            persisted["net"],
+            serde_json::json!([{
+                "id": COMPUTE_UPDATE_NET_ID,
+                "tap": "tap-update",
+                "mac": COMPUTE_UPDATE_NET_MAC,
+                "num_queues": 8,
+            }]),
+            "vCPU change must reconcile persisted NIC queues to the derived target"
+        );
         assert_eq!(persisted["cloud_init"], original["cloud_init"]);
         assert_eq!(persisted["vsock"], original["vsock"]);
         assert_eq!(persisted["serial"], original["serial"]);
         assert_eq!(persisted["console"], original["console"]);
-        let names: Vec<String> = std::fs::read_dir(&vm_dir)
+        let mut names: Vec<String> = std::fs::read_dir(&vm_dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, vec!["vm-config.json".to_string()], "no temp debris");
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                super::VM_NETWORK_METADATA_FILE_NAME.to_string(),
+                "vm-config.json".to_string(),
+            ],
+            "no temp debris"
+        );
 
         // A compute-only update carries platform=None and must preserve the
-        // existing persisted platform byte-for-value.
+        // existing persisted platform byte-for-value. The persisted explicit
+        // multiqueue NIC keeps the same effective flag at 4->6, so it makes
+        // zero additional nwd calls.
         adapter
             .update_vm_compute(vm_id, 6, 8192, None, Some("op-compute-only-stopped"))
             .await
@@ -28557,6 +31383,7 @@ done
             &serde_json::json!(8192)
         );
         assert_eq!(after_compute_only["platform"], persisted["platform"]);
+        assert_eq!(resources.calls.lock().unwrap().len(), 2);
     }
 
     /// A running VM already at the target compute converges a platform
@@ -28635,6 +31462,8 @@ done
         let config_path = vm_config_file(&vm_dir);
         let original = compute_update_payload(1, 1024);
         std::fs::write(&config_path, original.to_string()).unwrap();
+        write_compute_update_network_metadata(&vm_dir);
+        adapter.set_host_resources(Arc::new(MockHostResourceController::new()));
         mock.set_vm_info_state("Running");
         mock.set_vm_info_compute(1, 8, 1024, Some("VirtioMem"), 1024 * 1024 * 1024);
         let identity = platform_identity_fixture(vm_id);
@@ -28721,6 +31550,9 @@ done
                 hotplug_test_adapter(dir.path(), &vm_id, vec![], 8).await;
             let config_path = vm_config_file(&vm_dir);
             std::fs::write(&config_path, compute_update_payload(1, 1024).to_string()).unwrap();
+            write_compute_update_network_metadata(&vm_dir);
+            let resources = Arc::new(MockHostResourceController::new());
+            adapter.set_host_resources(resources.clone());
             mock.set_vm_info_state(state);
             mock.set_vm_info_compute(1, 1, 1024, None, 0);
             let identity = platform_identity_fixture(&vm_id);
@@ -28753,6 +31585,18 @@ done
                     "oem_strings": identity.oem_strings,
                 })
             );
+            assert_eq!(
+                resources.calls.lock().unwrap().clone(),
+                vec![
+                    format!("detach_nic:{COMPUTE_UPDATE_NET_ID}"),
+                    format!("attach_nic:{COMPUTE_UPDATE_NET_ID}"),
+                ],
+                "{state}: update must recreate the NIC TAP for the target flag"
+            );
+            assert_eq!(
+                *resources.nic_attach_multi_queue.lock().unwrap(),
+                vec![true]
+            );
             assert!(!adapter.vms.read().await.contains_key(&vm_id));
         }
 
@@ -28764,6 +31608,7 @@ done
         std::fs::create_dir_all(&vm_dir).unwrap();
         let config_path = vm_config_file(&vm_dir);
         std::fs::write(&config_path, compute_update_payload(1, 1024).to_string()).unwrap();
+        write_compute_update_network_metadata(&vm_dir);
         let mut child = tokio::process::Command::new("true").spawn().unwrap();
         let _ = child.wait().await;
         let (fanout, _) = ConsoleFanout::new(Vec::new());
@@ -28774,6 +31619,8 @@ done
             })
             .expect("pipe");
         let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        let resources = Arc::new(MockHostResourceController::new());
+        adapter.set_host_resources(resources.clone());
         adapter.vms.write().await.insert(
             vm_id.to_string(),
             VmProcess {
@@ -28818,6 +31665,18 @@ done
                 "oem_strings": identity.oem_strings,
             })
         );
+        assert_eq!(
+            resources.calls.lock().unwrap().clone(),
+            vec![
+                format!("detach_nic:{COMPUTE_UPDATE_NET_ID}"),
+                format!("attach_nic:{COMPUTE_UPDATE_NET_ID}"),
+            ],
+            "exited update must recreate the NIC TAP for the target flag"
+        );
+        assert_eq!(
+            *resources.nic_attach_multi_queue.lock().unwrap(),
+            vec![true]
+        );
         assert!(!adapter.vms.read().await.contains_key(vm_id));
     }
 
@@ -28834,8 +31693,10 @@ done
         let mut original = compute_update_payload(1, 1024);
         original["platform"] = serde_json::json!({ "kvm_hyperv": true });
         std::fs::write(&config_path, original.to_string()).unwrap();
+        write_compute_update_network_metadata(&vm_dir);
         let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
         adapter.adopt_running_vms(runtime_root).await.unwrap();
+        adapter.set_host_resources(Arc::new(MockHostResourceController::new()));
         let identity = platform_identity_fixture(vm_id);
         let outcome = adapter
             .update_vm_compute(
@@ -30089,6 +32950,7 @@ done
     fn cloud_init_network_config_renders_full_attachment_addressing() {
         let nics = vec![
             VmNicConfig {
+                id: None,
                 network_id: "net-a".to_string(),
                 mac_address: "02:00:00:00:00:01".to_string(),
                 ip_address: "10.44.0.10".to_string(),
@@ -30097,6 +32959,7 @@ done
                 gateway: "10.44.0.1".to_string(),
             },
             VmNicConfig {
+                id: None,
                 network_id: "net-b".to_string(),
                 mac_address: "02:00:00:00:00:02".to_string(),
                 ip_address: "10.45.0.10".to_string(),
@@ -31493,8 +34356,11 @@ done
         let config_path = vm_config_file(&vm_dir);
         // Stale persisted memory (2048) differs from live memory (3072): an
         // absent memory dimension must be derived from vm.info, never from the
-        // stale persisted payload.
-        std::fs::write(&config_path, compute_update_payload(2, 2048).to_string()).unwrap();
+        // stale persisted payload. This VM is device-free so the legacy live
+        // vCPU resize is allowed to proceed.
+        let mut fixture = compute_update_payload(2, 2048);
+        fixture["net"] = serde_json::json!([]);
+        std::fs::write(&config_path, fixture.to_string()).unwrap();
         mock.set_vm_info_state("Running");
         mock.set_vm_info_compute(3, 3, 3072, None, 0);
 
@@ -31569,7 +34435,9 @@ done
         let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, vec![], 4).await;
         let config_path = vm_config_file(&vm_dir);
-        std::fs::write(&config_path, compute_update_payload(2, 2048).to_string()).unwrap();
+        let mut fixture = compute_update_payload(2, 2048);
+        fixture["net"] = serde_json::json!([]);
+        std::fs::write(&config_path, fixture.to_string()).unwrap();
         mock.set_vm_info_state("Running");
         mock.set_vm_info_compute(2, 2, 2048, None, 0);
         mock.drop_next_resize_response();
@@ -34085,7 +36953,7 @@ def handle(conn):
             resp_body = json.dumps({
                 "state": current,
                 "config": {
-                    "net": [],
+                    "net": mode.get("info_net", []),
                     "disks": [],
                     "serial": {"file": mode.get("pty_file", "/dev/null")},
                 },
@@ -36836,5 +39704,3771 @@ while True:
         adapter.ensure_no_live_vmm(&cfg).await.unwrap();
 
         reap_shell_standin(&mut standin, pid).await;
+    }
+
+    /// #1252a: deterministic queue derivation covers CH defaults, the N=4
+    /// concurrency cap, queue-count bounds, and malformed/absent values fail
+    /// closed rather than guessing defaults.
+    #[test]
+    fn multiqueue_derivation_validates_bounds_and_normalizes_defaults() {
+        use super::parse_normalized_queue_config;
+        use super::persisted_boot_vcpus_from_payload;
+
+        let spec = |num_queues, queue_size| DeviceQueueConfig {
+            num_queues,
+            queue_size,
+        };
+        for (vcpus, disk_queues, net_queues) in [
+            (1, 1, 2),
+            (2, 2, 4),
+            (3, 3, 6),
+            (4, 4, 8),
+            (5, 4, 8),
+            (64, 4, 8),
+        ] {
+            let derived = derive_boot_vcpu_queues(vcpus).expect("valid boot vCPUs");
+            assert_eq!(derived.disk, spec(disk_queues, 128), "disk at {vcpus} vCPU");
+            assert_eq!(derived.net, spec(net_queues, 256), "net at {vcpus} vCPU");
+        }
+        assert!(derive_boot_vcpu_queues(0).is_err());
+
+        for bad in [
+            spec(0, 128),
+            spec(5, 128),
+            spec(1, 0),
+            spec(1, 3),
+            spec(1, 2),
+        ] {
+            assert!(
+                validate_disk_queue_config(bad, 4).is_err(),
+                "invalid disk queue config {bad:?}"
+            );
+        }
+        assert!(validate_disk_queue_config(spec(4, 128), 4).is_ok());
+        for bad in [
+            spec(0, 256),
+            spec(1, 256),
+            spec(3, 256),
+            spec(5, 256),
+            spec(10, 256),
+            spec(2, 0),
+            spec(2, 3),
+        ] {
+            assert!(
+                validate_net_queue_config(bad, 4).is_err(),
+                "invalid net queue config {bad:?}"
+            );
+        }
+        assert!(validate_net_queue_config(spec(8, 256), 4).is_ok());
+
+        // Absent keys and explicit defaults normalize equal; explicit
+        // non-defaults and JSON null are distinguished.
+        assert_eq!(
+            parse_normalized_queue_config(&serde_json::json!({}), DISK_DEFAULT_QUEUES),
+            Some(DISK_DEFAULT_QUEUES)
+        );
+        assert_eq!(
+            parse_normalized_queue_config(
+                &serde_json::json!({"num_queues": 1, "queue_size": 128}),
+                DISK_DEFAULT_QUEUES
+            ),
+            Some(DISK_DEFAULT_QUEUES)
+        );
+        assert_eq!(
+            parse_normalized_queue_config(
+                &serde_json::json!({"num_queues": 4}),
+                DISK_DEFAULT_QUEUES
+            ),
+            Some(spec(4, 128))
+        );
+        assert_eq!(
+            parse_normalized_queue_config(&serde_json::json!({}), NET_DEFAULT_QUEUES),
+            Some(NET_DEFAULT_QUEUES)
+        );
+        assert_eq!(
+            parse_normalized_queue_config(
+                &serde_json::json!({"num_queues": 8, "queue_size": 256}),
+                NET_DEFAULT_QUEUES
+            ),
+            Some(spec(8, 256))
+        );
+        for bad in [
+            serde_json::json!({"num_queues": null}),
+            serde_json::json!({"queue_size": null}),
+            serde_json::json!({"num_queues": 0}),
+            serde_json::json!({"num_queues": -1}),
+            serde_json::json!({"num_queues": 1.5}),
+            serde_json::json!({"queue_size": 3}),
+            serde_json::json!({"queue_size": 2}),
+            serde_json::json!({"queue_size": 65536}),
+        ] {
+            assert_eq!(
+                parse_normalized_queue_config(&bad, DISK_DEFAULT_QUEUES),
+                None,
+                "malformed disk queueing must fail closed: {bad}"
+            );
+        }
+        for bad in [
+            serde_json::json!({"num_queues": null}),
+            serde_json::json!({"queue_size": null}),
+            serde_json::json!({"num_queues": 0}),
+            serde_json::json!({"num_queues": 1}),
+            serde_json::json!({"num_queues": 3}),
+            serde_json::json!({"queue_size": 3}),
+        ] {
+            assert_eq!(
+                parse_normalized_queue_config(&bad, NET_DEFAULT_QUEUES),
+                None,
+                "malformed net queueing must fail closed: {bad}"
+            );
+        }
+
+        let mut fields = serde_json::Map::new();
+        insert_non_default_queue_fields(&mut fields, spec(2, 256), DISK_DEFAULT_QUEUES);
+        assert_eq!(
+            serde_json::Value::Object(fields),
+            serde_json::json!({"num_queues": 2, "queue_size": 256})
+        );
+        let mut defaults = serde_json::Map::new();
+        insert_non_default_queue_fields(&mut defaults, DISK_DEFAULT_QUEUES, DISK_DEFAULT_QUEUES);
+        assert!(defaults.is_empty());
+
+        assert_eq!(
+            persisted_boot_vcpus_from_payload(&serde_json::json!({"cpus": {"boot_vcpus": 4}})),
+            Ok(4)
+        );
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"cpus": 1}),
+            serde_json::json!({"cpus": {}}),
+            serde_json::json!({"cpus": {"boot_vcpus": "4"}}),
+            serde_json::json!({"cpus": {"boot_vcpus": -1}}),
+            serde_json::json!({"cpus": {"boot_vcpus": 1.5}}),
+            serde_json::json!({"cpus": {"boot_vcpus": 4_294_967_296u64}}),
+        ] {
+            assert!(
+                persisted_boot_vcpus_from_payload(&bad).is_err(),
+                "malformed persisted cpus must fail closed: {bad}"
+            );
+            assert!(
+                derive_persisted_device_queues(&bad, Path::new("/tmp/vm/vm-config.json")).is_err()
+            );
+        }
+        assert!(
+            derive_persisted_device_queues(
+                &serde_json::json!({"cpus": {"boot_vcpus": 0}}),
+                Path::new("/tmp/vm/vm-config.json")
+            )
+            .is_err(),
+            "zero persisted boot vCPUs cannot derive queues"
+        );
+        let derived = derive_persisted_device_queues(
+            &serde_json::json!({"cpus": {"boot_vcpus": 5}}),
+            Path::new("/tmp/vm/vm-config.json"),
+        )
+        .unwrap();
+        assert_eq!(derived.disk, spec(4, 128));
+        assert_eq!(derived.net, spec(8, 256));
+
+        for (vcpus, expected) in [
+            (1, false),
+            (2, true),
+            (3, true),
+            (4, true),
+            (5, true),
+            (64, true),
+        ] {
+            assert_eq!(
+                super::multi_queue_required_for_boot_vcpus(vcpus),
+                Ok(expected),
+                "multi_queue requirement at {vcpus} vCPU"
+            );
+        }
+        assert!(
+            super::multi_queue_required_for_boot_vcpus(0).is_err(),
+            "invalid vCPU count must fail closed"
+        );
+
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vm");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let write_config = |payload: serde_json::Value| {
+            std::fs::write(vm_dir.join("vm-config.json"), payload.to_string()).unwrap();
+        };
+        write_config(serde_json::json!({"cpus": {"boot_vcpus": 1}, "net": []}));
+        assert!(!super::read_persisted_new_nic_multi_queue(&vm_dir).unwrap());
+        write_config(serde_json::json!({"cpus": {"boot_vcpus": 4}, "net": []}));
+        assert!(super::read_persisted_new_nic_multi_queue(&vm_dir).unwrap());
+        write_config(serde_json::json!({"cpus": {"boot_vcpus": 0}, "net": []}));
+        assert!(
+            super::read_persisted_new_nic_multi_queue(&vm_dir).is_err(),
+            "malformed persisted boot vCPUs must fail closed"
+        );
+        write_config(serde_json::json!({"cpus": {"boot_vcpus": 4}, "net": [
+            {"id": "nic-plain::net-a", "mac": "02:00:00:00:00:01", "tap": "tap-a"}
+        ]}));
+        assert!(
+            !super::persisted_network_port_multi_queue(&vm_dir, "nic-plain::net-a").unwrap(),
+            "absent persisted queue keys normalize to CH default plain tap"
+        );
+        assert!(
+            !super::persisted_network_port_multi_queue(&vm_dir, "legacy-metadata-only").unwrap(),
+            "legacy metadata-only port uses plain-tap default"
+        );
+        write_config(serde_json::json!({"cpus": {"boot_vcpus": 4}, "net": [
+            {"id": "nic-mq::net-a", "mac": "02:00:00:00:00:02", "tap": "tap-b", "num_queues": 8}
+        ]}));
+        assert!(super::persisted_network_port_multi_queue(&vm_dir, "nic-mq::net-a").unwrap());
+        write_config(serde_json::json!({"cpus": {"boot_vcpus": 4}, "net": [
+            {"id": "nic-bad::net-a", "mac": "02:00:00:00:00:03", "tap": "tap-c", "num_queues": 3}
+        ]}));
+        assert!(
+            super::persisted_network_port_multi_queue(&vm_dir, "nic-bad::net-a").is_err(),
+            "malformed persisted net queue fields must fail closed"
+        );
+    }
+
+    /// #1252a: exact create JSON preserves old default bytes at 1 vCPU, emits
+    /// only non-default queue keys at 4/5 vCPU, and never queues the seed ISO.
+    #[test]
+    fn vm_create_payload_multiqueue_exact_shapes_and_seed_iso() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-multiqueue-payload");
+        let seed_path = vm_dir.join("seed.iso");
+        let base = VmConfig {
+            vm_id: "vm-multiqueue-payload".to_string(),
+            cpus: 1,
+            memory_bytes: 512 * 1024 * 1024,
+            kernel_path: PathBuf::from("/tmp/kernel"),
+            firmware_path: None,
+            disks: vec![VmDiskConfig {
+                path: PathBuf::from("/mnt/chv-shared/vol-mq.img"),
+                read_only: false,
+                id: Some("vol-mq".to_string()),
+                serial: None,
+                image_type: None,
+                direct: true,
+            }],
+            nics: vec![VmNicConfig {
+                id: None,
+                network_id: "net-mq".to_string(),
+                mac_address: "02:00:00:00:00:10".to_string(),
+                ip_address: "10.0.0.10".to_string(),
+                tap_name: "tap-mq".to_string(),
+                cidr: "10.0.0.0/24".to_string(),
+                gateway: "10.0.0.1".to_string(),
+            }],
+            api_socket_path: vm_dir.join("vm.sock"),
+            cloud_init_userdata: None,
+            hypervisor_overrides: None,
+            vsock: None,
+            platform_identity: None,
+        };
+        let expected = |vcpus: u32, queue_fields: Option<(u32, u32)>| {
+            let mut disk = serde_json::json!({
+                "path": "/mnt/chv-shared/vol-mq.img",
+                "id": "vol-mq",
+                "image_type": "Raw",
+                "direct": true,
+            });
+            let mut net = serde_json::json!({
+                "mac": "02:00:00:00:00:10",
+                "tap": "tap-mq",
+            });
+            if let Some((disk_queues, net_queues)) = queue_fields {
+                disk["num_queues"] = serde_json::json!(disk_queues);
+                net["num_queues"] = serde_json::json!(net_queues);
+            }
+            serde_json::json!({
+                "cpus": { "boot_vcpus": vcpus, "max_vcpus": vcpus },
+                "memory": { "size": 512 * 1024 * 1024 },
+                "payload": { "kernel": "/tmp/kernel" },
+                "disks": [
+                    disk,
+                    {
+                        "path": seed_path.to_string_lossy(),
+                        "readonly": true,
+                        "image_type": "Raw",
+                    }
+                ],
+                "net": [net],
+                "serial": {
+                    "mode": "Socket",
+                    "socket": vm_dir.join("serial.sock").to_string_lossy(),
+                },
+                "console": { "mode": "Off" },
+            })
+        };
+
+        let payload1 = build_vm_create_payload(&base, Some(&seed_path), &vm_dir).unwrap();
+        assert_eq!(
+            payload1,
+            expected(1, None),
+            "1 vCPU data disk/net must keep the old no-queue payload shape"
+        );
+        for (vcpus, disk_queues, net_queues) in [(2, 2, 4), (3, 3, 6), (4, 4, 8), (5, 4, 8)] {
+            let mut cfg = base.clone();
+            cfg.cpus = vcpus;
+            let payload = build_vm_create_payload(&cfg, Some(&seed_path), &vm_dir).unwrap();
+            assert_eq!(
+                payload,
+                expected(vcpus, Some((disk_queues, net_queues))),
+                "{vcpus} vCPU payload must emit exact non-default queue counts and leave seed ISO unqueued"
+            );
+            for disk in payload["disks"].as_array().unwrap() {
+                assert!(disk.get("queue_size").is_none());
+            }
+            assert!(payload["net"][0].get("queue_size").is_none());
+            assert!(
+                payload["disks"][1].get("num_queues").is_none(),
+                "seed ISO must never carry queue keys"
+            );
+        }
+
+        let mut invalid = base;
+        invalid.cpus = 0;
+        let error = build_vm_create_payload(&invalid, Some(&seed_path), &vm_dir)
+            .expect_err("0 boot vCPUs must fail closed");
+        assert!(matches!(
+            error,
+            ChvError::InvalidArgument { field, .. } if field == "cpus"
+        ));
+    }
+
+    /// #1252a: exact live add-disk/add-net bodies omit defaults, emit only
+    /// non-default queue keys, and persistence/respawn keeps the same values.
+    #[test]
+    fn multiqueue_hot_add_bodies_and_persisted_config_are_canonical() {
+        use chv_hypervisor_api::{AddDiskParams, AddNetParams};
+
+        let disk = AddDiskParams {
+            path: PathBuf::from("/mnt/chv-shared/vol-mq.img"),
+            read_only: false,
+            id: Some("vol-mq".to_string()),
+            serial: None,
+            image_type: None,
+            direct: true,
+        };
+        let default_disk: serde_json::Value =
+            serde_json::from_str(&add_disk_body(&disk, DISK_DEFAULT_QUEUES)).unwrap();
+        assert_eq!(
+            default_disk,
+            serde_json::json!({
+                "path": "/mnt/chv-shared/vol-mq.img",
+                "readonly": false,
+                "id": "vol-mq",
+                "direct": true,
+            })
+        );
+        let mq_disk: serde_json::Value = serde_json::from_str(&add_disk_body(
+            &disk,
+            DeviceQueueConfig {
+                num_queues: 4,
+                queue_size: 128,
+            },
+        ))
+        .unwrap();
+        assert_eq!(
+            mq_disk,
+            serde_json::json!({
+                "path": "/mnt/chv-shared/vol-mq.img",
+                "readonly": false,
+                "id": "vol-mq",
+                "direct": true,
+                "num_queues": 4,
+            })
+        );
+        let both_disk: serde_json::Value = serde_json::from_str(&add_disk_body(
+            &disk,
+            DeviceQueueConfig {
+                num_queues: 2,
+                queue_size: 256,
+            },
+        ))
+        .unwrap();
+        assert_eq!(both_disk["num_queues"], 2);
+        assert_eq!(both_disk["queue_size"], 256);
+
+        let net = AddNetParams {
+            tap_name: "tap-mq".to_string(),
+            mac_address: "02:00:00:00:00:10".to_string(),
+            id: Some("nic-mq::net-a".to_string()),
+        };
+        let default_net: serde_json::Value =
+            serde_json::from_str(&add_net_body(&net, NET_DEFAULT_QUEUES)).unwrap();
+        assert_eq!(
+            default_net,
+            serde_json::json!({
+                "tap": "tap-mq",
+                "mac": "02:00:00:00:00:10",
+                "id": "nic-mq::net-a",
+            })
+        );
+        let mq_net: serde_json::Value = serde_json::from_str(&add_net_body(
+            &net,
+            DeviceQueueConfig {
+                num_queues: 8,
+                queue_size: 256,
+            },
+        ))
+        .unwrap();
+        assert_eq!(
+            mq_net,
+            serde_json::json!({
+                "tap": "tap-mq",
+                "mac": "02:00:00:00:00:10",
+                "id": "nic-mq::net-a",
+                "num_queues": 8,
+            })
+        );
+        let both_net: serde_json::Value = serde_json::from_str(&add_net_body(
+            &net,
+            DeviceQueueConfig {
+                num_queues: 8,
+                queue_size: 512,
+            },
+        ))
+        .unwrap();
+        assert_eq!(both_net["num_queues"], 8);
+        assert_eq!(both_net["queue_size"], 512);
+
+        // Persist/respawn shape for a new 4-vCPU disk: explicit queue key,
+        // default queue_size omitted, old unrelated entry untouched.
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-mq-persist");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config = vm_config_file(&vm_dir);
+        std::fs::write(
+            &config,
+            serde_json::json!({
+                "cpus": { "boot_vcpus": 4, "max_vcpus": 4 },
+                "disks": [{"path": "/legacy.img"}],
+                "net": [{"tap": "tap-legacy", "mac": "02:00:00:00:00:01"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        persist_hot_added_disk(&vm_dir, &disk).unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            persisted["disks"][1],
+            serde_json::json!({
+                "path": "/mnt/chv-shared/vol-mq.img",
+                "id": "vol-mq",
+                "direct": true,
+                "num_queues": 4,
+            }),
+            "hot-added disk persisted for respawn must match the live wire shape"
+        );
+        assert_eq!(
+            persisted["disks"][0],
+            serde_json::json!({"path": "/legacy.img"}),
+            "existing legacy payload entries are not retroactively rewritten"
+        );
+        verify_persisted_disk(
+            &persisted,
+            &config,
+            &disk,
+            DeviceQueueConfig {
+                num_queues: 4,
+                queue_size: 128,
+            },
+        )
+        .expect("persisted queue values verify for respawn");
+
+        // A conflicting existing disk projection fails closed without a write.
+        let conflicting = serde_json::json!({
+            "cpus": { "boot_vcpus": 4, "max_vcpus": 4 },
+            "disks": [{
+                "path": "/mnt/chv-shared/vol-mq.img",
+                "id": "vol-mq",
+                "direct": true,
+                "num_queues": 2,
+            }],
+        });
+        std::fs::write(&config, conflicting.to_string()).unwrap();
+        let before = std::fs::read_to_string(&config).unwrap();
+        let error = super::persist_disk_for_next_boot_with_writer(&vm_dir, &disk, |_, _| {
+            panic!("conflicting disk persistence must not write")
+        })
+        .expect_err("conflicting persisted disk queueing must fail closed");
+        assert!(
+            matches!(&error, ChvError::Internal { reason } if reason.contains("num_queues=2") && reason.contains("num_queues=4")),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+
+        // Old no-queue disk entry at 1 vCPU matches defaults and normalizes
+        // without inventing queue keys.
+        let old_default = serde_json::json!({
+            "cpus": { "boot_vcpus": 1, "max_vcpus": 1 },
+            "disks": [{
+                "path": "/mnt/chv-shared/vol-mq.img",
+                "id": "vol-mq",
+                "direct": true,
+            }],
+        });
+        std::fs::write(&config, old_default.to_string()).unwrap();
+        persist_hot_added_disk(&vm_dir, &disk).unwrap();
+        let persisted_old: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert!(persisted_old["disks"][0].get("num_queues").is_none());
+        assert!(persisted_old["disks"][0].get("queue_size").is_none());
+
+        // Network persistence emits canonical default/non-default keys and
+        // refuses a conflicting existing projection before writing.
+        let net_change = |entry: &str| super::PersistedNetworkConfigChange::Upsert {
+            attachment_id: "nic-mq".to_string(),
+            entry: network_port("nic-mq", "net-a", "02:00:00:00:00:10", entry),
+        };
+        std::fs::write(
+            &config,
+            serde_json::json!({ "cpus": {"boot_vcpus":1,"max_vcpus":1}, "net": [] }).to_string(),
+        )
+        .unwrap();
+        super::persist_network_config_change(&vm_dir, &net_change("tap-mq")).unwrap();
+        let net_default: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            net_default["net"][0],
+            serde_json::json!({
+                "id": "nic-mq::net-a",
+                "mac": "02:00:00:00:00:10",
+                "tap": "tap-mq",
+            })
+        );
+
+        std::fs::write(
+            &config,
+            serde_json::json!({ "cpus": {"boot_vcpus":4,"max_vcpus":4}, "net": [] }).to_string(),
+        )
+        .unwrap();
+        super::persist_network_config_change(&vm_dir, &net_change("tap-mq")).unwrap();
+        let net_mq: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            net_mq["net"][0],
+            serde_json::json!({
+                "id": "nic-mq::net-a",
+                "mac": "02:00:00:00:00:10",
+                "tap": "tap-mq",
+                "num_queues": 8,
+            })
+        );
+        let net_conflict = serde_json::json!({
+            "cpus": {"boot_vcpus":4,"max_vcpus":4},
+            "net": [{
+                "id": "nic-mq::net-a",
+                "mac": "02:00:00:00:00:10",
+                "tap": "tap-mq",
+                "num_queues": 2,
+            }],
+        });
+        std::fs::write(&config, net_conflict.to_string()).unwrap();
+        let before = std::fs::read_to_string(&config).unwrap();
+        let error = super::persist_network_config_change_with_writer(
+            &vm_dir,
+            &net_change("tap-mq"),
+            |_, _| panic!("conflicting net persistence must not write"),
+        )
+        .expect_err("conflicting persisted net queueing must fail closed");
+        assert!(
+            matches!(&error, ChvError::Internal { reason } if reason.contains("num_queues=2") && reason.contains("num_queues=8")),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+
+        // Replace converges to the effective derived queues.
+        let replacement = super::PersistedNetworkConfigChange::Replace {
+            attachment_id: "nic-mq".to_string(),
+            mac_hint: Some("02:00:00:00:00:10".to_string()),
+            new: network_port("nic-mq", "net-b", "02:00:00:00:00:10", "tap-mq-b"),
+        };
+        super::persist_network_config_change(&vm_dir, &replacement).unwrap();
+        let replaced: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(replaced["net"][0]["tap"], "tap-mq-b");
+        assert_eq!(replaced["net"][0]["num_queues"], 8);
+        assert!(replaced["net"][0].get("queue_size").is_none());
+    }
+
+    #[tokio::test]
+    async fn multiqueue_hot_add_disk_wire_body_and_respawn_replay() {
+        use chv_hypervisor_api::AddDiskParams;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-mq-disk";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 3).await;
+        std::fs::write(
+            vm_config_file(&vm_dir),
+            r#"{"cpus":{"boot_vcpus":4,"max_vcpus":4},"disks":[],"net":[]}"#,
+        )
+        .unwrap();
+        let params = AddDiskParams {
+            path: PathBuf::from("/mnt/chv-shared/vol-mq-disk.img"),
+            read_only: false,
+            id: Some("vol-mq-disk".to_string()),
+            serial: None,
+            image_type: None,
+            direct: true,
+        };
+
+        adapter
+            .add_disk(vm_id, &params, Some("op-mq-disk"))
+            .await
+            .expect("4-vCPU hot-add must succeed");
+        let bodies = mock.request_bodies();
+        let put = bodies
+            .iter()
+            .find(|req| req.starts_with("PUT /api/v1/vm.add-disk"))
+            .expect("add-disk request");
+        let wire_body = put.split_once("\r\n\r\n").unwrap().1.trim();
+        let wire: serde_json::Value = serde_json::from_str(wire_body).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "path": "/mnt/chv-shared/vol-mq-disk.img",
+                "readonly": false,
+                "id": "vol-mq-disk",
+                "direct": true,
+                "num_queues": 4,
+            }),
+            "exact non-default add-disk wire body"
+        );
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        assert_eq!(
+            persisted["disks"][0],
+            serde_json::json!({
+                "path": "/mnt/chv-shared/vol-mq-disk.img",
+                "id": "vol-mq-disk",
+                "direct": true,
+                "num_queues": 4,
+            }),
+            "persisted entry replays the same queue values on respawn"
+        );
+
+        let replay = adapter
+            .add_disk(vm_id, &params, Some("op-mq-disk-replay"))
+            .await
+            .expect("matching live queueing must replay idempotently");
+        assert_eq!(replay, "already-present");
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+        assert!(requests[1].starts_with("PUT /api/v1/vm.add-disk"));
+        assert!(requests[2].starts_with("GET /api/v1/vm.info"));
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.starts_with("PUT /api/v1/vm.add-disk"))
+                .count(),
+            1
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn multiqueue_hot_add_net_wire_body_persistence_and_replay() {
+        use chv_hypervisor_api::{AddNetParams, AddedNetObservation};
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-mq-net";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 4).await;
+        std::fs::write(
+            vm_config_file(&vm_dir),
+            r#"{"cpus":{"boot_vcpus":4,"max_vcpus":4},"disks":[],"net":[]}"#,
+        )
+        .unwrap();
+        let params = AddNetParams {
+            tap_name: "tap-mq".to_string(),
+            mac_address: "02:00:00:00:00:10".to_string(),
+            id: Some("nic-mq::net-a".to_string()),
+        };
+
+        adapter
+            .add_net(vm_id, &params, Some("op-mq-net"))
+            .await
+            .expect("4-vCPU add-net must succeed");
+        let bodies = mock.request_bodies();
+        let put = bodies
+            .iter()
+            .find(|req| req.starts_with("PUT /api/v1/vm.add-net"))
+            .expect("add-net request");
+        let wire_body = put.split_once("\r\n\r\n").unwrap().1.trim();
+        let wire: serde_json::Value = serde_json::from_str(wire_body).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "tap": "tap-mq",
+                "mac": "02:00:00:00:00:10",
+                "id": "nic-mq::net-a",
+                "num_queues": 8,
+            }),
+            "exact non-default add-net wire body"
+        );
+
+        let replay = adapter
+            .add_net(vm_id, &params, Some("op-mq-net-replay"))
+            .await
+            .expect("matching live NIC queueing must replay idempotently");
+        assert_eq!(replay, "already-present");
+        assert_eq!(
+            adapter
+                .observe_added_net(vm_id, &params, Some("op-mq-net-observe"))
+                .await
+                .unwrap(),
+            AddedNetObservation::Present
+        );
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 4, "{requests:?}");
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.starts_with("PUT /api/v1/vm.add-net"))
+                .count(),
+            1
+        );
+
+        // The live attach path persists the NIC through this helper; the
+        // canonical entry carries the same derived queue count.
+        super::persist_network_config_change(
+            &vm_dir,
+            &super::PersistedNetworkConfigChange::Upsert {
+                attachment_id: "nic-mq".to_string(),
+                entry: network_port("nic-mq", "net-a", "02:00:00:00:00:10", "tap-mq"),
+            },
+        )
+        .unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        assert_eq!(
+            persisted["net"][0],
+            serde_json::json!({
+                "id": "nic-mq::net-a",
+                "mac": "02:00:00:00:00:10",
+                "tap": "tap-mq",
+                "num_queues": 8,
+            })
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn multiqueue_hot_add_replay_queue_mismatch_refuses_without_mutation() {
+        use chv_hypervisor_api::{AddDiskParams, AddNetParams};
+
+        // Live disk has default 1/128 queues, persisted config derives 4/128.
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-mq-disk-mismatch";
+        let path = "/mnt/chv-shared/vol-mq-mismatch.img";
+        let (adapter, mock, _console_peer, vm_dir) = hotplug_test_adapter(
+            dir.path(),
+            vm_id,
+            vec![serde_json::json!({
+                "id": "vol-mq-mismatch",
+                "path": path,
+                "direct": true,
+            })],
+            1,
+        )
+        .await;
+        let initial = r#"{"cpus":{"boot_vcpus":4,"max_vcpus":4},"disks":[{"id":"vol-mq-mismatch","path":"/mnt/chv-shared/vol-mq-mismatch.img","direct":true}],"net":[]}"#;
+        std::fs::write(vm_config_file(&vm_dir), initial).unwrap();
+        let disk = AddDiskParams {
+            path: PathBuf::from(path),
+            read_only: false,
+            id: Some("vol-mq-mismatch".to_string()),
+            serial: None,
+            image_type: None,
+            direct: true,
+        };
+        let error = adapter
+            .add_disk(vm_id, &disk, Some("op-mq-disk-mismatch"))
+            .await
+            .expect_err("a queueing mismatch must not replay as already-present");
+        match error {
+            ChvError::AttachDiskLiveSpecUnresolved {
+                attachment_id,
+                reason,
+            } => {
+                assert_eq!(attachment_id, "vol-mq-mismatch");
+                assert!(reason.contains("num_queues=1, queue_size=128"), "{reason}");
+                assert!(reason.contains("num_queues=4, queue_size=128"), "{reason}");
+                assert!(
+                    !reason.contains(path),
+                    "queue refusal must not leak host paths: {reason}"
+                );
+            }
+            other => panic!("expected queue mismatch refusal, got {other:?}"),
+        }
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+        assert_eq!(
+            std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap(),
+            initial
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
+
+        // Reverse direction: live disk advertises 4 queues, 1-vCPU config
+        // requires the default 1.
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-mq-disk-mismatch-rev";
+        let (adapter, mock, _console_peer, vm_dir) = hotplug_test_adapter(
+            dir.path(),
+            vm_id,
+            vec![serde_json::json!({
+                "id": "vol-rev",
+                "path": path,
+                "direct": true,
+                "num_queues": 4,
+            })],
+            1,
+        )
+        .await;
+        let initial = r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"disks":[{"id":"vol-rev","path":"/mnt/chv-shared/vol-mq-mismatch.img","direct":true,"num_queues":4}],"net":[]}"#;
+        std::fs::write(vm_config_file(&vm_dir), initial).unwrap();
+        let disk = AddDiskParams {
+            id: Some("vol-rev".to_string()),
+            ..disk
+        };
+        let error = adapter
+            .add_disk(vm_id, &disk, Some("op-mq-disk-mismatch-rev"))
+            .await
+            .expect_err("reverse queueing mismatch must refuse");
+        match error {
+            ChvError::AttachDiskLiveSpecUnresolved { reason, .. } => {
+                assert!(reason.contains("num_queues=4, queue_size=128"), "{reason}");
+                assert!(reason.contains("num_queues=1, queue_size=128"), "{reason}");
+            }
+            other => panic!("expected queue mismatch refusal, got {other:?}"),
+        }
+        assert_eq!(mock.requests().len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap(),
+            initial
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
+
+        // Live NIC has default 2/256 queues, persisted config derives 8/256.
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-mq-net-mismatch";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 1).await;
+        let initial = r#"{"cpus":{"boot_vcpus":4,"max_vcpus":4},"disks":[],"net":[{"id":"nic-mq::net-a","mac":"02:00:00:00:00:10","tap":"tap-mq"}]}"#;
+        std::fs::write(vm_config_file(&vm_dir), initial).unwrap();
+        mock.set_vm_info_nets(vec![serde_json::json!({
+            "id": "nic-mq::net-a",
+            "tap": "tap-mq",
+            "mac": "02:00:00:00:00:10",
+        })]);
+        let net = AddNetParams {
+            tap_name: "tap-mq".to_string(),
+            mac_address: "02:00:00:00:00:10".to_string(),
+            id: Some("nic-mq::net-a".to_string()),
+        };
+        let error = adapter
+            .add_net(vm_id, &net, Some("op-mq-net-mismatch"))
+            .await
+            .expect_err("a NIC queueing mismatch must not replay as already-present");
+        match error {
+            ChvError::AttachNetLiveSpecUnresolved {
+                attachment_id,
+                reason,
+            } => {
+                assert_eq!(attachment_id, "nic-mq::net-a");
+                assert!(reason.contains("num_queues=2, queue_size=256"), "{reason}");
+                assert!(reason.contains("num_queues=8, queue_size=256"), "{reason}");
+            }
+            other => panic!("expected queue mismatch refusal, got {other:?}"),
+        }
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+        assert_eq!(
+            std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap(),
+            initial
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
+
+        // Reverse NIC direction: live advertises 8 queues at 1 vCPU.
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-mq-net-mismatch-rev";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 1).await;
+        let initial = r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"disks":[],"net":[]}"#;
+        std::fs::write(vm_config_file(&vm_dir), initial).unwrap();
+        mock.set_vm_info_nets(vec![serde_json::json!({
+            "id": "nic-mq::net-a",
+            "tap": "tap-mq",
+            "mac": "02:00:00:00:00:10",
+            "num_queues": 8,
+        })]);
+        let error = adapter
+            .add_net(vm_id, &net, Some("op-mq-net-mismatch-rev"))
+            .await
+            .expect_err("reverse NIC queueing mismatch must refuse");
+        match error {
+            ChvError::AttachNetLiveSpecUnresolved { reason, .. } => {
+                assert!(reason.contains("num_queues=8, queue_size=256"), "{reason}");
+                assert!(reason.contains("num_queues=2, queue_size=256"), "{reason}");
+            }
+            other => panic!("expected queue mismatch refusal, got {other:?}"),
+        }
+        assert_eq!(mock.requests().len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap(),
+            initial
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn multiqueue_hot_add_old_default_live_devices_replay_as_already_present() {
+        use chv_hypervisor_api::{AddDiskParams, AddNetParams};
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-mq-old-default";
+        let path = "/mnt/chv-shared/vol-old.img";
+        let (adapter, mock, _console_peer, vm_dir) = hotplug_test_adapter(
+            dir.path(),
+            vm_id,
+            vec![serde_json::json!({
+                "id": "vol-old",
+                "path": path,
+                "direct": true,
+            })],
+            2,
+        )
+        .await;
+        let initial = r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"disks":[{"id":"vol-old","path":"/mnt/chv-shared/vol-old.img","direct":true}],"net":[{"id":"nic-old::net-a","mac":"02:00:00:00:00:01","tap":"tap-old"}]}"#;
+        std::fs::write(vm_config_file(&vm_dir), initial).unwrap();
+        mock.set_vm_info_nets(vec![serde_json::json!({
+            "id": "nic-old::net-a",
+            "tap": "tap-old",
+            "mac": "02:00:00:00:00:01",
+        })]);
+        let disk = AddDiskParams {
+            path: PathBuf::from(path),
+            read_only: false,
+            id: Some("vol-old".to_string()),
+            serial: None,
+            image_type: None,
+            direct: true,
+        };
+        assert_eq!(
+            adapter
+                .add_disk(vm_id, &disk, Some("op-old-disk"))
+                .await
+                .unwrap(),
+            "already-present"
+        );
+        let net = AddNetParams {
+            tap_name: "tap-old".to_string(),
+            mac_address: "02:00:00:00:00:01".to_string(),
+            id: Some("nic-old::net-a".to_string()),
+        };
+        assert_eq!(
+            adapter
+                .add_net(vm_id, &net, Some("op-old-net"))
+                .await
+                .unwrap(),
+            "already-present"
+        );
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests
+            .iter()
+            .all(|r| r.starts_with("GET /api/v1/vm.info")));
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        assert!(persisted["disks"][0].get("num_queues").is_none());
+        assert!(persisted["disks"][0].get("queue_size").is_none());
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn multiqueue_hot_add_malformed_persisted_cpus_fails_closed_before_ch() {
+        use chv_hypervisor_api::{AddDiskParams, AddNetParams};
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-mq-bad-config";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 64).await;
+        let disk = AddDiskParams {
+            path: PathBuf::from("/mnt/chv-shared/vol-mq-bad.img"),
+            read_only: false,
+            id: Some("vol-mq-bad".to_string()),
+            serial: None,
+            image_type: None,
+            direct: true,
+        };
+        let net = AddNetParams {
+            tap_name: "tap-mq-bad".to_string(),
+            mac_address: "02:00:00:00:00:10".to_string(),
+            id: Some("nic-mq-bad::net-a".to_string()),
+        };
+        let config = vm_config_file(&vm_dir);
+
+        std::fs::remove_file(&config).unwrap();
+        assert!(read_persisted_device_queues(&vm_dir).is_err());
+        assert!(matches!(
+            adapter.add_disk(vm_id, &disk, Some("op-mq-missing")).await,
+            Err(ChvError::Internal { .. })
+        ));
+        assert!(matches!(
+            adapter.add_net(vm_id, &net, Some("op-mq-missing")).await,
+            Err(ChvError::Internal { .. })
+        ));
+
+        for malformed in [
+            "not-json".to_string(),
+            "[]".to_string(),
+            "{}".to_string(),
+            r#"{"cpus":1}"#.to_string(),
+            r#"{"cpus":{}}"#.to_string(),
+            r#"{"cpus":{"max_vcpus":1}}"#.to_string(),
+            r#"{"cpus":{"boot_vcpus":0}}"#.to_string(),
+            r#"{"cpus":{"boot_vcpus":"4"}}"#.to_string(),
+            r#"{"cpus":{"boot_vcpus":-1}}"#.to_string(),
+            r#"{"cpus":{"boot_vcpus":4.5}}"#.to_string(),
+        ] {
+            std::fs::write(&config, &malformed).unwrap();
+            let disk_error = adapter
+                .add_disk(vm_id, &disk, Some("op-mq-malformed"))
+                .await
+                .expect_err("malformed persisted config must fail disk hot-add");
+            assert!(
+                matches!(disk_error, ChvError::Internal { .. }),
+                "{malformed}: {disk_error:?}"
+            );
+            let net_error = adapter
+                .add_net(vm_id, &net, Some("op-mq-malformed"))
+                .await
+                .expect_err("malformed persisted config must fail net hot-add");
+            assert!(
+                matches!(net_error, ChvError::Internal { .. }),
+                "{malformed}: {net_error:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&config).unwrap(),
+                malformed,
+                "fail-closed derivation must not rewrite the config"
+            );
+            assert!(
+                read_persisted_device_queues(&vm_dir).is_err(),
+                "direct queue derivation must also fail closed for {malformed}"
+            );
+        }
+        assert!(
+            mock.requests().is_empty(),
+            "malformed persisted config must fail before any CH HTTP call: {:?}",
+            mock.requests()
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[test]
+    fn persist_create_vm_artifacts_writes_exact_sidecar_and_cleans_up_on_failure() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_dir = dir.path().join("vms/vm-create-artifacts");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let mut config = multiqueue_payload_config("vm-create-artifacts", 4, &vm_dir);
+        config.nics[0].id = Some("nic-mq::net-mq".to_string());
+        super::persist_create_vm_artifacts(&config, &vm_dir, None).unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        assert_eq!(payload["net"][0]["id"], "nic-mq::net-mq");
+        assert_eq!(payload["net"][0]["num_queues"], 8);
+        let sidecar: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sidecar,
+            serde_json::json!({
+                "version": 1,
+                "attachments": [{
+                    "port_id": "nic-mq::net-mq",
+                    "attachment_id": "nic-mq",
+                    "network_id": "net-mq",
+                    "mac_address": "02:00:00:00:00:10",
+                    "ip_address": "10.0.0.10",
+                    "cidr": "10.0.0.0/24",
+                    "gateway": "10.0.0.1",
+                }]
+            })
+        );
+
+        // An emitted NIC without a stable id, ambiguous id, or duplicate ids
+        // is rejected before any artifact is written.
+        type ConfigMutation = fn(&mut VmConfig);
+        let invalid_cases: [(&str, ConfigMutation); 3] = [
+            ("idless", |c| c.nics[0].id = None),
+            ("mismatched-encoded-network", |c| {
+                c.nics[0].id = Some("nic-mq::net-other".to_string())
+            }),
+            ("duplicate-id", |c| {
+                let mut second = c.nics[0].clone();
+                second.mac_address = "02:00:00:00:00:11".to_string();
+                c.nics.push(second);
+            }),
+        ];
+        for (label, mutate) in invalid_cases {
+            let invalid_dir = dir.path().join(format!("vms/vm-create-invalid-{label}"));
+            std::fs::create_dir_all(&invalid_dir).unwrap();
+            let mut invalid = multiqueue_payload_config("vm-invalid", 1, &invalid_dir);
+            invalid.nics[0].id = Some("nic-mq::net-mq".to_string());
+            mutate(&mut invalid);
+            let error = super::persist_create_vm_artifacts(&invalid, &invalid_dir, None)
+                .expect_err("invalid create metadata must fail");
+            assert!(
+                matches!(error, ChvError::Internal { .. }),
+                "{label}: expected Internal, got {error:?}"
+            );
+            assert!(!vm_config_file(&invalid_dir).exists(), "{label}");
+            assert!(
+                !invalid_dir
+                    .join(super::VM_NETWORK_METADATA_FILE_NAME)
+                    .exists(),
+                "{label}"
+            );
+        }
+
+        // A vm-config.json write failure removes the already-written sidecar.
+        let fail_config_dir = dir.path().join("vms/vm-create-config-write-fail");
+        std::fs::create_dir_all(&fail_config_dir).unwrap();
+        let mut fail_config = multiqueue_payload_config("vm-config-fail", 1, &fail_config_dir);
+        fail_config.nics[0].id = Some("nic-mq::net-mq".to_string());
+        std::fs::create_dir(vm_config_file(&fail_config_dir)).unwrap();
+        let error = super::persist_create_vm_artifacts(&fail_config, &fail_config_dir, None)
+            .expect_err("vm-config write failure must fail create");
+        assert!(matches!(error, ChvError::Internal { .. }), "{error:?}");
+        assert!(
+            !fail_config_dir
+                .join(super::VM_NETWORK_METADATA_FILE_NAME)
+                .exists(),
+            "sidecar must be removed when vm-config persistence fails"
+        );
+
+        // A sidecar write failure must not leave a vm-config.json behind.
+        let fail_sidecar_dir = dir.path().join("vms/vm-create-sidecar-write-fail");
+        std::fs::create_dir_all(&fail_sidecar_dir).unwrap();
+        let mut fail_sidecar = multiqueue_payload_config("vm-sidecar-fail", 1, &fail_sidecar_dir);
+        fail_sidecar.nics[0].id = Some("nic-mq::net-mq".to_string());
+        std::fs::create_dir(fail_sidecar_dir.join(super::VM_NETWORK_METADATA_FILE_NAME)).unwrap();
+        let error = super::persist_create_vm_artifacts(&fail_sidecar, &fail_sidecar_dir, None)
+            .expect_err("sidecar write failure must fail create");
+        assert!(matches!(error, ChvError::Internal { .. }), "{error:?}");
+        assert!(
+            !vm_config_file(&fail_sidecar_dir).exists(),
+            "vm-config must not be written when sidecar persistence fails"
+        );
+    }
+
+    async fn insert_dead_respawn_entry(
+        adapter: &ProcessCloudHypervisorAdapter,
+        vm_id: &str,
+        vm_dir: &Path,
+    ) {
+        let (fanout, log_rx) = ConsoleFanout::new(Vec::new());
+        ProcessCloudHypervisorAdapter::spawn_console_log_writer(
+            vm_id,
+            log_rx,
+            super::vm_console_log(vm_dir),
+            ConsoleLogMode::Append,
+            fanout.current_generation_handle(),
+        );
+        let mut child = tokio::process::Command::new("true").spawn().unwrap();
+        let _ = child.wait().await;
+        adapter.vms.write().await.insert(
+            vm_id.to_string(),
+            VmProcess {
+                api_socket: vm_dir.join("vm.sock"),
+                child: VmmChild::Owned(child),
+                console_io: std::fs::File::open("/dev/null").unwrap().into(),
+                serial_transport: SerialTransport::Pty,
+                console_fanout: fanout,
+                broadcaster: BroadcasterLifecycle::exited(),
+                cpu_ticks: chv_monitoring_core::CounterState::new(),
+                last_cpu_at: None,
+                boot_watermark: AtomicU64::new(0),
+            },
+        );
+    }
+
+    fn multiqueue_payload_config(vm_id: &str, cpus: u32, vm_dir: &Path) -> VmConfig {
+        VmConfig {
+            vm_id: vm_id.to_string(),
+            cpus,
+            memory_bytes: 512 * 1024 * 1024,
+            kernel_path: PathBuf::from("/tmp/kernel"),
+            firmware_path: None,
+            disks: vec![VmDiskConfig {
+                path: PathBuf::from("/mnt/chv-shared/vol-mq.img"),
+                read_only: false,
+                id: Some("vol-mq".to_string()),
+                serial: None,
+                image_type: None,
+                direct: true,
+            }],
+            nics: vec![VmNicConfig {
+                id: None,
+                network_id: "net-mq".to_string(),
+                mac_address: "02:00:00:00:00:10".to_string(),
+                ip_address: "10.0.0.10".to_string(),
+                tap_name: "tap-mq".to_string(),
+                cidr: "10.0.0.0/24".to_string(),
+                gateway: "10.0.0.1".to_string(),
+            }],
+            api_socket_path: vm_dir.join("vm.sock"),
+            cloud_init_userdata: None,
+            hypervisor_overrides: None,
+            vsock: None,
+            platform_identity: None,
+        }
+    }
+
+    fn multiqueue_create_payload_with_serial_off(
+        vm_id: &str,
+        cpus: u32,
+        vm_dir: &Path,
+        seed: &Path,
+    ) -> serde_json::Value {
+        let cfg = multiqueue_payload_config(vm_id, cpus, vm_dir);
+        let mut payload = build_vm_create_payload(&cfg, Some(seed), vm_dir).unwrap();
+        payload["serial"] = serde_json::json!({ "mode": "Off" });
+        payload
+    }
+
+    /// #1252a finding 3(a): `respawn_vmm` actually spawns the fake VMM and
+    /// replays the exact queued bug payload as `vm.create` — data disk 4
+    /// queues, NIC 8 queues, seed ISO unchanged and unqueued.
+    #[tokio::test]
+    async fn multiqueue_respawn_vmm_replays_exact_queued_create_body_with_seed_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let runtime_root = base.join("runtime");
+        let vm_id = "vm-mq-respawn-queued";
+        let vm_dir = runtime_root.join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let seed = vm_dir.join("seed.iso");
+        let payload = multiqueue_create_payload_with_serial_off(vm_id, 4, &vm_dir, &seed);
+        let persisted = serde_json::to_string(&payload).unwrap();
+        std::fs::write(vm_config_file(&vm_dir), &persisted).unwrap();
+        let bin = write_fake_ch_binary(&base);
+        let adapter = ProcessCloudHypervisorAdapter::new(bin);
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+        insert_dead_respawn_entry(&adapter, vm_id, &vm_dir).await;
+        write_fake_mode(
+            &vm_dir,
+            serde_json::json!({ "info_net": [{"tap": "tap-mq"}] }),
+        );
+
+        let observation = adapter
+            .respawn_vmm(vm_id, Some("op-mq-respawn"))
+            .await
+            .expect("fake CH respawn must succeed");
+        assert_eq!(observation, BootObservation::Unobservable);
+
+        let requests = fake_requests(&vm_dir);
+        let creates: Vec<_> = requests
+            .iter()
+            .filter(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.create")
+            .collect();
+        assert_eq!(creates.len(), 1, "expected one vm.create: {requests:?}");
+        assert_eq!(
+            creates[0].2, persisted,
+            "respawn must PUT the persisted vm-config bytes verbatim"
+        );
+        let created: serde_json::Value = serde_json::from_str(&creates[0].2).unwrap();
+        assert_eq!(created, payload, "exact queued vm.create payload");
+        assert_eq!(created["disks"][0]["num_queues"], 4);
+        assert!(created["disks"][0].get("queue_size").is_none());
+        assert_eq!(
+            created["disks"][1], payload["disks"][1],
+            "cloud-init seed ISO entry must remain unchanged"
+        );
+        assert_eq!(created["disks"][1]["path"], seed.to_string_lossy().as_ref());
+        assert!(created["disks"][1].get("num_queues").is_none());
+        assert!(created["disks"][1].get("queue_size").is_none());
+        assert_eq!(created["net"][0]["num_queues"], 8);
+        assert!(created["net"][0].get("queue_size").is_none());
+        cleanup_adapter_vm(&adapter, vm_id).await;
+    }
+
+    /// #1252a finding 3(b): a legacy 4-vCPU payload without queue keys is
+    /// replayed byte-for-byte on respawn; nothing injects queues implicitly.
+    #[tokio::test]
+    async fn multiqueue_respawn_vmm_replays_legacy_payload_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let runtime_root = base.join("runtime");
+        let vm_id = "vm-mq-respawn-legacy";
+        let vm_dir = runtime_root.join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let seed = vm_dir.join("seed.iso");
+        let payload = serde_json::json!({
+            "cpus": { "boot_vcpus": 4, "max_vcpus": 4 },
+            "memory": { "size": 512 * 1024 * 1024 },
+            "payload": { "kernel": "/tmp/kernel" },
+            "disks": [
+                {
+                    "path": "/mnt/chv-shared/vol-legacy.img",
+                    "id": "vol-legacy",
+                    "image_type": "Raw",
+                    "direct": true,
+                },
+                {
+                    "path": seed.to_string_lossy(),
+                    "readonly": true,
+                    "image_type": "Raw",
+                },
+            ],
+            "net": [
+                { "mac": "02:00:00:00:00:10", "tap": "tap-legacy" }
+            ],
+            "serial": { "mode": "Off" },
+            "console": { "mode": "Off" },
+        });
+        let persisted = serde_json::to_string(&payload).unwrap();
+        std::fs::write(vm_config_file(&vm_dir), &persisted).unwrap();
+        let bin = write_fake_ch_binary(&base);
+        let adapter = ProcessCloudHypervisorAdapter::new(bin);
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+        insert_dead_respawn_entry(&adapter, vm_id, &vm_dir).await;
+        write_fake_mode(
+            &vm_dir,
+            serde_json::json!({ "info_net": [{"tap": "tap-legacy"}] }),
+        );
+
+        adapter
+            .respawn_vmm(vm_id, Some("op-mq-respawn-legacy"))
+            .await
+            .expect("legacy fake CH respawn must succeed");
+        let requests = fake_requests(&vm_dir);
+        let creates: Vec<_> = requests
+            .iter()
+            .filter(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.create")
+            .collect();
+        assert_eq!(creates.len(), 1, "{requests:?}");
+        assert_eq!(
+            creates[0].2, persisted,
+            "legacy payload must be forwarded byte-for-byte without queue injection"
+        );
+        assert_eq!(
+            std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap(),
+            persisted,
+            "respawn must not rewrite the persisted legacy config"
+        );
+        let created: serde_json::Value = serde_json::from_str(&creates[0].2).unwrap();
+        assert!(created["disks"][0].get("num_queues").is_none());
+        assert!(created["disks"][0].get("queue_size").is_none());
+        assert!(created["net"][0].get("num_queues").is_none());
+        assert!(created["net"][0].get("queue_size").is_none());
+        cleanup_adapter_vm(&adapter, vm_id).await;
+    }
+
+    /// #1252a finding 3(c): `update_vm_compute` reconciles every persisted
+    /// data disk/NIC queue layout on downscale (4->1, 4->2) and upscale of a
+    /// legacy 1-vCPU config (1->4), omits CH defaults, leaves the seed ISO
+    /// untouched, replays the converged payload on respawn, and passes strict
+    /// restore validation.
+    #[tokio::test]
+    async fn multiqueue_update_vm_compute_reconciles_queues_respawn_and_restore_validation() {
+        for (label, initial_cpus, target_cpus, expect_disk, expect_net) in [
+            ("down-4-to-1", 4u32, 1u32, None::<u64>, None::<u64>),
+            ("down-4-to-2", 4, 2, Some(2), Some(4)),
+            ("up-legacy-1-to-4", 1, 4, Some(4), Some(8)),
+        ] {
+            let vm_id = format!("vm-mq-compute-{label}");
+            let temp = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(temp.path()).unwrap();
+            let runtime_root = base.join("runtime");
+            let vm_dir = runtime_root.join("vms").join(&vm_id);
+            std::fs::create_dir_all(&vm_dir).unwrap();
+            let seed = vm_dir.join("seed.iso");
+            let mut initial_payload =
+                multiqueue_create_payload_with_serial_off(&vm_id, initial_cpus, &vm_dir, &seed);
+            initial_payload["net"][0]["id"] = serde_json::json!("nic-mq::net-mq");
+            let initial_text = serde_json::to_string(&initial_payload).unwrap();
+            std::fs::write(vm_config_file(&vm_dir), &initial_text).unwrap();
+            let mut metadata = network_metadata_fixture(
+                "nic-mq::net-mq",
+                "nic-mq",
+                "net-mq",
+                "02:00:00:00:00:10",
+                "10.0.0.10",
+            );
+            metadata.cidr = "10.0.0.0/24".to_string();
+            metadata.gateway = "10.0.0.1".to_string();
+            super::write_network_attachment_metadata_confined(
+                &vm_dir,
+                std::slice::from_ref(&metadata),
+            )
+            .unwrap();
+            let metadata_before =
+                std::fs::read(vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME)).unwrap();
+            let bin = write_fake_ch_binary(&base);
+            let adapter = ProcessCloudHypervisorAdapter::new(bin);
+            adapter.adopt_running_vms(&runtime_root).await.unwrap();
+            let resources = Arc::new(MockHostResourceController::new());
+            adapter.set_host_resources(resources.clone());
+
+            let outcome = adapter
+                .update_vm_compute(
+                    &vm_id,
+                    target_cpus,
+                    2 * 1024 * 1024 * 1024,
+                    None,
+                    Some("op-mq-compute"),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{label}: update failed: {error:?}"));
+            assert_eq!(outcome, ComputeUpdateOutcome::PersistedForNextBoot);
+
+            let persisted_text = std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap();
+            let persisted: serde_json::Value = serde_json::from_str(&persisted_text).unwrap();
+            assert_eq!(persisted["cpus"]["boot_vcpus"], target_cpus, "{label}");
+            assert_eq!(persisted["cpus"]["max_vcpus"], target_cpus, "{label}");
+            assert_eq!(
+                persisted["memory"]["size"],
+                2 * 1024 * 1024 * 1024i64,
+                "{label}"
+            );
+            assert_eq!(
+                persisted["disks"][0]
+                    .get("num_queues")
+                    .and_then(|v| v.as_u64()),
+                expect_disk,
+                "{label}: disk num_queues must be canonical (default omitted)"
+            );
+            assert!(
+                persisted["disks"][0].get("queue_size").is_none(),
+                "{label}: default disk queue_size must be omitted"
+            );
+            assert_eq!(
+                persisted["net"][0]
+                    .get("num_queues")
+                    .and_then(|v| v.as_u64()),
+                expect_net,
+                "{label}: NIC num_queues must be canonical (default omitted)"
+            );
+            assert!(
+                persisted["net"][0].get("queue_size").is_none(),
+                "{label}: default NIC queue_size must be omitted"
+            );
+            assert_eq!(
+                persisted["disks"][1], initial_payload["disks"][1],
+                "{label}: seed ISO entry must remain unchanged"
+            );
+            assert_eq!(
+                persisted["disks"][1],
+                serde_json::json!({
+                    "path": seed.to_string_lossy(),
+                    "readonly": true,
+                    "image_type": "Raw",
+                }),
+                "{label}: seed ISO must stay unqueued"
+            );
+            assert_eq!(
+                persisted["disks"][0]["path"], "/mnt/chv-shared/vol-mq.img",
+                "{label}: unrelated disk fields must be preserved"
+            );
+            assert_eq!(persisted["disks"][0]["direct"], true, "{label}");
+            assert_eq!(persisted["net"][0]["id"], "nic-mq::net-mq", "{label}");
+            assert_eq!(persisted["net"][0]["tap"], "tap-mq", "{label}");
+            assert_eq!(persisted["net"][0]["mac"], "02:00:00:00:00:10", "{label}");
+            match (initial_cpus, target_cpus) {
+                (4, 1) | (1, 4) => {
+                    assert_eq!(
+                        resources.calls.lock().unwrap().clone(),
+                        vec![
+                            "detach_nic:nic-mq::net-mq".to_string(),
+                            "attach_nic:nic-mq::net-mq".to_string(),
+                        ],
+                        "{label}: crossing the TAP flag boundary recreates the NIC"
+                    );
+                    assert_eq!(
+                        *resources.nic_attach_multi_queue.lock().unwrap(),
+                        vec![target_cpus > 2],
+                        "{label}: attach must request the target multi_queue flag"
+                    );
+                }
+                (4, 2) => {
+                    assert_eq!(
+                        *resources.nic_attach_multi_queue.lock().unwrap(),
+                        Vec::<bool>::new(),
+                        "{label}: unchanged multi_queue flag must not recreate the NIC"
+                    );
+                    assert!(
+                        resources.calls.lock().unwrap().is_empty(),
+                        "{label}: unchanged multi_queue flag must make zero nwd calls"
+                    );
+                }
+                _ => {}
+            }
+            assert_eq!(
+                std::fs::read(vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME)).unwrap(),
+                metadata_before,
+                "{label}: compute update must not alter durable attachment metadata"
+            );
+
+            crate::restore_marker::validate_snapshot_config_against_persisted(
+                &persisted, &persisted, &vm_dir,
+            )
+            .unwrap_or_else(|reason| {
+                panic!("{label}: restore validation rejected converged payload: {reason}")
+            });
+
+            insert_dead_respawn_entry(&adapter, &vm_id, &vm_dir).await;
+            write_fake_mode(
+                &vm_dir,
+                serde_json::json!({ "info_net": [{"tap": "tap-mq"}] }),
+            );
+            adapter
+                .respawn_vmm(&vm_id, Some("op-mq-compute-respawn"))
+                .await
+                .unwrap_or_else(|error| panic!("{label}: respawn failed: {error:?}"));
+            let requests = fake_requests(&vm_dir);
+            let creates: Vec<_> = requests
+                .iter()
+                .filter(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.create")
+                .collect();
+            assert_eq!(creates.len(), 1, "{label}: {requests:?}");
+            assert_eq!(
+                creates[0].2, persisted_text,
+                "{label}: respawn must PUT the converged payload verbatim"
+            );
+            let created: serde_json::Value = serde_json::from_str(&creates[0].2).unwrap();
+            assert_eq!(
+                created, persisted,
+                "{label}: exact respawn vm.create payload"
+            );
+            cleanup_adapter_vm(&adapter, &vm_id).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_update_reconciles_net_tap_multi_queue_for_stopped_transitions() {
+        // Legacy entries omit num_queues and therefore carry CH's effective
+        // plain-TAP default (num_queues=2 => multi_queue=false), regardless of
+        // the payload's vCPU count. Derived target multi_queue is true for
+        // >=2 boot vCPUs (num_queues = 2 * min(cpus, 4) => >1 queue pair).
+        for (label, initial_cpus, target_cpus, expect_reconcile) in [
+            ("up-legacy-1-to-4", 1u32, 4u32, true),
+            ("down-legacy-4-to-1", 4, 1, false),
+            ("down-legacy-4-to-2", 4, 2, true),
+            ("up-legacy-2-to-4", 2, 4, true),
+        ] {
+            let target_flag = target_cpus >= 2;
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let vm_id = format!("vm-tap-transition-{label}");
+            let (adapter, vm_dir) = untracked_compute_update_fixture(
+                dir.path(),
+                &vm_id,
+                initial_cpus,
+                1024,
+                serde_json::json!([compute_update_net_entry(
+                    COMPUTE_UPDATE_NET_ID,
+                    "tap-update",
+                    COMPUTE_UPDATE_NET_MAC,
+                )]),
+            )
+            .await;
+            write_compute_update_network_metadata(&vm_dir);
+            let metadata_path = vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME);
+            let metadata_before = std::fs::read(&metadata_path).unwrap();
+            let resources = Arc::new(MockHostResourceController::new());
+            adapter.set_host_resources(resources.clone());
+            let config_path = vm_config_file(&vm_dir);
+            let before_update = std::fs::read_to_string(&config_path).unwrap();
+
+            let outcome = adapter
+                .update_vm_compute(&vm_id, target_cpus, 4096, None, Some("op-tap-transition"))
+                .await
+                .unwrap_or_else(|error| panic!("{label}: update failed: {error:?}"));
+            assert_eq!(outcome, ComputeUpdateOutcome::PersistedForNextBoot);
+            if expect_reconcile {
+                assert_eq!(
+                    resources.calls.lock().unwrap().clone(),
+                    vec![
+                        format!("detach_nic:{COMPUTE_UPDATE_NET_ID}"),
+                        format!("attach_nic:{COMPUTE_UPDATE_NET_ID}"),
+                    ],
+                    "{label}: exact detach/attach sequence"
+                );
+                assert_eq!(
+                    *resources.nic_attach_multi_queue.lock().unwrap(),
+                    vec![target_flag],
+                    "{label}: target attach must request the derived multi_queue flag"
+                );
+                assert_eq!(
+                    resources.nic_attach_requests.lock().unwrap().clone(),
+                    vec![(
+                        COMPUTE_UPDATE_NET_ID.to_string(),
+                        vm_id.clone(),
+                        "net-update".to_string(),
+                        COMPUTE_UPDATE_NET_MAC.to_string(),
+                        COMPUTE_UPDATE_NET_IP.to_string(),
+                        String::new(),
+                    )],
+                    "{label}: attach must use the exact resolved port identity and addressing"
+                );
+            } else {
+                assert_no_net_tap_calls(&resources);
+            }
+
+            let persisted_text = std::fs::read_to_string(&config_path).unwrap();
+            assert_ne!(persisted_text, before_update, "{label}");
+            let persisted: serde_json::Value = serde_json::from_str(&persisted_text).unwrap();
+            assert_eq!(persisted["cpus"]["boot_vcpus"], target_cpus, "{label}");
+            assert_eq!(persisted["cpus"]["max_vcpus"], target_cpus, "{label}");
+            assert_eq!(
+                persisted["cpus"]["topology"]["cores_per_die"], target_cpus,
+                "{label}"
+            );
+            assert_eq!(persisted["memory"]["size"], 4096, "{label}");
+            let target_net_queues = 2 * target_cpus.min(4);
+            let expect_net_queues =
+                (target_net_queues != 2).then_some(u64::from(target_net_queues));
+            assert_eq!(
+                persisted["net"][0]
+                    .get("num_queues")
+                    .and_then(serde_json::Value::as_u64),
+                expect_net_queues,
+                "{label}: NIC queue field must be rewritten canonically"
+            );
+            assert!(
+                persisted["net"][0].get("queue_size").is_none(),
+                "{label}: default NIC queue_size must be omitted"
+            );
+            assert_eq!(
+                persisted["net"][0]["id"], COMPUTE_UPDATE_NET_ID,
+                "{label}: NIC identity must be preserved"
+            );
+            assert_eq!(
+                persisted["net"][0]["mac"], COMPUTE_UPDATE_NET_MAC,
+                "{label}: NIC MAC must be preserved"
+            );
+            assert_eq!(
+                persisted["net"][0]["tap"], "tap-update",
+                "{label}: NIC TAP name must be preserved"
+            );
+            assert_eq!(
+                std::fs::read(&metadata_path).unwrap(),
+                metadata_before,
+                "{label}: reconciliation must not alter durable metadata"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_update_same_net_tap_flag_memory_only_and_noop_make_zero_nwd_calls() {
+        // 4->2 keeps the effective multi_queue flag unchanged when the
+        // persisted NIC already has an explicit multiqueue layout (8 -> 4
+        // queues are both > one queue pair => multi_queue=true).
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-tap-same-flag";
+        let mut queued_net =
+            compute_update_net_entry(COMPUTE_UPDATE_NET_ID, "tap-update", COMPUTE_UPDATE_NET_MAC);
+        queued_net["num_queues"] = serde_json::json!(8);
+        let (adapter, vm_dir) = untracked_compute_update_fixture(
+            dir.path(),
+            vm_id,
+            4,
+            1024,
+            serde_json::json!([queued_net]),
+        )
+        .await;
+        write_compute_update_network_metadata(&vm_dir);
+        let resources = Arc::new(MockHostResourceController::new());
+        adapter.set_host_resources(resources.clone());
+        adapter
+            .update_vm_compute(vm_id, 2, 2048, None, Some("op-tap-same-flag"))
+            .await
+            .expect(
+                "4->2 update with unchanged effective TAP flag must not need TAP reconciliation",
+            );
+        assert_no_net_tap_calls(&resources);
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        assert_eq!(persisted["cpus"]["boot_vcpus"], 2);
+        assert_eq!(persisted["net"][0]["num_queues"], 4);
+
+        // Memory-only update at the same vCPU count preserves device queues
+        // and makes zero nwd calls.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-tap-memory-only";
+        let (adapter, vm_dir) = untracked_compute_update_fixture(
+            dir.path(),
+            vm_id,
+            4,
+            1024,
+            serde_json::json!([compute_update_net_entry(
+                COMPUTE_UPDATE_NET_ID,
+                "tap-update",
+                COMPUTE_UPDATE_NET_MAC,
+            )]),
+        )
+        .await;
+        write_compute_update_network_metadata(&vm_dir);
+        let resources = Arc::new(MockHostResourceController::new());
+        adapter.set_host_resources(resources.clone());
+        let before: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        adapter
+            .update_vm_compute(vm_id, 4, 4096, None, Some("op-tap-memory-only"))
+            .await
+            .expect("memory-only update must succeed without TAP reconciliation");
+        assert_no_net_tap_calls(&resources);
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        assert_eq!(persisted["memory"]["size"], 4096);
+        assert_eq!(persisted["net"], before["net"]);
+        assert_eq!(persisted["payload"]["disks"], before["payload"]["disks"]);
+
+        // No-op update also performs zero TAP work.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-tap-noop";
+        let (adapter, vm_dir) = untracked_compute_update_fixture(
+            dir.path(),
+            vm_id,
+            4,
+            1024,
+            serde_json::json!([compute_update_net_entry(
+                COMPUTE_UPDATE_NET_ID,
+                "tap-update",
+                COMPUTE_UPDATE_NET_MAC,
+            )]),
+        )
+        .await;
+        write_compute_update_network_metadata(&vm_dir);
+        let resources = Arc::new(MockHostResourceController::new());
+        adapter.set_host_resources(resources.clone());
+        let before = std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap();
+        adapter
+            .update_vm_compute(vm_id, 4, 1024, None, Some("op-tap-noop"))
+            .await
+            .expect("no-op update must succeed without TAP reconciliation");
+        assert_no_net_tap_calls(&resources);
+        assert_eq!(
+            std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn compute_update_memory_only_and_noop_reject_malformed_devices_without_write() {
+        type PayloadMutation = fn(&mut serde_json::Value);
+        let cases: [(&str, PayloadMutation); 2] = [
+            ("net-bad-queues", |payload| {
+                payload["net"][0]["num_queues"] = serde_json::json!(1);
+            }),
+            ("disk-missing-path", |payload| {
+                payload["disks"] = serde_json::json!([{"id": "vol-malformed"}]);
+            }),
+        ];
+        for (label, mutate) in cases {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let vm_id = format!("vm-tap-memory-malformed-{label}");
+            let (adapter, vm_dir) = untracked_compute_update_fixture(
+                dir.path(),
+                &vm_id,
+                1,
+                1024,
+                serde_json::json!([compute_update_net_entry(
+                    COMPUTE_UPDATE_NET_ID,
+                    "tap-update",
+                    COMPUTE_UPDATE_NET_MAC,
+                )]),
+            )
+            .await;
+            write_compute_update_network_metadata(&vm_dir);
+            let resources = Arc::new(MockHostResourceController::new());
+            adapter.set_host_resources(resources.clone());
+            let config_path = vm_config_file(&vm_dir);
+            let mut payload: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+            mutate(&mut payload);
+            let body = serde_json::to_string(&payload).unwrap();
+            std::fs::write(&config_path, &body).unwrap();
+            let metadata_path = vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME);
+            let metadata_before = std::fs::read(&metadata_path).unwrap();
+
+            for (update_label, memory_bytes) in [("memory-only", 4096), ("noop", 1024)] {
+                let error = adapter
+                    .update_vm_compute(
+                        &vm_id,
+                        1,
+                        memory_bytes,
+                        None,
+                        Some("op-tap-memory-malformed"),
+                    )
+                    .await
+                    .expect_err("malformed persisted device payload must fail closed");
+                assert!(
+                    matches!(error, ChvError::Internal { .. }),
+                    "{label}/{update_label}: expected Internal, got {error:?}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&config_path).unwrap(),
+                    body,
+                    "{label}/{update_label}: malformed payload must remain byte-identical"
+                );
+                assert_eq!(
+                    std::fs::read(&metadata_path).unwrap(),
+                    metadata_before,
+                    "{label}/{update_label}: malformed payload must not alter metadata"
+                );
+                assert_no_net_tap_calls(&resources);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_update_without_net_entries_needs_no_host_resources_or_nwd_calls() {
+        for (label, remove_net) in [("empty-net", false), ("missing-net", true)] {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let vm_id = format!("vm-tap-no-net-{label}");
+            let (adapter, vm_dir) = untracked_compute_update_fixture(
+                dir.path(),
+                &vm_id,
+                1,
+                1024,
+                serde_json::json!([]),
+            )
+            .await;
+            let config_path = vm_config_file(&vm_dir);
+            if remove_net {
+                let mut payload: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+                payload.as_object_mut().unwrap().remove("net");
+                std::fs::write(&config_path, payload.to_string()).unwrap();
+            }
+            // Deliberately install no host-resource controller: reconciliation
+            // is unnecessary without persisted NIC entries.
+            let outcome = adapter
+                .update_vm_compute(&vm_id, 4, 4096, None, Some("op-tap-no-net"))
+                .await
+                .unwrap_or_else(|error| panic!("{label}: update failed: {error:?}"));
+            assert_eq!(outcome, ComputeUpdateOutcome::PersistedForNextBoot);
+            let persisted: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+            assert_eq!(persisted["cpus"]["boot_vcpus"], 4, "{label}");
+            assert_eq!(persisted["memory"]["size"], 4096, "{label}");
+            assert!(
+                persisted.get("net").is_none() || persisted["net"] == serde_json::json!([]),
+                "{label}: no NIC entries may be invented"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_update_net_tap_reconcile_fails_closed_without_resources_or_metadata() {
+        // Missing host resources fails closed before any config write.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-tap-no-resources";
+        let (adapter, vm_dir) = untracked_compute_update_fixture(
+            dir.path(),
+            vm_id,
+            1,
+            1024,
+            serde_json::json!([compute_update_net_entry(
+                COMPUTE_UPDATE_NET_ID,
+                "tap-update",
+                COMPUTE_UPDATE_NET_MAC,
+            )]),
+        )
+        .await;
+        write_compute_update_network_metadata(&vm_dir);
+        let config_path = vm_config_file(&vm_dir);
+        let config_before = std::fs::read_to_string(&config_path).unwrap();
+        let error = adapter
+            .update_vm_compute(vm_id, 4, 4096, None, Some("op-tap-no-resources"))
+            .await
+            .expect_err("missing host resources must fail closed");
+        assert!(
+            matches!(&error, ChvError::Internal { reason } if reason.contains("host resource controller is not configured")),
+            "{error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            config_before
+        );
+
+        // Missing durable metadata sidecar fails closed with zero nwd calls.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-tap-no-metadata";
+        let (adapter, vm_dir) = untracked_compute_update_fixture(
+            dir.path(),
+            vm_id,
+            1,
+            1024,
+            serde_json::json!([compute_update_net_entry(
+                COMPUTE_UPDATE_NET_ID,
+                "tap-update",
+                COMPUTE_UPDATE_NET_MAC,
+            )]),
+        )
+        .await;
+        let resources = Arc::new(MockHostResourceController::new());
+        adapter.set_host_resources(resources.clone());
+        let config_path = vm_config_file(&vm_dir);
+        let config_before = std::fs::read_to_string(&config_path).unwrap();
+        let error = adapter
+            .update_vm_compute(vm_id, 4, 4096, None, Some("op-tap-no-metadata"))
+            .await
+            .expect_err("missing metadata sidecar must fail closed");
+        assert!(
+            matches!(&error, ChvError::Internal { reason } if reason.contains("has no durable network attachment metadata")),
+            "{error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            config_before
+        );
+        assert_no_net_tap_calls(&resources);
+
+        // Malformed metadata JSON fails closed with zero nwd calls.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-tap-bad-metadata";
+        let (adapter, vm_dir) = untracked_compute_update_fixture(
+            dir.path(),
+            vm_id,
+            1,
+            1024,
+            serde_json::json!([compute_update_net_entry(
+                COMPUTE_UPDATE_NET_ID,
+                "tap-update",
+                COMPUTE_UPDATE_NET_MAC,
+            )]),
+        )
+        .await;
+        let metadata_path = vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME);
+        std::fs::write(&metadata_path, b"not-json").unwrap();
+        let resources = Arc::new(MockHostResourceController::new());
+        adapter.set_host_resources(resources.clone());
+        let config_path = vm_config_file(&vm_dir);
+        let config_before = std::fs::read_to_string(&config_path).unwrap();
+        let error = adapter
+            .update_vm_compute(vm_id, 4, 4096, None, Some("op-tap-bad-metadata"))
+            .await
+            .expect_err("malformed metadata sidecar must fail closed");
+        assert!(
+            matches!(&error, ChvError::Internal { reason } if reason.contains("cannot parse durable network attachment metadata")),
+            "{error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            config_before
+        );
+        assert_eq!(std::fs::read(&metadata_path).unwrap(), b"not-json");
+        assert_no_net_tap_calls(&resources);
+    }
+
+    #[tokio::test]
+    async fn compute_update_net_tap_reconcile_rejects_unresolvable_identity_without_side_effects() {
+        // Id-less persisted net entries fail closed even with a sidecar.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-tap-idless";
+        let (adapter, vm_dir) = untracked_compute_update_fixture(
+            dir.path(),
+            vm_id,
+            1,
+            1024,
+            serde_json::json!([{
+                "tap": "tap-update",
+                "mac": COMPUTE_UPDATE_NET_MAC,
+            }]),
+        )
+        .await;
+        write_compute_update_network_metadata(&vm_dir);
+        let resources = Arc::new(MockHostResourceController::new());
+        adapter.set_host_resources(resources.clone());
+        let config_path = vm_config_file(&vm_dir);
+        let config_before = std::fs::read_to_string(&config_path).unwrap();
+        let error = adapter
+            .update_vm_compute(vm_id, 4, 4096, None, Some("op-tap-idless"))
+            .await
+            .expect_err("id-less net entry must fail closed");
+        assert!(
+            matches!(&error, ChvError::Internal { reason } if reason.contains("net[0].id must be a non-empty string")),
+            "{error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            config_before
+        );
+        assert_no_net_tap_calls(&resources);
+
+        // Legacy bare id with no matching metadata fails closed.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-tap-bare-unresolvable";
+        let (adapter, vm_dir) = untracked_compute_update_fixture(
+            dir.path(),
+            vm_id,
+            1,
+            1024,
+            serde_json::json!([compute_update_net_entry(
+                "nic-legacy",
+                "tap-update",
+                COMPUTE_UPDATE_NET_MAC,
+            )]),
+        )
+        .await;
+        let resources = Arc::new(MockHostResourceController::new());
+        adapter.set_host_resources(resources.clone());
+        let config_path = vm_config_file(&vm_dir);
+        let config_before = std::fs::read_to_string(&config_path).unwrap();
+        let error = adapter
+            .update_vm_compute(vm_id, 4, 4096, None, Some("op-tap-bare-unresolvable"))
+            .await
+            .expect_err("unresolvable legacy bare id must fail closed");
+        assert!(
+            matches!(&error, ChvError::Internal { reason } if reason.contains("has no durable network attachment metadata")),
+            "{error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            config_before
+        );
+        assert_no_net_tap_calls(&resources);
+
+        // Legacy bare id whose metadata attachment_id disagrees fails closed.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-tap-bare-mismatch";
+        let (adapter, vm_dir) = untracked_compute_update_fixture(
+            dir.path(),
+            vm_id,
+            1,
+            1024,
+            serde_json::json!([compute_update_net_entry(
+                "nic-legacy",
+                "tap-update",
+                COMPUTE_UPDATE_NET_MAC,
+            )]),
+        )
+        .await;
+        let metadata = network_metadata_fixture(
+            "nic-legacy",
+            "other-attachment",
+            "net-a",
+            COMPUTE_UPDATE_NET_MAC,
+            COMPUTE_UPDATE_NET_IP,
+        );
+        super::write_network_attachment_metadata_confined(&vm_dir, std::slice::from_ref(&metadata))
+            .unwrap();
+        let resources = Arc::new(MockHostResourceController::new());
+        adapter.set_host_resources(resources.clone());
+        let config_path = vm_config_file(&vm_dir);
+        let config_before = std::fs::read_to_string(&config_path).unwrap();
+        let error = adapter
+            .update_vm_compute(vm_id, 4, 4096, None, Some("op-tap-bare-mismatch"))
+            .await
+            .expect_err("mismatched legacy metadata must fail closed");
+        assert!(
+            matches!(&error, ChvError::Internal { reason } if reason.contains("does not match metadata attachment_id")),
+            "{error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            config_before
+        );
+        assert_no_net_tap_calls(&resources);
+    }
+
+    #[tokio::test]
+    async fn compute_update_net_tap_reconcile_rejects_mismatched_and_duplicate_metadata() {
+        let cases = [
+            (
+                "mac-mismatch",
+                network_metadata_fixture(
+                    COMPUTE_UPDATE_NET_ID,
+                    "nic-update",
+                    "net-update",
+                    "02:00:00:00:00:99",
+                    COMPUTE_UPDATE_NET_IP,
+                ),
+                "does not match persisted net[0] mac",
+            ),
+            (
+                "network-mismatch",
+                network_metadata_fixture(
+                    COMPUTE_UPDATE_NET_ID,
+                    "nic-update",
+                    "other-network",
+                    COMPUTE_UPDATE_NET_MAC,
+                    COMPUTE_UPDATE_NET_IP,
+                ),
+                "do not match persisted port",
+            ),
+            (
+                "attachment-mismatch",
+                network_metadata_fixture(
+                    COMPUTE_UPDATE_NET_ID,
+                    "other-attachment",
+                    "net-update",
+                    COMPUTE_UPDATE_NET_MAC,
+                    COMPUTE_UPDATE_NET_IP,
+                ),
+                "do not match persisted port",
+            ),
+            (
+                "invalid-ip",
+                network_metadata_fixture(
+                    COMPUTE_UPDATE_NET_ID,
+                    "nic-update",
+                    "net-update",
+                    COMPUTE_UPDATE_NET_MAC,
+                    "10.0.0.1/24",
+                ),
+                "invalid ip_address",
+            ),
+        ];
+        for (label, metadata, expected_error) in cases {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let vm_id = format!("vm-tap-metadata-{label}");
+            let (adapter, vm_dir) = untracked_compute_update_fixture(
+                dir.path(),
+                &vm_id,
+                1,
+                1024,
+                serde_json::json!([compute_update_net_entry(
+                    COMPUTE_UPDATE_NET_ID,
+                    "tap-update",
+                    COMPUTE_UPDATE_NET_MAC,
+                )]),
+            )
+            .await;
+            super::write_network_attachment_metadata_confined(
+                &vm_dir,
+                std::slice::from_ref(&metadata),
+            )
+            .unwrap();
+            let metadata_path = vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME);
+            let metadata_before = std::fs::read(&metadata_path).unwrap();
+            let resources = Arc::new(MockHostResourceController::new());
+            adapter.set_host_resources(resources.clone());
+            let config_path = vm_config_file(&vm_dir);
+            let config_before = std::fs::read_to_string(&config_path).unwrap();
+            let error = adapter
+                .update_vm_compute(&vm_id, 4, 4096, None, Some("op-tap-metadata"))
+                .await
+                .expect_err("mismatched metadata must fail closed");
+            assert!(
+                matches!(&error, ChvError::Internal { reason } if reason.contains(expected_error)),
+                "{label}: {error:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&config_path).unwrap(),
+                config_before
+            );
+            assert_eq!(std::fs::read(&metadata_path).unwrap(), metadata_before);
+            assert_no_net_tap_calls(&resources);
+        }
+
+        // Duplicate metadata for the same port_id is ambiguous and fails closed.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-tap-duplicate-metadata";
+        let (adapter, vm_dir) = untracked_compute_update_fixture(
+            dir.path(),
+            vm_id,
+            1,
+            1024,
+            serde_json::json!([compute_update_net_entry(
+                COMPUTE_UPDATE_NET_ID,
+                "tap-update",
+                COMPUTE_UPDATE_NET_MAC,
+            )]),
+        )
+        .await;
+        let metadata = compute_update_network_metadata();
+        super::write_network_attachment_metadata_confined(&vm_dir, &[metadata.clone(), metadata])
+            .unwrap();
+        let resources = Arc::new(MockHostResourceController::new());
+        adapter.set_host_resources(resources.clone());
+        let config_path = vm_config_file(&vm_dir);
+        let config_before = std::fs::read_to_string(&config_path).unwrap();
+        let error = adapter
+            .update_vm_compute(vm_id, 4, 4096, None, Some("op-tap-dup-metadata"))
+            .await
+            .expect_err("duplicate metadata must fail closed");
+        assert!(
+            matches!(&error, ChvError::Internal { reason } if reason.contains("duplicate network attachment metadata port_id")),
+            "{error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            config_before
+        );
+        assert_no_net_tap_calls(&resources);
+
+        // Duplicate persisted net ids are ambiguous and fail closed.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-tap-duplicate-net";
+        let entry =
+            compute_update_net_entry(COMPUTE_UPDATE_NET_ID, "tap-update", COMPUTE_UPDATE_NET_MAC);
+        let (adapter, vm_dir) = untracked_compute_update_fixture(
+            dir.path(),
+            vm_id,
+            1,
+            1024,
+            serde_json::json!([entry.clone(), entry]),
+        )
+        .await;
+        write_compute_update_network_metadata(&vm_dir);
+        let resources = Arc::new(MockHostResourceController::new());
+        adapter.set_host_resources(resources.clone());
+        let config_path = vm_config_file(&vm_dir);
+        let config_before = std::fs::read_to_string(&config_path).unwrap();
+        let error = adapter
+            .update_vm_compute(vm_id, 4, 4096, None, Some("op-tap-dup-net"))
+            .await
+            .expect_err("duplicate persisted net ids must fail closed");
+        assert!(
+            matches!(&error, ChvError::Internal { reason } if reason.contains("duplicate persisted net entry id")),
+            "{error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            config_before
+        );
+        assert_no_net_tap_calls(&resources);
+    }
+
+    #[tokio::test]
+    async fn compute_update_net_tap_reconcile_preflights_malformed_devices_before_nwd_calls() {
+        enum Case {
+            DiskMissingPath,
+            DiskBadQueues,
+            SeedQueued,
+            NetBadQueues,
+        }
+        for (label, case) in [
+            ("disk-missing-path", Case::DiskMissingPath),
+            ("disk-bad-queues", Case::DiskBadQueues),
+            ("seed-queued", Case::SeedQueued),
+            ("net-bad-queues", Case::NetBadQueues),
+        ] {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let vm_id = format!("vm-tap-malformed-{label}");
+            let (adapter, vm_dir) = untracked_compute_update_fixture(
+                dir.path(),
+                &vm_id,
+                1,
+                1024,
+                serde_json::json!([compute_update_net_entry(
+                    COMPUTE_UPDATE_NET_ID,
+                    "tap-update",
+                    COMPUTE_UPDATE_NET_MAC,
+                )]),
+            )
+            .await;
+            write_compute_update_network_metadata(&vm_dir);
+            let resources = Arc::new(MockHostResourceController::new());
+            adapter.set_host_resources(resources.clone());
+            let config_path = vm_config_file(&vm_dir);
+            let mut payload: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+            match case {
+                Case::DiskMissingPath => {
+                    payload["disks"] = serde_json::json!([{
+                        "id": "vol-malformed",
+                        "direct": true,
+                    }]);
+                }
+                Case::DiskBadQueues => {
+                    payload["disks"] = serde_json::json!([{
+                        "id": "vol-malformed",
+                        "path": "/mnt/chv-shared/vol-malformed.img",
+                        "direct": true,
+                        "num_queues": 3,
+                    }]);
+                }
+                Case::SeedQueued => {
+                    payload["disks"] = serde_json::json!([{
+                        "path": vm_dir.join("seed.iso").to_string_lossy(),
+                        "readonly": true,
+                        "image_type": "Raw",
+                        "num_queues": 2,
+                    }]);
+                }
+                Case::NetBadQueues => {
+                    payload["net"][0]["num_queues"] = serde_json::json!(1);
+                }
+            }
+            let body = payload.to_string();
+            std::fs::write(&config_path, &body).unwrap();
+            let metadata_path = vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME);
+            let metadata_before = std::fs::read(&metadata_path).unwrap();
+            let error = adapter
+                .update_vm_compute(&vm_id, 4, 4096, None, Some("op-tap-malformed"))
+                .await
+                .expect_err("malformed persisted device payload must fail closed");
+            assert!(
+                matches!(error, ChvError::Internal { .. }),
+                "{label}: expected Internal, got {error:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&config_path).unwrap(),
+                body,
+                "{label}: malformed payload must remain byte-identical"
+            );
+            assert_eq!(
+                std::fs::read(&metadata_path).unwrap(),
+                metadata_before,
+                "{label}: malformed payload must not alter metadata"
+            );
+            assert_no_net_tap_calls(&resources);
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_update_net_tap_attach_failure_rolls_back_old_flags_and_preserves_error() {
+        // Failure on the first NIC restores its OLD flag directly.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-tap-attach-fail-first";
+        let (adapter, vm_dir) = untracked_compute_update_fixture(
+            dir.path(),
+            vm_id,
+            1,
+            1024,
+            serde_json::json!([compute_update_net_entry(
+                COMPUTE_UPDATE_NET_ID,
+                "tap-update",
+                COMPUTE_UPDATE_NET_MAC,
+            )]),
+        )
+        .await;
+        write_compute_update_network_metadata(&vm_dir);
+        let metadata_path = vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME);
+        let metadata_before = std::fs::read(&metadata_path).unwrap();
+        let resources = Arc::new(MockHostResourceController::new_with_fail("attach_nic:1"));
+        adapter.set_host_resources(resources.clone());
+        let config_path = vm_config_file(&vm_dir);
+        let config_before = std::fs::read_to_string(&config_path).unwrap();
+        let error = adapter
+            .update_vm_compute(vm_id, 4, 4096, None, Some("op-tap-attach-fail-first"))
+            .await
+            .expect_err("attach failure must surface");
+        assert_eq!(
+            error.to_string(),
+            "internal error: mock injected failure at attach_nic:1",
+            "rollback success must preserve the original typed error"
+        );
+        assert_eq!(
+            resources.calls.lock().unwrap().clone(),
+            vec![
+                format!("detach_nic:{COMPUTE_UPDATE_NET_ID}"),
+                format!("detach_nic:{COMPUTE_UPDATE_NET_ID}"),
+                format!("attach_nic:{COMPUTE_UPDATE_NET_ID}"),
+            ],
+            "detach old TAP, failed target attach, best-effort detach the same port, then old-flag restore attach"
+        );
+        assert_eq!(
+            *resources.nic_attach_multi_queue.lock().unwrap(),
+            vec![false],
+            "rollback restore must attach with the OLD multi_queue flag"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            config_before
+        );
+        assert_eq!(std::fs::read(&metadata_path).unwrap(), metadata_before);
+
+        // Failure on the second NIC restores the current NIC and rolls back
+        // the already-recreated first NIC to its OLD flag.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-tap-attach-fail-second";
+        let (net, metadata) = two_nic_compute_update_network();
+        let (adapter, vm_dir) =
+            untracked_compute_update_fixture(dir.path(), vm_id, 1, 1024, net).await;
+        super::write_network_attachment_metadata_confined(&vm_dir, &metadata).unwrap();
+        let metadata_path = vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME);
+        let metadata_before = std::fs::read(&metadata_path).unwrap();
+        let resources = Arc::new(MockHostResourceController::new_with_fail("attach_nic:2"));
+        adapter.set_host_resources(resources.clone());
+        let config_path = vm_config_file(&vm_dir);
+        let config_before = std::fs::read_to_string(&config_path).unwrap();
+        let error = adapter
+            .update_vm_compute(vm_id, 4, 4096, None, Some("op-tap-attach-fail-second"))
+            .await
+            .expect_err("second NIC attach failure must surface");
+        assert_eq!(
+            error.to_string(),
+            "internal error: mock injected failure at attach_nic:2",
+            "rollback success must preserve the original typed error"
+        );
+        assert_eq!(
+            resources.calls.lock().unwrap().clone(),
+            vec![
+                format!("detach_nic:{TWO_NIC_A_ID}"),
+                format!("attach_nic:{TWO_NIC_A_ID}"),
+                format!("detach_nic:{TWO_NIC_B_ID}"),
+                format!("detach_nic:{TWO_NIC_B_ID}"),
+                format!("attach_nic:{TWO_NIC_B_ID}"),
+                format!("detach_nic:{TWO_NIC_A_ID}"),
+                format!("attach_nic:{TWO_NIC_A_ID}"),
+            ],
+            "failed target attach of B must best-effort detach B then restore old B, then roll back previously recreated A"
+        );
+        assert_eq!(
+            *resources.nic_attach_multi_queue.lock().unwrap(),
+            vec![true, false, false],
+            "target A, old B restore, old A rollback"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            config_before
+        );
+        assert_eq!(std::fs::read(&metadata_path).unwrap(), metadata_before);
+    }
+
+    #[tokio::test]
+    async fn compute_update_net_tap_failed_target_attach_leaving_tap_detaches_before_old_restore() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-tap-attach-leaves-tap";
+        let (adapter, vm_dir) = untracked_compute_update_fixture(
+            dir.path(),
+            vm_id,
+            1,
+            1024,
+            serde_json::json!([compute_update_net_entry(
+                COMPUTE_UPDATE_NET_ID,
+                "tap-update",
+                COMPUTE_UPDATE_NET_MAC,
+            )]),
+        )
+        .await;
+        write_compute_update_network_metadata(&vm_dir);
+        let metadata_path = vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME);
+        let metadata_before = std::fs::read(&metadata_path).unwrap();
+        let resources = Arc::new(MockHostResourceController::new());
+        resources.mark_existing_tap_nic(COMPUTE_UPDATE_NET_ID);
+        // Target attach fails after creating a TAP that nwd compensation
+        // leaves behind (mock records it in existing_tap_nic_ids).
+        resources.fail_attach_step_once_leaving_tap("attach_nic:1");
+        adapter.set_host_resources(resources.clone());
+        let config_path = vm_config_file(&vm_dir);
+        let config_before = std::fs::read_to_string(&config_path).unwrap();
+
+        let error = adapter
+            .update_vm_compute(vm_id, 4, 4096, None, Some("op-tap-attach-leaves-tap"))
+            .await
+            .expect_err("failed target attach leaving a TAP must surface");
+        assert_eq!(
+            error.to_string(),
+            "internal error: mock injected failure at attach_nic:1",
+            "successful detach + old-flag restore must preserve the original typed error"
+        );
+        assert_eq!(
+            resources.calls.lock().unwrap().clone(),
+            vec![
+                format!("detach_nic:{COMPUTE_UPDATE_NET_ID}"),
+                format!("detach_nic:{COMPUTE_UPDATE_NET_ID}"),
+                format!("attach_nic:{COMPUTE_UPDATE_NET_ID}"),
+            ],
+            "surviving target TAP must be detached before the old-flag restore attach"
+        );
+        assert_eq!(
+            *resources.nic_attach_multi_queue.lock().unwrap(),
+            vec![false],
+            "restore attach must use the OLD multi_queue flag"
+        );
+        assert_eq!(
+            *resources.nic_attach_tap_created.lock().unwrap(),
+            vec![true],
+            "restore must create a fresh old-flag TAP after deleting the lingering target TAP"
+        );
+        assert!(
+            !resources
+                .existing_tap_nic_ids
+                .lock()
+                .unwrap()
+                .contains(COMPUTE_UPDATE_NET_ID),
+            "rollback detach must remove the lingering target TAP"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            config_before
+        );
+        assert_eq!(std::fs::read(&metadata_path).unwrap(), metadata_before);
+    }
+
+    #[tokio::test]
+    async fn compute_update_net_tap_attach_failure_rollback_detach_failure_still_restores_old_flag()
+    {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-tap-attach-fail-rollback-detach-fail";
+        let (adapter, vm_dir) = untracked_compute_update_fixture(
+            dir.path(),
+            vm_id,
+            1,
+            1024,
+            serde_json::json!([compute_update_net_entry(
+                COMPUTE_UPDATE_NET_ID,
+                "tap-update",
+                COMPUTE_UPDATE_NET_MAC,
+            )]),
+        )
+        .await;
+        write_compute_update_network_metadata(&vm_dir);
+        let resources = Arc::new(MockHostResourceController::new_with_fail("attach_nic:1"));
+        resources.fail_step_once("detach_nic:2");
+        adapter.set_host_resources(resources.clone());
+        let config_path = vm_config_file(&vm_dir);
+        let config_before = std::fs::read_to_string(&config_path).unwrap();
+
+        let error = adapter
+            .update_vm_compute(
+                vm_id,
+                4,
+                4096,
+                None,
+                Some("op-tap-attach-fail-rollback-detach-fail"),
+            )
+            .await
+            .expect_err("failed target attach with failed rollback detach must surface");
+        assert!(
+            matches!(
+                &error,
+                ChvError::Internal { reason }
+                    if reason.contains("mock injected failure at attach_nic:1")
+                        && reason.contains("network TAP rollback also failed")
+                        && reason.contains("target TAP detach failed")
+                        && reason.contains("mock injected failure at detach_nic:2")
+            ),
+            "original attach classification must survive with the rollback detach failure: {error:?}"
+        );
+        assert_eq!(
+            resources.calls.lock().unwrap().clone(),
+            vec![
+                format!("detach_nic:{COMPUTE_UPDATE_NET_ID}"),
+                format!("attach_nic:{COMPUTE_UPDATE_NET_ID}"),
+            ],
+            "failed rollback detach must still be followed by the old-flag restore attach"
+        );
+        assert_eq!(
+            *resources.nic_attach_multi_queue.lock().unwrap(),
+            vec![false],
+            "old-flag restore must be attempted even when the rollback detach fails"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            config_before
+        );
+    }
+
+    #[tokio::test]
+    async fn compute_update_net_tap_detach_failure_includes_old_flag_restore_failure() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-tap-detach-fail-restore-fail";
+        let (net, metadata) = two_nic_compute_update_network();
+        let (adapter, vm_dir) =
+            untracked_compute_update_fixture(dir.path(), vm_id, 1, 1024, net).await;
+        super::write_network_attachment_metadata_confined(&vm_dir, &metadata).unwrap();
+        let resources = Arc::new(MockHostResourceController::new());
+        resources.mark_existing_tap_nic(TWO_NIC_A_ID);
+        resources.mark_existing_tap_nic(TWO_NIC_B_ID);
+        resources.fail_detach_step_once_after_delete("detach_nic:2");
+        resources.fail_step_once("attach_nic:2");
+        adapter.set_host_resources(resources.clone());
+        let config_path = vm_config_file(&vm_dir);
+        let config_before = std::fs::read_to_string(&config_path).unwrap();
+
+        let error = adapter
+            .update_vm_compute(
+                vm_id,
+                4,
+                4096,
+                None,
+                Some("op-tap-detach-fail-restore-fail"),
+            )
+            .await
+            .expect_err("failed detach and failed old-flag restore must surface");
+        assert!(
+            matches!(
+                &error,
+                ChvError::Internal { reason }
+                    if reason.contains("mock injected failure at detach_nic:2")
+                        && reason.contains("network TAP rollback also failed")
+                        && reason.contains("old-flag TAP reattach failed")
+                        && reason.contains(TWO_NIC_B_ID)
+            ),
+            "original detach classification must include the current NIC old-flag restore failure: {error:?}"
+        );
+        assert_eq!(
+            resources.calls.lock().unwrap().clone(),
+            vec![
+                format!("detach_nic:{TWO_NIC_A_ID}"),
+                format!("attach_nic:{TWO_NIC_A_ID}"),
+                format!("detach_nic:{TWO_NIC_A_ID}"),
+                format!("attach_nic:{TWO_NIC_A_ID}"),
+            ],
+            "failed B restore must still roll back already-recreated A"
+        );
+        assert_eq!(
+            *resources.nic_attach_multi_queue.lock().unwrap(),
+            vec![true, false],
+            "target A attach and old-flag A rollback; failed B restore is not recorded"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            config_before
+        );
+    }
+
+    #[tokio::test]
+    async fn compute_update_reconciles_net_taps_per_entry_for_mixed_legacy_and_explicit_net() {
+        for (
+            label,
+            target_cpus,
+            touched_id,
+            touched_network,
+            touched_mac,
+            touched_ip,
+            touched_target_flag,
+            expected_queues,
+        ) in [
+            (
+                "mixed-to-multiqueue",
+                2u32,
+                TWO_NIC_A_ID,
+                "net-a",
+                "02:00:00:00:00:31",
+                "10.43.0.31",
+                true,
+                Some(4u64),
+            ),
+            (
+                "mixed-to-plain",
+                1u32,
+                TWO_NIC_B_ID,
+                "net-b",
+                "02:00:00:00:00:32",
+                "10.43.0.32",
+                false,
+                None,
+            ),
+        ] {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let vm_id = format!("vm-tap-mixed-{label}");
+            let (mut net, metadata) = two_nic_compute_update_network();
+            // NIC A is legacy (omits queue keys => plain TAP, flag false).
+            // NIC B explicitly carries 8 queues (4 pairs => multi_queue true).
+            net[1]["num_queues"] = serde_json::json!(8);
+            let (adapter, vm_dir) =
+                untracked_compute_update_fixture(dir.path(), &vm_id, 4, 1024, net).await;
+            super::write_network_attachment_metadata_confined(&vm_dir, &metadata).unwrap();
+            let metadata_path = vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME);
+            let metadata_before = std::fs::read(&metadata_path).unwrap();
+            let resources = Arc::new(MockHostResourceController::new());
+            adapter.set_host_resources(resources.clone());
+            let config_path = vm_config_file(&vm_dir);
+
+            let outcome = adapter
+                .update_vm_compute(&vm_id, target_cpus, 4096, None, Some("op-tap-mixed"))
+                .await
+                .unwrap_or_else(|error| panic!("{label}: update failed: {error:?}"));
+            assert_eq!(outcome, ComputeUpdateOutcome::PersistedForNextBoot);
+            assert_eq!(
+                resources.calls.lock().unwrap().clone(),
+                vec![
+                    format!("detach_nic:{touched_id}"),
+                    format!("attach_nic:{touched_id}"),
+                ],
+                "{label}: only the NIC whose effective old flag differs from the target may be touched"
+            );
+            assert_eq!(
+                *resources.nic_attach_multi_queue.lock().unwrap(),
+                vec![touched_target_flag],
+                "{label}: target attach flag"
+            );
+            assert_eq!(
+                resources.nic_attach_requests.lock().unwrap().clone(),
+                vec![(
+                    touched_id.to_string(),
+                    vm_id.clone(),
+                    touched_network.to_string(),
+                    touched_mac.to_string(),
+                    touched_ip.to_string(),
+                    String::new(),
+                )],
+                "{label}: touched NIC must use exact resolved metadata"
+            );
+
+            let persisted: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+            assert_eq!(persisted["cpus"]["boot_vcpus"], target_cpus, "{label}");
+            for (index, entry) in persisted["net"].as_array().unwrap().iter().enumerate() {
+                assert_eq!(
+                    entry.get("num_queues").and_then(serde_json::Value::as_u64),
+                    expected_queues,
+                    "{label}: net[{index}] queue field must be rewritten canonically"
+                );
+                assert!(
+                    entry.get("queue_size").is_none(),
+                    "{label}: net[{index}] default queue_size must be omitted"
+                );
+            }
+            assert_eq!(
+                std::fs::read(&metadata_path).unwrap(),
+                metadata_before,
+                "{label}: metadata must remain unchanged"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_update_net_tap_reconciliation_cancellation_rolls_back_under_lifecycle_lock() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-tap-cancel-reconcile";
+        let (adapter, vm_dir) = untracked_compute_update_fixture(
+            dir.path(),
+            vm_id,
+            1,
+            1024,
+            serde_json::json!([compute_update_net_entry(
+                COMPUTE_UPDATE_NET_ID,
+                "tap-update",
+                COMPUTE_UPDATE_NET_MAC,
+            )]),
+        )
+        .await;
+        write_compute_update_network_metadata(&vm_dir);
+        let resources = Arc::new(MockHostResourceController::new());
+        // Abort the caller while the target attach awaits, then pause the
+        // detached rollback at its own detach await to prove the per-VM
+        // lifecycle lock stays held until restoration completes.
+        resources.pause_step_once("attach_nic:1");
+        resources.pause_step_once("detach_nic:2");
+        adapter.set_host_resources(resources.clone());
+        let config_path = vm_config_file(&vm_dir);
+        let config_before = std::fs::read_to_string(&config_path).unwrap();
+        let adapter = Arc::new(adapter);
+        let update = tokio::spawn({
+            let adapter = Arc::clone(&adapter);
+            let vm_id = vm_id.to_string();
+            async move {
+                adapter
+                    .update_vm_compute(&vm_id, 4, 4096, None, Some("op-tap-cancel"))
+                    .await
+            }
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            resources.pause_step_reached.notified(),
+        )
+        .await
+        .expect("target attach pause must be reached");
+        assert_eq!(
+            resources.calls.lock().unwrap().clone(),
+            vec![format!("detach_nic:{COMPUTE_UPDATE_NET_ID}")],
+            "cancellation point must follow the old TAP detach while target attach awaits"
+        );
+
+        update.abort();
+        let join = tokio::time::timeout(std::time::Duration::from_secs(5), update)
+            .await
+            .expect("aborted update task must finish cancelling");
+        assert!(
+            join.expect_err("cancelled update task must not complete")
+                .is_cancelled(),
+            "update task must be cancelled"
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            resources.pause_step_reached.notified(),
+        )
+        .await
+        .expect("detached rollback must reach its detach await");
+        assert!(
+            adapter.vm_op_lock(vm_id).try_lock().is_err(),
+            "cancellation rollback must keep the per-VM lifecycle lock held across its awaits"
+        );
+        assert_eq!(
+            resources.calls.lock().unwrap().clone(),
+            vec![format!("detach_nic:{COMPUTE_UPDATE_NET_ID}")],
+            "rollback detach is paused before recording its side effect"
+        );
+
+        resources.pause_step_release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if adapter.vm_op_lock(vm_id).try_lock().is_ok() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("detached rollback must finish and release the lifecycle lock");
+        assert_eq!(
+            resources.calls.lock().unwrap().clone(),
+            vec![
+                format!("detach_nic:{COMPUTE_UPDATE_NET_ID}"),
+                format!("detach_nic:{COMPUTE_UPDATE_NET_ID}"),
+                format!("attach_nic:{COMPUTE_UPDATE_NET_ID}"),
+            ],
+            "cancelled reconciliation must detach any target TAP then restore the old flag"
+        );
+        assert_eq!(
+            *resources.nic_attach_multi_queue.lock().unwrap(),
+            vec![false],
+            "cancellation rollback must restore the OLD multi_queue flag"
+        );
+        assert_eq!(
+            *resources.nic_attach_tap_created.lock().unwrap(),
+            vec![true],
+            "cancellation rollback must create a fresh old-flag TAP"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            config_before,
+            "cancelled reconciliation must not persist the target compute config"
+        );
+    }
+
+    #[tokio::test]
+    async fn compute_update_net_tap_rollback_cancellation_does_not_replay_restoration() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-tap-cancel-rollback";
+        let (adapter, vm_dir) = untracked_compute_update_fixture(
+            dir.path(),
+            vm_id,
+            1,
+            1024,
+            serde_json::json!([compute_update_net_entry(
+                COMPUTE_UPDATE_NET_ID,
+                "tap-update",
+                COMPUTE_UPDATE_NET_MAC,
+            )]),
+        )
+        .await;
+        write_compute_update_network_metadata(&vm_dir);
+        let resources = Arc::new(MockHostResourceController::new());
+        // The second attach is the rollback's old-flag restore. Pause it so
+        // the caller can be cancelled while restoration is already in flight.
+        resources.pause_step_once("attach_nic:2");
+        adapter.set_host_resources(resources.clone());
+        let config_path = vm_config_file(&vm_dir);
+        let config_before = std::fs::read_to_string(&config_path).unwrap();
+        let adapter = Arc::new(adapter);
+        let update = tokio::spawn({
+            let adapter = Arc::clone(&adapter);
+            let vm_id = vm_id.to_string();
+            async move {
+                adapter
+                    .update_vm_compute_with_persist(
+                        &vm_id,
+                        4,
+                        4096,
+                        None,
+                        Some("op-tap-rollback-cancel"),
+                        |_vm_dir, _cpus, _memory, _platform| {
+                            Err(ChvError::Internal {
+                                reason: "injected definitive persist failure".to_string(),
+                            })
+                        },
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            resources.pause_step_reached.notified(),
+        )
+        .await
+        .expect("rollback old-flag attach pause must be reached");
+        assert_eq!(
+            resources.calls.lock().unwrap().clone(),
+            vec![
+                format!("detach_nic:{COMPUTE_UPDATE_NET_ID}"),
+                format!("attach_nic:{COMPUTE_UPDATE_NET_ID}"),
+                format!("detach_nic:{COMPUTE_UPDATE_NET_ID}"),
+            ],
+            "rollback must pause on its old-flag attach after detaching the target TAP"
+        );
+
+        update.abort();
+        let join = tokio::time::timeout(std::time::Duration::from_secs(5), update)
+            .await
+            .expect("aborted update task must finish cancelling");
+        assert!(
+            join.expect_err("cancelled update task must not complete")
+                .is_cancelled(),
+            "update task must be cancelled"
+        );
+        assert!(
+            adapter.vm_op_lock(vm_id).try_lock().is_err(),
+            "in-flight rollback must keep the per-VM lifecycle lock held after caller cancellation"
+        );
+
+        resources.pause_step_release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if adapter.vm_op_lock(vm_id).try_lock().is_ok() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("in-flight rollback must finish and release the lifecycle lock");
+        assert_eq!(
+            resources.calls.lock().unwrap().clone(),
+            vec![
+                format!("detach_nic:{COMPUTE_UPDATE_NET_ID}"),
+                format!("attach_nic:{COMPUTE_UPDATE_NET_ID}"),
+                format!("detach_nic:{COMPUTE_UPDATE_NET_ID}"),
+                format!("attach_nic:{COMPUTE_UPDATE_NET_ID}"),
+            ],
+            "cancellation during rollback old-flag attach must not repeat detach/reattach"
+        );
+        assert_eq!(
+            *resources.nic_attach_multi_queue.lock().unwrap(),
+            vec![true, false],
+            "target attach then exactly one old-flag restore"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            config_before,
+            "cancelled rollback must not rewrite the target compute config"
+        );
+    }
+
+    #[tokio::test]
+    async fn compute_update_net_tap_detach_failure_restores_current_and_recreated_nics() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-tap-detach-fail-second";
+        let (net, metadata) = two_nic_compute_update_network();
+        let (adapter, vm_dir) =
+            untracked_compute_update_fixture(dir.path(), vm_id, 1, 1024, net).await;
+        super::write_network_attachment_metadata_confined(&vm_dir, &metadata).unwrap();
+        let metadata_path = vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME);
+        let metadata_before = std::fs::read(&metadata_path).unwrap();
+        // Production nwd deletes the TAP before DHCP/metadata cleanup can
+        // fail. Model that post-delete detach failure for NIC B: its old TAP
+        // is already gone, so rollback must still restore B directly to its
+        // OLD flag (recreating the TAP; no target TAP exists at this stage)
+        // and then roll back the already-recreated NIC A.
+        let resources = Arc::new(MockHostResourceController::new());
+        resources.mark_existing_tap_nic(TWO_NIC_A_ID);
+        resources.mark_existing_tap_nic(TWO_NIC_B_ID);
+        resources.fail_detach_step_once_after_delete("detach_nic:2");
+        adapter.set_host_resources(resources.clone());
+        let config_path = vm_config_file(&vm_dir);
+        let config_before = std::fs::read_to_string(&config_path).unwrap();
+        let error = adapter
+            .update_vm_compute(vm_id, 4, 4096, None, Some("op-tap-detach-fail-second"))
+            .await
+            .expect_err("second NIC detach failure must surface");
+        assert_eq!(
+            error.to_string(),
+            "internal error: mock injected failure at detach_nic:2",
+            "rollback success must preserve the original typed error"
+        );
+        assert_eq!(
+            resources.calls.lock().unwrap().clone(),
+            vec![
+                format!("detach_nic:{TWO_NIC_A_ID}"),
+                format!("attach_nic:{TWO_NIC_A_ID}"),
+                // B's detach failed after deleting its TAP, so restore attaches
+                // B's old flag directly without another detach.
+                format!("attach_nic:{TWO_NIC_B_ID}"),
+                format!("detach_nic:{TWO_NIC_A_ID}"),
+                format!("attach_nic:{TWO_NIC_A_ID}"),
+            ],
+            "detach-failure rollback must restore current B then recreate target A and restore old A"
+        );
+        assert_eq!(
+            *resources.nic_attach_multi_queue.lock().unwrap(),
+            vec![true, false, false],
+            "target A attach, OLD flag B restore, then OLD flag A restore"
+        );
+        assert_eq!(
+            *resources.nic_attach_tap_created.lock().unwrap(),
+            vec![true, true, true],
+            "post-delete B restore and rollback A restore must create fresh TAPs after detach"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            config_before
+        );
+        assert_eq!(std::fs::read(&metadata_path).unwrap(), metadata_before);
+    }
+
+    #[tokio::test]
+    async fn compute_update_net_tap_definitive_persist_failure_rolls_back_all_recreated_nics() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-tap-persist-fail";
+        let (net, metadata) = two_nic_compute_update_network();
+        let (adapter, vm_dir) =
+            untracked_compute_update_fixture(dir.path(), vm_id, 1, 1024, net).await;
+        super::write_network_attachment_metadata_confined(&vm_dir, &metadata).unwrap();
+        let metadata_path = vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME);
+        let metadata_before = std::fs::read(&metadata_path).unwrap();
+        let resources = Arc::new(MockHostResourceController::new());
+        adapter.set_host_resources(resources.clone());
+        let config_path = vm_config_file(&vm_dir);
+        let config_before = std::fs::read_to_string(&config_path).unwrap();
+
+        let error = adapter
+            .update_vm_compute_with_persist(
+                vm_id,
+                4,
+                4096,
+                None,
+                Some("op-tap-persist-fail"),
+                |_vm_dir, _cpus, _memory, _platform| {
+                    Err(ChvError::Internal {
+                        reason: "injected definitive persist failure".to_string(),
+                    })
+                },
+            )
+            .await
+            .expect_err("definitive persist failure must surface");
+        assert_eq!(
+            error.to_string(),
+            "internal error: injected definitive persist failure",
+            "successful TAP rollback must preserve the original persist error"
+        );
+        assert_eq!(
+            resources.calls.lock().unwrap().clone(),
+            vec![
+                format!("detach_nic:{TWO_NIC_A_ID}"),
+                format!("attach_nic:{TWO_NIC_A_ID}"),
+                format!("detach_nic:{TWO_NIC_B_ID}"),
+                format!("attach_nic:{TWO_NIC_B_ID}"),
+                format!("detach_nic:{TWO_NIC_B_ID}"),
+                format!("attach_nic:{TWO_NIC_B_ID}"),
+                format!("detach_nic:{TWO_NIC_A_ID}"),
+                format!("attach_nic:{TWO_NIC_A_ID}"),
+            ],
+            "persist rollback must recreate both TAPs in reverse order"
+        );
+        assert_eq!(
+            *resources.nic_attach_multi_queue.lock().unwrap(),
+            vec![true, true, false, false],
+            "target flags for both NICs, then OLD flags in reverse order"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            config_before
+        );
+        assert_eq!(std::fs::read(&metadata_path).unwrap(), metadata_before);
+    }
+
+    #[tokio::test]
+    async fn compute_update_net_tap_ambiguous_persist_outcome_leaves_target_taps_in_place() {
+        for timeout in [false, true] {
+            let label = if timeout {
+                "timeout"
+            } else {
+                "outcome-unknown"
+            };
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let vm_id = format!("vm-tap-persist-ambiguous-{label}");
+            let (net, metadata) = two_nic_compute_update_network();
+            let (adapter, vm_dir) =
+                untracked_compute_update_fixture(dir.path(), &vm_id, 1, 1024, net).await;
+            super::write_network_attachment_metadata_confined(&vm_dir, &metadata).unwrap();
+            let metadata_path = vm_dir.join(super::VM_NETWORK_METADATA_FILE_NAME);
+            let metadata_before = std::fs::read(&metadata_path).unwrap();
+            let resources = Arc::new(MockHostResourceController::new());
+            adapter.set_host_resources(resources.clone());
+
+            let error = adapter
+                .update_vm_compute_with_persist(
+                    &vm_id,
+                    4,
+                    4096,
+                    None,
+                    Some("op-tap-persist-ambiguous"),
+                    |vm_dir: &Path, cpus: u32, memory: u64, platform| -> Result<(), ChvError> {
+                        update_persisted_compute_config(vm_dir, cpus, memory, platform)?;
+                        if timeout {
+                            Err(ChvError::Timeout {
+                                operation: "vm.config".to_string(),
+                                secs: 7,
+                            })
+                        } else {
+                            Err(ChvError::OutcomeUnknown {
+                                operation: "vm.config".to_string(),
+                                reason: "injected post-rename durability failure".to_string(),
+                            })
+                        }
+                    },
+                )
+                .await
+                .expect_err("ambiguous persist outcome must surface unchanged");
+            if timeout {
+                assert!(
+                    matches!(
+                        &error,
+                        ChvError::Timeout { operation, secs }
+                            if operation == "vm.config" && *secs == 7
+                    ),
+                    "{label}: ambiguous error must stay Timeout, got {error:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        &error,
+                        ChvError::OutcomeUnknown { operation, reason }
+                            if operation == "vm.config"
+                                && reason == "injected post-rename durability failure"
+                    ),
+                    "{label}: ambiguous error must stay OutcomeUnknown, got {error:?}"
+                );
+            }
+            assert_eq!(
+                resources.calls.lock().unwrap().clone(),
+                vec![
+                    format!("detach_nic:{TWO_NIC_A_ID}"),
+                    format!("attach_nic:{TWO_NIC_A_ID}"),
+                    format!("detach_nic:{TWO_NIC_B_ID}"),
+                    format!("attach_nic:{TWO_NIC_B_ID}"),
+                ],
+                "{label}: ambiguous persist outcome must not roll back TAPs"
+            );
+            assert_eq!(
+                *resources.nic_attach_multi_queue.lock().unwrap(),
+                vec![true, true],
+                "{label}: target TAP flags must remain in place"
+            );
+            let persisted: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                    .unwrap();
+            assert_eq!(persisted["cpus"]["boot_vcpus"], 4, "{label}");
+            assert_eq!(
+                std::fs::read(&metadata_path).unwrap(),
+                metadata_before,
+                "{label}: metadata must remain unchanged"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_update_net_tap_rollback_failure_preserves_original_classification() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-tap-rollback-fail";
+        let (net, metadata) = two_nic_compute_update_network();
+        let (adapter, vm_dir) =
+            untracked_compute_update_fixture(dir.path(), vm_id, 1, 1024, net).await;
+        super::write_network_attachment_metadata_confined(&vm_dir, &metadata).unwrap();
+        let resources = Arc::new(MockHostResourceController::new());
+        // Target setup detaches A (1) and B (2); the persist-failure rollback
+        // detach of B is ordinal 3 and fails, so B must NOT be reattached old.
+        resources.fail_step_once("detach_nic:3");
+        adapter.set_host_resources(resources.clone());
+        let config_path = vm_config_file(&vm_dir);
+        let config_before = std::fs::read_to_string(&config_path).unwrap();
+
+        let error = adapter
+            .update_vm_compute_with_persist(
+                vm_id,
+                4,
+                4096,
+                None,
+                Some("op-tap-rollback-fail"),
+                |_vm_dir, _cpus, _memory, _platform| {
+                    Err(ChvError::Internal {
+                        reason: "injected definitive persist failure".to_string(),
+                    })
+                },
+            )
+            .await
+            .expect_err("persist failure with rollback failure must surface");
+        assert!(
+            matches!(
+                &error,
+                ChvError::Internal { reason }
+                    if reason.contains("injected definitive persist failure")
+                        && reason.contains("network TAP rollback also failed")
+                        && reason.contains("target TAP detach failed")
+            ),
+            "original classification must survive with rollback details: {error:?}"
+        );
+        assert_eq!(
+            resources.calls.lock().unwrap().clone(),
+            vec![
+                format!("detach_nic:{TWO_NIC_A_ID}"),
+                format!("attach_nic:{TWO_NIC_A_ID}"),
+                format!("detach_nic:{TWO_NIC_B_ID}"),
+                format!("attach_nic:{TWO_NIC_B_ID}"),
+                // Rollback of B: detach failed, so no old-flag attach follows.
+                format!("detach_nic:{TWO_NIC_A_ID}"),
+                format!("attach_nic:{TWO_NIC_A_ID}"),
+            ],
+            "failed target-TAP detach must skip old-flag attach for that NIC"
+        );
+        assert_eq!(
+            *resources.nic_attach_multi_queue.lock().unwrap(),
+            vec![true, true, false],
+            "only A rollback reattach is allowed after B target detach failed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            config_before
+        );
+    }
+
+    #[test]
+    fn net_tap_rollback_error_preserves_ambiguous_classification() {
+        let original = ChvError::OutcomeUnknown {
+            operation: "net.nic.detach".to_string(),
+            reason: "lost reply".to_string(),
+        };
+        let combined =
+            super::net_tap_rollback_error(original, &["nic a rollback detach failed".to_string()]);
+        assert!(
+            matches!(
+                &combined,
+                ChvError::OutcomeUnknown { operation, reason }
+                    if operation == "net.nic.detach"
+                        && reason.contains("lost reply")
+                        && reason.contains("network TAP rollback also failed")
+                        && reason.contains("nic a rollback detach failed")
+            ),
+            "OutcomeUnknown remains ambiguous: {combined:?}"
+        );
+
+        let original = ChvError::Timeout {
+            operation: "net.nic.attach".to_string(),
+            secs: 5,
+        };
+        let combined =
+            super::net_tap_rollback_error(original, &["nic b rollback attach failed".to_string()]);
+        assert!(
+            matches!(
+                &combined,
+                ChvError::Timeout { operation, secs }
+                    if operation.starts_with("net.nic.attach")
+                        && operation.contains("network TAP rollback also failed")
+                        && *secs == 5
+            ),
+            "Timeout keeps its typed classification with details: {combined:?}"
+        );
+    }
+
+    /// #1252a finding 3(d): legacy live resize refuses a vCPU change when the
+    /// VM owns any non-seed data disk or NIC, before writing config or sending
+    /// `vm.resize`; memory-only resize and device-free (incl. seed-only) vCPU
+    /// changes keep working unchanged.
+    #[tokio::test]
+    async fn legacy_resize_vcpu_change_refuses_queued_devices_without_write_or_resize_rpc() {
+        for (label, fixture) in [
+            ("net", {
+                let mut fixture = compute_update_payload(2, 2048);
+                fixture["disks"] = serde_json::json!([]);
+                fixture
+            }),
+            ("disk", {
+                let mut fixture = compute_update_payload(2, 2048);
+                fixture["net"] = serde_json::json!([]);
+                fixture["disks"] = serde_json::json!([{
+                    "path": "/mnt/chv-shared/vol-root.img",
+                    "id": "vol-root",
+                    "image_type": "Raw",
+                    "direct": true,
+                }]);
+                fixture
+            }),
+        ] {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let vm_id = format!("vm-resize-mq-refuse-{label}");
+            let (adapter, mock, _console_peer, vm_dir) =
+                hotplug_test_adapter(dir.path(), &vm_id, vec![], 4).await;
+            let config_path = vm_config_file(&vm_dir);
+            let before = fixture.to_string();
+            std::fs::write(&config_path, &before).unwrap();
+            mock.set_vm_info_state("Running");
+            mock.set_vm_info_compute(2, 2, 2048, None, 0);
+
+            let error = adapter
+                .resize_vm(&vm_id, Some(4), None, Some("op-resize-mq-refuse"))
+                .await
+                .expect_err("live vCPU resize with devices must be refused");
+            match error {
+                ChvError::Unimplemented { reason } => {
+                    assert!(
+                        reason.contains("stop the VM") && reason.contains("cold boot"),
+                        "{label}: unclear refusal: {reason}"
+                    );
+                }
+                other => panic!("{label}: expected Unimplemented, got {other:?}"),
+            }
+            assert_eq!(
+                std::fs::read_to_string(&config_path).unwrap(),
+                before,
+                "{label}: refusal must not write the persisted config"
+            );
+            let requests = mock.requests();
+            assert_eq!(
+                requests,
+                vec!["GET /api/v1/vm.info HTTP/1.1".to_string()],
+                "{label}: refusal must not send vm.resize: {requests:?}"
+            );
+            assert_eq!(mock.request_count("PUT /api/v1/vm.resize"), 0, "{label}");
+            teardown_watchdog_vm(&adapter, &vm_id).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_resize_memory_only_keeps_device_queues_unchanged() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-resize-mq-memory";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 4).await;
+        let config_path = vm_config_file(&vm_dir);
+        let mut fixture = compute_update_payload(2, 2048);
+        fixture["disks"] = serde_json::json!([{
+            "path": "/mnt/chv-shared/vol-memory.img",
+            "id": "vol-memory",
+            "image_type": "Raw",
+            "direct": true,
+        }]);
+        fixture["net"] = serde_json::json!([{
+            "mac": "02:00:00:00:00:10",
+            "tap": "tap-memory",
+        }]);
+        std::fs::write(&config_path, fixture.to_string()).unwrap();
+        mock.set_vm_info_state("Running");
+        mock.set_vm_info_compute(2, 2, 2048, None, 0);
+
+        adapter
+            .resize_vm(vm_id, None, Some(4096), Some("op-resize-mq-memory"))
+            .await
+            .expect("memory-only resize must keep working");
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(persisted["memory"]["size"], 4096);
+        assert_eq!(
+            persisted["disks"], fixture["disks"],
+            "memory-only resize must not reconcile or inject disk queues"
+        );
+        assert_eq!(
+            persisted["net"], fixture["net"],
+            "memory-only resize must not reconcile or inject NIC queues"
+        );
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+        assert!(requests[1].starts_with("PUT /api/v1/vm.resize"));
+        let bodies = mock.request_bodies();
+        let resize = bodies
+            .iter()
+            .find(|req| req.starts_with("PUT /api/v1/vm.resize"))
+            .expect("resize request body");
+        let body: serde_json::Value =
+            serde_json::from_str(resize.split_once("\r\n\r\n").unwrap().1.trim()).unwrap();
+        assert_eq!(body, serde_json::json!({ "desired_ram": 4096 }));
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_resize_vcpu_change_allows_device_free_and_seed_only_vms() {
+        for (label, include_seed) in [("no-devices", false), ("seed-only", true)] {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let vm_id = format!("vm-resize-mq-{label}");
+            let (adapter, mock, _console_peer, vm_dir) =
+                hotplug_test_adapter(dir.path(), &vm_id, vec![], 4).await;
+            let config_path = vm_config_file(&vm_dir);
+            let mut fixture = compute_update_payload(2, 2048);
+            fixture["net"] = serde_json::json!([]);
+            fixture["disks"] = if include_seed {
+                serde_json::json!([{
+                    "path": vm_dir.join("seed.iso").to_string_lossy(),
+                    "readonly": true,
+                    "image_type": "Raw",
+                }])
+            } else {
+                serde_json::json!([])
+            };
+            std::fs::write(&config_path, fixture.to_string()).unwrap();
+            mock.set_vm_info_state("Running");
+            mock.set_vm_info_compute(2, 2, 2048, None, 0);
+
+            adapter
+                .resize_vm(&vm_id, Some(4), None, Some("op-resize-mq-allowed"))
+                .await
+                .unwrap_or_else(|error| panic!("{label}: resize must proceed: {error:?}"));
+            let persisted: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+            assert_eq!(persisted["cpus"]["boot_vcpus"], 4, "{label}");
+            if include_seed {
+                assert_eq!(
+                    persisted["disks"], fixture["disks"],
+                    "{label}: seed ISO must remain unchanged and unqueued"
+                );
+            }
+            let requests = mock.requests();
+            assert_eq!(requests.len(), 2, "{label}: {requests:?}");
+            assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+            assert!(requests[1].starts_with("PUT /api/v1/vm.resize"));
+            teardown_watchdog_vm(&adapter, &vm_id).await;
+        }
+    }
+
+    /// #1252a finding 3(g): malformed persisted disk/net/queue projections
+    /// fail closed with a typed Internal error before any write (and before
+    /// any CH request on the untracked compute path), leaving the file
+    /// byte-identical and no temp debris.
+    #[tokio::test]
+    async fn multiqueue_update_compute_malformed_devices_and_queues_fail_closed_without_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let runtime_root = base.join("runtime");
+        let vm_id = "vm-mq-malformed-compute";
+        let vm_dir = runtime_root.join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config = vm_config_file(&vm_dir);
+        let adapter = ProcessCloudHypervisorAdapter::new(base.join("chv"));
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+        let seed_path = vm_dir.join("seed.iso");
+        let valid = serde_json::json!({
+            "cpus": { "boot_vcpus": 2, "max_vcpus": 2 },
+            "memory": { "size": 1024 },
+            "disks": [{
+                "path": "/mnt/chv-shared/vol-malformed.img",
+                "id": "vol-malformed",
+                "image_type": "Raw",
+                "direct": true,
+            }],
+            "net": [{
+                "mac": "02:00:00:00:00:10",
+                "tap": "tap-malformed",
+            }],
+        });
+        let mut cases: Vec<serde_json::Value> = Vec::new();
+        let mut push = |mutate: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = valid.clone();
+            mutate(&mut value);
+            cases.push(value);
+        };
+        push(&|v| v["disks"] = serde_json::json!("not-an-array"));
+        push(&|v| v["disks"] = serde_json::json!([42]));
+        push(&|v| v["disks"] = serde_json::json!([{ "id": "missing-path" }]));
+        push(&|v| v["disks"] = serde_json::json!([{ "path": 12 }]));
+        push(&|v| {
+            v["disks"] = serde_json::json!([{
+                "path": seed_path.to_string_lossy(),
+                "readonly": true,
+                "image_type": "Raw",
+                "num_queues": 2,
+            }])
+        });
+        push(&|v| v["disks"][0]["num_queues"] = serde_json::json!("2"));
+        push(&|v| v["disks"][0]["num_queues"] = serde_json::json!(0));
+        push(&|v| v["disks"][0]["num_queues"] = serde_json::json!(3));
+        push(&|v| v["disks"][0]["num_queues"] = serde_json::json!(null));
+        push(&|v| v["disks"][0]["queue_size"] = serde_json::json!("128"));
+        push(&|v| v["disks"][0]["queue_size"] = serde_json::json!(0));
+        push(&|v| v["disks"][0]["queue_size"] = serde_json::json!(3));
+        push(&|v| v["disks"][0]["queue_size"] = serde_json::json!(2));
+        push(&|v| v["net"] = serde_json::json!({ "tap": "not-array" }));
+        push(&|v| v["net"] = serde_json::json!([true]));
+        push(&|v| v["net"][0]["num_queues"] = serde_json::json!(1));
+        push(&|v| v["net"][0]["num_queues"] = serde_json::json!(3));
+        push(&|v| v["net"][0]["num_queues"] = serde_json::json!(6));
+        push(&|v| v["net"][0]["num_queues"] = serde_json::json!("4"));
+        push(&|v| v["net"][0]["num_queues"] = serde_json::json!(null));
+        push(&|v| v["net"][0]["queue_size"] = serde_json::json!("256"));
+        push(&|v| v["net"][0]["queue_size"] = serde_json::json!(0));
+        push(&|v| v["net"][0]["queue_size"] = serde_json::json!(3));
+
+        for malformed in cases {
+            let body = malformed.to_string();
+            std::fs::write(&config, &body).unwrap();
+            let error = adapter
+                .update_vm_compute(vm_id, 4, 2048, None, Some("op-mq-malformed-compute"))
+                .await
+                .expect_err("malformed persisted device queues must fail closed");
+            assert!(
+                matches!(error, ChvError::Internal { .. }),
+                "{body}: expected Internal, got {error:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&config).unwrap(),
+                body,
+                "{body}: fail-closed validation must not write"
+            );
+            let names: Vec<String> = std::fs::read_dir(&vm_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(names, vec!["vm-config.json".to_string()], "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_resize_malformed_devices_and_queues_fail_closed_without_write_or_resize_rpc() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-resize-mq-malformed";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 4).await;
+        let config_path = vm_config_file(&vm_dir);
+        mock.set_vm_info_state("Running");
+        mock.set_vm_info_compute(2, 2, 2048, None, 0);
+        let cases = [
+            serde_json::json!({
+                "cpus": { "boot_vcpus": 2, "max_vcpus": 2 },
+                "memory": { "size": 2048 },
+                "disks": "not-an-array",
+                "net": [],
+            }),
+            serde_json::json!({
+                "cpus": { "boot_vcpus": 2, "max_vcpus": 2 },
+                "memory": { "size": 2048 },
+                "disks": [],
+                "net": [true],
+            }),
+            serde_json::json!({
+                "cpus": { "boot_vcpus": 2, "max_vcpus": 2 },
+                "memory": { "size": 2048 },
+                "disks": [],
+                "net": [{ "tap": "tap-bad", "num_queues": 6 }],
+            }),
+            serde_json::json!({
+                "cpus": { "boot_vcpus": 2, "max_vcpus": 2 },
+                "memory": { "size": 2048 },
+                "disks": [{ "path": "/mnt/chv-shared/vol-bad.img", "queue_size": 3 }],
+                "net": [],
+            }),
+        ];
+        for malformed in cases {
+            let body = malformed.to_string();
+            std::fs::write(&config_path, &body).unwrap();
+            let baseline = mock.requests().len();
+            let error = adapter
+                .resize_vm(vm_id, Some(4), None, Some("op-resize-mq-malformed"))
+                .await
+                .expect_err("malformed persisted device queues must fail closed");
+            assert!(
+                matches!(error, ChvError::Internal { .. }),
+                "{body}: expected Internal, got {error:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&config_path).unwrap(),
+                body,
+                "{body}: refusal must not write"
+            );
+            let requests = mock.requests();
+            assert_eq!(
+                requests.len(),
+                baseline + 1,
+                "{body}: only vm.info may be issued before fail-closed refusal: {requests:?}"
+            );
+            assert!(
+                requests.last().unwrap().starts_with("GET /api/v1/vm.info"),
+                "{body}: expected vm.info inspection: {requests:?}"
+            );
+            assert_eq!(mock.request_count("PUT /api/v1/vm.resize"), 0, "{body}");
+        }
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// #1252a finding 2(h): observation waits for and reads persisted queue
+    /// intent under the per-VM lifecycle lock; a config projection changed
+    /// while the lock is held is what the observer compares against.
+    #[tokio::test]
+    async fn multiqueue_observe_added_disk_waits_for_lifecycle_lock_and_reads_current_intent() {
+        use chv_hypervisor_api::{AddDiskParams, AddedDiskObservation};
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-mq-observe-disk-lock";
+        let path = "/mnt/chv-shared/vol-mq-observe.img";
+        let (adapter, mock, _console_peer, vm_dir) = hotplug_test_adapter(
+            dir.path(),
+            vm_id,
+            vec![serde_json::json!({
+                "id": "vol-mq-observe",
+                "path": path,
+                "direct": true,
+            })],
+            4,
+        )
+        .await;
+        std::fs::write(
+            vm_config_file(&vm_dir),
+            r#"{"cpus":{"boot_vcpus":4,"max_vcpus":4},"disks":[],"net":[]}"#,
+        )
+        .unwrap();
+        let params = AddDiskParams {
+            path: PathBuf::from(path),
+            read_only: false,
+            id: Some("vol-mq-observe".to_string()),
+            serial: None,
+            image_type: None,
+            direct: true,
+        };
+        let adapter = Arc::new(adapter);
+        let held = adapter.vm_op_lock(vm_id).lock_owned().await;
+        let observe = tokio::spawn({
+            let adapter = adapter.clone();
+            let params = params.clone();
+            async move {
+                adapter
+                    .observe_added_disk(vm_id, &params, Some("op-mq-observe-disk"))
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            mock.requests().is_empty(),
+            "disk observation must wait for the lifecycle lock before inspecting CH"
+        );
+        // While the lock is held, converge the persisted projection to the
+        // live disk's default 1-vCPU queue layout. The observer must derive
+        // its expectation from this current durable config under the lock.
+        std::fs::write(
+            vm_config_file(&vm_dir),
+            r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"disks":[],"net":[]}"#,
+        )
+        .unwrap();
+        drop(held);
+        let observed = observe
+            .await
+            .expect("task must not panic")
+            .expect("observation must succeed after lock release");
+        assert_eq!(observed, AddedDiskObservation::Present);
+        assert_eq!(mock.vm_info_requests(), 1);
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn multiqueue_observe_added_net_waits_for_lifecycle_lock_and_reads_current_intent() {
+        use chv_hypervisor_api::{AddNetParams, AddedNetObservation};
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-mq-observe-net-lock";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 4).await;
+        std::fs::write(
+            vm_config_file(&vm_dir),
+            r#"{"cpus":{"boot_vcpus":4,"max_vcpus":4},"disks":[],"net":[]}"#,
+        )
+        .unwrap();
+        mock.set_vm_info_nets(vec![serde_json::json!({
+            "id": "nic-mq-observe::net-a",
+            "tap": "tap-mq-observe",
+            "mac": "02:00:00:00:00:40",
+        })]);
+        let params = AddNetParams {
+            tap_name: "tap-mq-observe".to_string(),
+            mac_address: "02:00:00:00:00:40".to_string(),
+            id: Some("nic-mq-observe::net-a".to_string()),
+        };
+        let adapter = Arc::new(adapter);
+        let held = adapter.vm_op_lock(vm_id).lock_owned().await;
+        let observe = tokio::spawn({
+            let adapter = adapter.clone();
+            let params = params.clone();
+            async move {
+                adapter
+                    .observe_added_net(vm_id, &params, Some("op-mq-observe-net"))
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            mock.requests().is_empty(),
+            "NIC observation must wait for the lifecycle lock before inspecting CH"
+        );
+        std::fs::write(
+            vm_config_file(&vm_dir),
+            r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"disks":[],"net":[]}"#,
+        )
+        .unwrap();
+        drop(held);
+        let observed = observe
+            .await
+            .expect("task must not panic")
+            .expect("observation must succeed after lock release");
+        assert_eq!(observed, AddedNetObservation::Present);
+        assert_eq!(mock.vm_info_requests(), 1);
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    struct TestStoppedDiskMutation<'a> {
+        vm_dir: &'a Path,
+        params: &'a chv_hypervisor_api::AddDiskParams,
+    }
+
+    #[async_trait::async_trait]
+    impl StoppedVmNetworkMutation for TestStoppedDiskMutation<'_> {
+        async fn apply(&self) -> Result<(), ChvError> {
+            persist_disk_for_next_boot(self.vm_dir, self.params)
+        }
+    }
+
+    /// #1252a finding 2(h): stopped-VM next-boot disk persistence uses the
+    /// adapter's lock-owning stopped-mutation seam and derives its queue
+    /// layout from the config it reads under that lock.
+    #[tokio::test]
+    async fn multiqueue_stopped_disk_persistence_waits_for_lifecycle_lock_and_derives_queues() {
+        use chv_hypervisor_api::AddDiskParams;
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-mq-stopped-disk-lock";
+        let adapter = Arc::new(ProcessCloudHypervisorAdapter::new(dir.path().join("chv")));
+        let vm_dir = dir.path().join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config = vm_config_file(&vm_dir);
+        let initial = r#"{"cpus":{"boot_vcpus":4,"max_vcpus":4},"disks":[],"net":[]}"#.to_string();
+        std::fs::write(&config, &initial).unwrap();
+        adapter.adopt_running_vms(dir.path()).await.unwrap();
+        let params = AddDiskParams {
+            path: PathBuf::from("/mnt/chv-shared/vol-mq-stopped.img"),
+            read_only: false,
+            id: Some("vol-mq-stopped".to_string()),
+            serial: None,
+            image_type: None,
+            direct: true,
+        };
+        let held = adapter.vm_op_lock(vm_id).lock_owned().await;
+        let persist = tokio::spawn({
+            let adapter = adapter.clone();
+            let vm_dir = vm_dir.clone();
+            let params = params.clone();
+            async move {
+                let mutation = TestStoppedDiskMutation {
+                    vm_dir: &vm_dir,
+                    params: &params,
+                };
+                adapter
+                    .apply_stopped_vm_network_mutation(vm_id, Some("op-mq-stopped-disk"), &mutation)
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            initial,
+            "stopped disk persistence must wait for the lifecycle lock"
+        );
+        drop(held);
+        persist
+            .await
+            .expect("task must not panic")
+            .expect("locked persistence must succeed");
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            persisted["disks"][0],
+            serde_json::json!({
+                "path": "/mnt/chv-shared/vol-mq-stopped.img",
+                "id": "vol-mq-stopped",
+                "direct": true,
+                "num_queues": 4,
+            }),
+            "stopped persistence must derive queues from the locked config"
+        );
     }
 }

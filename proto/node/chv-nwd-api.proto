@@ -104,6 +104,13 @@ message AttachVmNicRequest {
   // Optional previous guest MAC whose DHCP reservation must be released when
   // a same-port NIC replace changes the MAC. Empty for ordinary attaches.
   string replace_mac_address = 3;
+  // Additive (#1252a): whether a newly created tap must carry
+  // IFF_MULTI_QUEUE. Pinned Cloud Hypervisor v53 requires IFF_MULTI_QUEUE
+  // iff net queue_pairs = num_queues / 2 > 1 (net num_queues >= 4), and a
+  // plain tap when queue_pairs <= 1 (default net num_queues == 2). Existing
+  // taps are reused as-is and cannot be upgraded/downgraded in place.
+  // Absent/false preserves legacy plain-tap creation for older producers.
+  bool multi_queue = 4;
 }
 
 message AttachVmNicResponse {

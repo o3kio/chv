@@ -418,10 +418,27 @@ fn validate_attachment_projection(
         .iter()
         .map(|item| (item.attachment_id.as_str(), item.network_ref.as_str()))
         .collect::<BTreeSet<_>>();
+    // #1252a: current projections store the encoded
+    // `<attachment_id>::<network_ref>` nwd port id on the observed axis,
+    // while pre-#1252a caches store the legacy bare attachment id. Accept
+    // either shape when it unambiguously names the projected attachment.
     let actual_nics = observed
         .nics
         .iter()
-        .map(|item| (item.nic_id.as_str(), item.network_id.as_str()))
+        .map(|item| {
+            let encoded = item
+                .nic_id
+                .split_once("::")
+                .and_then(|(attachment_id, network)| {
+                    (!attachment_id.is_empty()
+                        && !network.is_empty()
+                        && !attachment_id.contains(':')
+                        && !network.contains(':')
+                        && network == item.network_id)
+                        .then_some((attachment_id, item.network_id.as_str()))
+                });
+            encoded.unwrap_or((item.nic_id.as_str(), item.network_id.as_str()))
+        })
         .collect::<BTreeSet<_>>();
     if expected_nics != actual_nics {
         return Err(malformed(&format!(

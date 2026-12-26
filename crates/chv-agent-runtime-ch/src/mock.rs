@@ -16,6 +16,7 @@ use crate::adapter::{
     LiveVmNetworkAttachMutation, LiveVmNetworkAttachMutationError, StoppedVmNetworkMutation,
     StoppedVmNetworkMutationError, VmConfig, VmCounters, VmInfo,
 };
+use crate::process::LIVE_NETWORK_ATTACH_LIFECYCLE_VM;
 use crate::restore_marker::{self, RestoreMarker, RestorePhase};
 
 /// Options passed to one `open_volume` call: the volume id, the backend
@@ -117,6 +118,9 @@ pub enum MockStandbyHintState {
 /// One recorded `(nic_id, vm_id, network_id, mac, ip, replace_mac)` attach call.
 pub type NicAttachRequestRecord = (String, String, String, String, String, String);
 
+/// One recorded `(nic_id, vm_id, network_id, mac, operation_id)` detach call.
+pub type NicDetachRequestRecord = (String, String, String, String, Option<String>);
+
 #[derive(Debug)]
 pub struct MockHostResourceController {
     /// Canonical log of controller invocations in call order.
@@ -207,9 +211,31 @@ pub struct MockHostResourceController {
     /// `(nic_id, vm_id, network_id, mac, ip, replace_mac)`. Lets tests prove
     /// rollback/replace never forwards empty addressing.
     pub nic_attach_requests: Arc<Mutex<Vec<NicAttachRequestRecord>>>,
+    /// Full address/identity arguments passed to each NIC detach call:
+    /// `(nic_id, vm_id, network_id, mac, operation_id)`. Lets tests prove the
+    /// drain releases the same nwd port and DHCP reservation as create/attach.
+    pub nic_detach_requests: Arc<Mutex<Vec<NicDetachRequestRecord>>>,
+    /// `multi_queue` tap-creation instruction passed to each NIC attach/replace
+    /// call, in the same call order as `nic_attach_requests`.
+    pub nic_attach_multi_queue: Arc<Mutex<Vec<bool>>>,
     /// NIC ids whose tap already exists before attach (replace/replay reuse).
     /// Attaches for these ids report `tap_created = false`.
     pub existing_tap_nic_ids: Arc<Mutex<HashSet<String>>>,
+    /// `step:ordinal` attach failures that leave a created TAP behind,
+    /// modelling nwd's TAP creation succeeding before compensation itself
+    /// fails (e.g. `ip tuntap del` or eBPF/policy rollback failure).
+    pub fail_attach_leaves_tap_steps: Arc<Mutex<HashSet<String>>>,
+    /// `step:ordinal` detach failures that happen AFTER the TAP deletion,
+    /// modelling nwd deleting the TAP and then failing the RPC (e.g. DHCP
+    /// reservation cleanup error or an OutcomeUnknown/timeout after delete).
+    pub fail_detach_after_delete_steps: Arc<Mutex<HashSet<String>>>,
+    /// Optional `step:ordinal` pause points for cancellation tests.
+    pub pause_steps: Arc<Mutex<HashSet<String>>>,
+    pub pause_step_reached: Arc<tokio::sync::Notify>,
+    pub pause_step_release: Arc<tokio::sync::Notify>,
+    /// `tap_created` reported by each successful NIC attach/replace call, in
+    /// the same order as `nic_attach_multi_queue`.
+    pub nic_attach_tap_created: Arc<Mutex<Vec<bool>>>,
 }
 
 impl Default for MockHostResourceController {
@@ -242,7 +268,15 @@ impl Default for MockHostResourceController {
             next_standby_promote_error: Arc::new(Mutex::new(None)),
             standby_promote_acquires: Arc::new(Mutex::new(0)),
             nic_attach_requests: Arc::new(Mutex::new(Vec::new())),
+            nic_detach_requests: Arc::new(Mutex::new(Vec::new())),
+            nic_attach_multi_queue: Arc::new(Mutex::new(Vec::new())),
             existing_tap_nic_ids: Arc::new(Mutex::new(HashSet::new())),
+            fail_attach_leaves_tap_steps: Arc::new(Mutex::new(HashSet::new())),
+            fail_detach_after_delete_steps: Arc::new(Mutex::new(HashSet::new())),
+            pause_steps: Arc::new(Mutex::new(HashSet::new())),
+            pause_step_reached: Arc::new(tokio::sync::Notify::new()),
+            pause_step_release: Arc::new(tokio::sync::Notify::new()),
+            nic_attach_tap_created: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -271,6 +305,32 @@ impl MockHostResourceController {
     /// another injected failure (e.g. `attach:1` plus cleanup `close:1`).
     pub fn fail_step_once(&self, fail_on: &str) {
         self.fail_steps.lock().unwrap().insert(fail_on.to_string());
+    }
+
+    /// Inject a one-shot NIC attach failure that leaves a created TAP behind
+    /// for `nic_id` (models nwd compensation failing after TAP creation).
+    pub fn fail_attach_step_once_leaving_tap(&self, fail_on: &str) {
+        self.fail_attach_leaves_tap_steps
+            .lock()
+            .unwrap()
+            .insert(fail_on.to_string());
+    }
+
+    /// Inject a one-shot NIC detach failure that occurs AFTER the TAP has
+    /// been deleted (models nwd DHCP/metadata cleanup failure or a lost reply
+    /// after TAP removal).
+    pub fn fail_detach_step_once_after_delete(&self, fail_on: &str) {
+        self.fail_detach_after_delete_steps
+            .lock()
+            .unwrap()
+            .insert(fail_on.to_string());
+    }
+
+    /// Pause once at the named successful-step key (e.g. `detach_nic:2`) so a
+    /// test can cancel the caller mid-side-effect. Call `pause_step_release`
+    /// notify to resume.
+    pub fn pause_step_once(&self, step: &str) {
+        self.pause_steps.lock().unwrap().insert(step.to_string());
     }
 
     /// Make the next `open_volume_with_attachment` return this handle instead
@@ -366,29 +426,47 @@ impl MockHostResourceController {
         }
     }
 
-    /// Count successes already recorded for `name` and check the fail hook.
-    fn begin_step(&self, name: &str) -> Result<(), ChvError> {
+    fn next_step_key(&self, name: &str) -> String {
         let prefix = format!("{name}:");
         let ordinal = {
             let calls = self.calls.lock().unwrap();
             calls.iter().filter(|c| c.starts_with(&prefix)).count() + 1
         };
-        let key = format!("{name}:{ordinal}");
+        format!("{name}:{ordinal}")
+    }
+
+    fn injected_step_failure(key: &str) -> ChvError {
+        ChvError::Internal {
+            reason: format!("mock injected failure at {key}"),
+        }
+    }
+
+    fn take_step_failure(&self, key: &str) -> bool {
         {
             let mut fail = self.fail_next.lock().unwrap();
-            if fail.as_deref() == Some(&key) {
+            if fail.as_deref() == Some(key) {
                 *fail = None;
-                return Err(ChvError::Internal {
-                    reason: format!("mock injected failure at {key}"),
-                });
+                return true;
             }
         }
-        if self.fail_steps.lock().unwrap().remove(&key) {
-            return Err(ChvError::Internal {
-                reason: format!("mock injected failure at {key}"),
-            });
+        self.fail_steps.lock().unwrap().remove(key)
+    }
+
+    /// Count successes already recorded for `name` and check the fail hook.
+    fn begin_step(&self, name: &str) -> Result<(), ChvError> {
+        let key = self.next_step_key(name);
+        if self.take_step_failure(&key) {
+            return Err(Self::injected_step_failure(&key));
         }
         Ok(())
+    }
+
+    async fn pause_if_step(&self, key: &str) {
+        let should_pause = self.pause_steps.lock().unwrap().remove(key);
+        if should_pause {
+            self.pause_step_reached.notify_one();
+            self.pause_step_release.notified().await;
+        }
     }
 
     /// Record one successful step.
@@ -994,9 +1072,26 @@ impl HostResourceController for MockHostResourceController {
         network_id: &str,
         mac_address: &str,
         ip_address: &str,
+        multi_queue: bool,
         _operation_id: Option<&str>,
     ) -> Result<VmNicAttachResult, ChvError> {
-        self.begin_step("attach_nic")?;
+        let key = self.next_step_key("attach_nic");
+        if self
+            .fail_attach_leaves_tap_steps
+            .lock()
+            .unwrap()
+            .remove(&key)
+        {
+            self.existing_tap_nic_ids
+                .lock()
+                .unwrap()
+                .insert(nic_id.to_string());
+            return Err(Self::injected_step_failure(&key));
+        }
+        if self.take_step_failure(&key) {
+            return Err(Self::injected_step_failure(&key));
+        }
+        self.pause_if_step(&key).await;
         self.record("attach_nic", nic_id);
         self.nic_attach_requests.lock().unwrap().push((
             nic_id.to_string(),
@@ -1006,7 +1101,16 @@ impl HostResourceController for MockHostResourceController {
             ip_address.to_string(),
             String::new(),
         ));
-        Ok(self.attach_result(nic_id))
+        self.nic_attach_multi_queue
+            .lock()
+            .unwrap()
+            .push(multi_queue);
+        let result = self.attach_result(nic_id);
+        self.nic_attach_tap_created
+            .lock()
+            .unwrap()
+            .push(result.tap_created);
+        Ok(result)
     }
 
     async fn attach_vm_nic_replacing(
@@ -1017,9 +1121,26 @@ impl HostResourceController for MockHostResourceController {
         mac_address: &str,
         ip_address: &str,
         replace_mac_address: &str,
+        multi_queue: bool,
         _operation_id: Option<&str>,
     ) -> Result<VmNicAttachResult, ChvError> {
-        self.begin_step("attach_nic")?;
+        let key = self.next_step_key("attach_nic");
+        if self
+            .fail_attach_leaves_tap_steps
+            .lock()
+            .unwrap()
+            .remove(&key)
+        {
+            self.existing_tap_nic_ids
+                .lock()
+                .unwrap()
+                .insert(nic_id.to_string());
+            return Err(Self::injected_step_failure(&key));
+        }
+        if self.take_step_failure(&key) {
+            return Err(Self::injected_step_failure(&key));
+        }
+        self.pause_if_step(&key).await;
         self.record("attach_nic", nic_id);
         if !replace_mac_address.trim().is_empty() {
             self.record(
@@ -1035,19 +1156,51 @@ impl HostResourceController for MockHostResourceController {
             ip_address.to_string(),
             replace_mac_address.to_string(),
         ));
-        Ok(self.attach_result(nic_id))
+        self.nic_attach_multi_queue
+            .lock()
+            .unwrap()
+            .push(multi_queue);
+        let result = self.attach_result(nic_id);
+        self.nic_attach_tap_created
+            .lock()
+            .unwrap()
+            .push(result.tap_created);
+        Ok(result)
     }
 
     async fn detach_vm_nic(
         &self,
         nic_id: &str,
-        _vm_id: &str,
-        _network_id: &str,
-        _mac_address: &str,
-        _operation_id: Option<&str>,
+        vm_id: &str,
+        network_id: &str,
+        mac_address: &str,
+        operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
-        self.begin_step("detach_nic")?;
+        let key = self.next_step_key("detach_nic");
+        if self
+            .fail_detach_after_delete_steps
+            .lock()
+            .unwrap()
+            .remove(&key)
+        {
+            self.existing_tap_nic_ids.lock().unwrap().remove(nic_id);
+            return Err(Self::injected_step_failure(&key));
+        }
+        if self.take_step_failure(&key) {
+            return Err(Self::injected_step_failure(&key));
+        }
+        self.pause_if_step(&key).await;
         self.record("detach_nic", nic_id);
+        self.nic_detach_requests.lock().unwrap().push((
+            nic_id.to_string(),
+            vm_id.to_string(),
+            network_id.to_string(),
+            mac_address.to_string(),
+            operation_id.map(str::to_string),
+        ));
+        // Deleting the TAP means a subsequent attach for the same port id must
+        // report tap_created=true instead of reusing the pre-existing TAP.
+        self.existing_tap_nic_ids.lock().unwrap().remove(nic_id);
         Ok(())
     }
 
@@ -1615,6 +1768,17 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
                 reason: "forced create failure (fail_create knob)".to_string(),
             });
         }
+        let runtime_dir = self.restore_runtime_dir.lock().unwrap().clone();
+        if let Some(runtime_dir) = runtime_dir {
+            let vm_dir = chv_hypervisor_api::resources::vm_runtime_dir(&runtime_dir, &config.vm_id);
+            tokio::fs::create_dir_all(&vm_dir)
+                .await
+                .map_err(|error| ChvError::Io {
+                    path: vm_dir.to_string_lossy().to_string(),
+                    source: error,
+                })?;
+            crate::process::persist_create_vm_artifacts(config, &vm_dir, None)?;
+        }
         self.vms
             .lock()
             .unwrap()
@@ -1702,6 +1866,21 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             });
         }
         self.vm_states.lock().unwrap().remove(vm_id);
+        if let Some(runtime_dir) = self.restore_runtime_dir.lock().unwrap().clone() {
+            let vm_dir = chv_hypervisor_api::resources::vm_runtime_dir(&runtime_dir, vm_id);
+            crate::process::remove_confined_regular_file_best_effort(
+                &vm_dir,
+                crate::process::VM_CONFIG_FILE_NAME,
+                vm_id,
+                "mock deleted vm config",
+            );
+            crate::process::remove_confined_regular_file_best_effort(
+                &vm_dir,
+                crate::process::VM_NETWORK_METADATA_FILE_NAME,
+                vm_id,
+                "mock deleted vm network attachment metadata",
+            );
+        }
         self.migration_receive_aborted.fire();
         Ok(())
     }
@@ -1806,8 +1985,8 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             Ok(state) => state,
             Err(ChvError::NotFound { .. }) => {
                 // Absent VMM is the authoritative stopped state.
-                mutation
-                    .apply()
+                LIVE_NETWORK_ATTACH_LIFECYCLE_VM
+                    .scope(vm_id.to_string(), mutation.apply())
                     .await
                     .map_err(StoppedVmNetworkMutationError::Failed)?;
                 return Ok(());
@@ -1842,8 +2021,8 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
                     }
                     return Err(StoppedVmNetworkMutationError::Failed(error));
                 }
-                mutation
-                    .apply()
+                LIVE_NETWORK_ATTACH_LIFECYCLE_VM
+                    .scope(vm_id.to_string(), mutation.apply())
                     .await
                     .map_err(StoppedVmNetworkMutationError::Failed)?;
                 Ok(())
@@ -1873,8 +2052,11 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             }
             Err(error) => return Err(LiveVmNetworkAttachMutationError::Failed(error)),
         }
-        mutation
-            .apply()
+        // Mirror the process adapter: the lifecycle lock is already held on
+        // this task, so mark task-local ownership for helpers such as
+        // `observe_added_net` that must not self-deadlock.
+        LIVE_NETWORK_ATTACH_LIFECYCLE_VM
+            .scope(vm_id.to_string(), mutation.apply())
             .await
             .map_err(LiveVmNetworkAttachMutationError::Failed)
     }
@@ -1996,6 +2178,11 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         params: &AddDiskParams,
         _operation_id: Option<&str>,
     ) -> Result<chv_hypervisor_api::AddedDiskObservation, ChvError> {
+        let _lifecycle = if crate::process::task_holds_vm_lifecycle_lock(vm_id) {
+            None
+        } else {
+            Some(self.vm_op_lock(vm_id).lock_owned().await)
+        };
         if let Some(error) = self.next_observe_added_disk_error.lock().unwrap().take() {
             return Err(error);
         }
@@ -2088,6 +2275,11 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         params: &AddNetParams,
         _operation_id: Option<&str>,
     ) -> Result<chv_hypervisor_api::AddedNetObservation, ChvError> {
+        let _lifecycle = if crate::process::task_holds_vm_lifecycle_lock(vm_id) {
+            None
+        } else {
+            Some(self.vm_op_lock(vm_id).lock_owned().await)
+        };
         if let Some(error) = self.next_observe_added_net_error.lock().unwrap().take() {
             return Err(error);
         }

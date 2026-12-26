@@ -875,6 +875,7 @@ async fn g4_real_vm_collectors_checks_and_plugin_constraints() {
             direct: false,
         }],
         nics: vec![chv_hypervisor_api::VmNicConfig {
+            id: Some(format!("{VM_ID}-nic0::g4-evidence")),
             network_id: "g4-evidence".to_string(),
             mac_address: GUEST_MAC.to_string(),
             ip_address: GUEST_IP.to_string(),

@@ -774,7 +774,10 @@ pub trait HostResourceController: Send + Sync + 'static {
 
     /// Attach a NIC to a VM, returning the namespace/tap handles and whether
     /// this call created the tap (false when an existing same-port tap was
-    /// reused).
+    /// reused). `multi_queue` requests a tap created with IFF_MULTI_QUEUE;
+    /// pinned CH v53 requires it iff net queue_pairs > 1 (net num_queues >= 4)
+    /// and a plain tap otherwise. Existing taps are reused as-is.
+    #[allow(clippy::too_many_arguments)]
     async fn attach_vm_nic(
         &self,
         nic_id: &str,
@@ -782,6 +785,7 @@ pub trait HostResourceController: Send + Sync + 'static {
         network_id: &str,
         mac_address: &str,
         ip_address: &str,
+        multi_queue: bool,
         operation_id: Option<&str>,
     ) -> Result<VmNicAttachResult, ChvError>;
 
@@ -799,6 +803,7 @@ pub trait HostResourceController: Send + Sync + 'static {
         mac_address: &str,
         ip_address: &str,
         replace_mac_address: &str,
+        multi_queue: bool,
         operation_id: Option<&str>,
     ) -> Result<VmNicAttachResult, ChvError> {
         if replace_mac_address.trim().is_empty() {
@@ -809,6 +814,7 @@ pub trait HostResourceController: Send + Sync + 'static {
                     network_id,
                     mac_address,
                     ip_address,
+                    multi_queue,
                     operation_id,
                 )
                 .await;
@@ -978,12 +984,15 @@ impl ObservedVmAttachments {
 /// remove or mutate the observed state (the delete's own projection owns
 /// that), so a FAILED delete can retry the fallback drain idempotently.
 ///
-/// Implementations fail OPEN with empty attachments when the underlying
-/// state cannot be read: an absent answer only leaves the pre-existing
-/// logged residual (no drain), never a wrong drain.
+/// Implementations may return an empty attachment set when the underlying
+/// state simply has no record for the VM: an absent answer only leaves the
+/// pre-existing logged residual (no drain), never a wrong drain. They MUST
+/// fail CLOSED with an error when durable identity evidence is ambiguous or
+/// unreadable (for example conflicting persisted port ids): a wrong drain
+/// must never be issued from a guessed nwd id.
 #[async_trait]
 pub trait ObservedAttachmentSource: Send + Sync + 'static {
-    async fn observed_attachments(&self, vm_id: &str) -> ObservedVmAttachments;
+    async fn observed_attachments(&self, vm_id: &str) -> Result<ObservedVmAttachments, ChvError>;
 }
 
 /// Fail-open [`ObservedAttachmentSource`]: no attachments are ever
@@ -994,8 +1003,8 @@ pub struct NoObservedAttachments;
 
 #[async_trait]
 impl ObservedAttachmentSource for NoObservedAttachments {
-    async fn observed_attachments(&self, _vm_id: &str) -> ObservedVmAttachments {
-        ObservedVmAttachments::default()
+    async fn observed_attachments(&self, _vm_id: &str) -> Result<ObservedVmAttachments, ChvError> {
+        Ok(ObservedVmAttachments::default())
     }
 }
 

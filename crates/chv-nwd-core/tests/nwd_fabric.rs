@@ -263,6 +263,7 @@ impl NetworkExecutor for FabricExecutor {
         _mac_address: &str,
         _ip_address: &str,
         _replace_mac_address: &str,
+        _multi_queue: bool,
     ) -> Result<chv_nwd_core::executor::AttachVmNicOutcome, ChvError> {
         let mtu = tenant_mtu
             .map(|m| m.to_string())
@@ -601,6 +602,7 @@ async fn ensure_with_fabric_applies_and_persists_state() {
                 ip_address: "10.0.50.10".to_string(),
             }),
             replace_mac_address: String::new(),
+            multi_queue: false,
         })
         .await
         .unwrap()

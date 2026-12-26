@@ -54,9 +54,9 @@ use cellhv_core_types::{
 };
 use chv_errors::ChvError;
 use chv_hypervisor_api::resources::{
-    ensure_vm_runtime_dir, nic_id, vm_api_socket, vm_runtime_dir, HostResourceController,
-    NetworkUsageLookup, NoObservedAttachments, ObservedAttachmentSource, VmNicAttachmentRef,
-    DEFAULT_NIC_CIDR,
+    ensure_vm_runtime_dir, vm_api_socket, vm_runtime_dir, HostResourceController,
+    NetworkUsageLookup, NoObservedAttachments, ObservedAttachmentSource, ObservedVmAttachments,
+    VmNicAttachmentRef, DEFAULT_NIC_CIDR,
 };
 use chv_hypervisor_api::{bridge_name_for_network, AddDiskParams, AlwaysInUse};
 use std::collections::HashMap;
@@ -542,6 +542,23 @@ impl StoppedVmNetworkMutation for RuntimeStoppedNetworkMutation<'_> {
                 })
             }
         }
+    }
+}
+
+/// Lock-owned stopped-VM disk staging for the next respawn. The adapter's
+/// stopped-mutation seam holds the per-VM lifecycle lock across the stopped
+/// proof and this callback, so the persisted-config read, derived queue
+/// validation, atomic write, and readback are serialized with every other
+/// lifecycle operation for the VM.
+struct RuntimeStoppedDiskMutation<'a> {
+    vm_dir: &'a Path,
+    params: &'a AddDiskParams,
+}
+
+#[async_trait::async_trait]
+impl StoppedVmNetworkMutation for RuntimeStoppedDiskMutation<'_> {
+    async fn apply(&self) -> Result<(), ChvError> {
+        crate::process::persist_disk_for_next_boot(self.vm_dir, self.params)
     }
 }
 
@@ -1250,6 +1267,15 @@ impl CloudHypervisorCoreRuntime {
         // malformed journal then returned `InvalidRequest`, which the control
         // plane treats as releasable, stranding a real VMM/attachment. Now a
         // bad subject is refused while nothing exists.
+        let net_multi_queue = crate::process::multi_queue_required_for_boot_vcpus(
+            definition.compute.vcpus,
+        )
+        .map_err(|reason| {
+            Self::map_err(ChvError::InvalidArgument {
+                field: "compute.vcpus".to_string(),
+                reason,
+            })
+        })?;
         let journal_vm_id = operation
             .operation
             .require_vm_id()
@@ -1314,7 +1340,14 @@ impl CloudHypervisorCoreRuntime {
         }
         for network in &definition.networks {
             if let Err(e) = self
-                .ensure_and_attach_nic(network, vm_id, op_id, &mut nics, &mut attached_nic_ids)
+                .ensure_and_attach_nic(
+                    network,
+                    vm_id,
+                    op_id,
+                    net_multi_queue,
+                    &mut nics,
+                    &mut attached_nic_ids,
+                )
                 .await
             {
                 self.teardown_partial_create(
@@ -2057,27 +2090,50 @@ impl CloudHypervisorCoreRuntime {
                 }
             }
             Err(ChvError::NotFound { .. }) => {
-                if let Err(error) = crate::process::persist_disk_for_next_boot(&vm_dir, &params) {
-                    // Persistence can fail after the atomic rename (a failed
-                    // directory fsync), so the next-boot payload may already
-                    // contain the disk. The session must not be unwound on an
-                    // outcome that is not provably pre-write; report the
-                    // failure and preserve the lease.
-                    error!(
+                let mutation = RuntimeStoppedDiskMutation {
+                    vm_dir: &vm_dir,
+                    params: &params,
+                };
+                match self
+                    .adapter
+                    .apply_stopped_vm_network_mutation(vm_id, Some(op_id), &mutation)
+                    .await
+                {
+                    Ok(()) => info!(
                         vm_id,
                         volume_id = %attachment.storage_ref,
                         operation_id = op_id,
-                        error = %error,
-                        "next-boot disk persistence failed with an indeterminate write outcome; preserving the stord session"
-                    );
-                    return Err(Self::map_err(error));
+                        "attached volume staged in vm-config.json for the next VMM respawn; no VMM is running"
+                    ),
+                    Err(StoppedVmNetworkMutationError::Failed(error)) => {
+                        // Persistence can fail after the atomic rename (a failed
+                        // directory fsync), so the next-boot payload may already
+                        // contain the disk. The session must not be unwound on an
+                        // outcome that is not provably pre-write; report the
+                        // failure and preserve the lease.
+                        error!(
+                            vm_id,
+                            volume_id = %attachment.storage_ref,
+                            operation_id = op_id,
+                            error = %error,
+                            "next-boot disk persistence failed with an indeterminate write outcome; preserving the stord session"
+                        );
+                        return Err(Self::map_err(error));
+                    }
+                    Err(StoppedVmNetworkMutationError::RequiresStoppedVm { reason }) => {
+                        error!(
+                            vm_id,
+                            volume_id = %attachment.storage_ref,
+                            operation_id = op_id,
+                            reason = %reason,
+                            "stopped-VM disk staging refused: VM state changed and is no longer proven stopped"
+                        );
+                        return Err(Self::map_err(ChvError::Precondition {
+                            code: "VM_NOT_STOPPED".to_string(),
+                            reason,
+                        }));
+                    }
                 }
-                info!(
-                    vm_id,
-                    volume_id = %attachment.storage_ref,
-                    operation_id = op_id,
-                    "attached volume staged in vm-config.json for the next VMM respawn; no VMM is running"
-                );
             }
             Err(error) => {
                 // Liveness could not be established (and it was not an
@@ -2352,17 +2408,23 @@ impl CloudHypervisorCoreRuntime {
     }
 
     /// Ensure topology + attach one NIC and record its config + nic_id.
+    #[allow(clippy::too_many_arguments)]
     async fn ensure_and_attach_nic(
         &self,
         network: &cellhv_core_types::NetworkAttachmentRef,
         vm_id: &str,
         op_id: &str,
+        multi_queue: bool,
         nics: &mut Vec<VmNicConfig>,
         attached: &mut Vec<VmNicAttachmentRef>,
     ) -> Result<(), ChvError> {
-        let nid = nic_id(vm_id, network.network_ref.as_str());
+        // #1252a: create uses the same encoded `<attachment_id>::<network_ref>`
+        // port identity as stopped-VM attach/replace so the nwd attach id,
+        // persisted `net[].id`, and durable sidecar metadata agree.
+        let nid =
+            crate::process::network_port_id(&network.attachment_id, network.network_ref.as_str());
         let attached_nic = self
-            .attach_nic_with_id(network, vm_id, &nid, op_id, "", false)
+            .attach_nic_with_id(network, vm_id, &nid, op_id, "", multi_queue, false)
             .await
             .map_err(|failure| failure.error)?;
         nics.push(attached_nic.config);
@@ -2371,10 +2433,11 @@ impl CloudHypervisorCoreRuntime {
     }
 
     /// Ensure topology/firewall and attach one NIC under an explicit nwd NIC
-    /// id. Create timestamps keep their historical `{vm_id}-{network_id}` id;
-    /// Core attach/replace use an attachment-scoped id so multiple NICs may
-    /// share a network and replace can create the new port before removing the
-    /// old one.
+    /// id (`<attachment_id>::<network_ref>`). Create, stopped attach/replace,
+    /// and migration all share this attachment-scoped identity so multiple
+    /// NICs may share a network and replace can create the new port before
+    /// removing the old one.
+    #[allow(clippy::too_many_arguments)]
     async fn attach_nic_with_id(
         &self,
         network: &cellhv_core_types::NetworkAttachmentRef,
@@ -2382,6 +2445,7 @@ impl CloudHypervisorCoreRuntime {
         nid: &str,
         op_id: &str,
         replace_mac_address: &str,
+        multi_queue: bool,
         require_addressing: bool,
     ) -> Result<AttachedNetworkNic, AttachNicFailure> {
         let network_id = network.network_ref.as_str();
@@ -2504,6 +2568,7 @@ impl CloudHypervisorCoreRuntime {
                 &mac_address,
                 &ip_address,
                 replace_mac_address,
+                multi_queue,
                 Some(op_id),
             )
             .await
@@ -2513,6 +2578,7 @@ impl CloudHypervisorCoreRuntime {
             })?;
         Ok(AttachedNetworkNic {
             config: VmNicConfig {
+                id: Some(nid.to_string()),
                 network_id: network_id.to_string(),
                 mac_address: mac_address.clone(),
                 ip_address,
@@ -2537,6 +2603,50 @@ impl CloudHypervisorCoreRuntime {
                     "side-effects mutex is poisoned; refusing network attachment mutation fail-closed"
                 );
                 Err(RuntimeFailure::Internal)
+            }
+        }
+    }
+
+    /// Resolve the authoritative nwd port id for the migration-authority
+    /// metadata fallback. #1252a create/attach persist encoded
+    /// `<attachment_id>::<network_ref>` ids, while pre-#1252a artifacts use
+    /// the legacy bare/id-less convention. The durable payload/sidecar is the
+    /// only evidence of which identity version an attachment used: use the
+    /// resolved identity when it is unambiguous, and fail closed when no
+    /// durable evidence exists or the persisted identities conflict.
+    fn authority_attachment_port_id(
+        vm_id: &str,
+        vm_dir: &Path,
+        attachment_id: &str,
+        network_id: &str,
+        mac_address: &str,
+    ) -> Result<String, RuntimeFailure> {
+        match crate::process::resolve_persisted_network_port_identity(
+            vm_id,
+            vm_dir,
+            attachment_id,
+            network_id,
+            mac_address,
+        ) {
+            Ok(Some(identity)) => Ok(identity.port_id().to_string()),
+            Ok(None) => {
+                warn!(
+                    vm_id,
+                    attachment_id,
+                    network_id,
+                    "refusing network metadata authority fallback: durable artifacts do not establish the attachment port identity version"
+                );
+                Err(RuntimeFailure::Conflict)
+            }
+            Err(error) => {
+                warn!(
+                    vm_id,
+                    attachment_id,
+                    network_id,
+                    error = %error,
+                    "refusing network metadata authority fallback: persisted port identity is ambiguous or conflicts"
+                );
+                Err(Self::map_err(error))
             }
         }
     }
@@ -2608,7 +2718,11 @@ impl CloudHypervisorCoreRuntime {
         } else {
             return Err(RuntimeFailure::Internal);
         }
-        let observed = self.observed_attachments.observed_attachments(vm_id).await;
+        let observed = self
+            .observed_attachments
+            .observed_attachments(vm_id)
+            .await
+            .map_err(Self::map_err)?;
         if let Some(nic) = observed
             .nics
             .iter()
@@ -2654,10 +2768,18 @@ impl CloudHypervisorCoreRuntime {
             return Ok(None);
         };
         let addressing = attachment.addressing.as_ref();
+        let mac_address = attachment.mac_address.clone().unwrap_or_default();
+        let port_id = Self::authority_attachment_port_id(
+            vm_id,
+            vm_dir,
+            attachment_id,
+            attachment.network_ref.as_str(),
+            &mac_address,
+        )?;
         Ok(Some(ResolvedNetworkAttachmentMetadata {
-            port_id: nic_id(vm_id, attachment.network_ref.as_str()),
+            port_id,
             network_id: attachment.network_ref.clone(),
-            mac_address: attachment.mac_address.clone().unwrap_or_default(),
+            mac_address,
             ip_address: addressing
                 .map(|addressing| addressing.ip_address.clone())
                 .unwrap_or_default(),
@@ -2888,6 +3010,10 @@ impl CloudHypervisorCoreRuntime {
         &self,
         vm_id: &str,
         port: &ResolvedNetworkPort,
+        // Derived and validated during preflight before ANY nwd/topology side
+        // effect, so rollback never re-parses (possibly partially updated)
+        // persisted config to choose the restored TAP's queue flag.
+        multi_queue: bool,
         op_id: &str,
         replace_mac_address: &str,
     ) -> Result<(), ChvError> {
@@ -2900,6 +3026,7 @@ impl CloudHypervisorCoreRuntime {
             network_id = %port.network_id,
             cidr = %port.cidr,
             gateway = %port.gateway,
+            multi_queue,
             operation_id = op_id,
             "re-attaching previous network port during rollback"
         );
@@ -2911,6 +3038,7 @@ impl CloudHypervisorCoreRuntime {
                 &port.mac_address,
                 &port.ip_address,
                 replace_mac_address,
+                multi_queue,
                 Some(op_id),
             )
             .await
@@ -3013,10 +3141,12 @@ impl CloudHypervisorCoreRuntime {
         self.ensure_side_effects_unpoisoned().await?;
         let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
         Self::reject_ambiguous_persisted_network_port_ids(vm_id, &vm_dir, op_id)?;
+        let multi_queue =
+            crate::process::read_persisted_new_nic_multi_queue(&vm_dir).map_err(Self::map_err)?;
         let port_id =
             crate::process::network_port_id(&attachment.attachment_id, &attachment.network_ref);
         let attached = self
-            .attach_nic_with_id(attachment, vm_id, &port_id, op_id, "", true)
+            .attach_nic_with_id(attachment, vm_id, &port_id, op_id, "", multi_queue, true)
             .await
             .map_err(|failure| Self::map_err(failure.error))?;
         let AttachedNetworkNic {
@@ -3134,6 +3264,27 @@ impl CloudHypervisorCoreRuntime {
             );
             return Err(RuntimeFailure::Conflict);
         }
+        // Derive the restored port's queue requirement during preflight too:
+        // malformed persisted net queue fields must fail closed before the
+        // nwd detach/topology side effect rather than making rollback fail
+        // after deleting the old TAP.
+        let existing_multi_queue = match crate::process::persisted_network_port_multi_queue(
+            &vm_dir,
+            &existing.port_id,
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                warn!(
+                    vm_id,
+                    attachment_id,
+                    port_id = %existing.port_id,
+                    operation_id = op_id,
+                    reason = %error,
+                    "refusing side-effectful network detach: persisted net queue layout is malformed"
+                );
+                return Err(Self::map_err(error));
+            }
+        };
         self.resources
             .detach_vm_nic(
                 &existing.port_id,
@@ -3169,7 +3320,7 @@ impl CloudHypervisorCoreRuntime {
             );
             let mut rollback_failures = Vec::new();
             if let Err(rollback_error) = self
-                .reattach_existing_network_port(vm_id, &existing, op_id, "")
+                .reattach_existing_network_port(vm_id, &existing, existing_multi_queue, op_id, "")
                 .await
             {
                 rollback_failures.push(format!(
@@ -3205,6 +3356,8 @@ impl CloudHypervisorCoreRuntime {
     ) -> Result<(), RuntimeFailure> {
         self.ensure_side_effects_unpoisoned().await?;
         let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
+        let new_multi_queue =
+            crate::process::read_persisted_new_nic_multi_queue(&vm_dir).map_err(Self::map_err)?;
         let Some(existing) = self
             .resolve_existing_network_port(vm_id, attachment_id, &vm_dir, op_id)
             .await?
@@ -3250,9 +3403,77 @@ impl CloudHypervisorCoreRuntime {
             );
             return Err(RuntimeFailure::Conflict);
         }
+        // Derive the restored port's queue requirement during preflight too:
+        // malformed persisted net queue fields must fail closed before any
+        // replace side effect instead of making rollback fail later.
+        let existing_multi_queue = match crate::process::persisted_network_port_multi_queue(
+            &vm_dir,
+            &existing.port_id,
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                warn!(
+                    vm_id,
+                    attachment_id,
+                    port_id = %existing.port_id,
+                    operation_id = op_id,
+                    reason = %error,
+                    "refusing side-effectful network replace: persisted net queue layout is malformed"
+                );
+                return Err(Self::map_err(error));
+            }
+        };
         let new_port_id =
             crate::process::network_port_id(&attachment.attachment_id, &attachment.network_ref);
         let old_port_removed = existing.port_id != new_port_id;
+        let same_port_queue_change = !old_port_removed && new_multi_queue != existing_multi_queue;
+        if same_port_queue_change {
+            // nwd reuses an existing same-port TAP as-is, so a same-port
+            // replace that changes the required queue layout must delete the
+            // old TAP first. Otherwise the TAP would keep the wrong
+            // IFF_MULTI_QUEUE flag while the new config persists a different
+            // num_queues, making the next cold boot fail. Pre-detaching makes
+            // nwd create a fresh TAP with the requested flag.
+            if let Err(error) = self
+                .resources
+                .detach_vm_nic(
+                    &existing.port_id,
+                    vm_id,
+                    &existing.network_id,
+                    &existing.mac_address,
+                    Some(op_id),
+                )
+                .await
+            {
+                let mut rollback_failures = Vec::new();
+                // The detach may have failed before mutating anything or may
+                // have left the TAP in an uncertain state; re-attaching the
+                // previous port with its cached queue layout is idempotent
+                // and re-asserts the durable old DHCP reservation.
+                if let Err(rollback_error) = self
+                    .reattach_existing_network_port(
+                        vm_id,
+                        &existing,
+                        existing_multi_queue,
+                        op_id,
+                        "",
+                    )
+                    .await
+                {
+                    rollback_failures.push(format!(
+                        "reattach previous port {}: {rollback_error}",
+                        existing.port_id
+                    ));
+                }
+                return Err(Self::network_mutation_failure(
+                    vm_id,
+                    op_id,
+                    "replace-pre-detach",
+                    error,
+                    rollback_failures,
+                ));
+            }
+        }
         // Same-port replace passes the previous MAC so nwd releases its DHCP
         // reservation when the MAC changes (same-MAC new-IP updates in place).
         let replace_mac_address = if old_port_removed {
@@ -3267,6 +3488,7 @@ impl CloudHypervisorCoreRuntime {
                 &new_port_id,
                 op_id,
                 replace_mac_address,
+                new_multi_queue,
                 true,
             )
             .await
@@ -3274,23 +3496,55 @@ impl CloudHypervisorCoreRuntime {
             Ok(value) => value,
             Err(failure) => {
                 let mut rollback_failures = Vec::new();
+                let nwd_attach_attempted = failure.phase == AttachNicPhase::NwdAttach;
                 // Only an attempted nwd attach can have mutated a reused
-                // same-port tap. Pre-mutation topology/firewall/validation
-                // failures never touched the previous port, so do not issue
-                // a needless reattach that could mask the original error.
-                if !old_port_removed && failure.phase == AttachNicPhase::NwdAttach {
+                // same-port tap, and a queue-layout change pre-detached the
+                // old port before this attach. Pre-mutation failures with an
+                // unchanged queue layout never touched the previous port, so
+                // do not issue a needless reattach that could mask the
+                // original error.
+                if !old_port_removed && (nwd_attach_attempted || same_port_queue_change) {
                     let attempted_mac = attachment.mac_address.clone().unwrap_or_default();
-                    let rollback_replace_mac = if !attempted_mac.trim().is_empty()
+                    let rollback_replace_mac = if nwd_attach_attempted
+                        && !attempted_mac.trim().is_empty()
                         && !attempted_mac.eq_ignore_ascii_case(&existing.mac_address)
                     {
                         attempted_mac.as_str()
                     } else {
                         ""
                     };
+                    // A failed same-port attach whose requested queue layout
+                    // differs from the previous port's may have created a TAP
+                    // that nwd could not compensate (e.g. rollback itself
+                    // failed), leaving a TAP with the wrong multi_queue flag.
+                    // Detach the shared port id first so re-attaching the old
+                    // port recreates its TAP with the persisted old flag.
+                    // Passing the durable old MAC matches nwd's prior
+                    // attachment metadata; the re-attach below releases the
+                    // attempted new MAC's DHCP reservation.
+                    if nwd_attach_attempted && new_multi_queue != existing_multi_queue {
+                        if let Err(detach_error) = self
+                            .resources
+                            .detach_vm_nic(
+                                &existing.port_id,
+                                vm_id,
+                                &existing.network_id,
+                                &existing.mac_address,
+                                Some(op_id),
+                            )
+                            .await
+                        {
+                            rollback_failures.push(format!(
+                                "detach failed new port {}: {detach_error}",
+                                existing.port_id
+                            ));
+                        }
+                    }
                     if let Err(rollback_error) = self
                         .reattach_existing_network_port(
                             vm_id,
                             &existing,
+                            existing_multi_queue,
                             op_id,
                             rollback_replace_mac,
                         )
@@ -3311,6 +3565,60 @@ impl CloudHypervisorCoreRuntime {
                 ));
             }
         };
+        if same_port_queue_change && !attached.tap_created {
+            // Pre-detach should force nwd to create a fresh TAP for the new
+            // queue layout. If nwd still reports a reused TAP, fail closed and
+            // restore the previous port rather than persisting a layout that
+            // contradicts the TAP flag.
+            let mut rollback_failures = Vec::new();
+            let attempted_mac = attached.config.mac_address.as_str();
+            let rollback_replace_mac = if !attempted_mac.trim().is_empty()
+                && !attempted_mac.eq_ignore_ascii_case(&existing.mac_address)
+            {
+                attempted_mac
+            } else {
+                ""
+            };
+            if let Err(detach_error) = self
+                .resources
+                .detach_vm_nic(
+                    &new_port_id,
+                    vm_id,
+                    &attachment.network_ref,
+                    &attached.config.mac_address,
+                    Some(op_id),
+                )
+                .await
+            {
+                rollback_failures.push(format!("detach new port {new_port_id}: {detach_error}"));
+            }
+            if let Err(rollback_error) = self
+                .reattach_existing_network_port(
+                    vm_id,
+                    &existing,
+                    existing_multi_queue,
+                    op_id,
+                    rollback_replace_mac,
+                )
+                .await
+            {
+                rollback_failures.push(format!(
+                    "reattach previous port {}: {rollback_error}",
+                    existing.port_id
+                ));
+            }
+            return Err(Self::network_mutation_failure(
+                vm_id,
+                op_id,
+                "replace-attach-reused-tap",
+                ChvError::Internal {
+                    reason: format!(
+                        "nwd reused an existing TAP for {new_port_id} after queue-layout pre-detach"
+                    ),
+                },
+                rollback_failures,
+            ));
+        }
         let AttachedNetworkNic {
             config: new_config,
             nic: new_nic,
@@ -3423,8 +3731,37 @@ impl CloudHypervisorCoreRuntime {
             } else {
                 ""
             };
+            // Same-port replace that created a new TAP (or changed the queue
+            // layout): delete the replacement TAP BEFORE re-attaching the
+            // previous port. Both share the same port id/TAP name, so nwd would
+            // otherwise reuse the newly created TAP as-is even when its
+            // multi_queue flag contradicts the restored legacy persisted net
+            // entry (plain TAP). Detaching first makes the re-attach recreate
+            // the TAP with the old persisted queue flag.
+            if !old_port_removed && (new_tap_created || same_port_queue_change) {
+                if let Err(rollback_error) = self
+                    .resources
+                    .detach_vm_nic(
+                        &new_port_id,
+                        vm_id,
+                        &attachment.network_ref,
+                        &new_config.mac_address,
+                        Some(op_id),
+                    )
+                    .await
+                {
+                    rollback_failures
+                        .push(format!("detach new port {new_port_id}: {rollback_error}"));
+                }
+            }
             if let Err(rollback_error) = self
-                .reattach_existing_network_port(vm_id, &existing, op_id, rollback_replace_mac)
+                .reattach_existing_network_port(
+                    vm_id,
+                    &existing,
+                    existing_multi_queue,
+                    op_id,
+                    rollback_replace_mac,
+                )
                 .await
             {
                 rollback_failures.push(format!(
@@ -3719,8 +4056,10 @@ impl CloudHypervisorCoreRuntime {
             }
             Err(_) => return Err(RuntimeFailure::AttachAttachmentConflict),
         }
+        let multi_queue =
+            crate::process::read_persisted_new_nic_multi_queue(&vm_dir).map_err(Self::map_err)?;
         let attached = self
-            .attach_nic_with_id(attachment, vm_id, &port_id, op_id, "", true)
+            .attach_nic_with_id(attachment, vm_id, &port_id, op_id, "", multi_queue, true)
             .await
             .map_err(|failure| Self::map_err(failure.error))?;
         let AttachedNetworkNic {
@@ -4137,7 +4476,13 @@ impl CloudHypervisorCoreRuntime {
     /// the drain falls back to the durable observed-attachment source (#405,
     /// see the `None` arm below) before giving up with the logged crash
     /// residual.
-    async fn drain_side_effects(&self, vm_id: &str, op_id: &str, keep_entry: bool) {
+    async fn drain_side_effects(
+        &self,
+        vm_id: &str,
+        op_id: &str,
+        keep_entry: bool,
+        pre_resolved_observed: Option<Result<ObservedVmAttachments, ChvError>>,
+    ) {
         let effects = match self.side_effects.lock() {
             Ok(mut map) => {
                 let entry = map.remove(vm_id);
@@ -4170,7 +4515,22 @@ impl CloudHypervisorCoreRuntime {
             // the same best-effort log-and-continue as the tracked drain,
             // so a missing tap (nwd detach is Ok on "cannot find device")
             // or an unknown volume cannot fail the delete.
-            let observed = self.observed_attachments.observed_attachments(vm_id).await;
+            let observed = match pre_resolved_observed {
+                Some(result) => result,
+                None => self.observed_attachments.observed_attachments(vm_id).await,
+            };
+            let observed = match observed {
+                Ok(observed) => observed,
+                Err(error) => {
+                    warn!(
+                        vm_id,
+                        operation_id = op_id,
+                        error = %error,
+                        "refusing post-restart fallback side-effect drain: durable observed attachment identity is ambiguous or unreadable"
+                    );
+                    return;
+                }
+            };
             if observed.is_empty() {
                 // Documented crash residual: neither the in-memory map nor
                 // the durable observed state knows this VM's handles, so
@@ -4398,6 +4758,23 @@ impl CloudHypervisorCoreRuntime {
             .require_vm_id()
             .map_err(|_| RuntimeFailure::InvalidRequest)?
             .as_str();
+        // #1252a: the production adapter removes `vm-config.json` and the
+        // network metadata sidecar during delete, so the post-restart
+        // fallback source must resolve authoritative nwd port identities from
+        // those durable artifacts BEFORE the adapter delete runs. Only
+        // resolve when there is no tracked side-effect entry: a tracked
+        // delete must never consult the fallback source.
+        let pre_resolved_observed = {
+            let tracked = match self.side_effects.lock() {
+                Ok(map) => map.contains_key(vm_id),
+                Err(_) => false,
+            };
+            if tracked {
+                None
+            } else {
+                Some(self.observed_attachments.observed_attachments(vm_id).await)
+            }
+        };
         let mut delete_result = self.adapter.delete_vm(vm_id, Some(op_id)).await;
         // Idempotent delete: the force-stop path removes the adapter's map
         // entry by design (pre-existing force-stop semantics), so a delete
@@ -4443,7 +4820,7 @@ impl CloudHypervisorCoreRuntime {
         // Best-effort drain REGARDLESS of the delete result so a failed delete
         // cannot strand open stord/nwd resources. Keep the tracked entry when
         // the delete did NOT succeed so a later retry can finish the drain.
-        self.drain_side_effects(vm_id, op_id, delete_result.is_err())
+        self.drain_side_effects(vm_id, op_id, delete_result.is_err(), pre_resolved_observed)
             .await;
         delete_result.map_err(Self::map_err)?;
         Ok(None)
@@ -4481,6 +4858,12 @@ impl CloudHypervisorCoreRuntime {
             crate::process::VM_CONFIG_FILE_NAME,
             vm_id,
             "orphaned vm config",
+        );
+        crate::process::remove_confined_regular_file_best_effort(
+            &vm_dir,
+            crate::process::VM_NETWORK_METADATA_FILE_NAME,
+            vm_id,
+            "orphaned vm network attachment metadata",
         );
     }
 }
@@ -10094,6 +10477,40 @@ impl CloudHypervisorCoreRuntime {
                 )
                 .await);
         }
+        // #1252a: derive the destination NIC tap multi_queue requirement from
+        // the definition's boot vCPUs before any destination side effect. The
+        // shared derivation fails closed on an invalid vCPU count.
+        let net_multi_queue =
+            match crate::process::multi_queue_required_for_boot_vcpus(definition.compute.vcpus) {
+                Ok(value) => value,
+                Err(reason) => {
+                    let error = ChvError::InvalidArgument {
+                        field: "compute.vcpus".to_string(),
+                        reason,
+                    };
+                    let (code, reason) = Self::migration_error_record(&error);
+                    warn!(
+                        vm_id = vm_id.as_str(),
+                        operation_id = op_id,
+                        migration_id = migration_id.as_str(),
+                        code = %code,
+                        reason = %reason,
+                        "destination network multiqueue preflight refused"
+                    );
+                    let mapped = Self::map_migration_pre_send_err(error);
+                    return Err(self
+                        .refuse_migration_or_park(
+                            &authority,
+                            &migration_id,
+                            MigrationRole::Destination,
+                            &operation_id,
+                            &code,
+                            reason,
+                            mapped,
+                        )
+                        .await);
+                }
+            };
         // #1251: derive destination disk serials from the same durable
         // storage_ref/volume ids the source uses, before any destination side
         // effect. The destination must carry the exact same guest serial as
@@ -10344,6 +10761,7 @@ impl CloudHypervisorCoreRuntime {
                     network,
                     vm_id.as_str(),
                     op_id,
+                    net_multi_queue,
                     &mut nics,
                     &mut attached_nic_ids,
                 )
@@ -12007,6 +12425,139 @@ mod tests {
                 "{unsafe_value:?} must be rejected"
             );
         }
+    }
+
+    fn write_authority_network_artifacts(
+        vm_dir: &Path,
+        config: serde_json::Value,
+        sidecar: Option<serde_json::Value>,
+    ) {
+        std::fs::create_dir_all(vm_dir).expect("vm dir");
+        std::fs::write(
+            vm_dir.join(crate::process::VM_CONFIG_FILE_NAME),
+            config.to_string(),
+        )
+        .expect("write vm config");
+        if let Some(sidecar) = sidecar {
+            std::fs::write(
+                vm_dir.join(crate::process::VM_NETWORK_METADATA_FILE_NAME),
+                sidecar.to_string(),
+            )
+            .expect("write sidecar metadata");
+        }
+    }
+
+    #[test]
+    fn authority_attachment_port_id_resolves_encoded_persisted_identity() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vm_dir = tmp.path().join("vms").join("vm-encoded");
+        write_authority_network_artifacts(
+            &vm_dir,
+            serde_json::json!({
+                "net": [{
+                    "id": "nic-auth::net-auth",
+                    "mac": "02:00:00:00:00:a1",
+                    "tap": "tap-nic-auth-net-auth",
+                }]
+            }),
+            None,
+        );
+        let port_id = CloudHypervisorCoreRuntime::authority_attachment_port_id(
+            "vm-encoded",
+            &vm_dir,
+            "nic-auth",
+            "net-auth",
+            "02:00:00:00:00:a1",
+        )
+        .expect("encoded persisted identity must resolve");
+        assert_eq!(
+            port_id, "nic-auth::net-auth",
+            "authority fallback must synthesize the encoded #1252a port id, not the legacy bare id"
+        );
+    }
+
+    #[test]
+    fn authority_attachment_port_id_preserves_legacy_id_less_identity() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vm_dir = tmp.path().join("vms").join("vm-legacy");
+        write_authority_network_artifacts(
+            &vm_dir,
+            serde_json::json!({
+                "net": [{
+                    "mac": "02:00:00:00:00:a2",
+                    "tap": "tap-legacy-net-auth",
+                }]
+            }),
+            None,
+        );
+        let port_id = CloudHypervisorCoreRuntime::authority_attachment_port_id(
+            "vm-legacy",
+            &vm_dir,
+            "nic-legacy",
+            "net-auth",
+            "02:00:00:00:00:a2",
+        )
+        .expect("legacy id-less persisted identity must resolve");
+        assert_eq!(
+            port_id, "vm-legacy-net-auth",
+            "legacy id-less artifacts must keep the bare {{vm_id}}-{{network_id}} nwd id"
+        );
+    }
+
+    #[test]
+    fn authority_attachment_port_id_fails_closed_when_identity_version_is_ambiguous() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Conflicting durable identity versions: explicit config says encoded,
+        // sidecar says legacy bare. Neither may silently win.
+        let conflict_dir = tmp.path().join("vms").join("vm-conflict");
+        write_authority_network_artifacts(
+            &conflict_dir,
+            serde_json::json!({
+                "net": [{
+                    "id": "nic-auth::net-auth",
+                    "mac": "02:00:00:00:00:a3",
+                    "tap": "tap-conflict",
+                }]
+            }),
+            Some(serde_json::json!({
+                "version": 1,
+                "attachments": [{
+                    "port_id": "vm-conflict-net-auth",
+                    "attachment_id": "nic-auth",
+                    "network_id": "net-auth",
+                    "mac_address": "02:00:00:00:00:a3",
+                    "ip_address": "10.200.0.3",
+                    "cidr": "10.200.0.0/24",
+                    "gateway": "10.200.0.1",
+                }]
+            })),
+        );
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::authority_attachment_port_id(
+                "vm-conflict",
+                &conflict_dir,
+                "nic-auth",
+                "net-auth",
+                "02:00:00:00:00:a3",
+            ),
+            Err(RuntimeFailure::Conflict)
+        ));
+
+        // No durable identity evidence at all (empty net[]) is also ambiguous:
+        // failing closed is safer than guessing either identity version.
+        let missing_dir = tmp.path().join("vms").join("vm-missing");
+        write_authority_network_artifacts(&missing_dir, serde_json::json!({"net": []}), None);
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::authority_attachment_port_id(
+                "vm-missing",
+                &missing_dir,
+                "nic-auth",
+                "net-auth",
+                "02:00:00:00:00:a4",
+            ),
+            Err(RuntimeFailure::Conflict)
+        ));
     }
 
     #[test]

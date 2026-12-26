@@ -226,7 +226,7 @@ fn inventory_report_due(tick_count: u64) -> bool {
 // Startup wiring carries both the adoption snapshot and the guarded release
 // callback; keeping them explicit makes the ordering contract testable.
 #[allow(clippy::too_many_arguments)]
-async fn start_core_managed<R>(
+async fn start_core_managed<R, W>(
     config: &AgentConfig,
     adapter: Arc<dyn chv_agent_runtime_ch::adapter::CloudHypervisorAdapter>,
     startup_adoption: &chv_agent_runtime_ch::StartupVmAdoption,
@@ -235,9 +235,11 @@ async fn start_core_managed<R>(
     stord_backend: &StordBackendInfo,
     volume_leases: Option<chv_agent_core::VolumeLeaseManager>,
     release_stale_adopted: R,
+    wire_host_resources: W,
 ) -> Result<cellhv_core_runtime_owner::CoreRuntimeOwner, Box<dyn std::error::Error>>
 where
     R: Fn(&str, u32) -> bool,
+    W: FnOnce(Arc<dyn chv_hypervisor_api::resources::HostResourceController>),
 {
     let paths = cellhv_core_startup::StartupPaths {
         node_cache: config.cache_path.clone(),
@@ -383,6 +385,12 @@ where
         resources = resources.with_volume_leases(volume_leases);
     }
     let resources = Arc::new(resources);
+    // #1252a: the same host-resource controller used by the Core runtime is
+    // wired into the process adapter before the executor starts so stopped-VM
+    // compute updates can reconcile cross-boundary NIC TAP multi_queue flags.
+    let host_resources: Arc<dyn chv_hypervisor_api::resources::HostResourceController> =
+        resources.clone();
+    wire_host_resources(host_resources);
     // B9 (rc.8): re-ensure every network the Core authority says a live VM
     // uses. This seeds nwd's durable journal after a cold start/upgrade from
     // a pre-journal RC, while a later nwd-only restart recovers the journal
@@ -422,7 +430,8 @@ where
         // BEFORE the executor starts, so it is a durable observed
         // source for exactly those pre-restart VMs.
         .with_observed_attachments(Arc::new(
-            chv_agent_core::resources::NodeCacheAttachmentSource::new(cache.clone()),
+            chv_agent_core::resources::NodeCacheAttachmentSource::new(cache.clone())
+                .with_runtime_dir(config.runtime_dir.clone()),
         ))
         // E04 M2: never copy a live disk. The NodeCache is the durable
         // projection of Core VM attachments/desired power state; a volume
@@ -549,6 +558,11 @@ async fn start_core_native(
         Arc::new(chv_agent_core::AdapterLeasePauser::new(adapter.clone())),
     );
     let resources = Arc::new(core_native_resources(config, volume_leases));
+    // #1252a: resources are constructed after the process adapter here; wire
+    // the same controller before the Core runtime/executor starts.
+    let host_resources: Arc<dyn chv_hypervisor_api::resources::HostResourceController> =
+        resources.clone();
+    process_adapter.set_host_resources(host_resources);
     // B9 (rc.8): same replay as the core-managed path. core-native is not the
     // qualified authority, but the nwd journal seeding contract is identical.
     match &startup_vms {
@@ -3081,6 +3095,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut core_owner = None;
     if config.authority_mode == AgentAuthorityMode::CoreManaged {
         let release_adapter = process_adapter.clone();
+        let resources_adapter = process_adapter.clone();
         let owner = match start_core_managed(
             &config,
             adapter.clone(),
@@ -3090,6 +3105,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &stord_backend,
             Some(volume_leases.clone()),
             move |vm_id, pid| release_adapter.release_stale_adopted_vm(vm_id, pid),
+            move |resources| resources_adapter.set_host_resources(resources),
         )
         .await
         {
@@ -4991,6 +5007,7 @@ mod tests {
             &StordBackendInfo::default(),
             None,
             |_, _| true,
+            |_| {},
         )
         .await
         .unwrap();
@@ -5073,6 +5090,7 @@ mod tests {
             &StordBackendInfo::default(),
             None,
             move |vm_id, pid| release_adapter.release_stale_adopted_vm(vm_id, pid),
+            |_| {},
         )
         .await
         .unwrap();
@@ -5176,6 +5194,7 @@ mod tests {
             &StordBackendInfo::default(),
             None,
             move |vm_id, pid| release_adapter.release_stale_adopted_vm(vm_id, pid),
+            |_| {},
         )
         .await
         .unwrap();

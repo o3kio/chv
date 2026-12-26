@@ -3519,6 +3519,9 @@ fn validate_config_semantics(
                 return Err(format!("{path}.path is required"));
             }
             let num_queues = normalized_u64(disk, "num_queues", 1);
+            if num_queues == 0 {
+                return Err(format!("{path}.num_queues must be at least 1"));
+            }
             if num_queues > boot_vcpus {
                 return Err(format!(
                     "{path}.num_queues ({num_queues}) must not exceed boot_vcpus ({boot_vcpus})"
@@ -3551,6 +3554,11 @@ fn validate_config_semantics(
             if num_queues < 2 {
                 return Err(format!(
                     "{path}.num_queues must be at least 2 for virtio-net"
+                ));
+            }
+            if !num_queues.is_multiple_of(2) {
+                return Err(format!(
+                    "{path}.num_queues must be even (RX/TX queue pairs)"
                 ));
             }
             // Cloud Hypervisor v53 does not serialize net fds and any
@@ -7639,5 +7647,92 @@ mod tests {
             leftovers.is_empty(),
             "rejected oversized memory-ranges must leave no staging dirs: {leftovers:?}"
         );
+    }
+
+    /// #1252a: disk/net queue defaults normalize equal to absent, non-default
+    /// queue values round-trip, and any queue difference is a definition
+    /// mismatch during snapshot/restore comparison.
+    #[test]
+    fn multiqueue_queue_defaults_nondefault_round_trip_and_mismatch_are_exact() {
+        let (_dir, vm_dir) = config_vm_fixture();
+        let disk_path = vm_dir.join("disk-a.img").to_string_lossy().into_owned();
+
+        // Old payload (no queue keys) equals CH's explicit defaults.
+        let mut persisted = base_persisted(&vm_dir);
+        persisted["disks"] = json!([{ "id": "disk-a", "path": disk_path }]);
+        persisted["net"] = json!([{ "tap": "tap0", "mac": "02:00:00:00:00:01" }]);
+        let mut snapshot = persisted.clone();
+        snapshot["disks"][0]["num_queues"] = json!(1);
+        snapshot["disks"][0]["queue_size"] = json!(128);
+        snapshot["net"][0]["num_queues"] = json!(2);
+        snapshot["net"][0]["queue_size"] = json!(256);
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&snapshot, &persisted, &vm_dir),
+            Ok(()),
+            "absent queue keys and explicit CH defaults must compare equal"
+        );
+
+        // Non-default queues round-trip at 4 boot vCPUs.
+        let mut persisted4 = base_persisted(&vm_dir);
+        persisted4["cpus"] = json!({ "boot_vcpus": 4, "max_vcpus": 4 });
+        persisted4["disks"] = json!([{
+            "id": "disk-a",
+            "path": disk_path,
+            "num_queues": 4,
+        }]);
+        persisted4["net"] = json!([{
+            "tap": "tap0",
+            "mac": "02:00:00:00:00:01",
+            "num_queues": 8,
+        }]);
+        let mut explicit4 = persisted4.clone();
+        explicit4["disks"][0]["queue_size"] = json!(128);
+        explicit4["net"][0]["queue_size"] = json!(256);
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&explicit4, &persisted4, &vm_dir),
+            Ok(()),
+            "non-default queues plus explicit default sizes must round-trip"
+        );
+
+        // Every queue difference is a mismatch, in either direction.
+        for (section, key, value) in [
+            ("disks", "num_queues", json!(2)),
+            ("disks", "queue_size", json!(64)),
+            ("net", "num_queues", json!(4)),
+            ("net", "queue_size", json!(128)),
+        ] {
+            let mut changed_snapshot = explicit4.clone();
+            changed_snapshot[section][0][key] = value.clone();
+            assert!(
+                validate_snapshot_config_against_persisted(&changed_snapshot, &persisted4, &vm_dir)
+                    .is_err(),
+                "snapshot {section}.{key}={value} must not match persisted"
+            );
+            let mut changed_persisted = persisted4.clone();
+            changed_persisted[section][0][key] = value.clone();
+            assert!(
+                validate_snapshot_config_against_persisted(&explicit4, &changed_persisted, &vm_dir)
+                    .is_err(),
+                "persisted {section}.{key}={value} must not match snapshot"
+            );
+        }
+
+        // A non-default snapshot queue value never matches a legacy absent
+        // payload, and malformed net odd queues fail schema validation.
+        let mut nondefault_snapshot = snapshot.clone();
+        nondefault_snapshot["disks"][0]["num_queues"] = json!(4);
+        nondefault_snapshot["cpus"]["boot_vcpus"] = json!(4);
+        nondefault_snapshot["cpus"]["max_vcpus"] = json!(4);
+        assert!(
+            validate_snapshot_config_against_persisted(&nondefault_snapshot, &persisted, &vm_dir)
+                .is_err(),
+            "a non-default snapshot queue layout must not match a legacy payload"
+        );
+        assert_schema_patch(&vm_dir, "net odd num_queues", false, &|value| {
+            value["net"] = json!([{ "tap": "tap0", "mac": "02:00:00:00:00:01", "num_queues": 3 }]);
+        });
+        assert_schema_patch(&vm_dir, "disk zero num_queues", false, &|value| {
+            value["disks"] = json!([{ "path": "/disk.img", "num_queues": 0 }]);
+        });
     }
 }

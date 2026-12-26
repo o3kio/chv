@@ -837,6 +837,7 @@ async fn g4b_real_vm_alerting_and_signed_notifications() {
             direct: false,
         }],
         nics: vec![chv_hypervisor_api::VmNicConfig {
+            id: Some(format!("{VM_ID}-nic0::g4b-evidence")),
             network_id: "g4b-evidence".to_string(),
             mac_address: GUEST_MAC.to_string(),
             ip_address: GUEST_IP.to_string(),

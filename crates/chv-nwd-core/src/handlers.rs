@@ -1862,6 +1862,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                 &nic.mac_address,
                 &nic.ip_address,
                 &req.replace_mac_address,
+                req.multi_queue,
             )
             .await
         {

@@ -846,6 +846,7 @@ async fn g5_real_vm_vsock_transport_and_lifecycle_matrix() {
             direct: false,
         }],
         nics: vec![chv_hypervisor_api::VmNicConfig {
+            id: Some(format!("{VM_ID}-nic0::g5-evidence")),
             network_id: "g5-evidence".to_string(),
             mac_address: GUEST_MAC.to_string(),
             ip_address: GUEST_IP.to_string(),

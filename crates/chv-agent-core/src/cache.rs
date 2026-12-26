@@ -807,11 +807,26 @@ fn projected_nic_attachment_id(vm_id: &str, nic: &serde_json::Value) -> Option<S
 }
 
 fn vm_nic_attachment(network: &cellhv_core_types::NetworkAttachmentRef) -> VmNicAttachment {
+    // #1252a: the cache's attachment axis must carry the same encoded port id
+    // that create/attach handed to nwd and persisted in `net[].id`. Storing
+    // the bare Core attachment id here made post-restart delete/fallback drain
+    // target a different TAP/metadata key than the one actually created.
     VmNicAttachment {
-        nic_id: network.attachment_id.clone(),
+        nic_id: chv_agent_runtime_ch::process::network_port_id(
+            &network.attachment_id,
+            &network.network_ref,
+        ),
         network_id: network.network_ref.clone(),
         mac_address: network.mac_address.clone().unwrap_or_default(),
     }
+}
+
+/// Whether two cached NIC ids name the same Core attachment, accepting the
+/// legacy bare id and the #1252a encoded `<attachment>::<network>` form.
+pub(crate) fn nic_ids_same_attachment(left: &str, right: &str) -> bool {
+    left == right
+        || chv_agent_runtime_ch::process::network_port_matches_attachment(left, right)
+        || chv_agent_runtime_ch::process::network_port_matches_attachment(right, left)
 }
 
 fn projected_vm_spec(def: &cellhv_core_types::VmDefinition) -> serde_json::Value {
@@ -1321,9 +1336,16 @@ impl NodeCache {
             match state
                 .nics
                 .iter_mut()
-                .find(|existing| existing.nic_id == nic.nic_id)
+                .find(|existing| nic_ids_same_attachment(&existing.nic_id, &nic.nic_id))
             {
                 Some(existing) => {
+                    // #1252a: converge a legacy bare-id cache row to the
+                    // encoded authoritative port id on reprojection while
+                    // keeping attachment matching backward-compatible.
+                    if existing.nic_id != nic.nic_id {
+                        existing.nic_id = nic.nic_id.clone();
+                    }
+                    existing.network_id = nic.network_id.clone();
                     // #792: fill the MAC for a cache written before the field
                     // existed; never overwrite a recorded value with an empty
                     // one.
@@ -1716,7 +1738,9 @@ impl NodeCache {
         self.vm_fragments.insert(vm_id.to_string(), fragment);
         let mut remove_vm_state = false;
         if let Some(state) = self.vm_attachments.get_mut(vm_id) {
-            state.nics.retain(|nic| nic.nic_id != attachment_id);
+            state
+                .nics
+                .retain(|nic| !nic_ids_same_attachment(&nic.nic_id, attachment_id));
             remove_vm_state = state.volume_ids.is_empty() && state.nics.is_empty();
         }
         if remove_vm_state {
@@ -1763,7 +1787,7 @@ impl NodeCache {
         match state
             .nics
             .iter_mut()
-            .find(|existing| existing.nic_id == attachment_id)
+            .find(|existing| nic_ids_same_attachment(&existing.nic_id, attachment_id))
         {
             Some(existing) => *existing = updated,
             None => state.nics.push(updated),
@@ -2229,11 +2253,7 @@ impl NodeCache {
         let nics = def
             .networks
             .iter()
-            .map(|network| VmNicAttachment {
-                nic_id: network.attachment_id.clone(),
-                network_id: network.network_ref.clone(),
-                mac_address: network.mac_address.clone().unwrap_or_default(),
-            })
+            .map(vm_nic_attachment)
             .collect::<Vec<_>>();
         // Freeze the projected generation for each raw disk (#876): this is
         // the create/projected intent that opened them, so it is the volume's
@@ -2300,11 +2320,7 @@ impl NodeCache {
         let nics = def
             .networks
             .iter()
-            .map(|network| VmNicAttachment {
-                nic_id: network.attachment_id.clone(),
-                network_id: network.network_ref.clone(),
-                mac_address: network.mac_address.clone().unwrap_or_default(),
-            })
+            .map(vm_nic_attachment)
             .collect::<Vec<_>>();
         self.observe_vm_attachment(vm_id, &volume_ids, &nics);
         true
@@ -2813,7 +2829,7 @@ mod tests {
         let attachment = cache.vm_attachment_state("vm-a").unwrap();
         assert_eq!(attachment.volume_ids, vec!["vol-0".to_string()]);
         assert_eq!(attachment.nics.len(), 1);
-        assert_eq!(attachment.nics[0].nic_id, "nic-0");
+        assert_eq!(attachment.nics[0].nic_id, "nic-0::net-0");
         assert_eq!(attachment.nics[0].network_id, "net-0");
     }
 
