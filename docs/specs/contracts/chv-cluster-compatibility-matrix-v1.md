@@ -115,6 +115,7 @@ used in the support matrix as a shipped capability.
 | `cluster` | Node supports the multi-host cluster API (ADR-030). | Single-host semantics; placement by explicit node only. |
 | `live-migration` | Shared-storage memory migration (ADR-033). | Live route refused; pause-first only. |
 | `live-migration.shared-storage` | Optional sub-token; the concrete mode. | `live-migration` alone does not imply it. |
+| `live-migration.memory-stream-tls` | Native TLS for the Cloud Hypervisor `tcp:` memory migration stream via CH v53 `tls_dir` (ADR-056, design-only until L3b). | `tcp:` migration refused before journaling (`MIGRATION_TLS_UNSUPPORTED`); never sent to a pre-TLS agent that would run plaintext; no unencrypted fallback. `unix:` same-node migration is unaffected. **Not advertised until L3b implementation; no support-table entry may render it supported from this design record.** |
 | `nfs` | `nfs` class and lease support (ADR-031). | Class not advertised; placement refuses. |
 | `vlan` | Access-mode VLAN realization (ADR-032). | VLAN fields refused. |
 | `ha` | Superseded HA-lite policy and fencing (historical ADR-034/E12; replaced by ADR-051). | Historical HA-lite requests refused. |
@@ -135,6 +136,15 @@ and O2c (`online-nic-attach`) implement internal default-off paths only and no
 token is advertised. A CP MUST refuse an online intent before journaling when the
 token is absent and MUST NOT send online fields to an older/non-advertising
 node.
+
+The `live-migration.memory-stream-tls` token is defined by
+[ADR-056](../adr/056-migration-memory-stream-tls.md) (design-only until L3b).
+It is not advertised in the current tree; a CP implementing ADR-056 requires it
+on both source and destination before a `tcp:` migration is journaled, refuses
+absence with `MIGRATION_TLS_UNSUPPORTED`, and never sends TLS fields to an
+older/non-advertising agent that would ignore them and run plaintext. `unix:`
+same-node migration is unchanged, and this design record claims no support
+entry.
 
 Negotiation rules:
 
@@ -250,7 +260,11 @@ profile's sunset condition is met.
    versions are untrusted input and MUST be validated, not executed.
 2. A component MUST NOT disable a security control (mTLS, denylist, lease)
    because a peer advertised an older version. Compatibility never weakens
-   authentication.
+   authentication. In particular, native TLS on a `tcp:` migration memory
+   stream (ADR-056) is never downgraded for compatibility: a peer lacking
+   `live-migration.memory-stream-tls` is refused before journaling
+   (`MIGRATION_TLS_UNSUPPORTED`), never sent TLS fields it would ignore and
+   run plaintext; `unix:` migration is unaffected.
 3. The matrix file is operator-controlled; a writable matrix path by a
    non-privileged user is a privilege defect.
 4. Capability tokens are claims, not permissions. A token never grants access
@@ -300,10 +314,10 @@ Downgrade attempt:
 
 Supported matrix row as rendered in docs:
 
-| CP | Agent | `cluster` | `live-migration` | `nfs` | `vlan` | `ha` | `backup` |
-|---|---|---|---|---|---|---|---|
-| 0.5.0 | 0.5.0 | yes | yes | yes | yes | yes | yes |
-| 0.5.0 | 0.4.x | yes | no | no | yes | no | no |
+| CP | Agent | `cluster` | `live-migration` | `live-migration.memory-stream-tls` | `nfs` | `vlan` | `ha` | `backup` |
+|---|---|---|---|---|---|---|---|---|
+| 0.5.0 | 0.5.0 | yes | yes | no | yes | yes | yes | yes |
+| 0.5.0 | 0.4.x | yes | no | no | no | yes | no | no |
 
 The online tokens `online-volume-resize`, `online-volume-attach`, and
 `online-nic-attach` are **no** in every current pair until qualified and

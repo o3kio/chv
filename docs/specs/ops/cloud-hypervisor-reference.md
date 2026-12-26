@@ -133,8 +133,8 @@ Available as soon as cloud-hypervisor starts, on the Unix socket from `--api-soc
 | Add vdpa | `/vm.add-vdpa` | `VdpaConfig` | `PciDeviceInfo` | VM booted |
 | Add vsock | `/vm.add-vsock` | `VsockConfig` | `PciDeviceInfo` | VM booted |
 | Remove device | `/vm.remove-device` | `VmRemoveDevice` | N/A | VM booted |
-| Receive migration | `/vm.receive-migration` | `ReceiveMigrationData` | N/A | N/A |
-| Send migration | `/vm.send-migration` | `SendMigrationData` | N/A | VM booted + shared mem or hugepages |
+| Receive migration | `/vm.receive-migration` | `ReceiveMigrationData` (`receiver_url`, optional additive `tls_dir` for `tcp:` mTLS — see note 9) | N/A | N/A |
+| Send migration | `/vm.send-migration` | `SendMigrationData` (`destination_url`, optional additive `tls_dir` for `tcp:` mTLS, plus CHV tuning fields — see note 9) | N/A | VM booted + shared mem or hugepages |
 
 ### REST API Examples
 
@@ -392,6 +392,21 @@ The CHV agent uses direct HTTP requests; operators can use `ch-remote` for manua
    unsupported: it is intentionally not exposed via BFF, CLI, or UI, and the
    legacy `coredump_vm` agent handler fails closed (`unimplemented`) in
    core-managed mode.
+9. **Native TLS migration (`tls_dir`) is available in the pinned v53.0.** Both
+   `SendMigrationData` and `ReceiveMigrationData` accept an additive optional
+   `tls_dir` (pinned v53.0 OpenAPI; `vm-migration/src/tls.rs`), used only with
+   `tcp:` migration URLs — v53 rejects combining `tls_dir` with `unix:`. The
+   source directory requires regular readable `ca-cert.pem`,
+   `client-cert.pem`, `client-key.pem`; the destination requires `ca-cert.pem`,
+   `server-cert.pem`, `server-key.pem`. v53 uses mutual TLS: the client verifies
+   the destination chain against `ca-cert.pem` and verifies the destination host
+   from the TCP URL (IPv4/hostname or bracketed IPv6) against the server
+   certificate SAN; the server verifies the client chain against `ca-cert.pem`
+   (no client CN/node-id pinning in v53). Private keys should be mode `0600`.
+   CHV adoption is governed by
+   [ADR-056](../adr/056-migration-memory-stream-tls.md) (design-only until
+   L3b; the current CHV tree still sends `tcp:` plaintext under mandatory D-CL7
+   isolation, and `unix:` is unchanged).
 
 ## CHV dual VM boot model (ADR-022 / boot contract v1)
 

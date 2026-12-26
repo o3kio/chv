@@ -49,6 +49,16 @@ source node, and node references containing the correlation-id delimiter
 disk+memory transfer. Live migration returns when #394 is proven; this
 gate is not a capability claim.
 
+**Memory-stream transport (ADR-056, design-only until L3b):** this
+`local_precopy` path also invokes Cloud Hypervisor `send-migration` /
+`receive-migration`. For `tcp:` URLs
+[ADR-056](../adr/056-migration-memory-stream-tls.md) requires role-correct
+native mTLS via `tls_dir` with no unencrypted fallback, fail-closed
+`MIGRATION_TLS_*` preflight, and D-CL7 network isolation still mandatory; the
+current tree remains plaintext until L3b implements it. `unix:` same-node
+migration is unchanged, and the stord disk-migration channel described below
+already uses mTLS.
+
 ## State Machine
 
 ```
@@ -428,7 +438,10 @@ constants above.
 - Concurrent-write ("live") disk migration — not claimed; see *Claimed mode / not claimed* (issue #394)
 - Shared-storage, memory-only live migration — specified separately in
   [ADR-033](../adr/033-live-migration-shared-storage.md); this component spec
-  remains authoritative only for the `local_precopy` path.
+  remains authoritative only for the `local_precopy` path. Native TLS for the
+  Cloud Hypervisor `tcp:` memory stream applies to both paths and is specified
+  in [ADR-056](../adr/056-migration-memory-stream-tls.md) (design-only until
+  L3b).
 
 ## Recovery model
 - If CP crashes during migration: on the next startup the control-plane
