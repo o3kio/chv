@@ -234,7 +234,11 @@ List columns:
 
 Instance detail:
 - Summary (power state, health, vCPUs, allocated memory, volumes, networks)
-- Console
+- Console (serial-only over WebSocket; graphical VGA/VNC/display is unsupported
+  by pinned Cloud Hypervisor v53 and explicitly out of scope. An explicitly
+  labeled **Restart instance** control uses the audited `RebootVm`/`restart`
+  mutation with confirmation and observed power-state/role gating; it is not
+  Ctrl-Alt-Del and never synthesizes Ctrl-Alt-Del over serial)
 - Boot log
 - Events
 - Metrics (CPU usage, memory usage where reported)

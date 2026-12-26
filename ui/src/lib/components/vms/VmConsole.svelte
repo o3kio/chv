@@ -15,6 +15,10 @@
 		getConsoleUrl?: () => Promise<ConsoleConnection>;
 		running?: boolean;
 		consoleExpiresAt?: string;
+		restartEnabled?: boolean;
+		restartDisabledReason?: string;
+		restartPending?: boolean;
+		onRestart?: () => void;
 	}
 
 	let {
@@ -23,7 +27,11 @@
 		consoleToken,
 		getConsoleUrl,
 		running = true,
-		consoleExpiresAt
+		consoleExpiresAt,
+		restartEnabled = false,
+		restartDisabledReason = '',
+		restartPending = false,
+		onRestart
 	}: Props = $props();
 
 	let terminalEl: HTMLDivElement;
@@ -164,10 +172,14 @@
 		{actionNotice}
 		fullscreen={isFullscreen}
 		{fullscreenAvailable}
+		{restartEnabled}
+		{restartDisabledReason}
+		{restartPending}
 		onCopy={handleCopy}
 		onPaste={handlePaste}
 		onDownload={handleDownload}
 		onToggleFullscreen={handleToggleFullscreen}
+		{onRestart}
 		onDisconnect={() => session.disconnect()}
 		onReconnect={() => session.reconnect()}
 	/>

@@ -257,6 +257,13 @@ created VMs to receive identity. This change does not claim or perform an
 agent rollout, and live guest qualification of `dmidecode -s system-uuid` /
 `dmidecode -s system-serial-number` remains a separate KVM qualification step.
 
+**Console/display scope:** pinned Cloud Hypervisor v53 exposes serial and
+virtio-console configuration in this tree but no emulated VGA/graphical
+display or VNC/SPICE endpoint. CHV's agent, console server, BFF, and WebUI are
+serial-only; graphical VGA/display support requires a separate display/VFIO
+architecture decision and is explicitly out of scope. Do not infer guest
+keyboard Ctrl-Alt-Del from serial bytes.
+
 **Serial console:** the shipped default serial mode is **Socket**, not tty —
 the `vm.create` payload carries
 `{"mode": "Socket", "socket": "/var/lib/chv/agent/vms/{vm_id}/serial.sock"}`,

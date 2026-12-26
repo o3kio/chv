@@ -17,6 +17,11 @@ vi.mock('$app/state', () => ({
 }));
 vi.mock('#lib/webui/vm-detail-actions.ts', () => ({
 	deleteVmFromDetail: vi.fn(async () => true),
+	executeConsoleRestart: vi.fn(async () => ({
+		ok: true,
+		taskId: 'op-1',
+		outcomePhase: null
+	})),
 	executeVmLifecycleActionDetailed: vi.fn(async () => ({
 		ok: true,
 		taskId: 'op-1',

@@ -6,7 +6,7 @@
 	import { liveState } from '#lib/stores/live-state.svelte.ts';
 	import { resolveInstanceActions } from '#lib/shell/instance-actions.ts';
 	import {
-		deleteVmFromDetail, executeVmLifecycleActionDetailed, migrateVmFromDetail,
+		deleteVmFromDetail, executeConsoleRestart, executeVmLifecycleActionDetailed, migrateVmFromDetail,
 		readStoredRoleHint, type DetailLifecycleAction
 	} from '#lib/webui/vm-detail-actions.ts';
 	import { clearMigrateQuery } from '#lib/webui/vm-detail-migration.ts';
@@ -57,7 +57,6 @@
 			vmData.destroy();
 		};
 	});
-
 	$effect(() => {
 		if (appPage.url.searchParams.get('migrate') === '1') {
 			migrateModalOpen = true;
@@ -152,7 +151,6 @@
 			migrateSubmitting = false;
 		}
 	}
-
 </script>
 
 <div class="inventory-page">
@@ -213,6 +211,8 @@
 					eventsLoading={vmData.eventsLoading}
 					eventsError={vmData.eventsError}
 					onEnroll={() => (agentEnrollOpen = true)}
+					restartAction={actions.find((action) => action.id === 'restart') ?? null}
+					onRestart={() => executeConsoleRestart(vmRefresh, detail.summary.vm_id, detail.summary.name)}
 				/>
 			</section>
 

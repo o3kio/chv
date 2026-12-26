@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+	executeConsoleRestart,
 	executeVmLifecycleActionDetailed,
 	generateNmiOperationId,
 	injectNmiFromDetail,
@@ -191,12 +192,18 @@ describe('vm detail operations', () => {
 		vi.mocked(mutateWithRefresh).mockRejectedValue({
 			operationId: 'op-restart-1',
 			outcomePhase: 'ambiguous',
-			message: 'accepted but unknown'
+			message: 'accepted but unknown',
+			outcomeKey: 'request:restart-1'
 		});
 
 		await expect(
 			executeVmLifecycleActionDetailed('vm-1', 'web-server', 'restart')
-		).resolves.toEqual({ ok: false, taskId: 'op-restart-1', outcomePhase: 'ambiguous' });
+		).resolves.toEqual({
+			ok: false,
+			taskId: 'op-restart-1',
+			outcomePhase: 'ambiguous',
+			outcomeKey: 'request:restart-1'
+		});
 	});
 
 	it('maps a mutation outcome failure without an operation id', async () => {
@@ -204,17 +211,47 @@ describe('vm detail operations', () => {
 		vi.mocked(mutateWithRefresh).mockRejectedValue({
 			operationId: null,
 			outcomePhase: 'refresh-unknown',
-			message: 'refresh failed'
+			message: 'refresh failed',
+			outcomeKey: 'request:restart-2'
 		});
 
 		await expect(
 			executeVmLifecycleActionDetailed('vm-1', 'web-server', 'start')
-		).resolves.toEqual({ ok: false, taskId: null, outcomePhase: 'refresh-unknown' });
+		).resolves.toEqual({
+			ok: false,
+			taskId: null,
+			outcomePhase: 'refresh-unknown',
+			outcomeKey: 'request:restart-2'
+		});
 
 		vi.mocked(isMutationOutcomeError).mockReturnValue(false);
 		vi.mocked(mutateWithRefresh).mockRejectedValue(new Error('plain failure'));
 		await expect(
 			executeVmLifecycleActionDetailed('vm-1', 'web-server', 'start')
-		).resolves.toEqual({ ok: false, taskId: null, outcomePhase: null });
+		).resolves.toEqual({ ok: false, taskId: null, outcomePhase: null, outcomeKey: null });
+	});
+
+	it('routes the console restart through pending restart tracking and preserves the task result', async () => {
+		vi.mocked(mutateWithRefresh).mockImplementation(async (fn) => {
+			await fn();
+			return { accepted: true, task_id: 'task-restart-1' } as never;
+		});
+		const runner = {
+			runPendingAction: vi.fn(async (_action: string, execute: () => Promise<unknown>) => {
+				const result = (await execute()) as { ok?: boolean };
+				return result.ok ?? false;
+			})
+		};
+
+		await expect(executeConsoleRestart(runner, 'vm-1', 'web-server')).resolves.toEqual({
+			ok: true,
+			taskId: 'task-restart-1',
+			outcomePhase: null
+		});
+		expect(runner.runPendingAction).toHaveBeenCalledWith('restart', expect.any(Function));
+		expect(mutateVm).toHaveBeenCalledWith(
+			{ vm_id: 'vm-1', action: 'restart', force: false },
+			'token'
+		);
 	});
 });

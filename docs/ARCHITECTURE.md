@@ -98,6 +98,16 @@ returns `/ws/vms/{node_id}/{vm_id}/console` and an edge must forward `/ws/`
 to the agent listener; in direct mode it returns
 `ws(s)://{agent_ws_address}/vms/{vm_id}/console`.
 
+This console path is **serial-only**. Pinned Cloud Hypervisor v53 in this tree
+does not provide an emulated graphical VGA/display or VNC/SPICE endpoint, and
+graphical display support requires a separate display/VFIO architecture
+decision; VGA remains explicitly out of scope. The console's **Restart
+instance** control is a convenience entry point for the audited VMM-level
+restart mutation (`restart` → `RebootVm`), with confirmation and the same
+role/power-state gating as other VM actions. It is not Ctrl-Alt-Del, may
+interrupt a running guest, and never synthesizes a keyboard reset sequence
+over serial.
+
 ## State Machines
 
 ### Node State
