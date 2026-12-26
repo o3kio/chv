@@ -6230,8 +6230,8 @@ fn disk_queue_mismatch_refusal(
 }
 
 /// Typed refusal when the live device's QoS differs from the requested QoS.
-/// QoS is boot-time/device-creation state in Cloud Hypervisor, so a live
-/// mismatch is refused rather than reported as a converged replay.
+/// QoS is device-creation state in Cloud Hypervisor, so a live mismatch is
+/// refused rather than reported as a converged replay.
 fn rate_limiter_mismatch_refusal(
     params: &AddDiskParams,
     live: &Option<serde_json::Value>,
@@ -6246,7 +6246,8 @@ fn rate_limiter_mismatch_refusal(
         reason: format!(
             "the live device rate_limiter_config is {}, but the caller requested {}; \
              refusing an idempotent replay that would report success while the device keeps \
-             its live QoS; QoS changes are applied on the next boot or after remove/re-add",
+             its live QoS; for an existing attached disk, QoS changes require detach/re-attach \
+             or VM recreation/new attachment",
             render(live),
             render(expected)
         ),
@@ -18600,7 +18601,7 @@ done
         malformed["disks"][0]["rate_limiter_config"] = serde_json::json!({"bandwidth": {}});
         assert!(verify_persisted_disk(&malformed, &config, &params, DISK_DEFAULT_QUEUES).is_err());
 
-        // Clearing QoS on a later remove/re-add boot intent removes the key.
+        // Clearing QoS on a later remove/re-add intent removes the key.
         let cleared = AddDiskParams {
             qos: None,
             ..params.clone()

@@ -622,8 +622,14 @@ async fn update_qos_persists_clears_and_audits_without_live_claim() {
     assert_eq!(response["accepted"], true);
     let summary = response["summary"].as_str().unwrap();
     assert!(
-        summary.contains("next boot") && summary.contains("remove/re-add"),
-        "summary must state the live-change limitation: {summary}"
+        summary.contains("detach/re-attach")
+            && summary.contains("VM recreation/new attachment")
+            && summary.contains("never live"),
+        "summary must state the truthful existing-attachment limitation: {summary}"
+    );
+    assert!(
+        !summary.contains("next boot"),
+        "summary must not claim next-boot convergence: {summary}"
     );
     let qos: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
         "SELECT max_bytes_per_sec, max_iops, max_bytes_burst, max_iops_burst \
@@ -662,10 +668,11 @@ async fn update_qos_persists_clears_and_audits_without_live_claim() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "clear response: {response}");
-    assert!(response["summary"]
-        .as_str()
-        .unwrap()
-        .contains("Cleared QoS"));
+    let clear_summary = response["summary"].as_str().unwrap();
+    assert!(clear_summary.contains("Cleared QoS"));
+    assert!(clear_summary.contains("detach/re-attach"));
+    assert!(clear_summary.contains("never live"));
+    assert!(!clear_summary.contains("next boot"));
     let qos: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
         "SELECT max_bytes_per_sec, max_iops, max_bytes_burst, max_iops_burst \
          FROM volumes WHERE volume_id = 'vol-http'",

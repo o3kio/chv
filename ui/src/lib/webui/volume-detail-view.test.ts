@@ -195,7 +195,7 @@ describe('volume-detail-view', () => {
 		]);
 	});
 
-	it('shows configured disk QoS read-only with the next-boot limitation', () => {
+	it('shows configured disk QoS read-only with the detach/re-attach limitation', () => {
 		const view = buildVolumeDetailView(
 			{
 				...summary,
@@ -212,7 +212,7 @@ describe('volume-detail-view', () => {
 			label: 'Disk QoS',
 			value: '1 MiB/s (burst 2 MiB), 500 IOPS',
 			subtext:
-				'Cloud Hypervisor per-disk token buckets; applies on next boot or after remove/re-add.'
+				'Cloud Hypervisor per-disk token buckets; changes for an attached disk apply only after detach/re-attach or VM recreation/new attachment.'
 		});
 	});
 

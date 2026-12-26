@@ -48,8 +48,9 @@
 <Modal bind:open title="Edit disk QoS" description={`Volume ${volumeId}`}>
 	<form id="edit-volume-qos-form" onsubmit={(event) => { event.preventDefault(); handleSave(); }} class="qos-form">
 		<p class="qos-help">
-			Leave all fields blank to clear configured QoS. Replacing or clearing QoS applies on the
-			disk's next boot or after remove/re-add; it does not change a live disk.
+			Leave all fields blank to clear configured QoS. For an existing attached disk, replacing
+			or clearing QoS takes effect only after detach/re-attach or VM recreation/new attachment;
+			it does not change a live disk.
 		</p>
 		<DiskQosFields idPrefix="volume-qos" bind:values errors={errors} />
 	</form>

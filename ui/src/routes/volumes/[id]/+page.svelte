@@ -91,7 +91,7 @@
 					patterns: ['volumes:'],
 					detailId: volume_id,
 					successMessage:
-						'Volume QoS updated; applies on next boot or after remove/re-add',
+						'Volume QoS updated; an existing attached disk applies it only after detach/re-attach or VM recreation/new attachment',
 					errorMessage: 'Failed to update volume QoS'
 				}
 			);

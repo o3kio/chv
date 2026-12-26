@@ -101,9 +101,41 @@ describe('disk-qos form helpers (#1258)', () => {
 	});
 
 	it('states the backend and no-live-change contract honestly', () => {
-		expect(DISK_QOS_LIVE_CHANGE_NOTE).toContain('next created (VM boot) or re-added');
-		expect(DISK_QOS_LIVE_CHANGE_NOTE).toContain('cannot change a live disk QoS in place');
+		expect(DISK_QOS_LIVE_CHANGE_NOTE).toContain('created or newly attached');
+		expect(DISK_QOS_LIVE_CHANGE_NOTE).toContain('detach/re-attach or VM recreation/new attachment');
+		expect(DISK_QOS_LIVE_CHANGE_NOTE).toContain('never live');
+		expect(DISK_QOS_LIVE_CHANGE_NOTE).not.toContain('next boot');
 		expect(DISK_QOS_BACKEND_NOTE).toContain('Cloud Hypervisor per-disk token buckets');
 		expect(DISK_QOS_BACKEND_NOTE).toContain('not cgroups');
+	});
+
+	it('accepts cleared nullish and numeric input values safely', () => {
+		expect(
+			validateDiskQosForm({
+				...emptyDiskQosForm(),
+				maxBytesPerSec: null as unknown as string,
+				maxIops: undefined as unknown as string
+			})
+		).toEqual({});
+		expect(
+			buildDiskQosPayload({
+				...emptyDiskQosForm(),
+				maxBytesPerSec: null as unknown as string,
+				maxIops: undefined as unknown as string
+			})
+		).toBeNull();
+		expect(
+			buildDiskQosPayload({
+				...emptyDiskQosForm(),
+				maxBytesPerSec: 1_048_576 as unknown as string,
+				maxIops: 500 as unknown as string
+			})
+		).toEqual({ max_bytes_per_sec: 1_048_576, max_iops: 500 });
+		expect(
+			validateDiskQosForm({
+				...emptyDiskQosForm(),
+				maxIops: 0 as unknown as string
+			})
+		).toEqual({ maxIops: 'Must be a positive whole number' });
 	});
 });

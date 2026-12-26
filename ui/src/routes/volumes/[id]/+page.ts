@@ -39,7 +39,7 @@ function buildConfiguration(
 			label: 'Disk QoS',
 			value: formatDiskQos(summary.qos),
 			subtext:
-				'Cloud Hypervisor per-disk token buckets; changes apply on next boot or after remove/re-add.'
+				'Cloud Hypervisor per-disk token buckets; changes for an attached disk apply only after detach/re-attach or VM recreation/new attachment.'
 		},
 		{ label: 'Attached instance', value: summary.attached_vm_name || summary.attached_vm_id || '' }
 	];

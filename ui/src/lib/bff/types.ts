@@ -448,8 +448,9 @@ export type GetVmConsoleUrlResponse = {
 };
 
 // #1258: per-disk I/O QoS (Cloud Hypervisor token buckets). Rates are per
-// second; bursts require their matching rate. Changes apply on next boot or
-// after remove/re-add, never live.
+// second; bursts require their matching rate. Applied when a disk is created
+// or newly attached; changes for an existing attached disk take effect only
+// after detach/re-attach or VM recreation/new attachment, never live.
 export type DiskQos = {
 	max_bytes_per_sec?: number;
 	max_iops?: number;

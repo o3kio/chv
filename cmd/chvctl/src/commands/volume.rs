@@ -45,11 +45,14 @@ pub enum VolumeCommands {
         #[arg(long, value_name = "IOPS")]
         max_iops_burst: Option<i64>,
     },
-    /// Update a volume's durable per-disk QoS (next boot or remove/re-add only)
+    /// Update a volume's durable per-disk QoS (existing attachments require
+    /// detach/re-attach or VM recreation; never live)
     ///
     /// Replaces the whole QoS configuration (absent fields are cleared).
-    /// Cloud Hypervisor enforces the token buckets only when a disk is created
-    /// or re-added; this command never changes a live disk's limits.
+    /// Cloud Hypervisor enforces the token buckets when a disk is created or
+    /// newly attached; for an existing attached disk, changes take effect only
+    /// after detach/re-attach or VM recreation/new attachment. This command
+    /// never changes a live disk's limits.
     UpdateQos {
         /// Volume identifier
         volume_id: String,

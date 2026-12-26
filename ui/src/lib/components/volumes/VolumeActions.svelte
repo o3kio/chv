@@ -115,7 +115,7 @@
 				variant="secondary"
 				size="sm"
 				disabled={pendingAction !== null}
-				title="Applies on next boot or after remove/re-add; never live"
+				title="For an existing attached disk, changes take effect only after detach/re-attach or VM recreation/new attachment; never live"
 				onclick={() => handleActionClick('edit-qos')}
 			>
 				<Activity size={14} />

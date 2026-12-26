@@ -332,9 +332,12 @@ Live-change limitation and update behavior:
 
 - QoS changes (BFF `POST /v1/volumes/mutate` action `update_qos`, `chvctl
   volume update-qos`, and the volume UI) update durable volume desired state
-  only. They take effect on the disk's **next boot / VM create** or after an
-  operator **removes and re-adds** the disk. CHV does **not** apply QoS changes
-  to a live running disk and does not claim live-change support.
+  only. CHV emits QoS into a disk payload when the disk is created or newly
+  attached; start/respawn replays the existing `vm-config.json` and reboot uses
+  the existing VMM config, so changes for an existing attached disk take effect
+  only after **detach/re-attach** or **VM recreation/new attachment**. CHV does
+  **not** apply QoS changes to a live running disk and does not claim
+  live-change support.
 - `chvctl vm disk add` and `chvctl volume create` accept `--max-bytes-per-sec`,
   `--max-iops`, `--max-bytes-burst`, and `--max-iops-burst`; QoS is optional.
   `chvctl volume update-qos <volume_id> ...` replaces the whole configuration

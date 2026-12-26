@@ -64,7 +64,7 @@
 			label: 'Disk QoS',
 			value: formatDiskQos(summary.qos),
 			subtext:
-				'Cloud Hypervisor per-disk token buckets; applied at disk create or re-add (not live).'
+				'Cloud Hypervisor per-disk token buckets; changes for an attached disk apply only after detach/re-attach or VM recreation/new attachment (not live).'
 		},
 		{
 			label: 'Desired generation',

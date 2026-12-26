@@ -27,8 +27,8 @@
 	>
 		<Input
 			id={`${idPrefix}-qos-bytes`}
-			type="number"
-			min={1}
+			type="text"
+			inputmode="numeric"
 			bind:value={values.maxBytesPerSec}
 			placeholder="e.g. 104857600"
 			{disabled}
@@ -37,8 +37,8 @@
 	<FormField label="Max IOPS" error={errors.maxIops} labelFor={`${idPrefix}-qos-iops`}>
 		<Input
 			id={`${idPrefix}-qos-iops`}
-			type="number"
-			min={1}
+			type="text"
+			inputmode="numeric"
 			bind:value={values.maxIops}
 			placeholder="e.g. 5000"
 			{disabled}
@@ -52,8 +52,8 @@
 	>
 		<Input
 			id={`${idPrefix}-qos-bytes-burst`}
-			type="number"
-			min={1}
+			type="text"
+			inputmode="numeric"
 			bind:value={values.maxBytesBurst}
 			placeholder="optional"
 			{disabled}
@@ -67,8 +67,8 @@
 	>
 		<Input
 			id={`${idPrefix}-qos-iops-burst`}
-			type="number"
-			min={1}
+			type="text"
+			inputmode="numeric"
 			bind:value={values.maxIopsBurst}
 			placeholder="optional"
 			{disabled}

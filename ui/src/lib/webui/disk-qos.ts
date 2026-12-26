@@ -1,8 +1,9 @@
 // Shared per-disk I/O QoS form helpers (#1258). Mirrors the backend
 // `DiskQos` validation: positive integers only, bursts require their matching
 // sustained rate, and all-blank means "no QoS configured". QoS is enforced by
-// Cloud Hypervisor token buckets at disk create / add-disk time; edits apply
-// on the next boot or after remove/re-add, never to a live disk.
+// Cloud Hypervisor token buckets when a disk is created or newly attached;
+// changes for an existing attached disk take effect only after detach/re-attach
+// or VM recreation/new attachment, never on a live disk.
 import type { DiskQos, MutateVolumeRequest } from '#lib/bff/types.ts';
 
 export type DiskQosFormValues = {
@@ -20,7 +21,7 @@ export type DiskQosFormErrors = {
 };
 
 export const DISK_QOS_LIVE_CHANGE_NOTE =
-	'QoS applies when the disk is next created (VM boot) or re-added; CHV cannot change a live disk QoS in place.';
+	'QoS applies when a disk is created or newly attached; for an existing attached disk, changes take effect only after detach/re-attach or VM recreation/new attachment, never live.';
 
 export const DISK_QOS_BACKEND_NOTE =
 	'Enforced by Cloud Hypervisor per-disk token buckets (not cgroups). Rates are per second; bursts are optional one-time allowances and require their matching rate.';
@@ -42,7 +43,12 @@ export function diskQosFormFrom(qos?: DiskQos | null): DiskQosFormValues {
 	};
 }
 
-function parsePositive(raw: string): number | null | 'invalid' {
+function parsePositive(raw: string | number | null | undefined): number | null | 'invalid' {
+	if (raw === null || raw === undefined) return null;
+	if (typeof raw === 'number') {
+		if (!Number.isSafeInteger(raw) || raw <= 0) return 'invalid';
+		return raw;
+	}
 	const trimmed = raw.trim();
 	if (trimmed === '') return null;
 	if (!/^\d+$/.test(trimmed)) return 'invalid';

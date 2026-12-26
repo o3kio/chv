@@ -616,8 +616,9 @@ pub async fn create_volume(
     }
 
     // #1258: optional per-volume disk QoS. Persisted on the volume row and
-    // carried into VM create/attach disk payloads; takes effect when a disk is
-    // next created (VM boot) or re-added, never live.
+    // carried into VM create/attach disk payloads; applied when a disk is
+    // created or newly attached. For an existing attached disk, changes take
+    // effect only after detach/re-attach or VM recreation/new attachment.
     let qos = parse_disk_qos(payload.get("qos"), "qos")?;
 
     // Both node checks and the authority resolution share one NodeId
@@ -979,10 +980,12 @@ pub async fn mutate_volume(
 }
 
 /// #1258: update a volume's durable per-disk QoS. QoS is enforced by Cloud
-/// Hypervisor token buckets only when a disk is created (VM boot) or re-added
-/// to a running VM, so this mutation changes durable desired state only and
-/// never claims a live QoS change. Audited through the request's outbox ticket
-/// in the same transaction as the row update.
+/// Hypervisor token buckets when a disk is created or newly attached; existing
+/// attached disks are not rebuilt on start/respawn/reboot, so this mutation
+/// changes durable desired state only. For an existing attached disk the new
+/// values take effect only after detach/re-attach or VM recreation/new
+/// attachment, never live. Audited through the request's outbox ticket in the
+/// same transaction as the row update.
 async fn update_volume_qos(
     claims: &crate::auth::Claims,
     state: &AppState,
@@ -1058,7 +1061,7 @@ async fn update_volume_qos(
     state.cache.invalidate("overview").await;
     let summary = match qos {
         Some(qos) => format!(
-            "Updated QoS for volume '{}': max_bytes_per_sec={:?}, max_iops={:?}, max_bytes_burst={:?}, max_iops_burst={:?} (applies on next boot or after remove/re-add)",
+            "Updated QoS for volume '{}': max_bytes_per_sec={:?}, max_iops={:?}, max_bytes_burst={:?}, max_iops_burst={:?} (for an existing attached disk, takes effect only after detach/re-attach or VM recreation/new attachment; never live)",
             volume_id,
             qos.max_bytes_per_sec,
             qos.max_iops,
@@ -1066,7 +1069,7 @@ async fn update_volume_qos(
             qos.max_iops_burst
         ),
         None => format!(
-            "Cleared QoS for volume '{}' (applies on next boot or after remove/re-add)",
+            "Cleared QoS for volume '{}' (for an existing attached disk, takes effect only after detach/re-attach or VM recreation/new attachment; never live)",
             volume_id
         ),
     };
