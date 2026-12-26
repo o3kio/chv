@@ -65,6 +65,31 @@ pub trait MutationService: Send + Sync {
         audit: Option<&crate::audit::AuditOutboxTicket>,
     ) -> Result<MutateVmResponse, BffError>;
 
+    /// #1249: `mutate_vm` with an optional caller-supplied idempotency key
+    /// for the journal-only `"nmi"` diagnostic action.
+    ///
+    /// The default fails closed when an operation id is supplied, so a test
+    /// double or alternate adapter cannot silently drop it; adapters that
+    /// support NMI override this to validate/reuse the id and otherwise mint
+    /// a fresh `nmi-<resource-id>` key per invocation.
+    async fn mutate_vm_with_audit_and_operation_id(
+        &self,
+        vm_id: String,
+        action: String,
+        force: bool,
+        operation_id: Option<String>,
+        requested_by: String,
+        audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        if operation_id.is_some() {
+            return Err(BffError::BadRequest(
+                "operation_id is not supported by this mutation adapter".into(),
+            ));
+        }
+        self.mutate_vm(vm_id, action, force, requested_by, audit)
+            .await
+    }
+
     async fn migrate_vm(
         &self,
         vm_id: String,

@@ -3,6 +3,7 @@
 	import Button from '#lib/components/primitives/Button.svelte';
 	import ResourceDetailHeader from '#lib/components/shell/ResourceDetailHeader.svelte';
 	import VmDetailActions from '#lib/components/vms/VmDetailActions.svelte';
+	import VmDetailNmiDialog from '#lib/components/vms/VmDetailNmiDialog.svelte';
 	import VmMetadataEditDialog from '#lib/components/vms/VmMetadataEditDialog.svelte';
 	import { getStoredToken } from '#lib/api/client.ts';
 	import { updateVmMetadata } from '#lib/bff/vms.ts';
@@ -55,6 +56,15 @@
 	let renamePending = $state(false);
 	let renameInputEl = $state<HTMLInputElement | null>(null);
 	let metadataDialogOpen = $state(false);
+	let nmiDialogOpen = $state(false);
+
+	function handleAction(actionId: string) {
+		if (actionId === 'nmi') {
+			nmiDialogOpen = true;
+			return;
+		}
+		onAction(actionId);
+	}
 
 	const editDisabledReason = $derived(
 		canEditMetadata ? undefined : 'Requires operator or admin role'
@@ -194,7 +204,7 @@
 				Edit metadata
 			</Button>
 		{/if}
-		<VmDetailActions actions={instanceActions} {onAction} instanceName={title} />
+		<VmDetailActions actions={instanceActions} onAction={handleAction} instanceName={title} />
 	{/snippet}
 </ResourceDetailHeader>
 
@@ -206,6 +216,8 @@
 	{labels}
 	{desiredGeneration}
 />
+
+<VmDetailNmiDialog bind:open={nmiDialogOpen} {vmId} vmName={title} />
 
 <style>
 	.title-row {

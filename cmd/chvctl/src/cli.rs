@@ -113,6 +113,7 @@ impl Commands {
         match self {
             Commands::Vm { command } => match command {
                 vm::VmCommands::Delete { vm_id } => Some(("delete VM", vm_id)),
+                vm::VmCommands::Nmi { vm_id } => Some(("inject NMI into", vm_id)),
                 vm::VmCommands::Disk {
                     command: vm::VmDiskCommands::Detach { volume_id, .. },
                 } => Some(("detach disk", volume_id)),

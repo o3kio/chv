@@ -92,6 +92,14 @@ pub enum VmCommands {
         /// VM identifier
         vm_id: String,
     },
+    /// Inject a non-maskable interrupt (NMI) into a running VM
+    ///
+    /// Diagnostic only: this may crash the guest OS. It does not reboot or
+    /// recover the VM. Requires admin privileges and confirmation.
+    Nmi {
+        /// VM identifier
+        vm_id: String,
+    },
     /// Migrate a VM to another node
     Migrate {
         /// VM identifier
@@ -722,6 +730,15 @@ pub async fn execute_with_confirmation(
             let body = json!({ "vm_id": vm_id });
             let resp = client.post("/v1/vms/delete", &body).await?;
             output::print_status(format, delete_acceptance_line(&vm_id, &resp)?);
+            output::print_value(&resp, format)?;
+        }
+        VmCommands::Nmi { vm_id } => {
+            eprintln!("{NMI_CRASH_WARNING}");
+            confirmation.confirm("inject NMI into", &vm_id)?;
+            let operation_id = generate_nmi_operation_id();
+            let body = build_nmi_body(&vm_id, &operation_id);
+            let resp = client.post("/v1/vms/mutate", &body).await?;
+            output::print_status(format, nmi_acceptance_line(&vm_id, &operation_id, &resp)?);
             output::print_value(&resp, format)?;
         }
         VmCommands::Migrate {
@@ -1999,6 +2016,45 @@ fn create_acceptance_line(name: &str, resp: &Value) -> Result<String, CliError> 
     })
 }
 
+/// #1249: explicit warning shown before the NMI confirmation prompt.
+pub const NMI_CRASH_WARNING: &str =
+    "Warning: injecting an NMI is a guest diagnostic. This may crash the guest OS.";
+
+/// #1249: fresh per-invocation idempotency key for the journal-only NMI
+/// action. NMI does not advance the desired generation, so each operator
+/// invocation must carry a distinct safe id.
+fn generate_nmi_operation_id() -> String {
+    format!("nmi-{}", chv_common::gen_resource_id())
+}
+
+fn build_nmi_body(vm_id: &str, operation_id: &str) -> Value {
+    json!({
+        "vm_id": vm_id,
+        "action": "nmi",
+        "force": false,
+        "operation_id": operation_id,
+    })
+}
+
+/// #1249: acceptance of a journal-only diagnostic is not proof the guest
+/// reacted or even survived; never claim recovery or completion here.
+fn nmi_acceptance_line(vm_id: &str, operation_id: &str, resp: &Value) -> Result<String, CliError> {
+    if resp.get("accepted").and_then(Value::as_bool) != Some(true) {
+        return Err(CliError::Task(format!(
+            "NMI injection into VM {vm_id} was not accepted: {resp}"
+        )));
+    }
+    let task_id = resp
+        .get("task_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .unwrap_or(operation_id);
+    Ok(format!(
+        "NMI injection into VM {vm_id} accepted (operation {task_id}); this is a \
+         diagnostic side effect and does not reboot or recover the guest."
+    ))
+}
+
 /// #970: delete is asynchronous and the endpoint may replay a recorded
 /// outcome. Only claim success when the response says the request was
 /// accepted; disclose a replayed status instead of claiming completion.
@@ -2018,9 +2074,10 @@ fn delete_acceptance_line(vm_id: &str, resp: &Value) -> Result<String, CliError>
 #[cfg(test)]
 mod tests {
     use super::{
-        build_vm_list_body, build_vm_set_body, create_acceptance_line, delete_acceptance_line,
-        parse_size_bytes, parse_vm_labels, read_import_file, resolve_cloud_init_userdata,
-        validate_storage_class,
+        build_nmi_body, build_vm_list_body, build_vm_set_body, create_acceptance_line,
+        delete_acceptance_line, generate_nmi_operation_id, nmi_acceptance_line, parse_size_bytes,
+        parse_vm_labels, read_import_file, resolve_cloud_init_userdata, validate_storage_class,
+        NMI_CRASH_WARNING,
     };
 
     #[test]
@@ -2323,5 +2380,60 @@ mod tests {
         assert!(empty.to_string().contains("at least one"));
         let err = parse_vm_labels(&["=value".to_string()]).expect_err("empty key rejected");
         assert!(err.to_string().contains("empty"));
+    }
+    #[test]
+    fn vm_nmi_body_matches_the_bff_contract_and_operation_ids_are_fresh() {
+        let first = generate_nmi_operation_id();
+        let second = generate_nmi_operation_id();
+        assert!(first.starts_with("nmi-"), "{first}");
+        assert!(second.starts_with("nmi-"), "{second}");
+        assert_ne!(first, second, "each invocation gets a fresh operation id");
+        chv_common::validate_safe_id(&first).expect("generated operation id is a safe id");
+        chv_common::validate_safe_id(&second).expect("generated operation id is a safe id");
+
+        let body = build_nmi_body("vm-1", &first);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "vm_id": "vm-1",
+                "action": "nmi",
+                "force": false,
+                "operation_id": first,
+            })
+        );
+    }
+
+    #[test]
+    fn vm_nmi_warning_and_acceptance_are_truthful() {
+        assert!(
+            NMI_CRASH_WARNING.contains("This may crash the guest OS"),
+            "{NMI_CRASH_WARNING}"
+        );
+        let accepted = nmi_acceptance_line(
+            "vm-1",
+            "nmi-op",
+            &serde_json::json!({ "accepted": true, "task_id": "nmi-op" }),
+        )
+        .expect("accepted NMI has a line");
+        assert!(
+            accepted.contains("vm-1") && accepted.contains("nmi-op"),
+            "{accepted}"
+        );
+        assert!(
+            accepted.contains("does not reboot or recover"),
+            "{accepted}"
+        );
+        assert!(!accepted.contains("crashed successfully"), "{accepted}");
+
+        let refused = nmi_acceptance_line(
+            "vm-1",
+            "nmi-op",
+            &serde_json::json!({ "accepted": false, "code": "INJECT_NMI_VM_NOT_RUNNING" }),
+        )
+        .expect_err("unaccepted NMI must fail loudly");
+        assert!(
+            refused.to_string().contains("was not accepted"),
+            "{refused}"
+        );
     }
 }

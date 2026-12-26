@@ -1426,9 +1426,33 @@ pub struct MockCloudHypervisorAdapter {
     pub next_snapshot_error: Arc<Mutex<Option<ChvError>>>,
     /// VM ids passed to `pause_vm`, in call order.
     pub pause_calls: Arc<Mutex<Vec<String>>>,
+    /// VM ids passed to `inject_nmi`, in call order. NMI never changes VM
+    /// state (the mock leaves `vm_states` untouched success or failure).
+    pub nmi_calls: Arc<Mutex<Vec<String>>>,
+    /// Typed one-shot `inject_nmi` failure. Consumed after recording the call;
+    /// the VM state is left unchanged.
+    pub next_nmi_error: Arc<Mutex<Option<ChvError>>>,
+    /// One-shot deterministic park inside `inject_nmi` after the call is
+    /// recorded and before it returns: `nmi_started` fires and the call waits
+    /// for `nmi_release`.
+    pub nmi_park: Arc<Mutex<bool>>,
+    pub nmi_started: Arc<tokio::sync::Notify>,
+    pub nmi_release: Arc<tokio::sync::Notify>,
     /// Typed one-shot `pause_vm` failure. The pause attempt is still recorded
     /// in `pause_calls`/`lifecycle_calls`; the VM state is left unchanged.
     pub next_pause_error: Arc<Mutex<Option<ChvError>>>,
+    /// Typed one-shot `stop_vm` failure. The VM state is left unchanged.
+    pub next_stop_error: Arc<Mutex<Option<ChvError>>>,
+    /// One-shot deterministic park inside `pause_vm` after the call is
+    /// recorded and before the required VM state changes.
+    pub pause_park: Arc<Mutex<bool>>,
+    pub pause_started: Arc<tokio::sync::Notify>,
+    pub pause_release: Arc<tokio::sync::Notify>,
+    /// One-shot deterministic park inside `stop_vm` before the required VM
+    /// state changes.
+    pub stop_park: Arc<Mutex<bool>>,
+    pub stop_started: Arc<tokio::sync::Notify>,
+    pub stop_release: Arc<tokio::sync::Notify>,
     /// E07: hot-plugged disks in call order: `(vm_id, path, read_only)`.
     pub added_disks: Arc<Mutex<Vec<(String, std::path::PathBuf, bool)>>>,
     /// m4: the full hot-plug params in call order, so a test can assert the
@@ -1642,9 +1666,38 @@ impl MockCloudHypervisorAdapter {
         *self.vm_info_platform_override.lock().unwrap() = platform.into();
     }
 
+    /// Arm a one-shot typed `inject_nmi` failure. The attempt is still
+    /// recorded in `nmi_calls`; the VM state is left unchanged.
+    pub fn fail_next_nmi_with(&self, error: ChvError) {
+        *self.next_nmi_error.lock().unwrap() = Some(error);
+    }
+
+    /// Park the next `inject_nmi` call after it records the call and fires
+    /// `nmi_started`/awaits `nmi_release`. One-shot.
+    pub fn park_next_nmi(&self) {
+        *self.nmi_park.lock().unwrap() = true;
+    }
+
     /// Arm a one-shot typed `pause_vm` failure.
     pub fn fail_next_pause_with(&self, error: ChvError) {
         *self.next_pause_error.lock().unwrap() = Some(error);
+    }
+
+    /// Arm a one-shot typed `stop_vm` failure.
+    pub fn fail_next_stop_with(&self, error: ChvError) {
+        *self.next_stop_error.lock().unwrap() = Some(error);
+    }
+
+    /// Park the next `pause_vm` call after it records the call and fires
+    /// `pause_started`/awaits `pause_release`. One-shot.
+    pub fn park_next_pause(&self) {
+        *self.pause_park.lock().unwrap() = true;
+    }
+
+    /// Park the next `stop_vm` call after it fires `stop_started`/awaits
+    /// `stop_release`. One-shot.
+    pub fn park_next_stop(&self) {
+        *self.stop_park.lock().unwrap() = true;
     }
 
     /// Arm a one-shot typed `snapshot_vm` failure.
@@ -1747,6 +1800,22 @@ impl MockCloudHypervisorAdapter {
             .unwrap()
             .insert(vm_id.to_string(), state.to_string());
     }
+
+    /// NMI side effect without acquiring the per-VM lifecycle lock. Callers
+    /// MUST hold `vm_op_lock(vm_id)` (or call through a trait method that
+    /// does). Mirrors the process adapter's low-level NMI path.
+    async fn inject_nmi_locked(&self, vm_id: &str) -> Result<(), ChvError> {
+        self.nmi_calls.lock().unwrap().push(vm_id.to_string());
+        if let Some(error) = self.next_nmi_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        if std::mem::take(&mut *self.nmi_park.lock().unwrap()) {
+            self.nmi_started.notify_one();
+            self.nmi_release.notified().await;
+        }
+        // Diagnostic side effect only: never mutate recorded VM state.
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -1756,6 +1825,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         config: &VmConfig,
         _operation_id: Option<&str>,
     ) -> Result<String, ChvError> {
+        let _lifecycle = self.vm_op_lock(&config.vm_id).lock_owned().await;
         if std::mem::take(&mut *self.park_create.lock().unwrap()) {
             self.create_parked.notify_one();
             std::future::pending::<()>().await;
@@ -1801,6 +1871,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         vm_id: &str,
         _operation_id: Option<&str>,
     ) -> Result<BootObservation, ChvError> {
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
         self.start_calls.lock().unwrap().push(vm_id.to_string());
         if std::mem::take(&mut *self.start_not_found.lock().unwrap()) {
             return Err(ChvError::NotFound {
@@ -1840,6 +1911,14 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         _force: bool,
         _operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        if std::mem::take(&mut *self.stop_park.lock().unwrap()) {
+            self.stop_started.notify_one();
+            self.stop_release.notified().await;
+        }
+        if let Some(error) = self.next_stop_error.lock().unwrap().take() {
+            return Err(error);
+        }
         if self.vms.lock().unwrap().contains_key(vm_id) {
             self.vm_states
                 .lock()
@@ -1850,6 +1929,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
     }
 
     async fn delete_vm(&self, vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
         if *self.fail_delete.lock().unwrap() {
             return Err(ChvError::Internal {
                 reason: "forced delete failure (fail_delete knob)".to_string(),
@@ -1890,6 +1970,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         vm_id: &str,
         _operation_id: Option<&str>,
     ) -> Result<BootObservation, ChvError> {
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
         if *self.fail_start.lock().unwrap() {
             return Err(ChvError::Internal {
                 reason: "forced reboot failure (fail_start knob)".to_string(),
@@ -1905,6 +1986,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
     }
 
     async fn pause_vm(&self, vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
         self.pause_calls.lock().unwrap().push(vm_id.to_string());
         self.lifecycle_calls
             .lock()
@@ -1912,6 +1994,10 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             .push(format!("pause:{vm_id}"));
         if let Some(error) = self.next_pause_error.lock().unwrap().take() {
             return Err(error);
+        }
+        if std::mem::take(&mut *self.pause_park.lock().unwrap()) {
+            self.pause_started.notify_one();
+            self.pause_release.notified().await;
         }
         if self.vms.lock().unwrap().contains_key(vm_id) {
             self.vm_states
@@ -1923,6 +2009,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
     }
 
     async fn resume_vm(&self, vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
         self.resume_calls.lock().unwrap().push(vm_id.to_string());
         self.lifecycle_calls
             .lock()
@@ -1942,12 +2029,44 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         Ok(())
     }
 
-    async fn power_button(
+    async fn power_button(&self, vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        Ok(())
+    }
+
+    async fn inject_nmi(&self, vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        self.inject_nmi_locked(vm_id).await
+    }
+
+    /// #1249 review: mirror the process adapter's atomic Running proof + NMI
+    /// send under the same per-VM lifecycle lock used by pause/stop.
+    async fn inject_nmi_if_running(
         &self,
-        _vm_id: &str,
+        vm_id: &str,
         _operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
-        Ok(())
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        let info = match self.vm_info(vm_id).await {
+            Ok(info) => info,
+            Err(error @ ChvError::NotFound { .. }) => return Err(error),
+            Err(error) => {
+                return Err(ChvError::Precondition {
+                    code: "INJECT_NMI_VM_STATE_UNOBSERVED".to_string(),
+                    reason: format!("vm {vm_id} live state could not be read before NMI: {error}"),
+                });
+            }
+        };
+        if !info.state.eq_ignore_ascii_case("Running") {
+            return Err(ChvError::Precondition {
+                code: "INJECT_NMI_VM_NOT_RUNNING".to_string(),
+                reason: format!(
+                    "vm {vm_id} is in state {:?}, not Running; refusing NMI",
+                    info.state
+                ),
+            });
+        }
+        self.inject_nmi_locked(vm_id).await
     }
 
     async fn resize_vm(
@@ -1957,6 +2076,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         memory_bytes: Option<u64>,
         _operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
         if let Some(error) = self.next_resize_error.lock().unwrap().take() {
             return Err(error);
         }
@@ -2067,6 +2187,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         platform: &chv_common::platform::PlatformIdentity,
         _operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
         self.update_platform_calls
             .lock()
             .unwrap()
@@ -2093,6 +2214,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         platform: Option<&chv_common::platform::PlatformIdentity>,
         _operation_id: Option<&str>,
     ) -> Result<ComputeUpdateOutcome, ChvError> {
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
         if let Some(identity) = platform {
             identity
                 .validate_with_vm_id(vm_id)
@@ -2318,6 +2440,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         new_size_bytes: u64,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
         self.resize_disk_calls.lock().unwrap().push((
             vm_id.to_string(),
             disk_id.to_string(),
@@ -2336,6 +2459,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         destination: &str,
         _operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
         if let Some(error) = self.next_snapshot_error.lock().unwrap().take() {
             return Err(error);
         }
@@ -2357,10 +2481,11 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
 
     async fn restore_snapshot(
         &self,
-        _vm_id: &str,
+        vm_id: &str,
         _source: &str,
         _operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
         Ok(())
     }
 
@@ -2370,6 +2495,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         snapshot_dir: &str,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
         if let Some(error) = self
             .next_restore_snapshot_fresh_error
             .lock()
@@ -2707,6 +2833,131 @@ mod tests {
         match error {
             ChvError::LeaseRefused { code, message, .. } => (code, message),
             other => panic!("expected lease refusal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn inject_nmi_records_calls_and_scripted_failure_without_changing_state() {
+        let adapter = MockCloudHypervisorAdapter::default();
+        adapter.seed_vm("vm-nmi", "Running");
+        adapter
+            .inject_nmi("vm-nmi", Some("op-nmi-1"))
+            .await
+            .expect("default inject_nmi succeeds");
+        assert_eq!(
+            adapter.nmi_calls.lock().unwrap().as_slice(),
+            ["vm-nmi".to_string()]
+        );
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-nmi")
+                .map(String::as_str),
+            Some("Running")
+        );
+
+        adapter.fail_next_nmi_with(ChvError::Precondition {
+            code: "INJECT_NMI_VM_NOT_RUNNING".to_string(),
+            reason: "scripted NMI refusal".to_string(),
+        });
+        let error = adapter
+            .inject_nmi("vm-nmi", Some("op-nmi-2"))
+            .await
+            .expect_err("scripted failure must surface");
+        assert!(
+            matches!(
+                error,
+                ChvError::Precondition { ref code, .. } if code == "INJECT_NMI_VM_NOT_RUNNING"
+            ),
+            "unexpected scripted error: {error:?}"
+        );
+        assert_eq!(
+            adapter.nmi_calls.lock().unwrap().as_slice(),
+            ["vm-nmi".to_string(), "vm-nmi".to_string()]
+        );
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-nmi")
+                .map(String::as_str),
+            Some("Running"),
+            "successful and failed NMI calls leave VM state untouched"
+        );
+
+        // The scripted failure is one-shot.
+        adapter
+            .inject_nmi("vm-nmi", Some("op-nmi-3"))
+            .await
+            .expect("one-shot failure is consumed");
+        assert_eq!(adapter.nmi_calls.lock().unwrap().len(), 3);
+    }
+
+    /// #1249 Low 2 review: every lifecycle/snapshot adapter method waits on
+    /// the same per-VM lock as NMI, so a direct adapter call cannot interleave
+    /// with NMI admission or another lifecycle transition.
+    #[tokio::test]
+    async fn lifecycle_and_snapshot_methods_wait_for_per_vm_lock() {
+        for op in [
+            "start",
+            "reboot",
+            "power_button",
+            "snapshot",
+            "restore",
+            "restore_fresh",
+        ] {
+            let adapter = Arc::new(MockCloudHypervisorAdapter::default());
+            let vm_id = "vm-locked-lifecycle";
+            adapter.seed_vm(vm_id, "Running");
+            let held = adapter.vm_op_lock(vm_id).lock_owned().await;
+            let task = tokio::spawn({
+                let adapter = adapter.clone();
+                let vm_id = vm_id.to_string();
+                async move {
+                    match op {
+                        "start" => adapter.start_vm(&vm_id, Some("op-start")).await.map(|_| ()),
+                        "reboot" => adapter
+                            .reboot_vm(&vm_id, Some("op-reboot"))
+                            .await
+                            .map(|_| ()),
+                        "power_button" => adapter.power_button(&vm_id, Some("op-power")).await,
+                        "snapshot" => {
+                            adapter
+                                .snapshot_vm(&vm_id, "/snapshots/snap-1", Some("op-snapshot"))
+                                .await
+                        }
+                        "restore" => {
+                            adapter
+                                .restore_snapshot(&vm_id, "/snapshots/snap-1", Some("op-restore"))
+                                .await
+                        }
+                        "restore_fresh" => {
+                            adapter
+                                .restore_snapshot_fresh(
+                                    &vm_id,
+                                    "/snapshots/snap-1",
+                                    Some("op-restore-fresh"),
+                                )
+                                .await
+                        }
+                        other => panic!("unknown operation {other}"),
+                    }
+                }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            assert!(
+                !task.is_finished(),
+                "{op} must wait for the per-VM lifecycle lock"
+            );
+            drop(held);
+            tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                .await
+                .unwrap_or_else(|_| panic!("{op} did not finish after lock release"))
+                .unwrap_or_else(|error| panic!("{op} task panicked: {error}"))
+                .unwrap_or_else(|error| panic!("{op} failed after lock release: {error:?}"));
         }
     }
 

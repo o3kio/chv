@@ -205,7 +205,7 @@
 			status: contextMenuInstance.status,
 			role: getStoredRole(),
 			pendingAction
-		})}
+		}).filter((action) => action.id !== 'nmi')}
 		onAction={handleInstanceAction}
 		onOpenChange={(open) => { contextMenuOpen = open; }}
 		onClose={closeContextMenu}

@@ -35252,6 +35252,7 @@ fake_core_preflight_agent_impl!(
     pause_vm(proto::PauseVmRequest),
     resume_vm(proto::ResumeVmRequest),
     power_button_vm(proto::PowerButtonVmRequest),
+    inject_nmi_vm(proto::InjectNmiVmRequest),
     attach_volume(proto::AttachVolumeRequest),
     detach_volume(proto::DetachVolumeRequest),
     resize_volume(proto::ResizeVolumeRequest),
@@ -35852,4 +35853,1769 @@ async fn explicit_legacy_authority_keeps_legacy_shared_admission_unchanged() {
     // The legacy lane is selected at the persisted-operation boundary, not a
     // Core row.
     assert!(operation_id.starts_with("MigrateVm-"));
+}
+
+// ---------------------------------------------------------------------------
+// #1249: NMI injection control-plane admission
+// ---------------------------------------------------------------------------
+
+fn inject_nmi_vm_request(
+    node_id: &str,
+    vm_id: &str,
+    operation_id: &str,
+) -> proto::InjectNmiVmRequest {
+    proto::InjectNmiVmRequest {
+        meta: Some(proto::RequestMeta {
+            operation_id: operation_id.into(),
+            requested_by: "test-user".into(),
+            target_node_id: node_id.into(),
+            desired_state_version: "auto".into(),
+            request_unix_ms: 1000,
+        }),
+        node_id: node_id.into(),
+        vm_id: vm_id.into(),
+    }
+}
+
+fn inject_nmi_audit_insert(
+    outbox_id: &str,
+    audit_id: &str,
+    vm_id: &str,
+    operation_id: &str,
+) -> AuditOutboxInsert {
+    AuditOutboxInsert {
+        outbox_id: outbox_id.into(),
+        audit_id: audit_id.into(),
+        payload: AuditLogInsert {
+            occurred_at_ms: chv_common::now_unix_ms(),
+            actor_id: "test-user".into(),
+            actor_username: "test-user".into(),
+            actor_role: "operator".into(),
+            action: "InjectNmiVm".into(),
+            method: "gRPC".into(),
+            path: "chv.controlplane.node.v1.LifecycleService/InjectNmiVm".into(),
+            resource_kind: Some("vm".into()),
+            resource_id: Some(vm_id.into()),
+            outcome: "success".into(),
+            status_code: 200,
+            correlation_id: None,
+            operation_id: Some(operation_id.into()),
+            source_ip: None,
+            metadata: r#"{"transport":"grpc","auth_source":"mtls"}"#.into(),
+        },
+        created_at_ms: chv_common::now_unix_ms(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn assert_inject_nmi_refused_without_side_effects(
+    service: &crate::lifecycle::LifecycleServiceImplementation,
+    pool: &StorePool,
+    node_id: &str,
+    vm_id: &str,
+    operation_id: &str,
+    expected_status: u16,
+    expected_code: &str,
+    message_needle: &str,
+    context: &str,
+) {
+    use crate::audit_coupling::AdoptedAudit;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let before_operations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let before_outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let insert = inject_nmi_audit_insert(
+        &format!("ob-{operation_id}"),
+        &format!("audit-{operation_id}"),
+        vm_id,
+        operation_id,
+    );
+    let committed = AtomicBool::new(false);
+    let audit = AdoptedAudit::new(&insert, &committed);
+    let error = service
+        .inject_nmi_vm(
+            inject_nmi_vm_request(node_id, vm_id, operation_id),
+            Some(&audit),
+        )
+        .await
+        .expect_err(context);
+    match &error {
+        ControlPlaneServiceError::ClusterApi {
+            status,
+            code,
+            message,
+        } => {
+            assert_eq!(*status, expected_status, "{context}: status");
+            assert_eq!(code, expected_code, "{context}: code");
+            assert!(
+                message.contains(message_needle),
+                "{context}: message must contain {message_needle:?}: {message:?}"
+            );
+        }
+        other => panic!("{context}: expected typed ClusterApi refusal, got {other:?}"),
+    }
+    assert!(
+        !committed.load(Ordering::SeqCst),
+        "{context}: a refused fresh NMI must not mark its ticket committed"
+    );
+    let after_operations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        after_operations, before_operations,
+        "{context}: refusal must not journal an operation"
+    );
+    let after_outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        after_outbox, before_outbox,
+        "{context}: refusal must not enqueue an outbox row"
+    );
+}
+
+#[tokio::test]
+async fn lifecycle_inject_nmi_running_admission_accepts_audits_and_replays_after_guest_stop() {
+    use crate::audit_coupling::AdoptedAudit;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-nmi-run", Some("legacy")).await;
+    seed_resize_attached_vm(
+        &pool,
+        "vm-nmi-run",
+        "node-nmi-run",
+        Some("Running"),
+        Some("Running"),
+        "Running",
+    )
+    .await;
+
+    let request = inject_nmi_vm_request("node-nmi-run", "vm-nmi-run", "nmi-caller-1");
+    let insert =
+        inject_nmi_audit_insert("ob-nmi-run", "audit-nmi-run", "vm-nmi-run", "nmi-caller-1");
+    let committed = AtomicBool::new(false);
+    let audit = AdoptedAudit::new(&insert, &committed);
+    let ack = service
+        .inject_nmi_vm(request.clone(), Some(&audit))
+        .await
+        .expect("a proven Running VM must accept an NMI");
+    let result = ack.result.expect("ack result");
+    assert_eq!(result.status, "OK");
+    let operation_id = result.operation_id;
+    assert_eq!(
+        operation_id,
+        operation_id_for_request_key(&pool, "nmi-caller-1").await
+    );
+
+    let (operation_type, resource_kind, resource_id, status, idempotency_key, correlation_id): (
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT operation_type, resource_kind, resource_id, status, idempotency_key, \
+                correlation_id FROM operations WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(operation_type, "InjectNmiVm");
+    assert_eq!(resource_kind, "vm");
+    assert_eq!(resource_id.as_deref(), Some("vm-nmi-run"));
+    assert_eq!(status, "Accepted");
+    assert_eq!(idempotency_key, "request:nmi-caller-1");
+    assert_eq!(correlation_id.as_deref(), Some("nmi-caller-1"));
+
+    let desired: (i64, Option<String>) = sqlx::query_as(
+        "SELECT desired_generation, desired_power_state \
+         FROM vm_desired_state WHERE vm_id = 'vm-nmi-run'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(desired, (1, Some("Running".into())));
+    let observed: (String, Option<String>) = sqlx::query_as(
+        "SELECT runtime_status, observed_power_state \
+         FROM vm_observed_state WHERE vm_id = 'vm-nmi-run'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(observed, ("Running".into(), Some("Running".into())));
+
+    assert!(
+        committed.load(Ordering::SeqCst),
+        "fresh acceptance must commit the adopted audit ticket"
+    );
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        outbox, 1,
+        "fresh acceptance enqueues exactly one outbox row"
+    );
+
+    // NMI may stop or crash the guest. Replaying the exact caller operation id
+    // must return the recorded operation before the strict Running gate runs.
+    sqlx::query(
+        "UPDATE vm_observed_state SET runtime_status = 'Stopped', \
+         observed_power_state = 'Stopped' WHERE vm_id = 'vm-nmi-run'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE vm_desired_state SET desired_power_state = 'Stopped' \
+         WHERE vm_id = 'vm-nmi-run'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let replay_insert = inject_nmi_audit_insert(
+        "ob-nmi-replay",
+        "audit-nmi-replay",
+        "vm-nmi-run",
+        "nmi-caller-1",
+    );
+    let replay_committed = AtomicBool::new(false);
+    let replay_audit = AdoptedAudit::new(&replay_insert, &replay_committed);
+    let replay_ack = service
+        .inject_nmi_vm(request, Some(&replay_audit))
+        .await
+        .expect("exact caller-id replay must succeed even after the guest stopped");
+    assert_eq!(
+        replay_ack.result.expect("replay ack").operation_id,
+        operation_id
+    );
+    assert!(
+        !replay_committed.load(Ordering::SeqCst),
+        "a pure replay must leave its ticket for the direct path"
+    );
+    let operation_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE operation_type = 'InjectNmiVm'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(operation_count, 1, "replay must not journal a second NMI");
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox, 1, "replay must not enqueue a second outbox row");
+    let generation: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM vm_desired_state WHERE vm_id = 'vm-nmi-run'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        generation, 1,
+        "NMI neither advances nor rewrites desired generation"
+    );
+}
+
+/// #1249 High 1 review: end-to-end legacy telemetry -> CP admission -> real
+/// agent UDS NMI dispatch. A legacy VM created through the real agent handler
+/// seeds its power evidence from the adapter-observed transitions; legacy
+/// telemetry reports the adapter's explicit observed power state, and
+/// absent/unknown telemetry clears that observation (fail closed) so admission
+/// refuses NMI until a fresh Running observation is reported. An explicit
+/// `Stopped` observation likewise refuses NMI.
+#[tokio::test]
+async fn legacy_telemetry_fails_closed_and_reaches_agent_nmi() {
+    use crate::telemetry::{TelemetryService, TelemetryServiceImplementation};
+    use chv_agent_core::config::AgentAuthorityMode;
+    use chv_agent_core::connectivity::ConnectivityState;
+    use chv_agent_core::state_machine::NodeState;
+    use chv_agent_core::{AgentAuth, AgentServer, NodeCache, VmRuntime};
+    use chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter;
+    use std::os::unix::fs::MetadataExt;
+
+    const TOKEN: &str = "agent-token-0123456789abcdef0123456789";
+    const NODE_ID: &str = "node-nmi-e2e";
+    const VM_ID: &str = "vm-nmi-e2e";
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let lifecycle = crate::lifecycle::LifecycleServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        OperationRepository::new(pool.clone()),
+        EventRepository::new(pool.clone()),
+        DesiredStateRepository::new(pool.clone()),
+    );
+    let telemetry = TelemetryServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        ObservedStateRepository::new(pool.clone()),
+        EventRepository::new(pool.clone()),
+        AlertRepository::new(pool.clone()),
+    );
+    seed_node_with_authority_mode(&pool, NODE_ID, Some("legacy")).await;
+    sqlx::query("INSERT INTO vms (vm_id, display_name, node_id) VALUES (?, ?, ?)")
+        .bind(VM_ID)
+        .bind(VM_ID)
+        .bind(NODE_ID)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state          (vm_id, desired_generation, desired_power_state, target_node_id)          VALUES (?, 1, 'Running', ?)",
+    )
+    .bind(VM_ID)
+    .bind(NODE_ID)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Real legacy agent over a UDS with an authenticated NodeClient.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("agent.sock");
+    let mut cache = NodeCache::new(NODE_ID);
+    cache.node_state = NodeState::TenantReady.as_str().to_string();
+    cache.connectivity_state = ConnectivityState::Connected;
+    let mock = Arc::new(MockCloudHypervisorAdapter::default());
+    let uid = std::fs::metadata("/proc/self").expect("read own uid").uid();
+    let agent = AgentServer::new(
+        Arc::new(tokio::sync::Mutex::new(cache)),
+        VmRuntime::new(mock.clone()),
+        dir.path().join("stord.sock"),
+        dir.path().join("nwd.sock"),
+        None,
+        dir.path().join("runtime"),
+    )
+    .with_authority_mode(AgentAuthorityMode::Legacy)
+    .with_agent_auth(AgentAuth::new(TOKEN, false, vec![uid]));
+    let serving = agent.clone();
+    let serving_socket = socket.clone();
+    tokio::spawn(async move {
+        let _ = serving.serve(&serving_socket).await;
+    });
+    for _ in 0..100 {
+        if socket.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(socket.exists(), "agent socket was not bound");
+
+    let mut node_client = crate::node_client::NodeClient::connect_with_token(&socket, TOKEN)
+        .await
+        .expect("connect to real legacy agent over UDS");
+    let spec_json = format!(
+        r#"{{"name":"{VM_ID}","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[],"nics":[],"desired_state":"Running"}}"#
+    )
+    .into_bytes();
+    node_client
+        .create_vm(
+            NODE_ID,
+            VM_ID,
+            "1",
+            spec_json,
+            "op-e2e-create",
+            Some("test-user"),
+        )
+        .await
+        .expect("legacy create_vm must succeed on the real agent");
+    assert_eq!(
+        mock.vm_states
+            .lock()
+            .unwrap()
+            .get(VM_ID)
+            .map(String::as_str),
+        Some("Running"),
+        "legacy create must boot the requested Running VM"
+    );
+
+    let report = |runtime_status: &str, observed_power_state: &str| proto::VmStateReport {
+        node_id: NODE_ID.into(),
+        vm_id: VM_ID.into(),
+        runtime_status: runtime_status.into(),
+        observed_generation: "1".into(),
+        health_status: "Healthy".into(),
+        last_error: String::new(),
+        reported_unix_ms: chv_common::now_unix_ms(),
+        cpu_percent: 0.0,
+        memory_bytes_used: 0,
+        memory_bytes_total: 1024,
+        disk_bytes_read: 0,
+        disk_bytes_written: 0,
+        net_bytes_rx: 0,
+        net_bytes_tx: 0,
+        observed_power_state: observed_power_state.into(),
+    };
+    let observed: Option<Option<String>> =
+        sqlx::query_scalar("SELECT observed_power_state FROM vm_observed_state WHERE vm_id = ?")
+            .bind(VM_ID)
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    assert!(
+        observed.flatten().is_none(),
+        "CP must not invent an observed power state before the agent reports one"
+    );
+
+    telemetry
+        .report_vm_state(report("Running", "Running"))
+        .await
+        .expect("legacy telemetry report");
+    let observed: Option<String> =
+        sqlx::query_scalar("SELECT observed_power_state FROM vm_observed_state WHERE vm_id = ?")
+            .bind(VM_ID)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(observed.as_deref(), Some("Running"));
+
+    // Absent and `unknown` observations are unavailable telemetry: they must
+    // clear the prior observation (fail closed) rather than preserving a
+    // potentially stale Running.
+    telemetry
+        .report_vm_state(report("Running", ""))
+        .await
+        .expect("telemetry without observed power");
+    let observed: Option<String> =
+        sqlx::query_scalar("SELECT observed_power_state FROM vm_observed_state WHERE vm_id = ?")
+            .bind(VM_ID)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        observed.as_deref(),
+        None,
+        "absent telemetry must clear the prior observation"
+    );
+
+    telemetry
+        .report_vm_state(report("Running", "Running"))
+        .await
+        .expect("re-report explicit Running");
+    telemetry
+        .report_vm_state(report("Running", "unknown"))
+        .await
+        .expect("telemetry with unknown observed power");
+    let observed: Option<String> =
+        sqlx::query_scalar("SELECT observed_power_state FROM vm_observed_state WHERE vm_id = ?")
+            .bind(VM_ID)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        observed.as_deref(),
+        None,
+        "unknown telemetry must clear the prior Running observation"
+    );
+
+    // Admission fails closed while the observation is absent/unavailable.
+    let error = lifecycle
+        .inject_nmi_vm(
+            inject_nmi_vm_request(NODE_ID, VM_ID, "nmi-e2e-unobserved"),
+            None,
+        )
+        .await
+        .expect_err("cleared observed power must refuse NMI admission");
+    match error {
+        ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+            assert_eq!(status, 409);
+            assert_eq!(code, "INJECT_NMI_VM_STATE_UNOBSERVED");
+        }
+        other => panic!("expected typed NMI unobserved refusal, got {other:?}"),
+    }
+
+    // A fresh explicit Running observation restores admission; CP accepts and
+    // the real agent dispatches NMI through the mock hypervisor adapter.
+    telemetry
+        .report_vm_state(report("Running", "Running"))
+        .await
+        .expect("restore explicit Running telemetry");
+    let ack = lifecycle
+        .inject_nmi_vm(inject_nmi_vm_request(NODE_ID, VM_ID, "nmi-e2e-1"), None)
+        .await
+        .expect("CP NMI admission must accept the proven Running legacy VM");
+    let cp_operation_id = ack.result.expect("ack result").operation_id;
+    node_client
+        .inject_nmi_vm(NODE_ID, VM_ID, "1", &cp_operation_id, Some("test-user"))
+        .await
+        .expect("real agent must inject NMI");
+    assert_eq!(
+        mock.nmi_calls.lock().unwrap().as_slice(),
+        [VM_ID.to_string()],
+        "the agent NMI handler must reach the hypervisor adapter exactly once"
+    );
+
+    // An explicit adapter observation of Stopped updates CP state and the
+    // strict admission gate refuses a fresh NMI.
+    telemetry
+        .report_vm_state(report("Stopped", "Stopped"))
+        .await
+        .expect("explicit Stopped telemetry");
+    let observed: Option<String> =
+        sqlx::query_scalar("SELECT observed_power_state FROM vm_observed_state WHERE vm_id = ?")
+            .bind(VM_ID)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(observed.as_deref(), Some("Stopped"));
+    let error = lifecycle
+        .inject_nmi_vm(
+            inject_nmi_vm_request(NODE_ID, VM_ID, "nmi-e2e-stopped"),
+            None,
+        )
+        .await
+        .expect_err("explicit Stopped observed power must refuse NMI admission");
+    match error {
+        ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+            assert_eq!(status, 409);
+            assert_eq!(code, "INJECT_NMI_VM_NOT_RUNNING");
+        }
+        other => panic!("expected typed NMI refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_inject_nmi_refuses_unproven_vm_state_before_journaling() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-nmi-ref", Some("legacy")).await;
+
+    // Missing VM.
+    assert_inject_nmi_refused_without_side_effects(
+        &service,
+        &pool,
+        "node-nmi-ref",
+        "vm-nmi-miss",
+        "nmi-ref-missing",
+        404,
+        "INJECT_NMI_VM_NOT_FOUND",
+        "vm-nmi-miss",
+        "missing VM",
+    )
+    .await;
+
+    // Deleted (succeeded DeleteVm tombstone) VM is absent from live_vms.
+    seed_resize_attached_vm(
+        &pool,
+        "vm-nmi-del",
+        "node-nmi-ref",
+        Some("Running"),
+        Some("Running"),
+        "Running",
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+          desired_generation, requested_at, updated_at) \
+         VALUES ('op-delete-nmi', 'idem-delete-nmi', 'vm', 'vm-nmi-del', 'DeleteVm', \
+                 'Succeeded', 1, '2026-12-25T00:00:00Z', '2026-12-25T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_inject_nmi_refused_without_side_effects(
+        &service,
+        &pool,
+        "node-nmi-ref",
+        "vm-nmi-del",
+        "nmi-ref-deleted",
+        404,
+        "INJECT_NMI_VM_NOT_FOUND",
+        "vm-nmi-del",
+        "deleted VM",
+    )
+    .await;
+
+    // Missing desired-state row.
+    sqlx::query(
+        "INSERT INTO vms (vm_id, display_name, node_id) \
+         VALUES ('vm-nmi-nodesired', 'vm-nmi-nodesired', 'node-nmi-ref')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, health_status, node_id, observed_power_state) \
+         VALUES ('vm-nmi-nodesired', 1, 'Running', 'healthy', 'node-nmi-ref', 'Running')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_inject_nmi_refused_without_side_effects(
+        &service,
+        &pool,
+        "node-nmi-ref",
+        "vm-nmi-nodesired",
+        "nmi-ref-nodesired",
+        409,
+        "INJECT_NMI_VM_STATE_UNOBSERVED",
+        "vm-nmi-nodesired",
+        "missing desired state",
+    )
+    .await;
+
+    // Missing observed-state row.
+    sqlx::query(
+        "INSERT INTO vms (vm_id, display_name, node_id) \
+         VALUES ('vm-nmi-noobs', 'vm-nmi-noobs', 'node-nmi-ref')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+         (vm_id, desired_generation, desired_power_state, target_node_id) \
+         VALUES ('vm-nmi-noobs', 1, 'Running', 'node-nmi-ref')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_inject_nmi_refused_without_side_effects(
+        &service,
+        &pool,
+        "node-nmi-ref",
+        "vm-nmi-noobs",
+        "nmi-ref-noobs",
+        409,
+        "INJECT_NMI_VM_STATE_UNOBSERVED",
+        "vm-nmi-noobs",
+        "missing observed state",
+    )
+    .await;
+
+    for (vm_id, operation_id, desired, observed, runtime, context) in [
+        (
+            "vm-nmi-nullobs",
+            "nmi-ref-nullobs",
+            Some("Running"),
+            None,
+            "Running",
+            "NULL observed power state",
+        ),
+        (
+            "vm-nmi-unkobs",
+            "nmi-ref-unkobs",
+            Some("Running"),
+            Some("unknown"),
+            "Running",
+            "unknown observed power state",
+        ),
+        (
+            "vm-nmi-emptydes",
+            "nmi-ref-emptydes",
+            Some(""),
+            Some("Running"),
+            "Running",
+            "empty desired power state",
+        ),
+        (
+            "vm-nmi-unkdes",
+            "nmi-ref-unkdes",
+            Some("unknown"),
+            Some("Running"),
+            "Running",
+            "unknown desired power state",
+        ),
+        (
+            "vm-nmi-desstop-unkobs",
+            "nmi-ref-desstop-unkobs",
+            Some("Stopped"),
+            Some("Unknown"),
+            "Running",
+            "desired Stopped with unknown observed power state",
+        ),
+    ] {
+        seed_resize_attached_vm(&pool, vm_id, "node-nmi-ref", desired, observed, runtime).await;
+        assert_inject_nmi_refused_without_side_effects(
+            &service,
+            &pool,
+            "node-nmi-ref",
+            vm_id,
+            operation_id,
+            409,
+            "INJECT_NMI_VM_STATE_UNOBSERVED",
+            vm_id,
+            context,
+        )
+        .await;
+    }
+
+    for (vm_id, operation_id, desired, observed, runtime, context) in [
+        (
+            "vm-nmi-desstop",
+            "nmi-ref-desstop",
+            Some("Stopped"),
+            Some("Running"),
+            "Running",
+            "desired Stopped",
+        ),
+        (
+            "vm-nmi-obsstop",
+            "nmi-ref-obsstop",
+            Some("Running"),
+            Some("Stopped"),
+            "Stopped",
+            "observed Stopped",
+        ),
+        (
+            "vm-nmi-obspause",
+            "nmi-ref-obspause",
+            Some("Running"),
+            Some("Paused"),
+            "Paused",
+            "observed Paused",
+        ),
+        (
+            "vm-nmi-created",
+            "nmi-ref-created",
+            Some("Created"),
+            Some("Created"),
+            "Created",
+            "desired and observed Created",
+        ),
+        (
+            "vm-nmi-failed",
+            "nmi-ref-failed",
+            Some("Running"),
+            Some("Failed"),
+            "Failed",
+            "observed Failed",
+        ),
+    ] {
+        seed_resize_attached_vm(&pool, vm_id, "node-nmi-ref", desired, observed, runtime).await;
+        assert_inject_nmi_refused_without_side_effects(
+            &service,
+            &pool,
+            "node-nmi-ref",
+            vm_id,
+            operation_id,
+            409,
+            "INJECT_NMI_VM_NOT_RUNNING",
+            vm_id,
+            context,
+        )
+        .await;
+    }
+
+    // None of the refusals mutated the seeded desired/observed rows.
+    let desired: (i64, Option<String>) = sqlx::query_as(
+        "SELECT desired_generation, desired_power_state \
+         FROM vm_desired_state WHERE vm_id = 'vm-nmi-desstop'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(desired, (1, Some("Stopped".into())));
+    let observed: (String, Option<String>) = sqlx::query_as(
+        "SELECT runtime_status, observed_power_state \
+         FROM vm_observed_state WHERE vm_id = 'vm-nmi-desstop'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(observed, ("Running".into(), Some("Running".into())));
+}
+
+/// #1249 High 1 review: a future agent-clock `reported_unix_ms` is clamped to
+/// control-plane receive time before persistence so it cannot pin the NMI
+/// freshness gate open, while legitimate historical timestamps are preserved
+/// (and correctly fail the freshness gate until a fresh report arrives).
+#[tokio::test]
+async fn legacy_future_telemetry_timestamp_is_clamped_and_nmi_admission_stays_truthful() {
+    use crate::telemetry::{TelemetryService, TelemetryServiceImplementation};
+
+    let (service, pool) = snapshot_family_test_service().await;
+    let node_id = "node-nmi-clamp";
+    let vm_id = "vm-nmi-clamp";
+    seed_node_with_authority_mode(&pool, node_id, Some("legacy")).await;
+    sqlx::query("INSERT INTO vms (vm_id, display_name, node_id) VALUES (?, ?, ?)")
+        .bind(vm_id)
+        .bind(vm_id)
+        .bind(node_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+         (vm_id, desired_generation, desired_power_state, target_node_id) \
+         VALUES (?, 1, 'Running', ?)",
+    )
+    .bind(vm_id)
+    .bind(node_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let telemetry = TelemetryServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        ObservedStateRepository::new(pool.clone()),
+        EventRepository::new(pool.clone()),
+        AlertRepository::new(pool.clone()),
+    );
+    let report = |reported_unix_ms: i64| proto::VmStateReport {
+        node_id: node_id.into(),
+        vm_id: vm_id.into(),
+        runtime_status: "Running".into(),
+        observed_generation: "1".into(),
+        health_status: "Healthy".into(),
+        last_error: String::new(),
+        reported_unix_ms,
+        cpu_percent: 0.0,
+        memory_bytes_used: 16,
+        memory_bytes_total: 1024,
+        disk_bytes_read: 0,
+        disk_bytes_written: 0,
+        net_bytes_rx: 0,
+        net_bytes_tx: 0,
+        observed_power_state: "Running".into(),
+    };
+    async fn observed_at_epoch(pool: &StorePool) -> (String, i64) {
+        let observed: String = sqlx::query_scalar(
+            "SELECT observed_at FROM vm_observed_state WHERE vm_id = 'vm-nmi-clamp'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let collected: String = sqlx::query_scalar(
+            "SELECT collected_at FROM vm_metrics WHERE vm_id = 'vm-nmi-clamp' \
+             ORDER BY rowid DESC LIMIT 1",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let observed_epoch: i64 = sqlx::query_scalar("SELECT CAST(strftime('%s', ?) AS INTEGER)")
+            .bind(&observed)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let collected_epoch: i64 = sqlx::query_scalar("SELECT CAST(strftime('%s', ?) AS INTEGER)")
+            .bind(&collected)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            observed_epoch, collected_epoch,
+            "observed and metric timestamps must use the same clamped receive time"
+        );
+        (observed, observed_epoch)
+    }
+
+    let before_ms = chv_common::now_unix_ms();
+    let future_ms = before_ms + 3_600_000;
+    telemetry
+        .report_vm_state(report(future_ms))
+        .await
+        .expect("future-clocked telemetry is acknowledged after clamping");
+    let after_ms = chv_common::now_unix_ms();
+    let (clamped_observed_at, clamped_epoch) = observed_at_epoch(&pool).await;
+    let (before_sec, after_sec) = (before_ms / 1000, after_ms / 1000);
+    assert!(
+        clamped_epoch >= before_sec && clamped_epoch <= after_sec,
+        "future report must persist CP receive time ({before_sec}..={after_sec}), got \
+         {clamped_observed_at} ({clamped_epoch})"
+    );
+    assert!(
+        clamped_epoch < future_ms / 1000,
+        "future timestamp must not be persisted verbatim"
+    );
+    service
+        .inject_nmi_vm(
+            inject_nmi_vm_request(node_id, vm_id, "nmi-ref-clamped-fresh"),
+            None,
+        )
+        .await
+        .expect("clamped fresh observation must admit NMI");
+
+    // A legitimate historical timestamp is preserved verbatim and therefore
+    // remains stale at admission until a fresh observation arrives.
+    let historical_ms = 1_710_000_000_000;
+    telemetry
+        .report_vm_state(report(historical_ms))
+        .await
+        .expect("historical telemetry is still accepted");
+    let (historical_observed_at, historical_epoch) = observed_at_epoch(&pool).await;
+    assert_eq!(historical_epoch, historical_ms / 1000);
+    assert_eq!(historical_observed_at, "2024-03-09T16:00:00Z");
+    assert_inject_nmi_refused_without_side_effects(
+        &service,
+        &pool,
+        node_id,
+        vm_id,
+        "nmi-ref-historical-stale",
+        409,
+        "INJECT_NMI_VM_STATE_UNOBSERVED",
+        vm_id,
+        "historical observed_at must still fail the freshness gate",
+    )
+    .await;
+}
+
+/// #1249 Low 1 review: every agent telemetry path that persists an
+/// agent-supplied timestamp clamps future clock skew to control-plane receive
+/// time, while legitimate historical timestamps are preserved verbatim.
+#[tokio::test]
+async fn all_telemetry_paths_clamp_future_timestamps_and_preserve_history() {
+    use crate::telemetry::{TelemetryService, TelemetryServiceImplementation};
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_id = "node-clamp-all";
+    sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', 'host')")
+        .bind(node_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) VALUES ('vol-clamp-all', ?, 'vol', 1024)")
+        .bind(node_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO networks (network_id, node_id, display_name) VALUES ('net-clamp-all', ?, 'net')")
+        .bind(node_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO operations (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, requested_at)          VALUES ('op-clamp-alert', 'idem-clamp-alert', 'node', ?, 'Test', 'Pending', '2024-01-01T00:00:00Z')",
+    )
+    .bind(node_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let telemetry = TelemetryServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        ObservedStateRepository::new(pool.clone()),
+        EventRepository::new(pool.clone()),
+        AlertRepository::new(pool.clone()),
+    );
+
+    async fn epoch(pool: &StorePool, query: &'static str) -> i64 {
+        let timestamp: String = sqlx::query_scalar(query)
+            .fetch_one(pool)
+            .await
+            .unwrap_or_else(|error| panic!("query `{query}` failed: {error}"));
+        sqlx::query_scalar("SELECT CAST(strftime('%s', ?) AS INTEGER)")
+            .bind(timestamp)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+    async fn timestamp(pool: &StorePool, query: &'static str) -> String {
+        sqlx::query_scalar(query)
+            .fetch_one(pool)
+            .await
+            .unwrap_or_else(|error| panic!("query `{query}` failed: {error}"))
+    }
+
+    let historical_ms = 1_710_000_000_000_i64;
+    let historical_epoch = historical_ms / 1000;
+    let historical_text = "2024-03-09T16:00:00Z";
+    let future_ms = chv_common::now_unix_ms() + 3_600_000;
+
+    // Node report updates both the reporting node's last-seen fields and its
+    // observed-state timestamp.
+    telemetry
+        .report_node_state(proto::NodeStateReport {
+            node_id: node_id.into(),
+            state: "TenantReady".into(),
+            observed_generation: "1".into(),
+            health_status: "Healthy".into(),
+            last_error: String::new(),
+            reported_unix_ms: future_ms,
+        })
+        .await
+        .expect("future node report accepted");
+    let future_epoch = epoch(
+        &pool,
+        "SELECT observed_at FROM node_observed_state WHERE node_id = 'node-clamp-all'",
+    )
+    .await;
+    assert!(
+        future_epoch >= historical_epoch && future_epoch < future_ms / 1000,
+        "node future timestamp must be clamped"
+    );
+    assert_eq!(
+        timestamp(
+            &pool,
+            "SELECT last_seen_at FROM nodes WHERE node_id = 'node-clamp-all'"
+        )
+        .await,
+        timestamp(
+            &pool,
+            "SELECT observed_at FROM node_observed_state WHERE node_id = 'node-clamp-all'"
+        )
+        .await
+    );
+    telemetry
+        .report_node_state(proto::NodeStateReport {
+            node_id: node_id.into(),
+            state: "TenantReady".into(),
+            observed_generation: "2".into(),
+            health_status: "Healthy".into(),
+            last_error: String::new(),
+            reported_unix_ms: historical_ms,
+        })
+        .await
+        .expect("historical node report accepted");
+    assert_eq!(
+        timestamp(
+            &pool,
+            "SELECT observed_at FROM node_observed_state WHERE node_id = 'node-clamp-all'"
+        )
+        .await,
+        historical_text
+    );
+
+    // Volume report.
+    for reported in [future_ms, historical_ms] {
+        telemetry
+            .report_volume_state(proto::VolumeStateReport {
+                node_id: node_id.into(),
+                volume_id: "vol-clamp-all".into(),
+                runtime_status: "Available".into(),
+                observed_generation: "1".into(),
+                health_status: "healthy".into(),
+                last_error: String::new(),
+                reported_unix_ms: reported,
+                attached_vm_id: String::new(),
+            })
+            .await
+            .expect("volume report accepted");
+    }
+    assert_eq!(
+        timestamp(
+            &pool,
+            "SELECT observed_at FROM volume_observed_state WHERE volume_id = 'vol-clamp-all'"
+        )
+        .await,
+        historical_text
+    );
+
+    // Network report.
+    for reported in [future_ms, historical_ms] {
+        telemetry
+            .report_network_state(proto::NetworkStateReport {
+                node_id: node_id.into(),
+                network_id: "net-clamp-all".into(),
+                runtime_status: "Ready".into(),
+                observed_generation: "1".into(),
+                health_status: "healthy".into(),
+                last_error: String::new(),
+                reported_unix_ms: reported,
+            })
+            .await
+            .expect("network report accepted");
+    }
+    assert_eq!(
+        timestamp(
+            &pool,
+            "SELECT observed_at FROM network_observed_state WHERE network_id = 'net-clamp-all'"
+        )
+        .await,
+        historical_text
+    );
+
+    // Event report.
+    let event_req = |reported: i64, summary: &str| proto::PublishEventRequest {
+        meta: Some(proto::RequestMeta {
+            operation_id: format!("evt-{summary}"),
+            requested_by: "agent".into(),
+            target_node_id: node_id.into(),
+            desired_state_version: "1".into(),
+            request_unix_ms: reported,
+        }),
+        node_id: node_id.into(),
+        severity: "Info".into(),
+        event_type: "Health".into(),
+        summary: summary.into(),
+        details_json: Vec::new(),
+    };
+    telemetry
+        .publish_event(event_req(future_ms, "clamp-future-event"))
+        .await
+        .expect("future event accepted");
+    assert!(
+        epoch(
+            &pool,
+            "SELECT occurred_at FROM events WHERE message = 'clamp-future-event'"
+        )
+        .await
+            < future_ms / 1000
+    );
+    telemetry
+        .publish_event(event_req(historical_ms, "clamp-historical-event"))
+        .await
+        .expect("historical event accepted");
+    assert_eq!(
+        timestamp(
+            &pool,
+            "SELECT occurred_at FROM events WHERE message = 'clamp-historical-event'"
+        )
+        .await,
+        historical_text
+    );
+
+    // Alert report (and its companion event share the clamped timestamp).
+    let alert_req = |reported: i64, summary: &str| proto::PublishAlertRequest {
+        meta: Some(proto::RequestMeta {
+            operation_id: "op-clamp-alert".into(),
+            requested_by: "agent".into(),
+            target_node_id: node_id.into(),
+            desired_state_version: "1".into(),
+            request_unix_ms: reported,
+        }),
+        node_id: node_id.into(),
+        severity: "Warning".into(),
+        alert_type: "clamp-alert".into(),
+        summary: summary.into(),
+        details_json: Vec::new(),
+    };
+    telemetry
+        .publish_alert(alert_req(future_ms, "clamp-future-alert"))
+        .await
+        .expect("future alert accepted");
+    assert!(
+        epoch(
+            &pool,
+            "SELECT opened_at FROM alerts WHERE message = 'clamp-future-alert'"
+        )
+        .await
+            < future_ms / 1000
+    );
+    assert!(
+        epoch(
+            &pool,
+            "SELECT occurred_at FROM events WHERE message = '[ALERT] clamp-future-alert'"
+        )
+        .await
+            < future_ms / 1000
+    );
+    telemetry
+        .publish_alert(alert_req(historical_ms, "clamp-historical-alert"))
+        .await
+        .expect("historical alert accepted");
+    assert_eq!(
+        timestamp(
+            &pool,
+            "SELECT opened_at FROM alerts WHERE message = 'clamp-historical-alert'"
+        )
+        .await,
+        historical_text
+    );
+    assert_eq!(
+        timestamp(
+            &pool,
+            "SELECT occurred_at FROM events WHERE message = '[ALERT] clamp-historical-alert'"
+        )
+        .await,
+        historical_text
+    );
+}
+
+/// #1249 Medium 3 review: a generation acknowledgement updates only the
+/// generation/update columns, never the power-observation timestamp. An old
+/// durable Running row stays stale for NMI admission even after the agent
+/// acknowledges a newer generation, and an ACK that inserts a missing row
+/// still leaves observed_power_state NULL (fail closed as Unobserved).
+#[tokio::test]
+async fn lifecycle_generation_ack_preserves_old_observation_and_keeps_nmi_refused() {
+    let (service, pool) = snapshot_family_test_service().await;
+    let node_id = "node-nmi-ack";
+    let vm_id = "vm-nmi-ack-old";
+    seed_node_with_authority_mode(&pool, node_id, Some("legacy")).await;
+    seed_resize_attached_vm(
+        &pool,
+        vm_id,
+        node_id,
+        Some("Running"),
+        Some("Running"),
+        "Running",
+    )
+    .await;
+    sqlx::query(
+        "UPDATE vm_observed_state SET observed_at = \
+         strftime('%Y-%m-%dT%H:%M:%SZ','now','-120 seconds') WHERE vm_id = ?",
+    )
+    .bind(vm_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let old_observed_at: String =
+        sqlx::query_scalar("SELECT observed_at FROM vm_observed_state WHERE vm_id = ?")
+            .bind(vm_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    let observed_repo = ObservedStateRepository::new(pool.clone());
+    observed_repo
+        .acknowledge_vm_generation(
+            &ResourceId::new(vm_id.to_string()).unwrap(),
+            Generation::new(2),
+            chv_common::now_unix_ms(),
+            None,
+        )
+        .await
+        .expect("generation ack");
+    let (generation, observed_at, runtime_status, observed_power_state): (
+        i64,
+        String,
+        String,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT observed_generation, observed_at, runtime_status, observed_power_state \
+         FROM vm_observed_state WHERE vm_id = ?",
+    )
+    .bind(vm_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(generation, 2, "ACK advanced the observed generation");
+    assert_eq!(
+        observed_at, old_observed_at,
+        "generation ACK must not refresh the power-observation timestamp"
+    );
+    assert_eq!(runtime_status, "Running");
+    assert_eq!(observed_power_state.as_deref(), Some("Running"));
+    assert_inject_nmi_refused_without_side_effects(
+        &service,
+        &pool,
+        node_id,
+        vm_id,
+        "nmi-ref-after-ack-old-running",
+        409,
+        "INJECT_NMI_VM_STATE_UNOBSERVED",
+        vm_id,
+        "ACK must not turn an old Running observation fresh for NMI",
+    )
+    .await;
+
+    // ACK insert when no observed row exists creates no power observation.
+    let new_vm_id = "vm-nmi-ack-new";
+    sqlx::query("INSERT INTO vms (vm_id, display_name, node_id) VALUES (?, ?, ?)")
+        .bind(new_vm_id)
+        .bind(new_vm_id)
+        .bind(node_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+         (vm_id, desired_generation, desired_power_state, target_node_id) \
+         VALUES (?, 1, 'Running', ?)",
+    )
+    .bind(new_vm_id)
+    .bind(node_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    observed_repo
+        .acknowledge_vm_generation(
+            &ResourceId::new(new_vm_id.to_string()).unwrap(),
+            Generation::new(1),
+            chv_common::now_unix_ms(),
+            None,
+        )
+        .await
+        .expect("generation ack insert");
+    let inserted_power: Option<String> =
+        sqlx::query_scalar("SELECT observed_power_state FROM vm_observed_state WHERE vm_id = ?")
+            .bind(new_vm_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        inserted_power.is_none(),
+        "generation ACK insert must leave observed_power_state NULL"
+    );
+    assert_inject_nmi_refused_without_side_effects(
+        &service,
+        &pool,
+        node_id,
+        new_vm_id,
+        "nmi-ref-after-ack-new",
+        409,
+        "INJECT_NMI_VM_STATE_UNOBSERVED",
+        new_vm_id,
+        "ACK-only row has no observed power state and must refuse NMI",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn lifecycle_inject_nmi_refuses_stale_future_or_unparseable_observation_without_side_effects()
+{
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-nmi-fresh", Some("legacy")).await;
+
+    for (vm_id, operation_id, age_modifier, context) in [
+        (
+            "vm-nmi-stale",
+            "nmi-ref-stale",
+            "-120 seconds",
+            "stale observed_at",
+        ),
+        (
+            "vm-nmi-future",
+            "nmi-ref-future",
+            "+120 seconds",
+            "future observed_at",
+        ),
+        (
+            "vm-nmi-badts",
+            "nmi-ref-badts",
+            "not-a-timestamp",
+            "unparseable observed_at",
+        ),
+    ] {
+        seed_resize_attached_vm(
+            &pool,
+            vm_id,
+            "node-nmi-fresh",
+            Some("Running"),
+            Some("Running"),
+            "Running",
+        )
+        .await;
+        if age_modifier == "not-a-timestamp" {
+            sqlx::query("UPDATE vm_observed_state SET observed_at = ? WHERE vm_id = ?")
+                .bind(age_modifier)
+                .bind(vm_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        } else {
+            sqlx::query(
+                "UPDATE vm_observed_state SET observed_at = \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now', ?) WHERE vm_id = ?",
+            )
+            .bind(age_modifier)
+            .bind(vm_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        assert_inject_nmi_refused_without_side_effects(
+            &service,
+            &pool,
+            "node-nmi-fresh",
+            vm_id,
+            operation_id,
+            409,
+            "INJECT_NMI_VM_STATE_UNOBSERVED",
+            vm_id,
+            context,
+        )
+        .await;
+    }
+
+    // A fresh observation is accepted.
+    seed_resize_attached_vm(
+        &pool,
+        "vm-nmi-fresh",
+        "node-nmi-fresh",
+        Some("Running"),
+        Some("Running"),
+        "Running",
+    )
+    .await;
+    service
+        .inject_nmi_vm(
+            inject_nmi_vm_request("node-nmi-fresh", "vm-nmi-fresh", "nmi-ref-fresh"),
+            None,
+        )
+        .await
+        .expect("fresh Running observation must accept");
+}
+
+#[tokio::test]
+async fn lifecycle_inject_nmi_core_managed_marks_durable_authority_and_replays() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-nmi-core", Some("core-managed")).await;
+    seed_resize_attached_vm(
+        &pool,
+        "vm-nmi-core",
+        "node-nmi-core",
+        Some("Running"),
+        Some("Running"),
+        "Running",
+    )
+    .await;
+
+    let request = inject_nmi_vm_request("node-nmi-core", "vm-nmi-core", "nmi-core-1");
+    let ack = service
+        .inject_nmi_vm(request.clone(), None)
+        .await
+        .expect("a proven Running VM on a core-managed node must accept an NMI");
+    let operation_id = ack.result.expect("ack result").operation_id;
+
+    let (idempotency_key, correlation_id, status): (String, Option<String>, String) =
+        sqlx::query_as(
+            "SELECT idempotency_key, correlation_id, status FROM operations \
+             WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        idempotency_key,
+        format!("{INJECT_NMI_AUTHORITY_PREFIX}core-managed;request:nmi-core-1"),
+        "Core-managed NMI rows carry the durable authority marker and replay key"
+    );
+    assert_eq!(correlation_id.as_deref(), Some("nmi-core-1"));
+    assert_eq!(status, "Accepted");
+
+    // NMI may crash/stop the guest; the exact caller-id replay must find the
+    // Core-marked row through the marker-aware replay lookup before the
+    // strict Running gate and return the same operation.
+    sqlx::query(
+        "UPDATE vm_observed_state SET runtime_status = 'Stopped', \
+         observed_power_state = 'Stopped' WHERE vm_id = 'vm-nmi-core'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let replay_ack = service
+        .inject_nmi_vm(request, None)
+        .await
+        .expect("exact Core-managed caller-id replay must succeed after guest stop");
+    assert_eq!(
+        replay_ack.result.expect("replay ack").operation_id,
+        operation_id
+    );
+    let operation_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE operation_type = 'InjectNmiVm'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        operation_count, 1,
+        "Core replay must not journal a second NMI"
+    );
+}
+
+#[tokio::test]
+async fn lifecycle_inject_nmi_replay_is_independent_of_authority_flip_and_distinct_ids() {
+    for (initial_authority, flipped_authority, initial_key_shape, flipped_key_shape) in [
+        ("legacy", "core-managed", false, true),
+        ("core-managed", "legacy", true, false),
+    ] {
+        let (service, pool) = snapshot_family_test_service().await;
+        let node_id = format!("node-nmi-flip-{initial_authority}");
+        let vm_id = format!("vm-nmi-flip-{initial_authority}");
+        seed_node_with_authority_mode(&pool, &node_id, Some(initial_authority)).await;
+        seed_resize_attached_vm(
+            &pool,
+            &vm_id,
+            &node_id,
+            Some("Running"),
+            Some("Running"),
+            "Running",
+        )
+        .await;
+
+        let key_for = |caller: &str, core_managed: bool| {
+            if core_managed {
+                format!("inject-nmi-authority=core-managed;request:{caller}")
+            } else {
+                format!("request:{caller}")
+            }
+        };
+
+        let request = inject_nmi_vm_request(&node_id, &vm_id, "nmi-flip-a");
+        let first = service
+            .inject_nmi_vm(request.clone(), None)
+            .await
+            .expect("first NMI must accept")
+            .result
+            .expect("first ack")
+            .operation_id;
+        let first_key: String =
+            sqlx::query_scalar("SELECT idempotency_key FROM operations WHERE operation_id = ?")
+                .bind(&first)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            first_key,
+            key_for("nmi-flip-a", initial_key_shape),
+            "{initial_authority}: fresh key uses current authority"
+        );
+
+        // NMI may stop the guest, and the node authority may flip before the
+        // caller retries. The exact caller-id replay must still find the
+        // original row through whichever key shape it was accepted with.
+        sqlx::query(
+            "UPDATE vm_observed_state SET runtime_status = 'Stopped', \
+             observed_power_state = 'Stopped' WHERE vm_id = ?",
+        )
+        .bind(&vm_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE vm_desired_state SET desired_power_state = 'Stopped' WHERE vm_id = ?")
+            .bind(&vm_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE node_inventory SET authority_mode = ? WHERE node_id = ?")
+            .bind(flipped_authority)
+            .bind(&node_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let replay = service
+            .inject_nmi_vm(request, None)
+            .await
+            .expect("replay must succeed after authority flip and guest stop")
+            .result
+            .expect("replay ack")
+            .operation_id;
+        assert_eq!(
+            replay, first,
+            "{initial_authority}: replay returns same operation"
+        );
+        let replay_key: String =
+            sqlx::query_scalar("SELECT idempotency_key FROM operations WHERE operation_id = ?")
+                .bind(&first)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            replay_key, first_key,
+            "{initial_authority}: replay must not re-key the durable row"
+        );
+
+        // A distinct caller operation id after the flip is a fresh operation
+        // and receives the current authority's key shape.
+        sqlx::query(
+            "UPDATE vm_observed_state SET runtime_status = 'Running', \
+             observed_power_state = 'Running' WHERE vm_id = ?",
+        )
+        .bind(&vm_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE vm_desired_state SET desired_power_state = 'Running' WHERE vm_id = ?")
+            .bind(&vm_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let second = service
+            .inject_nmi_vm(inject_nmi_vm_request(&node_id, &vm_id, "nmi-flip-b"), None)
+            .await
+            .expect("distinct caller id after flip must accept")
+            .result
+            .expect("second ack")
+            .operation_id;
+        assert_ne!(
+            second, first,
+            "{initial_authority}: distinct caller ids must not replay each other"
+        );
+        let second_key: String =
+            sqlx::query_scalar("SELECT idempotency_key FROM operations WHERE operation_id = ?")
+                .bind(&second)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            second_key,
+            key_for("nmi-flip-b", flipped_key_shape),
+            "{initial_authority}: fresh key after flip uses the new authority"
+        );
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations WHERE operation_type = 'InjectNmiVm'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(total, 2, "{initial_authority}: exactly two operations");
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_inject_nmi_refuses_missing_null_or_unknown_authority_before_journaling() {
+    for (label, mode, expected_found) in [
+        ("missing inventory", None, "<missing>"),
+        ("NULL authority", Some(None), "<missing>"),
+        ("unknown authority", Some(Some("bogus")), "bogus"),
+        (
+            "core-native authority",
+            Some(Some("core-native")),
+            "core-native",
+        ),
+    ] {
+        let (service, pool) = snapshot_family_test_service().await;
+        let node_id = "node-nmi-auth";
+        let vm_id = "vm-nmi-auth";
+        match mode {
+            None => seed_node_without_inventory(&pool, node_id).await,
+            Some(mode) => seed_node_with_authority_mode(&pool, node_id, mode).await,
+        }
+        seed_resize_attached_vm(
+            &pool,
+            vm_id,
+            node_id,
+            Some("Running"),
+            Some("Running"),
+            "Running",
+        )
+        .await;
+
+        let error = service
+            .inject_nmi_vm(
+                inject_nmi_vm_request(node_id, vm_id, "nmi-auth-refused"),
+                None,
+            )
+            .await
+            .expect_err("missing/NULL/unknown authority must fail closed at admission");
+        match error {
+            ControlPlaneServiceError::FailedPrecondition(message) => {
+                assert!(
+                    message.contains(
+                        "InjectNmiVm on node node-nmi-auth requires an explicit 'legacy' or \
+                         'core-managed' authority"
+                    ),
+                    "{label}: unexpected message {message:?}"
+                );
+                assert!(
+                    message.contains(&format!("found {expected_found}")),
+                    "{label}: expected found {expected_found:?} in {message:?}"
+                );
+            }
+            other => panic!("{label}: expected FailedPrecondition, got {other:?}"),
+        }
+
+        let operation_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(operation_count, 0, "{label}: refusal must not journal");
+        let outbox_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(outbox_count, 0, "{label}: refusal must not enqueue outbox");
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_inject_nmi_requires_live_node_before_journaling() {
+    let (service, pool) = snapshot_family_test_service().await;
+
+    assert_inject_nmi_refused_without_side_effects(
+        &service,
+        &pool,
+        "node-nmi-missing",
+        "vm-nmi-missing-node",
+        "nmi-node-missing",
+        404,
+        "NODE_NOT_FOUND",
+        "node-nmi-missing",
+        "missing node",
+    )
+    .await;
+
+    seed_node_with_authority_mode(&pool, "node-nmi-removed", Some("legacy")).await;
+    seed_resize_attached_vm(
+        &pool,
+        "vm-nmi-removed",
+        "node-nmi-removed",
+        Some("Running"),
+        Some("Running"),
+        "Running",
+    )
+    .await;
+    sqlx::query("UPDATE nodes SET removed_at = '2026-12-25T00:00:00Z' WHERE node_id = ?")
+        .bind("node-nmi-removed")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_inject_nmi_refused_without_side_effects(
+        &service,
+        &pool,
+        "node-nmi-removed",
+        "vm-nmi-removed",
+        "nmi-node-removed",
+        404,
+        "NODE_NOT_FOUND",
+        "node-nmi-removed",
+        "removed node",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn lifecycle_inject_nmi_without_caller_id_mints_distinct_operations() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-nmi-auto", Some("legacy")).await;
+    seed_resize_attached_vm(
+        &pool,
+        "vm-nmi-auto",
+        "node-nmi-auto",
+        Some("Running"),
+        Some("Running"),
+        "Running",
+    )
+    .await;
+
+    let request = inject_nmi_vm_request("node-nmi-auto", "vm-nmi-auto", "");
+    let first = service
+        .inject_nmi_vm(request.clone(), None)
+        .await
+        .expect("first NMI must accept")
+        .result
+        .expect("first ack")
+        .operation_id;
+    let second = service
+        .inject_nmi_vm(request, None)
+        .await
+        .expect("second NMI must accept")
+        .result
+        .expect("second ack")
+        .operation_id;
+    assert_ne!(
+        first, second,
+        "distinct invocations at the same VM generation must be distinct operations"
+    );
+
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT operation_id, idempotency_key FROM operations \
+         WHERE operation_type = 'InjectNmiVm' ORDER BY rowid ASC",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2, "two distinct accepted NMI operations");
+    assert_eq!(rows[0].0, first);
+    assert_eq!(rows[1].0, second);
+    assert_eq!(
+        rows[0].1.split(':').next(),
+        Some("InjectNmiVm"),
+        "key uses the NMI auto-key shape: {}",
+        rows[0].1
+    );
+    assert!(rows[0].1.contains(":nmi-"), "{}", rows[0].1);
+    assert_ne!(rows[0].1, rows[1].1);
+
+    let desired: (i64, Option<String>) = sqlx::query_as(
+        "SELECT desired_generation, desired_power_state \
+         FROM vm_desired_state WHERE vm_id = 'vm-nmi-auto'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(desired, (1, Some("Running".into())));
 }

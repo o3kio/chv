@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
 	executeVmLifecycleActionDetailed,
+	generateNmiOperationId,
+	injectNmiFromDetail,
 	migrateVmFromDetail
 } from './vm-detail-actions.ts';
 import { isMutationOutcomeError, mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
@@ -63,6 +65,56 @@ describe('vm detail operations', () => {
 				})
 			})
 		);
+	});
+
+	it('sends NMI through mutateWithRefresh with a fresh operation id and truthful copy', async () => {
+		vi.mocked(mutateVm).mockResolvedValue({ accepted: true, task_id: 'nmi-op-1' } as never);
+		vi.mocked(mutateWithRefresh).mockImplementation(async (fn) => {
+			await fn();
+			return { accepted: true } as never;
+		});
+
+		await expect(injectNmiFromDetail('vm-1', 'web-server')).resolves.toBe(true);
+		const first = vi.mocked(mutateVm).mock.calls[0][0];
+		expect(first).toMatchObject({ vm_id: 'vm-1', action: 'nmi', force: false });
+		expect(first.operation_id).toMatch(/^nmi-/);
+		expect(vi.mocked(mutateVm).mock.calls[0][1]).toBe('token');
+		expect(mutateWithRefresh).toHaveBeenCalledWith(
+			expect.any(Function),
+			expect.objectContaining({
+				patterns: ['vms:'],
+				detailId: 'vm-1',
+				successMessage: 'NMI injection into instance vm-1 accepted',
+				errorMessage: 'NMI injection failed',
+				operation: expect.objectContaining({
+					action: 'InjectNmiVm',
+					actionLabel: 'Inject NMI',
+					targetKind: 'vm',
+					targetId: 'vm-1',
+					targetLabel: 'web-server',
+					expectOperationReference: true
+				})
+			})
+		);
+
+		await expect(injectNmiFromDetail('vm-1', 'web-server')).resolves.toBe(true);
+		const second = vi.mocked(mutateVm).mock.calls[1][0];
+		expect(second.operation_id).toMatch(/^nmi-/);
+		expect(second.operation_id).not.toBe(first.operation_id);
+	});
+
+	it('generates distinct safe NMI operation ids', () => {
+		const ids = new Set(Array.from({ length: 8 }, () => generateNmiOperationId()));
+		expect(ids.size).toBe(8);
+		for (const id of ids) {
+			expect(id).toMatch(/^nmi-[A-Za-z0-9._-]+$/);
+			expect(id.length).toBeLessThanOrEqual(128);
+		}
+	});
+
+	it('returns false when the NMI mutation fails', async () => {
+		vi.mocked(mutateWithRefresh).mockRejectedValue(new Error('refused'));
+		await expect(injectNmiFromDetail('vm-1', 'web-server')).resolves.toBe(false);
 	});
 
 	it('maps an accepted lifecycle task_id into the detailed result', async () => {

@@ -1721,6 +1721,13 @@ mod fabric_dispatch {
             Err(tonic::Status::unimplemented(""))
         }
 
+        async fn inject_nmi_vm(
+            &self,
+            _request: tonic::Request<proto::InjectNmiVmRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
         async fn attach_volume(
             &self,
             _request: tonic::Request<proto::AttachVolumeRequest>,

@@ -115,6 +115,10 @@ pub struct Reconciler {
     /// cleanup sites. Absent means an `nfs` open fails closed; non-`nfs`
     /// classes never consult it.
     volume_leases: Option<VolumeLeaseManager>,
+    /// #1249: shared per-VM lifecycle serialization with `AgentServer` and
+    /// the other legacy transition paths. Reconcile acquires this before any
+    /// per-VM provider transition and before its cache evidence updates.
+    vm_lifecycle_locks: crate::lifecycle_locks::VmLifecycleLocks,
 }
 
 /// Mutation-only state for the legacy reconcile path: the VM runtime dir used
@@ -261,6 +265,7 @@ impl Reconciler {
             mutation: Some(LegacyMutation { runtime_dir }),
             stord_backend: crate::stord_backend::StordBackendInfo::default(),
             volume_leases: None,
+            vm_lifecycle_locks: crate::lifecycle_locks::VmLifecycleLocks::new(),
         }
     }
 
@@ -291,6 +296,7 @@ impl Reconciler {
             mutation: None,
             stord_backend: crate::stord_backend::StordBackendInfo::default(),
             volume_leases: None,
+            vm_lifecycle_locks: crate::lifecycle_locks::VmLifecycleLocks::new(),
         }
     }
 
@@ -300,6 +306,21 @@ impl Reconciler {
     pub fn with_volume_leases(mut self, volume_leases: VolumeLeaseManager) -> Self {
         self.volume_leases = Some(volume_leases);
         self
+    }
+
+    /// #1249: share the per-VM lifecycle lock registry with `AgentServer`
+    /// and any other legacy transition path.
+    pub fn with_vm_lifecycle_locks(
+        mut self,
+        vm_lifecycle_locks: crate::lifecycle_locks::VmLifecycleLocks,
+    ) -> Self {
+        self.vm_lifecycle_locks = vm_lifecycle_locks;
+        self
+    }
+
+    /// Cloneable handle to the shared per-VM lifecycle lock registry.
+    pub fn vm_lifecycle_locks(&self) -> crate::lifecycle_locks::VmLifecycleLocks {
+        self.vm_lifecycle_locks.clone()
     }
 
     /// Set the node's stord backend info (#379 DP5): the LVM volume
@@ -2172,6 +2193,7 @@ impl Reconciler {
         };
 
         let reconcile_tick = self.reconcile_tick;
+        let vm_lifecycle_locks = self.vm_lifecycle_locks.clone();
 
         // ---- CREATE: missing VMs ---------------------------------------
         // Snapshot all per-VM inputs we'll need under a single lock, so the
@@ -2200,6 +2222,7 @@ impl Reconciler {
             let stord_backend: Arc<crate::stord_backend::StordBackendInfo> =
                 Arc::new(self.stord_backend.clone());
             let volume_leases = self.volume_leases.clone();
+            let vm_lifecycle_locks = vm_lifecycle_locks.clone();
 
             let _: Vec<()> = stream::iter(create_inputs)
                 .map(|input| {
@@ -2210,6 +2233,7 @@ impl Reconciler {
                     let runtime_dir = runtime_dir.clone();
                     let stord_backend = stord_backend.clone();
                     let volume_leases = volume_leases.clone();
+                    let vm_lifecycle_locks = vm_lifecycle_locks.clone();
                     async move {
                         create_one_vm(
                             input,
@@ -2221,6 +2245,7 @@ impl Reconciler {
                             reconcile_tick,
                             stord_backend,
                             volume_leases,
+                            vm_lifecycle_locks,
                         )
                         .await
                     }
@@ -2240,6 +2265,7 @@ impl Reconciler {
             let nwd_socket: Arc<PathBuf> = Arc::new(self.nwd_socket.clone());
             let runtime_dir: Arc<PathBuf> = Arc::new(mutation.runtime_dir.clone());
             let volume_leases = self.volume_leases.clone();
+            let vm_lifecycle_locks = vm_lifecycle_locks.clone();
 
             delete_results = stream::iter(delete_ids)
                 .map(|vm_id| {
@@ -2249,6 +2275,7 @@ impl Reconciler {
                     let nwd_socket = nwd_socket.clone();
                     let runtime_dir = runtime_dir.clone();
                     let volume_leases = volume_leases.clone();
+                    let vm_lifecycle_locks = vm_lifecycle_locks.clone();
                     async move {
                         delete_one_vm(
                             vm_id,
@@ -2258,6 +2285,7 @@ impl Reconciler {
                             nwd_socket,
                             runtime_dir,
                             volume_leases,
+                            vm_lifecycle_locks,
                         )
                         .await
                     }
@@ -2267,13 +2295,15 @@ impl Reconciler {
                 .await;
         }
 
-        // Apply the deferred cache mutations from delete loop under one lock.
-        if !delete_results.is_empty() {
-            let mut cache = self.cache.lock().await;
-            for r in &delete_results {
-                if r.remove_state {
-                    cache.remove_vm_state(&r.vm_id);
-                }
+        // Apply the deferred cache mutations from delete loop. Each removal is
+        // serialized under the same per-VM lifecycle lock as NMI/transition
+        // handlers so a proof cannot be taken between adapter delete and cache
+        // removal. Lock order: per-VM lifecycle lock, then cache.
+        for r in &delete_results {
+            if r.remove_state {
+                let _lifecycle_guard = vm_lifecycle_locks.lock(&r.vm_id).await;
+                let mut cache = self.cache.lock().await;
+                cache.remove_vm_state(&r.vm_id);
             }
         }
 
@@ -2303,6 +2333,7 @@ impl Reconciler {
             let stord_backend: Arc<crate::stord_backend::StordBackendInfo> =
                 Arc::new(self.stord_backend.clone());
             let volume_leases = self.volume_leases.clone();
+            let vm_lifecycle_locks = vm_lifecycle_locks.clone();
 
             reconcile_results = stream::iter(reconcile_inputs)
                 .map(|input| {
@@ -2313,6 +2344,7 @@ impl Reconciler {
                     let runtime_dir = runtime_dir.clone();
                     let stord_backend = stord_backend.clone();
                     let volume_leases = volume_leases.clone();
+                    let vm_lifecycle_locks = vm_lifecycle_locks.clone();
                     async move {
                         reconcile_one_vm(
                             input,
@@ -2324,6 +2356,7 @@ impl Reconciler {
                             reconcile_tick,
                             stord_backend,
                             volume_leases,
+                            vm_lifecycle_locks,
                         )
                         .await
                     }
@@ -2334,10 +2367,11 @@ impl Reconciler {
         }
 
         // Apply the deferred cache mutations from the existing-VM loop's
-        // "Deleted" branch under one lock.
-        if !reconcile_results.is_empty() {
-            let mut cache = self.cache.lock().await;
-            for r in &reconcile_results {
+        // "Deleted" branch, serialized per VM under the shared lifecycle lock.
+        for r in &reconcile_results {
+            if r.remove_fragment || r.remove_state {
+                let _lifecycle_guard = vm_lifecycle_locks.lock(&r.vm_id).await;
+                let mut cache = self.cache.lock().await;
                 if r.remove_fragment {
                     cache.vm_fragments.remove(&r.vm_id);
                 }
@@ -2394,6 +2428,23 @@ fn create_failure_last_error(error: &ChvError) -> String {
     }
 }
 
+/// #1249: record legacy desired/observed power evidence under the cache lock.
+/// `desired = None` preserves the cached desired state (used when the spec is
+/// unavailable or only the observation changed); updates are no-ops when the
+/// VM has no fragment.
+async fn record_power_evidence(
+    cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+    vm_id: &str,
+    desired: Option<&str>,
+    observed: &str,
+) {
+    let mut cache = cache.lock().await;
+    match desired {
+        Some(desired) => cache.update_vm_power_state(vm_id, desired, observed),
+        None => cache.update_vm_observed_power_state(vm_id, observed),
+    }
+}
+
 /// Per-VM CREATE worker. Runs in parallel with up to
 /// `VM_RECONCILE_CONCURRENCY-1` peers. Opens its own short-lived stord/nwd
 /// clients so it does not contend with sibling slots on a shared connection.
@@ -2409,6 +2460,7 @@ async fn create_one_vm(
     reconcile_tick: u64,
     stord_backend: Arc<crate::stord_backend::StordBackendInfo>,
     volume_leases: Option<VolumeLeaseManager>,
+    vm_lifecycle_locks: crate::lifecycle_locks::VmLifecycleLocks,
 ) {
     let CreateInput {
         vm_id,
@@ -2418,6 +2470,9 @@ async fn create_one_vm(
 
     let span = tracing::info_span!("reconcile_create_vm", vm_id = %vm_id);
     let _enter = span.enter();
+    // #1249: serialize the entire per-VM create/start transition with legacy
+    // NMI proof+adapter and direct lifecycle handlers.
+    let _lifecycle_guard = vm_lifecycle_locks.lock(&vm_id).await;
 
     // D-CL1 rule 3: a VM that lease-loss enforcement paused or stopped must
     // not be created or started by the automatic create pass. This input is a
@@ -2444,6 +2499,7 @@ async fn create_one_vm(
         Ok(r) => r,
         Err(e) => {
             warn!(vm_id = %vm_id, error = %e, "failed to decode vm_fragment spec_json as utf-8");
+            record_power_evidence(&cache, &vm_id, None, "failed").await;
             vm_runtime
                 .record_failure(vm_id.clone(), generation.clone(), e.to_string())
                 .await;
@@ -2454,6 +2510,7 @@ async fn create_one_vm(
         Ok(s) => s,
         Err(e) => {
             warn!(vm_id = %vm_id, error = %e, "failed to parse vm_fragment spec_json");
+            record_power_evidence(&cache, &vm_id, None, "failed").await;
             vm_runtime
                 .record_failure(vm_id.clone(), generation.clone(), e.to_string())
                 .await;
@@ -2465,6 +2522,7 @@ async fn create_one_vm(
         Ok(c) => c,
         Err(e) => {
             warn!(vm_id = %vm_id, error = %e, "failed to connect to stord for create");
+            record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed").await;
             vm_runtime
                 .record_failure(vm_id.clone(), generation.clone(), e.to_string())
                 .await;
@@ -2475,6 +2533,7 @@ async fn create_one_vm(
         Ok(c) => c,
         Err(e) => {
             warn!(vm_id = %vm_id, error = %e, "failed to connect to nwd for create");
+            record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed").await;
             vm_runtime
                 .record_failure(vm_id.clone(), generation.clone(), e.to_string())
                 .await;
@@ -2499,6 +2558,7 @@ async fn create_one_vm(
         Ok(c) => c,
         Err(e) => {
             warn!(vm_id = %vm_id, error = %e, "failed to prepare vm");
+            record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed").await;
             vm_runtime
                 .record_failure(vm_id.clone(), generation.clone(), e.to_string())
                 .await;
@@ -2523,6 +2583,7 @@ async fn create_one_vm(
             })
             .await;
         warn!(vm_id = %vm_id, error = %e, "failed to create vm");
+        record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed").await;
         vm_runtime
             .record_failure(
                 vm_id.clone(),
@@ -2533,6 +2594,7 @@ async fn create_one_vm(
         return;
     }
     prepared.commit();
+    record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "created").await;
     if spec.desired_state == "Running" {
         // E09 §5.6: a created standby destination or a handed-off source is
         // never booted by the automatic create pass. The VM stays `Created`
@@ -2552,6 +2614,7 @@ async fn create_one_vm(
                 error = %e,
                 "failed to start vm after create; retaining the materialised VM and storage for delete"
             );
+            record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed").await;
             vm_runtime
                 .record_failure(
                     vm_id.clone(),
@@ -2559,12 +2622,15 @@ async fn create_one_vm(
                     RuntimeFailure::BootDidNotExecute.code(),
                 )
                 .await;
+        } else {
+            record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "running").await;
         }
     }
 }
 
 /// Per-VM DELETE worker for VMs that are in actual but not in desired.
 /// Returns the cache mutations the caller must apply serially.
+#[allow(clippy::too_many_arguments)]
 async fn delete_one_vm(
     vm_id: String,
     cache: Arc<tokio::sync::Mutex<NodeCache>>,
@@ -2573,13 +2639,20 @@ async fn delete_one_vm(
     nwd_socket: Arc<PathBuf>,
     runtime_dir: Arc<PathBuf>,
     volume_leases: Option<VolumeLeaseManager>,
+    vm_lifecycle_locks: crate::lifecycle_locks::VmLifecycleLocks,
 ) -> DeleteResult {
     let span = tracing::info_span!("reconcile_delete_vm", vm_id = %vm_id);
     let _enter = span.enter();
+    let _lifecycle_guard = vm_lifecycle_locks.lock(&vm_id).await;
 
     let op_id = format!("reconcile-vm-delete-{}", vm_id);
-    if let Err(e) = vm_runtime.stop_vm(&vm_id, false, Some(&op_id)).await {
-        warn!(vm_id = %vm_id, error = %e, "failed to stop vm before delete");
+    match vm_runtime.stop_vm(&vm_id, false, Some(&op_id)).await {
+        Ok(()) => {
+            record_power_evidence(&cache, &vm_id, None, "stopped").await;
+        }
+        Err(e) => {
+            warn!(vm_id = %vm_id, error = %e, "failed to stop vm before delete");
+        }
     }
     let cleanup_op_id = format!("reconcile-vm-cleanup-{}", vm_id);
     if let Err(e) = cleanup_vm_resources(
@@ -2597,11 +2670,17 @@ async fn delete_one_vm(
     }
     if let Err(e) = vm_runtime.delete_vm(&vm_id, Some(&op_id)).await {
         warn!(vm_id = %vm_id, error = %e, "failed to delete vm");
+        record_power_evidence(&cache, &vm_id, None, "failed").await;
         return DeleteResult {
             vm_id,
             remove_state: false,
         };
     }
+    // Mark the deleted VM non-running in the cache before releasing the
+    // lifecycle lock; the caller then removes the fragment/state under the
+    // same lock. A concurrent NMI therefore either waits for removal or sees
+    // the explicit non-running evidence, never stale Running.
+    record_power_evidence(&cache, &vm_id, Some("Deleted"), "deleted").await;
     let vm_dir = vm_runtime_dir(runtime_dir.as_path(), &vm_id);
     let _ = tokio::fs::remove_dir_all(&vm_dir).await;
     vm_runtime.clear_failure_count(&vm_id).await;
@@ -2626,6 +2705,7 @@ async fn reconcile_one_vm(
     reconcile_tick: u64,
     stord_backend: Arc<crate::stord_backend::StordBackendInfo>,
     volume_leases: Option<VolumeLeaseManager>,
+    vm_lifecycle_locks: crate::lifecycle_locks::VmLifecycleLocks,
 ) -> ReconcileResult {
     let ReconcileInput {
         vm_id,
@@ -2635,6 +2715,9 @@ async fn reconcile_one_vm(
 
     let span = tracing::info_span!("reconcile_existing_vm", vm_id = %vm_id);
     let _enter = span.enter();
+    // #1249: serialize every per-VM reconcile transition and its cache
+    // evidence update with legacy NMI proof+adapter and direct RPCs.
+    let _lifecycle_guard = vm_lifecycle_locks.lock(&vm_id).await;
 
     let mut result = ReconcileResult {
         vm_id: vm_id.clone(),
@@ -2653,6 +2736,7 @@ async fn reconcile_one_vm(
         Ok(r) => r,
         Err(e) => {
             warn!(vm_id = %vm_id, error = %e, "failed to decode vm_fragment spec_json as utf-8");
+            record_power_evidence(&cache, &vm_id, None, "failed").await;
             vm_runtime
                 .record_failure(vm_id.clone(), generation.clone(), e.to_string())
                 .await;
@@ -2663,6 +2747,7 @@ async fn reconcile_one_vm(
         Ok(s) => s,
         Err(e) => {
             warn!(vm_id = %vm_id, error = %e, "failed to parse vm_fragment spec_json");
+            record_power_evidence(&cache, &vm_id, None, "failed").await;
             vm_runtime
                 .record_failure(vm_id.clone(), generation.clone(), e.to_string())
                 .await;
@@ -2671,8 +2756,21 @@ async fn reconcile_one_vm(
     };
     let Some(record) = vm_runtime.get(&vm_id).await else {
         warn!(vm_id = %vm_id, "vm runtime record missing during reconcile");
+        record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed").await;
         return result;
     };
+
+    // #1249: keep the cache's legacy power evidence in sync with the runtime
+    // record before evaluating transitions. This also backfills pre-#1249
+    // caches that have no evidence entry yet, while preserving the
+    // desired/observed distinction the NMI gate proves.
+    record_power_evidence(
+        &cache,
+        &vm_id,
+        Some(&spec.desired_state),
+        &record.runtime_status,
+    )
+    .await;
 
     // D-CL1 rule 3: a VM that lease-loss enforcement paused or stopped must
     // never be started again by this loop. The fence is durable (NodeCache)
@@ -2701,6 +2799,7 @@ async fn reconcile_one_vm(
             // only error the re-create below may recover from.
             if !matches!(e, ChvError::NotFound { .. }) {
                 warn!(vm_id = %vm_id, error = %e, "delete_vm failed during recovery cleanup; deferring the re-create");
+                record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed").await;
                 vm_runtime
                     .record_failure(vm_id.clone(), generation.clone(), e.to_string())
                     .await;
@@ -2722,6 +2821,7 @@ async fn reconcile_one_vm(
             Ok(c) => c,
             Err(e) => {
                 warn!(vm_id = %vm_id, error = %e, "failed to connect to stord for recovery");
+                record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed").await;
                 vm_runtime
                     .record_failure(vm_id.clone(), generation.clone(), e.to_string())
                     .await;
@@ -2732,6 +2832,7 @@ async fn reconcile_one_vm(
             Ok(c) => c,
             Err(e) => {
                 warn!(vm_id = %vm_id, error = %e, "failed to connect to nwd for recovery");
+                record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed").await;
                 vm_runtime
                     .record_failure(vm_id.clone(), generation.clone(), e.to_string())
                     .await;
@@ -2758,6 +2859,7 @@ async fn reconcile_one_vm(
             Ok(c) => c,
             Err(e) => {
                 warn!(vm_id = %vm_id, error = %e, "failed to prepare vm for recovery");
+                record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed").await;
                 vm_runtime
                     .record_failure(vm_id.clone(), generation.clone(), e.to_string())
                     .await;
@@ -2786,6 +2888,7 @@ async fn reconcile_one_vm(
                 })
                 .await;
             warn!(vm_id = %vm_id, error = %e, "failed to re-create vm during recovery");
+            record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed").await;
             vm_runtime
                 .record_failure(
                     vm_id.clone(),
@@ -2796,6 +2899,7 @@ async fn reconcile_one_vm(
             return result;
         }
         prepared.commit();
+        record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "created").await;
         if spec.desired_state == "Running" {
             // E09 §5.6: recovery must not boot a standby destination or a
             // handed-off source. The re-created VM stays `Created`.
@@ -2813,6 +2917,7 @@ async fn reconcile_one_vm(
                     error = %e,
                     "failed to start vm after recovery; retaining the materialised VM and storage for delete"
                 );
+                record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed").await;
                 vm_runtime
                     .record_failure(
                         vm_id.clone(),
@@ -2820,6 +2925,8 @@ async fn reconcile_one_vm(
                         RuntimeFailure::BootDidNotExecute.code(),
                     )
                     .await;
+            } else {
+                record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "running").await;
             }
         }
         return result;
@@ -2852,6 +2959,8 @@ async fn reconcile_one_vm(
                     // top of it would fork a second VMM onto one disk.
                     if !matches!(e, ChvError::NotFound { .. }) {
                         warn!(vm_id = %vm_id, error = %e, "delete_vm failed during re-creation cleanup; deferring the re-create");
+                        record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed")
+                            .await;
                         vm_runtime
                             .record_failure(vm_id.clone(), generation.clone(), e.to_string())
                             .await;
@@ -2870,6 +2979,8 @@ async fn reconcile_one_vm(
                     Ok(c) => c,
                     Err(e) => {
                         warn!(vm_id = %vm_id, error = %e, "failed to connect to stord for re-creation");
+                        record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed")
+                            .await;
                         vm_runtime
                             .record_failure(vm_id.clone(), generation.clone(), e.to_string())
                             .await;
@@ -2880,6 +2991,8 @@ async fn reconcile_one_vm(
                     Ok(c) => c,
                     Err(e) => {
                         warn!(vm_id = %vm_id, error = %e, "failed to connect to nwd for re-creation");
+                        record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed")
+                            .await;
                         vm_runtime
                             .record_failure(vm_id.clone(), generation.clone(), e.to_string())
                             .await;
@@ -2907,6 +3020,8 @@ async fn reconcile_one_vm(
                     Ok(c) => c,
                     Err(e) => {
                         warn!(vm_id = %vm_id, error = %e, "failed to prepare vm for re-creation");
+                        record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed")
+                            .await;
                         vm_runtime
                             .record_failure(vm_id.clone(), generation.clone(), e.to_string())
                             .await;
@@ -2934,6 +3049,8 @@ async fn reconcile_one_vm(
                         })
                         .await;
                     warn!(vm_id = %vm_id, error = %e, "failed to re-create vm");
+                    record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed")
+                        .await;
                     vm_runtime
                         .record_failure(
                             vm_id.clone(),
@@ -2944,6 +3061,7 @@ async fn reconcile_one_vm(
                     return result;
                 }
                 prepared.commit();
+                record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "created").await;
                 // E09 §5.6: the hint can appear while the VM was being
                 // re-created (the destination acquires its `handoff_prepare`
                 // ticket during this exact window). Never boot a re-created
@@ -2961,6 +3079,8 @@ async fn reconcile_one_vm(
                         error = %e,
                         "failed to start re-created vm; retaining the materialised VM and storage for delete"
                     );
+                    record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed")
+                        .await;
                     vm_runtime
                         .record_failure(
                             vm_id.clone(),
@@ -2968,9 +3088,13 @@ async fn reconcile_one_vm(
                             RuntimeFailure::BootDidNotExecute.code(),
                         )
                         .await;
+                } else {
+                    record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "running")
+                        .await;
                 }
             } else {
                 warn!(vm_id = %vm_id, error = %e, "failed to start vm");
+                record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed").await;
                 // #1032: a boot-liveness timeout is deterministic and the
                 // control plane's create correction keys retention on the
                 // exact code. Store it unprefixed; other errors keep their
@@ -2987,21 +3111,33 @@ async fn reconcile_one_vm(
             }
             return result;
         }
+        // Normal legacy start succeeded.
+        record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "running").await;
     } else if spec.desired_state == "Stopped" && record.runtime_status == "Running" {
         let op_id = format!("reconcile-vm-stop-{}", vm_id);
         if let Err(e) = vm_runtime.stop_vm(&vm_id, false, Some(&op_id)).await {
             warn!(vm_id = %vm_id, error = %e, "failed to stop vm");
+            record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed").await;
             vm_runtime
                 .record_failure(vm_id.clone(), generation.clone(), e.to_string())
                 .await;
             return result;
         }
+        record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "stopped").await;
     } else if spec.desired_state == "Deleted" {
         let op_id = format!("reconcile-vm-delete-{}", vm_id);
         // Stop the VM if it is still running
         if record.runtime_status == "Running" {
-            if let Err(e) = vm_runtime.stop_vm(&vm_id, true, Some(&op_id)).await {
-                warn!(vm_id = %vm_id, error = %e, "failed to stop vm before delete");
+            match vm_runtime.stop_vm(&vm_id, true, Some(&op_id)).await {
+                Ok(()) => {
+                    record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "stopped")
+                        .await;
+                }
+                Err(e) => {
+                    warn!(vm_id = %vm_id, error = %e, "failed to stop vm before delete");
+                    record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed")
+                        .await;
+                }
             }
         }
         // Clean up associated resources (volumes, NICs)
@@ -3022,11 +3158,16 @@ async fn reconcile_one_vm(
         // Remove from runtime
         if let Err(e) = vm_runtime.delete_vm(&vm_id, Some(&op_id)).await {
             warn!(vm_id = %vm_id, error = %e, "failed to delete vm");
+            record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed").await;
             vm_runtime
                 .record_failure(vm_id.clone(), generation.clone(), e.to_string())
                 .await;
             return result;
         }
+        // Explicitly mark the VM deleted/non-running before releasing the
+        // lifecycle lock; the caller then applies the deferred removal under
+        // the same lock, closing the NMI race window.
+        record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "deleted").await;
         let vm_dir = vm_runtime_dir(runtime_dir.as_path(), &vm_id);
         let _ = tokio::fs::remove_dir_all(&vm_dir).await;
         vm_runtime.clear_failure_count(&vm_id).await;
@@ -3050,6 +3191,7 @@ async fn reconcile_one_vm(
             .await
         {
             warn!(vm_id = %vm_id, error = %e, "failed to resize vm");
+            record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed").await;
             vm_runtime
                 .record_failure(vm_id.clone(), generation.clone(), e.to_string())
                 .await;
@@ -4806,6 +4948,362 @@ mod tests {
         assert!(config.vsock.is_none());
     }
 
+    /// #1249: a minimal single-VM cache used by power-evidence reconcile
+    /// tests. The fragment has no disks/NICs so reconcile needs no resource
+    /// provisioning, and its cached evidence claims desired+observed Running.
+    fn single_vm_power_cache(desired_state: &str) -> NodeCache {
+        use crate::cache::{DesiredStateFragment, VmPowerStateEvidence};
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = NodeState::TenantReady.as_str().to_string();
+        cache.vm_fragments.insert(
+            "vm-1".to_string(),
+            DesiredStateFragment {
+                id: "vm-1".to_string(),
+                kind: "vm".to_string(),
+                generation: "1".to_string(),
+                spec_json: format!(
+                    r#"{{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[],"nics":[],"desired_state":"{desired_state}"}}"#
+                )
+                .into_bytes(),
+                policy_json: vec![],
+                updated_at: "2024-01-01T00:00:00Z".to_string(),
+                updated_by: "cp".to_string(),
+            },
+        );
+        cache.vm_power_states.insert(
+            "vm-1".to_string(),
+            VmPowerStateEvidence {
+                desired_power_state: desired_state.to_ascii_lowercase(),
+                observed_power_state: "running".to_string(),
+            },
+        );
+        cache
+    }
+
+    /// #1249: legacy reconcile create+start records Running desired/observed
+    /// evidence, and an existing-VM start transition flips stale non-running
+    /// evidence to Running under the lifecycle lock.
+    #[tokio::test]
+    async fn reconcile_create_and_start_record_power_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let create_cache = Arc::new(tokio::sync::Mutex::new(test_cache()));
+        let create_mock =
+            Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        let mut create_rec = Reconciler::new_legacy(
+            create_cache.clone(),
+            VmRuntime::new(create_mock.clone()),
+            stord_socket.clone(),
+            nwd_socket.clone(),
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+        create_rec.reconcile_vms().await.unwrap();
+        {
+            let cache = create_cache.lock().await;
+            let evidence = cache
+                .vm_power_state_evidence("vm-1")
+                .expect("reconcile create+start records power evidence");
+            assert_eq!(evidence.desired_power_state, "running");
+            assert_eq!(evidence.observed_power_state, "running");
+        }
+        assert_eq!(create_mock.start_calls.lock().unwrap().as_slice(), ["vm-1"]);
+
+        // Existing VM State Stopped with desired Running: reconcile start must
+        // replace the stale observed evidence with Running.
+        let mut start_cache_value = single_vm_power_cache("Running");
+        start_cache_value
+            .vm_power_states
+            .get_mut("vm-1")
+            .unwrap()
+            .observed_power_state = "stopped".to_string();
+        let start_cache = Arc::new(tokio::sync::Mutex::new(start_cache_value));
+        let start_mock =
+            Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        start_mock.seed_vm("vm-1", "Stopped");
+        let start_runtime = VmRuntime::new(start_mock.clone());
+        start_runtime
+            .record_adopted("vm-1", "1".to_string(), 1, 1024, "Stopped")
+            .await;
+        let mut start_rec = Reconciler::new_legacy(
+            start_cache.clone(),
+            start_runtime,
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+        start_rec.reconcile_vms().await.unwrap();
+        {
+            let cache = start_cache.lock().await;
+            let evidence = cache.vm_power_state_evidence("vm-1").expect("evidence");
+            assert_eq!(evidence.desired_power_state, "running");
+            assert_eq!(evidence.observed_power_state, "running");
+        }
+        assert_eq!(start_mock.start_calls.lock().unwrap().as_slice(), ["vm-1"]);
+    }
+
+    /// #1249: legacy reconcile stop records desired+observed Stopped evidence,
+    /// and a failed stop records explicit Failed observed evidence rather than
+    /// leaving stale Running NMI-admissible.
+    #[tokio::test]
+    async fn reconcile_stop_records_stopped_or_failed_power_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let stop_cache = Arc::new(tokio::sync::Mutex::new(single_vm_power_cache("Stopped")));
+        let stop_mock = Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        stop_mock.seed_vm("vm-1", "Running");
+        let stop_runtime = VmRuntime::new(stop_mock.clone());
+        stop_runtime
+            .record_adopted("vm-1", "1".to_string(), 1, 1024, "Running")
+            .await;
+        let mut stop_rec = Reconciler::new_legacy(
+            stop_cache.clone(),
+            stop_runtime,
+            stord_socket.clone(),
+            nwd_socket.clone(),
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+        stop_rec.reconcile_vms().await.unwrap();
+        {
+            let cache = stop_cache.lock().await;
+            let evidence = cache.vm_power_state_evidence("vm-1").expect("evidence");
+            assert_eq!(evidence.desired_power_state, "stopped");
+            assert_eq!(evidence.observed_power_state, "stopped");
+        }
+        assert_eq!(
+            stop_mock.vm_states.lock().unwrap().get("vm-1"),
+            Some(&"Stopped".to_string())
+        );
+
+        // Desired Running + runtime Stopped, but start fails: explicit Failed.
+        let fail_cache_value = {
+            let mut cache = single_vm_power_cache("Running");
+            cache
+                .vm_power_states
+                .get_mut("vm-1")
+                .unwrap()
+                .observed_power_state = "stopped".to_string();
+            cache
+        };
+        let fail_cache = Arc::new(tokio::sync::Mutex::new(fail_cache_value));
+        let fail_mock = Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        fail_mock.seed_vm("vm-1", "Stopped");
+        *fail_mock.fail_start.lock().unwrap() = true;
+        let fail_runtime = VmRuntime::new(fail_mock.clone());
+        fail_runtime
+            .record_adopted("vm-1", "1".to_string(), 1, 1024, "Stopped")
+            .await;
+        let mut fail_rec = Reconciler::new_legacy(
+            fail_cache.clone(),
+            fail_runtime,
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+        fail_rec.reconcile_vms().await.unwrap();
+        {
+            let cache = fail_cache.lock().await;
+            let evidence = cache.vm_power_state_evidence("vm-1").expect("evidence");
+            assert_eq!(evidence.desired_power_state, "running");
+            assert_eq!(
+                evidence.observed_power_state, "failed",
+                "a failed reconcile start must fail closed at the NMI gate"
+            );
+        }
+    }
+
+    /// #1249: legacy reconcile delete of a desired-Deleted VM removes its
+    /// fragment and evidence. A failed delete retains the fragment with
+    /// explicit non-running Failed evidence so a retry can converge and NMI is
+    /// refused in the meantime.
+    #[tokio::test]
+    async fn reconcile_delete_records_evidence_then_removes_or_retains_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let delete_cache = Arc::new(tokio::sync::Mutex::new(single_vm_power_cache("Deleted")));
+        let delete_mock =
+            Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        delete_mock.seed_vm("vm-1", "Running");
+        let delete_runtime = VmRuntime::new(delete_mock.clone());
+        delete_runtime
+            .record_adopted("vm-1", "1".to_string(), 1, 1024, "Running")
+            .await;
+        let mut delete_rec = Reconciler::new_legacy(
+            delete_cache.clone(),
+            delete_runtime,
+            stord_socket.clone(),
+            nwd_socket.clone(),
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+        delete_rec.reconcile_vms().await.unwrap();
+        {
+            let cache = delete_cache.lock().await;
+            assert!(cache.get_fragment("vm", "vm-1").is_none());
+            assert!(
+                cache.vm_power_state_evidence("vm-1").is_none(),
+                "successful delete removes power evidence"
+            );
+        }
+        assert!(!delete_mock.vms.lock().unwrap().contains_key("vm-1"));
+
+        let fail_cache = Arc::new(tokio::sync::Mutex::new(single_vm_power_cache("Deleted")));
+        let fail_mock = Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        fail_mock.seed_vm("vm-1", "Running");
+        *fail_mock.fail_delete.lock().unwrap() = true;
+        let delete_fail_runtime = VmRuntime::new(fail_mock.clone());
+        delete_fail_runtime
+            .record_adopted("vm-1", "1".to_string(), 1, 1024, "Running")
+            .await;
+        let mut fail_rec = Reconciler::new_legacy(
+            fail_cache.clone(),
+            delete_fail_runtime,
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+        fail_rec.reconcile_vms().await.unwrap();
+        {
+            let cache = fail_cache.lock().await;
+            assert!(
+                cache.get_fragment("vm", "vm-1").is_some(),
+                "failed delete keeps the fragment for retry"
+            );
+            let evidence = cache
+                .vm_power_state_evidence("vm-1")
+                .expect("failed delete retains explicit power evidence");
+            assert_eq!(evidence.desired_power_state, "deleted");
+            assert_eq!(evidence.observed_power_state, "failed");
+        }
+        assert!(fail_mock.vms.lock().unwrap().contains_key("vm-1"));
+    }
+
+    /// #1249 review: reconcile stop and legacy NMI share one
+    /// `VmLifecycleLocks` registry. While reconcile is parked inside stop_vm
+    /// holding the per-VM lock, a concurrent NMI waits; after stop records
+    /// Stopped evidence the NMI is refused without ever calling the adapter.
+    #[tokio::test]
+    async fn reconcile_stop_serializes_with_legacy_nmi() {
+        use crate::agent_server::AgentServer;
+        use crate::lifecycle_locks::VmLifecycleLocks;
+        use control_plane_node_api::control_plane_node_api as proto;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let cache = Arc::new(tokio::sync::Mutex::new(single_vm_power_cache("Stopped")));
+        let mock = Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        mock.seed_vm("vm-1", "Running");
+        let runtime = VmRuntime::new(mock.clone());
+        runtime
+            .record_adopted("vm-1", "1".to_string(), 1, 1024, "Running")
+            .await;
+        let locks = VmLifecycleLocks::new();
+        let server = AgentServer::new(
+            cache.clone(),
+            runtime.clone(),
+            stord_socket.clone(),
+            nwd_socket.clone(),
+            None,
+            dir.path().to_path_buf(),
+        )
+        .with_vm_lifecycle_locks(locks.clone());
+        let mut rec = Reconciler::new_legacy(
+            cache.clone(),
+            runtime.clone(),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await
+        .with_vm_lifecycle_locks(locks.clone());
+
+        mock.park_next_stop();
+        let reconcile_task = tokio::spawn(async move { rec.reconcile_vms().await });
+        tokio::time::timeout(Duration::from_secs(5), mock.stop_started.notified())
+            .await
+            .expect("reconcile stop should enter the adapter and park");
+
+        let nmi_server = server.clone();
+        let nmi_task = tokio::spawn(async move {
+            let request = proto::InjectNmiVmRequest {
+                meta: Some(proto::RequestMeta {
+                    operation_id: "op-nmi-reconcile-race".to_string(),
+                    requested_by: "cp".to_string(),
+                    target_node_id: "node-1".to_string(),
+                    desired_state_version: "1".to_string(),
+                    request_unix_ms: 1_759_000_000_000,
+                }),
+                node_id: "node-1".to_string(),
+                vm_id: "vm-1".to_string(),
+            };
+            proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+                &nmi_server,
+                tonic::Request::new(request),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            mock.nmi_calls.lock().unwrap().is_empty(),
+            "NMI must wait for reconcile's per-VM lifecycle lock instead of racing stop"
+        );
+
+        mock.stop_release.notify_one();
+        reconcile_task
+            .await
+            .expect("reconcile task joins")
+            .expect("reconcile succeeds");
+        let refusal = nmi_task
+            .await
+            .expect("nmi task joins")
+            .expect_err("queued NMI must be refused after reconcile stop");
+        assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            refusal
+                .metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "INJECT_NMI_VM_NOT_RUNNING"
+        );
+        assert!(
+            mock.nmi_calls.lock().unwrap().is_empty(),
+            "refused NMI must make zero adapter calls"
+        );
+        let cache = cache.lock().await;
+        let evidence = cache.vm_power_state_evidence("vm-1").expect("evidence");
+        assert_eq!(evidence.desired_power_state, "stopped");
+        assert_eq!(evidence.observed_power_state, "stopped");
+    }
+
     /// #978: a clone that stord refuses in-band must keep the fragment's
     /// `clone_source_volume_id` retry marker. Before the checked call, the
     /// refusal returned `Ok(())`, the success arm cleared the marker, and the
@@ -5422,6 +5920,7 @@ mod tests {
             1,
             Arc::new(crate::stord_backend::StordBackendInfo::default()),
             None,
+            crate::lifecycle_locks::VmLifecycleLocks::new(),
         )
         .await;
 
@@ -6167,6 +6666,7 @@ mod tests {
             1,
             Arc::new(crate::stord_backend::StordBackendInfo::default()),
             Some(manager),
+            crate::lifecycle_locks::VmLifecycleLocks::new(),
         )
         .await;
 

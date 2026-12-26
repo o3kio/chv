@@ -59,6 +59,9 @@ struct NoopMutations {
     /// #1017: selects the reclaim stub's result so the direct fallback is
     /// exercised for success and both refusal shapes.
     reclaim_outcome: ReclaimStubOutcome,
+    /// #1249: selects the NMI stub's result so typed refusals are exercised
+    /// without journaling or committing the audit ticket.
+    nmi_outcome: NmiStubOutcome,
 }
 
 /// #1017 reclaim stub result. Keep `Success` as the default used by
@@ -70,8 +73,64 @@ enum ReclaimStubOutcome {
     NotFound,
 }
 
+/// #1249 NMI stub result. Keep `Success` as the default used by
+/// `build_state()`.
+#[derive(Clone, Copy)]
+enum NmiStubOutcome {
+    Success,
+    NotRunning,
+}
+
 #[async_trait]
 impl MutationService for NoopMutations {
+    async fn mutate_vm_with_audit_and_operation_id(
+        &self,
+        vm_id: String,
+        action: String,
+        _force: bool,
+        operation_id: Option<String>,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        if action == "nmi" {
+            let operation_id = match operation_id {
+                Some(raw) => {
+                    chv_common::validate_safe_id(&raw).map_err(|reason| {
+                        BffError::BadRequest(format!("invalid operation_id: {reason}"))
+                    })?;
+                    raw
+                }
+                None => format!("nmi-{}", chv_common::gen_resource_id()),
+            };
+            if matches!(self.nmi_outcome, NmiStubOutcome::NotRunning) {
+                return Err(BffError::ClusterApi {
+                    status: 409,
+                    code: "INJECT_NMI_VM_NOT_RUNNING".into(),
+                    message: format!("vm {vm_id} is not running; refusing NMI"),
+                });
+            }
+            let tx = self
+                .pool
+                .begin_with("BEGIN IMMEDIATE;")
+                .await
+                .map_err(|e| BffError::Internal(format!("begin: {e}")))?;
+            chv_webui_bff::audit::commit_adopted_mutation(tx, audit).await?;
+            return Ok(chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse {
+                accepted: true,
+                task_id: operation_id,
+                vm_id,
+                summary: "NMI accepted".into(),
+            });
+        }
+        if operation_id.is_some() {
+            return Err(BffError::BadRequest(
+                "operation_id is only supported for the nmi action".into(),
+            ));
+        }
+        self.mutate_vm(vm_id, action, _force, requested_by, audit)
+            .await
+    }
+
     async fn mutate_vm(
         &self,
         vm_id: String,
@@ -547,10 +606,21 @@ impl NoopMutations {
 }
 
 async fn build_state() -> AppState {
-    build_state_with_reclaim_outcome(ReclaimStubOutcome::Success).await
+    build_state_with_outcomes(ReclaimStubOutcome::Success, NmiStubOutcome::Success).await
 }
 
 async fn build_state_with_reclaim_outcome(reclaim_outcome: ReclaimStubOutcome) -> AppState {
+    build_state_with_outcomes(reclaim_outcome, NmiStubOutcome::Success).await
+}
+
+async fn build_state_with_nmi_outcome(nmi_outcome: NmiStubOutcome) -> AppState {
+    build_state_with_outcomes(ReclaimStubOutcome::Success, nmi_outcome).await
+}
+
+async fn build_state_with_outcomes(
+    reclaim_outcome: ReclaimStubOutcome,
+    nmi_outcome: NmiStubOutcome,
+) -> AppState {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -595,6 +665,7 @@ async fn build_state_with_reclaim_outcome(reclaim_outcome: ReclaimStubOutcome) -
         mutations: Arc::new(NoopMutations {
             pool: pool.clone(),
             reclaim_outcome,
+            nmi_outcome,
         }),
         jwt_secret: "test-secret".to_string(),
         console_jwt_secret: "test-console-secret".to_string(),
@@ -1374,6 +1445,220 @@ async fn routed_vm_mutate_pause_resume_delete_are_outbox_backed() {
     assert_eq!(rows.len(), 3, "one evidence row per accepted action");
     assert!(rows.iter().all(|row| row.action == "vm.mutate"));
     assert_eq!(all_rows(&state).await.len(), 3);
+}
+
+/// #1249: NMI injection is admin-only. Operators (even when they own the
+/// VM and would pass the ordinary ownership check) and viewers get 403 before
+/// any dispatch, operation journaling, or audit-outbox commit.
+#[tokio::test]
+async fn routed_vm_nmi_requires_admin_before_ownership_or_dispatch() {
+    for (sub, username, role) in [
+        ("u-operator", "operator-1", "operator"),
+        ("u-viewer", "viewer-1", "viewer"),
+    ] {
+        let state = build_state().await;
+        seed_node(&state, "node-a").await;
+        sqlx::query(
+            "INSERT INTO vms (vm_id, node_id, display_name, owner_id) \
+             VALUES ('vm-nmi', 'node-a', 'vm-nmi', 'u-operator')",
+        )
+        .execute(&state.pool)
+        .await
+        .expect("seed vm owned by operator");
+        let denied = token(&state, sub, username, role);
+
+        let response = send(
+            &state,
+            post_json(
+                "/v1/vms/mutate",
+                Some(&denied),
+                serde_json::json!({
+                    "vm_id": "vm-nmi",
+                    "action": "nmi",
+                    "force": false,
+                    "operation_id": "bff-nmi-denied"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{role}");
+
+        assert!(
+            outbox_rows(&state).await.is_empty(),
+            "{role}: denied NMI must not reach the mutation adapter"
+        );
+        let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&state.pool)
+            .await
+            .expect("count operations");
+        assert_eq!(ops, 0, "{role}: denied NMI must not journal an operation");
+
+        let rows = rows_for_path(&state, "/v1/vms/mutate").await;
+        assert_eq!(rows.len(), 1, "{role}: denial is audited once");
+        assert_eq!(rows[0].outcome, "denied", "{role}");
+        assert_eq!(rows[0].status_code, 403, "{role}");
+    }
+}
+
+/// #1249: an admin NMI forwards the caller operation id through the adapter
+/// and commits exactly one audit-outbox row with the VM as subject.
+#[tokio::test]
+async fn routed_vm_nmi_admin_accepts_and_audits_once() {
+    let state = build_state().await;
+    seed_node(&state, "node-a").await;
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name, owner_id) \
+         VALUES ('vm-nmi', 'node-a', 'vm-nmi', 'u-operator')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed vm");
+    let admin = token(&state, "u-admin", "admin", "admin");
+    let path = "/v1/vms/mutate";
+
+    let response = send(
+        &state,
+        post_json(
+            path,
+            Some(&admin),
+            serde_json::json!({
+                "vm_id": "vm-nmi",
+                "action": "nmi",
+                "force": false,
+                "operation_id": "bff-nmi-1"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(&body_bytes(response).await);
+    assert_eq!(body["accepted"], true);
+    assert_eq!(body["task_id"], "bff-nmi-1");
+    assert_eq!(body["vm_id"], "vm-nmi");
+
+    assert!(
+        all_rows(&state).await.is_empty(),
+        "adopted NMI evidence stays pending in the outbox"
+    );
+    let outbox = outbox_rows(&state).await;
+    assert_eq!(outbox.len(), 1, "exactly one outbox row");
+    assert_eq!(outbox[0].status, AUDIT_OUTBOX_PENDING);
+    let payload = outbox[0].parse_payload().expect("payload parses");
+    assert_eq!(payload.action, "vm.mutate");
+    assert_eq!(payload.resource_kind.as_deref(), Some("vm"));
+    assert_eq!(payload.resource_id.as_deref(), Some("vm-nmi"));
+
+    dispatch_audit_outbox(&state).await;
+    let rows = rows_for_path(&state, path).await;
+    assert_eq!(rows.len(), 1, "exactly one row for the NMI");
+    let row = &rows[0];
+    assert_eq!(row.audit_id, outbox[0].audit_id);
+    assert_eq!(row.action, "vm.mutate");
+    assert_eq!(row.resource_kind.as_deref(), Some("vm"));
+    assert_eq!(row.resource_id.as_deref(), Some("vm-nmi"));
+    assert_eq!(row.outcome, "success");
+    assert_eq!(row.status_code, 200);
+    assert_eq!(all_rows(&state).await.len(), 1);
+}
+
+/// #1249: malformed caller operation ids are rejected before ownership,
+/// dispatch, operation journaling, or audit-outbox commit.
+#[tokio::test]
+async fn routed_vm_nmi_rejects_invalid_operation_id_before_dispatch() {
+    for (label, operation_id) in [
+        ("colon", serde_json::json!("bad:id")),
+        ("empty", serde_json::json!("")),
+        ("wrong-type", serde_json::json!(42)),
+    ] {
+        let state = build_state().await;
+        seed_node(&state, "node-a").await;
+        sqlx::query(
+            "INSERT INTO vms (vm_id, node_id, display_name, owner_id) \
+             VALUES ('vm-nmi', 'node-a', 'vm-nmi', 'u-operator')",
+        )
+        .execute(&state.pool)
+        .await
+        .expect("seed vm");
+        let admin = token(&state, "u-admin", "admin", "admin");
+
+        let response = send(
+            &state,
+            post_json(
+                "/v1/vms/mutate",
+                Some(&admin),
+                serde_json::json!({
+                    "vm_id": "vm-nmi",
+                    "action": "nmi",
+                    "force": false,
+                    "operation_id": operation_id
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{label}");
+        assert!(outbox_rows(&state).await.is_empty(), "{label}");
+        let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&state.pool)
+            .await
+            .expect("count operations");
+        assert_eq!(ops, 0, "{label}");
+    }
+}
+
+/// #1249: a typed adapter refusal (non-running guest) preserves status/code
+/// and writes one failed direct audit row instead of a pending outbox row.
+#[tokio::test]
+async fn routed_vm_nmi_preserves_typed_refusal_and_audits_failure() {
+    let state = build_state_with_nmi_outcome(NmiStubOutcome::NotRunning).await;
+    seed_node(&state, "node-a").await;
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name, owner_id) \
+         VALUES ('vm-nmi', 'node-a', 'vm-nmi', 'u-operator')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed vm");
+    let admin = token(&state, "u-admin", "admin", "admin");
+    let path = "/v1/vms/mutate";
+
+    let response = send(
+        &state,
+        post_json(
+            path,
+            Some(&admin),
+            serde_json::json!({
+                "vm_id": "vm-nmi",
+                "action": "nmi",
+                "force": false,
+                "operation_id": "bff-nmi-refused"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = body_json(&body_bytes(response).await);
+    assert_eq!(body["code"], "INJECT_NMI_VM_NOT_RUNNING");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("vm-nmi")),
+        "{body}"
+    );
+
+    assert!(
+        outbox_rows(&state).await.is_empty(),
+        "a refusal must not commit an adopted outbox row"
+    );
+    let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&state.pool)
+        .await
+        .expect("count operations");
+    assert_eq!(ops, 0, "a refusal must not journal an operation");
+    let rows = rows_for_path(&state, path).await;
+    assert_eq!(rows.len(), 1, "refusal is audited once");
+    assert_eq!(rows[0].outcome, "failed");
+    assert_eq!(rows[0].status_code, 409);
+    assert_eq!(rows[0].resource_id.as_deref(), Some("vm-nmi"));
 }
 
 /// Minimal rows the lifecycle routes read before dispatching. The

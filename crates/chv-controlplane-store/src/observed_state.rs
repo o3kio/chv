@@ -96,6 +96,9 @@ ON CONFLICT (vm_id) DO UPDATE SET
     last_error = EXCLUDED.last_error,
     observed_at = EXCLUDED.observed_at,
     updated_at = EXCLUDED.updated_at,
+    -- #1249 review: an unavailable/unknown adapter probe arrives as NULL
+    -- (or empty/unknown, normalized to NULL by telemetry) and must clear the
+    -- explicit observation so a stale Running can never authorize NMI.
     observed_power_state = EXCLUDED.observed_power_state
 WHERE EXISTS (
     -- #855: never overwrite the `Deleted` stamp on a succeeded-delete
@@ -301,7 +304,12 @@ WHERE NOT EXISTS (
 )
 ON CONFLICT (vm_id) DO UPDATE SET
     observed_generation = EXCLUDED.observed_generation,
-    observed_at = EXCLUDED.observed_at,
+    -- #1249 review: a desired-generation acknowledgement proves the agent
+    -- converged a generation, NOT that the VM's power state was observed at
+    -- this instant. Refreshing observed_at here would make an old Running row
+    -- look freshly observed and reopen the NMI freshness gate. Preserve the
+    -- prior power-observation timestamp; only an actual telemetry upsert
+    -- refreshes it together with observed_power_state.
     updated_at = EXCLUDED.updated_at
 WHERE vm_observed_state.observed_generation <= EXCLUDED.observed_generation
   AND EXISTS (SELECT 1 FROM live_vms lv WHERE lv.vm_id = $1)

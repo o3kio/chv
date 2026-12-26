@@ -98,6 +98,18 @@ impl CircuitBreaker {
         }
     }
 
+    /// Release a half-open probe reservation when the caller admitted the
+    /// probe but then provably did not invoke the RPC (for example a durable
+    /// pre-send bookkeeping write failed). A closed breaker is unchanged.
+    pub fn release_probe(&self, method: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = inner.get_mut(method) {
+            if entry.state == CircuitState::HalfOpen {
+                entry.probe_in_flight = false;
+            }
+        }
+    }
+
     pub fn record_success(&self, method: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = inner.get_mut(method) {
@@ -2808,6 +2820,78 @@ impl NodeClient {
         result
     }
 
+    /// Admit one `inject_nmi_vm` call through the node circuit breaker.
+    /// The orchestrator calls this immediately before recording the dispatch
+    /// attempt and marks its `nmi_send_started` phase only after admission,
+    /// then uses [`Self::inject_nmi_vm_admitted`] so the half-open probe is
+    /// not consumed and re-checked twice.
+    pub fn admit_inject_nmi_vm(&self) -> Result<(), ChvError> {
+        self.circuit_breaker.check("inject_nmi_vm")
+    }
+
+    /// Release a half-open admission reserved by [`Self::admit_inject_nmi_vm`]
+    /// when a local pre-send step failed before the RPC was invoked.
+    pub fn release_inject_nmi_vm_admission(&self) {
+        self.circuit_breaker.release_probe("inject_nmi_vm");
+    }
+
+    pub async fn inject_nmi_vm(
+        &mut self,
+        node_id: &str,
+        vm_id: &str,
+        generation: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+    ) -> Result<proto::AckResponse, ChvError> {
+        self.admit_inject_nmi_vm()?;
+        self.inject_nmi_vm_admitted(node_id, vm_id, generation, operation_id, requested_by)
+            .await
+    }
+
+    /// Send `inject_nmi_vm` after the caller already admitted it through
+    /// [`Self::admit_inject_nmi_vm`]. Performs no second circuit check.
+    pub async fn inject_nmi_vm_admitted(
+        &mut self,
+        node_id: &str,
+        vm_id: &str,
+        generation: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+    ) -> Result<proto::AckResponse, ChvError> {
+        let req = proto::InjectNmiVmRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: requested_by.unwrap_or("control-plane").to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: generation.to_string(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            vm_id: vm_id.to_string(),
+        };
+        let method = "inject_nmi_vm";
+        let span = tracing::info_span!("inject_nmi_vm", operation_id);
+        let result = with_timeout(
+            self.lifecycle
+                .inject_nmi_vm(with_operation_id_metadata(req, operation_id, &self.auth))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Ok(_) | Err(_) => {
+                // A typed refusal or application error means the agent
+                // answered and the transport is reachable. Clear any consumed
+                // half-open probe reservation (closing the circuit) instead of
+                // leaving `probe_in_flight` wedged forever.
+                self.circuit_breaker.record_success(method);
+            }
+        };
+        result
+    }
+
     pub async fn coredump_vm(
         &mut self,
         node_id: &str,
@@ -4126,6 +4210,7 @@ mod tests {
             pause_vm(proto::PauseVmRequest),
             resume_vm(proto::ResumeVmRequest),
             power_button_vm(proto::PowerButtonVmRequest),
+            inject_nmi_vm(proto::InjectNmiVmRequest),
             attach_volume(proto::AttachVolumeRequest),
             detach_volume(proto::DetachVolumeRequest),
             resize_volume(proto::ResizeVolumeRequest),
@@ -5218,5 +5303,533 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.to_string().contains("IP address"), "{err}");
+    }
+
+    /// #1249 review: an admitted half-open probe is a single slot. If the
+    /// dispatch fails before the RPC (for example the durable
+    /// dispatch-attempt write fails), `release_probe` must return the slot so
+    /// the next tick can retry admission instead of wedging the node.
+    #[test]
+    fn half_open_probe_release_allows_retry_after_pre_send_failure() {
+        let breaker = super::CircuitBreaker {
+            inner: std::sync::Mutex::new(std::collections::HashMap::new()),
+            failure_threshold: 1,
+            failure_window: Duration::from_secs(30),
+            open_duration: Duration::ZERO,
+        };
+        breaker.record_failure("inject_nmi_vm");
+        assert!(
+            breaker.check("inject_nmi_vm").is_ok(),
+            "the opened circuit admits one half-open probe"
+        );
+        assert!(
+            breaker.check("inject_nmi_vm").is_err(),
+            "a second concurrent probe must be refused"
+        );
+
+        breaker.release_probe("inject_nmi_vm");
+        assert!(
+            breaker.check("inject_nmi_vm").is_ok(),
+            "a released probe slot can be re-admitted"
+        );
+        assert!(
+            breaker.check("inject_nmi_vm").is_err(),
+            "the re-admitted probe still occupies the single slot"
+        );
+
+        let closed = super::CircuitBreaker::new();
+        closed.release_probe("inject_nmi_vm");
+        assert!(
+            closed.check("inject_nmi_vm").is_ok(),
+            "releasing on a closed breaker leaves it closed"
+        );
+    }
+
+    /// #1249 re-review Medium 2: a half-open NMI probe that receives a typed
+    /// application refusal (Precondition/InvalidArgument/Unimplemented) must
+    /// release its single probe slot. The agent answered, so the breaker closes
+    /// instead of remaining HalfOpen with `probe_in_flight` set forever.
+    #[tokio::test]
+    async fn half_open_probe_is_cleared_by_typed_inject_nmi_rpc_errors() {
+        use control_plane_node_api::control_plane_node_api as proto;
+        use tonic::transport::Server;
+
+        struct TypedErrorNmiAgent;
+
+        #[tonic::async_trait]
+        impl proto::lifecycle_service_server::LifecycleService for TypedErrorNmiAgent {
+            async fn inject_nmi_vm(
+                &self,
+                request: tonic::Request<proto::InjectNmiVmRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                let operation_id = request
+                    .into_inner()
+                    .meta
+                    .map(|meta| meta.operation_id)
+                    .unwrap_or_default();
+                match operation_id.as_str() {
+                    "nmi-refuse-precondition" => {
+                        let mut status = tonic::Status::failed_precondition(
+                            "INJECT_NMI_VM_NOT_RUNNING: vm must be running",
+                        );
+                        status.metadata_mut().insert(
+                            REFUSAL_CODE_METADATA_KEY,
+                            "INJECT_NMI_VM_NOT_RUNNING".parse().expect("static ASCII"),
+                        );
+                        Err(status)
+                    }
+                    "nmi-refuse-invalid-argument" => {
+                        Err(tonic::Status::invalid_argument("bad vm id"))
+                    }
+                    "nmi-refuse-unimplemented" => Err(tonic::Status::unimplemented(
+                        "NMI unsupported by this agent",
+                    )),
+                    other => Err(tonic::Status::unimplemented(format!(
+                        "unexpected test operation {other}"
+                    ))),
+                }
+            }
+
+            async fn ping_vmm(
+                &self,
+                _request: tonic::Request<proto::PingVmmRequest>,
+            ) -> Result<tonic::Response<proto::PingVmmResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn get_operation_status(
+                &self,
+                _request: tonic::Request<proto::GetOperationStatusRequest>,
+            ) -> Result<tonic::Response<proto::GetOperationStatusResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn observe_vm_core_state(
+                &self,
+                _request: tonic::Request<proto::ObserveVmCoreStateRequest>,
+            ) -> Result<tonic::Response<proto::ObserveVmCoreStateResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn probe_volume_artifact(
+                &self,
+                _request: tonic::Request<proto::ProbeVolumeArtifactRequest>,
+            ) -> Result<tonic::Response<proto::ProbeVolumeArtifactResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn stat_volume_snapshot(
+                &self,
+                _request: tonic::Request<proto::StatVolumeSnapshotRequest>,
+            ) -> Result<tonic::Response<proto::StatVolumeSnapshotResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn get_volume_migration_status(
+                &self,
+                _request: tonic::Request<proto::GetVolumeMigrationStatusRequest>,
+            ) -> Result<tonic::Response<proto::VolumeMigrationStatusResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn commit_volume_migration(
+                &self,
+                _request: tonic::Request<proto::CommitVolumeMigrationRequest>,
+            ) -> Result<tonic::Response<proto::CommitVolumeMigrationResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn create_vm(
+                &self,
+                _request: tonic::Request<proto::CreateVmRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn create_volume(
+                &self,
+                _request: tonic::Request<proto::CreateVolumeRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn delete_volume(
+                &self,
+                _request: tonic::Request<proto::DeleteVolumeRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn apply_network_policy(
+                &self,
+                _request: tonic::Request<proto::ApplyNetworkPolicyRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn start_vm(
+                &self,
+                _request: tonic::Request<proto::StartVmRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn stop_vm(
+                &self,
+                _request: tonic::Request<proto::StopVmRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn reboot_vm(
+                &self,
+                _request: tonic::Request<proto::RebootVmRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn delete_vm(
+                &self,
+                _request: tonic::Request<proto::DeleteVmRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn resize_vm(
+                &self,
+                _request: tonic::Request<proto::ResizeVmRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn pause_vm(
+                &self,
+                _request: tonic::Request<proto::PauseVmRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn resume_vm(
+                &self,
+                _request: tonic::Request<proto::ResumeVmRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn power_button_vm(
+                &self,
+                _request: tonic::Request<proto::PowerButtonVmRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn attach_volume(
+                &self,
+                _request: tonic::Request<proto::AttachVolumeRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn detach_volume(
+                &self,
+                _request: tonic::Request<proto::DetachVolumeRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn resize_volume(
+                &self,
+                _request: tonic::Request<proto::ResizeVolumeRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn delete_volume_snapshot(
+                &self,
+                _request: tonic::Request<proto::DeleteVolumeSnapshotRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn add_disk(
+                &self,
+                _request: tonic::Request<proto::AddDiskRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn remove_device(
+                &self,
+                _request: tonic::Request<proto::RemoveDeviceRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn add_net(
+                &self,
+                _request: tonic::Request<proto::AddNetRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn attach_network(
+                &self,
+                _request: tonic::Request<proto::AttachNetworkRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn detach_network(
+                &self,
+                _request: tonic::Request<proto::DetachNetworkRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn replace_network_attachment(
+                &self,
+                _request: tonic::Request<proto::ReplaceNetworkAttachmentRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn resize_disk(
+                &self,
+                _request: tonic::Request<proto::ResizeDiskRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn snapshot_vm(
+                &self,
+                _request: tonic::Request<proto::SnapshotVmRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn restore_snapshot(
+                &self,
+                _request: tonic::Request<proto::RestoreSnapshotRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn coredump_vm(
+                &self,
+                _request: tonic::Request<proto::CoredumpVmRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn pause_node_scheduling(
+                &self,
+                _request: tonic::Request<proto::PauseNodeSchedulingRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn resume_node_scheduling(
+                &self,
+                _request: tonic::Request<proto::ResumeNodeSchedulingRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn drain_node(
+                &self,
+                _request: tonic::Request<proto::DrainNodeRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn enter_maintenance(
+                &self,
+                _request: tonic::Request<proto::EnterMaintenanceRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn exit_maintenance(
+                &self,
+                _request: tonic::Request<proto::ExitMaintenanceRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn remove_node(
+                &self,
+                _request: tonic::Request<proto::RemoveNodeRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn start_network(
+                &self,
+                _request: tonic::Request<proto::StartNetworkRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn stop_network(
+                &self,
+                _request: tonic::Request<proto::StopNetworkRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn restart_network(
+                &self,
+                _request: tonic::Request<proto::RestartNetworkRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn migrate_vm(
+                &self,
+                _request: tonic::Request<proto::MigrateVmRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn update_overlay(
+                &self,
+                _request: tonic::Request<proto::UpdateOverlayRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn send_gratuitous_arp(
+                &self,
+                _request: tonic::Request<proto::SendGratuitousArpRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn resolve_inspect_required_operation(
+                &self,
+                _request: tonic::Request<proto::ResolveInspectRequiredOperationRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn snapshot_volume(
+                &self,
+                _request: tonic::Request<proto::SnapshotVolumeRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn restore_volume(
+                &self,
+                _request: tonic::Request<proto::RestoreVolumeRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn clone_volume(
+                &self,
+                _request: tonic::Request<proto::CloneVolumeRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn migrate_volume(
+                &self,
+                _request: tonic::Request<proto::MigrateVolumeRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn cancel_volume_migration(
+                &self,
+                _request: tonic::Request<proto::CancelVolumeMigrationRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn close_volume_migration(
+                &self,
+                _request: tonic::Request<proto::CloseVolumeMigrationRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn destroy_volume_migration(
+                &self,
+                _request: tonic::Request<proto::DestroyVolumeMigrationRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind agent uds");
+        tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(
+                    proto::lifecycle_service_server::LifecycleServiceServer::new(
+                        TypedErrorNmiAgent,
+                    ),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener))
+                .await;
+        });
+
+        let breaker = Arc::new(super::CircuitBreaker {
+            inner: std::sync::Mutex::new(std::collections::HashMap::new()),
+            failure_threshold: 1,
+            failure_window: Duration::from_secs(30),
+            open_duration: Duration::ZERO,
+        });
+        let mut client = NodeClient::connect_with_breaker(&socket, breaker.clone())
+            .await
+            .expect("connect to mock agent");
+
+        for operation_id in [
+            "nmi-refuse-precondition",
+            "nmi-refuse-invalid-argument",
+            "nmi-refuse-unimplemented",
+        ] {
+            breaker.record_failure("inject_nmi_vm");
+            client
+                .admit_inject_nmi_vm()
+                .expect("the opened circuit must admit one half-open probe");
+            let err = client
+                .inject_nmi_vm_admitted("node-1", "vm-1", "1", operation_id, None)
+                .await
+                .expect_err("the mock agent must return a typed refusal");
+            match operation_id {
+                "nmi-refuse-precondition" => assert!(
+                    matches!(
+                        &err,
+                        ChvError::Precondition { code, .. }
+                            if code == "INJECT_NMI_VM_NOT_RUNNING"
+                    ),
+                    "expected typed precondition, got {err:?}"
+                ),
+                "nmi-refuse-invalid-argument" => assert!(
+                    matches!(err, ChvError::InvalidArgument { .. }),
+                    "expected InvalidArgument, got {err:?}"
+                ),
+                "nmi-refuse-unimplemented" => assert!(
+                    matches!(err, ChvError::Unimplemented { .. }),
+                    "expected Unimplemented, got {err:?}"
+                ),
+                other => panic!("unexpected case {other}"),
+            }
+            client
+                .admit_inject_nmi_vm()
+                .expect("the next NMI admission must not be wedged by the typed error");
+            client
+                .admit_inject_nmi_vm()
+                .expect("an answered RPC must close the half-open breaker");
+        }
     }
 }

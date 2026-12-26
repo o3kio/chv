@@ -2,7 +2,7 @@
 	import { tick } from 'svelte';
 	import type { InstanceActionDefinition, InstanceActionId } from '#lib/api/types.ts';
 	import { focusFirstMenuItem, handleMenuNavigation } from '#lib/components/shared/menu-keyboard.ts';
-	import { ArrowRightLeft, MoreHorizontal, Trash2 } from 'lucide-svelte';
+	import { AlertTriangle, ArrowRightLeft, MoreHorizontal, Trash2 } from 'lucide-svelte';
 	import VmDetailPowerButton from './VmDetailPowerButton.svelte';
 
 	interface Props {
@@ -20,6 +20,7 @@
 
 	const iconMap: Record<string, typeof MoreHorizontal> = {
 		migrate: ArrowRightLeft,
+		nmi: AlertTriangle,
 		delete: Trash2
 	};
 	const POWER_ACTION_ORDER: readonly InstanceActionId[] = [
@@ -29,7 +30,7 @@
 		'restart',
 		'shutdown'
 	];
-	const MORE_ACTION_ORDER: readonly InstanceActionId[] = ['migrate', 'delete'];
+	const MORE_ACTION_ORDER: readonly InstanceActionId[] = ['migrate', 'nmi', 'delete'];
 
 	const powerActions = $derived(
 		POWER_ACTION_ORDER.map((id) => actions.find((action) => action.id === id)).filter(

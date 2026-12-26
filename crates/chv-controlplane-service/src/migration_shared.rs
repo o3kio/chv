@@ -6914,6 +6914,7 @@ mod tests {
         resize_vm(proto::ResizeVmRequest),
         pause_vm(proto::PauseVmRequest),
         power_button_vm(proto::PowerButtonVmRequest),
+        inject_nmi_vm(proto::InjectNmiVmRequest),
         attach_volume(proto::AttachVolumeRequest),
         detach_volume(proto::DetachVolumeRequest),
         resize_volume(proto::ResizeVolumeRequest),

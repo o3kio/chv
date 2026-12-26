@@ -133,6 +133,10 @@ pub enum LegacyVmMutation {
         vm_id: String,
         force: bool,
     },
+    /// Journal-only diagnostic NMI injection. No desired-state mutation.
+    InjectNmi {
+        vm_id: String,
+    },
     /// E07: dynamic volume attach. `spec_json` is the CP attach carrier
     /// (`{"backend_class": ..., "locator": ..., "nfs": {...}, ...}`); it is
     /// parsed into the same validated [`StorageAttachmentRef`] a create
@@ -334,6 +338,18 @@ pub fn adapt_legacy_vm_mutation(
         LegacyVmMutation::Resume { vm_id } => {
             let vm_id = VmId::new(vm_id)?;
             (vm_id.clone(), MutationCommand::ResumeVm { vm_id })
+        }
+        LegacyVmMutation::InjectNmi { vm_id } => {
+            if !chv_common::is_safe_id(&vm_id) {
+                return invalid(
+                    "vm_id",
+                    &format!(
+                        "'{vm_id}' is not a safe vm id (letters, digits, '.', '_', '-'; no '..')"
+                    ),
+                );
+            }
+            let vm_id = VmId::new(vm_id)?;
+            (vm_id.clone(), MutationCommand::InjectNmiVm { vm_id })
         }
         LegacyVmMutation::Delete { vm_id, force } => {
             reject_force(force, "delete")?;
@@ -3006,6 +3022,53 @@ mod tests {
             assert_eq!(intent.submission.expected_vm_version, Some(version(3)));
             assert_eq!(intent.submission.metadata.legacy_generation, Some(7));
         }
+    }
+
+    #[test]
+    fn inject_nmi_maps_to_journal_only_core_vm_mutation() {
+        let intent = adapt_legacy_vm_mutation(
+            &meta(),
+            "node-a",
+            LegacyVmMutation::InjectNmi {
+                vm_id: "vm-a".into(),
+            },
+            version(3),
+        )
+        .unwrap();
+        assert_eq!(
+            intent.submission.command,
+            MutationCommand::InjectNmiVm {
+                vm_id: VmId::new("vm-a").unwrap(),
+            }
+        );
+        assert_eq!(
+            intent.submission.command.kind(),
+            cellhv_core_types::OperationKind::InjectNmiVm
+        );
+        assert_eq!(
+            intent.submission.command.vm_id(),
+            Some(&VmId::new("vm-a").unwrap())
+        );
+        assert_eq!(intent.submission.expected_vm_version, Some(version(3)));
+        assert_eq!(intent.submission.metadata.legacy_generation, Some(7));
+        assert_eq!(
+            intent.submission.idempotency_scope,
+            "control-plane-node.v1/node/6:node-a/vm/4:vm-a"
+        );
+        assert_eq!(
+            intent.submission.idempotency_key.as_str(),
+            "operation/5:op-42/generation/1:7"
+        );
+
+        let invalid = adapt_legacy_vm_mutation(
+            &meta(),
+            "node-a",
+            LegacyVmMutation::InjectNmi {
+                vm_id: "../escape".into(),
+            },
+            version(3),
+        );
+        assert!(invalid.is_err(), "unsafe vm id must be rejected");
     }
 
     #[test]

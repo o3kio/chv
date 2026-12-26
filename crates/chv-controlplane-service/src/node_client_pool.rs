@@ -120,6 +120,18 @@ impl NodeClientPool {
         self
     }
 
+    /// Test seam: return the per-node breaker the pool will share with every
+    /// client it creates for `node_id`, creating it on first access. Lets the
+    /// orchestrator tests model a breaker already open or half-open without a
+    /// wall-clock failure loop or a second breaker instance.
+    #[cfg(test)]
+    pub(crate) fn breaker_for_test(&self, node_id: &str) -> Arc<CircuitBreaker> {
+        self.breakers
+            .entry(node_id.to_string())
+            .or_insert_with(|| Arc::new(CircuitBreaker::new()))
+            .clone()
+    }
+
     /// Resolve the authentication material for one dispatch.
     ///
     /// Returns `(auth, credential_id)`. A node with an active credential uses

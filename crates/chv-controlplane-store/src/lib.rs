@@ -1,3 +1,51 @@
+/// Canonical SQL expression for an operation's effective dispatch node.
+///
+/// This is shared by the orchestrator's claim/retry queries and the store's
+/// node-removal guards/capture queries so their operation pins and placement
+/// fallbacks cannot drift. `$alias` is the SQL alias (or table name) of the
+/// `operations` table in the enclosing query.
+///
+/// Operations whose acceptance pins a durable `dispatch_node_id` prefer it;
+/// legacy rows with a NULL pin fall back through VM desired placement, the
+/// `RestoreSnapshot` live-VM placement, volume home, network home, and finally
+/// the physical VM row.
+#[macro_export]
+macro_rules! effective_operation_node_sql {
+    ($alias:literal) => {
+        concat!(
+            "COALESCE(",
+            "CASE WHEN ",
+            $alias,
+            ".operation_type IN (",
+            "'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume', ",
+            "'RestoreSnapshot', 'InjectNmiVm', 'AttachNetwork', 'DetachNetwork', ",
+            "'ReplaceNetworkAttachment'",
+            ") THEN ",
+            $alias,
+            ".dispatch_node_id END, ",
+            "(SELECT target_node_id FROM vm_desired_state WHERE vm_id = ",
+            $alias,
+            ".resource_id), ",
+            "CASE WHEN ",
+            $alias,
+            ".operation_type = 'RestoreSnapshot' ",
+            "THEN (SELECT node_id FROM live_vms WHERE vm_id = ",
+            $alias,
+            ".resource_id) END, ",
+            "(SELECT node_id FROM volumes WHERE volume_id = ",
+            $alias,
+            ".resource_id), ",
+            "(SELECT node_id FROM networks WHERE network_id = ",
+            $alias,
+            ".resource_id), ",
+            "(SELECT node_id FROM vms WHERE vm_id = ",
+            $alias,
+            ".resource_id)",
+            ")"
+        )
+    };
+}
+
 mod alert_rules;
 mod alerts;
 mod architectures;
@@ -118,15 +166,16 @@ pub use node_agent_credentials::{
     PreparedNodeAgentCredential,
 };
 pub use nodes::{
-    volume_copy_authority_from_key, volume_copy_key_with_authority, IssuedNodeCertificateSerial,
-    NodeBootstrapResultInput, NodeCertificateSerials, NodeCredentialRotationOutcome,
-    NodeDrainIntentInput, NodeIdentityRevocationState, NodeInventoryInput, NodeLifecycleRow,
-    NodeRemovalInput, NodeRemovalOutcome, NodeRepository, NodeSchedulingPatchInput,
-    NodeStatePatchInput, NodeTransportRecord, NodeUpsertInput, NodeVersionInput, NodeWorkloadRow,
+    inject_nmi_authority_from_key, inject_nmi_key_with_authority, volume_copy_authority_from_key,
+    volume_copy_key_with_authority, IssuedNodeCertificateSerial, NodeBootstrapResultInput,
+    NodeCertificateSerials, NodeCredentialRotationOutcome, NodeDrainIntentInput,
+    NodeIdentityRevocationState, NodeInventoryInput, NodeLifecycleRow, NodeRemovalInput,
+    NodeRemovalOutcome, NodeRepository, NodeSchedulingPatchInput, NodeStatePatchInput,
+    NodeTransportRecord, NodeUpsertInput, NodeVersionInput, NodeWorkloadRow,
     AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_CORE_NATIVE, AUTHORITY_MODE_LEGACY,
-    ONLINE_NIC_ATTACH_CAPABILITY, ONLINE_VOLUME_ATTACH_CAPABILITY, ONLINE_VOLUME_RESIZE_CAPABILITY,
-    PREVIOUS_CERTIFICATE_PROOF_WINDOW_SECS, VOLUME_COPY_AUTHORITY_PREFIX,
-    VOLUME_CREATE_AUTHORITY_PREFIX, VOLUME_RESIZE_AUTHORITY_PREFIX,
+    INJECT_NMI_AUTHORITY_PREFIX, ONLINE_NIC_ATTACH_CAPABILITY, ONLINE_VOLUME_ATTACH_CAPABILITY,
+    ONLINE_VOLUME_RESIZE_CAPABILITY, PREVIOUS_CERTIFICATE_PROOF_WINDOW_SECS,
+    VOLUME_COPY_AUTHORITY_PREFIX, VOLUME_CREATE_AUTHORITY_PREFIX, VOLUME_RESIZE_AUTHORITY_PREFIX,
 };
 pub use notification_outbox::{
     enqueue_on_tx, NotificationEventInput, NotificationOutboxRepository, OutboxEventRow,

@@ -62,6 +62,52 @@ impl SourceIntentSink {
     }
 }
 
+/// #1249: optional shared legacy lifecycle serialization + power evidence
+/// hooks for migration transitions. The source pause/resume guard and the
+/// destination's post-receive mark-running/abort-delete acquire the same
+/// per-VM lock as NMI proof+adapter and update the cache evidence under it.
+/// Tests that exercise migration mechanics directly pass `None`.
+#[derive(Clone)]
+pub struct MigrationPowerHooks {
+    cache: Arc<Mutex<crate::cache::NodeCache>>,
+    cache_path: Option<std::path::PathBuf>,
+    vm_lifecycle_locks: crate::lifecycle_locks::VmLifecycleLocks,
+}
+
+impl MigrationPowerHooks {
+    pub fn new(
+        cache: Arc<Mutex<crate::cache::NodeCache>>,
+        cache_path: Option<std::path::PathBuf>,
+        vm_lifecycle_locks: crate::lifecycle_locks::VmLifecycleLocks,
+    ) -> Self {
+        Self {
+            cache,
+            cache_path,
+            vm_lifecycle_locks,
+        }
+    }
+
+    pub async fn lock(&self, vm_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.vm_lifecycle_locks.lock(vm_id).await
+    }
+
+    /// Record observed legacy power evidence. The caller must hold the
+    /// per-VM lifecycle lock; lock order is lifecycle lock then cache.
+    pub async fn record_observed(&self, vm_id: &str, observed_state: &str) {
+        let mut cache = self.cache.lock().await;
+        cache.update_vm_observed_power_state(vm_id, observed_state);
+        if let Some(path) = self.cache_path.as_ref() {
+            if let Err(error) = cache.save(path).await {
+                tracing::warn!(
+                    vm_id = %vm_id,
+                    error = %error,
+                    "failed to persist migration power evidence"
+                );
+            }
+        }
+    }
+}
+
 /// The role this agent plays in a migration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MigrationRole {
@@ -295,6 +341,7 @@ pub fn spawn_destination_migration(
     operation_id: String,
     receiver_url: String,
     transfer: Arc<TransferWindow>,
+    power: Option<MigrationPowerHooks>,
 ) -> tokio::task::JoinHandle<Result<(), String>> {
     tokio::spawn(async move {
         info!(
@@ -333,7 +380,17 @@ pub fn spawn_destination_migration(
                 // the transition. Record it here or reconciliation sees the
                 // standby record as `Created` and starts an already-running
                 // VM. A missing record is left alone (`mark_running` no-ops).
+                // #1249: hold the shared per-VM lifecycle lock across the
+                // runtime/evidence update so NMI cannot observe an intermediate
+                // state.
+                let _lifecycle_guard = match &power {
+                    Some(hooks) => Some(hooks.lock(&vm_id).await),
+                    None => None,
+                };
                 vm_runtime.mark_running(&vm_id).await;
+                if let Some(hooks) = &power {
+                    hooks.record_observed(&vm_id, "running").await;
+                }
                 info!(
                     vm_id = %vm_id,
                     operation_id = %operation_id,
@@ -357,13 +414,24 @@ pub fn spawn_destination_migration(
                 // excluded deliberately — the receive worker may still be
                 // running and committing, so its VMM must survive.
                 if !is_outcome_unknown(&e) {
-                    if let Err(cleanup) = vm_runtime.delete_vm(&vm_id, Some(&operation_id)).await {
-                        warn!(
-                            vm_id = %vm_id,
-                            operation_id = %operation_id,
-                            error = %cleanup,
-                            "destination agent: failed to remove the aborted standby VMM"
-                        );
+                    let _lifecycle_guard = match &power {
+                        Some(hooks) => Some(hooks.lock(&vm_id).await),
+                        None => None,
+                    };
+                    match vm_runtime.delete_vm(&vm_id, Some(&operation_id)).await {
+                        Ok(()) => {
+                            if let Some(hooks) = &power {
+                                hooks.record_observed(&vm_id, "deleted").await;
+                            }
+                        }
+                        Err(cleanup) => {
+                            warn!(
+                                vm_id = %vm_id,
+                                operation_id = %operation_id,
+                                error = %cleanup,
+                                "destination agent: failed to remove the aborted standby VMM"
+                            );
+                        }
                     }
                 }
                 Err(e.to_string())
@@ -456,6 +524,7 @@ struct PausedVmGuard {
     vm_id: String,
     operation_id: String,
     paused: bool,
+    power: Option<MigrationPowerHooks>,
 }
 
 impl PausedVmGuard {
@@ -465,7 +534,13 @@ impl PausedVmGuard {
             vm_id,
             operation_id,
             paused: false,
+            power: None,
         }
+    }
+
+    fn with_power(mut self, power: Option<MigrationPowerHooks>) -> Self {
+        self.power = power;
+        self
     }
 
     fn is_paused(&self) -> bool {
@@ -477,14 +552,24 @@ impl PausedVmGuard {
         if self.paused {
             return Ok(());
         }
+        let _lifecycle_guard = match &self.power {
+            Some(hooks) => Some(hooks.lock(&self.vm_id).await),
+            None => None,
+        };
         if let Err(e) = self
             .vm_runtime
             .pause_vm(&self.vm_id, Some(&self.operation_id))
             .await
         {
+            if let Some(hooks) = &self.power {
+                hooks.record_observed(&self.vm_id, "failed").await;
+            }
             return Err(format!("failed to pause VM for final disk sync: {e}"));
         }
         self.paused = true;
+        if let Some(hooks) = &self.power {
+            hooks.record_observed(&self.vm_id, "paused").await;
+        }
         Ok(())
     }
 
@@ -498,6 +583,10 @@ impl PausedVmGuard {
         if !self.paused {
             return true;
         }
+        let _lifecycle_guard = match &self.power {
+            Some(hooks) => Some(hooks.lock(&self.vm_id).await),
+            None => None,
+        };
         match self
             .vm_runtime
             .resume_vm(&self.vm_id, Some(&self.operation_id))
@@ -505,6 +594,9 @@ impl PausedVmGuard {
         {
             Ok(()) => {
                 self.paused = false;
+                if let Some(hooks) = &self.power {
+                    hooks.record_observed(&self.vm_id, "running").await;
+                }
                 true
             }
             Err(e) => {
@@ -532,6 +624,10 @@ impl PausedVmGuard {
     /// remains responsible for recovery (`paused` set) so the unconfirmed
     /// state is visible to the caller and the durable intent is retained.
     async fn resume_and_confirm_after_ch_resumed(&mut self) -> bool {
+        let _lifecycle_guard = match &self.power {
+            Some(hooks) => Some(hooks.lock(&self.vm_id).await),
+            None => None,
+        };
         match self
             .vm_runtime
             .resume_vm(&self.vm_id, Some(&self.operation_id))
@@ -539,10 +635,16 @@ impl PausedVmGuard {
         {
             Ok(()) => {
                 self.paused = false;
+                if let Some(hooks) = &self.power {
+                    hooks.record_observed(&self.vm_id, "running").await;
+                }
                 true
             }
             Err(e) => {
                 self.paused = true;
+                if let Some(hooks) = &self.power {
+                    hooks.record_observed(&self.vm_id, "failed").await;
+                }
                 warn!(
                     vm_id = %self.vm_id,
                     operation_id = %self.operation_id,
@@ -936,6 +1038,7 @@ pub async fn source_migration_with_disk_precopy(
     cancel_token: CancellationToken,
     transfer: Arc<TransferWindow>,
     intent: Option<SourceIntentSink>,
+    power: Option<MigrationPowerHooks>,
 ) -> Result<(), String> {
     info!(
         vm_id = %vm_id,
@@ -947,7 +1050,8 @@ pub async fn source_migration_with_disk_precopy(
     );
 
     let mut pause_guard =
-        PausedVmGuard::new(vm_runtime.clone(), vm_id.clone(), operation_id.clone());
+        PausedVmGuard::new(vm_runtime.clone(), vm_id.clone(), operation_id.clone())
+            .with_power(power);
 
     macro_rules! check_cancel {
         ($phase:expr) => {
@@ -2043,6 +2147,7 @@ mod tests {
             "op-timeout".to_string(),
             "tcp://127.0.0.1:1".to_string(),
             transfer.clone(),
+            None,
         );
         let err = handle
             .await
@@ -2097,6 +2202,7 @@ mod tests {
             "op-lost-reply".to_string(),
             "tcp://127.0.0.1:1".to_string(),
             lost.clone(),
+            None,
         )
         .await
         .expect("task joins")
@@ -2445,6 +2551,7 @@ mod tests {
             "op-1".to_string(),
             "tcp://127.0.0.1:1".to_string(),
             transfer.clone(),
+            None,
         )
         .await
         .expect("task joins")
@@ -2461,6 +2568,7 @@ mod tests {
             "op-1".to_string(),
             "tcp://127.0.0.1:1".to_string(),
             transfer.clone(),
+            None,
         )
         .await
         .expect("task joins")
@@ -2483,6 +2591,7 @@ mod tests {
             "op-1".to_string(),
             "tcp://127.0.0.1:1".to_string(),
             transfer.clone(),
+            None,
         )
         .await
         .expect("task joins")
@@ -2508,6 +2617,7 @@ mod tests {
             "op-1".to_string(),
             "tcp://127.0.0.1:1".to_string(),
             transfer,
+            None,
         )
         .await
         .expect("task joins")

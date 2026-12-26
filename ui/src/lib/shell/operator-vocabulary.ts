@@ -151,6 +151,7 @@ export const ACTION_LABELS = {
 	powerOffInstance: 'Power off instance',
 	restartInstance: 'Restart instance',
 	migrateInstance: 'Migrate instance',
+	injectNmi: 'Inject NMI',
 	deleteInstance: 'Delete instance',
 	updateInstanceMetadata: 'Update instance metadata',
 	createVolume: 'Create volume',

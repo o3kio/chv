@@ -950,6 +950,9 @@ pub enum OperationKind {
     RestoreSnapshot,
     MigrateVm,
     CancelMigration,
+    /// Journal-only diagnostic interrupt to a running guest. Never writes
+    /// desired power state or bumps the VM resource version.
+    InjectNmiVm,
 }
 
 impl OperationKind {
@@ -3586,6 +3589,42 @@ mod tests {
         let mismatched = Operation {
             subject: OperationSubject::Volume(VolumeId::new("vol-a").unwrap()),
             ..restore
+        };
+        assert!(mismatched.validate().is_err());
+    }
+
+    #[test]
+    fn interrupted_running_inject_nmi_requires_inspection_and_never_replays() {
+        let nmi = Operation {
+            id: OperationId::new("op-vm-nmi").unwrap(),
+            kind: OperationKind::InjectNmiVm,
+            subject: OperationSubject::Vm(VmId::new("vm-a").unwrap()),
+            status: OperationStatus::Running,
+            request_fingerprint: "sha256:value".to_owned(),
+            attempt_count: 1,
+            max_attempts: 3,
+        };
+        assert!(!OperationKind::InjectNmiVm.is_volume_subject());
+        assert_eq!(
+            serde_json::to_value(OperationKind::InjectNmiVm).unwrap(),
+            serde_json::json!("inject_nmi_vm")
+        );
+        assert!(nmi.validate().is_ok());
+        // Even when the VM snapshot paused marker is set, NMI is never
+        // resumed or replayed after an interrupted Running attempt: the
+        // first interrupt may already have reached the guest.
+        assert_eq!(
+            nmi.restart_policy(true, false),
+            OperationRestartPolicy::InspectRequired
+        );
+        assert_eq!(
+            nmi.restart_policy(true, true),
+            OperationRestartPolicy::InspectRequired
+        );
+        // A volume subject is rejected for a VM-subject NMI operation.
+        let mismatched = Operation {
+            subject: OperationSubject::Volume(VolumeId::new("vol-a").unwrap()),
+            ..nmi
         };
         assert!(mismatched.validate().is_err());
     }

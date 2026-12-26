@@ -30,7 +30,11 @@ describe('InstanceContextMenu', () => {
 		trigger?.remove();
 	});
 
-	function renderMenu(actions = resolveInstanceActions({ status: 'running', role: 'admin' })) {
+	function renderMenu(
+		actions = resolveInstanceActions({ status: 'running', role: 'admin' }).filter(
+			(action) => action.id !== 'nmi'
+		)
+	) {
 		trigger = document.createElement('button');
 		trigger.type = 'button';
 		trigger.textContent = 'Actions';

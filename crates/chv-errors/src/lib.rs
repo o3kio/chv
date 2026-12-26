@@ -407,6 +407,11 @@ impl ErrorCode {
     /// was confirmed running again. Definite terminal failure, not
     /// `OUTCOME_UNKNOWN`.
     pub const MIGRATION_TIMEOUT_CANCELED: &str = "MIGRATION_TIMEOUT_CANCELED";
+    /// #1249: a legacy NMI dispatch failed ambiguously (transport loss,
+    /// timeout, or lost acknowledgement) after the guest may already have
+    /// received the interrupt. The operation is terminal and must never be
+    /// automatically retried/re-delivered.
+    pub const INJECT_NMI_VM_OUTCOME_UNKNOWN: &str = "INJECT_NMI_VM_OUTCOME_UNKNOWN";
     pub const CONTROL_PLANE_UNAVAILABLE: &str = "CONTROL_PLANE_UNAVAILABLE";
     pub const IO: &str = "IO_ERROR";
     pub const TIMEOUT: &str = "TIMEOUT";

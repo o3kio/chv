@@ -44,8 +44,9 @@ use crate::restore_marker::{
 };
 use cellhv_core_executor::{CoreVmRuntime, RuntimeFailure};
 use cellhv_core_operations::{
-    AuthorityActorError, AuthorityHandle, CanonicalRequest, MigrationCancellationOutcome,
-    MigrationRecord, MutationCommand, OperationJournalEntry, OperationServiceError,
+    AuthorityActorError, AuthorityHandle, CanonicalRequest, ErrorClass,
+    MigrationCancellationOutcome, MigrationRecord, MutationCommand, OperationJournalEntry,
+    OperationServiceError,
 };
 use cellhv_core_types::{
     canonical_request_fingerprint, migration_cancel_operation_id, migration_operation_id,
@@ -830,8 +831,8 @@ impl CloudHypervisorCoreRuntime {
     }
 
     /// Best-effort observation of the adapter's actual VM power state.
-    /// Returns `None` when the probe fails; callers must not infer a state
-    /// from a failed probe.
+    /// Returns `None` when the probe fails; callers must fail closed and never
+    /// infer Running from a failed probe.
     async fn observe_power_state(&self, vm_id: &str) -> Option<ObservedPowerState> {
         match self.adapter.vm_info(vm_id).await {
             Ok(info) => Some(Self::observed_power_state_from_ch_state(&info.state)),
@@ -839,7 +840,7 @@ impl CloudHypervisorCoreRuntime {
                 debug!(
                     vm_id,
                     error = %error,
-                    "observed power-state probe failed; leaving Core observed state unchanged"
+                    "observed power-state probe failed"
                 );
                 None
             }
@@ -871,12 +872,14 @@ impl CloudHypervisorCoreRuntime {
         }
     }
 
-    /// Probe the adapter and persist its actual state when observable. A
-    /// failed probe never overwrites persisted state with a guess.
+    /// Probe the adapter and persist its actual state. A failed probe persists
+    /// `Unknown` (never leaves stale `Running` trusted, never guesses a state).
     async fn refresh_observed_power_state(&self, vm_id: &str) {
-        if let Some(observed) = self.observe_power_state(vm_id).await {
-            self.persist_observed_power_state(vm_id, observed).await;
-        }
+        let observed = self
+            .observe_power_state(vm_id)
+            .await
+            .unwrap_or(ObservedPowerState::Unknown);
+        self.persist_observed_power_state(vm_id, observed).await;
     }
 
     /// De-envelope the canonical request into its command. A value that is not
@@ -939,9 +942,9 @@ impl CloudHypervisorCoreRuntime {
             ChvError::SnapshotUnsupportedBackend { .. }
             | ChvError::Unimplemented { .. }
             | ChvError::FeatureDisabled { .. } => RuntimeFailure::Unsupported,
-            ChvError::Precondition { code, .. } => {
-                Self::migration_failure_for_code(&code).unwrap_or(RuntimeFailure::Conflict)
-            }
+            ChvError::Precondition { code, .. } => Self::migration_failure_for_code(&code)
+                .or_else(|| Self::inject_nmi_failure_for_code(&code))
+                .unwrap_or(RuntimeFailure::Conflict),
             ChvError::MigrationSourceResumed { .. } => RuntimeFailure::MigrationSourceResumed,
             ChvError::MigrationTimeoutCanceled { .. } => RuntimeFailure::MigrationTimeoutCanceled,
             ChvError::SnapshotInUse { .. } => RuntimeFailure::SnapshotInUse,
@@ -1019,6 +1022,39 @@ impl CloudHypervisorCoreRuntime {
             "MIGRATION_DID_NOT_CONVERGE" => Some(RuntimeFailure::MigrationDidNotConverge),
             "AMBIGUOUS" => Some(RuntimeFailure::Ambiguous),
             _ => None,
+        }
+    }
+
+    /// Map an NMI refusal code to its additive typed failure. Unknown codes
+    /// keep the existing generic mapping semantics.
+    fn inject_nmi_failure_for_code(code: &str) -> Option<RuntimeFailure> {
+        match code {
+            "INJECT_NMI_VM_NOT_RUNNING" => Some(RuntimeFailure::InjectNmiVmNotRunning),
+            "INJECT_NMI_VM_STATE_UNOBSERVED" => Some(RuntimeFailure::InjectNmiVmStateUnobserved),
+            "INJECT_NMI_VM_NOT_FOUND" => Some(RuntimeFailure::InjectNmiVmNotFound),
+            _ => None,
+        }
+    }
+
+    fn map_inject_nmi_adapter_error(error: ChvError) -> RuntimeFailure {
+        match error {
+            ChvError::Precondition { code, .. } => Self::inject_nmi_failure_for_code(&code)
+                .unwrap_or_else(|| {
+                    warn!(
+                        code = %code,
+                        "unknown NMI precondition refusal code; mapping to Conflict"
+                    );
+                    RuntimeFailure::Conflict
+                }),
+            ChvError::NotFound { .. } => RuntimeFailure::InjectNmiVmNotFound,
+            // Post-send ambiguity must leave the operation InspectRequired:
+            // the interrupt may already have reached the guest and must not
+            // be blindly re-sent.
+            error @ (ChvError::OutcomeUnknown { .. } | ChvError::Timeout { .. }) => {
+                warn!(error = ?error, "NMI injection outcome is ambiguous; refusing replay");
+                RuntimeFailure::Ambiguous
+            }
+            other => Self::map_err(other),
         }
     }
 
@@ -11532,6 +11568,82 @@ impl CloudHypervisorCoreRuntime {
         Ok(None)
     }
 
+    /// Journal-only diagnostic NMI injection.
+    ///
+    /// Requires a bound Core authority and strict durable desired+observed
+    /// Running state before any adapter call. Never mutates persisted power
+    /// state or bumps the VM version.
+    async fn inject_nmi(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        if operation.operation.kind != OperationKind::InjectNmiVm {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        let MutationCommand::InjectNmiVm { vm_id } = Self::request_command(&operation.request)?
+        else {
+            return Err(RuntimeFailure::InvalidRequest);
+        };
+        cellhv_core_types::require_safe_id(vm_id.as_str(), "vm_id")
+            .map_err(|_| RuntimeFailure::InvalidRequest)?;
+        let subject_vm = operation
+            .operation
+            .require_vm_id()
+            .map_err(|_| RuntimeFailure::InvalidRequest)?;
+        if subject_vm != &vm_id {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        let Some(authority) = self.bound_migration_authority() else {
+            warn!(
+                vm_id = vm_id.as_str(),
+                operation_id = op_id,
+                "refusing NMI injection: no durable Core authority is bound to the runtime"
+            );
+            return Err(RuntimeFailure::InjectNmiVmStateUnobserved);
+        };
+        let definition = match authority.vm(vm_id.clone()).await {
+            Ok(definition) => definition,
+            Err(AuthorityActorError::Service(error)) if error.class() == ErrorClass::NotFound => {
+                return Err(RuntimeFailure::InjectNmiVmNotFound);
+            }
+            Err(error) => {
+                warn!(
+                    vm_id = vm_id.as_str(),
+                    operation_id = op_id,
+                    error = %error,
+                    "refusing NMI injection: durable VM state could not be read"
+                );
+                return Err(RuntimeFailure::Internal);
+            }
+        };
+        if definition.observed_power_state == ObservedPowerState::Unknown {
+            return Err(RuntimeFailure::InjectNmiVmStateUnobserved);
+        }
+        if definition.requested_power_state != RequestedPowerState::Running
+            || definition.observed_power_state != ObservedPowerState::Running
+        {
+            return Err(RuntimeFailure::InjectNmiVmNotRunning);
+        }
+
+        // #1249 review: durable observed_power_state carries no freshness
+        // timestamp. Re-probe the live adapter and require Running before the
+        // guest-crashing effect, then send NMI under the SAME per-VM lifecycle
+        // lock so a concurrent pause/stop cannot win between probe and send.
+        // A failed/non-Running probe fails closed without mutating durable
+        // state or issuing any adapter NMI request.
+        info!(
+            vm_id = vm_id.as_str(),
+            operation_id = op_id,
+            "injecting NMI via hypervisor adapter"
+        );
+        self.adapter
+            .inject_nmi_if_running(vm_id.as_str(), Some(op_id))
+            .await
+            .map_err(Self::map_inject_nmi_adapter_error)?;
+        Ok(None)
+    }
+
     /// Journaled cancellation control. It performs no hypervisor effect: the
     /// durable cancellation marker was written atomically at acceptance and is
     /// consumed at the safe point by the matching `MigrateVm` role.
@@ -11704,6 +11816,7 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
                     .await),
             },
             OperationKind::CancelMigration => self.cancel_migration(&operation).await,
+            OperationKind::InjectNmiVm => self.inject_nmi(&operation, op_id).await,
         }
     }
 

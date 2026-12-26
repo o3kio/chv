@@ -4647,6 +4647,29 @@ impl ProcessCloudHypervisorAdapter {
         Ok(())
     }
 
+    /// Inject an NMI without acquiring the per-VM lifecycle lock. Callers MUST
+    /// hold `vm_op_lock(vm_id)` (or call through the trait method that does).
+    ///
+    /// Resolves only the tracked socket and issues the bodyless
+    /// `PUT /api/v1/vm.nmi` call through the mutating-request path so a lost
+    /// reply after delivery is `OutcomeUnknown`, not a pre-send failure. Does
+    /// not probe `vm.info` first.
+    async fn inject_nmi_locked(
+        &self,
+        vm_id: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        let api_socket = self.get_vm_socket(vm_id).await?;
+
+        info!(vm_id = %vm_id, op = operation_id.unwrap_or("-"), "injecting NMI via ch api");
+
+        let status =
+            Self::ch_api_mutating_request(&api_socket, "PUT", "/api/v1/vm.nmi", None, "vm.nmi")
+                .await?;
+        Self::expect_status(status, "vm.nmi")?;
+        Ok(())
+    }
+
     /// Pause body without acquiring the per-VM lifecycle lock. Callers MUST
     /// hold `vm_op_lock(vm_id)` (or call through the trait method that does).
     async fn pause_vm_locked(
@@ -12298,6 +12321,23 @@ impl ProcessCloudHypervisorAdapter {
         Ok(self.restored_vm_boot_observation(vm_id, vm_dir).await)
     }
 
+    async fn restore_snapshot_locked(
+        &self,
+        vm_id: &str,
+        source: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        let api_socket = self.get_vm_socket(vm_id).await?;
+
+        info!(vm_id = %vm_id, source = %source, op = operation_id.unwrap_or("-"), "restoring snapshot via ch api");
+
+        let body = serde_json::json!({"source_url": format!("file://{}", source)}).to_string();
+        let status =
+            Self::ch_api_request(&api_socket, "PUT", "/api/v1/vm.restore", Some(&body)).await?;
+        Self::expect_status(status, "vm.restore")?;
+        Ok(())
+    }
+
     async fn restore_snapshot_fresh_locked(
         &self,
         vm_id: &str,
@@ -14618,15 +14658,9 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         source: &str,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
-        let api_socket = self.get_vm_socket(vm_id).await?;
-
-        info!(vm_id = %vm_id, source = %source, op = operation_id.unwrap_or("-"), "restoring snapshot via ch api");
-
-        let body = serde_json::json!({"source_url": format!("file://{}", source)}).to_string();
-        let status =
-            Self::ch_api_request(&api_socket, "PUT", "/api/v1/vm.restore", Some(&body)).await?;
-        Self::expect_status(status, "vm.restore")?;
-        Ok(())
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        self.restore_snapshot_locked(vm_id, source, operation_id)
+            .await
     }
 
     async fn restore_snapshot_fresh(
@@ -14667,6 +14701,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
     }
 
     async fn power_button(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError> {
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
         let api_socket = self.get_vm_socket(vm_id).await?;
 
         info!(vm_id = %vm_id, op = operation_id.unwrap_or("-"), "sending ACPI power button via ch api");
@@ -14675,6 +14710,57 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             Self::ch_api_request(&api_socket, "PUT", "/api/v1/vm.power-button", None).await?;
         Self::expect_status(status, "vm.power-button")?;
         Ok(())
+    }
+
+    async fn inject_nmi(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError> {
+        let mut __guard = VmOpGuard::new("inject_nmi");
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        let result = self.inject_nmi_locked(vm_id, operation_id).await;
+        if result.is_ok() {
+            __guard.succeeded = true;
+        }
+        result
+    }
+
+    /// #1249 review: lifecycle admission must prove the live VMM is Running
+    /// and send `vm.nmi` under the same per-VM lifecycle lock. A pause/stop
+    /// that wins the lock before this call is observed by the under-lock
+    /// `vm.info` probe and prevents every `vm.nmi` HTTP request.
+    async fn inject_nmi_if_running(
+        &self,
+        vm_id: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        let mut __guard = VmOpGuard::new("inject_nmi");
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        let info = match self.vm_info(vm_id).await {
+            Ok(info) => info,
+            Err(error @ ChvError::NotFound { .. }) => return Err(error),
+            Err(error) => {
+                return Err(ChvError::Precondition {
+                    code: "INJECT_NMI_VM_STATE_UNOBSERVED".to_string(),
+                    reason: format!(
+                        "vm {vm_id} live state could not be read before NMI (op {}): {error}",
+                        operation_id.unwrap_or("-")
+                    ),
+                });
+            }
+        };
+        if !info.state.eq_ignore_ascii_case("Running") {
+            return Err(ChvError::Precondition {
+                code: "INJECT_NMI_VM_NOT_RUNNING".to_string(),
+                reason: format!(
+                    "vm {vm_id} is in state {:?}, not Running; refusing NMI (op {})",
+                    info.state,
+                    operation_id.unwrap_or("-")
+                ),
+            });
+        }
+        let result = self.inject_nmi_locked(vm_id, operation_id).await;
+        if result.is_ok() {
+            __guard.succeeded = true;
+        }
+        result
     }
 
     async fn add_disk(
@@ -17770,15 +17856,21 @@ mod tests {
     use crate::core_runtime::CloudHypervisorCoreRuntime;
     use crate::mock::MockHostResourceController;
     use cellhv_core_executor::{CoreVmRuntime, RuntimeFailure};
-    use cellhv_core_operations::{MutationCommand, OperationJournalEntry};
+    use cellhv_core_operations::{
+        Acceptance, AuthorityActor, MutationCommand, OperationJournalEntry, OperationService,
+        SubmitMutation,
+    };
     use cellhv_core_types::{
-        Operation, OperationId, OperationKind, OperationStatus, OperationSubject, VmId,
+        BootSpec, ComputeSpec, HostId, HostIdentity, IdempotencyKey, ObservedPowerState, Operation,
+        OperationId, OperationKind, OperationRequestMetadata, OperationStatus, OperationSubject,
+        RequestedPowerState, ResourceVersion, VmDefinition, VmId,
     };
     use chv_common::hypervisor::HypervisorOverrides;
     use chv_errors::ChvError;
     use chv_hypervisor_api::resources::{vm_config_file, vm_pid_file};
     use std::net::SocketAddr;
     use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -26767,6 +26859,8 @@ done
     #[derive(Clone)]
     struct MockChApiHandle {
         requests: Arc<std::sync::Mutex<Vec<String>>>,
+        /// Raw HTTP requests captured alongside `requests` so tests can
+        /// inspect exact wire bodies.
         request_bodies: Arc<std::sync::Mutex<Vec<String>>>,
         request_signal: Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
         vm_info_state: Arc<std::sync::Mutex<String>>,
@@ -26778,6 +26872,7 @@ done
         vm_info_compute: Arc<std::sync::Mutex<VmInfoCompute>>,
         vm_info_platform: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
         vm_boot: Arc<std::sync::Mutex<(u16, String)>>,
+        vm_nmi: Arc<std::sync::Mutex<(u16, String)>>,
         vm_add_disk: Arc<std::sync::Mutex<(u16, String)>>,
         vm_add_disk_applies: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
         vm_add_disk_drop: Arc<std::sync::Mutex<bool>>,
@@ -26822,6 +26917,7 @@ done
                 }))),
                 vm_info_omit_device_tree: Arc::new(std::sync::Mutex::new(false)),
                 vm_boot: Arc::new(std::sync::Mutex::new((204, String::new()))),
+                vm_nmi: Arc::new(std::sync::Mutex::new((204, String::new()))),
                 vm_add_disk: Arc::new(std::sync::Mutex::new((204, String::new()))),
                 vm_add_disk_applies: Arc::new(std::sync::Mutex::new(None)),
                 vm_add_disk_drop: Arc::new(std::sync::Mutex::new(false)),
@@ -26857,6 +26953,7 @@ done
             let vm_info_device_tree = handle.vm_info_device_tree.clone();
             let vm_info_omit_device_tree = handle.vm_info_omit_device_tree.clone();
             let vm_boot = handle.vm_boot.clone();
+            let vm_nmi = handle.vm_nmi.clone();
             let vm_add_disk = handle.vm_add_disk.clone();
             let vm_add_disk_applies = handle.vm_add_disk_applies.clone();
             let vm_add_disk_drop = handle.vm_add_disk_drop.clone();
@@ -27174,6 +27271,32 @@ done
                             )
                             .as_bytes(),
                         );
+                    } else if request_line.starts_with("PUT /api/v1/vm.nmi") {
+                        match lifecycle_faults.lock().unwrap().remove("vm.nmi") {
+                            Some(LifecycleFault::Drop) => continue,
+                            Some(LifecycleFault::Hang) => {
+                                held_connections.lock().unwrap().push(conn);
+                                continue;
+                            }
+                            Some(LifecycleFault::Hold) | None => {}
+                        }
+                        let (status, body) = vm_nmi.lock().unwrap().clone();
+                        let reason = match status {
+                            200 => "OK",
+                            204 => "No Content",
+                            400 => "Bad Request",
+                            409 => "Conflict",
+                            500 => "Internal Server Error",
+                            _ => "Response",
+                        };
+                        let _ = conn.write_all(
+                            format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                            .as_bytes(),
+                        );
                     } else if request_line.starts_with("PUT /api/v1/vm.pause")
                         || request_line.starts_with("PUT /api/v1/vm.snapshot")
                         || request_line.starts_with("PUT /api/v1/vm.resume")
@@ -27368,6 +27491,22 @@ done
 
         fn set_vm_boot_response(&self, status: u16, body: &str) {
             *self.vm_boot.lock().unwrap() = (status, body.to_string());
+        }
+
+        fn set_vm_nmi_response(&self, status: u16, body: &str) {
+            *self.vm_nmi.lock().unwrap() = (status, body.to_string());
+        }
+
+        fn request_payloads(&self) -> Vec<String> {
+            self.request_bodies()
+                .iter()
+                .map(|request| {
+                    request
+                        .split_once("\r\n\r\n")
+                        .map(|(_, body)| body.to_string())
+                        .unwrap_or_default()
+                })
+                .collect()
         }
 
         /// Drop the next `PUT /api/v1/vm.resize` connection after receiving
@@ -29812,6 +29951,34 @@ done
             Ok(Err(ChvError::NotFound { .. })) => {}
             other => panic!("start on vm-b should fail fast with NotFound, got {other:?}"),
         }
+    }
+
+    /// #1249 Low 2 review: the remaining legacy adapter lifecycle methods
+    /// (`restore_snapshot`, `power_button`) also serialize on the per-VM
+    /// lifecycle lock before touching the VMM socket.
+    #[tokio::test]
+    async fn legacy_restore_and_power_button_wait_for_lifecycle_lock() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        let held = adapter.vm_op_lock("vm-lock").lock_owned().await;
+
+        let restore = adapter.restore_snapshot("vm-lock", "/snapshots/snap-1", None);
+        match tokio::time::timeout(std::time::Duration::from_millis(200), restore).await {
+            Err(_elapsed) => {}
+            Ok(result) => {
+                panic!("restore_snapshot ran while the lifecycle lock was held: {result:?}")
+            }
+        }
+
+        let power = adapter.power_button("vm-lock", None);
+        match tokio::time::timeout(std::time::Duration::from_millis(200), power).await {
+            Err(_elapsed) => {}
+            Ok(result) => {
+                panic!("power_button ran while the lifecycle lock was held: {result:?}")
+            }
+        }
+
+        drop(held);
     }
 
     /// create refuses to run a second VMM for a VM whose runtime dir
@@ -34142,6 +34309,376 @@ done
         assert_eq!(mock.request_count("PUT /api/v1/vm.pause"), 1);
         assert_eq!(mock.request_count("PUT /api/v1/vm.snapshot"), 1);
         assert_eq!(mock.request_count("PUT /api/v1/vm.resume"), 1);
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// NMI injection is the exact bodyless `PUT /api/v1/vm.nmi` on the tracked
+    /// socket: no `vm.info` preflight, no request body, and both 204 and 200
+    /// are accepted.
+    #[tokio::test]
+    async fn inject_nmi_sends_exact_bodyless_put_and_accepts_200_or_204() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-nmi-exact-request";
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+
+        adapter
+            .inject_nmi(vm_id, Some("op-nmi-204"))
+            .await
+            .expect("204 NMI response must succeed");
+        assert_eq!(
+            mock.requests(),
+            vec!["PUT /api/v1/vm.nmi HTTP/1.1".to_string()],
+            "NMI must be a bodyless PUT to the tracked socket"
+        );
+        assert_eq!(
+            mock.request_payloads(),
+            vec![String::new()],
+            "vm.nmi request must carry no body"
+        );
+        assert_eq!(
+            mock.vm_info_requests(),
+            0,
+            "NMI must not preflight with vm.info"
+        );
+
+        mock.set_vm_nmi_response(200, "");
+        adapter
+            .inject_nmi(vm_id, Some("op-nmi-200"))
+            .await
+            .expect("200 NMI response must succeed");
+        assert_eq!(mock.request_count("PUT /api/v1/vm.nmi"), 2);
+        assert_eq!(mock.vm_info_requests(), 0);
+        assert!(
+            mock.request_payloads().iter().all(String::is_empty),
+            "both NMI requests must be bodyless"
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// An unexpected NMI status is a deterministic adapter error, while a lost
+    /// reply after the request was delivered is `OutcomeUnknown` so the Core
+    /// runtime maps it to `Ambiguous` and never replays the interrupt.
+    #[tokio::test]
+    async fn inject_nmi_unexpected_status_and_lost_reply_fail_closed() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-nmi-failures";
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+
+        mock.set_vm_nmi_response(409, "conflict");
+        let error = adapter
+            .inject_nmi(vm_id, Some("op-nmi-conflict"))
+            .await
+            .expect_err("unexpected NMI status must fail");
+        assert!(
+            matches!(
+                error,
+                ChvError::Internal { ref reason }
+                    if reason.contains("vm.nmi returned unexpected status 409")
+            ),
+            "unexpected status must be deterministic Internal, got {error:?}"
+        );
+        assert_eq!(mock.request_count("PUT /api/v1/vm.nmi"), 1);
+        assert_eq!(mock.vm_info_requests(), 0);
+
+        mock.set_vm_nmi_response(204, "");
+        mock.drop_lifecycle_response("vm.nmi");
+        let error = adapter
+            .inject_nmi(vm_id, Some("op-nmi-lost"))
+            .await
+            .expect_err("lost NMI reply must be ambiguous");
+        assert!(
+            matches!(
+                error,
+                ChvError::OutcomeUnknown { ref operation, .. } if operation == "vm.nmi"
+            ),
+            "expected OutcomeUnknown(vm.nmi), got {error:?}"
+        );
+        assert_eq!(mock.request_count("PUT /api/v1/vm.nmi"), 2);
+        assert_eq!(mock.vm_info_requests(), 0);
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// End-to-end through the process adapter: a Core runtime refusal based on
+    /// durable state happens before the adapter is called, so the fake CH
+    /// socket receives zero HTTP requests.
+    #[tokio::test]
+    async fn inject_nmi_runtime_refusal_sends_zero_fake_ch_requests() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-nmi-process-refused";
+        let h = detach_harness(dir.path(), vm_id, vec![], 8).await;
+        let core_dir = dir.path().join("core");
+        std::fs::create_dir_all(&core_dir).unwrap();
+        std::fs::set_permissions(&core_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let host = HostIdentity {
+            id: HostId::new("node-1").unwrap(),
+            resource_version: ResourceVersion::ONE,
+        };
+        let mut service =
+            OperationService::create_new(&core_dir.join("core.db"), &host).expect("core service");
+        let definition = VmDefinition {
+            id: VmId::new(vm_id).unwrap(),
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
+            name: format!("{vm_id}-guest"),
+            boot: BootSpec::new("/kernel").unwrap(),
+            compute: ComputeSpec::new(2, 1024).unwrap(),
+            storage: vec![],
+            networks: vec![],
+            requested_power_state: RequestedPowerState::Stopped,
+            observed_power_state: ObservedPowerState::Unknown,
+            resource_version: ResourceVersion::ONE,
+            cloud_init_userdata: None,
+            hypervisor_tuning: None,
+            vsock: None,
+            platform: None,
+        };
+        let accepted = service
+            .submit(SubmitMutation {
+                operation_id: OperationId::new("seed-create-nmi-stopped").unwrap(),
+                idempotency_scope: "nmi-process-refusal-tests".to_string(),
+                idempotency_key: IdempotencyKey::new("seed-create-nmi-stopped-key").unwrap(),
+                expected_vm_version: Some(ResourceVersion::ONE),
+                metadata: OperationRequestMetadata {
+                    requested_by: "test-requester".to_string(),
+                    external_operation_id: "seed-create-nmi-stopped".to_string(),
+                    request_unix_ms: 1_700_000_000_000,
+                    legacy_generation: None,
+                },
+                command: MutationCommand::CreateVm { definition },
+            })
+            .expect("seed stopped VM");
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        service
+            .persist_observed_vm_state(&VmId::new(vm_id).unwrap(), ObservedPowerState::Stopped)
+            .expect("observed stopped");
+        let (authority, join) = AuthorityActor::spawn(service, 16).expect("authority actor");
+        h.runtime.bind_migration_authority(authority.clone()).await;
+
+        let entry_for = |target: &str, op_id: &str| OperationJournalEntry {
+            operation: Operation {
+                id: OperationId::new(op_id).unwrap(),
+                kind: OperationKind::InjectNmiVm,
+                subject: OperationSubject::Vm(VmId::new(target).unwrap()),
+                status: OperationStatus::Running,
+                request_fingerprint: "fingerprint".to_string(),
+                attempt_count: 1,
+                max_attempts: 3,
+            },
+            request: serde_json::json!({
+                "command": MutationCommand::InjectNmiVm {
+                    vm_id: VmId::new(target).unwrap()
+                },
+                "expected_vm_version": 1,
+            }),
+            result: None,
+            error: None,
+            request_metadata: None,
+            recovery_assessment: None,
+            update_vm_effect: None,
+            update_vm_platform_assigned: None,
+        };
+
+        let stopped = h
+            .runtime
+            .execute(entry_for(vm_id, "op-process-nmi-stopped"))
+            .await;
+        assert_eq!(stopped, Err(RuntimeFailure::InjectNmiVmNotRunning));
+        let missing = h
+            .runtime
+            .execute(entry_for(
+                "vm-nmi-process-missing",
+                "op-process-nmi-missing",
+            ))
+            .await;
+        assert_eq!(missing, Err(RuntimeFailure::InjectNmiVmNotFound));
+        assert!(
+            h.mock.requests().is_empty(),
+            "runtime refusal must never open/write the CH socket: {:?}",
+            h.mock.requests()
+        );
+        assert!(
+            h.mock.request_bodies().is_empty(),
+            "runtime refusal must send no body to the CH socket"
+        );
+
+        let _ = authority.shutdown().await;
+        join.join().await.unwrap();
+        teardown_watchdog_vm(&h.adapter, vm_id).await;
+    }
+
+    /// #1249 review: lifecycle admission goes through the atomic
+    /// `inject_nmi_if_running` adapter operation: one locked `vm.info`
+    /// Running proof followed by the exact bodyless `vm.nmi` PUT. A non-Running
+    /// state refuses with a typed precondition and sends zero NMI requests.
+    #[tokio::test]
+    async fn inject_nmi_if_running_probes_running_and_refuses_paused_or_stopped_without_nmi() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-nmi-atomic-running";
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+
+        adapter
+            .inject_nmi_if_running(vm_id, Some("op-nmi-atomic-running"))
+            .await
+            .expect("Running atomic NMI must succeed");
+        assert_eq!(
+            mock.requests(),
+            vec![
+                "GET /api/v1/vm.info HTTP/1.1".to_string(),
+                "PUT /api/v1/vm.nmi HTTP/1.1".to_string(),
+            ],
+            "atomic NMI must prove vm.info Running then send vm.nmi"
+        );
+        assert_eq!(mock.vm_info_requests(), 1);
+        assert_eq!(mock.request_count("PUT /api/v1/vm.nmi"), 1);
+        assert!(
+            mock.request_payloads().iter().all(String::is_empty),
+            "NMI request body must stay empty: {:?}",
+            mock.request_payloads()
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
+
+        for state in ["Paused", "Stopped"] {
+            let vm_id = format!("vm-nmi-atomic-{}", state.to_ascii_lowercase());
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let (adapter, mock, _console_peer, _vm_dir) =
+                hotplug_test_adapter(dir.path(), &vm_id, vec![], 8).await;
+            mock.set_vm_info_state(state);
+            let error = adapter
+                .inject_nmi_if_running(&vm_id, Some("op-nmi-atomic-refuse"))
+                .await
+                .expect_err("non-Running atomic NMI must refuse");
+            assert!(
+                matches!(
+                    error,
+                    ChvError::Precondition { ref code, .. }
+                        if code == "INJECT_NMI_VM_NOT_RUNNING"
+                ),
+                "{state}: expected typed NOT_RUNNING precondition, got {error:?}"
+            );
+            assert_eq!(
+                mock.vm_info_requests(),
+                1,
+                "{state}: atomic operation must probe live state"
+            );
+            assert_eq!(
+                mock.request_count("PUT /api/v1/vm.nmi"),
+                0,
+                "{state}: refusal must send zero vm.nmi HTTP requests"
+            );
+            teardown_watchdog_vm(&adapter, &vm_id).await;
+        }
+    }
+
+    /// #1249 review: a pause that holds the per-VM lifecycle lock blocks a
+    /// queued NMI before its live probe; after pause completes the atomic
+    /// operation observes Paused under the same lock and sends zero NMI
+    /// requests. This closes the probe-then-send TOCTOU window.
+    #[tokio::test]
+    async fn inject_nmi_if_running_waits_for_pause_lifecycle_lock_and_refuses_without_nmi() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-nmi-pause-lock-race";
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        let adapter = std::sync::Arc::new(adapter);
+
+        mock.hold_lifecycle_response("vm.pause");
+        let pause_adapter = adapter.clone();
+        let pause_task = tokio::spawn(async move {
+            pause_adapter
+                .pause_vm(vm_id, Some("op-pause-before-nmi"))
+                .await
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            mock.wait_until_lifecycle_held(),
+        )
+        .await
+        .expect("pause should enter the fake CH API and hold the lifecycle lock");
+        assert_eq!(mock.vm_info_state.lock().unwrap().as_str(), "Paused");
+
+        let nmi_adapter = adapter.clone();
+        let nmi_task = tokio::spawn(async move {
+            nmi_adapter
+                .inject_nmi_if_running(vm_id, Some("op-nmi-queued-behind-pause"))
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            mock.vm_info_requests(),
+            0,
+            "queued NMI must not probe before acquiring the lifecycle lock"
+        );
+        assert_eq!(
+            mock.request_count("PUT /api/v1/vm.nmi"),
+            0,
+            "queued NMI must not send vm.nmi while pause holds the lifecycle lock"
+        );
+
+        mock.release_lifecycle_response();
+        pause_task
+            .await
+            .expect("pause task joins")
+            .expect("pause completes");
+        let error = nmi_task
+            .await
+            .expect("nmi task joins")
+            .expect_err("NMI after pause must be refused");
+        assert!(
+            matches!(
+                error,
+                ChvError::Precondition { ref code, .. }
+                    if code == "INJECT_NMI_VM_NOT_RUNNING"
+            ),
+            "expected typed NOT_RUNNING refusal after pause, got {error:?}"
+        );
+        assert_eq!(mock.vm_info_requests(), 1);
+        assert_eq!(mock.request_count("PUT /api/v1/vm.nmi"), 0);
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// #1249 review: a stop/delete winning the lifecycle lock before NMI
+    /// prevents even the live probe until the lock is released; the queued NMI
+    /// then observes the stopped state under the lock and sends zero NMI
+    /// requests.
+    #[tokio::test]
+    async fn inject_nmi_if_running_waits_for_winning_lifecycle_lock_and_refuses_stopped() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-nmi-stop-lock-race";
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        let adapter = std::sync::Arc::new(adapter);
+
+        let held = adapter.vm_op_lock(vm_id).lock_owned().await;
+        mock.set_vm_info_state("Stopped");
+        let nmi_adapter = adapter.clone();
+        let nmi_task = tokio::spawn(async move {
+            nmi_adapter
+                .inject_nmi_if_running(vm_id, Some("op-nmi-queued-behind-stop"))
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(mock.request_count("GET /api/v1/vm.info"), 0);
+        assert_eq!(mock.request_count("PUT /api/v1/vm.nmi"), 0);
+
+        drop(held);
+        let error = nmi_task
+            .await
+            .expect("nmi task joins")
+            .expect_err("NMI after stop must be refused");
+        assert!(
+            matches!(
+                error,
+                ChvError::Precondition { ref code, .. }
+                    if code == "INJECT_NMI_VM_NOT_RUNNING"
+            ),
+            "expected typed NOT_RUNNING refusal after stop, got {error:?}"
+        );
+        assert_eq!(mock.vm_info_requests(), 1);
+        assert_eq!(mock.request_count("PUT /api/v1/vm.nmi"), 0);
         teardown_watchdog_vm(&adapter, vm_id).await;
     }
 

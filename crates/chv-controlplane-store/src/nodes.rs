@@ -35,6 +35,12 @@ pub const VOLUME_RESIZE_AUTHORITY_PREFIX: &str = "volume-resize-authority=";
 /// SnapshotVolume/CloneVolume rows are marked; unmarked historical rows keep
 /// their implicit legacy semantics.
 pub const VOLUME_COPY_AUTHORITY_PREFIX: &str = "volume-copy-authority=";
+/// #1249: durable authority marker for Core-managed `InjectNmiVm` rows.
+/// Encoded as a prefix on `operations.idempotency_key`
+/// (`inject-nmi-authority=<authority>;<base key>`) so legacy rows keep their
+/// historical `request:<id>` key shape and never enter Core-journal
+/// observation/re-dispatch. Only Core-managed rows are marked.
+pub const INJECT_NMI_AUTHORITY_PREFIX: &str = "inject-nmi-authority=";
 pub const AUTHORITY_MODE_CORE_NATIVE: &str = "core-native";
 
 /// ADR-053 O2a compatibility feature capability token for online volume
@@ -71,6 +77,28 @@ pub fn volume_copy_authority_from_key(key: &str) -> Option<&str> {
 pub fn volume_copy_key_with_authority(key: String, authority: &str) -> String {
     if authority == AUTHORITY_MODE_CORE_MANAGED {
         format!("{VOLUME_COPY_AUTHORITY_PREFIX}{authority};{key}")
+    } else {
+        key
+    }
+}
+
+/// Parse the NMI authority marker from an operation idempotency key.
+/// Returns `None` when the key is unmarked or the marker is malformed.
+pub fn inject_nmi_authority_from_key(key: &str) -> Option<&str> {
+    let rest = key.strip_prefix(INJECT_NMI_AUTHORITY_PREFIX)?;
+    let (authority, suffix) = rest.split_once(';')?;
+    if authority.is_empty() || suffix.is_empty() || authority.contains(';') {
+        return None;
+    }
+    Some(authority)
+}
+
+/// Decorate a generated `InjectNmiVm` idempotency key with the durable
+/// authority marker. Explicit legacy rows keep their historical raw key
+/// shape.
+pub fn inject_nmi_key_with_authority(key: String, authority: &str) -> String {
+    if authority == AUTHORITY_MODE_CORE_MANAGED {
+        format!("{INJECT_NMI_AUTHORITY_PREFIX}{authority};{key}")
     } else {
         key
     }
@@ -673,7 +701,8 @@ UPDATE node_desired_state SET
 WHERE node_id = $1
 "#;
 
-const FAIL_NODE_OPERATIONS_ON_REMOVAL_SQL: &str = r#"
+const FAIL_NODE_OPERATIONS_ON_REMOVAL_SQL: &str = concat!(
+    r#"
 UPDATE operations SET
     status = 'Failed',
     error_code = 'NODE_REMOVED',
@@ -712,49 +741,54 @@ WHERE operation_id != $1
       (resource_kind = 'node' AND resource_id = $2)
       OR (
           resource_kind = 'vm'
-          AND (
-              resource_id IN (SELECT vm_id FROM vm_desired_state WHERE target_node_id = $2)
-              OR resource_id IN (SELECT vm_id FROM vms WHERE node_id = $2)
-          )
+          -- #1249: use the exact same effective dispatch node as claim/retry.
+          -- InjectNmiVm, the VM network attachment operations, and
+          -- RestoreSnapshot prefer their immutable accept-time
+          -- dispatch_node_id; a NULL pin falls back through resource
+          -- placement. Removing an old placement node must not touch a
+          -- pinned operation, and removing its pinned node must terminalize
+          -- queued work even after placement moved.
+          AND "#,
+    crate::effective_operation_node_sql!("operations"),
+    r#" = $2
       )
       OR (
           LOWER(resource_kind) = 'volume'
-          -- #1081: a shareable cross-node attach/detach is dispatched to
-          -- the VM's node recorded on the operation, not the volume's
-          -- home node. Removal of that dispatch node must terminalize
-          -- the queued operation; removal of the volume's home node must
-          -- not.
-          AND COALESCE(
-              CASE WHEN operation_type IN ('AttachVolume', 'DetachVolume')
-                       THEN dispatch_node_id END,
-              (SELECT node_id FROM volumes WHERE volume_id = operations.resource_id)
-          ) = $2
+          -- #1081/#1249: attach/detach and the pinned snapshot-family
+          -- operations use the durable dispatch node recorded on the
+          -- operation, not the volume's home node. Removal of that dispatch
+          -- node must terminalize the queued operation; removal of the
+          -- volume's home node must not.
+          AND "#,
+    crate::effective_operation_node_sql!("operations"),
+    r#" = $2
       )
       OR (
           LOWER(resource_kind) = 'network'
           AND resource_id IN (SELECT network_id FROM networks WHERE node_id = $2)
       )
   )
-"#;
+"#
+);
 
 /// The queued Attach/Detach operations that removal will fail, captured
 /// before the mass terminal write so their optimistic volume topology can be
 /// reverted in the same transaction (review major 4). The predicate mirrors
 /// [`FAIL_NODE_OPERATIONS_ON_REMOVAL_SQL`] restricted to volume topology
 /// mutations, including #1081's dispatch-node target.
-const FAILED_VOLUME_TOPOLOGY_OPS_ON_REMOVAL_SQL: &str = r#"
+const FAILED_VOLUME_TOPOLOGY_OPS_ON_REMOVAL_SQL: &str = concat!(
+    r#"
 SELECT operation_id, operation_type, resource_id, desired_generation, correlation_id
 FROM operations
 WHERE operation_id != $1
   AND operation_type IN ('AttachVolume', 'DetachVolume')
   AND status NOT IN ('Succeeded', 'Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict')
   AND LOWER(resource_kind) = 'volume'
-  AND COALESCE(
-      CASE WHEN operation_type IN ('AttachVolume', 'DetachVolume')
-                       THEN dispatch_node_id END,
-      (SELECT node_id FROM volumes WHERE volume_id = operations.resource_id)
-  ) = $2
-"#;
+  AND "#,
+    crate::effective_operation_node_sql!("operations"),
+    r#" = $2
+"#
+);
 
 type FailedVolumeTopologyOpRow = (String, String, String, Option<i64>, Option<String>);
 
@@ -762,38 +796,46 @@ type FailedVolumeTopologyOpRow = (String, String, String, Option<i64>, Option<St
 /// before the mass terminal write so their optimistic `vm_nic_desired_state`
 /// row can be reverted in the same transaction. The predicate mirrors
 /// [`FAIL_NODE_OPERATIONS_ON_REMOVAL_SQL`] restricted to VM network attachment
-/// mutations.
-const FAILED_NETWORK_ATTACHMENT_OPS_ON_REMOVAL_SQL: &str = r#"
+/// mutations, including their pinned dispatch node.
+const FAILED_NETWORK_ATTACHMENT_OPS_ON_REMOVAL_SQL: &str = concat!(
+    r#"
 SELECT operation_id, correlation_id
 FROM operations
 WHERE operation_id != $1
   AND operation_type IN ('AttachNetwork', 'DetachNetwork', 'ReplaceNetworkAttachment')
   AND status NOT IN ('Succeeded', 'Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict')
   AND resource_kind = 'vm'
-  AND (
-      resource_id IN (SELECT vm_id FROM vm_desired_state WHERE target_node_id = $2)
-      OR resource_id IN (SELECT vm_id FROM vms WHERE node_id = $2)
-  )
+  AND "#,
+    crate::effective_operation_node_sql!("operations"),
+    r#" = $2
 ORDER BY requested_at DESC, operation_id DESC
-"#;
+"#
+);
 
 /// The queued volume snapshot-family operations that removal will fail,
 /// captured before the mass terminal write so each one's own
 /// `volume_desired_state.snapshot_op` marker can be cleared in the same
 /// transaction. Node removal is a terminalisation path that never reaches
 /// the orchestrator's completion/failure arms; leaving the marker here would
-/// make the volume permanently un-migratable (#988).
-const FAILED_VOLUME_SNAPSHOT_OPS_ON_REMOVAL_SQL: &str = r#"
+/// make the volume permanently un-migratable (#988). RestoreVolume and
+/// DeleteVolumeSnapshot honor their pinned dispatch node; SnapshotVolume
+/// keeps the volume-home fallback.
+const FAILED_VOLUME_SNAPSHOT_OPS_ON_REMOVAL_SQL: &str = concat!(
+    r#"
 SELECT operation_id, operation_type, resource_id, correlation_id
 FROM operations
 WHERE operation_id != $1
   AND operation_type IN ('SnapshotVolume', 'RestoreVolume', 'DeleteVolumeSnapshot')
   AND status NOT IN ('Succeeded', 'Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict')
   AND LOWER(resource_kind) = 'volume'
-  AND resource_id IN (SELECT volume_id FROM volumes WHERE node_id = $2)
-"#;
+  AND "#,
+    crate::effective_operation_node_sql!("operations"),
+    r#" = $2
+"#
+);
 
-const RUNNING_NODE_OPERATIONS_ON_REMOVAL_SQL: &str = r#"
+const RUNNING_NODE_OPERATIONS_ON_REMOVAL_SQL: &str = concat!(
+    r#"
 SELECT operation_id
 FROM operations
 WHERE operation_id != $1
@@ -805,19 +847,19 @@ WHERE operation_id != $1
       (resource_kind = 'node' AND resource_id = $2)
       OR (
           resource_kind = 'vm'
-          AND (
-              resource_id IN (SELECT vm_id FROM vm_desired_state WHERE target_node_id = $2)
-              OR resource_id IN (SELECT vm_id FROM vms WHERE node_id = $2)
-          )
+          -- #1249: same effective dispatch node as the terminal write. A
+          -- Running pinned operation is in flight on its pinned node even
+          -- after the VM's placement moved elsewhere.
+          AND "#,
+    crate::effective_operation_node_sql!("operations"),
+    r#" = $2
       )
       OR (
           LOWER(resource_kind) = 'volume'
-          -- #1081: same effective dispatch node as the terminal write.
-          AND COALESCE(
-              CASE WHEN operation_type IN ('AttachVolume', 'DetachVolume')
-                       THEN dispatch_node_id END,
-              (SELECT node_id FROM volumes WHERE volume_id = operations.resource_id)
-          ) = $2
+          -- #1081/#1249: same effective dispatch node as the terminal write.
+          AND "#,
+    crate::effective_operation_node_sql!("operations"),
+    r#" = $2
       )
       OR (
           LOWER(resource_kind) = 'network'
@@ -825,7 +867,8 @@ WHERE operation_id != $1
       )
   )
 ORDER BY operation_id
-"#;
+"#
+);
 
 /// Core-managed nodes require the service to observe the terminal executor
 /// outcome of every StopVm before tombstoning; a legacy stop intent is not a
@@ -880,19 +923,21 @@ ORDER BY o.operation_id
 /// deleted VM no longer needs teardown proof. StopVm/ForceStopVm are excluded
 /// because they cannot create a VMM; the stop barrier itself is checked by
 /// `ACTIVE_CORE_MANAGED_STOP_OPERATIONS_ON_REMOVAL_SQL`.
-const UNFENCED_CORE_MANAGED_START_POWER_ON_REMOVAL_SQL: &str = r#"
+const UNFENCED_CORE_MANAGED_START_POWER_ON_REMOVAL_SQL: &str = concat!(
+    r#"
 SELECT o.operation_id
 FROM operations o
 JOIN live_vms v ON v.vm_id = o.resource_id
-LEFT JOIN vm_desired_state vds ON vds.vm_id = o.resource_id
-LEFT JOIN vm_observed_state vos ON vos.vm_id = o.resource_id
 WHERE o.operation_id != $1
   AND LOWER(o.resource_kind) = 'vm'
-  AND (
-      vds.target_node_id = $2
-      OR vos.node_id = $2
-      OR v.node_id = $2
-  )
+  -- #1249: resolve ownership through the same pinned dispatch node as
+  -- claim/retry and the other removal guards. Removing the VM's moved
+  -- placement node must not block on an operation pinned elsewhere, and
+  -- removing the pinned node must not bypass the unfenced start/power fence
+  -- while the Core executor may still act on that node.
+  AND "#,
+    crate::effective_operation_node_sql!("o"),
+    r#" = $2
   AND EXISTS (
       SELECT 1
       FROM node_inventory ni
@@ -931,7 +976,8 @@ WHERE o.operation_id != $1
         AND stop.desired_generation > o.desired_generation
   )
 ORDER BY o.operation_id
-"#;
+"#
+);
 const LATEST_REMOVAL_OPERATION_SQL: &str = r#"
 SELECT operation_id
 FROM operations

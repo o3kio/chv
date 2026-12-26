@@ -2619,6 +2619,31 @@ pub async fn mutate_vm(
         .ok_or_else(|| BffError::BadRequest("missing action".into()))?
         .to_string();
 
+    // #1249: NMI injection is a guest-crashing diagnostic. Require admin
+    // before ownership/audit/dispatch so operators and viewers get a 403
+    // with no operation journaled and no hypervisor call.
+    if action == "nmi" {
+        crate::auth::require_admin(&claims)?;
+    }
+
+    let operation_id = match payload.get("operation_id") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| BffError::BadRequest("operation_id must be a string".into()))?;
+            if action != "nmi" {
+                return Err(BffError::BadRequest(
+                    "operation_id is only supported for the nmi action".into(),
+                ));
+            }
+            chv_common::validate_safe_id(raw).map_err(|reason| {
+                BffError::BadRequest(format!("invalid operation_id: {reason}"))
+            })?;
+            Some(raw.to_string())
+        }
+    };
+
     let force = payload
         .get("force")
         .and_then(|v| v.as_bool())
@@ -2752,7 +2777,14 @@ pub async fn mutate_vm(
     } else {
         state
             .mutations
-            .mutate_vm(vm_id, action, force, claims.sub, ticket.as_ref())
+            .mutate_vm_with_audit_and_operation_id(
+                vm_id,
+                action,
+                force,
+                operation_id,
+                claims.sub,
+                ticket.as_ref(),
+            )
             .await?
     };
 

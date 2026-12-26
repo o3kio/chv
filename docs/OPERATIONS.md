@@ -176,7 +176,7 @@ With `--output json` or `--output yaml`, stdout contains only the machine
 document (YAML is emitted by a real serializer); progress, acceptance, and
 warning lines go to stderr. Human/`table` mode keeps status lines on stdout.
 
-Destructive commands (`vm delete`, `vm disk detach`, `vm nic remove`,
+Destructive commands (`vm delete`, `vm nmi`, `vm disk detach`, `vm nic remove`,
 `vm snapshot delete`, `vm snapshot restore`, `volume delete`, `volume detach`,
 `volume force-reclaim-clone-target`, `volume force-release-lease`,
 `image delete`, `network delete`, `node remove`, `node revoke-certificate`,
@@ -195,7 +195,7 @@ additional required gates on TTY/`--yes` invocations.
 | Command | Subcommands | Description |
 |---------|-------------|-------------|
 | `chvctl login` | — | Authenticate and store token |
-| `chvctl vm` | `list`, `get`, `create`, `start`, `stop`, `reboot` (alias `restart`), `delete`, `migrate`, `resize`, `disk`, `nic`, `snapshot`, `console`, `boot-log`, `import` | VM lifecycle, disk, NIC, snapshot, and console management |
+| `chvctl vm` | `list`, `get`, `create`, `start`, `stop`, `reboot` (alias `restart`), `delete`, `nmi`, `migrate`, `resize`, `disk`, `nic`, `snapshot`, `console`, `boot-log`, `import` | VM lifecycle, diagnostic NMI, disk, NIC, snapshot, and console management |
 | `chvctl node` | `list`, `get`, `drain`, `maintenance`, `pause`, `resume`, `remove`, `revoke-certificate` | Node operations |
 | `chvctl image` | `list`, `import`, `delete` | Disk image management |
 | `chvctl volume` | `list`, `create`, `attach`, `detach`, `resize`, `snapshot`, `clone`, `delete`, `force-reclaim-clone-target`, `force-release-lease`, `migrate`, `migration-status` | Storage volumes |
@@ -228,6 +228,128 @@ watch conventions.
 
 `chvctl vm reboot <vm_id>` and `chvctl vm restart <vm_id>` are equivalent;
 both send the VM mutate action `restart`.
+
+`chvctl vm nmi <vm_id>` is an admin-only diagnostic that injects a
+non-maskable interrupt into a strictly running VM through
+`POST /v1/vms/mutate` (`action = "nmi"`, `force = false`, and a fresh
+`operation_id` per invocation). **This may crash the guest OS.** It does not
+reboot, stop, or recover the VM, makes no promise that the guest reacts or
+survives, and must not be treated as a recovery action. The command prints a
+crash warning before destructive-action confirmation (typed VM id on a TTY, or
+`--yes`); operators/viewers receive a 403. Admission fails before any guest
+operation: a missing VM returns `INJECT_NMI_VM_NOT_FOUND`; a missing/unknown
+desired or observed state (including an observed `Unknown` even when the
+desired state is not Running) returns `INJECT_NMI_VM_STATE_UNOBSERVED`; and any
+other non-Running desired or observed state returns
+`INJECT_NMI_VM_NOT_RUNNING`. Legacy nodes report the adapter's real observed
+power state in telemetry; absent/empty/`unknown`/unavailable telemetry clears
+the stored observation (fail closed) instead of preserving a possibly stale
+`Running`, and Core-authority VMs report their persisted Core observation (or
+empty when `Unknown`/missing) while skipping the legacy adapter probe. A fresh
+NMI admission also requires `vm_observed_state.observed_at` to be no older
+than the 45-second inventory staleness bound; missing, stale, future-dated,
+or unparseable timestamps return `INJECT_NMI_VM_STATE_UNOBSERVED`. Legacy VM
+telemetry clamps a future agent-supplied `reported_unix_ms` to control-plane
+receive time before persisting `observed_at` and metrics (historical
+timestamps are preserved and still fail the freshness gate until a fresh
+report). A desired-generation acknowledgement updates only generation/update
+metadata; it never refreshes `observed_at` or implies a power observation, so
+an old `Running` row stays stale for NMI and a newly inserted ACK row leaves
+`observed_power_state` NULL. Core journal-only NMI acceptance transactionally
+re-checks the same missing/version/unobserved/non-Running predicate inside the
+Core store so a state change after preflight cannot journal an NMI.
+
+Both Core runtime and the legacy agent handler prove the live VM is `Running`
+and send the NMI atomically through the adapter under the same per-VM
+lifecycle lock used by pause/resume/stop/delete and lease-loss pausers. If the
+live state is not `Running`, missing, or cannot be probed, the call refuses as
+`INJECT_NMI_VM_NOT_RUNNING`/`INJECT_NMI_VM_NOT_FOUND`/
+`INJECT_NMI_VM_STATE_UNOBSERVED` without invoking the NMI. A pause/stop that
+wins the lock first is observed by the under-lock probe and the queued NMI
+issues zero `vm.nmi` requests. The same `INJECT_NMI_VM_NOT_FOUND` code is
+returned as a marked `failed_precondition` refusal if a VM disappears on the
+node between admission and injection; that refusal terminalises rather than
+retry. Retrying with the exact same caller `operation_id` replays the original
+operation even if the node's authority changed, without re-keying or
+re-sending; a new `operation_id` creates a fresh operation under the current
+authority. The accepted line names the operation id without claiming the guest
+rebooted or recovered.
+
+An interrupted or ambiguous NMI is never automatically re-sent: the interrupt
+may already have reached the guest. On a legacy/unmarked operation, an
+ambiguous dispatch outcome (for example a timeout or lost acknowledgement)
+terminalises once as `Failed` with `INJECT_NMI_VM_OUTCOME_UNKNOWN`, with no
+automatic retry. On a Core-managed node the NMI is journaled as `InjectNmiVm`;
+adapter ambiguity maps to `RuntimeFailure::Ambiguous` (`RUNTIME_AMBIGUOUS`
+abandonment) and the Core journal reports `InspectRequired` (an interrupted
+`Running` NMI operation is also classified `InspectRequired` at agent
+restart). The control plane keeps that operation non-terminal and observes
+the Core journal, replaying only the same idempotent Core operation identity
+(never a second NMI side effect) until an operator resolves the journal entry
+through `ResolveInspectRequiredOperation`. An interrupted stale `Running`
+Core-managed row is enrolled by the reaper into the same direct journal
+observation (never reset to `Accepted` or re-dispatched); once enrolled, the
+observation runs on the short cadence and, after the 30-minute execution
+window, degrades to 60 seconds with the long-running message and metric.
+A non-empty but malformed `started_at` anchor is not reset; it is treated as a
+degraded observation anchor and uses the same 60-second cadence and
+long-running message. `orchestrator_core_operation_inspect_required_total`
+counts the transition into operator inspection once, not every observation
+tick.
+
+Each accepted Core-managed NMI pins `operations.dispatch_node_id` at
+acceptance. Claiming, retrying, and reaper/Core-journal observation use that
+immutable dispatch node instead of the VM's current placement; only legacy
+rows with a NULL `dispatch_node_id` fall back to resource placement. Moving
+or removing the VM's placement node therefore does not redirect NMI
+observation, terminalise a queued pinned NMI, or block removal as an in-flight
+operation. Removing the pinned node fails any queued (`Accepted`/`RetryPending`)
+pinned NMI row with `Failed`/`NODE_REMOVED` and refuses removal while a pinned
+NMI is `Running`. If the pinned node cannot be resolved during observation, the
+row surfaces `InspectRequired` without retry or re-send. If it cannot be
+resolved before any dispatch attempt, missing authority fails closed as a
+safe `Failed`/`INVALID_ARGUMENT` terminal and an unreachable advertised agent
+endpoint follows the bounded pre-send retry curve to
+`Failed`/`DISPATCH_FAILED`.
+
+Node removal resolves operation ownership through the same durable
+`dispatch_node_id` pins used by claim/retry for cross-node volume
+attach/detach, VM network attachment operations, `RestoreSnapshot`, and
+`DeleteVolumeSnapshot`/`RestoreVolume`. Removing the VM, volume, or placement
+node therefore does not fail or block queued or `Running` operations pinned to
+another live node. Removing the pinned dispatch node fails queued rows with
+`Failed`/`NODE_REMOVED`, reverts their optimistic NIC/volume state in the same
+transaction, and refuses removal (`NODE_REMOVAL_UNSAFE`) while a pinned
+operation is `Running`. Legacy rows with a NULL `dispatch_node_id` fall back to
+resource placement.
+
+If the node's Core journal positively reports `NotFound` for a Core-managed
+NMI, the control plane distinguishes by durable history. When
+`dispatch_attempts` is 0 (provably pre-send), it reconstructs the bounded
+pre-send retry curve (10/20/40 seconds, error code
+`INJECT_NMI_VM_JOURNAL_NOT_FOUND`) and exhausts truthfully to
+`Failed`/`DISPATCH_FAILED`; journal observation itself never sends an NMI RPC.
+When any dispatch attempt is recorded or the attempt history is
+missing/unreadable, the state is ambiguous (stale or no journal) and the row
+surfaces `InspectRequired` without retry or re-send.
+
+A provably pre-send failure on a Core-managed operation — before the NMI RPC
+is invoked, such as authority/endpoint resolution, agent connection or
+per-node credential resolution, circuit-breaker admission, or recording the
+dispatch attempt — does not reach the guest. Circuit-breaker admission
+happens before `dispatch_attempts` is incremented, so an open circuit on the
+first attempt leaves `dispatch_attempts` at 0 and is classified as pre-send
+without sending an NMI RPC. If an admitted NMI RPC returns a typed refusal or
+application error (for example `INJECT_NMI_VM_NOT_RUNNING`, `InvalidArgument`,
+or `Unimplemented`), the agent answered and `inject_nmi_vm` clears the
+half-open breaker probe as a reachable-peer success; only
+`BackendUnavailable` counts as a breaker failure. Deterministic typed refusals
+(for example an authority mismatch) terminalise with their typed code;
+transient setup failures use the bounded retry policy (`RetryPending` with the
+typed local error code, then `Failed`/`DISPATCH_FAILED` after exhaustion)
+instead of entering Core-journal observation. Once an earlier attempt exists
+or the NMI RPC may have been invoked, the post-send ambiguity observation
+policy above applies. Verify the VM's state before issuing another NMI.
 
 #### VM Disks, NICs, Snapshots, Console, and Boot Log
 
@@ -1345,10 +1467,20 @@ operator can delete the VM normally (below); a retry with a sufficient
 | `vms_desired_running` | VMs the control plane projects should be `Running` (a **desired** state, not evidence) |
 | `vms_observed_unknown` | Live VMs with no real observation (`vms_total - vms_observed_known`) |
 
+On a legacy deployment the agent probes the hypervisor adapter and reports
+its real observed power state in the additive `observed_power_state` field.
 On a core-managed deployment the agent still reports the Core/desired
 projection as `runtime_status` with `health_status='Unknown'`, and sends the
 additive `observed_power_state` only when it has a real hypervisor
 observation (empty when unobserved or when a create is `Failed`/`Pending`).
+Empty, `unknown`, or unavailable telemetry clears the stored explicit
+observation (fail closed) so a stale `Running` cannot authorize an NMI; a
+fresh explicit adapter/Core observation (including `Stopped`) updates it.
+Core-authority VMs report Core's persisted observed state instead of a legacy
+probe, and failed/unavailable probes also clear the observation. Future
+agent-supplied telemetry timestamps are clamped to control-plane receive time
+before persisting `observed_at`/metrics, and desired-generation
+acknowledgements never refresh `observed_at` or create a power observation.
 The BFF qualifies authority `Failed`/`Pending` first, then explicit
 `observed_power_state`, then legacy health-based observation, then the
 desired projection. It never counts a desired projection as running; the VM

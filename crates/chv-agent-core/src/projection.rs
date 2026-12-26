@@ -358,7 +358,8 @@ impl ProjectingCoreRuntime {
             | MutationCommand::ResizeVolume { .. }
             | MutationCommand::RestoreVolume { .. }
             | MutationCommand::MigrateVm { .. }
-            | MutationCommand::CancelMigration { .. } => false,
+            | MutationCommand::CancelMigration { .. }
+            | MutationCommand::InjectNmiVm { .. } => false,
         }
     }
 }

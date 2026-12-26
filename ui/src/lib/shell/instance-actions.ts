@@ -17,8 +17,12 @@ const MUTATING_ACTIONS: ReadonlySet<InstanceActionId> = new Set([
 	'shutdown',
 	'poweroff',
 	'migrate',
+	'nmi',
 	'delete'
 ]);
+
+/** Mutations whose BFF route requires the admin role (not merely operator). */
+const ADMIN_ONLY_ACTIONS: ReadonlySet<InstanceActionId> = new Set(['nmi']);
 
 const PENDING_ALIASES: Record<string, InstanceActionId> = {
 	stop: 'shutdown',
@@ -35,6 +39,7 @@ const ALL_ACTIONS: readonly InstanceActionId[] = [
 	'shutdown',
 	'poweroff',
 	'migrate',
+	'nmi',
 	'delete'
 ];
 
@@ -70,6 +75,21 @@ function permissionReason(
 	if (!roleResolved) return 'Checking permissions...';
 	if (role === 'viewer') return 'Requires operator or admin role';
 	if (role === 'unknown') return 'Role not confirmed; sign in again';
+	if (capabilities?.manage === false) return 'Lifecycle actions are unavailable for this session';
+	return undefined;
+}
+
+function adminPermissionReason(
+	role: RoleClass,
+	rawRole: string | null | undefined,
+	capabilities: InstanceActionContext['capabilities'],
+	roleResolved: boolean
+): string | undefined {
+	if (!roleResolved) return 'Checking permissions...';
+	if (role === 'unknown') return 'Role not confirmed; sign in again';
+	if (typeof rawRole !== 'string' || rawRole.trim().toLowerCase() !== 'admin') {
+		return 'Requires admin role';
+	}
 	if (capabilities?.manage === false) return 'Lifecycle actions are unavailable for this session';
 	return undefined;
 }
@@ -176,6 +196,15 @@ function initialStateActions(status: InstanceStatus): InstanceActionDefinition[]
 			placement: 'menu',
 			disabledReason: isUnknown ? NOT_OBSERVED : stoppedLike ? STOPPED_REASON : undefined
 		},
+		nmi: {
+			id: 'nmi',
+			label: 'Inject NMI',
+			enabled: isRunning,
+			dangerous: true,
+			requiresConfirmation: true,
+			placement: 'menu',
+			disabledReason: isRunning ? undefined : isUnknown ? NOT_OBSERVED : 'Instance is not running'
+		},
 		delete: {
 			id: 'delete',
 			label: 'Delete',
@@ -216,12 +245,15 @@ export function resolveInstanceActions(context: InstanceActionContext = {}): Ins
 	const capabilities = context.capabilities;
 	const actions = initialStateActions(status);
 
-	const roleReason = permissionReason(role, capabilities, context.roleResolved !== false);
+	const roleResolved = context.roleResolved !== false;
+	const roleReason = permissionReason(role, capabilities, roleResolved);
+	const adminReason = adminPermissionReason(role, context.role, capabilities, roleResolved);
 	for (const action of actions) {
 		if (MUTATING_ACTIONS.has(action.id)) {
-			if (roleReason) {
+			const reason = ADMIN_ONLY_ACTIONS.has(action.id) ? adminReason : roleReason;
+			if (reason) {
 				action.enabled = false;
-				action.disabledReason = roleReason;
+				action.disabledReason = reason;
 			}
 		}
 		if (action.id === 'migrate' && capabilities?.migrate === false) {

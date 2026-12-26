@@ -11078,6 +11078,10 @@ struct OnlineAuthority {
 
 impl OnlineAuthority {
     async fn running() -> Self {
+        Self::with_seed(seed_online_running_service).await
+    }
+
+    async fn with_seed(seed: impl FnOnce(&mut OperationService)) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let core_dir = dir.path().join("core");
         std::fs::create_dir_all(&core_dir).expect("core dir");
@@ -11089,7 +11093,7 @@ impl OnlineAuthority {
         };
         let mut service =
             OperationService::create_new(&core_dir.join("core.db"), &host).expect("core service");
-        seed_online_running_service(&mut service);
+        seed(&mut service);
         let (authority, join) = AuthorityActor::spawn(service, 16).expect("authority actor");
         Self {
             _dir: dir,
@@ -16374,4 +16378,567 @@ async fn online_network_attach_refuses_unqualified_fields_without_side_effects()
     );
     assert!(h.adapter.add_net_calls.lock().unwrap().is_empty());
     assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
+}
+
+// -------------------------------------------------------------------------
+// Issue #1249: Core-managed diagnostic NMI injection
+// -------------------------------------------------------------------------
+
+const NMI_RUNNING_VM: &str = "vm-nmi-running";
+const NMI_STOPPED_VM: &str = "vm-nmi-stopped";
+const NMI_PAUSED_VM: &str = "vm-nmi-paused";
+const NMI_CREATED_VM: &str = "vm-nmi-created";
+const NMI_UNKNOWN_VM: &str = "vm-nmi-unknown";
+const NMI_DESIRED_STOPPED_RUNNING_VM: &str = "vm-nmi-desired-stopped-observed-running";
+
+fn create_nmi_seed_vm(service: &mut OperationService, vm_id: &str) {
+    service
+        .submit(online_seed_submission(
+            MutationCommand::CreateVm {
+                definition: definition(vm_id, 0, 0),
+            },
+            &format!("create-{vm_id}"),
+            &format!("create-{vm_id}-key"),
+            Some(ResourceVersion::ONE),
+        ))
+        .unwrap_or_else(|error| panic!("create NMI seed VM {vm_id}: {error:?}"));
+}
+
+fn start_nmi_seed_vm(service: &mut OperationService, vm_id: &str) {
+    let id = VmId::new(vm_id).unwrap();
+    service
+        .persist_observed_vm_state(&id, ObservedPowerState::Running)
+        .expect("observed running before seed start");
+    let version = service.vm(&id).unwrap().resource_version;
+    service
+        .submit(online_seed_submission(
+            MutationCommand::StartVm { vm_id: id },
+            &format!("start-{vm_id}"),
+            &format!("start-{vm_id}-key"),
+            Some(version),
+        ))
+        .unwrap_or_else(|error| panic!("start NMI seed VM {vm_id}: {error:?}"));
+}
+
+fn seed_nmi_state_service(service: &mut OperationService) {
+    create_nmi_seed_vm(service, NMI_RUNNING_VM);
+    start_nmi_seed_vm(service, NMI_RUNNING_VM);
+
+    create_nmi_seed_vm(service, NMI_STOPPED_VM);
+    service
+        .persist_observed_vm_state(
+            &VmId::new(NMI_STOPPED_VM).unwrap(),
+            ObservedPowerState::Stopped,
+        )
+        .expect("observed stopped");
+
+    create_nmi_seed_vm(service, NMI_PAUSED_VM);
+    start_nmi_seed_vm(service, NMI_PAUSED_VM);
+    service
+        .persist_observed_vm_state(
+            &VmId::new(NMI_PAUSED_VM).unwrap(),
+            ObservedPowerState::Paused,
+        )
+        .expect("observed paused");
+
+    create_nmi_seed_vm(service, NMI_CREATED_VM);
+    service
+        .persist_observed_vm_state(
+            &VmId::new(NMI_CREATED_VM).unwrap(),
+            ObservedPowerState::Created,
+        )
+        .expect("observed created");
+
+    create_nmi_seed_vm(service, NMI_UNKNOWN_VM);
+
+    create_nmi_seed_vm(service, NMI_DESIRED_STOPPED_RUNNING_VM);
+    service
+        .persist_observed_vm_state(
+            &VmId::new(NMI_DESIRED_STOPPED_RUNNING_VM).unwrap(),
+            ObservedPowerState::Running,
+        )
+        .expect("desired-stopped VM observed running");
+}
+
+fn nmi_entry(vm_id: &str, op_id: &str) -> OperationJournalEntry {
+    entry(
+        OperationKind::InjectNmiVm,
+        vm_id,
+        op_id,
+        envelope(MutationCommand::InjectNmiVm {
+            vm_id: VmId::new(vm_id).expect("vm id"),
+        }),
+    )
+}
+
+async fn submit_and_claim_nmi(
+    authority: &AuthorityHandle,
+    vm_id: &str,
+    operation_id: &str,
+    key: &str,
+    attempt_token: &str,
+) -> (OperationId, AttemptToken, OperationJournalEntry) {
+    let id = VmId::new(vm_id).expect("vm id");
+    let version = authority
+        .vm(id.clone())
+        .await
+        .expect("NMI target VM")
+        .resource_version;
+    let accepted = authority
+        .submit(online_seed_submission(
+            MutationCommand::InjectNmiVm { vm_id: id },
+            operation_id,
+            key,
+            Some(version),
+        ))
+        .await
+        .expect("NMI accepted");
+    assert_eq!(accepted.disposition, Acceptance::Accepted);
+    let token = AttemptToken::new(attempt_token).unwrap();
+    let entry = match authority
+        .execution_handle()
+        .claim_attempt(accepted.operation.id.clone(), token.clone())
+        .await
+        .expect("claim NMI")
+    {
+        ClaimResult::Acquired(entry) => entry,
+        ClaimResult::Replay(_) => panic!("fresh NMI must be acquired, not replayed"),
+        ClaimResult::Refused(_) => panic!("fresh NMI must not be claim-refused"),
+    };
+    (accepted.operation.id, token, entry)
+}
+
+#[tokio::test]
+async fn inject_nmi_running_vm_invokes_adapter_once_and_preserves_durable_state() {
+    let fixture = OnlineAuthority::with_seed(seed_nmi_state_service).await;
+    let h = harness(None);
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    h.adapter.seed_vm(NMI_RUNNING_VM, "Running");
+    let vm_id = VmId::new(NMI_RUNNING_VM).unwrap();
+    let before = fixture.authority.vm(vm_id.clone()).await.unwrap();
+    let (operation_id, _token, entry) = submit_and_claim_nmi(
+        &fixture.authority,
+        NMI_RUNNING_VM,
+        "op-nmi-running-success",
+        "nmi-running-success-key",
+        "attempt-nmi-running-success",
+    )
+    .await;
+
+    let result = h.runtime.execute(entry).await.expect("NMI must succeed");
+    assert_eq!(result, None, "journal-only NMI returns no payload");
+    assert_eq!(
+        *h.adapter.nmi_calls.lock().unwrap(),
+        vec![NMI_RUNNING_VM.to_string()],
+        "running NMI invokes the adapter exactly once with the target VM"
+    );
+    assert!(
+        h.adapter.lifecycle_calls.lock().unwrap().is_empty(),
+        "NMI must not perform lifecycle transitions"
+    );
+    assert!(
+        calls(&h.controller).is_empty(),
+        "NMI must not request host resource controller side effects"
+    );
+    assert_eq!(
+        fixture.authority.vm(vm_id).await.unwrap(),
+        before,
+        "NMI must not change desired/observed power state or resource version"
+    );
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(NMI_RUNNING_VM)
+            .map(String::as_str),
+        Some("Running"),
+        "adapter VM state is unchanged"
+    );
+    let operation = fixture
+        .authority
+        .operation(operation_id)
+        .await
+        .expect("NMI operation remains readable");
+    assert_eq!(operation.operation.kind, OperationKind::InjectNmiVm);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn inject_nmi_refuses_non_running_unobserved_and_missing_without_adapter_calls() {
+    let fixture = OnlineAuthority::with_seed(seed_nmi_state_service).await;
+    let h = harness(None);
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    for (vm_id, state) in [
+        (NMI_RUNNING_VM, "Running"),
+        (NMI_STOPPED_VM, "Stopped"),
+        (NMI_PAUSED_VM, "Paused"),
+        (NMI_CREATED_VM, "Created"),
+    ] {
+        h.adapter.seed_vm(vm_id, state);
+    }
+    let cases = [
+        (NMI_STOPPED_VM, RuntimeFailure::InjectNmiVmNotRunning),
+        (NMI_PAUSED_VM, RuntimeFailure::InjectNmiVmNotRunning),
+        (NMI_CREATED_VM, RuntimeFailure::InjectNmiVmNotRunning),
+        (NMI_UNKNOWN_VM, RuntimeFailure::InjectNmiVmStateUnobserved),
+        (
+            NMI_DESIRED_STOPPED_RUNNING_VM,
+            RuntimeFailure::InjectNmiVmNotRunning,
+        ),
+        ("vm-nmi-missing", RuntimeFailure::InjectNmiVmNotFound),
+    ];
+    for (index, (vm_id, expected)) in cases.into_iter().enumerate() {
+        let id = VmId::new(vm_id).unwrap();
+        let before = fixture.authority.vm(id.clone()).await.ok();
+        let result = h
+            .runtime
+            .execute(nmi_entry(vm_id, &format!("op-nmi-refuse-{index}")))
+            .await;
+        assert_eq!(
+            result,
+            Err(expected),
+            "{vm_id} must fail with the typed NMI refusal"
+        );
+        assert_eq!(
+            fixture.authority.vm(id).await.ok(),
+            before,
+            "{vm_id} must not change durable VM state on refusal"
+        );
+        assert_eq!(
+            h.adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get(vm_id)
+                .map(String::as_str),
+            match vm_id {
+                NMI_RUNNING_VM => Some("Running"),
+                NMI_STOPPED_VM => Some("Stopped"),
+                NMI_PAUSED_VM => Some("Paused"),
+                NMI_CREATED_VM => Some("Created"),
+                _ => None,
+            },
+            "{vm_id} adapter state must be unchanged"
+        );
+    }
+    let invalid_id = h
+        .runtime
+        .execute(nmi_entry("bad/vm", "op-nmi-invalid-id"))
+        .await;
+    assert_eq!(
+        invalid_id,
+        Err(RuntimeFailure::InvalidRequest),
+        "unsafe vm_id must fail before any state read or adapter call"
+    );
+    assert!(
+        h.adapter.nmi_calls.lock().unwrap().is_empty(),
+        "refused NMI must never call the adapter"
+    );
+    assert!(
+        h.adapter.lifecycle_calls.lock().unwrap().is_empty(),
+        "refused NMI must not perform lifecycle transitions"
+    );
+    assert!(
+        calls(&h.controller).is_empty(),
+        "refused NMI must not request host side effects"
+    );
+
+    let unbound = harness(None);
+    let unbound_result = unbound
+        .runtime
+        .execute(nmi_entry(NMI_RUNNING_VM, "op-nmi-unbound"))
+        .await;
+    assert_eq!(
+        unbound_result,
+        Err(RuntimeFailure::InjectNmiVmStateUnobserved),
+        "NMI without a bound durable authority must fail closed as unobserved"
+    );
+    assert!(
+        unbound.adapter.nmi_calls.lock().unwrap().is_empty(),
+        "unbound NMI must never call the adapter"
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn inject_nmi_refuses_stale_durable_running_when_live_probe_is_not_running() {
+    let fixture = OnlineAuthority::with_seed(seed_nmi_state_service).await;
+    let h = harness(None);
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    let vm_id = VmId::new(NMI_RUNNING_VM).unwrap();
+    let before = fixture.authority.vm(vm_id.clone()).await.unwrap();
+    let (_operation_id, _token, entry) = submit_and_claim_nmi(
+        &fixture.authority,
+        NMI_RUNNING_VM,
+        "op-nmi-stale-durable",
+        "nmi-stale-durable-key",
+        "attempt-nmi-stale-durable",
+    )
+    .await;
+    // Durable state still says Running, but the live guest stopped out of band.
+    h.adapter.seed_vm(NMI_RUNNING_VM, "Stopped");
+
+    let result = h.runtime.execute(entry).await;
+    assert_eq!(
+        result,
+        Err(RuntimeFailure::InjectNmiVmNotRunning),
+        "a stale durable Running must not authorize NMI when the live guest is not Running"
+    );
+    assert_eq!(
+        fixture.authority.vm(vm_id).await.unwrap(),
+        before,
+        "refusal must not mutate durable VM state"
+    );
+    assert!(
+        h.adapter.nmi_calls.lock().unwrap().is_empty(),
+        "refusal must not invoke adapter NMI"
+    );
+    assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
+    assert!(calls(&h.controller).is_empty());
+    fixture.finish().await;
+}
+
+/// #1249 review: Core NMI admission uses the atomic adapter operation, so a
+/// pause/stop that wins the per-VM lifecycle lock changes the live state
+/// before the under-lock probe. The queued NMI waits without probing or
+/// calling the adapter NMI, then refuses with zero NMI calls.
+#[tokio::test]
+async fn inject_nmi_waits_for_lifecycle_lock_and_refuses_when_pause_or_stop_wins() {
+    for state in ["Paused", "Stopped"] {
+        let fixture = OnlineAuthority::with_seed(seed_nmi_state_service).await;
+        let h = harness(None);
+        h.runtime
+            .bind_migration_authority(fixture.authority.clone())
+            .await;
+        h.adapter.seed_vm(NMI_RUNNING_VM, "Running");
+        let (_operation_id, _token, entry) = submit_and_claim_nmi(
+            &fixture.authority,
+            NMI_RUNNING_VM,
+            &format!("op-nmi-lock-race-{state}"),
+            &format!("nmi-lock-race-{state}-key"),
+            &format!("attempt-nmi-lock-race-{state}"),
+        )
+        .await;
+        let held = h.adapter.vm_op_lock(NMI_RUNNING_VM).lock_owned().await;
+        let runtime = h.runtime.clone();
+        let task = tokio::spawn(async move { runtime.execute(entry).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            h.adapter.vm_info_calls.lock().unwrap().is_empty(),
+            "{state}: queued NMI must not probe before locking the lifecycle"
+        );
+        assert!(
+            h.adapter.nmi_calls.lock().unwrap().is_empty(),
+            "{state}: queued NMI must not call adapter NMI while lock is held"
+        );
+        // Model the lock holder completing pause/stop before releasing.
+        h.adapter.seed_vm(NMI_RUNNING_VM, state);
+        drop(held);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("NMI task completes")
+            .expect("NMI task joins");
+        assert_eq!(
+            result,
+            Err(RuntimeFailure::InjectNmiVmNotRunning),
+            "{state}: under-lock probe must observe the post-pause/stop state"
+        );
+        assert_eq!(
+            h.adapter.vm_info_calls.lock().unwrap().as_slice(),
+            [NMI_RUNNING_VM]
+        );
+        assert!(
+            h.adapter.nmi_calls.lock().unwrap().is_empty(),
+            "{state}: refusal must send zero adapter NMI calls"
+        );
+        assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn inject_nmi_fails_closed_when_live_probe_errors_or_vm_is_missing() {
+    let fixture = OnlineAuthority::with_seed(seed_nmi_state_service).await;
+    let h = harness(None);
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    h.adapter.seed_vm(NMI_RUNNING_VM, "Running");
+    let vm_id = VmId::new(NMI_RUNNING_VM).unwrap();
+    let before = fixture.authority.vm(vm_id.clone()).await.unwrap();
+
+    let (_operation_id, _token, entry) = submit_and_claim_nmi(
+        &fixture.authority,
+        NMI_RUNNING_VM,
+        "op-nmi-live-probe-error",
+        "nmi-live-probe-error-key",
+        "attempt-nmi-live-probe-error",
+    )
+    .await;
+    h.adapter.fail_next_vm_info_with(ChvError::Internal {
+        reason: "adapter probe unavailable".to_string(),
+    });
+    let probe_error = h.runtime.execute(entry).await;
+    assert_eq!(
+        probe_error,
+        Err(RuntimeFailure::InjectNmiVmStateUnobserved),
+        "a failed live probe must fail closed as unobserved"
+    );
+    assert_eq!(
+        fixture.authority.vm(vm_id.clone()).await.unwrap(),
+        before,
+        "probe refusal must not mutate durable VM state"
+    );
+    assert!(h.adapter.nmi_calls.lock().unwrap().is_empty());
+
+    let (_operation_id, _token, entry) = submit_and_claim_nmi(
+        &fixture.authority,
+        NMI_RUNNING_VM,
+        "op-nmi-live-missing",
+        "nmi-live-missing-key",
+        "attempt-nmi-live-missing",
+    )
+    .await;
+    h.adapter.vms.lock().unwrap().remove(NMI_RUNNING_VM);
+    let missing = h.runtime.execute(entry).await;
+    assert_eq!(
+        missing,
+        Err(RuntimeFailure::InjectNmiVmNotFound),
+        "a live NotFound probe must map to the typed NMI not-found refusal"
+    );
+    assert_eq!(
+        fixture.authority.vm(vm_id).await.unwrap(),
+        before,
+        "missing-live refusal must not mutate durable VM state"
+    );
+    assert!(
+        h.adapter.nmi_calls.lock().unwrap().is_empty(),
+        "fail-closed probes must never invoke adapter NMI"
+    );
+    assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
+    assert!(calls(&h.controller).is_empty());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn inject_nmi_maps_adapter_errors_to_typed_failures() {
+    let fixture = OnlineAuthority::with_seed(seed_nmi_state_service).await;
+    let h = harness(None);
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    h.adapter.seed_vm(NMI_RUNNING_VM, "Running");
+    let cases = [
+        (
+            ChvError::Precondition {
+                code: "INJECT_NMI_VM_NOT_RUNNING".to_string(),
+                reason: "adapter not running".to_string(),
+            },
+            RuntimeFailure::InjectNmiVmNotRunning,
+        ),
+        (
+            ChvError::Precondition {
+                code: "INJECT_NMI_VM_STATE_UNOBSERVED".to_string(),
+                reason: "adapter unobserved".to_string(),
+            },
+            RuntimeFailure::InjectNmiVmStateUnobserved,
+        ),
+        (
+            ChvError::NotFound {
+                resource: "vm".to_string(),
+                id: NMI_RUNNING_VM.to_string(),
+            },
+            RuntimeFailure::InjectNmiVmNotFound,
+        ),
+        (
+            ChvError::OutcomeUnknown {
+                operation: "vm.nmi".to_string(),
+                reason: "lost reply".to_string(),
+            },
+            RuntimeFailure::Ambiguous,
+        ),
+        (
+            ChvError::Timeout {
+                operation: "vm.nmi".to_string(),
+                secs: 30,
+            },
+            RuntimeFailure::Ambiguous,
+        ),
+    ];
+    let case_count = cases.len();
+    for (index, (error, expected)) in cases.into_iter().enumerate() {
+        h.adapter.fail_next_nmi_with(error);
+        let result = h
+            .runtime
+            .execute(nmi_entry(
+                NMI_RUNNING_VM,
+                &format!("op-nmi-adapter-error-{index}"),
+            ))
+            .await;
+        assert_eq!(
+            result,
+            Err(expected),
+            "adapter error case {index} must map to its typed failure"
+        );
+    }
+    assert_eq!(h.adapter.nmi_calls.lock().unwrap().len(), case_count);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn inject_nmi_interrupted_operation_is_inspect_required_and_never_replayed() {
+    let fixture = OnlineAuthority::with_seed(seed_nmi_state_service).await;
+    let h = harness(None);
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    h.adapter.seed_vm(NMI_RUNNING_VM, "Running");
+    let (operation_id, _token, _entry) = submit_and_claim_nmi(
+        &fixture.authority,
+        NMI_RUNNING_VM,
+        "op-nmi-interrupted",
+        "nmi-interrupted-key",
+        "attempt-nmi-interrupted",
+    )
+    .await;
+    let execution = fixture.authority.execution_handle();
+    let marked = execution
+        .mark_operation_abandoned(operation_id.clone(), "INTERRUPTED".to_string())
+        .await
+        .expect("mark NMI abandoned");
+    assert!(marked, "claimed NMI must be markable abandoned");
+    let restarts = execution
+        .restart_operations()
+        .await
+        .expect("list restart operations");
+    assert!(
+        restarts.iter().any(|restart| {
+            restart.entry.operation.id == operation_id
+                && restart.disposition
+                    == cellhv_core_operations::RestartDisposition::InspectRequired
+        }),
+        "interrupted NMI must be InspectRequired, got {restarts:?}"
+    );
+    let replay = execution
+        .claim_attempt(
+            operation_id,
+            AttemptToken::new("attempt-nmi-replay").unwrap(),
+        )
+        .await;
+    assert!(
+        replay.is_err(),
+        "InspectRequired NMI must never be automatically re-claimed/replayed: {replay:?}"
+    );
+    assert!(
+        h.adapter.nmi_calls.lock().unwrap().is_empty(),
+        "interrupted NMI must not invoke the adapter"
+    );
+    fixture.finish().await;
 }

@@ -2311,16 +2311,43 @@ impl ControlPlaneMutationService {
     }
 }
 
-#[async_trait]
-impl MutationService for ControlPlaneMutationService {
-    async fn mutate_vm(
+impl ControlPlaneMutationService {
+    /// In-process VM mutation seam with an optional caller-supplied
+    /// idempotency key for the journal-only `"nmi"` action.
+    ///
+    /// NMI does not advance the desired generation, so an empty operation id
+    /// would collide on the same per-generation auto key across distinct NMI
+    /// invocations. A caller-supplied id must be a safe id and is reused only
+    /// for an exact retry; when absent, a fresh `nmi-<resource-id>` key is
+    /// minted per request. Other actions reject an operation id here and keep
+    /// the trait's empty-id behavior byte-identical.
+    pub async fn mutate_vm_with_audit_and_operation_id(
         &self,
         vm_id: String,
         action: String,
         force: bool,
+        operation_id: Option<String>,
         requested_by: String,
         audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<MutateVmResponse, BffError> {
+        let nmi_operation_id = if action == "nmi" {
+            Some(match operation_id {
+                Some(raw) => {
+                    chv_common::validate_safe_id(&raw).map_err(|reason| {
+                        BffError::BadRequest(format!("invalid operation_id: {reason}"))
+                    })?;
+                    raw
+                }
+                None => format!("nmi-{}", chv_common::gen_resource_id()),
+            })
+        } else {
+            if operation_id.is_some() {
+                return Err(BffError::BadRequest(
+                    "operation_id is only supported for the nmi action".into(),
+                ));
+            }
+            None
+        };
         // Look up the VM's node_id. `vms.node_id` is the last recorded
         // placement; fall back to the desired target so a VM whose vms row
         // was cleared still resolves to the node that owns it (E02 cleanup
@@ -2334,13 +2361,19 @@ impl MutationService for ControlPlaneMutationService {
             "#,
         )
         .bind(&vm_id)
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
-        // #792: a succeeded-delete tombstone is not mutable.
         .map_err(|e| BffError::Internal(format!("failed to look up vm: {}", e)))?
+        .flatten()
+        // #792: a succeeded-delete tombstone is not mutable.
         .ok_or_else(|| BffError::NotFound(format!("vm {} not found", vm_id)))?;
 
-        let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
+        let mut meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
+        if let Some(operation_id) = nmi_operation_id {
+            if let Some(meta) = meta.as_mut() {
+                meta.operation_id = operation_id;
+            }
+        }
 
         // #706: the intent-writing actions below (start/stop/poweroff/
         // restart/pause/resume/delete) commit this request's pre-minted
@@ -2447,6 +2480,18 @@ impl MutationService for ControlPlaneMutationService {
                     )
                     .await
             }
+            "nmi" => {
+                self.lifecycle_service
+                    .inject_nmi_vm(
+                        proto::InjectNmiVmRequest {
+                            meta,
+                            node_id: node_id.clone(),
+                            vm_id: vm_id.clone(),
+                        },
+                        coupling.as_ref(),
+                    )
+                    .await
+            }
             _ => return Err(BffError::BadRequest(format!("invalid action: {}", action))),
         };
 
@@ -2461,6 +2506,42 @@ impl MutationService for ControlPlaneMutationService {
             vm_id,
             summary: result.human_summary,
         })
+    }
+}
+
+#[async_trait]
+impl MutationService for ControlPlaneMutationService {
+    async fn mutate_vm(
+        &self,
+        vm_id: String,
+        action: String,
+        force: bool,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        self.mutate_vm_with_audit_and_operation_id(vm_id, action, force, None, requested_by, audit)
+            .await
+    }
+
+    async fn mutate_vm_with_audit_and_operation_id(
+        &self,
+        vm_id: String,
+        action: String,
+        force: bool,
+        operation_id: Option<String>,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        ControlPlaneMutationService::mutate_vm_with_audit_and_operation_id(
+            self,
+            vm_id,
+            action,
+            force,
+            operation_id,
+            requested_by,
+            audit,
+        )
+        .await
     }
 
     async fn migrate_vm(
@@ -3444,6 +3525,13 @@ mod tests {
             _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no power_button_vm in the A9 tests")
+        }
+        async fn inject_nmi_vm(
+            &self,
+            _request: proto::InjectNmiVmRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
+        ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+            unreachable!("no inject_nmi_vm in the A9 tests")
         }
         async fn add_disk(
             &self,
@@ -9525,5 +9613,471 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(ops, 1, "conflict must not journal another operation");
+    }
+
+    async fn seed_nmi_vm(pool: &StorePool) {
+        seed_power_vm(pool).await;
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, authority_mode) \
+             VALUES ('node-power', 'x86_64', 1, 1024, 'legacy')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vm_desired_state \
+             (vm_id, desired_generation, desired_power_state, target_node_id) \
+             VALUES ('vm-power', 1, 'Running', 'node-power')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status, health_status, node_id, \
+              observed_power_state) \
+             VALUES ('vm-power', 1, 'Running', 'healthy', 'node-power', 'Running')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mutate_vm_nmi_mints_distinct_operations_and_commits_audit_ticket() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_nmi_vm(&pool).await;
+        let service = power_service(&pool);
+
+        let first_ticket = power_ticket("vm-power");
+        let first = service
+            .mutate_vm(
+                "vm-power".into(),
+                "nmi".into(),
+                false,
+                "user-1".into(),
+                Some(&first_ticket),
+            )
+            .await
+            .expect("first NMI must be accepted");
+        assert!(first.accepted);
+        assert!(
+            first.task_id.starts_with("InjectNmiVm-"),
+            "reported operation id: {}",
+            first.task_id
+        );
+        assert!(
+            first_ticket.was_committed(),
+            "fresh NMI acceptance must commit the audit ticket"
+        );
+        assert_eq!(outbox_rows(&pool).await, 1);
+
+        let second_ticket = power_ticket("vm-power");
+        let second = service
+            .mutate_vm(
+                "vm-power".into(),
+                "nmi".into(),
+                false,
+                "user-1".into(),
+                Some(&second_ticket),
+            )
+            .await
+            .expect("second NMI must be accepted");
+        assert!(second.accepted);
+        assert_ne!(
+            first.task_id, second.task_id,
+            "two distinct NMI invocations must journal two operations"
+        );
+        assert!(second_ticket.was_committed());
+        assert_eq!(outbox_rows(&pool).await, 2);
+
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT operation_id, operation_type, status, idempotency_key \
+             FROM operations WHERE operation_type = 'InjectNmiVm' ORDER BY rowid ASC",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, first.task_id);
+        assert_eq!(rows[1].0, second.task_id);
+        assert_eq!(rows[0].1, "InjectNmiVm");
+        assert_eq!(rows[1].1, "InjectNmiVm");
+        assert_eq!(rows[0].2, "Accepted");
+        assert_eq!(rows[1].2, "Accepted");
+        for row in &rows {
+            assert!(row.3.starts_with("request:nmi-"), "key: {}", row.3);
+        }
+        assert_ne!(rows[0].3, rows[1].3);
+
+        let desired: (i64, Option<String>) = sqlx::query_as(
+            "SELECT desired_generation, desired_power_state \
+             FROM vm_desired_state WHERE vm_id = 'vm-power'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(desired, (1, Some("Running".into())));
+        let observed: (String, Option<String>) = sqlx::query_as(
+            "SELECT runtime_status, observed_power_state \
+             FROM vm_observed_state WHERE vm_id = 'vm-power'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(observed, ("Running".into(), Some("Running".into())));
+    }
+
+    #[tokio::test]
+    async fn mutate_vm_nmi_caller_operation_id_replays_and_survives_guest_stop() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_nmi_vm(&pool).await;
+        let service = power_service(&pool);
+
+        let first = service
+            .mutate_vm_with_audit_and_operation_id(
+                "vm-power".into(),
+                "nmi".into(),
+                false,
+                Some("bff-nmi-caller".into()),
+                "user-1".into(),
+                None,
+            )
+            .await
+            .expect("caller-id NMI must accept");
+        let operation_id = first.task_id;
+        let key: String =
+            sqlx::query_scalar("SELECT idempotency_key FROM operations WHERE operation_id = ?")
+                .bind(&operation_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(key, "request:bff-nmi-caller");
+
+        // NMI may stop/crash the guest; the exact caller-id retry must replay.
+        sqlx::query(
+            "UPDATE vm_desired_state SET desired_power_state = 'Stopped' \
+             WHERE vm_id = 'vm-power'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE vm_observed_state SET runtime_status = 'Stopped', \
+             observed_power_state = 'Stopped' WHERE vm_id = 'vm-power'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let replay_ticket = power_ticket("vm-power");
+        let replay = service
+            .mutate_vm_with_audit_and_operation_id(
+                "vm-power".into(),
+                "nmi".into(),
+                false,
+                Some("bff-nmi-caller".into()),
+                "user-1".into(),
+                Some(&replay_ticket),
+            )
+            .await
+            .expect("exact caller-id replay must succeed after guest stop");
+        assert_eq!(replay.task_id, operation_id);
+        assert!(
+            !replay_ticket.was_committed(),
+            "a pure replay must leave its ticket for the direct path"
+        );
+        assert_eq!(outbox_rows(&pool).await, 0);
+        let ops: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations WHERE operation_type = 'InjectNmiVm'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(ops, 1, "replay must not journal another NMI");
+
+        // A fresh caller id after the guest stopped hits the strict power gate.
+        let error = service
+            .mutate_vm_with_audit_and_operation_id(
+                "vm-power".into(),
+                "nmi".into(),
+                false,
+                Some("bff-nmi-fresh".into()),
+                "user-1".into(),
+                None,
+            )
+            .await
+            .expect_err("a fresh NMI on a stopped VM must be refused");
+        match error {
+            BffError::ClusterApi {
+                status,
+                code,
+                message,
+            } => {
+                assert_eq!(status, 409);
+                assert_eq!(code, "INJECT_NMI_VM_NOT_RUNNING");
+                assert!(message.contains("vm-power"), "{message}");
+            }
+            other => panic!("expected typed NMI refusal, got {other:?}"),
+        }
+        let ops: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations WHERE operation_type = 'InjectNmiVm'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(ops, 1, "refusal must not journal another NMI");
+    }
+
+    #[tokio::test]
+    async fn mutate_vm_nmi_refusal_preserves_typed_codes_and_status() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_nmi_vm(&pool).await;
+        let service = power_service(&pool);
+
+        sqlx::query(
+            "UPDATE vm_desired_state SET desired_power_state = 'Stopped' \
+             WHERE vm_id = 'vm-power'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = service
+            .mutate_vm(
+                "vm-power".into(),
+                "nmi".into(),
+                false,
+                "user-1".into(),
+                None,
+            )
+            .await
+            .expect_err("stopped VM must refuse NMI");
+        match error {
+            BffError::ClusterApi {
+                status,
+                code,
+                message,
+            } => {
+                assert_eq!(status, 409);
+                assert_eq!(code, "INJECT_NMI_VM_NOT_RUNNING");
+                assert!(message.contains("vm-power"), "{message}");
+            }
+            other => panic!("expected ClusterApi 409, got {other:?}"),
+        }
+
+        sqlx::query(
+            "UPDATE vm_desired_state SET desired_power_state = 'Running' \
+             WHERE vm_id = 'vm-power'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE vm_observed_state SET observed_power_state = NULL WHERE vm_id = 'vm-power'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = service
+            .mutate_vm(
+                "vm-power".into(),
+                "nmi".into(),
+                false,
+                "user-1".into(),
+                None,
+            )
+            .await
+            .expect_err("unobserved VM must refuse NMI");
+        match error {
+            BffError::ClusterApi {
+                status,
+                code,
+                message,
+            } => {
+                assert_eq!(status, 409);
+                assert_eq!(code, "INJECT_NMI_VM_STATE_UNOBSERVED");
+                assert!(message.contains("vm-power"), "{message}");
+            }
+            other => panic!("expected ClusterApi 409, got {other:?}"),
+        }
+
+        let error = service
+            .mutate_vm(
+                "vm-missing".into(),
+                "nmi".into(),
+                false,
+                "user-1".into(),
+                None,
+            )
+            .await
+            .expect_err("missing VM must be refused with 404");
+        assert!(
+            matches!(&error, BffError::NotFound(message) if message.contains("vm-missing")),
+            "expected NotFound for missing VM, got {error:?}"
+        );
+        let ops: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations WHERE operation_type = 'InjectNmiVm'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(ops, 0, "refusals must not journal an NMI operation");
+        assert_eq!(outbox_rows(&pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn mutate_vm_nmi_validates_operation_id_and_rejects_non_nmi_supply() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_nmi_vm(&pool).await;
+        let service = power_service(&pool);
+
+        for (label, raw) in [
+            ("colon", "bad:id".to_string()),
+            ("empty", String::new()),
+            ("too-long", "x".repeat(129)),
+        ] {
+            let error = service
+                .mutate_vm_with_audit_and_operation_id(
+                    "vm-power".into(),
+                    "nmi".into(),
+                    false,
+                    Some(raw),
+                    "user-1".into(),
+                    None,
+                )
+                .await
+                .expect_err("malformed operation_id must be rejected");
+            match error {
+                BffError::BadRequest(message) => {
+                    assert!(
+                        message.contains("invalid operation_id"),
+                        "{label}: {message}"
+                    );
+                }
+                other => panic!("{label}: expected BadRequest, got {other:?}"),
+            }
+        }
+
+        let error = service
+            .mutate_vm_with_audit_and_operation_id(
+                "vm-power".into(),
+                "stop".into(),
+                false,
+                Some("op-not-nmi".into()),
+                "user-1".into(),
+                None,
+            )
+            .await
+            .expect_err("operation_id on a non-nmi action must be rejected");
+        assert!(
+            matches!(&error, BffError::BadRequest(message)
+                if message.contains("only supported for the nmi action")),
+            "expected BadRequest, got {error:?}"
+        );
+
+        let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(ops, 0, "rejected requests must not journal operations");
+        assert_eq!(outbox_rows(&pool).await, 0);
+        let power: Option<String> = sqlx::query_scalar(
+            "SELECT desired_power_state FROM vm_desired_state WHERE vm_id = 'vm-power'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(power.as_deref(), Some("Running"));
+    }
+
+    #[tokio::test]
+    async fn mutate_vm_nmi_audit_coupling_commits_and_replay_leaves_ticket_uncommitted() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_nmi_vm(&pool).await;
+        let service = power_service(&pool);
+
+        let ticket = power_ticket("vm-power");
+        let first = service
+            .mutate_vm_with_audit_and_operation_id(
+                "vm-power".into(),
+                "nmi".into(),
+                false,
+                Some("bff-nmi-audit".into()),
+                "user-1".into(),
+                Some(&ticket),
+            )
+            .await
+            .expect("audited NMI must accept");
+        assert!(ticket.was_committed());
+        assert_eq!(outbox_rows(&pool).await, 1);
+
+        let replay_ticket = power_ticket("vm-power");
+        let replay = service
+            .mutate_vm_with_audit_and_operation_id(
+                "vm-power".into(),
+                "nmi".into(),
+                false,
+                Some("bff-nmi-audit".into()),
+                "user-1".into(),
+                Some(&replay_ticket),
+            )
+            .await
+            .expect("replay must succeed");
+        assert_eq!(replay.task_id, first.task_id);
+        assert!(
+            !replay_ticket.was_committed(),
+            "a pure replay must leave its ticket uncommitted"
+        );
+        assert_eq!(outbox_rows(&pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn mutate_vm_nmi_rolls_back_acceptance_when_outbox_enqueue_fails() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_nmi_vm(&pool).await;
+        let service = power_service(&pool);
+        let ticket = power_ticket("vm-power");
+        sqlx::query("DROP TABLE audit_outbox")
+            .execute(&pool)
+            .await
+            .expect("drop outbox table");
+
+        let error = service
+            .mutate_vm_with_audit_and_operation_id(
+                "vm-power".into(),
+                "nmi".into(),
+                false,
+                Some("bff-nmi-rollback".into()),
+                "user-1".into(),
+                Some(&ticket),
+            )
+            .await
+            .expect_err("a failed evidence enqueue must fail the mutation");
+        assert!(matches!(error, BffError::Internal(_)), "got {error:?}");
+        assert!(
+            !ticket.was_committed(),
+            "a rolled-back enqueue must not mark the ticket committed"
+        );
+
+        let (status, operation_type): (String, String) = sqlx::query_as(
+            "SELECT status, operation_type FROM operations WHERE idempotency_key = ?",
+        )
+        .bind("request:bff-nmi-rollback")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(operation_type, "InjectNmiVm");
+        assert_eq!(
+            status, "Pending",
+            "operation acceptance must roll back with the failed enqueue"
+        );
+        let desired: (i64, Option<String>) = sqlx::query_as(
+            "SELECT desired_generation, desired_power_state \
+             FROM vm_desired_state WHERE vm_id = 'vm-power'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(desired, (1, Some("Running".into())));
     }
 }

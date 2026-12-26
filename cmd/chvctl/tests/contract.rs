@@ -290,6 +290,37 @@ fn network_response(
 
 #[async_trait]
 impl MutationService for RecordingMutations {
+    async fn mutate_vm_with_audit_and_operation_id(
+        &self,
+        vm_id: String,
+        action: String,
+        force: bool,
+        operation_id: Option<String>,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        match operation_id {
+            Some(operation_id) if action == "nmi" => {
+                self.record(format!(
+                    "mutate_vm_nmi:{vm_id}:{action}:{force}:{operation_id}"
+                ));
+                Ok(chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse {
+                    accepted: true,
+                    task_id: operation_id,
+                    vm_id,
+                    summary: "recorded".to_string(),
+                })
+            }
+            Some(_) => Err(BffError::BadRequest(
+                "operation_id is only supported for the nmi action".into(),
+            )),
+            None => {
+                self.mutate_vm(vm_id, action, force, requested_by, audit)
+                    .await
+            }
+        }
+    }
+
     async fn mutate_vm(
         &self,
         vm_id: String,
@@ -1880,6 +1911,10 @@ fn destructive_confirmation_targets_row() {
             Some(("delete VM", "vm-1")),
         ),
         (
+            vec!["chvctl", "vm", "nmi", "vm-1"],
+            Some(("inject NMI into", "vm-1")),
+        ),
+        (
             vec!["chvctl", "vm", "disk", "detach", "vm-1", "vol-1"],
             Some(("detach disk", "vol-1")),
         ),
@@ -2095,6 +2130,32 @@ async fn destructive_confirmation_vm_delete_matrix_row() {
         )
         .await;
         mode.assert_result("vm delete", result, &h);
+    }
+}
+
+#[tokio::test]
+async fn destructive_confirmation_vm_nmi_matrix_row() {
+    for mode in ConfirmMode::ALL {
+        let h = Harness::start().await;
+        h.seed_node().await;
+        h.seed_vm("vm-1").await;
+        let token = h.seed_jwt_as("admin").await;
+        let result = vm::execute_with_confirmation(
+            &h.client(Some(token)),
+            vm::VmCommands::Nmi {
+                vm_id: "vm-1".to_string(),
+            },
+            &OutputFormat::Json,
+            &mode.confirmation("vm-1"),
+        )
+        .await;
+        mode.assert_result("vm nmi", result, &h);
+        if !mode.succeeded() {
+            assert!(
+                h.mutations.calls().is_empty(),
+                "{mode:?}: refused NMI must not mutate"
+            );
+        }
     }
 }
 
@@ -3145,6 +3206,7 @@ async fn cli_destructive_non_tty_refuses_before_startup_row() {
 
     let commands: Vec<Vec<&str>> = vec![
         vec!["vm", "delete", "vm-1"],
+        vec!["vm", "nmi", "vm-1"],
         vec!["vm", "disk", "detach", "vm-1", "vol-1"],
         vec!["vm", "snapshot", "delete", "snap-1"],
         vec!["vm", "snapshot", "restore", "snap-1"],
@@ -3678,6 +3740,125 @@ async fn vm_reboot_row() {
     .await
     .expect("chvctl vm reboot against POST /v1/vms/mutate");
     h.mutations.assert_recorded("mutate_vm:vm-1:restart:false");
+}
+
+/// #1249: `chvctl vm nmi` requires confirmation, sends the exact NMI body
+/// with a fresh safe operation id per invocation, and forwards it as admin.
+#[tokio::test]
+async fn vm_nmi_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    let token = h.seed_jwt_as("admin").await;
+    let client = h.client(Some(token));
+
+    for _ in 0..2 {
+        vm::execute_with_confirmation(
+            &client,
+            vm::VmCommands::Nmi {
+                vm_id: "vm-1".to_string(),
+            },
+            &OutputFormat::Json,
+            &Confirmation::scripted(false, "vm-1\n"),
+        )
+        .await
+        .expect("confirmed chvctl vm nmi against POST /v1/vms/mutate");
+    }
+
+    let bodies = h.request_bodies("POST", "/v1/vms/mutate");
+    assert_eq!(
+        bodies.len(),
+        2,
+        "two confirmed invocations send two requests"
+    );
+    let mut operation_ids = Vec::new();
+    for body in &bodies {
+        assert_eq!(body["vm_id"], "vm-1");
+        assert_eq!(body["action"], "nmi");
+        assert_eq!(body["force"], false);
+        let operation_id = body["operation_id"]
+            .as_str()
+            .expect("operation_id is a string");
+        assert!(operation_id.starts_with("nmi-"), "{body}");
+        chv_common::validate_safe_id(operation_id).expect("operation_id is safe");
+        operation_ids.push(operation_id.to_string());
+    }
+    assert_ne!(
+        operation_ids[0], operation_ids[1],
+        "each invocation must use a fresh operation id"
+    );
+    let calls = h.mutations.calls();
+    assert_eq!(calls.len(), 2, "exactly two mutation calls: {calls:?}");
+    assert!(
+        calls[0].starts_with("mutate_vm_nmi:vm-1:nmi:false:nmi-"),
+        "{calls:?}"
+    );
+    assert!(calls[0].ends_with(&operation_ids[0]), "{calls:?}");
+    assert!(calls[1].ends_with(&operation_ids[1]), "{calls:?}");
+}
+
+/// #1249: an unconfirmed NMI (non-TTY or mismatched scripted answer) is
+/// refused locally with zero HTTP requests or mutation calls.
+#[tokio::test]
+async fn vm_nmi_requires_confirmation_before_any_request() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    let token = h.seed_jwt_as("admin").await;
+    let client = h.client(Some(token));
+
+    let refused = vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Nmi {
+            vm_id: "vm-1".to_string(),
+        },
+        &OutputFormat::Json,
+        &Confirmation::non_interactive(),
+    )
+    .await
+    .expect_err("non-TTY NMI without --yes must refuse");
+    assert!(refused.to_string().contains("--yes"), "{refused}");
+
+    let mismatched = vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Nmi {
+            vm_id: "vm-1".to_string(),
+        },
+        &OutputFormat::Json,
+        &Confirmation::scripted(false, "vm-2\n"),
+    )
+    .await
+    .expect_err("mismatched typed name must refuse");
+    assert!(
+        mismatched.to_string().contains("did not match"),
+        "{mismatched}"
+    );
+    assert_eq!(h.request_count(), 0, "refusals must send zero requests");
+    assert!(h.mutations.calls().is_empty(), "refusals must not mutate");
+}
+
+/// #1249: NMI is admin-only at the BFF; an operator token is refused with
+/// 403 before the mutation service or any guest operation is reached.
+#[tokio::test]
+async fn vm_nmi_operator_is_forbidden_by_bff() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    let token = h.seed_jwt_as("operator").await;
+    let result = vm::execute_with_confirmation(
+        &h.client(Some(token)),
+        vm::VmCommands::Nmi {
+            vm_id: "vm-1".to_string(),
+        },
+        &OutputFormat::Json,
+        &Confirmation::scripted(false, "vm-1\n"),
+    )
+    .await;
+    assert_api_error(result, 403);
+    assert!(
+        h.mutations.calls().is_empty(),
+        "operator NMI must not reach the mutation service"
+    );
 }
 
 /// `chvctl vm delete` — GREEN. The delete is a BFF-internal journaled

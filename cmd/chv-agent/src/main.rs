@@ -200,6 +200,21 @@ fn observed_power_state_from_ch_state(
     }
 }
 
+/// Map Core's persisted observed power state to the additive wire vocabulary.
+/// `Unknown` is an unavailable observation and emits an empty wire value so
+/// telemetry clears any prior control-plane observation (fail closed).
+fn observed_power_state_wire(state: cellhv_core_types::ObservedPowerState) -> &'static str {
+    use cellhv_core_types::ObservedPowerState;
+    match state {
+        ObservedPowerState::Running => "Running",
+        ObservedPowerState::Paused => "Paused",
+        ObservedPowerState::Stopped => "Stopped",
+        ObservedPowerState::Created => "Created",
+        ObservedPowerState::Failed => "Failed",
+        ObservedPowerState::Unknown => "",
+    }
+}
+
 /// Whether a latest-create journal status is an authority state that must win
 /// over (and suppress) any explicit observed-power report.
 fn latest_create_status_is_authority(status: cellhv_core_types::OperationStatus) -> bool {
@@ -3155,8 +3170,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
-    chv_agent_core::spawn_volume_lease_renewal(volume_leases.clone(), Arc::new(vm_runtime.clone()));
-
+    // #1249: one shared per-VM lifecycle lock registry for the legacy
+    // AgentServer handlers, the legacy reconciler, the lease-loss pauser, and
+    // any other legacy transition path in this composition.
+    let vm_lifecycle_locks = chv_agent_core::lifecycle_locks::VmLifecycleLocks::new();
+    chv_agent_core::spawn_volume_lease_renewal(
+        volume_leases.clone(),
+        Arc::new(chv_agent_core::LegacyLeaseVmPauser::new(
+            vm_runtime.clone(),
+            cache.clone(),
+            Some(config.cache_path.clone()),
+            vm_lifecycle_locks.clone(),
+        )),
+    );
     let mut agent_server = AgentServer::new(
         cache.clone(),
         vm_runtime.clone(),
@@ -3167,6 +3193,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .with_stord_backend(stord_backend.clone())
     .with_volume_leases(volume_leases.clone())
+    .with_vm_lifecycle_locks(vm_lifecycle_locks.clone())
     .with_migration_advertise_addr(parsed_migration_advertise_addr(&config))
     .with_authority_mode(config.authority_mode.clone())
     // #662: fail-closed application-layer authentication for the
@@ -3395,7 +3422,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await
         .with_stord_backend(stord_backend.clone())
-        .with_volume_leases(volume_leases.clone()),
+        .with_volume_leases(volume_leases.clone())
+        .with_vm_lifecycle_locks(vm_lifecycle_locks.clone()),
         // Legacy: the full legacy provider-mutation surface (explicit opt-in).
         AgentAuthorityMode::Legacy => {
             warn!(
@@ -3414,6 +3442,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await
             .with_stord_backend(stord_backend.clone())
             .with_volume_leases(volume_leases.clone())
+            .with_vm_lifecycle_locks(vm_lifecycle_locks.clone())
         }
         // CoreNative returns in run_core_native() well before this point; a
         // future variant here becomes a compile error instead of silently
@@ -4026,19 +4055,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         for vm in reported {
-            // Core-managed real observation: probe the hypervisor for every
-            // reported VM whose create authority is not Failed/Pending. An
-            // absent/failed probe reports no explicit observation (never a
-            // guess from the desired projection). A successful probe also
-            // refreshes Core's persisted observed state when it changed, so
-            // migration acceptance and post-restart adoption see real state.
-            let observed_power_state = if core_owner.is_some()
-                && !core_authority_vms.contains(&vm.vm_id)
-            {
+            // Real observation: probe the hypervisor for every reported VM
+            // whose Core create authority is not Failed/Pending. This applies
+            // to legacy VMs too, so their telemetry carries the adapter's
+            // explicit observed power state instead of relying on the desired
+            // projection. An absent/failed probe reports no explicit
+            // observation so the control plane clears any prior observation
+            // (fail closed); never guess from desired state. Core-authority
+            // VMs (failed/in-flight create) skip the probe and report Core's
+            // persisted observation—or empty when Unknown/missing—so the
+            // control plane never keeps a stale Running. On Core-managed
+            // nodes a probe also refreshes Core's persisted observed state
+            // when it changed (including clearing it to Unknown on failure),
+            // so migration acceptance and post-restart adoption see real
+            // state.
+            let observed_power_state = if !core_authority_vms.contains(&vm.vm_id) {
                 match process_adapter.observed_vm_state(&vm.vm_id).await {
                     Some(ch_state) => {
                         let (wire, observed) = observed_power_state_from_ch_state(&ch_state);
-                        if core_observed_states.get(&vm.vm_id).copied() != Some(observed) {
+                        if core_owner.is_some()
+                            && core_observed_states.get(&vm.vm_id).copied() != Some(observed)
+                        {
                             if let Some(owner) = &core_owner {
                                 match cellhv_core_types::VmId::new(&vm.vm_id) {
                                     Ok(vm_id) => {
@@ -4068,10 +4105,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         wire.to_string()
                     }
-                    None => String::new(),
+                    None => {
+                        if let (Some(owner), Some(current)) =
+                            (&core_owner, core_observed_states.get(&vm.vm_id).copied())
+                        {
+                            if current != cellhv_core_types::ObservedPowerState::Unknown {
+                                match cellhv_core_types::VmId::new(&vm.vm_id) {
+                                    Ok(vm_id) => {
+                                        if let Err(error) = owner
+                                            .authority()
+                                            .persist_observed_vm_state(
+                                                vm_id,
+                                                cellhv_core_types::ObservedPowerState::Unknown,
+                                            )
+                                            .await
+                                        {
+                                            warn!(
+                                                vm_id = %vm.vm_id,
+                                                %error,
+                                                "failed to clear Core observed VM power state after failed adapter probe; continuing"
+                                            );
+                                        } else {
+                                            core_observed_states.insert(
+                                                vm.vm_id.clone(),
+                                                cellhv_core_types::ObservedPowerState::Unknown,
+                                            );
+                                        }
+                                    }
+                                    Err(error) => {
+                                        warn!(
+                                            vm_id = %vm.vm_id,
+                                            %error,
+                                            "cannot clear Core observed VM power state for invalid vm id; continuing"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        String::new()
+                    }
                 }
             } else {
-                String::new()
+                core_observed_states
+                    .get(&vm.vm_id)
+                    .copied()
+                    .map(observed_power_state_wire)
+                    .unwrap_or_default()
+                    .to_string()
             };
             let mut counters = control_plane_node_api::control_plane_node_api::VmStateReport {
                 node_id: node_id.clone(),
@@ -4377,6 +4457,36 @@ mod tests {
         assert_eq!(
             observed_power_state_from_ch_state("BreakPoint"),
             ("Created", ObservedPowerState::Created)
+        );
+    }
+
+    #[test]
+    fn observed_power_state_wire_maps_core_states_and_clears_unknown() {
+        use cellhv_core_types::ObservedPowerState;
+        assert_eq!(
+            observed_power_state_wire(ObservedPowerState::Running),
+            "Running"
+        );
+        assert_eq!(
+            observed_power_state_wire(ObservedPowerState::Paused),
+            "Paused"
+        );
+        assert_eq!(
+            observed_power_state_wire(ObservedPowerState::Stopped),
+            "Stopped"
+        );
+        assert_eq!(
+            observed_power_state_wire(ObservedPowerState::Created),
+            "Created"
+        );
+        assert_eq!(
+            observed_power_state_wire(ObservedPowerState::Failed),
+            "Failed"
+        );
+        assert_eq!(
+            observed_power_state_wire(ObservedPowerState::Unknown),
+            "",
+            "unknown Core observation must clear control-plane state (fail closed)"
         );
     }
 

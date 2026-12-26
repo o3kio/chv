@@ -72,6 +72,13 @@ const RESIZE_STORAGE_GROWN_DEVICE_PENDING_CODE: &str = "RESIZE_STORAGE_GROWN_DEV
 const CORE_OPERATION_PARTIAL_RESIZE_MESSAGE: &str =
     "online resize storage is grown and the device resize is pending; retrying the same operation id";
 
+/// Operator-visible code written when a Core-managed `InjectNmiVm` row's
+/// Core journal reports `NotFound` with zero recorded dispatch attempts. The
+/// absence of a journal row plus `dispatch_attempts == 0` proves the NMI send
+/// never started, so the row is reconstructed as a bounded pre-send retry
+/// rather than being left on the generic non-terminal observation poll.
+const INJECT_NMI_JOURNAL_NOT_FOUND_CODE: &str = "INJECT_NMI_VM_JOURNAL_NOT_FOUND";
+
 /// Error code written when a lifecycle operation is abandoned because a
 /// newer mutation for the same VM was accepted while this one was still
 /// undelivered. Distinct from `DISPATCH_FAILED` (retries exhausted): the
@@ -230,6 +237,9 @@ fn is_execution_acked_operation(row: &AcceptedOperationRow) -> bool {
     if is_copy_authority_operation(&row.operation_type) {
         return is_core_managed_copy_row(row);
     }
+    if row.operation_type == "InjectNmiVm" {
+        return is_core_managed_inject_nmi_row(row);
+    }
     if row.operation_type == "DeleteVolumeSnapshot" && row.expected_generation.is_none() {
         return false;
     }
@@ -297,6 +307,24 @@ fn has_unrecognized_copy_authority_marker(row: &AcceptedOperationRow) -> bool {
         && !is_core_managed_copy_row(row)
 }
 
+/// #1249: a Core-managed `InjectNmiVm` row carries the durable
+/// `inject-nmi-authority=core-managed;` prefix on its idempotency key.
+/// Legacy/unmarked rows keep their historical raw `request:<id>` key and
+/// must never enter the Core ack/observation/replay contract.
+fn is_core_managed_inject_nmi_row(row: &AcceptedOperationRow) -> bool {
+    row.operation_type == "InjectNmiVm"
+        && chv_controlplane_store::inject_nmi_authority_from_key(&row.idempotency_key)
+            == Some(AUTHORITY_MODE_CORE_MANAGED)
+}
+
+fn has_unrecognized_inject_nmi_marker(row: &AcceptedOperationRow) -> bool {
+    row.operation_type == "InjectNmiVm"
+        && row
+            .idempotency_key
+            .starts_with(chv_controlplane_store::INJECT_NMI_AUTHORITY_PREFIX)
+        && !is_core_managed_inject_nmi_row(row)
+}
+
 /// Operation rows whose ambiguous dispatch errors must be reconciled against
 /// the agent's durable Core execution journal instead of consuming the
 /// lifecycle family's bounded retry budget. `StopVm`, `PauseVm`, and `ResumeVm`
@@ -305,6 +333,9 @@ fn has_unrecognized_copy_authority_marker(row: &AcceptedOperationRow) -> bool {
 fn is_core_execution_observed_operation(row: &AcceptedOperationRow) -> bool {
     if is_copy_authority_operation(&row.operation_type) {
         return is_core_managed_copy_row(row);
+    }
+    if row.operation_type == "InjectNmiVm" {
+        return is_core_managed_inject_nmi_row(row);
     }
     if row.operation_type == "DeleteVolumeSnapshot" && row.expected_generation.is_none() {
         return false;
@@ -383,9 +414,19 @@ enum CoreOperationObservation {
     /// failure/success: keep the CP row non-terminal, retain its marker and
     /// capacity, and re-dispatch the same operation id for device-only retry.
     PartialResizePending { error_message: String },
-    /// Non-terminal, not found, identity mismatch, unsupported observation,
-    /// old agent, timeout, transport failure, or an unbuildable identity.
-    /// The existing fail-closed poll continues unchanged.
+    /// The node's Core journal positively reports no row for this operation.
+    /// Generic execution polling keeps its historical fail-closed
+    /// `NonTerminal` behavior; Core-managed NMI classifies this using its
+    /// durable `dispatch_attempts` history instead of wedging.
+    NotFound,
+    /// The operation has no resolvable dispatch node (missing identity or a
+    /// node row absent from the inventory). Generic execution polling keeps
+    /// its fail-closed `NonTerminal` behavior; Core-managed NMI surfaces
+    /// `InspectRequired` without re-dispatching.
+    UnresolvedNode { reason: String },
+    /// Non-terminal, identity mismatch, unsupported observation, old agent,
+    /// timeout, transport failure, or an unbuildable identity. The existing
+    /// fail-closed poll continues unchanged.
     NonTerminal,
 }
 
@@ -421,6 +462,7 @@ fn core_operation_status_identity(
         "RestoreVolume" => CoreOperationKind::RestoreVolume,
         "RestoreSnapshot" => CoreOperationKind::RestoreSnapshot,
         "SnapshotVm" => CoreOperationKind::SnapshotVm,
+        "InjectNmiVm" if is_core_managed_inject_nmi_row(row) => CoreOperationKind::InjectNmiVm,
         "ResizeVm" | "UpdateVmMetadata" => CoreOperationKind::UpdateVm,
         _ => return None,
     };
@@ -1011,6 +1053,119 @@ enum DispatchAckError<'a> {
         error: ChvError,
         message: &'static str,
     },
+    /// A lifecycle/store write failed while applying an NMI acknowledgement or
+    /// terminal refusal. The original outcome is retained for a safe retry on
+    /// the next tick; it must never be reclassified as a new NMI dispatch
+    /// failure or cause another NMI RPC.
+    NmiPersistence {
+        error: ChvError,
+        recovery: Box<InjectNmiRecoveryAction>,
+    },
+}
+
+/// What to retry after an NMI acknowledgement could not be persisted, or how
+/// to continue observing a Core-managed NMI's durable journal.
+#[derive(Clone)]
+enum InjectNmiRecoveryAction {
+    /// Re-apply the exact terminal outcome (success or typed refusal) that was
+    /// already observed, preserving its error code and never re-dispatching.
+    Terminal(OperationStatusUpdateInput),
+    /// Re-observe the Core journal at the scheduled cadence. This uses
+    /// `GetOperationStatus`, never another `InjectNmiVm` RPC, and never turns
+    /// the row into a claimable `RetryPending`/`Accepted` row.
+    Observe {
+        message: String,
+        next_attempt_unix_ms: i64,
+    },
+    /// Re-apply a bounded-retry scheduling write for a provably pre-send
+    /// failure whose store write failed. No NMI RPC was sent, so scheduling
+    /// the ordinary bounded retry is safe and must survive the store error.
+    RetryPreSend {
+        retry_count: i32,
+        next_retry_at: String,
+        error_code: String,
+        error_message: String,
+        updated_unix_ms: i64,
+    },
+}
+
+impl std::fmt::Debug for InjectNmiRecoveryAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Terminal(update) => f
+                .debug_struct("Terminal")
+                .field("operation_id", &update.operation_id)
+                .field("status", &update.status)
+                .field("error_code", &update.error_code)
+                .finish(),
+            Self::Observe {
+                message,
+                next_attempt_unix_ms,
+            } => f
+                .debug_struct("Observe")
+                .field("message", message)
+                .field("next_attempt_unix_ms", next_attempt_unix_ms)
+                .finish(),
+            Self::RetryPreSend {
+                retry_count,
+                next_retry_at,
+                error_code,
+                error_message,
+                updated_unix_ms,
+            } => f
+                .debug_struct("RetryPreSend")
+                .field("retry_count", retry_count)
+                .field("next_retry_at", next_retry_at)
+                .field("error_code", error_code)
+                .field("error_message", error_message)
+                .field("updated_unix_ms", updated_unix_ms)
+                .finish(),
+        }
+    }
+}
+
+/// Result of one direct Core-journal observation for a Core-managed NMI row.
+enum CoreInjectNmiObservation {
+    /// The row reached a terminal outcome (or is no longer Running), so the
+    /// observation entry must be dropped. `terminalised` is true only when
+    /// this observation applied the terminal transition.
+    Terminal { terminalised: bool },
+    /// The journal is still non-terminal; continue observing at this cadence.
+    ObserveAgain {
+        message: String,
+        next_observe_at_unix_ms: i64,
+    },
+    /// The journal positively reports no row and `dispatch_attempts == 0`,
+    /// proving the NMI was never sent. Apply the bounded pre-send retry (or
+    /// truthful exhaustion terminal) exactly once; the observation entry is
+    /// dropped on success or retained as this recovery action on store error.
+    ApplyRecovery(InjectNmiRecoveryAction),
+}
+
+/// An NMI acknowledgement persistence failure that must be retried on a later
+/// tick without re-sending the NMI. Process loss falls back to the reaper:
+/// legacy rows terminalise as `INJECT_NMI_VM_OUTCOME_UNKNOWN`, Core-managed
+/// rows observe their durable Core journal.
+struct PendingInjectNmiRecovery {
+    row: AcceptedOperationRow,
+    action: InjectNmiRecoveryAction,
+}
+
+/// Wrap a store error for an NMI row in a recovery-bearing variant; non-NMI
+/// callers keep the historical [`DispatchAckError::Store`] behavior.
+fn inject_nmi_or_store<'a>(
+    row: &AcceptedOperationRow,
+    error: ChvError,
+    recovery: InjectNmiRecoveryAction,
+) -> DispatchAckError<'a> {
+    if row.operation_type == "InjectNmiVm" {
+        DispatchAckError::NmiPersistence {
+            error,
+            recovery: Box::new(recovery),
+        }
+    } else {
+        DispatchAckError::Store(error)
+    }
 }
 
 /// An inline legacy-copy observation that could not be persisted yet. The
@@ -1433,6 +1588,37 @@ enum RestoreSnapshotDispatchAuthority {
     CoreManaged,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InjectNmiDispatchAuthority {
+    Legacy,
+    CoreManaged,
+}
+
+/// #1249: map a legacy NMI dispatch error to the truthful terminal code.
+/// Typed preconditions keep their contract code; deterministic argument /
+/// conflict classes keep their class code; every other failure is ambiguous
+/// (transport/timeout/lost ack) and must never suggest a safe automatic retry.
+fn legacy_inject_nmi_dispatch_error_code(error: &ChvError) -> String {
+    match error {
+        ChvError::Precondition { code, .. } => code.clone(),
+        ChvError::InvalidArgument { .. } => "INVALID_ARGUMENT".to_string(),
+        ChvError::Conflict { .. } => "CONFLICT".to_string(),
+        _ => chv_errors::ErrorCode::INJECT_NMI_VM_OUTCOME_UNKNOWN.to_string(),
+    }
+}
+
+/// #1249: deterministic pre-send/journal refusals for a Core-managed
+/// `InjectNmiVm` keep their typed code and terminalise without ever
+/// scheduling a claimable re-dispatch.
+fn core_inject_nmi_refusal_code(error: &ChvError) -> Option<String> {
+    match error {
+        ChvError::Precondition { code, .. } => Some(code.clone()),
+        ChvError::InvalidArgument { .. } => Some("INVALID_ARGUMENT".to_string()),
+        ChvError::Conflict { .. } => Some("CONFLICT".to_string()),
+        _ => None,
+    }
+}
+
 /// Background task that polls for accepted operations and dispatches them to node agents.
 pub struct Orchestrator {
     pool: StorePool,
@@ -1468,6 +1654,11 @@ pub struct Orchestrator {
     /// Row 10: inline legacy-copy observations whose first durable write
     /// failed. Retried at tick start, never charged against the retry budget.
     pending_inline_legacy_copy_observations: Mutex<Vec<PendingInlineLegacyCopyObservation>>,
+    /// #1249 review: NMI acknowledgement outcomes whose first durable write
+    /// failed. Retried at tick start without re-sending the NMI; process loss
+    /// is handled safely by the NMI reaper (unknown for legacy, Core journal
+    /// observation for Core-managed).
+    pending_inject_nmi_recoveries: Mutex<Vec<PendingInjectNmiRecovery>>,
     /// Row 10 test seam: records the exact deadline passed to each direct
     /// Core-managed copy send so tests can pin capacity scaling without
     /// wall-clock sleeps.
@@ -1479,17 +1670,19 @@ pub struct Orchestrator {
     node_rehome_service: Option<NodeRehomeService>,
 }
 
-/// #1081: claim SQL for `Accepted` operations. Kept as a named constant so
-/// the store/orchestrator tests exercise the exact production query, not a
-/// hand-maintained mirror. `AttachVolume`, `DetachVolume`,
-/// `DeleteVolumeSnapshot`, `RestoreVolume`, and `RestoreSnapshot` honor the
-/// durable `dispatch_node_id`; every other operation keeps resource-derived
-/// resolution. `RestoreSnapshot` additionally falls back from a NULL
-/// `dispatch_node_id` through `vm_desired_state.target_node_id` to
-/// `live_vms.node_id`, matching the lifecycle authority resolver's
-/// `COALESCE(vm_desired_state.target_node_id, live_vms.node_id)`. The
-/// removed-node guard uses the same effective target.
-const CLAIM_ACCEPTED_OPERATIONS_SQL: &str = r#"
+/// #1081/#1249: claim SQL for `Accepted` operations. Kept as a named
+/// constant so the store/orchestrator tests exercise the exact production
+/// query, not a hand-maintained mirror. `AttachVolume`, `DetachVolume`,
+/// `DeleteVolumeSnapshot`, `RestoreVolume`, `RestoreSnapshot`,
+/// `InjectNmiVm`, `AttachNetwork`, `DetachNetwork`, and
+/// `ReplaceNetworkAttachment` honor the durable `dispatch_node_id`; every
+/// other operation keeps resource-derived resolution. Rows with a NULL
+/// `dispatch_node_id` fall back through the shared effective-node expression
+/// (including `RestoreSnapshot`'s live-VM placement). The removed-node guard
+/// and the store's node-removal predicates use the same
+/// [`chv_controlplane_store::effective_operation_node_sql`] expression.
+const CLAIM_ACCEPTED_OPERATIONS_SQL: &str = concat!(
+    r#"
     UPDATE operations SET status = 'Running', updated_by = 'orchestrator'
     WHERE operation_id IN (
         SELECT o.operation_id
@@ -1497,16 +1690,9 @@ const CLAIM_ACCEPTED_OPERATIONS_SQL: &str = r#"
         WHERE o.status = 'Accepted'
           AND NOT EXISTS (
               SELECT 1 FROM nodes n
-              WHERE n.node_id = COALESCE(
-                  CASE WHEN o.operation_type IN (
-                            'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume', 'RestoreSnapshot', 'AttachNetwork', 'DetachNetwork', 'ReplaceNetworkAttachment'
-                       ) THEN o.dispatch_node_id END,
-                  (SELECT target_node_id FROM vm_desired_state WHERE vm_id = o.resource_id),
-                  CASE WHEN o.operation_type = 'RestoreSnapshot'
-                       THEN (SELECT node_id FROM live_vms WHERE vm_id = o.resource_id) END,
-                  (SELECT node_id FROM volumes WHERE volume_id = o.resource_id),
-                  (SELECT node_id FROM networks WHERE network_id = o.resource_id)
-              )
+              WHERE n.node_id = "#,
+    chv_controlplane_store::effective_operation_node_sql!("o"),
+    r#"
                 AND n.removed_at IS NOT NULL
           )
         ORDER BY o.requested_at ASC
@@ -1521,16 +1707,9 @@ const CLAIM_ACCEPTED_OPERATIONS_SQL: &str = r#"
         desired_generation,
         expected_generation,
         correlation_id,
-        COALESCE(
-            CASE WHEN operations.operation_type IN (
-                      'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume', 'RestoreSnapshot', 'AttachNetwork', 'DetachNetwork', 'ReplaceNetworkAttachment'
-                 ) THEN operations.dispatch_node_id END,
-            (SELECT target_node_id FROM vm_desired_state WHERE vm_id = operations.resource_id),
-            CASE WHEN operations.operation_type = 'RestoreSnapshot'
-                 THEN (SELECT node_id FROM live_vms WHERE vm_id = operations.resource_id) END,
-            (SELECT node_id FROM volumes WHERE volume_id = operations.resource_id),
-            (SELECT node_id FROM networks WHERE network_id = operations.resource_id)
-        ) AS node_id,
+        "#,
+    chv_controlplane_store::effective_operation_node_sql!("operations"),
+    r#" AS node_id,
         (SELECT storage_class FROM volumes WHERE volume_id = operations.resource_id) AS volume_storage_class,
         (SELECT capacity_bytes FROM volumes WHERE volume_id = operations.resource_id) AS volume_capacity_bytes,
         (SELECT image_type FROM volumes WHERE volume_id = operations.resource_id) AS volume_image_type,
@@ -1542,11 +1721,14 @@ const CLAIM_ACCEPTED_OPERATIONS_SQL: &str = r#"
         (SELECT desired_generation FROM volume_desired_state WHERE volume_id = operations.resource_id) AS volume_desired_generation,
         (SELECT resize_to_bytes FROM volume_desired_state WHERE volume_id = operations.resource_id) AS volume_resize_to_bytes,
         (SELECT resize_operation_id FROM volume_desired_state WHERE volume_id = operations.resource_id) AS volume_resize_operation_id
-"#;
+"#
+);
 
-/// #1081: retry-claim counterpart of [`CLAIM_ACCEPTED_OPERATIONS_SQL`], with
-/// the same effective dispatch-node semantics for attach/detach.
-const CLAIM_RETRY_OPERATIONS_SQL: &str = r#"
+/// #1081/#1249: retry-claim counterpart of [`CLAIM_ACCEPTED_OPERATIONS_SQL`],
+/// with the same shared effective dispatch-node semantics for every pinned
+/// operation type.
+const CLAIM_RETRY_OPERATIONS_SQL: &str = concat!(
+    r#"
     UPDATE operations SET status = 'Running', updated_by = 'orchestrator'
     WHERE operation_id IN (
         SELECT o.operation_id
@@ -1555,16 +1737,9 @@ const CLAIM_RETRY_OPERATIONS_SQL: &str = r#"
           AND o.next_retry_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
           AND NOT EXISTS (
               SELECT 1 FROM nodes n
-              WHERE n.node_id = COALESCE(
-                  CASE WHEN o.operation_type IN (
-                            'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume', 'RestoreSnapshot', 'AttachNetwork', 'DetachNetwork', 'ReplaceNetworkAttachment'
-                       ) THEN o.dispatch_node_id END,
-                  (SELECT target_node_id FROM vm_desired_state WHERE vm_id = o.resource_id),
-                  CASE WHEN o.operation_type = 'RestoreSnapshot'
-                       THEN (SELECT node_id FROM live_vms WHERE vm_id = o.resource_id) END,
-                  (SELECT node_id FROM volumes WHERE volume_id = o.resource_id),
-                  (SELECT node_id FROM networks WHERE network_id = o.resource_id)
-              )
+              WHERE n.node_id = "#,
+    chv_controlplane_store::effective_operation_node_sql!("o"),
+    r#"
                 AND n.removed_at IS NOT NULL
           )
         ORDER BY o.next_retry_at ASC
@@ -1579,16 +1754,9 @@ const CLAIM_RETRY_OPERATIONS_SQL: &str = r#"
         desired_generation,
         expected_generation,
         correlation_id,
-        COALESCE(
-            CASE WHEN operations.operation_type IN (
-                      'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume', 'RestoreSnapshot', 'AttachNetwork', 'DetachNetwork', 'ReplaceNetworkAttachment'
-                 ) THEN operations.dispatch_node_id END,
-            (SELECT target_node_id FROM vm_desired_state WHERE vm_id = operations.resource_id),
-            CASE WHEN operations.operation_type = 'RestoreSnapshot'
-                 THEN (SELECT node_id FROM live_vms WHERE vm_id = operations.resource_id) END,
-            (SELECT node_id FROM volumes WHERE volume_id = operations.resource_id),
-            (SELECT node_id FROM networks WHERE network_id = operations.resource_id)
-        ) AS node_id,
+        "#,
+    chv_controlplane_store::effective_operation_node_sql!("operations"),
+    r#" AS node_id,
         (SELECT storage_class FROM volumes WHERE volume_id = operations.resource_id) AS volume_storage_class,
         (SELECT capacity_bytes FROM volumes WHERE volume_id = operations.resource_id) AS volume_capacity_bytes,
         (SELECT image_type FROM volumes WHERE volume_id = operations.resource_id) AS volume_image_type,
@@ -1600,7 +1768,8 @@ const CLAIM_RETRY_OPERATIONS_SQL: &str = r#"
         (SELECT desired_generation FROM volume_desired_state WHERE volume_id = operations.resource_id) AS volume_desired_generation,
         (SELECT resize_to_bytes FROM volume_desired_state WHERE volume_id = operations.resource_id) AS volume_resize_to_bytes,
         (SELECT resize_operation_id FROM volume_desired_state WHERE volume_id = operations.resource_id) AS volume_resize_operation_id
-"#;
+"#
+);
 
 impl Orchestrator {
     pub fn new(
@@ -1633,6 +1802,7 @@ impl Orchestrator {
             legacy_copy: legacy_copy.clone(),
             legacy_copy_registry: Mutex::new(LegacyCopyRegistry::new(legacy_copy)),
             pending_inline_legacy_copy_observations: Mutex::new(Vec::new()),
+            pending_inject_nmi_recoveries: Mutex::new(Vec::new()),
             #[cfg(test)]
             core_copy_deadlines: Mutex::new(Vec::new()),
             node_rehome_service: None,
@@ -1839,6 +2009,18 @@ impl Orchestrator {
             cm.record_pending_operations(pending_ops as u32);
         }
 
+        // #1249 review: retry NMI ack/refusal/observation persistence that
+        // failed on an earlier tick before the reaper or claim runs. A still
+        // failing store keeps the recovery queued for a later tick; it never
+        // causes another NMI dispatch and must not abort the rest of the tick
+        // (reap, liveness, migrations, claim).
+        if let Err(error) = self.retry_pending_inject_nmi_recoveries().await {
+            warn!(
+                error = %error,
+                "failed to apply deferred NMI observation/outcome; retaining it for a later tick without re-dispatch"
+            );
+        }
+
         // Row 10 finding 2: persist inline legacy-copy observations deferred
         // by an earlier store failure before any reaper/heartbeat runs. Success
         // schedules the normal non-terminal re-dispatch; failure retains the
@@ -1945,8 +2127,9 @@ impl Orchestrator {
 
         type DispatchFut<'a> = std::pin::Pin<
             Box<
-                dyn std::future::Future<Output = (usize, Result<(), ChvError>, f64, bool)>
-                    + Send
+                dyn std::future::Future<
+                        Output = (usize, Result<(), ChvError>, f64, bool, bool, bool),
+                    > + Send
                     + 'a,
             >,
         >;
@@ -1956,17 +2139,40 @@ impl Orchestrator {
             futs.push(Box::pin(async move {
                 let start = std::time::Instant::now();
                 let mut copy_send_started = false;
+                let mut nmi_send_started = false;
+                let mut ack_store_error = false;
                 let result = self
-                    .dispatch_operation_phased(row, &mut copy_send_started)
+                    .dispatch_operation_phased(
+                        row,
+                        &mut copy_send_started,
+                        &mut nmi_send_started,
+                        &mut ack_store_error,
+                    )
                     .await;
                 let duration = start.elapsed().as_secs_f64();
-                (idx, result, duration, copy_send_started)
+                (
+                    idx,
+                    result,
+                    duration,
+                    copy_send_started,
+                    nmi_send_started,
+                    ack_store_error,
+                )
             }));
         }
 
         let dispatch_results = futures::future::join_all(futs).await;
+        let mut first_dispatch_error: Option<ChvError> = None;
 
-        for (idx, dispatch_result, duration, copy_send_started) in dispatch_results {
+        for (
+            idx,
+            dispatch_result,
+            duration,
+            copy_send_started,
+            nmi_send_started,
+            ack_store_error,
+        ) in dispatch_results
+        {
             let row = &rows[idx];
             let status_label = if dispatch_result.is_ok() {
                 "success"
@@ -1991,9 +2197,24 @@ impl Orchestrator {
             .record(duration);
 
             if let Err(e) = dispatch_result {
+                // #1249 review: a store failure while persisting an NMI ack
+                // or terminal refusal is not a dispatch failure. Preserve it
+                // unchanged instead of re-entering the legacy NMI classifier
+                // (which would terminalise with the store error or swallow a
+                // second write failure while the row stays non-terminal), but
+                // keep processing the rest of the dispatch batch and the
+                // tick's convergence work before surfacing the first error.
+                if ack_store_error {
+                    first_dispatch_error.get_or_insert(e);
+                    continue;
+                }
                 let lane = Self::inline_dispatch_lane(row, copy_send_started);
-                self.handle_dispatch_error(row, &e, lane, copy_send_started)
-                    .await?;
+                if let Err(error) = self
+                    .handle_dispatch_error(row, &e, lane, copy_send_started, nmi_send_started)
+                    .await
+                {
+                    first_dispatch_error.get_or_insert(error);
+                }
             }
         }
 
@@ -2007,9 +2228,550 @@ impl Orchestrator {
         }
 
         // #368 P2: re-drive terminally-failed creates (bounded).
-        self.redrive_failed_creates().await?;
+        let redrive_result = self.redrive_failed_creates().await;
+        if let Some(error) = first_dispatch_error {
+            return Err(error);
+        }
+        redrive_result?;
 
         Ok(())
+    }
+
+    /// #1249 review blocker: a legacy (unmarked) NMI dispatch error must never
+    /// be automatically retried or re-delivered — an NMI may have reached the
+    /// guest before the acknowledgement was lost. Terminalise the row once
+    /// with the truthful code; the guarded write ensures a racing terminal
+    /// writer wins exactly once and a terminal row is never claimed again.
+    fn legacy_inject_nmi_error_status_update(
+        row: &AcceptedOperationRow,
+        error: &ChvError,
+    ) -> Result<OperationStatusUpdateInput, ChvError> {
+        let code = legacy_inject_nmi_dispatch_error_code(error);
+        Ok(OperationStatusUpdateInput {
+            operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
+                ChvError::Internal {
+                    reason: format!("invalid operation_id: {e}"),
+                }
+            })?,
+            status: OperationStatus::Failed,
+            error_code: Some(code),
+            error_message: Some(error.to_string()),
+            observed_generation: None,
+            updated_by: Some("orchestrator".into()),
+            updated_unix_ms: now_unix_ms(),
+        })
+    }
+
+    async fn terminalise_legacy_inject_nmi_error(
+        &self,
+        row: &AcceptedOperationRow,
+        error: &ChvError,
+    ) -> Result<(), ChvError> {
+        let status_update = Self::legacy_inject_nmi_error_status_update(row, error)?;
+        let code = status_update.error_code.clone().unwrap_or_default();
+        self.apply_terminal_ack_outcome(row, &status_update).await?;
+        info!(
+            operation_id = %row.operation_id,
+            node_id = row.node_id.as_deref().unwrap_or("-"),
+            error_code = %code,
+            "legacy NMI dispatch failed; terminalised once without retry"
+        );
+        Ok(())
+    }
+
+    fn inject_nmi_recovery_priority(action: &InjectNmiRecoveryAction) -> u8 {
+        match action {
+            InjectNmiRecoveryAction::Terminal(_) => 3,
+            InjectNmiRecoveryAction::RetryPreSend { .. } => 2,
+            InjectNmiRecoveryAction::Observe { .. } => 1,
+        }
+    }
+
+    fn enqueue_pending_inject_nmi_recovery(
+        &self,
+        row: AcceptedOperationRow,
+        action: InjectNmiRecoveryAction,
+    ) {
+        let mut pending = self
+            .pending_inject_nmi_recoveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = pending
+            .iter_mut()
+            .find(|entry| entry.row.operation_id == row.operation_id)
+        {
+            existing.row = row;
+            // A more authoritative recovery (Terminal > RetryPreSend >
+            // Observe) must not be overwritten by a later generic observation
+            // wrapper after its durable write failed.
+            if Self::inject_nmi_recovery_priority(&action)
+                >= Self::inject_nmi_recovery_priority(&existing.action)
+            {
+                existing.action = action;
+            }
+        } else {
+            pending.push(PendingInjectNmiRecovery { row, action });
+        }
+    }
+
+    /// Apply a non-observation deferred NMI recovery action (an exact terminal
+    /// outcome or a bounded pre-send retry schedule). The caller retains the
+    /// action on store failure so no outcome is lost and no NMI is re-sent.
+    async fn apply_inject_nmi_terminal_or_retry_recovery(
+        &self,
+        row: &AcceptedOperationRow,
+        action: &InjectNmiRecoveryAction,
+    ) -> Result<(), ChvError> {
+        match action {
+            InjectNmiRecoveryAction::Terminal(status_update) => self
+                .apply_terminal_ack_outcome(row, status_update)
+                .await
+                .map(|_| ()),
+            InjectNmiRecoveryAction::RetryPreSend {
+                retry_count,
+                next_retry_at,
+                error_code,
+                error_message,
+                updated_unix_ms,
+            } => {
+                let operation_id =
+                    OperationId::new(row.operation_id.clone()).map_err(|e| ChvError::Internal {
+                        reason: format!("invalid operation_id: {e}"),
+                    })?;
+                self.operation_repo
+                    .mark_dispatch_failure_for_retry(
+                        &operation_id,
+                        *retry_count,
+                        next_retry_at,
+                        error_code,
+                        error_message,
+                        *updated_unix_ms,
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!(
+                            "failed to schedule bounded retry for NMI {}: {e}",
+                            row.operation_id
+                        ),
+                    })
+            }
+            InjectNmiRecoveryAction::Observe { .. } => Err(ChvError::Internal {
+                reason: format!(
+                    "observation recovery for NMI {} cannot be applied as a terminal/retry action",
+                    row.operation_id
+                ),
+            }),
+        }
+    }
+
+    /// Whether this operation already has a deferred NMI recovery/observation
+    /// entry. The reaper must not start a second observation (or overwrite the
+    /// scheduled cadence/retained outcome) for a row the pending queue owns.
+    fn has_pending_inject_nmi_recovery(&self, operation_id: &str) -> bool {
+        self.pending_inject_nmi_recoveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .any(|entry| entry.row.operation_id == operation_id)
+    }
+
+    /// Retry NMI acknowledgement/refusal persistence deferred by an earlier
+    /// store failure and drive due Core-managed NMI journal observations.
+    /// Each terminal entry is dropped only once its exact original outcome is
+    /// durably recorded; non-terminal Core observations are retained on their
+    /// direct observation cadence. No branch sends another `InjectNmiVm` RPC
+    /// or makes the row claimable.
+    async fn retry_pending_inject_nmi_recoveries(&self) -> Result<(), ChvError> {
+        let pending = {
+            let mut queue = self
+                .pending_inject_nmi_recoveries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *queue)
+        };
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let now_unix_ms = now_unix_ms();
+        let mut retained = Vec::new();
+        let mut first_error = None;
+        for mut entry in pending {
+            if let InjectNmiRecoveryAction::Observe {
+                next_attempt_unix_ms,
+                ..
+            } = &entry.action
+            {
+                if *next_attempt_unix_ms > now_unix_ms {
+                    retained.push(entry);
+                    continue;
+                }
+            }
+            let mut next_action = None;
+            let result = match entry.action.clone() {
+                InjectNmiRecoveryAction::Terminal(_)
+                | InjectNmiRecoveryAction::RetryPreSend { .. } => {
+                    let action = entry.action.clone();
+                    self.apply_inject_nmi_terminal_or_retry_recovery(&entry.row, &action)
+                        .await
+                }
+                InjectNmiRecoveryAction::Observe { message, .. } => {
+                    match self
+                        .observe_core_inject_nmi_execution(&entry.row, &message)
+                        .await
+                    {
+                        Ok(CoreInjectNmiObservation::Terminal { .. }) => Ok(()),
+                        Ok(CoreInjectNmiObservation::ObserveAgain {
+                            message,
+                            next_observe_at_unix_ms,
+                        }) => {
+                            next_action = Some(InjectNmiRecoveryAction::Observe {
+                                message,
+                                next_attempt_unix_ms: next_observe_at_unix_ms,
+                            });
+                            Ok(())
+                        }
+                        Ok(CoreInjectNmiObservation::ApplyRecovery(action)) => {
+                            match self
+                                .apply_inject_nmi_terminal_or_retry_recovery(&entry.row, &action)
+                                .await
+                            {
+                                Ok(()) => Ok(()),
+                                Err(error) => {
+                                    // Retain the exact terminal/retry recovery
+                                    // rather than falling back to another
+                                    // journal observation.
+                                    entry.action = action;
+                                    Err(error)
+                                }
+                            }
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+            };
+            match result {
+                Ok(()) => {
+                    if let Some(action) = next_action {
+                        entry.action = action;
+                        retained.push(entry);
+                    } else {
+                        info!(
+                            operation_id = %entry.row.operation_id,
+                            operation_type = %entry.row.operation_type,
+                            "applied deferred NMI observation/outcome without re-dispatch"
+                        );
+                    }
+                }
+                Err(error) => {
+                    warn!(
+                        operation_id = %entry.row.operation_id,
+                        operation_type = %entry.row.operation_type,
+                        error = %error,
+                        "failed to apply deferred NMI observation/outcome; retaining it for a later tick without re-dispatch"
+                    );
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    retained.push(entry);
+                }
+            }
+        }
+        if !retained.is_empty() {
+            let mut queue = self
+                .pending_inject_nmi_recoveries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            retained.append(&mut queue);
+            *queue = retained;
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// #1249 review blocker M1: observe one Core-managed `InjectNmiVm` row's
+    /// durable Core journal without turning it into a claimable re-dispatch.
+    ///
+    /// Unlike [`Self::poll_core_operation_execution`], this never calls
+    /// `mark_for_retry` or writes `RetryPending`/`Accepted`; the row stays
+    /// `Running` with its retry budget untouched. Terminal journal observations
+    /// terminalise once through the existing guarded transition, while
+    /// `InspectRequired`/non-terminal observations persist only the
+    /// observation message and return the next cadence point for the pending
+    /// NMI observation queue.
+    async fn observe_core_inject_nmi_execution(
+        &self,
+        row: &AcceptedOperationRow,
+        observation_message: &str,
+    ) -> Result<CoreInjectNmiObservation, ChvError> {
+        let operation_id =
+            OperationId::new(row.operation_id.clone()).map_err(|e| ChvError::Internal {
+                reason: format!("invalid operation_id: {e}"),
+            })?;
+        let now = time::OffsetDateTime::now_utc();
+
+        // Anchor the observation window once, exactly like the generic Core
+        // execution poll. `started_at IS NULL` makes the first observation win.
+        let started_at: Option<String> =
+            sqlx::query_scalar("SELECT started_at FROM operations WHERE operation_id = ?")
+                .bind(&row.operation_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("failed to read started_at for {}: {e}", row.operation_id),
+                })?;
+        let anchor = match started_at.as_deref().filter(|value| !value.is_empty()) {
+            Some(value) => match chv_common::datetime::parse_rfc3339(value) {
+                Ok(anchor) => Some(anchor),
+                Err(error) => {
+                    // `mark_started_once` only fills NULL/empty anchors, so a
+                    // malformed non-empty value must degrade explicitly
+                    // instead of leaving the operation unbounded forever.
+                    warn!(
+                        operation_id = %row.operation_id,
+                        started_at = %value,
+                        error = %error,
+                        "malformed started_at anchor for NMI observation; using the degraded cadence"
+                    );
+                    None
+                }
+            },
+            None => {
+                let started_at_value = chv_common::datetime::format_rfc3339(now);
+                self.operation_repo
+                    .mark_started_once(&operation_id, &started_at_value)
+                    .await
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!(
+                            "failed to anchor the execution observation for {}: {e}",
+                            row.operation_id
+                        ),
+                    })?;
+                Some(now)
+            }
+        };
+        let degraded = match anchor {
+            Some(anchor) => {
+                now - anchor >= time::Duration::seconds(CORE_OPERATION_POLL_WINDOW_SECONDS)
+            }
+            None => true,
+        };
+        let interval = if degraded {
+            CORE_OPERATION_DEGRADED_POLL_INTERVAL_SECONDS
+        } else {
+            CORE_OPERATION_POLL_INTERVAL_SECONDS
+        };
+
+        let mut inspect_required: Option<String> = None;
+        match self.observe_core_operation_status(row).await {
+            Some(CoreOperationObservation::Terminal {
+                succeeded,
+                error_code,
+                error_message,
+            }) => {
+                let terminalised = self
+                    .terminalise_observed_core_operation(row, succeeded, error_code, error_message)
+                    .await?;
+                return Ok(CoreInjectNmiObservation::Terminal { terminalised });
+            }
+            Some(CoreOperationObservation::InspectRequired { assessment }) => {
+                inspect_required = Some(assessment);
+            }
+            Some(CoreOperationObservation::UnresolvedNode { reason }) => {
+                inspect_required = Some(format!(
+                    "the NMI operation's dispatch node cannot be resolved ({reason}); refusing automatic recovery"
+                ));
+            }
+            Some(CoreOperationObservation::NotFound) => {
+                match sqlx::query_as::<_, (i64, i32)>(
+                    "SELECT dispatch_attempts, retry_count FROM operations WHERE operation_id = ?",
+                )
+                .bind(&row.operation_id)
+                .fetch_optional(&self.pool)
+                .await
+                {
+                    Ok(Some((0, retry_count))) => {
+                        // The journal has no row and durable history proves no
+                        // dispatch attempt was ever recorded: the NMI send
+                        // cannot have started. Reconstruct the bounded
+                        // pre-send retry schedule (or truthful exhaustion)
+                        // that a live dispatch error would have written.
+                        let new_retry_count = retry_count + 1;
+                        if new_retry_count <= MAX_DISPATCH_RETRIES {
+                            let backoff_secs = 10i64 * (1 << (new_retry_count - 1));
+                            let next_retry = now + time::Duration::seconds(backoff_secs);
+                            let next_retry_at = chv_common::datetime::format_rfc3339(next_retry);
+                            let error_message = format!(
+                                "the node's Core journal has no row for this NMI operation and no dispatch attempt was recorded; scheduling pre-send retry {new_retry_count}"
+                            );
+                            return Ok(CoreInjectNmiObservation::ApplyRecovery(
+                                InjectNmiRecoveryAction::RetryPreSend {
+                                    retry_count: new_retry_count,
+                                    next_retry_at,
+                                    error_code: INJECT_NMI_JOURNAL_NOT_FOUND_CODE.to_string(),
+                                    error_message,
+                                    updated_unix_ms: now_unix_ms(),
+                                },
+                            ));
+                        }
+                        let status_update = OperationStatusUpdateInput {
+                            operation_id: operation_id.clone(),
+                            status: OperationStatus::Failed,
+                            error_code: Some("DISPATCH_FAILED".into()),
+                            error_message: Some(format!(
+                                "permanently failed after {} retries: {}",
+                                MAX_DISPATCH_RETRIES, INJECT_NMI_JOURNAL_NOT_FOUND_CODE
+                            )),
+                            observed_generation: None,
+                            updated_by: Some("orchestrator".into()),
+                            updated_unix_ms: now_unix_ms(),
+                        };
+                        return Ok(CoreInjectNmiObservation::ApplyRecovery(
+                            InjectNmiRecoveryAction::Terminal(status_update),
+                        ));
+                    }
+                    Ok(Some((attempts, _))) => {
+                        inspect_required = Some(format!(
+                            "Core journal reports no row for an NMI operation with {attempts} recorded dispatch attempt(s); refusing automatic retry"
+                        ));
+                    }
+                    Ok(None) => {
+                        inspect_required = Some(
+                            "Core journal reports no row for an NMI operation whose dispatch-attempt history is missing; refusing automatic retry"
+                                .to_string(),
+                        );
+                    }
+                    Err(error) => {
+                        warn!(
+                            operation_id = %row.operation_id,
+                            error = %error,
+                            "failed to read dispatch-attempt history for an NMI operation whose Core journal reports no row; requiring inspection"
+                        );
+                        inspect_required = Some(
+                            "Core journal reports no row for an NMI operation whose dispatch-attempt history is unreadable; refusing automatic retry"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            Some(CoreOperationObservation::PartialResizePending { .. })
+            | Some(CoreOperationObservation::NonTerminal)
+            | None => {}
+        }
+
+        let message = if inspect_required.is_some() {
+            CORE_OPERATION_INSPECT_REQUIRED_MESSAGE
+        } else if degraded {
+            CORE_OPERATION_LONG_RUNNING_MESSAGE
+        } else {
+            observation_message
+        };
+        let observed_unix_ms = now_unix_ms();
+        let recorded = self
+            .operation_repo
+            .record_running_core_observation(&operation_id, message, observed_unix_ms)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!(
+                    "failed to record the Core journal observation for {}: {e}",
+                    row.operation_id
+                ),
+            })?;
+        let Some(message_changed) = recorded else {
+            debug!(
+                operation_id = %row.operation_id,
+                "Core-managed NMI row is no longer Running; dropping its observation"
+            );
+            return Ok(CoreInjectNmiObservation::Terminal {
+                terminalised: false,
+            });
+        };
+        let next_observe_at_unix_ms = observed_unix_ms + interval.saturating_mul(1000);
+        if let Some(assessment) = inspect_required {
+            // Count the transition into InspectRequired once, not every poll.
+            // The observation keeps watching at its due-gated cadence, but an
+            // unchanged operator message must not inflate this counter on
+            // every 2s tick.
+            if message_changed {
+                metrics::counter!("orchestrator_core_operation_inspect_required_total")
+                    .increment(1);
+            }
+            warn!(
+                operation_id = %row.operation_id,
+                operation_type = %row.operation_type,
+                next_observe_at_unix_ms,
+                recovery_assessment = %assessment,
+                "core-managed NMI operation is restart-interrupted (inspect required) on the node; keeping it non-terminal without re-dispatch"
+            );
+        } else if degraded {
+            metrics::counter!("orchestrator_core_operation_long_running_total").increment(1);
+            warn!(
+                operation_id = %row.operation_id,
+                operation_type = %row.operation_type,
+                started_at = ?started_at,
+                window_seconds = CORE_OPERATION_POLL_WINDOW_SECONDS,
+                interval_seconds = interval,
+                "core-managed NMI operation is still non-terminal past the expected execution window; observing the Core journal at a degraded cadence"
+            );
+        } else {
+            debug!(
+                operation_id = %row.operation_id,
+                operation_type = %row.operation_type,
+                next_observe_at_unix_ms,
+                "core-managed NMI operation still executing; scheduled a direct Core journal observation"
+            );
+        }
+        Ok(CoreInjectNmiObservation::ObserveAgain {
+            message: message.to_string(),
+            next_observe_at_unix_ms,
+        })
+    }
+
+    /// Run one Core-managed NMI observation and enqueue the next cadence point
+    /// when the journal remains non-terminal. Errors are returned to the
+    /// caller so it can retain the observation for a later tick. Returns
+    /// whether this observation applied the terminal transition.
+    async fn schedule_core_inject_nmi_observation(
+        &self,
+        row: &AcceptedOperationRow,
+        observation_message: &str,
+    ) -> Result<bool, ChvError> {
+        match self
+            .observe_core_inject_nmi_execution(row, observation_message)
+            .await?
+        {
+            CoreInjectNmiObservation::Terminal { terminalised } => Ok(terminalised),
+            CoreInjectNmiObservation::ObserveAgain {
+                message,
+                next_observe_at_unix_ms,
+            } => {
+                self.enqueue_pending_inject_nmi_recovery(
+                    row.clone(),
+                    InjectNmiRecoveryAction::Observe {
+                        message,
+                        next_attempt_unix_ms: next_observe_at_unix_ms,
+                    },
+                );
+                Ok(false)
+            }
+            CoreInjectNmiObservation::ApplyRecovery(action) => {
+                let terminal = matches!(action, InjectNmiRecoveryAction::Terminal(_));
+                match self
+                    .apply_inject_nmi_terminal_or_retry_recovery(row, &action)
+                    .await
+                {
+                    Ok(()) => Ok(terminal),
+                    Err(error) => {
+                        // Retain the exact recovery instead of dropping it or
+                        // downgrading it to another journal observation.
+                        self.enqueue_pending_inject_nmi_recovery(row.clone(), action);
+                        Err(error)
+                    }
+                }
+            }
+        }
     }
 
     /// Shared dispatch-failure classification for the inline and supervised
@@ -2025,6 +2787,7 @@ impl Orchestrator {
         e: &ChvError,
         lane: DispatchLane,
         copy_send_started: bool,
+        nmi_send_started: bool,
     ) -> Result<(), ChvError> {
         warn!(
             operation_id = %row.operation_id,
@@ -2093,8 +2856,70 @@ impl Orchestrator {
                     error = %err,
                     "failed to mark a fenced operation Stale after a dispatch failure"
                 );
+                if row.operation_type == "InjectNmiVm" {
+                    if let Ok(status_update) =
+                        stale_generation_status_update(row, reason, now_unix_ms())
+                    {
+                        self.enqueue_pending_inject_nmi_recovery(
+                            row.clone(),
+                            InjectNmiRecoveryAction::Terminal(status_update),
+                        );
+                    }
+                    return Err(err);
+                }
             }
             return Ok(());
+        }
+
+        // #1249 review blocker: every non-terminal dispatch error on a legacy
+        // NMI row terminalises once with a truthful code and never enters the
+        // generic bounded-retry arm. Marked Core rows keep their existing
+        // Core-journal observation semantics below.
+        if row.operation_type == "InjectNmiVm" && !is_core_managed_inject_nmi_row(row) {
+            // Never swallow a failed terminal write and return Ok: the row
+            // would remain Running/non-terminal while the caller believes
+            // the dispatch failure was persisted. Retain the exact outcome
+            // for a later tick without re-sending the NMI.
+            if let Err(err) = self.terminalise_legacy_inject_nmi_error(row, e).await {
+                if let Ok(status_update) = Self::legacy_inject_nmi_error_status_update(row, e) {
+                    self.enqueue_pending_inject_nmi_recovery(
+                        row.clone(),
+                        InjectNmiRecoveryAction::Terminal(status_update),
+                    );
+                }
+                return Err(err);
+            }
+            return Ok(());
+        }
+
+        // #1249 M1: a deterministic pre-send refusal on a Core-managed NMI
+        // row terminalises with its typed code before any Core journal entry
+        // could exist. It must never enter the generic bounded-retry arm or
+        // schedule a claimable `RetryPending` re-dispatch.
+        if is_core_managed_inject_nmi_row(row) {
+            if let Some(code) = core_inject_nmi_refusal_code(e) {
+                let status_update = OperationStatusUpdateInput {
+                    operation_id: OperationId::new(row.operation_id.clone()).map_err(|error| {
+                        ChvError::Internal {
+                            reason: format!("invalid operation_id: {error}"),
+                        }
+                    })?,
+                    status: OperationStatus::Failed,
+                    error_code: Some(code),
+                    error_message: Some(e.to_string()),
+                    observed_generation: None,
+                    updated_by: Some("orchestrator".into()),
+                    updated_unix_ms: now_unix_ms(),
+                };
+                if let Err(error) = self.apply_terminal_ack_outcome(row, &status_update).await {
+                    self.enqueue_pending_inject_nmi_recovery(
+                        row.clone(),
+                        InjectNmiRecoveryAction::Terminal(status_update),
+                    );
+                    return Err(error);
+                }
+                return Ok(());
+            }
         }
 
         // MigrateVm has its own durable retry classification. A
@@ -2248,6 +3073,32 @@ impl Orchestrator {
         } else {
             false
         };
+        // #1249 M3: a Core-managed NMI failure before the NMI RPC on an
+        // operation with no recorded dispatch attempt is provably pre-send.
+        // It must not enter Core-journal observation (the journal row was
+        // never created, so the row would wedge `Running` forever); it stays
+        // in the bounded retry arm (or was already terminalised above for a
+        // deterministic refusal). If an earlier attempt was recorded or the
+        // current attempt already reached the RPC, the post-send ambiguity
+        // observation contract is preserved.
+        let nmi_had_prior_attempt = if is_core_managed_inject_nmi_row(row) {
+            match sqlx::query_scalar::<_, i64>(
+                "SELECT dispatch_attempts FROM operations WHERE operation_id = ?",
+            )
+            .bind(&row.operation_id)
+            .fetch_optional(&self.pool)
+            .await
+            {
+                Ok(Some(attempts)) => attempts > if nmi_send_started { 1 } else { 0 },
+                // Fail closed: an unreadable attempt history may hide an
+                // earlier NMI send, so keep the observation path.
+                Ok(None) | Err(_) => true,
+            }
+        } else {
+            false
+        };
+        let nmi_pre_send_failure =
+            is_core_managed_inject_nmi_row(row) && !nmi_had_prior_attempt && !nmi_send_started;
         let copy_deterministic_refusal = matches!(
             e,
             ChvError::InvalidArgument { .. }
@@ -2261,7 +3112,11 @@ impl Orchestrator {
         let copy_pre_send_refusal = is_core_managed_copy_row(row)
             && !copy_had_prior_attempt
             && (!copy_send_started || copy_deterministic_refusal);
+        // #1249: a dispatched NMI may have been journaled by the Core before
+        // its ack/connection was lost, so ambiguous errors observe the Core
+        // journal; deterministic typed refusals terminalised above.
         let existing_core_observation_family = row.operation_type == "SnapshotVm"
+            || (is_core_managed_inject_nmi_row(row) && !nmi_pre_send_failure)
             || (is_core_managed_copy_row(row) && !copy_pre_send_refusal);
         let delete_volume_observation =
             row.operation_type == "DeleteVolume" && !delete_volume_pre_send_refusal;
@@ -2314,13 +3169,30 @@ impl Orchestrator {
                 || restore_volume_observation
                 || restore_snapshot_observation)
         {
-            if let Err(poll_err) = self
-                .poll_core_operation_execution(
-                    row,
-                    "core-managed operation dispatch failed; execution state is unknown",
-                )
-                .await
-            {
+            let message = "core-managed operation dispatch failed; execution state is unknown";
+            if is_core_managed_inject_nmi_row(row) {
+                if let Err(poll_err) = self
+                    .schedule_core_inject_nmi_observation(row, message)
+                    .await
+                {
+                    error!(
+                        operation_id = %row.operation_id,
+                        operation_type = %row.operation_type,
+                        error = %poll_err,
+                        "failed to keep observing a core-managed NMI after a dispatch error"
+                    );
+                    self.enqueue_pending_inject_nmi_recovery(
+                        row.clone(),
+                        InjectNmiRecoveryAction::Observe {
+                            message: message.to_string(),
+                            next_attempt_unix_ms: now_unix_ms(),
+                        },
+                    );
+                    return Err(poll_err);
+                }
+                return Ok(());
+            }
+            if let Err(poll_err) = self.poll_core_operation_execution(row, message).await {
                 error!(
                     operation_id = %row.operation_id,
                     operation_type = %row.operation_type,
@@ -2356,18 +3228,24 @@ impl Orchestrator {
                 })?;
             let retry_error_code = if matches!(e, ChvError::Unimplemented { .. }) {
                 UNSUPPORTED_BY_AGENT_ERROR_CODE
+            } else if row.operation_type == "InjectNmiVm" {
+                // A provably pre-send NMI failure is local (authority/endpoint/
+                // connect/attempt-record), not an agent rejection.
+                e.error_code()
             } else {
                 "AGENT_REJECTED"
             };
+            let next_retry_at = chv_common::datetime::format_rfc3339(next_retry);
+            let retry_updated_unix_ms = now_unix_ms();
             match self
                 .operation_repo
                 .mark_dispatch_failure_for_retry(
                     &op_id,
                     new_retry_count,
-                    &chv_common::datetime::format_rfc3339(next_retry),
+                    &next_retry_at,
                     retry_error_code,
                     &e.to_string(),
-                    now_unix_ms(),
+                    retry_updated_unix_ms,
                 )
                 .await
             {
@@ -2377,6 +3255,24 @@ impl Orchestrator {
                         error = %retry_err,
                         "failed to mark operation for retry"
                     );
+                    if row.operation_type == "InjectNmiVm" {
+                        self.enqueue_pending_inject_nmi_recovery(
+                            row.clone(),
+                            InjectNmiRecoveryAction::RetryPreSend {
+                                retry_count: new_retry_count,
+                                next_retry_at: next_retry_at.clone(),
+                                error_code: retry_error_code.to_string(),
+                                error_message: e.to_string(),
+                                updated_unix_ms: retry_updated_unix_ms,
+                            },
+                        );
+                        return Err(ChvError::Internal {
+                            reason: format!(
+                                "failed to schedule a bounded retry for pre-send NMI {}: {retry_err}",
+                                row.operation_id
+                            ),
+                        });
+                    }
                 }
                 Ok(false) => {
                     // A concurrent writer terminalised the row (for
@@ -2431,6 +3327,13 @@ impl Orchestrator {
                     error = %update_err,
                     "failed to update operation status after exhausting retries"
                 );
+                if row.operation_type == "InjectNmiVm" {
+                    self.enqueue_pending_inject_nmi_recovery(
+                        row.clone(),
+                        InjectNmiRecoveryAction::Terminal(status_update),
+                    );
+                    return Err(update_err);
+                }
             }
         }
         Ok(())
@@ -3310,19 +4213,34 @@ impl Orchestrator {
                 send_started: outcome.send_started,
             };
             match self
-                .apply_dispatch_ack(&outcome.row, &outcome.node_id, &outcome.outcome, lane)
+                .apply_dispatch_ack(
+                    &outcome.row,
+                    &outcome.node_id,
+                    &outcome.outcome,
+                    lane,
+                    false,
+                )
                 .await
             {
                 Ok(()) => {}
                 Err(DispatchAckError::Agent(error)) => {
                     if let Err(handler_error) = self
-                        .handle_dispatch_error(&outcome.row, error, lane, outcome.send_started)
+                        .handle_dispatch_error(
+                            &outcome.row,
+                            error,
+                            lane,
+                            outcome.send_started,
+                            false,
+                        )
                         .await
                     {
                         return Err(Box::new((outcome, handler_error)));
                     }
                 }
                 Err(DispatchAckError::Store(error)) => {
+                    return Err(Box::new((outcome, error)));
+                }
+                Err(DispatchAckError::NmiPersistence { error, .. }) => {
                     return Err(Box::new((outcome, error)));
                 }
                 Err(DispatchAckError::ObservationStore { error, .. }) => {
@@ -3656,7 +4574,87 @@ impl Orchestrator {
         Ok(())
     }
 
+    /// #1249 review: NMI injection is never automatically re-dispatched by
+    /// the generic reaper. A stale `Running` legacy row has an unknown guest
+    /// outcome, so it terminalises once with `INJECT_NMI_VM_OUTCOME_UNKNOWN`;
+    /// a stale `Running` Core-managed row keeps its Core authority/journal
+    /// semantics (observe the journal, surface `InspectRequired`, and never
+    /// reset it to `Accepted` or send another NMI RPC).
+    async fn reap_stuck_inject_nmi_operations(&self) -> Result<u64, ChvError> {
+        let stale_rows = sqlx::query_as::<_, StaleRunningInjectNmiRow>(
+            r#"
+            SELECT
+                o.operation_id,
+                o.idempotency_key,
+                o.operation_type,
+                o.resource_kind,
+                o.resource_id,
+                o.desired_generation,
+                o.expected_generation,
+                o.dispatch_node_id,
+                COALESCE(
+                    (SELECT target_node_id FROM vm_desired_state WHERE vm_id = o.resource_id),
+                    (SELECT node_id FROM live_vms WHERE vm_id = o.resource_id)
+                ) AS node_id,
+                o.correlation_id
+            FROM operations o
+            WHERE o.status = 'Running'
+              AND o.operation_type = 'InjectNmiVm'
+              AND o.updated_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-120 seconds')
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("failed to list stuck InjectNmiVm operations: {e}"),
+        })?;
+
+        let mut reaped = 0u64;
+        for stale in stale_rows {
+            let row = stale.into_accepted_operation_row();
+            // A row already owned by the pending NMI recovery/observation
+            // queue must not be observed a second time by the reaper or have
+            // its due-gated cadence or retained terminal/retry outcome
+            // overwritten. The queue runs before the reaper on every tick.
+            if self.has_pending_inject_nmi_recovery(&row.operation_id) {
+                continue;
+            }
+            if is_core_managed_inject_nmi_row(&row) {
+                // Enroll the stale Core row through the same shared direct
+                // Core-journal observation used by dispatch errors and
+                // deferred recovery: this anchors `started_at`, applies the
+                // 2s -> 60s degraded cadence and long-running/inspect
+                // messaging, terminalises once, and enqueues the next due
+                // observation without ever making the row claimable or
+                // sending another NMI RPC.
+                let terminalised = self
+                    .schedule_core_inject_nmi_observation(
+                        &row,
+                        "core-managed NMI operation was interrupted while Running; observing the Core journal without re-dispatching",
+                    )
+                    .await?;
+                if terminalised {
+                    reaped += 1;
+                }
+            } else {
+                let error = ChvError::OutcomeUnknown {
+                    operation: "inject_nmi".to_string(),
+                    reason: "the NMI operation was interrupted while Running; the interrupt may already have reached the guest and will not be re-dispatched".to_string(),
+                };
+                self.terminalise_legacy_inject_nmi_error(&row, &error)
+                    .await?;
+                reaped += 1;
+            }
+        }
+        Ok(reaped)
+    }
+
     async fn reap_stuck_operations(&self) -> Result<u64, ChvError> {
+        // #1249 review: stale Running NMI rows never return to `Accepted`.
+        // Legacy rows terminalise as unknown; Core-managed rows stay under
+        // the Core journal without another NMI dispatch.
+        let nmi_reaped = self.reap_stuck_inject_nmi_operations().await?;
+
         // #959 PR 3: the registry owns the queue/running rows in this
         // process. A queued copy may legitimately wait longer than the 600 s
         // copy grace, and a running copy refreshes `updated_at` every 60 s.
@@ -3694,7 +4692,7 @@ impl Orchestrator {
                 OR
                 (operation_type = 'StartVm' AND updated_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-300 seconds'))
                 OR
-                (operation_type NOT IN ('MigrateVm', 'MigrateVolume', 'SnapshotVm', 'RestoreSnapshot', 'SnapshotVolume', 'RestoreVolume', 'CloneVolume', 'StartVm') AND updated_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-120 seconds'))
+                (operation_type NOT IN ('MigrateVm', 'MigrateVolume', 'SnapshotVm', 'RestoreSnapshot', 'SnapshotVolume', 'RestoreVolume', 'CloneVolume', 'StartVm', 'InjectNmiVm') AND updated_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-120 seconds'))
               )
             "#,
         );
@@ -3715,12 +4713,9 @@ impl Orchestrator {
                 reason: format!("failed to reap stuck operations: {e}"),
             })?;
 
-        let reaped = result.rows_affected();
+        let reaped = nmi_reaped + result.rows_affected();
         if reaped > 0 {
-            warn!(
-                count = reaped,
-                "reaped stuck Running operations back to Accepted"
-            );
+            warn!(count = reaped, "reaped stuck Running operations");
         }
         Ok(reaped)
     }
@@ -4630,11 +5625,87 @@ impl Orchestrator {
         }
     }
 
+    /// #1249 review blocker: resolve `InjectNmiVm` dispatch authority against
+    /// both the node's current durable authority and the operation row's
+    /// durable marker. A marked Core row never downgrades to legacy, an
+    /// unmarked legacy row never upgrades to Core-managed, and malformed
+    /// markers / missing / unknown authority fail closed with a typed
+    /// pre-send refusal before any agent RPC.
+    async fn inject_nmi_dispatch_authority(
+        &self,
+        row: &AcceptedOperationRow,
+        node_id: &str,
+    ) -> Result<InjectNmiDispatchAuthority, ChvError> {
+        if has_unrecognized_inject_nmi_marker(row) {
+            return Err(ChvError::InvalidArgument {
+                field: "authority_marker".to_string(),
+                reason: format!(
+                    "InjectNmiVm operation {} carries an unrecognized NMI authority marker",
+                    row.operation_id
+                ),
+            });
+        }
+        let node_id = NodeId::new(node_id).map_err(|e| ChvError::InvalidArgument {
+            field: "node_id".to_string(),
+            reason: format!("invalid node_id {node_id:?}: {e}"),
+        })?;
+        let mode = NodeRepository::new(self.pool.clone())
+            .get_authority_mode(&node_id)
+            .await
+            .map_err(|e| ChvError::BackendUnavailable {
+                backend: "controlplane-store".to_string(),
+                reason: format!(
+                    "failed to read authority mode for node {}: {e}",
+                    node_id.as_str()
+                ),
+            })?;
+        let authority = match mode.as_deref() {
+            Some(AUTHORITY_MODE_LEGACY) => InjectNmiDispatchAuthority::Legacy,
+            Some(AUTHORITY_MODE_CORE_MANAGED) => InjectNmiDispatchAuthority::CoreManaged,
+            other => {
+                return Err(ChvError::InvalidArgument {
+                    field: "authority_mode".to_string(),
+                    reason: format!(
+                        "InjectNmiVm on node {node_id} requires an explicit 'legacy' or \
+                         'core-managed' authority, found {}",
+                        other.unwrap_or("<missing>")
+                    ),
+                });
+            }
+        };
+        match (authority, is_core_managed_inject_nmi_row(row)) {
+            (InjectNmiDispatchAuthority::Legacy, true) => Err(ChvError::InvalidArgument {
+                field: "authority_mode".to_string(),
+                reason: format!(
+                    "InjectNmiVm operation {} was accepted as Core-managed but node {node_id} is \
+                     now 'legacy'; refusing to downgrade its dispatch authority",
+                    row.operation_id
+                ),
+            }),
+            (InjectNmiDispatchAuthority::CoreManaged, false) => Err(ChvError::InvalidArgument {
+                field: "authority_mode".to_string(),
+                reason: format!(
+                    "legacy/unmarked InjectNmiVm operation {} requires node {node_id} authority \
+                     'legacy', found 'core-managed'",
+                    row.operation_id
+                ),
+            }),
+            _ => Ok(authority),
+        }
+    }
+
     #[cfg(test)]
     async fn dispatch_operation(&self, row: &AcceptedOperationRow) -> Result<(), ChvError> {
         let mut copy_send_started = false;
-        self.dispatch_operation_phased(row, &mut copy_send_started)
-            .await
+        let mut nmi_send_started = false;
+        let mut ack_store_error = false;
+        self.dispatch_operation_phased(
+            row,
+            &mut copy_send_started,
+            &mut nmi_send_started,
+            &mut ack_store_error,
+        )
+        .await
     }
 
     /// P7-5: drive a persisted Core `MigrateVm` from its immutable Core
@@ -5092,8 +6163,12 @@ impl Orchestrator {
         &self,
         row: &AcceptedOperationRow,
         copy_send_started: &mut bool,
+        nmi_send_started: &mut bool,
+        ack_store_error: &mut bool,
     ) -> Result<(), ChvError> {
         *copy_send_started = false;
+        *nmi_send_started = false;
+        *ack_store_error = false;
         // UpdateOverlay fans out to EVERY participating node of the network
         // (ADR-021 bounded flood list), not just the claim-resolved anchor
         // node, so it bypasses the single-node resolution below entirely.
@@ -5189,12 +6264,26 @@ impl Orchestrator {
             // operation too: the guarded status write and its own in-flight
             // marker clear commit together (#988 round 2), and an
             // Attach/Detach topology revert is part of the same transaction.
-            self.complete_terminal_and_clear_snapshot_intent(
-                row,
-                &status_update,
-                TerminalStatusGuard::ActiveOnly,
-            )
-            .await?;
+            if let Err(error) = self
+                .complete_terminal_and_clear_snapshot_intent(
+                    row,
+                    &status_update,
+                    TerminalStatusGuard::ActiveOnly,
+                )
+                .await
+            {
+                if row.operation_type == "InjectNmiVm" {
+                    // Keep the exact NODE_REMOVED outcome for a later tick and
+                    // surface the store error instead of letting the legacy NMI
+                    // classifier rewrite it as an unknown guest outcome.
+                    self.enqueue_pending_inject_nmi_recovery(
+                        row.clone(),
+                        InjectNmiRecoveryAction::Terminal(status_update),
+                    );
+                    *ack_store_error = true;
+                }
+                return Err(error);
+            }
             warn!(
                 operation_id = %row.operation_id,
                 operation_type = %row.operation_type,
@@ -5275,6 +6364,12 @@ impl Orchestrator {
             }
             _ => None,
         };
+        // #1249: NMI dispatch authority must agree between the node's current
+        // durable authority and the operation row's durable marker before any
+        // client/session/RPC is attempted.
+        if row.operation_type == "InjectNmiVm" {
+            self.inject_nmi_dispatch_authority(row, node_id).await?;
+        }
 
         let node_repo = NodeRepository::new(self.pool.clone());
         let resolved = resolve_node_endpoint(&node_repo, &self.agent_transport, node_id).await?;
@@ -5307,25 +6402,46 @@ impl Orchestrator {
 
         // Status already set to Running by the atomic claim in tick()
 
+        // #1249 review: admit an NMI through the node circuit breaker BEFORE
+        // recording the dispatch attempt. A circuit-open refusal is provably
+        // pre-send: `dispatch_attempts` stays 0, `nmi_send_started` stays
+        // false, and the tick's pre-send bounded-retry arm owns the failure.
+        // The half-open probe admission is reused by `inject_nmi_vm_admitted`
+        // so the RPC does not double-check the breaker.
+        let inject_nmi_admitted = if row.operation_type == "InjectNmiVm" {
+            client.admit_inject_nmi_vm()?;
+            true
+        } else {
+            false
+        };
+
         // #979 round 2: durably record this agent dispatch before the RPC.
         // A refusal from the operation's only dispatch is provably
         // pre-publish; a re-dispatch may follow an earlier attempt that
         // already published `{target}.img` (#959). Counted for every
         // operation type (the column is inert outside clone discard) and
         // never reset by retry scheduling.
-        self.operation_repo
+        if let Err(error) = self
+            .operation_repo
             .record_dispatch_attempt(&OperationId::new(row.operation_id.clone()).map_err(|e| {
                 ChvError::Internal {
                     reason: format!("invalid operation_id: {e}"),
                 }
             })?)
             .await
-            .map_err(|e| ChvError::Internal {
+        {
+            if inject_nmi_admitted {
+                // The admitted half-open probe never reached the RPC; release
+                // it so a later tick can retry admission.
+                client.release_inject_nmi_vm_admission();
+            }
+            return Err(ChvError::Internal {
                 reason: format!(
-                    "failed to record the dispatch attempt for {}: {e}",
+                    "failed to record the dispatch attempt for {}: {error}",
                     row.operation_id
                 ),
-            })?;
+            });
+        }
 
         let ack = match row.operation_type.as_str() {
             // "RecreateVm" is the #368 P2 re-drive: dispatched exactly like
@@ -7791,6 +8907,18 @@ impl Orchestrator {
                     )
                     .await
             }
+            "InjectNmiVm" => {
+                *nmi_send_started = true;
+                client
+                    .inject_nmi_vm_admitted(
+                        node_id,
+                        &row.resource_id,
+                        &generation,
+                        &row.operation_id,
+                        None,
+                    )
+                    .await
+            }
             "CoredumpVm" => {
                 let Some(destination) = coredump_payload_destination(row) else {
                     return self
@@ -8006,7 +9134,10 @@ impl Orchestrator {
         };
 
         let lane = Self::inline_dispatch_lane(row, *copy_send_started);
-        match self.apply_dispatch_ack(row, node_id, &ack, lane).await {
+        match self
+            .apply_dispatch_ack(row, node_id, &ack, lane, *nmi_send_started)
+            .await
+        {
             Ok(()) => Ok(()),
             Err(DispatchAckError::Agent(_)) => match ack {
                 Err(error) => Err(error),
@@ -8015,6 +9146,11 @@ impl Orchestrator {
                 }),
             },
             Err(DispatchAckError::Store(error)) => Err(error),
+            Err(DispatchAckError::NmiPersistence { error, recovery }) => {
+                self.enqueue_pending_inject_nmi_recovery(row.clone(), *recovery);
+                *ack_store_error = true;
+                Err(error)
+            }
             Err(DispatchAckError::ObservationStore { error, message }) => {
                 warn!(
                     operation_id = %row.operation_id,
@@ -8046,6 +9182,7 @@ impl Orchestrator {
         node_id: &str,
         ack: &'a Result<control_plane_node_api::control_plane_node_api::AckResponse, ChvError>,
         lane: DispatchLane,
+        nmi_send_started: bool,
     ) -> Result<(), DispatchAckError<'a>> {
         match ack {
             Ok(result) => {
@@ -8115,15 +9252,38 @@ impl Orchestrator {
                     if async_execution {
                         // The executor is still running. Leave the row
                         // non-terminal (no status write, no topology revert,
-                        // no `snapshot_op` clear) and schedule a re-dispatch
-                        // that replays the same operation id.
-                        return self
-                            .poll_core_operation_execution(
+                        // no `snapshot_op` clear). A Core-managed NMI is
+                        // observed directly through its durable Core journal
+                        // and stays `Running` (never claimable); the other
+                        // async families keep their replay schedule.
+                        let message = "core-managed operation is still executing on the node";
+                        if is_core_managed_inject_nmi_row(row) {
+                            if let Err(error) = self
+                                .schedule_core_inject_nmi_observation(row, message)
+                                .await
+                            {
+                                return Err(inject_nmi_or_store(
+                                    row,
+                                    error,
+                                    InjectNmiRecoveryAction::Observe {
+                                        message: message.to_string(),
+                                        next_attempt_unix_ms: now_unix_ms(),
+                                    },
+                                ));
+                            }
+                            return Ok(());
+                        }
+                        if let Err(error) = self.poll_core_operation_execution(row, message).await {
+                            return Err(inject_nmi_or_store(
                                 row,
-                                "core-managed operation is still executing on the node",
-                            )
-                            .await
-                            .map_err(DispatchAckError::Store);
+                                error,
+                                InjectNmiRecoveryAction::Observe {
+                                    message: message.to_string(),
+                                    next_attempt_unix_ms: now_unix_ms(),
+                                },
+                            ));
+                        }
+                        return Ok(());
                     }
                     // Outside the execution-acked set (the snapshot/volume/VM
                     // kinds, managed create/resize/restore rows, and
@@ -8167,9 +9327,13 @@ impl Orchestrator {
                     updated_unix_ms: now_unix_ms(),
                 };
 
-                self.apply_terminal_ack_outcome(row, &status_update)
-                    .await
-                    .map_err(DispatchAckError::Store)?;
+                if let Err(error) = self.apply_terminal_ack_outcome(row, &status_update).await {
+                    return Err(inject_nmi_or_store(
+                        row,
+                        error,
+                        InjectNmiRecoveryAction::Terminal(status_update),
+                    ));
+                }
 
                 info!(
                     operation_id = %row.operation_id,
@@ -8333,6 +9497,81 @@ impl Orchestrator {
                         return Err(DispatchAckError::Agent(e));
                     }
                 }
+                // #1249 review: a Core-managed NMI failure that provably
+                // happened before the RPC (`nmi_send_started == false`) and is
+                // not a deterministic typed refusal is pre-send. Hand it to
+                // `handle_dispatch_error`, which applies the bounded retry /
+                // truthful exhaustion policy (and still respects any earlier
+                // dispatch attempt) instead of entering Core-journal
+                // observation that would wedge a row whose journal row was
+                // never created. `Unimplemented` keeps its terminal fast-fail.
+                if is_core_managed_inject_nmi_row(row)
+                    && !nmi_send_started
+                    && !matches!(e, ChvError::Unimplemented { .. })
+                    && core_inject_nmi_refusal_code(e).is_none()
+                {
+                    return Err(DispatchAckError::Agent(e));
+                }
+
+                // #1249: legacy NMI dispatch errors never retry/re-deliver.
+                // Preserve typed refusal codes; every other non-Unimplemented
+                // outcome (timeout/transport/lost ack) terminalises once as
+                // INJECT_NMI_VM_OUTCOME_UNKNOWN. Marked Core rows retain the
+                // deterministic refusal handling but their ambiguous outcomes
+                // still observe the Core journal through the family below.
+                if row.operation_type == "InjectNmiVm" {
+                    if !is_core_managed_inject_nmi_row(row) {
+                        if !matches!(e, ChvError::Unimplemented { .. }) {
+                            let status_update = Self::legacy_inject_nmi_error_status_update(row, e)
+                                .map_err(DispatchAckError::Store)?;
+                            let code = status_update.error_code.clone().unwrap_or_default();
+                            if let Err(error) =
+                                self.apply_terminal_ack_outcome(row, &status_update).await
+                            {
+                                return Err(inject_nmi_or_store(
+                                    row,
+                                    error,
+                                    InjectNmiRecoveryAction::Terminal(status_update),
+                                ));
+                            }
+                            info!(
+                                operation_id = %row.operation_id,
+                                node_id = row.node_id.as_deref().unwrap_or("-"),
+                                error_code = %code,
+                                "legacy NMI dispatch failed; terminalised once without retry"
+                            );
+                            return Ok(());
+                        }
+                    } else {
+                        if let Some(code) = core_inject_nmi_refusal_code(e) {
+                            let status_update = OperationStatusUpdateInput {
+                                operation_id: OperationId::new(row.operation_id.clone()).map_err(
+                                    |error| {
+                                        DispatchAckError::Store(ChvError::Internal {
+                                            reason: format!("invalid operation_id: {error}"),
+                                        })
+                                    },
+                                )?,
+                                status: OperationStatus::Failed,
+                                error_code: Some(code),
+                                error_message: Some(e.to_string()),
+                                observed_generation: None,
+                                updated_by: Some("orchestrator".into()),
+                                updated_unix_ms: now_unix_ms(),
+                            };
+                            if let Err(error) =
+                                self.apply_terminal_ack_outcome(row, &status_update).await
+                            {
+                                return Err(inject_nmi_or_store(
+                                    row,
+                                    error,
+                                    InjectNmiRecoveryAction::Terminal(status_update),
+                                ));
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
                 // #938 review: for the core-managed async execution family a
                 // retryable dispatch error leaves the execution state UNKNOWN
                 // — the agent may have journaled and started the copy before
@@ -8354,13 +9593,35 @@ impl Orchestrator {
                     if self.terminalise_if_superseded(row).await {
                         return Ok(());
                     }
-                    return self
-                        .poll_core_operation_execution(
+                    let message =
+                        "core-managed operation execution state is unknown after a dispatch error";
+                    if is_core_managed_inject_nmi_row(row) {
+                        if let Err(error) = self
+                            .schedule_core_inject_nmi_observation(row, message)
+                            .await
+                        {
+                            return Err(inject_nmi_or_store(
+                                row,
+                                error,
+                                InjectNmiRecoveryAction::Observe {
+                                    message: message.to_string(),
+                                    next_attempt_unix_ms: now_unix_ms(),
+                                },
+                            ));
+                        }
+                        return Ok(());
+                    }
+                    if let Err(error) = self.poll_core_operation_execution(row, message).await {
+                        return Err(inject_nmi_or_store(
                             row,
-                            "core-managed operation execution state is unknown after a dispatch error",
-                        )
-                        .await
-                        .map_err(DispatchAckError::Store);
+                            error,
+                            InjectNmiRecoveryAction::Observe {
+                                message: message.to_string(),
+                                next_attempt_unix_ms: now_unix_ms(),
+                            },
+                        ));
+                    }
+                    return Ok(());
                 }
                 // #988 round 2: only a non-retryable refusal writes a
                 // terminal row here. Every other dispatch error returns to
@@ -8476,13 +9737,20 @@ impl Orchestrator {
                     // The terminal status write, the Attach/Detach topology
                     // revert (when present) and the snapshot-marker clear all
                     // commit together (#988 round 2).
-                    self.complete_terminal_and_clear_snapshot_intent(
-                        row,
-                        &status_update,
-                        TerminalStatusGuard::Unconditional,
-                    )
-                    .await
-                    .map_err(DispatchAckError::Store)?;
+                    if let Err(error) = self
+                        .complete_terminal_and_clear_snapshot_intent(
+                            row,
+                            &status_update,
+                            TerminalStatusGuard::Unconditional,
+                        )
+                        .await
+                    {
+                        return Err(inject_nmi_or_store(
+                            row,
+                            error,
+                            InjectNmiRecoveryAction::Terminal(status_update),
+                        ));
+                    }
                 }
                 Err(DispatchAckError::Agent(e))
             }
@@ -8950,25 +10218,37 @@ impl Orchestrator {
     /// #947: read the node's Core journal for one execution operation and
     /// classify the outcome for the poll.
     ///
-    /// Returns [`CoreOperationObservation::NonTerminal`] for every outcome
-    /// that is not a positively identified terminal row: non-terminal states,
-    /// `NOT_FOUND`, `IDENTITY_MISMATCH`, `OBSERVATION_UNSUPPORTED`,
-    /// `UNSPECIFIED`, an old agent (`UNIMPLEMENTED`), timeout, transport
-    /// failure, and any control-plane-side identity disagreement. A read is an
-    /// observation aid; it terminalises nothing on its own. `None` means the
-    /// read could not be attempted (unbuildable identity), which is treated
-    /// identically.
+    /// Returns [`CoreOperationObservation::NotFound`] only for a positively
+    /// identified `NOT_FOUND` response (the generic poll treats it as
+    /// fail-closed `NonTerminal`; only Core-managed NMI classifies it using
+    /// durable dispatch-attempt history). Returns
+    /// [`CoreOperationObservation::NonTerminal`] for every other non-terminal
+    /// outcome: non-terminal states, `IDENTITY_MISMATCH`,
+    /// `OBSERVATION_UNSUPPORTED`, `UNSPECIFIED`, an old agent (`UNIMPLEMENTED`),
+    /// timeout, transport failure, and any control-plane-side identity
+    /// disagreement. A read is an observation aid; it terminalises nothing on
+    /// its own. `None` means the read could not be attempted (unbuildable
+    /// identity), which is treated identically.
     async fn observe_core_operation_status(
         &self,
         row: &AcceptedOperationRow,
     ) -> Option<CoreOperationObservation> {
         use control_plane_node_api::control_plane_node_api::CoreOperationState;
-        let node_id = row.node_id.as_deref()?;
+        let Some(node_id) = row.node_id.as_deref().filter(|id| !id.trim().is_empty()) else {
+            return Some(CoreOperationObservation::UnresolvedNode {
+                reason: "operation has no dispatch node".to_string(),
+            });
+        };
         let (kind, subject_id, generation) = core_operation_status_identity(row)?;
         let node_repo = NodeRepository::new(self.pool.clone());
         let resolved = match resolve_node_endpoint(&node_repo, &self.agent_transport, node_id).await
         {
             Ok(resolved) => resolved,
+            Err(ChvError::NotFound { .. }) => {
+                return Some(CoreOperationObservation::UnresolvedNode {
+                    reason: format!("node {node_id} is absent from the node inventory"),
+                });
+            }
             Err(error) => {
                 debug!(
                     operation_id = %row.operation_id,
@@ -9147,9 +10427,9 @@ impl Orchestrator {
                     assessment: operation.recovery_assessment.clone(),
                 })
             }
+            CoreOperationState::NotFound => Some(CoreOperationObservation::NotFound),
             CoreOperationState::Accepted
             | CoreOperationState::Running
-            | CoreOperationState::NotFound
             | CoreOperationState::IdentityMismatch
             | CoreOperationState::ObservationUnsupported
             | CoreOperationState::Unspecified => Some(CoreOperationObservation::NonTerminal),
@@ -9375,7 +10655,21 @@ impl Orchestrator {
                     reason: format!("failed to read started_at for {}: {e}", row.operation_id),
                 })?;
         let anchor = match started_at.as_deref().filter(|value| !value.is_empty()) {
-            Some(value) => chv_common::datetime::parse_rfc3339(value).ok(),
+            Some(value) => match chv_common::datetime::parse_rfc3339(value) {
+                Ok(anchor) => Some(anchor),
+                Err(error) => {
+                    // `mark_started_once` only fills NULL/empty anchors, so a
+                    // malformed non-empty value must degrade explicitly
+                    // instead of leaving the operation unbounded forever.
+                    warn!(
+                        operation_id = %row.operation_id,
+                        started_at = %value,
+                        error = %error,
+                        "malformed started_at anchor for execution observation; using the degraded cadence"
+                    );
+                    None
+                }
+            },
             None => {
                 let started_at_value = chv_common::datetime::format_rfc3339(now);
                 self.operation_repo
@@ -9390,10 +10684,12 @@ impl Orchestrator {
                 Some(now)
             }
         };
-        let elapsed = anchor.map(|anchor| now - anchor);
-        let degraded = elapsed.is_some_and(|elapsed| {
-            elapsed >= time::Duration::seconds(CORE_OPERATION_POLL_WINDOW_SECONDS)
-        });
+        let degraded = match anchor {
+            Some(anchor) => {
+                now - anchor >= time::Duration::seconds(CORE_OPERATION_POLL_WINDOW_SECONDS)
+            }
+            None => true,
+        };
         let interval = if degraded {
             CORE_OPERATION_DEGRADED_POLL_INTERVAL_SECONDS
         } else {
@@ -9432,7 +10728,10 @@ impl Orchestrator {
             Some(CoreOperationObservation::PartialResizePending { error_message }) => {
                 partial_resize_pending = Some(error_message);
             }
-            Some(CoreOperationObservation::NonTerminal) | None => {}
+            Some(CoreOperationObservation::NotFound)
+            | Some(CoreOperationObservation::UnresolvedNode { .. })
+            | Some(CoreOperationObservation::NonTerminal)
+            | None => {}
         }
 
         // Poll without burning the failure budget: a still-running (or
@@ -11090,6 +12389,53 @@ struct AcceptedOperationRow {
     volume_resize_operation_id: Option<String>,
 }
 
+/// #1249 review: minimal row shape read by the NMI reaper for stale Running
+/// operations. Only identity, generation, and effective placement node are
+/// needed for legacy ambiguity terminalisation or Core journal observation.
+#[derive(sqlx::FromRow)]
+struct StaleRunningInjectNmiRow {
+    operation_id: String,
+    idempotency_key: String,
+    operation_type: String,
+    resource_kind: String,
+    resource_id: String,
+    desired_generation: Option<i64>,
+    expected_generation: Option<i64>,
+    /// Immutable dispatch target pinned at acceptance. Preferred over live VM
+    /// placement for legacy-null compatibility rows.
+    dispatch_node_id: Option<String>,
+    /// Live placement fallback for pre-dispatch-node legacy rows.
+    node_id: Option<String>,
+    correlation_id: Option<String>,
+}
+
+impl StaleRunningInjectNmiRow {
+    fn into_accepted_operation_row(self) -> AcceptedOperationRow {
+        AcceptedOperationRow {
+            operation_id: self.operation_id,
+            idempotency_key: self.idempotency_key,
+            operation_type: self.operation_type,
+            resource_kind: self.resource_kind,
+            resource_id: self.resource_id,
+            desired_generation: self.desired_generation,
+            expected_generation: self.expected_generation,
+            node_id: self.dispatch_node_id.or(self.node_id),
+            correlation_id: self.correlation_id,
+            volume_storage_class: None,
+            volume_capacity_bytes: None,
+            volume_image_type: None,
+            volume_migratable: None,
+            volume_kind: None,
+            volume_owner_id: None,
+            export_ref: None,
+            volume_attached_vm_id: None,
+            volume_desired_generation: None,
+            volume_resize_to_bytes: None,
+            volume_resize_operation_id: None,
+        }
+    }
+}
+
 /// Derive the desired-topology revert for a terminal Attach/Detach failure
 /// (review major 4).
 ///
@@ -11404,7 +12750,9 @@ fn now_unix_ms() -> i64 {
 mod tests {
     use super::*;
     use chv_controlplane_store::test_util::create_test_pool;
-    use chv_controlplane_store::{NfsMountInput, NfsMountStatus, NFS_MOUNT_STALE_AFTER_MS};
+    use chv_controlplane_store::{
+        NfsMountInput, NfsMountStatus, INJECT_NMI_AUTHORITY_PREFIX, NFS_MOUNT_STALE_AFTER_MS,
+    };
     use control_plane_node_api::control_plane_node_api as proto;
 
     /// The exact production claim statements (#1081): aliases keep the
@@ -21682,6 +23030,12 @@ mod tests {
         /// #935: every `CoredumpVm` request, answered with OK, so tests can
         /// pin the destination the CP threaded.
         coredump_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::CoredumpVmRequest>>>,
+        /// #1249: every `InjectNmiVm` request, so tests can pin dispatch.
+        inject_nmi_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::InjectNmiVmRequest>>>,
+        /// #1249: every `GetOperationStatus` request, so tests can pin the
+        /// Core operation identity the orchestrator derives for NMI.
+        operation_status_requests:
+            std::sync::Arc<std::sync::Mutex<Vec<proto::GetOperationStatusRequest>>>,
         /// #947: programmable `GetOperationStatus` answer. `None` is the
         /// pre-#947 agent (gRPC UNIMPLEMENTED); `Some(..)` reports the
         /// configured observation, or the configured error status.
@@ -21739,6 +23093,8 @@ mod tests {
                 reboot_calls: Default::default(),
                 resize_calls: Default::default(),
                 coredump_calls: Default::default(),
+                inject_nmi_calls: Default::default(),
+                operation_status_requests: Default::default(),
                 operation_status: Default::default(),
             }
         }
@@ -21780,6 +23136,8 @@ mod tests {
             reboot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            inject_nmi_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            operation_status_requests: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             operation_status: Default::default(),
         }
     }
@@ -21902,6 +23260,10 @@ mod tests {
                 return Err(status);
             }
             let inner = request.into_inner();
+            self.operation_status_requests
+                .lock()
+                .unwrap()
+                .push(inner.clone());
             let meta = inner.meta.unwrap_or_default();
             let external_operation_id = configured
                 .external_operation_id
@@ -22253,6 +23615,67 @@ mod tests {
             _request: tonic::Request<proto::PowerButtonVmRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented(""))
+        }
+
+        async fn inject_nmi_vm(
+            &self,
+            request: tonic::Request<proto::InjectNmiVmRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            let inner = request.into_inner();
+            let op_id = inner
+                .meta
+                .as_ref()
+                .map(|m| m.operation_id.clone())
+                .unwrap_or_default();
+            self.inject_nmi_calls.lock().unwrap().push(inner);
+            if let Some(ack) = self.ack_override("inject_nmi_vm") {
+                if ack.error_code == chv_errors::STALE_GENERATION_REFUSAL {
+                    return Err(stale_generation_refusal_status(&ack.human_summary));
+                }
+                if ack.status == "__transport_error__" {
+                    return Err(tonic::Status::unavailable(ack.human_summary));
+                }
+                if ack.status == "__unimplemented__" {
+                    return Err(tonic::Status::unimplemented(ack.human_summary));
+                }
+                if ack.status == "__failed_precondition__" {
+                    let mut status = tonic::Status::failed_precondition(format!(
+                        "{}: {}",
+                        ack.error_code, ack.human_summary
+                    ));
+                    if let Ok(value) =
+                        tonic::metadata::MetadataValue::try_from(ack.error_code.as_str())
+                    {
+                        status
+                            .metadata_mut()
+                            .insert(chv_errors::REFUSAL_CODE_METADATA_KEY, value);
+                    }
+                    return Err(status);
+                }
+                if ack.omit_result {
+                    return Ok(tonic::Response::new(proto::AckResponse { result: None }));
+                }
+                return Ok(tonic::Response::new(proto::AckResponse {
+                    result: Some(proto::ResultMeta {
+                        operation_id: op_id,
+                        status: ack.status,
+                        node_observed_generation: "1".to_string(),
+                        error_code: ack.error_code,
+                        human_summary: ack.human_summary,
+                        receiver_url: String::new(),
+                    }),
+                }));
+            }
+            Ok(tonic::Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: op_id,
+                    status: chv_common::ACK_STATUS_OK.to_string(),
+                    node_observed_generation: "1".to_string(),
+                    error_code: String::new(),
+                    human_summary: "nmi injected".to_string(),
+                    receiver_url: String::new(),
+                }),
+            }))
         }
 
         async fn attach_volume(
@@ -23170,6 +24593,91 @@ mod tests {
         .await;
     }
 
+    /// #1249: seed a VM NMI operation under an explicit node authority:
+    /// a node/inventory row, a VM placed on it, and an Accepted `InjectNmiVm`
+    /// journal row. Core-managed rows carry the durable NMI authority marker
+    /// on their idempotency key; legacy rows keep the historical unmarked key.
+    async fn seed_inject_nmi_op_with_authority(
+        pool: &StorePool,
+        node_id: &str,
+        vm_id: &str,
+        op_id: &str,
+        authority: &str,
+    ) {
+        seed_node(pool, node_id).await;
+        seed_copy_node(pool, node_id, authority, false).await;
+        seed_vm(pool, vm_id, node_id).await;
+        seed_accepted_op(
+            pool,
+            op_id,
+            "vm",
+            vm_id,
+            "InjectNmiVm",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        if authority == "core-managed" {
+            sqlx::query("UPDATE operations SET idempotency_key = ? WHERE operation_id = ?")
+                .bind(format!(
+                    "{INJECT_NMI_AUTHORITY_PREFIX}core-managed;idem-{op_id}"
+                ))
+                .bind(op_id)
+                .execute(pool)
+                .await
+                .expect("mark Core-managed InjectNmiVm operation");
+        }
+    }
+
+    /// #1249: seed a legacy/unmarked NMI operation.
+    async fn seed_inject_nmi_op(pool: &StorePool, node_id: &str, vm_id: &str, op_id: &str) {
+        seed_inject_nmi_op_with_authority(pool, node_id, vm_id, op_id, "legacy").await;
+    }
+
+    /// #1249: seed a Core-managed/marked NMI operation.
+    async fn seed_core_inject_nmi_op(pool: &StorePool, node_id: &str, vm_id: &str, op_id: &str) {
+        seed_inject_nmi_op_with_authority(pool, node_id, vm_id, op_id, "core-managed").await;
+    }
+
+    /// #1249: make all queued Core NMI journal observations due now without
+    /// waiting out the production observation cadence.
+    fn backdate_pending_inject_nmi_observations(orchestrator: &Orchestrator) {
+        let mut queue = orchestrator
+            .pending_inject_nmi_recoveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for entry in queue.iter_mut() {
+            if let InjectNmiRecoveryAction::Observe {
+                next_attempt_unix_ms,
+                ..
+            } = &mut entry.action
+            {
+                *next_attempt_unix_ms = 0;
+            }
+        }
+    }
+
+    /// Read a rendered Prometheus counter value (zero when absent).
+    fn metric_counter_value(render: &str, name: &str) -> f64 {
+        render
+            .lines()
+            .find(|line| line.starts_with(name) && !line.starts_with('#'))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(0.0)
+    }
+
+    /// #1249: whether a row can be claimed for another dispatch.
+    async fn claimable_count(pool: &StorePool, op_id: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations \
+             WHERE operation_id = ? AND status IN ('Accepted', 'RetryPending')",
+        )
+        .bind(op_id)
+        .fetch_one(pool)
+        .await
+        .expect("read claimable state")
+    }
+
     /// The operations row as the ops surface reads it: status, error
     /// code, error message, retry bookkeeping, and terminal timestamp.
     #[allow(clippy::type_complexity)]
@@ -23422,6 +24930,3511 @@ mod tests {
         assert_eq!(status, "Failed", "the terminal row stays terminal");
         assert_eq!(retry_count, 0);
         assert_eq!(next_retry_at, None);
+    }
+
+    /// #1249: a fresh `InjectNmiVm` row dispatches through the node client's
+    /// `inject_nmi_vm` RPC carrying the operation identity, and a terminal OK
+    /// ack marks the journal row Succeeded.
+    #[tokio::test]
+    async fn inject_nmi_dispatch_propagates_request_and_succeeds() {
+        let pool = create_test_pool().await;
+        seed_inject_nmi_op(&pool, "node-nmi-ok", "vm-nmi-ok", "op-nmi-ok").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "inject_nmi_vm",
+            chv_common::ACK_STATUS_OK,
+            "",
+            "vm NMI injected",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-nmi-ok", agent.clone());
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick dispatches the NMI");
+
+        let calls = agent.inject_nmi_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "exactly one NMI dispatch");
+        let request = &calls[0];
+        assert_eq!(request.node_id, "node-nmi-ok");
+        assert_eq!(request.vm_id, "vm-nmi-ok");
+        let meta = request.meta.as_ref().expect("request meta");
+        assert_eq!(meta.operation_id, "op-nmi-ok");
+        assert_eq!(meta.target_node_id, "node-nmi-ok");
+        assert_eq!(meta.desired_state_version, "1");
+
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-nmi-ok").await;
+        assert_eq!(status, "Succeeded");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+    }
+
+    /// #1249: an agent/Core admission refusal of a dispatched NMI arrives as
+    /// a typed `Precondition` (metadata refusal code -> node client ->
+    /// orchestrator). It terminalises the row with the contract code preserved
+    /// and preserves no retry budget; a non-running guest is deterministic for
+    /// this operation.
+    #[tokio::test]
+    async fn inject_nmi_typed_refusal_propagates_terminal_code_without_retry() {
+        let pool = create_test_pool().await;
+        seed_inject_nmi_op(&pool, "node-nmi-refuse", "vm-nmi-refuse", "op-nmi-refuse").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "inject_nmi_vm",
+            "__failed_precondition__",
+            "INJECT_NMI_VM_NOT_RUNNING",
+            "guest stopped before NMI admission",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-nmi-refuse", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick dispatches the NMI");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-nmi-refuse").await;
+        assert_eq!(status, "Failed");
+        assert_eq!(
+            error_code.as_deref(),
+            Some("INJECT_NMI_VM_NOT_RUNNING"),
+            "the typed refusal code must survive to the operation row"
+        );
+        let message = error_message.unwrap_or_default();
+        assert!(
+            message.contains("INJECT_NMI_VM_NOT_RUNNING")
+                && message.contains("guest stopped before NMI admission"),
+            "the refusal reason must ride the error message: {message:?}"
+        );
+        assert_eq!(retry_count, 0, "a deterministic refusal consumes no retry");
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+
+        orchestrator.tick().await.expect("later tick is a no-op");
+        assert_eq!(
+            agent.inject_nmi_calls.lock().unwrap().len(),
+            1,
+            "a terminal refused NMI is never re-dispatched"
+        );
+    }
+
+    /// #1249 review blocker: a legacy/unmarked NMI dispatch error is never
+    /// retried or re-delivered. An ambiguous post-send transport failure (the
+    /// guest may already have received the NMI) terminalises the row once as
+    /// `Failed` with `INJECT_NMI_VM_OUTCOME_UNKNOWN`, consumes no retry budget,
+    /// and never sends a second RPC across later ticks.
+    #[tokio::test]
+    async fn inject_nmi_legacy_ambiguous_dispatch_terminalises_once_without_retry() {
+        let pool = create_test_pool().await;
+        seed_inject_nmi_op(
+            &pool,
+            "node-nmi-legacy-amb",
+            "vm-nmi-legacy-amb",
+            "op-nmi-legacy-amb",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "inject_nmi_vm",
+            "__transport_error__",
+            "",
+            "connection lost after NMI send",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-nmi-legacy-amb", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("dispatch tick");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-nmi-legacy-amb").await;
+        assert_eq!(status, "Failed");
+        assert_eq!(
+            error_code.as_deref(),
+            Some("INJECT_NMI_VM_OUTCOME_UNKNOWN"),
+            "ambiguous legacy NMI outcome must be truthful and non-retryable"
+        );
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("connection lost after NMI send"),
+            "the dispatch error text must ride the terminal row: {error_message:?}"
+        );
+        assert_eq!(retry_count, 0, "legacy NMI never consumes a retry budget");
+        assert_eq!(next_retry_at, None, "no retry may be scheduled");
+        assert!(completed_at.is_some());
+        assert_eq!(agent.inject_nmi_calls.lock().unwrap().len(), 1);
+
+        orchestrator.tick().await.expect("second tick");
+        orchestrator.tick().await.expect("third tick");
+        let (status, error_code, _, retry_count, next_retry_at, _) =
+            op_row(&pool, "op-nmi-legacy-amb").await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("INJECT_NMI_VM_OUTCOME_UNKNOWN"));
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert_eq!(
+            agent.inject_nmi_calls.lock().unwrap().len(),
+            1,
+            "legacy NMI must never be redelivered after an ambiguous outcome"
+        );
+    }
+
+    /// #1249 review: a stale `Running` legacy NMI row is terminalised once as
+    /// an unknown outcome by the reaper, is never reset to `Accepted`, and is
+    /// never re-dispatched on later ticks.
+    #[tokio::test]
+    async fn inject_nmi_reaper_terminalises_stale_legacy_running_once_without_redispatch() {
+        let pool = create_test_pool().await;
+        let node = "node-nmi-reap-legacy";
+        let op = "op-nmi-reap-legacy";
+        seed_inject_nmi_op(&pool, node, "vm-nmi-reap-legacy", op).await;
+        sqlx::query(
+            "UPDATE operations SET status = 'Running', dispatch_attempts = 1, \
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-700 seconds') \
+             WHERE operation_id = ?",
+        )
+        .bind(op)
+        .execute(&pool)
+        .await
+        .expect("age legacy Running NMI row");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "inject_nmi_vm",
+            chv_common::ACK_STATUS_OK,
+            "",
+            "vm NMI injected",
+        );
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        assert_eq!(
+            orchestrator.reap_stuck_operations().await.expect("reap"),
+            1,
+            "the stale legacy NMI row terminalises once"
+        );
+
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(
+            error_code.as_deref(),
+            Some("INJECT_NMI_VM_OUTCOME_UNKNOWN"),
+            "an interrupted legacy NMI has an unknown guest outcome"
+        );
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("interrupted while Running"),
+            "the reaper cause must be truthful: {error_message:?}"
+        );
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+        assert!(
+            agent.inject_nmi_calls.lock().unwrap().is_empty(),
+            "the reaper must never send an NMI RPC"
+        );
+
+        orchestrator.tick().await.expect("later tick is inert");
+        assert!(
+            agent.inject_nmi_calls.lock().unwrap().is_empty(),
+            "a terminalised legacy NMI is not claimable or re-dispatched"
+        );
+        let (status, error_code, _, retry_count, next_retry_at, _) = op_row(&pool, op).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("INJECT_NMI_VM_OUTCOME_UNKNOWN"));
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+    }
+
+    /// #1249 review: a stale `Running` Core-managed NMI row is never reset to
+    /// `Accepted`. The reaper observes the Core journal directly: a terminal
+    /// journal row reconciles the CP row, and `InspectRequired` is surfaced on
+    /// the non-terminal row without another NMI RPC.
+    #[tokio::test]
+    async fn inject_nmi_reaper_observes_core_journal_without_redispatch() {
+        for (label, core_status, expected_status) in [
+            (
+                "inspect required",
+                MockOperationStatus {
+                    state: proto::CoreOperationState::InspectRequired,
+                    recovery_assessment: "revision=1 classification=AmbiguousPreserve".into(),
+                    ..Default::default()
+                },
+                None,
+            ),
+            (
+                "journal succeeded",
+                MockOperationStatus {
+                    state: proto::CoreOperationState::Succeeded,
+                    ..Default::default()
+                },
+                Some("Succeeded"),
+            ),
+        ] {
+            let pool = create_test_pool().await;
+            let node = "node-nmi-reap-core";
+            let op = "op-nmi-reap-core";
+            seed_core_inject_nmi_op(&pool, node, "vm-nmi-reap-core", op).await;
+            sqlx::query(
+                "UPDATE operations SET status = 'Running', dispatch_attempts = 1, \
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-700 seconds') \
+                 WHERE operation_id = ?",
+            )
+            .bind(op)
+            .execute(&pool)
+            .await
+            .expect("age Core Running NMI row");
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            agent.set_ack(
+                "inject_nmi_vm",
+                chv_common::ACK_STATUS_OK,
+                "",
+                "vm NMI injected",
+            );
+            agent.set_operation_status(core_status);
+            spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            let reaped = orchestrator.reap_stuck_operations().await.expect("reap");
+            assert!(
+                agent.inject_nmi_calls.lock().unwrap().is_empty(),
+                "{label}: the reaper must never re-dispatch an NMI"
+            );
+            let requests = agent.operation_status_requests.lock().unwrap().clone();
+            assert_eq!(requests.len(), 1, "{label}: Core journal observed directly");
+            assert_eq!(
+                requests[0].kind,
+                proto::CoreOperationKind::InjectNmiVm as i32,
+                "{label}"
+            );
+
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op).await;
+            match expected_status {
+                Some(expected_status) => {
+                    assert_eq!(reaped, 1, "{label}");
+                    assert_eq!(status, expected_status, "{label}");
+                    assert_eq!(error_code, None, "{label}");
+                    assert_eq!(retry_count, 0, "{label}");
+                    assert_eq!(next_retry_at, None, "{label}");
+                    assert!(completed_at.is_some(), "{label}");
+                }
+                None => {
+                    assert_eq!(reaped, 0, "{label}: non-terminal row is not re-queued");
+                    assert_eq!(status, "Running", "{label}: stays non-terminal");
+                    assert_eq!(error_code, None, "{label}");
+                    assert_eq!(
+                        error_message.as_deref(),
+                        Some(CORE_OPERATION_INSPECT_REQUIRED_MESSAGE),
+                        "{label}: operator inspection is surfaced"
+                    );
+                    assert_eq!(retry_count, 0, "{label}");
+                    assert_eq!(next_retry_at, None, "{label}");
+                    assert_eq!(completed_at, None, "{label}");
+                    let claimable: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM operations \
+                         WHERE operation_id = ? AND status IN ('Accepted', 'RetryPending')",
+                    )
+                    .bind(op)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read claimable state");
+                    assert_eq!(
+                        claimable, 0,
+                        "{label}: row is not claimable/re-dispatchable"
+                    );
+                }
+            }
+
+            orchestrator.tick().await.expect("later tick is inert");
+            assert!(
+                agent.inject_nmi_calls.lock().unwrap().is_empty(),
+                "{label}: later ticks must not re-dispatch the NMI"
+            );
+        }
+    }
+
+    /// #1249 M1: the reaper hands a stale Core-managed Running NMI row to the
+    /// shared direct Core-journal observation. It anchors `started_at` once,
+    /// schedules the short (2 s) cadence instead of polling every tick, never
+    /// rewrites `updated_at` while the observation message is unchanged, and
+    /// counts `InspectRequired` once instead of on every observation. The
+    /// pending entry is deduplicated, retained until a terminal journal
+    /// outcome, and never causes a second NMI RPC.
+    #[tokio::test]
+    async fn inject_nmi_reaper_core_observation_cadence_dedup_and_metric_once() {
+        let pool = create_test_pool().await;
+        let node = "node-nmi-reap-cadence";
+        let vm = "vm-nmi-reap-cadence";
+        let op = "op-nmi-reap-cadence";
+        seed_core_inject_nmi_op(&pool, node, vm, op).await;
+        sqlx::query(
+            "UPDATE operations SET status = 'Running', dispatch_attempts = 1, \
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-700 seconds') \
+             WHERE operation_id = ?",
+        )
+        .bind(op)
+        .execute(&pool)
+        .await
+        .expect("age Core Running NMI row");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::InspectRequired,
+            recovery_assessment: "revision=1 classification=AmbiguousPreserve".into(),
+            ..Default::default()
+        });
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        {
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let before = now_unix_ms();
+            let reaped = orchestrator
+                .reap_stuck_operations()
+                .await
+                .expect("reaper observation");
+            let after = now_unix_ms();
+            assert_eq!(reaped, 0, "a non-terminal Core row is not terminalised");
+
+            assert!(
+                agent.inject_nmi_calls.lock().unwrap().is_empty(),
+                "the reaper must never re-dispatch an NMI"
+            );
+            assert_eq!(
+                agent.operation_status_requests.lock().unwrap().len(),
+                1,
+                "the reaper observes the Core journal once"
+            );
+            let started_at: Option<String> =
+                sqlx::query_scalar("SELECT started_at FROM operations WHERE operation_id = ?")
+                    .bind(op)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read started_at");
+            assert!(
+                started_at.as_deref().is_some_and(|value| !value.is_empty()),
+                "the reaper observation anchors started_at once"
+            );
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op).await;
+            assert_eq!(status, "Running");
+            assert_eq!(error_code, None);
+            assert_eq!(
+                error_message.as_deref(),
+                Some(CORE_OPERATION_INSPECT_REQUIRED_MESSAGE)
+            );
+            assert_eq!(retry_count, 0);
+            assert_eq!(next_retry_at, None);
+            assert_eq!(completed_at, None);
+            assert_eq!(claimable_count(&pool, op).await, 0);
+            assert_eq!(
+                metric_counter_value(
+                    &handle.render(),
+                    "orchestrator_core_operation_inspect_required_total"
+                ),
+                1.0,
+                "the transition into InspectRequired is counted once"
+            );
+            {
+                let pending = orchestrator
+                    .pending_inject_nmi_recoveries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                assert_eq!(pending.len(), 1, "one deduplicated pending observation");
+                match &pending[0].action {
+                    InjectNmiRecoveryAction::Observe {
+                        message,
+                        next_attempt_unix_ms,
+                    } => {
+                        assert_eq!(message, CORE_OPERATION_INSPECT_REQUIRED_MESSAGE);
+                        assert!(
+                            *next_attempt_unix_ms >= before + 1_000
+                                && *next_attempt_unix_ms <= after + 5_000,
+                            "fresh Core observation uses the short cadence: next={next_attempt_unix_ms} before={before} after={after}"
+                        );
+                    }
+                    other => panic!("expected a pending Core observation, got {other:?}"),
+                }
+            }
+
+            // Make any accidental rewrite observable and emulate an old
+            // updated_at that would also make the generic reaper select it.
+            sqlx::query(
+                "UPDATE operations SET updated_at = '2026-01-01T00:00:00Z' WHERE operation_id = ?",
+            )
+            .bind(op)
+            .execute(&pool)
+            .await
+            .expect("pin updated_at");
+
+            // Immediate tick: the pending observation is not due, and the
+            // reaper must skip the row because the queue owns it.
+            orchestrator.tick().await.expect("not-yet-due tick");
+            assert_eq!(
+                agent.operation_status_requests.lock().unwrap().len(),
+                1,
+                "due-gated recovery must not observe early"
+            );
+            let (_, _, _, _, _, _) = op_row(&pool, op).await;
+            let updated_at: String =
+                sqlx::query_scalar("SELECT updated_at FROM operations WHERE operation_id = ?")
+                    .bind(op)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read updated_at");
+            assert_eq!(
+                updated_at, "2026-01-01T00:00:00Z",
+                "the reaper must not observe a pending row independently"
+            );
+            assert_eq!(
+                orchestrator
+                    .pending_inject_nmi_recoveries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
+                1,
+                "a duplicate pending entry must not be created"
+            );
+
+            // Backdate the pending cadence so the next observation is due and
+            // returns the same InspectRequired message.
+            backdate_pending_inject_nmi_observations(&orchestrator);
+            orchestrator.tick().await.expect("due observation tick");
+            assert_eq!(
+                agent.operation_status_requests.lock().unwrap().len(),
+                2,
+                "the due pending observation reads the Core journal"
+            );
+            let (status, _, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op).await;
+            assert_eq!(status, "Running");
+            assert_eq!(
+                error_message.as_deref(),
+                Some(CORE_OPERATION_INSPECT_REQUIRED_MESSAGE)
+            );
+            assert_eq!(retry_count, 0);
+            assert_eq!(next_retry_at, None);
+            assert_eq!(completed_at, None);
+            let started_at_after: Option<String> =
+                sqlx::query_scalar("SELECT started_at FROM operations WHERE operation_id = ?")
+                    .bind(op)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read started_at after observation");
+            assert_eq!(
+                started_at_after, started_at,
+                "the first observation keeps anchoring started_at"
+            );
+            let updated_at: String =
+                sqlx::query_scalar("SELECT updated_at FROM operations WHERE operation_id = ?")
+                    .bind(op)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read updated_at after observation");
+            assert_eq!(
+                updated_at, "2026-01-01T00:00:00Z",
+                "an unchanged observation message must not churn updated_at"
+            );
+            assert_eq!(
+                metric_counter_value(
+                    &handle.render(),
+                    "orchestrator_core_operation_inspect_required_total"
+                ),
+                1.0,
+                "repeated InspectRequired observations must not inflate the counter"
+            );
+            assert_eq!(
+                orchestrator
+                    .pending_inject_nmi_recoveries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
+                1,
+                "the pending entry is replaced in place, not duplicated"
+            );
+            assert!(agent.inject_nmi_calls.lock().unwrap().is_empty());
+
+            // A terminal journal outcome drops the pending entry and lands the
+            // result without ever sending another NMI.
+            agent.set_operation_status(MockOperationStatus {
+                state: proto::CoreOperationState::Succeeded,
+                ..Default::default()
+            });
+            backdate_pending_inject_nmi_observations(&orchestrator);
+            orchestrator
+                .tick()
+                .await
+                .expect("terminal observation tick");
+            let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op).await;
+            assert_eq!(status, "Succeeded");
+            assert_eq!(error_code, None);
+            assert_eq!(retry_count, 0);
+            assert_eq!(next_retry_at, None);
+            assert!(completed_at.is_some());
+            assert_eq!(agent.operation_status_requests.lock().unwrap().len(), 3);
+            assert!(agent.inject_nmi_calls.lock().unwrap().is_empty());
+            assert!(
+                orchestrator
+                    .pending_inject_nmi_recoveries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_empty(),
+                "the pending observation entry is dropped after terminalisation"
+            );
+        }
+    }
+
+    /// #1249 M1: a Core NMI observation past the 30-minute execution window
+    /// keeps the original `started_at`, moves to the degraded 60-second
+    /// cadence, surfaces the public-safe long-running message and metric, and
+    /// still never re-dispatches or rewrites `updated_at` on an unchanged
+    /// message.
+    #[tokio::test]
+    async fn inject_nmi_reaper_core_observation_degrades_cadence_and_long_running() {
+        let pool = create_test_pool().await;
+        let node = "node-nmi-reap-degraded";
+        let vm = "vm-nmi-reap-degraded";
+        let op = "op-nmi-reap-degraded";
+        seed_core_inject_nmi_op(&pool, node, vm, op).await;
+        sqlx::query(
+            "UPDATE operations SET status = 'Running', dispatch_attempts = 1, \
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-700 seconds'), \
+                    started_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-31 minutes') \
+             WHERE operation_id = ?",
+        )
+        .bind(op)
+        .execute(&pool)
+        .await
+        .expect("age Core Running NMI row with old started_at");
+        let old_started_at: String =
+            sqlx::query_scalar("SELECT started_at FROM operations WHERE operation_id = ?")
+                .bind(op)
+                .fetch_one(&pool)
+                .await
+                .expect("read old started_at");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::Running,
+            ..Default::default()
+        });
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        {
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let before = now_unix_ms();
+            let reaped = orchestrator
+                .reap_stuck_operations()
+                .await
+                .expect("reaper degraded observation");
+            let after = now_unix_ms();
+            assert_eq!(reaped, 0);
+            assert!(agent.inject_nmi_calls.lock().unwrap().is_empty());
+            assert_eq!(agent.operation_status_requests.lock().unwrap().len(), 1);
+
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op).await;
+            assert_eq!(status, "Running");
+            assert_eq!(error_code, None);
+            assert_eq!(
+                error_message.as_deref(),
+                Some(CORE_OPERATION_LONG_RUNNING_MESSAGE)
+            );
+            assert_eq!(retry_count, 0);
+            assert_eq!(next_retry_at, None);
+            assert_eq!(completed_at, None);
+            let started_at: String =
+                sqlx::query_scalar("SELECT started_at FROM operations WHERE operation_id = ?")
+                    .bind(op)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read started_at");
+            assert_eq!(
+                started_at, old_started_at,
+                "an existing started_at anchor must not be reset"
+            );
+            assert!(
+                metric_counter_value(
+                    &handle.render(),
+                    "orchestrator_core_operation_long_running_total"
+                ) >= 1.0,
+                "long-running observation must surface its metric: {}",
+                handle.render()
+            );
+
+            {
+                let pending = orchestrator
+                    .pending_inject_nmi_recoveries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                assert_eq!(pending.len(), 1);
+                match &pending[0].action {
+                    InjectNmiRecoveryAction::Observe {
+                        message,
+                        next_attempt_unix_ms,
+                    } => {
+                        assert_eq!(message, CORE_OPERATION_LONG_RUNNING_MESSAGE);
+                        let min_next =
+                            before + (CORE_OPERATION_DEGRADED_POLL_INTERVAL_SECONDS - 5) * 1_000;
+                        assert!(
+                            *next_attempt_unix_ms >= min_next
+                                && *next_attempt_unix_ms <= after + 75_000,
+                            "degraded Core observation uses the 60s cadence: next={next_attempt_unix_ms} before={before} after={after}"
+                        );
+                    }
+                    other => panic!("expected a pending degraded observation, got {other:?}"),
+                }
+            }
+
+            sqlx::query(
+                "UPDATE operations SET updated_at = '2026-01-01T00:00:00Z' WHERE operation_id = ?",
+            )
+            .bind(op)
+            .execute(&pool)
+            .await
+            .expect("pin updated_at");
+
+            // Not due yet: both the pending 60 s cadence and the reaper skip
+            // keep this tick inert.
+            orchestrator
+                .tick()
+                .await
+                .expect("not-yet-due degraded tick");
+            assert_eq!(
+                agent.operation_status_requests.lock().unwrap().len(),
+                1,
+                "degraded cadence must not poll early"
+            );
+            let updated_at: String =
+                sqlx::query_scalar("SELECT updated_at FROM operations WHERE operation_id = ?")
+                    .bind(op)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read updated_at");
+            assert_eq!(updated_at, "2026-01-01T00:00:00Z");
+
+            // A due observation with an unchanged long-running message keeps
+            // both updated_at and the original started_at stable, and still
+            // never re-sends the NMI.
+            backdate_pending_inject_nmi_observations(&orchestrator);
+            orchestrator.tick().await.expect("due degraded tick");
+            assert_eq!(agent.operation_status_requests.lock().unwrap().len(), 2);
+            let (status, _, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op).await;
+            assert_eq!(status, "Running");
+            assert_eq!(
+                error_message.as_deref(),
+                Some(CORE_OPERATION_LONG_RUNNING_MESSAGE)
+            );
+            assert_eq!(retry_count, 0);
+            assert_eq!(next_retry_at, None);
+            assert_eq!(completed_at, None);
+            let started_at_after: String =
+                sqlx::query_scalar("SELECT started_at FROM operations WHERE operation_id = ?")
+                    .bind(op)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read started_at after degraded tick");
+            assert_eq!(started_at_after, old_started_at);
+            let updated_at: String =
+                sqlx::query_scalar("SELECT updated_at FROM operations WHERE operation_id = ?")
+                    .bind(op)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read updated_at after degraded tick");
+            assert_eq!(
+                updated_at, "2026-01-01T00:00:00Z",
+                "degraded observation must not churn updated_at when unchanged"
+            );
+            assert_eq!(
+                orchestrator
+                    .pending_inject_nmi_recoveries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
+                1
+            );
+            assert!(agent.inject_nmi_calls.lock().unwrap().is_empty());
+        }
+    }
+
+    /// #1249 review High 2: a Core-managed NMI whose durable history proves
+    /// no dispatch attempt was ever recorded and whose Core journal positively
+    /// reports `NotFound` is provably pre-send. The reaper reconstructs the
+    /// bounded pre-send retry schedule (10/20/40 s with
+    /// `INJECT_NMI_VM_JOURNAL_NOT_FOUND`) and exhausts truthfully to
+    /// `Failed`/`DISPATCH_FAILED`, never sending an NMI RPC.
+    #[tokio::test]
+    async fn inject_nmi_core_journal_not_found_with_zero_attempts_recovers_bounded_pre_send_retry()
+    {
+        for (
+            initial_retry_count,
+            expected_status,
+            expected_code,
+            expected_retry_count,
+            expected_backoff_secs,
+        ) in [
+            (
+                0,
+                "RetryPending",
+                Some(INJECT_NMI_JOURNAL_NOT_FOUND_CODE),
+                1,
+                Some(10i64),
+            ),
+            (
+                1,
+                "RetryPending",
+                Some(INJECT_NMI_JOURNAL_NOT_FOUND_CODE),
+                2,
+                Some(20i64),
+            ),
+            (
+                2,
+                "RetryPending",
+                Some(INJECT_NMI_JOURNAL_NOT_FOUND_CODE),
+                3,
+                Some(40i64),
+            ),
+            (3, "Failed", Some("DISPATCH_FAILED"), 3, None),
+        ] {
+            let pool = create_test_pool().await;
+            let node = "node-nmi-journal-nf-retry";
+            let vm = "vm-nmi-journal-nf-retry";
+            let op = "op-nmi-journal-nf-retry";
+            seed_core_inject_nmi_op(&pool, node, vm, op).await;
+            sqlx::query(
+                "UPDATE operations SET status = 'Running', dispatch_attempts = 0, \
+                        retry_count = ?, \
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-700 seconds') \
+                 WHERE operation_id = ?",
+            )
+            .bind(initial_retry_count)
+            .bind(op)
+            .execute(&pool)
+            .await
+            .expect("age Core NMI row with zero dispatch attempts");
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            agent.set_operation_status(MockOperationStatus {
+                state: proto::CoreOperationState::NotFound,
+                ..Default::default()
+            });
+            spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            let before = time::OffsetDateTime::now_utc();
+            let reaped = orchestrator
+                .reap_stuck_operations()
+                .await
+                .expect("reaper journal observation");
+
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op).await;
+            assert_eq!(
+                status, expected_status,
+                "initial_retry_count={initial_retry_count}"
+            );
+            assert_eq!(
+                error_code.as_deref(),
+                expected_code,
+                "initial_retry_count={initial_retry_count}"
+            );
+            assert_eq!(
+                retry_count, expected_retry_count,
+                "initial_retry_count={initial_retry_count}"
+            );
+            assert_eq!(
+                agent.inject_nmi_calls.lock().unwrap().len(),
+                0,
+                "journal observation must never send an NMI RPC"
+            );
+            assert_eq!(
+                agent.operation_status_requests.lock().unwrap().len(),
+                1,
+                "the durable Core journal is observed once"
+            );
+            assert_eq!(dispatch_attempts(&pool, op).await, 0);
+            assert!(
+                orchestrator
+                    .pending_inject_nmi_recoveries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_empty(),
+                "a successfully applied retry/terminal recovery is not retained"
+            );
+
+            match expected_backoff_secs {
+                Some(backoff_secs) => {
+                    assert_eq!(reaped, 0, "a retry-scheduled row is non-terminal");
+                    assert_eq!(claimable_count(&pool, op).await, 1);
+                    let message = error_message.unwrap_or_default();
+                    assert!(
+                        message.contains("no dispatch attempt was recorded")
+                            && message.contains(&format!("retry {expected_retry_count}")),
+                        "the reconstructed pre-send cause must be truthful: {message:?}"
+                    );
+                    assert!(completed_at.is_none());
+                    let next_retry_at = next_retry_at.expect("bounded pre-send retry armed");
+                    let next = chv_common::datetime::parse_rfc3339(&next_retry_at)
+                        .expect("parse reconstructed next_retry_at");
+                    let delta = next - before;
+                    assert!(
+                        delta >= time::Duration::seconds(backoff_secs - 1)
+                            && delta <= time::Duration::seconds(backoff_secs + 5),
+                        "expected ~{backoff_secs}s backoff, got {next_retry_at} (delta {delta})"
+                    );
+                }
+                None => {
+                    assert_eq!(reaped, 1, "bounded retries exhaust truthfully");
+                    assert_eq!(claimable_count(&pool, op).await, 0);
+                    let message = error_message.unwrap_or_default();
+                    assert!(
+                        message.contains("permanently failed after 3 retries")
+                            && message.contains(INJECT_NMI_JOURNAL_NOT_FOUND_CODE),
+                        "the exhaustion cause must retain the journal-not-found code: {message:?}"
+                    );
+                    assert_eq!(next_retry_at, None);
+                    assert!(completed_at.is_some());
+                }
+            }
+        }
+    }
+
+    /// #1249 review High 2: a Core-managed NMI with a recorded dispatch attempt
+    /// whose Core journal reports `NotFound` is ambiguous (stale/no-journal):
+    /// it must never be retried or re-sent, and must surface `InspectRequired`
+    /// with the transition metric counted once across repeated observations.
+    #[tokio::test]
+    async fn inject_nmi_core_journal_not_found_after_attempt_requires_inspection_once() {
+        let pool = create_test_pool().await;
+        let node = "node-nmi-journal-nf-inspect";
+        let vm = "vm-nmi-journal-nf-inspect";
+        let op = "op-nmi-journal-nf-inspect";
+        seed_core_inject_nmi_op(&pool, node, vm, op).await;
+        sqlx::query(
+            "UPDATE operations SET status = 'Running', dispatch_attempts = 1, \
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-700 seconds') \
+             WHERE operation_id = ?",
+        )
+        .bind(op)
+        .execute(&pool)
+        .await
+        .expect("age Core NMI row with a recorded dispatch attempt");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::NotFound,
+            ..Default::default()
+        });
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        {
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let reaped = orchestrator
+                .reap_stuck_operations()
+                .await
+                .expect("reaper journal observation");
+            assert_eq!(reaped, 0, "InspectRequired stays non-terminal");
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op).await;
+            assert_eq!(status, "Running");
+            assert_eq!(error_code, None);
+            assert_eq!(
+                error_message.as_deref(),
+                Some(CORE_OPERATION_INSPECT_REQUIRED_MESSAGE)
+            );
+            assert_eq!(retry_count, 0);
+            assert_eq!(next_retry_at, None);
+            assert_eq!(completed_at, None);
+            assert_eq!(claimable_count(&pool, op).await, 0);
+            assert_eq!(dispatch_attempts(&pool, op).await, 1);
+            assert!(agent.inject_nmi_calls.lock().unwrap().is_empty());
+            assert_eq!(agent.operation_status_requests.lock().unwrap().len(), 1);
+            assert_eq!(
+                metric_counter_value(
+                    &handle.render(),
+                    "orchestrator_core_operation_inspect_required_total"
+                ),
+                1.0,
+                "the InspectRequired transition is counted once"
+            );
+            {
+                let pending = orchestrator
+                    .pending_inject_nmi_recoveries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                assert_eq!(pending.len(), 1);
+                match &pending[0].action {
+                    InjectNmiRecoveryAction::Observe {
+                        message,
+                        next_attempt_unix_ms,
+                    } => {
+                        assert_eq!(message, CORE_OPERATION_INSPECT_REQUIRED_MESSAGE);
+                        assert!(*next_attempt_unix_ms > now_unix_ms());
+                    }
+                    other => panic!("expected retained Core observation, got {other:?}"),
+                }
+            }
+
+            backdate_pending_inject_nmi_observations(&orchestrator);
+            orchestrator.tick().await.expect("due observation tick");
+            assert_eq!(agent.operation_status_requests.lock().unwrap().len(), 2);
+            assert!(agent.inject_nmi_calls.lock().unwrap().is_empty());
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op).await;
+            assert_eq!(status, "Running");
+            assert_eq!(error_code, None);
+            assert_eq!(
+                error_message.as_deref(),
+                Some(CORE_OPERATION_INSPECT_REQUIRED_MESSAGE)
+            );
+            assert_eq!(retry_count, 0);
+            assert_eq!(next_retry_at, None);
+            assert_eq!(completed_at, None);
+            assert_eq!(claimable_count(&pool, op).await, 0);
+            assert_eq!(
+                metric_counter_value(
+                    &handle.render(),
+                    "orchestrator_core_operation_inspect_required_total"
+                ),
+                1.0,
+                "repeated observations must not inflate the InspectRequired counter"
+            );
+            assert_eq!(
+                orchestrator
+                    .pending_inject_nmi_recoveries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
+                1,
+                "the pending observation is deduplicated in place"
+            );
+        }
+    }
+
+    /// #1249 review High 2: if the dispatch-attempt history row is missing
+    /// while the journal reports `NotFound`, the observation must fail closed
+    /// (require inspection, no terminal write, no NMI RPC, no retry).
+    #[tokio::test]
+    async fn inject_nmi_core_journal_not_found_missing_attempt_history_never_redispatches() {
+        let pool = create_test_pool().await;
+        let node = "node-a";
+        seed_copy_node(&pool, node, "core-managed", false).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::NotFound,
+            ..Default::default()
+        });
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        let mut row = claimed_lifecycle_row(
+            "op-nmi-journal-nf-missing",
+            "InjectNmiVm",
+            "vm-nmi-journal-nf-missing",
+            1,
+        );
+        row.idempotency_key =
+            format!("{INJECT_NMI_AUTHORITY_PREFIX}core-managed;idem-op-nmi-journal-nf-missing");
+        let outcome = orchestrator
+            .observe_core_inject_nmi_execution(&row, "unknown execution state")
+            .await
+            .expect("missing history must be handled safely");
+        assert!(
+            matches!(
+                outcome,
+                CoreInjectNmiObservation::Terminal {
+                    terminalised: false
+                }
+            ),
+            "a vanished operation row must not be terminalised or retried"
+        );
+        assert_eq!(agent.operation_status_requests.lock().unwrap().len(), 1);
+        assert!(agent.inject_nmi_calls.lock().unwrap().is_empty());
+        assert!(orchestrator
+            .pending_inject_nmi_recoveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+    }
+
+    /// #1249 review Medium 3: circuit-breaker admission happens before the
+    /// durable dispatch-attempt increment. A circuit-open first attempt is
+    /// provably pre-send, leaves `dispatch_attempts == 0`, never sends an NMI
+    /// RPC, and follows the bounded pre-send retry curve to `DISPATCH_FAILED`.
+    #[tokio::test]
+    async fn inject_nmi_circuit_open_first_attempt_is_pre_send_bounded_retry_with_zero_attempts() {
+        let pool = create_test_pool().await;
+        let node = "node-nmi-circuit-open";
+        let vm = "vm-nmi-circuit-open";
+        let op = "op-nmi-circuit-open";
+        seed_core_inject_nmi_op(&pool, node, vm, op).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+
+        let node_pool = NodeClientPool::new();
+        let breaker = node_pool.breaker_for_test(node);
+        for _ in 0..5 {
+            breaker.record_failure("inject_nmi_vm");
+        }
+        assert!(
+            breaker.check("inject_nmi_vm").is_err(),
+            "the breaker must be open before the first dispatch"
+        );
+        let orchestrator = Orchestrator::new(
+            pool.clone(),
+            OperationRepository::new(pool.clone()),
+            pattern,
+            "/kernel".to_string(),
+            String::new(),
+            node_pool,
+            crate::convergence_metrics::new_shared(),
+        );
+
+        orchestrator
+            .tick()
+            .await
+            .expect("circuit-open tick schedules pre-send retry");
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(error_code.as_deref(), Some("BACKEND_UNAVAILABLE"));
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("circuit breaker open for inject_nmi_vm"),
+            "the open-circuit cause must be retained: {error_message:?}"
+        );
+        assert_eq!(retry_count, 1);
+        assert!(next_retry_at.is_some());
+        assert_eq!(completed_at, None);
+        assert_eq!(
+            dispatch_attempts(&pool, op).await,
+            0,
+            "admission precedes dispatch-attempt accounting"
+        );
+        assert!(agent.inject_nmi_calls.lock().unwrap().is_empty());
+        assert!(agent.operation_status_requests.lock().unwrap().is_empty());
+        assert!(
+            orchestrator
+                .pending_inject_nmi_recoveries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "a circuit-open pre-send failure must not queue Core observation"
+        );
+        assert!(breaker.check("inject_nmi_vm").is_err());
+
+        for attempt in 2..=4 {
+            backdate_next_retry_at(&pool, op).await;
+            orchestrator.tick().await.expect("circuit-open retry tick");
+            let (status, error_code, _, retry_count, _, completed_at) = op_row(&pool, op).await;
+            if attempt <= 3 {
+                assert_eq!(status, "RetryPending", "attempt {attempt}");
+                assert_eq!(error_code.as_deref(), Some("BACKEND_UNAVAILABLE"));
+                assert_eq!(retry_count, attempt);
+            } else {
+                assert_eq!(status, "Failed", "bounded pre-send retries exhaust");
+                assert_eq!(error_code.as_deref(), Some("DISPATCH_FAILED"));
+                assert_eq!(retry_count, 3);
+                assert!(completed_at.is_some());
+            }
+            assert_eq!(dispatch_attempts(&pool, op).await, 0);
+            assert!(agent.inject_nmi_calls.lock().unwrap().is_empty());
+            assert!(agent.operation_status_requests.lock().unwrap().is_empty());
+        }
+    }
+
+    /// #1249 review Low 5: a malformed non-empty `started_at` on a Core NMI
+    /// observation must degrade explicitly to the 60-second cadence and
+    /// long-running message instead of remaining unbounded at the short
+    /// cadence. The malformed anchor is preserved (never silently reset) and
+    /// no NMI is re-dispatched.
+    #[tokio::test]
+    async fn inject_nmi_core_observation_malformed_started_at_degrades_cadence_and_preserves_anchor(
+    ) {
+        let pool = create_test_pool().await;
+        let node = "node-nmi-malformed-anchor";
+        let vm = "vm-nmi-malformed-anchor";
+        let op = "op-nmi-malformed-anchor";
+        seed_core_inject_nmi_op(&pool, node, vm, op).await;
+        sqlx::query(
+            "UPDATE operations SET status = 'Running', dispatch_attempts = 1, \
+                    started_at = 'not-a-timestamp', \
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-700 seconds') \
+             WHERE operation_id = ?",
+        )
+        .bind(op)
+        .execute(&pool)
+        .await
+        .expect("seed malformed running NMI anchor");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::Running,
+            ..Default::default()
+        });
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        {
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let before = now_unix_ms();
+            let reaped = orchestrator
+                .reap_stuck_operations()
+                .await
+                .expect("reaper malformed-anchor observation");
+            let after = now_unix_ms();
+            assert_eq!(reaped, 0);
+            assert!(agent.inject_nmi_calls.lock().unwrap().is_empty());
+            assert_eq!(agent.operation_status_requests.lock().unwrap().len(), 1);
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op).await;
+            assert_eq!(status, "Running");
+            assert_eq!(error_code, None);
+            assert_eq!(
+                error_message.as_deref(),
+                Some(CORE_OPERATION_LONG_RUNNING_MESSAGE),
+                "malformed anchors must surface the degraded long-running message"
+            );
+            assert_eq!(retry_count, 0);
+            assert_eq!(next_retry_at, None);
+            assert_eq!(completed_at, None);
+            let started_at: String =
+                sqlx::query_scalar("SELECT started_at FROM operations WHERE operation_id = ?")
+                    .bind(op)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read malformed started_at");
+            assert_eq!(
+                started_at, "not-a-timestamp",
+                "the malformed anchor must not be silently reset"
+            );
+            assert!(
+                metric_counter_value(
+                    &handle.render(),
+                    "orchestrator_core_operation_long_running_total"
+                ) >= 1.0
+            );
+            {
+                let pending = orchestrator
+                    .pending_inject_nmi_recoveries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                assert_eq!(pending.len(), 1);
+                match &pending[0].action {
+                    InjectNmiRecoveryAction::Observe {
+                        message,
+                        next_attempt_unix_ms,
+                    } => {
+                        assert_eq!(message, CORE_OPERATION_LONG_RUNNING_MESSAGE);
+                        let min_next =
+                            before + (CORE_OPERATION_DEGRADED_POLL_INTERVAL_SECONDS - 5) * 1_000;
+                        assert!(
+                            *next_attempt_unix_ms >= min_next
+                                && *next_attempt_unix_ms <= after + 75_000,
+                            "malformed anchor must degrade to the 60s cadence: next={next_attempt_unix_ms} before={before} after={after}"
+                        );
+                    }
+                    other => panic!("expected retained degraded observation, got {other:?}"),
+                }
+            }
+
+            backdate_pending_inject_nmi_observations(&orchestrator);
+            orchestrator.tick().await.expect("due observation tick");
+            assert_eq!(agent.operation_status_requests.lock().unwrap().len(), 2);
+            assert!(agent.inject_nmi_calls.lock().unwrap().is_empty());
+            let started_at_after: String =
+                sqlx::query_scalar("SELECT started_at FROM operations WHERE operation_id = ?")
+                    .bind(op)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read malformed started_at after second observation");
+            assert_eq!(started_at_after, "not-a-timestamp");
+        }
+    }
+
+    /// #1249 review Low 6: the reaper observes a Core-managed NMI row at its
+    /// immutable acceptance-time `dispatch_node_id`, not the VM's current live
+    /// placement. Moving the VM after acceptance must not redirect journal
+    /// observation to another host.
+    #[tokio::test]
+    async fn inject_nmi_reaper_uses_dispatch_node_id_not_live_vm_placement() {
+        let pool = create_test_pool().await;
+        let dispatch_node = "node-nmi-dispatch-pinned";
+        let live_node = "node-nmi-live-placement";
+        let vm = "vm-nmi-dispatch-pinned";
+        let op = "op-nmi-dispatch-pinned";
+        seed_core_inject_nmi_op(&pool, dispatch_node, vm, op).await;
+        seed_copy_node(&pool, live_node, "core-managed", false).await;
+        sqlx::query("UPDATE vm_desired_state SET target_node_id = ? WHERE vm_id = ?")
+            .bind(live_node)
+            .bind(vm)
+            .execute(&pool)
+            .await
+            .expect("move VM live placement after acceptance");
+        sqlx::query("UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' WHERE node_id = ?")
+            .bind(live_node)
+            .execute(&pool)
+            .await
+            .expect("remove the VM's current live placement node");
+        sqlx::query(
+            "UPDATE operations SET dispatch_node_id = ?, status = 'Running', \
+                    dispatch_attempts = 1, \
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-700 seconds') \
+             WHERE operation_id = ?",
+        )
+        .bind(dispatch_node)
+        .bind(op)
+        .execute(&pool)
+        .await
+        .expect("pin immutable dispatch node and age row");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let dispatch_agent = mock_lifecycle_agent();
+        dispatch_agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::Succeeded,
+            ..Default::default()
+        });
+        spawn_mock_lifecycle_agent(&pattern, dispatch_node, dispatch_agent.clone());
+        let live_agent = mock_lifecycle_agent();
+        live_agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::Failed,
+            error_code: "WRONG_NODE".into(),
+            ..Default::default()
+        });
+        spawn_mock_lifecycle_agent(&pattern, live_node, live_agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        let reaped = orchestrator
+            .reap_stuck_operations()
+            .await
+            .expect("reaper dispatch-node observation");
+        assert_eq!(
+            reaped, 1,
+            "the pinned dispatch journal terminalises the row"
+        );
+        assert_eq!(
+            dispatch_agent
+                .operation_status_requests
+                .lock()
+                .unwrap()
+                .len(),
+            1,
+            "the reaper must observe the immutable dispatch node"
+        );
+        assert!(
+            live_agent
+                .operation_status_requests
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "live VM placement must never redirect NMI observation"
+        );
+        assert!(dispatch_agent.inject_nmi_calls.lock().unwrap().is_empty());
+        assert!(live_agent.inject_nmi_calls.lock().unwrap().is_empty());
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(status, "Succeeded");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+    }
+
+    /// #1249 review Low 6: an observed Core-managed NMI whose dispatch node
+    /// cannot be resolved (missing/blank identity or absent from inventory)
+    /// surfaces `InspectRequired`, stays non-terminal/non-claimable, counts the
+    /// transition once, and never re-dispatches the NMI.
+    #[tokio::test]
+    async fn inject_nmi_reaper_unresolvable_dispatch_node_surfaces_inspect_required() {
+        let pool = create_test_pool().await;
+        let vm = "vm-nmi-unresolvable-node";
+        let op = "op-nmi-unresolvable-node";
+        seed_core_inject_nmi_op(&pool, "node-nmi-seeded", vm, op).await;
+        sqlx::query(
+            "UPDATE operations SET dispatch_node_id = 'node-nmi-absent-from-inventory', \
+                    status = 'Running', dispatch_attempts = 1, \
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-700 seconds') \
+             WHERE operation_id = ?",
+        )
+        .bind(op)
+        .execute(&pool)
+        .await
+        .expect("point row at an unresolvable dispatch node");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        {
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let reaped = orchestrator
+                .reap_stuck_operations()
+                .await
+                .expect("unresolvable node observation");
+            assert_eq!(reaped, 0);
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op).await;
+            assert_eq!(status, "Running");
+            assert_eq!(error_code, None);
+            assert_eq!(
+                error_message.as_deref(),
+                Some(CORE_OPERATION_INSPECT_REQUIRED_MESSAGE),
+                "an unresolvable dispatch node must surface operator inspection"
+            );
+            assert_eq!(retry_count, 0);
+            assert_eq!(next_retry_at, None);
+            assert_eq!(completed_at, None);
+            assert_eq!(claimable_count(&pool, op).await, 0);
+            assert_eq!(
+                metric_counter_value(
+                    &handle.render(),
+                    "orchestrator_core_operation_inspect_required_total"
+                ),
+                1.0
+            );
+            assert_eq!(
+                orchestrator
+                    .pending_inject_nmi_recoveries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
+                1
+            );
+
+            backdate_pending_inject_nmi_observations(&orchestrator);
+            orchestrator
+                .tick()
+                .await
+                .expect("due unresolvable observation tick");
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op).await;
+            assert_eq!(status, "Running");
+            assert_eq!(error_code, None);
+            assert_eq!(
+                error_message.as_deref(),
+                Some(CORE_OPERATION_INSPECT_REQUIRED_MESSAGE)
+            );
+            assert_eq!(retry_count, 0);
+            assert_eq!(next_retry_at, None);
+            assert_eq!(completed_at, None);
+            assert_eq!(claimable_count(&pool, op).await, 0);
+            assert_eq!(
+                metric_counter_value(
+                    &handle.render(),
+                    "orchestrator_core_operation_inspect_required_total"
+                ),
+                1.0,
+                "repeated unresolvable-node observations must not inflate the counter"
+            );
+        }
+    }
+
+    /// #1249 review Low 6: a fresh Core-managed NMI claimed for a dispatch
+    /// node whose authority cannot be resolved fails closed as a deterministic
+    /// pre-send `INVALID_ARGUMENT` terminal, with zero dispatch attempts and
+    /// no agent RPC or Core-journal poll.
+    #[tokio::test]
+    async fn inject_nmi_accepted_with_unresolvable_dispatch_node_terminalises_safely() {
+        let pool = create_test_pool().await;
+        let node = "node-nmi-accepted-absent";
+        let vm = "vm-nmi-accepted-absent";
+        let op = "op-nmi-accepted-absent";
+        seed_core_inject_nmi_op(&pool, node, vm, op).await;
+        sqlx::query(
+            "UPDATE operations SET dispatch_node_id = 'node-nmi-absent-at-dispatch' \
+             WHERE operation_id = ?",
+        )
+        .bind(op)
+        .execute(&pool)
+        .await
+        .expect("pin row to an unresolvable dispatch node");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator
+            .tick()
+            .await
+            .expect("dispatch safe-terminal tick");
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("INVALID_ARGUMENT"));
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("requires an explicit 'legacy' or 'core-managed' authority"),
+            "the safe terminal must name the unresolvable authority: {error_message:?}"
+        );
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+        assert_eq!(claimable_count(&pool, op).await, 0);
+        assert_eq!(dispatch_attempts(&pool, op).await, 0);
+        assert!(agent.inject_nmi_calls.lock().unwrap().is_empty());
+        assert!(agent.operation_status_requests.lock().unwrap().is_empty());
+        orchestrator.tick().await.expect("later tick is inert");
+        assert!(agent.inject_nmi_calls.lock().unwrap().is_empty());
+        assert!(agent.operation_status_requests.lock().unwrap().is_empty());
+    }
+
+    /// #1249 review Low 6: a Core-managed NMI whose dispatch node cannot be
+    /// reached at its advertised endpoint follows the bounded pre-send retry
+    /// curve (10/20/40 s) to a safe `Failed`/`DISPATCH_FAILED` terminal. It
+    /// never records a dispatch attempt, sends an NMI RPC, or observes a Core
+    /// journal that was never created.
+    #[tokio::test]
+    async fn inject_nmi_accepted_with_unresolvable_agent_endpoint_bounded_pre_send_terminal() {
+        let pool = create_test_pool().await;
+        let node = "node-nmi-transport-missing";
+        let vm = "vm-nmi-transport-missing";
+        let op = "op-nmi-transport-missing";
+        seed_core_inject_nmi_op(&pool, node, vm, op).await;
+        sqlx::query("UPDATE operations SET dispatch_node_id = ? WHERE operation_id = ?")
+            .bind(node)
+            .bind(op)
+            .execute(&pool)
+            .await
+            .expect("pin dispatch node");
+
+        // No mock agent is bound at the advertised socket: endpoint resolution
+        // succeeds but connecting fails before any dispatch attempt/RPC.
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let orchestrator = test_orchestrator(&pool, &pattern);
+
+        for (attempt, expected_status, expected_code, expected_retries) in [
+            (1, "RetryPending", "BACKEND_UNAVAILABLE", 1),
+            (2, "RetryPending", "BACKEND_UNAVAILABLE", 2),
+            (3, "RetryPending", "BACKEND_UNAVAILABLE", 3),
+            (4, "Failed", "DISPATCH_FAILED", 3),
+        ] {
+            if attempt > 1 {
+                backdate_next_retry_at(&pool, op).await;
+            }
+            orchestrator.tick().await.expect("pre-send transport tick");
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op).await;
+            assert_eq!(status, expected_status, "attempt {attempt}");
+            assert_eq!(
+                error_code.as_deref(),
+                Some(expected_code),
+                "attempt {attempt}"
+            );
+            assert_eq!(retry_count, expected_retries, "attempt {attempt}");
+            assert_eq!(dispatch_attempts(&pool, op).await, 0, "attempt {attempt}");
+            assert!(
+                error_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("transport error"),
+                "the safe cause must retain the pre-send transport failure: {error_message:?}"
+            );
+            if attempt < 4 {
+                assert!(next_retry_at.is_some(), "attempt {attempt}");
+                assert_eq!(completed_at, None, "attempt {attempt}");
+                assert_eq!(claimable_count(&pool, op).await, 1, "attempt {attempt}");
+            } else {
+                assert!(completed_at.is_some());
+                assert_eq!(claimable_count(&pool, op).await, 0);
+                assert!(error_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("permanently failed after 3 retries"));
+            }
+            assert!(orchestrator
+                .pending_inject_nmi_recoveries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty());
+        }
+        orchestrator.tick().await.expect("later tick is inert");
+        assert_eq!(dispatch_attempts(&pool, op).await, 0);
+    }
+
+    /// #1249 review: a terminal-write store failure while applying a legacy
+    /// NMI ack must surface as an error, must not be reclassified as a legacy
+    /// NMI dispatch error, and must leave the row non-terminal without any
+    /// second NMI RPC.
+    #[tokio::test]
+    async fn inject_nmi_legacy_ack_store_failure_surfaces_without_misclassification() {
+        let pool = create_test_pool().await;
+        let node = "node-nmi-store-legacy";
+        let op = "op-nmi-store-legacy";
+        seed_inject_nmi_op(&pool, node, "vm-nmi-store-legacy", op).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "inject_nmi_vm",
+            "__failed_precondition__",
+            "INJECT_NMI_VM_NOT_RUNNING",
+            "guest stopped before NMI admission",
+        );
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER fail_nmi_terminal_write \
+             BEFORE UPDATE ON operations \
+             WHEN OLD.operation_id = '{op}' AND NEW.status IN ('Succeeded', 'Failed') \
+             BEGIN SELECT RAISE(ABORT, 'injected NMI terminal write failure'); END"
+        )))
+        .execute(&pool)
+        .await
+        .expect("install terminal-write failure trigger");
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        let error = orchestrator
+            .tick()
+            .await
+            .expect_err("the failed terminal write must not be swallowed");
+        assert!(
+            error
+                .to_string()
+                .contains("injected NMI terminal write failure"),
+            "the store failure must surface unchanged: {error}"
+        );
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(status, "Running", "row remains non-terminal after failure");
+        assert_eq!(
+            error_code, None,
+            "the store error must not be classified as an NMI outcome code"
+        );
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert_eq!(completed_at, None);
+        assert_eq!(agent.inject_nmi_calls.lock().unwrap().len(), 1);
+
+        sqlx::query("DROP TRIGGER fail_nmi_terminal_write")
+            .execute(&pool)
+            .await
+            .expect("drop failure trigger");
+        // The deferred recovery re-applies the exact typed refusal that was
+        // already observed; it does not reclassify it as an ambiguous outcome
+        // and never sends another NMI RPC.
+        orchestrator
+            .tick()
+            .await
+            .expect("deferred persistence tick");
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(
+            error_code.as_deref(),
+            Some("INJECT_NMI_VM_NOT_RUNNING"),
+            "the original typed refusal code must be preserved across the store failure"
+        );
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("INJECT_NMI_VM_NOT_RUNNING"),
+            "the original refusal message must be preserved: {error_message:?}"
+        );
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+        assert_eq!(
+            agent.inject_nmi_calls.lock().unwrap().len(),
+            1,
+            "the legacy NMI is never re-dispatched after a store failure"
+        );
+        orchestrator.tick().await.expect("later tick is inert");
+        assert_eq!(agent.inject_nmi_calls.lock().unwrap().len(), 1);
+    }
+
+    /// #1249 review: a still-failing deferred NMI recovery must not abort the
+    /// rest of the tick. The recovery row stays non-terminal with its queued
+    /// action retained, while the reaper, node-liveness detection, and claim/
+    /// dispatch of independent operations all continue.
+    #[tokio::test]
+    async fn inject_nmi_recovery_store_failure_does_not_abort_tick_work() {
+        let pool = create_test_pool().await;
+        let node = "node-nmi-recovery-fail";
+        let op = "op-nmi-recovery-fail";
+        seed_inject_nmi_op(&pool, node, "vm-nmi-recovery-fail", op).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let failing_agent = mock_lifecycle_agent();
+        failing_agent.set_ack(
+            "inject_nmi_vm",
+            "__failed_precondition__",
+            "INJECT_NMI_VM_NOT_RUNNING",
+            "guest stopped before NMI admission",
+        );
+        spawn_mock_lifecycle_agent(&pattern, node, failing_agent.clone());
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER fail_nmi_recovery_write \
+             BEFORE UPDATE ON operations \
+             WHEN OLD.operation_id = '{op}' AND NEW.status IN ('Succeeded', 'Failed') \
+             BEGIN SELECT RAISE(ABORT, 'injected NMI recovery write failure'); END"
+        )))
+        .execute(&pool)
+        .await
+        .expect("install recovery-write failure trigger");
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        // First tick observes the typed refusal but fails to persist it,
+        // leaving a deferred terminal recovery queued.
+        let first_error = orchestrator
+            .tick()
+            .await
+            .expect_err("the initial terminal write failure surfaces");
+        assert!(
+            first_error
+                .to_string()
+                .contains("injected NMI recovery write failure"),
+            "unexpected error: {first_error}"
+        );
+        assert_eq!(
+            orchestrator
+                .pending_inject_nmi_recoveries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            1,
+            "the failed NMI outcome is queued for deferred persistence"
+        );
+
+        // Independent work for the second tick: a stale legacy NMI row for the
+        // reaper, a stale heartbeating node for liveness, and a fresh accepted
+        // NMI operation for claim/dispatch.
+        let reap_node = "node-nmi-recovery-reap";
+        let reap_op = "op-nmi-recovery-reap";
+        seed_inject_nmi_op(&pool, reap_node, "vm-nmi-recovery-reap", reap_op).await;
+        sqlx::query(
+            "UPDATE operations SET status = 'Running', dispatch_attempts = 1, \
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-700 seconds') \
+             WHERE operation_id = ?",
+        )
+        .bind(reap_op)
+        .execute(&pool)
+        .await
+        .expect("age stale legacy NMI row");
+
+        let stale_node = "node-nmi-recovery-stale";
+        seed_node(&pool, stale_node).await;
+        sqlx::query(
+            "INSERT INTO node_observed_state \
+             (node_id, observed_generation, observed_state, health_status, last_seen_at) \
+             VALUES (?, 1, 'TenantReady', 'healthy', strftime('%Y-%m-%dT%H:%M:%SZ','now','-120 seconds'))",
+        )
+        .bind(stale_node)
+        .execute(&pool)
+        .await
+        .expect("seed stale node observation");
+
+        let live_node = "node-nmi-recovery-live";
+        let live_op = "op-nmi-recovery-live";
+        seed_inject_nmi_op(&pool, live_node, "vm-nmi-recovery-live", live_op).await;
+        let live_agent = mock_lifecycle_agent();
+        live_agent.set_ack(
+            "inject_nmi_vm",
+            chv_common::ACK_STATUS_OK,
+            "",
+            "vm NMI injected",
+        );
+        spawn_mock_lifecycle_agent(&pattern, live_node, live_agent.clone());
+
+        // Second tick: the still-failing recovery is logged/retained, and the
+        // rest of the tick proceeds.
+        orchestrator
+            .tick()
+            .await
+            .expect("a retained NMI recovery failure must not abort the tick");
+
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(status, "Running", "failed recovery row stays non-terminal");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert_eq!(completed_at, None);
+        assert_eq!(failing_agent.inject_nmi_calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            orchestrator
+                .pending_inject_nmi_recoveries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            1,
+            "the recovery remains queued and observable after the failed retry"
+        );
+
+        let (reap_status, reap_code, _, _, _, _) = op_row(&pool, reap_op).await;
+        assert_eq!(
+            reap_status, "Failed",
+            "the reaper still terminalises stale NMI rows after a recovery failure"
+        );
+        assert_eq!(reap_code.as_deref(), Some("INJECT_NMI_VM_OUTCOME_UNKNOWN"));
+
+        let observed_state: String =
+            sqlx::query_scalar("SELECT observed_state FROM node_observed_state WHERE node_id = ?")
+                .bind(stale_node)
+                .fetch_one(&pool)
+                .await
+                .expect("read liveness state");
+        assert_eq!(
+            observed_state, "Unreachable",
+            "node-liveness detection still runs after a recovery failure"
+        );
+
+        let (live_status, live_code, _, _, _, live_completed_at) = op_row(&pool, live_op).await;
+        assert_eq!(
+            live_status, "Succeeded",
+            "an independent accepted NMI operation is still claimed and dispatched"
+        );
+        assert_eq!(live_code, None);
+        assert!(live_completed_at.is_some());
+        assert_eq!(live_agent.inject_nmi_calls.lock().unwrap().len(), 1);
+
+        sqlx::query("DROP TRIGGER fail_nmi_recovery_write")
+            .execute(&pool)
+            .await
+            .expect("drop failure trigger");
+        orchestrator
+            .tick()
+            .await
+            .expect("store recovery applies the deferred outcome");
+        let (status, error_code, _, _, _, completed_at) = op_row(&pool, op).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("INJECT_NMI_VM_NOT_RUNNING"));
+        assert!(completed_at.is_some());
+        assert!(orchestrator
+            .pending_inject_nmi_recoveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+    }
+
+    /// #1249 review: a terminal-write store failure on one NMI row must not
+    /// abort processing the rest of the dispatch batch. Remaining rows still
+    /// receive their outcomes, convergence metrics are recorded, failed-create
+    /// re-drive still runs, and the first dispatch error is surfaced at the
+    /// end of the tick.
+    #[tokio::test]
+    async fn inject_nmi_ack_store_failure_does_not_abort_mixed_dispatch_batch() {
+        let pool = create_test_pool().await;
+        let node = "node-nmi-mixed";
+        let fail_op = "op-nmi-mixed-a";
+        let ok_op = "op-nmi-mixed-b";
+        seed_node(&pool, node).await;
+        seed_copy_node(&pool, node, "legacy", false).await;
+        seed_vm(&pool, "vm-nmi-mixed-a", node).await;
+        seed_accepted_op(
+            &pool,
+            fail_op,
+            "vm",
+            "vm-nmi-mixed-a",
+            "InjectNmiVm",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        seed_vm(&pool, "vm-nmi-mixed-b", node).await;
+        seed_accepted_op(
+            &pool,
+            ok_op,
+            "vm",
+            "vm-nmi-mixed-b",
+            "InjectNmiVm",
+            "2026-01-01T00:00:01Z",
+        )
+        .await;
+        // A zombie failed create proves `redrive_failed_creates()` still runs
+        // after the batch error.
+        seed_failed_observed_state(&pool, "vm-nmi-mixed-zombie", node, "RUNTIME_UNAVAILABLE").await;
+        seed_journaled_create(
+            &pool,
+            "vm-nmi-mixed-zombie",
+            4,
+            "Failed",
+            "RUNTIME_UNAVAILABLE",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER fail_nmi_mixed_terminal_write \
+             BEFORE UPDATE ON operations \
+             WHEN OLD.operation_id = '{fail_op}' AND NEW.status IN ('Succeeded', 'Failed') \
+             BEGIN SELECT RAISE(ABORT, 'injected mixed-batch NMI terminal write failure'); END"
+        )))
+        .execute(&pool)
+        .await
+        .expect("install mixed-batch terminal-write failure trigger");
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        let error = orchestrator
+            .tick()
+            .await
+            .expect_err("the first dispatch error must surface after the batch");
+        assert!(
+            error
+                .to_string()
+                .contains("injected mixed-batch NMI terminal write failure"),
+            "the store failure must surface unchanged: {error}"
+        );
+
+        assert_eq!(
+            agent.inject_nmi_calls.lock().unwrap().len(),
+            2,
+            "both rows in the mixed batch are dispatched"
+        );
+        assert_eq!(
+            op_row(&pool, fail_op).await.0,
+            "Running",
+            "the row whose terminal write failed stays non-terminal"
+        );
+        assert_eq!(
+            op_row(&pool, ok_op).await.0,
+            "Succeeded",
+            "the remaining row in the batch still receives its outcome"
+        );
+        assert_eq!(
+            orchestrator
+                .pending_inject_nmi_recoveries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            1,
+            "the failed NMI acknowledgement is retained for deferred persistence"
+        );
+        assert_eq!(
+            orchestrator
+                .convergence_metrics
+                .read()
+                .await
+                .operations_dispatched,
+            2,
+            "dispatch metrics cover the whole batch even when one row errors"
+        );
+        let redriven = recreate_op_rows(&pool, "vm-nmi-mixed-zombie").await;
+        assert_eq!(
+            redriven.len(),
+            1,
+            "failed-create re-drive still runs after the batch error: {redriven:?}"
+        );
+        assert_eq!(redriven[0].0, "recreate:vm-nmi-mixed-zombie:4:1");
+    }
+
+    /// #1249 review: a Core-managed NMI terminal-write store failure surfaces
+    /// without misclassification; once the store recovers, the deferred write
+    /// records the original terminal outcome (including the typed refusal
+    /// code) without re-dispatching the NMI.
+    #[tokio::test]
+    async fn inject_nmi_core_ack_store_failure_recovers_original_outcome_without_redispatch() {
+        for (label, ack_status, ack_code, ack_summary, journal) in [
+            (
+                "acked success",
+                chv_common::ACK_STATUS_OK,
+                "",
+                "vm NMI injected",
+                MockOperationStatus {
+                    state: proto::CoreOperationState::Succeeded,
+                    ..Default::default()
+                },
+            ),
+            (
+                "typed refusal",
+                "__failed_precondition__",
+                "INJECT_NMI_VM_NOT_RUNNING",
+                "guest stopped before NMI admission",
+                MockOperationStatus {
+                    state: proto::CoreOperationState::Failed,
+                    error_code: "INJECT_NMI_VM_NOT_RUNNING".into(),
+                    error_message: "guest stopped before NMI admission".into(),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let pool = create_test_pool().await;
+            let node = "node-nmi-store-core";
+            let op = "op-nmi-store-core";
+            seed_core_inject_nmi_op(&pool, node, "vm-nmi-store-core", op).await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            agent.set_ack("inject_nmi_vm", ack_status, ack_code, ack_summary);
+            agent.set_operation_status(journal);
+            spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE TRIGGER fail_nmi_terminal_write \
+                 BEFORE UPDATE ON operations \
+                 WHEN OLD.operation_id = '{op}' AND NEW.status IN ('Succeeded', 'Failed') \
+                 BEGIN SELECT RAISE(ABORT, 'injected NMI terminal write failure'); END"
+            )))
+            .execute(&pool)
+            .await
+            .expect("install terminal-write failure trigger");
+
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            orchestrator
+                .tick()
+                .await
+                .expect_err("failed Core NMI terminal write must surface");
+            let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op).await;
+            assert_eq!(status, "Running", "{label}");
+            assert_eq!(error_code, None, "{label}");
+            assert_eq!(retry_count, 0, "{label}");
+            assert_eq!(next_retry_at, None, "{label}");
+            assert_eq!(completed_at, None, "{label}");
+            assert_eq!(agent.inject_nmi_calls.lock().unwrap().len(), 1, "{label}");
+
+            sqlx::query("DROP TRIGGER fail_nmi_terminal_write")
+                .execute(&pool)
+                .await
+                .expect("drop failure trigger");
+            orchestrator
+                .tick()
+                .await
+                .expect("deferred persistence tick");
+            let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op).await;
+            if ack_status == chv_common::ACK_STATUS_OK {
+                assert_eq!(status, "Succeeded", "{label}");
+                assert_eq!(error_code, None, "{label}");
+            } else {
+                assert_eq!(status, "Failed", "{label}");
+                assert_eq!(
+                    error_code.as_deref(),
+                    Some("INJECT_NMI_VM_NOT_RUNNING"),
+                    "{label}: the original typed refusal code is recovered"
+                );
+            }
+            assert_eq!(retry_count, 0, "{label}");
+            assert_eq!(next_retry_at, None, "{label}");
+            assert!(completed_at.is_some(), "{label}");
+            assert_eq!(
+                agent.inject_nmi_calls.lock().unwrap().len(),
+                1,
+                "{label}: Core terminal persistence never re-dispatches the NMI"
+            );
+            assert!(
+                agent.operation_status_requests.lock().unwrap().is_empty(),
+                "{label}"
+            );
+        }
+    }
+
+    /// #1249 M1: a deterministic pre-send authority refusal on a Core-managed
+    /// NMI row terminalises with its typed code (never a claimable
+    /// `RetryPending` retry). A store failure on that terminal write surfaces
+    /// and is re-applied on a later tick without re-dispatching or polling.
+    #[tokio::test]
+    async fn inject_nmi_core_presend_authority_refusal_store_failure_surfaces() {
+        let pool = create_test_pool().await;
+        let node = "node-nmi-presend-store";
+        let op = "op-nmi-presend-store";
+        seed_core_inject_nmi_op(&pool, node, "vm-nmi-presend-store", op).await;
+        sqlx::query("UPDATE node_inventory SET authority_mode = 'legacy' WHERE node_id = ?")
+            .bind(node)
+            .execute(&pool)
+            .await
+            .expect("flip node authority to force pre-send refusal");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER fail_nmi_terminal_write \
+             BEFORE UPDATE ON operations \
+             WHEN OLD.operation_id = '{op}' AND NEW.status = 'Failed' \
+             BEGIN SELECT RAISE(ABORT, 'injected NMI terminal write failure'); END"
+        )))
+        .execute(&pool)
+        .await
+        .expect("install terminal-write failure trigger");
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        let error = orchestrator
+            .tick()
+            .await
+            .expect_err("pre-send refusal terminal write failure must surface");
+        assert!(
+            error
+                .to_string()
+                .contains("injected NMI terminal write failure"),
+            "unexpected error: {error}"
+        );
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(
+            status, "Running",
+            "row remains non-terminal after failed write"
+        );
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert_eq!(completed_at, None);
+        assert_eq!(claimable_count(&pool, op).await, 0);
+        assert!(agent.inject_nmi_calls.lock().unwrap().is_empty());
+        assert!(
+            agent.operation_status_requests.lock().unwrap().is_empty(),
+            "a pre-send authority refusal never polls a Core journal"
+        );
+
+        sqlx::query("DROP TRIGGER fail_nmi_terminal_write")
+            .execute(&pool)
+            .await
+            .expect("drop failure trigger");
+        orchestrator
+            .tick()
+            .await
+            .expect("deferred persistence tick applies the typed refusal");
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("INVALID_ARGUMENT"));
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("InjectNmiVm"),
+            "expected authority refusal in {error_message:?}"
+        );
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+        assert_eq!(claimable_count(&pool, op).await, 0);
+        assert!(agent.inject_nmi_calls.lock().unwrap().is_empty());
+        assert!(agent.operation_status_requests.lock().unwrap().is_empty());
+        assert_eq!(dispatch_attempts(&pool, op).await, 0);
+        orchestrator.tick().await.expect("later tick is inert");
+        assert!(agent.inject_nmi_calls.lock().unwrap().is_empty());
+    }
+
+    /// #1249 M3: provably pre-send failures before the NMI RPC (endpoint
+    /// resolution, authority lookup, connect, credential resolution, or
+    /// dispatch-attempt record) on a Core-managed row with no prior attempt
+    /// stay in the bounded retry arm instead of entering Core-journal
+    /// observation that would wedge `Running`. They never send an NMI, never
+    /// poll a Core journal, record no dispatch attempt, keep their typed local
+    /// error code while retrying, and exhaust truthfully to `DISPATCH_FAILED`.
+    #[tokio::test]
+    async fn inject_nmi_core_pre_send_setup_failure_is_bounded_retry_not_observation() {
+        struct Case {
+            mode: &'static str,
+            expected_code: &'static str,
+            needle: &'static str,
+            needs_agent: bool,
+        }
+        let cases = [
+            Case {
+                mode: "endpoint_revoked",
+                expected_code: "ACCESS_DENIED",
+                needle: "NODE_IDENTITY_REVOKED",
+                needs_agent: false,
+            },
+            Case {
+                mode: "endpoint_store_error",
+                expected_code: "INTERNAL_ERROR",
+                needle: "node_certificate_revocations",
+                needs_agent: false,
+            },
+            Case {
+                mode: "authority_store_error",
+                expected_code: "BACKEND_UNAVAILABLE",
+                needle: "controlplane-store",
+                needs_agent: false,
+            },
+            Case {
+                mode: "connect",
+                expected_code: "BACKEND_UNAVAILABLE",
+                needle: "agent",
+                needs_agent: false,
+            },
+            Case {
+                mode: "record_dispatch_attempt",
+                expected_code: "INTERNAL_ERROR",
+                needle: "failed to record the dispatch attempt",
+                needs_agent: true,
+            },
+        ];
+
+        for case in cases {
+            let pool = create_test_pool().await;
+            let node = format!("node-nmi-presend-{}", case.mode);
+            let vm = format!("vm-nmi-presend-{}", case.mode);
+            let op = format!("op-nmi-presend-{}", case.mode);
+            seed_core_inject_nmi_op(&pool, &node, &vm, &op).await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            match case.mode {
+                "endpoint_revoked" => {
+                    let serial = format!("nmi-revoked-{}", case.mode);
+                    sqlx::query("UPDATE nodes SET certificate_serial = ? WHERE node_id = ?")
+                        .bind(&serial)
+                        .bind(&node)
+                        .execute(&pool)
+                        .await
+                        .expect("record node certificate serial");
+                    sqlx::query(
+                        "INSERT INTO node_certificate_revocations \
+                         (certificate_serial, node_id, reason) VALUES (?, ?, 'test')",
+                    )
+                    .bind(&serial)
+                    .bind(&node)
+                    .execute(&pool)
+                    .await
+                    .expect("revoke node identity");
+                }
+                "endpoint_store_error" => {
+                    sqlx::query("DROP TABLE node_certificate_revocations")
+                        .execute(&pool)
+                        .await
+                        .expect("drop revocation table to inject endpoint read failure");
+                }
+                "authority_store_error" => {
+                    sqlx::query("DROP TABLE node_inventory")
+                        .execute(&pool)
+                        .await
+                        .expect("drop inventory table to inject authority read failure");
+                }
+                "connect" => {
+                    // No server is listening on this unique path.
+                }
+                "record_dispatch_attempt" => {
+                    spawn_mock_lifecycle_agent(&pattern, &node, agent.clone());
+                    sqlx::query(
+                        "CREATE TRIGGER fail_dispatch_attempt \
+                         BEFORE UPDATE OF dispatch_attempts ON operations \
+                         BEGIN SELECT RAISE(ABORT, 'injected dispatch-attempt failure'); END",
+                    )
+                    .execute(&pool)
+                    .await
+                    .expect("install dispatch-attempt failure trigger");
+                }
+                other => panic!("unexpected mode {other}"),
+            }
+            if case.needs_agent {
+                assert!(case.mode == "record_dispatch_attempt");
+            }
+
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            orchestrator
+                .tick()
+                .await
+                .expect("initial pre-send failure tick");
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, &op).await;
+            assert_eq!(status, "RetryPending", "{}", case.mode);
+            assert_eq!(
+                error_code.as_deref(),
+                Some(case.expected_code),
+                "{}: pre-send NMI failures keep their typed local cause",
+                case.mode
+            );
+            assert!(
+                error_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(case.needle),
+                "{}: expected {:?} in {:?}",
+                case.mode,
+                case.needle,
+                error_message
+            );
+            assert_eq!(retry_count, 1, "{}", case.mode);
+            assert!(next_retry_at.is_some(), "{}", case.mode);
+            assert!(completed_at.is_none(), "{}", case.mode);
+            assert_eq!(dispatch_attempts(&pool, &op).await, 0, "{}", case.mode);
+            assert!(
+                agent.inject_nmi_calls.lock().unwrap().is_empty(),
+                "{}: a pre-send failure must not send an NMI",
+                case.mode
+            );
+            assert!(
+                agent.operation_status_requests.lock().unwrap().is_empty(),
+                "{}: a pre-send failure must not poll a Core journal",
+                case.mode
+            );
+            assert!(
+                orchestrator
+                    .pending_inject_nmi_recoveries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_empty(),
+                "{}: no Core observation recovery may be queued",
+                case.mode
+            );
+
+            for attempt in 2..=4 {
+                backdate_next_retry_at(&pool, &op).await;
+                orchestrator.tick().await.expect("pre-send retry tick");
+                let (status, error_code, _, retry_count, _, completed_at) =
+                    op_row(&pool, &op).await;
+                if attempt <= 3 {
+                    assert_eq!(status, "RetryPending", "{}: attempt {attempt}", case.mode);
+                    assert_eq!(
+                        error_code.as_deref(),
+                        Some(case.expected_code),
+                        "{}: attempt {attempt}",
+                        case.mode
+                    );
+                    assert_eq!(retry_count, attempt, "{}", case.mode);
+                } else {
+                    assert_eq!(
+                        status, "Failed",
+                        "{}: bounded retries exhaust truthfully",
+                        case.mode
+                    );
+                    assert_eq!(
+                        error_code.as_deref(),
+                        Some("DISPATCH_FAILED"),
+                        "{}",
+                        case.mode
+                    );
+                    assert_eq!(retry_count, 3, "{}", case.mode);
+                    assert!(completed_at.is_some(), "{}", case.mode);
+                }
+                assert_eq!(
+                    dispatch_attempts(&pool, &op).await,
+                    0,
+                    "{}: attempt {attempt} never reached the NMI RPC",
+                    case.mode
+                );
+                assert!(
+                    agent.inject_nmi_calls.lock().unwrap().is_empty(),
+                    "{}: no retry may send an NMI",
+                    case.mode
+                );
+                assert!(
+                    agent.operation_status_requests.lock().unwrap().is_empty(),
+                    "{}: no retry may enter Core observation",
+                    case.mode
+                );
+            }
+        }
+    }
+
+    /// #1249 M3: per-node credential failures in `get_or_connect` are also
+    /// provably pre-send. Revoked credentials (`AccessDenied`) and a decrypt
+    /// failure (`Internal`) stay on the bounded retry arm with their typed
+    /// local cause and never enter Core observation or send an NMI.
+    #[tokio::test]
+    async fn inject_nmi_core_pre_send_credential_failure_is_bounded_retry_not_observation() {
+        use chv_controlplane_store::{CredentialEncryption, NodeAgentCredentialRepository};
+
+        for (mode, expected_code, needle) in [
+            ("revoked", "ACCESS_DENIED", "NODE_CREDENTIAL_REVOKED"),
+            ("decrypt", "INTERNAL_ERROR", "fail-closed"),
+        ] {
+            let pool = create_test_pool().await;
+            let node = format!("node-nmi-cred-{mode}");
+            let vm = format!("vm-nmi-cred-{mode}");
+            let op = format!("op-nmi-cred-{mode}");
+            seed_core_inject_nmi_op(&pool, &node, &vm, &op).await;
+
+            let issuer = NodeAgentCredentialRepository::with_crypto(
+                pool.clone(),
+                chv_controlplane_store::test_util::test_credential_encryption(),
+            );
+            issuer
+                .issue_or_rotate(&node, Some("test"))
+                .await
+                .expect("issue node credential");
+            if mode == "revoked" {
+                sqlx::query(
+                    "UPDATE node_agent_credentials \
+                     SET revoked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), \
+                         revoked_reason = 'test' \
+                     WHERE node_id = ?",
+                )
+                .bind(&node)
+                .execute(&pool)
+                .await
+                .expect("revoke node credential");
+            }
+            let credentials = if mode == "decrypt" {
+                NodeAgentCredentialRepository::with_crypto(
+                    pool.clone(),
+                    CredentialEncryption::from_key("another-wrong-key"),
+                )
+            } else {
+                issuer
+            };
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            let node_pool = NodeClientPool::new().with_node_agent_credentials(Some(credentials));
+            let orchestrator = Orchestrator::new(
+                pool.clone(),
+                OperationRepository::new(pool.clone()),
+                pattern,
+                "/kernel".to_string(),
+                String::new(),
+                node_pool,
+                crate::convergence_metrics::new_shared(),
+            );
+
+            orchestrator
+                .tick()
+                .await
+                .expect("credential pre-send failure tick");
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, &op).await;
+            assert_eq!(status, "RetryPending", "{mode}");
+            assert_eq!(error_code.as_deref(), Some(expected_code), "{mode}");
+            assert!(
+                error_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(needle),
+                "{mode}: expected {needle:?} in {error_message:?}"
+            );
+            assert_eq!(retry_count, 1, "{mode}");
+            assert!(next_retry_at.is_some(), "{mode}");
+            assert!(completed_at.is_none(), "{mode}");
+            assert_eq!(dispatch_attempts(&pool, &op).await, 0, "{mode}");
+            assert!(agent.inject_nmi_calls.lock().unwrap().is_empty(), "{mode}");
+            assert!(
+                agent.operation_status_requests.lock().unwrap().is_empty(),
+                "{mode}: credential failure must not enter Core observation"
+            );
+            assert!(
+                orchestrator
+                    .pending_inject_nmi_recoveries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_empty(),
+                "{mode}"
+            );
+
+            for attempt in 2..=4 {
+                backdate_next_retry_at(&pool, &op).await;
+                orchestrator.tick().await.expect("credential retry tick");
+                let (status, error_code, _, retry_count, _, completed_at) =
+                    op_row(&pool, &op).await;
+                if attempt <= 3 {
+                    assert_eq!(status, "RetryPending", "{mode}: attempt {attempt}");
+                    assert_eq!(error_code.as_deref(), Some(expected_code), "{mode}");
+                    assert_eq!(retry_count, attempt, "{mode}");
+                } else {
+                    assert_eq!(status, "Failed", "{mode}");
+                    assert_eq!(error_code.as_deref(), Some("DISPATCH_FAILED"), "{mode}");
+                    assert_eq!(retry_count, 3, "{mode}");
+                    assert!(completed_at.is_some(), "{mode}");
+                }
+                assert_eq!(dispatch_attempts(&pool, &op).await, 0, "{mode}");
+                assert!(agent.inject_nmi_calls.lock().unwrap().is_empty(), "{mode}");
+                assert!(
+                    agent.operation_status_requests.lock().unwrap().is_empty(),
+                    "{mode}"
+                );
+            }
+        }
+    }
+
+    /// #1249 M3: a pre-send failure whose ordinary retry-scheduling write
+    /// fails must surface the store error and defer the exact retry write, not
+    /// lose it or wedge `Running`. Once the store recovers the exact typed
+    /// retry is applied once without re-sending or duplicating the NMI.
+    #[tokio::test]
+    async fn inject_nmi_core_presend_retry_schedule_store_failure_is_deferred() {
+        let pool = create_test_pool().await;
+        let node = "node-nmi-retry-defer";
+        let vm = "vm-nmi-retry-defer";
+        let op = "op-nmi-retry-defer";
+        seed_core_inject_nmi_op(&pool, node, vm, op).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER fail_nmi_retry_schedule \
+             BEFORE UPDATE ON operations \
+             WHEN OLD.operation_id = '{op}' AND NEW.status = 'RetryPending' \
+             BEGIN SELECT RAISE(ABORT, 'injected NMI retry schedule failure'); END"
+        )))
+        .execute(&pool)
+        .await
+        .expect("install retry-schedule failure trigger");
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        let error = orchestrator
+            .tick()
+            .await
+            .expect_err("failed pre-send retry write must surface");
+        assert!(
+            error
+                .to_string()
+                .contains("injected NMI retry schedule failure"),
+            "unexpected error: {error}"
+        );
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(
+            status, "Running",
+            "claim happened before the retry write failed"
+        );
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert_eq!(completed_at, None);
+        assert_eq!(dispatch_attempts(&pool, op).await, 0);
+        assert!(agent.inject_nmi_calls.lock().unwrap().is_empty());
+        assert!(agent.operation_status_requests.lock().unwrap().is_empty());
+
+        {
+            let pending = orchestrator
+                .pending_inject_nmi_recoveries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(pending.len(), 1);
+            match &pending[0].action {
+                InjectNmiRecoveryAction::RetryPreSend {
+                    retry_count,
+                    error_code,
+                    ..
+                } => {
+                    assert_eq!(*retry_count, 1);
+                    assert_eq!(error_code, "BACKEND_UNAVAILABLE");
+                }
+                other => panic!("expected deferred RetryPreSend, got {other:?}"),
+            }
+        }
+
+        sqlx::query("DROP TRIGGER fail_nmi_retry_schedule")
+            .execute(&pool)
+            .await
+            .expect("drop retry-schedule failure trigger");
+        orchestrator
+            .tick()
+            .await
+            .expect("deferred retry-schedule tick applies the exact retry");
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(
+            error_code.as_deref(),
+            Some("BACKEND_UNAVAILABLE"),
+            "the deferred retry keeps the typed local cause"
+        );
+        assert_eq!(retry_count, 1);
+        assert!(next_retry_at.is_some());
+        assert!(completed_at.is_none());
+        assert_eq!(dispatch_attempts(&pool, op).await, 0);
+        assert!(agent.inject_nmi_calls.lock().unwrap().is_empty());
+        assert!(agent.operation_status_requests.lock().unwrap().is_empty());
+        assert!(
+            orchestrator
+                .pending_inject_nmi_recoveries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "the deferred retry entry is dropped once applied"
+        );
+
+        backdate_next_retry_at(&pool, op).await;
+        orchestrator.tick().await.expect("retry tick");
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(error_code.as_deref(), Some("BACKEND_UNAVAILABLE"));
+        assert_eq!(
+            retry_count, 2,
+            "the deferred retry was applied once, not duplicated"
+        );
+        assert!(next_retry_at.is_some());
+        assert!(completed_at.is_none());
+        assert!(agent.inject_nmi_calls.lock().unwrap().is_empty());
+        assert!(agent.operation_status_requests.lock().unwrap().is_empty());
+    }
+
+    /// #1249 M3: if an earlier dispatch attempt was already recorded, a
+    /// failure before this re-dispatch's NMI is not provably pre-send for the
+    /// guest. The row stays in the Core observation family, reconciles from
+    /// the journal without sending another NMI, and never enters bounded
+    /// retry.
+    #[tokio::test]
+    async fn inject_nmi_core_prior_dispatch_attempt_preserves_journal_observation() {
+        let pool = create_test_pool().await;
+        let node = "node-nmi-prior-attempt";
+        let vm = "vm-nmi-prior-attempt";
+        let op = "op-nmi-prior-attempt";
+        seed_core_inject_nmi_op(&pool, node, vm, op).await;
+        sqlx::query("UPDATE operations SET dispatch_attempts = 1 WHERE operation_id = ?")
+            .bind(op)
+            .execute(&pool)
+            .await
+            .expect("seed prior dispatch attempt");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::Succeeded,
+            ..Default::default()
+        });
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+        sqlx::query("DROP TABLE node_inventory")
+            .execute(&pool)
+            .await
+            .expect("drop inventory table to inject pre-send authority failure");
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("observation tick");
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(
+            status, "Succeeded",
+            "the earlier attempt's Core journal outcome must reconcile"
+        );
+        assert_eq!(error_code, None);
+        assert_eq!(
+            retry_count, 0,
+            "observation must not consume the bounded retry budget"
+        );
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+        assert_eq!(dispatch_attempts(&pool, op).await, 1);
+        assert!(
+            agent.inject_nmi_calls.lock().unwrap().is_empty(),
+            "a prior attempt observation must never send another NMI"
+        );
+        let requests = agent.operation_status_requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].kind,
+            proto::CoreOperationKind::InjectNmiVm as i32
+        );
+        assert!(orchestrator
+            .pending_inject_nmi_recoveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+    }
+
+    /// #1249 review/M1: a store failure while recording a non-terminal Core
+    /// journal observation of an ambiguous Core-managed NMI dispatch must
+    /// surface, not be swallowed as Ok. Recovery retains the observation and
+    /// re-reads the journal without sending another NMI RPC or making the row
+    /// claimable.
+    #[tokio::test]
+    async fn inject_nmi_core_ambiguous_poll_store_failure_surfaces() {
+        let pool = create_test_pool().await;
+        let node = "node-nmi-poll-store";
+        let op = "op-nmi-poll-store";
+        seed_core_inject_nmi_op(&pool, node, "vm-nmi-poll-store", op).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "inject_nmi_vm",
+            "__transport_error__",
+            "",
+            "agent restarted",
+        );
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::Running,
+            ..Default::default()
+        });
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER fail_nmi_poll_write \
+             BEFORE UPDATE ON operations \
+             WHEN OLD.operation_id = '{op}' AND NEW.error_message IS NOT OLD.error_message \
+             BEGIN SELECT RAISE(ABORT, 'injected NMI poll write failure'); END"
+        )))
+        .execute(&pool)
+        .await
+        .expect("install poll-write failure trigger");
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        let error = orchestrator
+            .tick()
+            .await
+            .expect_err("poll write failure must surface");
+        assert!(
+            error
+                .to_string()
+                .contains("injected NMI poll write failure"),
+            "unexpected error: {error}"
+        );
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(status, "Running");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert_eq!(completed_at, None);
+        assert_eq!(claimable_count(&pool, op).await, 0);
+        assert_eq!(agent.inject_nmi_calls.lock().unwrap().len(), 1);
+        assert_eq!(agent.operation_status_requests.lock().unwrap().len(), 1);
+        let started_at: Option<String> =
+            sqlx::query_scalar("SELECT started_at FROM operations WHERE operation_id = ?")
+                .bind(op)
+                .fetch_one(&pool)
+                .await
+                .expect("read started_at");
+        assert!(
+            started_at.as_deref().is_some_and(|value| !value.is_empty()),
+            "the observation window anchor must be durable before the failed metadata write"
+        );
+
+        sqlx::query("DROP TRIGGER fail_nmi_poll_write")
+            .execute(&pool)
+            .await
+            .expect("drop failure trigger");
+        backdate_pending_inject_nmi_observations(&orchestrator);
+        orchestrator
+            .tick()
+            .await
+            .expect("deferred observation tick");
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(status, "Running");
+        assert_eq!(error_code, None);
+        assert_eq!(
+            error_message.as_deref(),
+            Some("core-managed operation execution state is unknown after a dispatch error")
+        );
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert_eq!(completed_at, None);
+        assert_eq!(claimable_count(&pool, op).await, 0);
+        assert_eq!(
+            agent.inject_nmi_calls.lock().unwrap().len(),
+            1,
+            "no automatic NMI re-dispatch after the failed poll write"
+        );
+        assert_eq!(
+            agent.operation_status_requests.lock().unwrap().len(),
+            2,
+            "the deferred observation re-reads the Core journal"
+        );
+
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::Succeeded,
+            ..Default::default()
+        });
+        backdate_pending_inject_nmi_observations(&orchestrator);
+        orchestrator
+            .tick()
+            .await
+            .expect("terminal observation tick");
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(status, "Succeeded");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+        assert_eq!(agent.inject_nmi_calls.lock().unwrap().len(), 1);
+        assert_eq!(agent.operation_status_requests.lock().unwrap().len(), 3);
+    }
+
+    /// #1249 review blocker: the legacy NMI error-code mapping preserves typed
+    /// deterministic refusals and maps every ambiguous transport/timeout class
+    /// to `INJECT_NMI_VM_OUTCOME_UNKNOWN`.
+    #[test]
+    fn legacy_inject_nmi_error_codes_preserve_typed_and_ambiguous_classes() {
+        let code = |error: ChvError| legacy_inject_nmi_dispatch_error_code(&error);
+        assert_eq!(
+            code(ChvError::Precondition {
+                code: "INJECT_NMI_VM_NOT_RUNNING".to_string(),
+                reason: "guest stopped".to_string(),
+            }),
+            "INJECT_NMI_VM_NOT_RUNNING"
+        );
+        assert_eq!(
+            code(ChvError::InvalidArgument {
+                field: "vm_id".to_string(),
+                reason: "bad".to_string(),
+            }),
+            "INVALID_ARGUMENT"
+        );
+        assert_eq!(
+            code(ChvError::Conflict {
+                resource: "vm".to_string(),
+                id: "vm-1".to_string(),
+            }),
+            "CONFLICT"
+        );
+        for error in [
+            ChvError::OutcomeUnknown {
+                operation: "inject_nmi".to_string(),
+                reason: "reply lost".to_string(),
+            },
+            ChvError::Timeout {
+                operation: "inject_nmi".to_string(),
+                secs: 30,
+            },
+            ChvError::BackendUnavailable {
+                backend: "agent".to_string(),
+                reason: "deadline exceeded".to_string(),
+            },
+            ChvError::Internal {
+                reason: "transport closed".to_string(),
+            },
+        ] {
+            assert_eq!(
+                code(error),
+                "INJECT_NMI_VM_OUTCOME_UNKNOWN",
+                "ambiguous/timeout/transport NMI outcomes must not suggest safe retry"
+            );
+        }
+    }
+
+    /// #1249 review blocker: dispatch-time NMI authority mismatches and
+    /// malformed/unknown authority fail closed before any agent client or RPC
+    /// is attempted. Legacy/unmarked rows terminalise immediately as
+    /// `INVALID_ARGUMENT`; marked Core rows stay out of Core observation and
+    /// keep a typed pre-send refusal with zero dispatch attempts.
+    #[tokio::test]
+    async fn inject_nmi_dispatch_authority_mismatch_fails_closed_before_rpc() {
+        struct LegacyCase {
+            label: &'static str,
+            authority: Option<&'static str>,
+            core_marker: bool,
+            needle: &'static str,
+        }
+        let legacy_cases = [
+            LegacyCase {
+                label: "missing authority",
+                authority: None,
+                core_marker: false,
+                needle: "requires an explicit 'legacy' or 'core-managed' authority",
+            },
+            LegacyCase {
+                label: "core-native authority",
+                authority: Some("core-native"),
+                core_marker: false,
+                needle: "requires an explicit 'legacy' or 'core-managed' authority",
+            },
+            LegacyCase {
+                label: "legacy row on core-managed node",
+                authority: Some("core-managed"),
+                core_marker: false,
+                needle: "requires node",
+            },
+            LegacyCase {
+                label: "malformed marker",
+                authority: Some("legacy"),
+                core_marker: true,
+                needle: "unrecognized NMI authority marker",
+            },
+        ];
+
+        for case in legacy_cases {
+            let pool = create_test_pool().await;
+            let node = "node-nmi-auth-legacy";
+            seed_inject_nmi_op(&pool, node, "vm-nmi-auth-legacy", "op-nmi-auth-legacy").await;
+            match case.authority {
+                Some(mode) => {
+                    sqlx::query("UPDATE node_inventory SET authority_mode = ? WHERE node_id = ?")
+                        .bind(mode)
+                        .bind(node)
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                }
+                None => {
+                    sqlx::query("DELETE FROM node_inventory WHERE node_id = ?")
+                        .bind(node)
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                }
+            }
+            if case.core_marker {
+                sqlx::query("UPDATE operations SET idempotency_key = ? WHERE operation_id = ?")
+                    .bind("inject-nmi-authority=weird;idem-op-nmi-auth-legacy")
+                    .bind("op-nmi-auth-legacy")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            orchestrator.tick().await.expect("refusal tick");
+
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, "op-nmi-auth-legacy").await;
+            assert_eq!(status, "Failed", "{}", case.label);
+            assert_eq!(
+                error_code.as_deref(),
+                Some("INVALID_ARGUMENT"),
+                "{}: typed pre-send refusal",
+                case.label
+            );
+            assert!(
+                error_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(case.needle),
+                "{}: expected {:?} in {:?}",
+                case.label,
+                case.needle,
+                error_message
+            );
+            assert_eq!(retry_count, 0, "{}", case.label);
+            assert_eq!(next_retry_at, None, "{}", case.label);
+            assert!(completed_at.is_some(), "{}", case.label);
+            assert!(
+                agent.inject_nmi_calls.lock().unwrap().is_empty(),
+                "{}: no NMI RPC may be sent",
+                case.label
+            );
+            assert_eq!(
+                dispatch_attempts(&pool, "op-nmi-auth-legacy").await,
+                0,
+                "{}: pre-send refusal must not record an attempt",
+                case.label
+            );
+
+            orchestrator.tick().await.expect("no-op tick");
+            assert!(
+                agent.inject_nmi_calls.lock().unwrap().is_empty(),
+                "{}: terminal refusal must never re-dispatch",
+                case.label
+            );
+        }
+
+        for (label, authority) in [
+            ("marked Core row on legacy node", Some("legacy")),
+            ("marked Core row with core-native node", Some("core-native")),
+            ("marked Core row with missing authority", None),
+        ] {
+            let pool = create_test_pool().await;
+            let node = "node-nmi-auth-core";
+            seed_core_inject_nmi_op(&pool, node, "vm-nmi-auth-core", "op-nmi-auth-core").await;
+            match authority {
+                Some(mode) => {
+                    sqlx::query("UPDATE node_inventory SET authority_mode = ? WHERE node_id = ?")
+                        .bind(mode)
+                        .bind(node)
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                }
+                None => {
+                    sqlx::query("DELETE FROM node_inventory WHERE node_id = ?")
+                        .bind(node)
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                }
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            agent.set_operation_status(MockOperationStatus {
+                state: proto::CoreOperationState::Succeeded,
+                ..Default::default()
+            });
+            spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            orchestrator.tick().await.expect("pre-send refusal tick");
+
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, "op-nmi-auth-core").await;
+            assert_eq!(status, "Failed", "{label}");
+            assert_eq!(
+                error_code.as_deref(),
+                Some("INVALID_ARGUMENT"),
+                "{label}: typed pre-send refusal"
+            );
+            assert!(
+                error_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("InjectNmiVm"),
+                "{label}: expected authority refusal in {error_message:?}"
+            );
+            assert_eq!(retry_count, 0, "{label}");
+            assert_eq!(next_retry_at, None, "{label}: no claimable retry");
+            assert!(completed_at.is_some(), "{label}: terminal typed refusal");
+            assert_eq!(
+                claimable_count(&pool, "op-nmi-auth-core").await,
+                0,
+                "{label}"
+            );
+            assert!(
+                agent.inject_nmi_calls.lock().unwrap().is_empty(),
+                "{label}: no NMI RPC may be sent"
+            );
+            assert!(
+                agent.operation_status_requests.lock().unwrap().is_empty(),
+                "{label}: a row refused pre-send must not poll a Core journal"
+            );
+            assert_eq!(
+                dispatch_attempts(&pool, "op-nmi-auth-core").await,
+                0,
+                "{label}: pre-send refusal must not record an attempt"
+            );
+            orchestrator.tick().await.expect("no-op tick");
+            let (status, _, _, retry_count, next_retry_at, _) =
+                op_row(&pool, "op-nmi-auth-core").await;
+            assert_eq!(status, "Failed", "{label}");
+            assert_eq!(retry_count, 0, "{label}");
+            assert_eq!(next_retry_at, None, "{label}");
+            assert!(
+                agent.inject_nmi_calls.lock().unwrap().is_empty(),
+                "{label}: terminal refusal must never re-dispatch"
+            );
+        }
+    }
+
+    /// #1249: a post-send ambiguous dispatch failure is observed through the
+    /// Core journal using the NMI operation identity, so a lost terminal ack
+    /// still converges via `GetOperationStatus` instead of consuming the retry
+    /// budget.
+    #[tokio::test]
+    async fn inject_nmi_ambiguous_dispatch_observes_core_journal_identity() {
+        let pool = create_test_pool().await;
+        seed_core_inject_nmi_op(&pool, "node-nmi-obs", "vm-nmi-obs", "op-nmi-obs").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "inject_nmi_vm",
+            "__transport_error__",
+            "",
+            "agent restarted",
+        );
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::Succeeded,
+            ..Default::default()
+        });
+        spawn_mock_lifecycle_agent(&pattern, "node-nmi-obs", agent.clone());
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("observation tick");
+
+        let (status, error_code, _, retry_count, _, _) = op_row(&pool, "op-nmi-obs").await;
+        assert_eq!(
+            status, "Succeeded",
+            "Core journal observation must terminalise the NMI"
+        );
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+
+        let requests = agent.operation_status_requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "one Core status observation");
+        let request = &requests[0];
+        assert_eq!(
+            request.kind,
+            proto::CoreOperationKind::InjectNmiVm as i32,
+            "the observation must ask for the InjectNmiVm Core kind"
+        );
+        assert_eq!(request.subject_id, "vm-nmi-obs");
+        assert_eq!(request.generation, 1);
+        assert_eq!(
+            request.meta.as_ref().map(|m| m.target_node_id.as_str()),
+            Some("node-nmi-obs")
+        );
+        assert_eq!(
+            request.meta.as_ref().map(|m| m.operation_id.as_str()),
+            Some("op-nmi-obs")
+        );
+    }
+
+    /// #1249 M1: an `in_progress` ack from a Core-managed agent is an
+    /// execution observation, not terminal success or a claimable retry. The
+    /// row stays `Running` (never claimable, no retry budget) and later ticks
+    /// observe the durable Core journal until it reports the terminal outcome,
+    /// without ever sending a second `InjectNmiVm` RPC.
+    #[tokio::test]
+    async fn inject_nmi_in_progress_ack_polls_and_then_succeeds() {
+        let pool = create_test_pool().await;
+        seed_core_inject_nmi_op(&pool, "node-nmi-poll", "vm-nmi-poll", "op-nmi-poll").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "inject_nmi_vm",
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "",
+            "core operation is Running",
+        );
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::Running,
+            ..Default::default()
+        });
+        spawn_mock_lifecycle_agent(&pattern, "node-nmi-poll", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("poll tick");
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-nmi-poll").await;
+        assert_eq!(
+            status, "Running",
+            "in_progress must keep the NMI non-terminal and never claimable"
+        );
+        assert_eq!(retry_count, 0, "polling must not consume the retry budget");
+        assert_eq!(next_retry_at, None, "no claimable retry may be scheduled");
+        assert_eq!(error_code, None);
+        assert_eq!(
+            error_message.as_deref(),
+            Some("core-managed operation is still executing on the node")
+        );
+        assert_eq!(completed_at, None);
+        assert_eq!(claimable_count(&pool, "op-nmi-poll").await, 0);
+        assert_eq!(agent.inject_nmi_calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            agent.operation_status_requests.lock().unwrap().len(),
+            1,
+            "the in_progress ack observes the durable Core journal"
+        );
+
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::Succeeded,
+            ..Default::default()
+        });
+        backdate_pending_inject_nmi_observations(&orchestrator);
+        orchestrator
+            .tick()
+            .await
+            .expect("terminal observation tick");
+
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-nmi-poll").await;
+        assert_eq!(status, "Succeeded", "terminal journal observation lands");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+        assert_eq!(
+            agent.inject_nmi_calls.lock().unwrap().len(),
+            1,
+            "convergence observes the Core journal and never re-sends the NMI RPC"
+        );
+        assert_eq!(agent.operation_status_requests.lock().unwrap().len(), 2);
+        orchestrator.tick().await.expect("later tick is inert");
+        assert_eq!(agent.inject_nmi_calls.lock().unwrap().len(), 1);
+    }
+
+    /// #1249 M1: an `in_progress` NMI whose Core journal reports
+    /// `InspectRequired` stays non-terminal and non-claimable, surfaces the
+    /// inspect-required message and metric, and keeps observing the journal
+    /// on later ticks without sending another NMI RPC.
+    #[tokio::test]
+    async fn inject_nmi_in_progress_inspect_required_stays_nonterminal_without_redispatch() {
+        let pool = create_test_pool().await;
+        seed_core_inject_nmi_op(
+            &pool,
+            "node-nmi-inspect",
+            "vm-nmi-inspect",
+            "op-nmi-inspect",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "inject_nmi_vm",
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "",
+            "core operation is Running",
+        );
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::InspectRequired,
+            recovery_assessment: "revision=1 classification=AmbiguousPreserve".into(),
+            ..Default::default()
+        });
+        spawn_mock_lifecycle_agent(&pattern, "node-nmi-inspect", agent.clone());
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        {
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            orchestrator.tick().await.expect("in_progress tick");
+        }
+        let metrics_text = handle.render();
+        assert!(
+            metrics_text.contains("orchestrator_core_operation_inspect_required_total"),
+            "InspectRequired must surface its metric: {metrics_text}"
+        );
+
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-nmi-inspect").await;
+        assert_eq!(status, "Running", "InspectRequired stays non-terminal");
+        assert_eq!(error_code, None);
+        assert_eq!(
+            error_message.as_deref(),
+            Some(CORE_OPERATION_INSPECT_REQUIRED_MESSAGE),
+            "operator inspection must be surfaced"
+        );
+        assert_eq!(retry_count, 0, "InspectRequired consumes no retry budget");
+        assert_eq!(next_retry_at, None, "no claimable retry may be scheduled");
+        assert_eq!(completed_at, None);
+        assert_eq!(claimable_count(&pool, "op-nmi-inspect").await, 0);
+        assert_eq!(agent.inject_nmi_calls.lock().unwrap().len(), 1);
+        assert_eq!(agent.operation_status_requests.lock().unwrap().len(), 1);
+
+        for expected_requests in [2, 3] {
+            backdate_pending_inject_nmi_observations(&orchestrator);
+            orchestrator.tick().await.expect("observation tick");
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, "op-nmi-inspect").await;
+            assert_eq!(status, "Running");
+            assert_eq!(error_code, None);
+            assert_eq!(
+                error_message.as_deref(),
+                Some(CORE_OPERATION_INSPECT_REQUIRED_MESSAGE),
+                "InspectRequired marker must be retained"
+            );
+            assert_eq!(retry_count, 0);
+            assert_eq!(next_retry_at, None);
+            assert_eq!(completed_at, None);
+            assert_eq!(claimable_count(&pool, "op-nmi-inspect").await, 0);
+            assert_eq!(
+                agent.inject_nmi_calls.lock().unwrap().len(),
+                1,
+                "InspectRequired must never re-dispatch the NMI"
+            );
+            assert_eq!(
+                agent.operation_status_requests.lock().unwrap().len(),
+                expected_requests,
+                "later ticks only observe the Core journal"
+            );
+        }
+    }
+
+    /// #1249: a pre-algorithm/pre-NMI agent answering gRPC `Unimplemented`
+    /// terminalises the NMI on first dispatch with no retry budget and the
+    /// agent's refusal text preserved.
+    #[tokio::test]
+    async fn inject_nmi_unimplemented_dispatch_fails_fast_without_retry() {
+        let pool = create_test_pool().await;
+        seed_inject_nmi_op(&pool, "node-nmi-unimp", "vm-nmi-unimp", "op-nmi-unimp").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "inject_nmi_vm",
+            "__unimplemented__",
+            "",
+            "inject_nmi_vm is unsupported by this agent",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-nmi-unimp", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("fast-fail tick");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-nmi-unimp").await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("UNSUPPORTED_BY_AGENT"));
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("inject_nmi_vm is unsupported by this agent"),
+            "agent refusal text must be preserved: {error_message:?}"
+        );
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+        assert_eq!(
+            agent.inject_nmi_calls.lock().unwrap().len(),
+            1,
+            "Unimplemented must not retry"
+        );
+    }
+
+    /// #1249: NMI is a journal-only diagnostic, not a desired-power intent.
+    /// It must never enter `VM_LIFECYCLE_OPS` and must not supersede or be
+    /// superseded by desired-power operations.
+    #[tokio::test]
+    async fn inject_nmi_does_not_participate_in_vm_lifecycle_power_ordering() {
+        assert!(
+            !VM_LIFECYCLE_OPS.contains(&"InjectNmiVm"),
+            "NMI must stay outside desired-power ordering"
+        );
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-nmi-order").await;
+        seed_vm(&pool, "vm-nmi-order", "node-nmi-order").await;
+        seed_lifecycle_op(
+            &pool,
+            "NmiVm-1",
+            "InjectNmiVm",
+            "vm-nmi-order",
+            1,
+            "RetryPending",
+        )
+        .await;
+        seed_lifecycle_op(
+            &pool,
+            "StartVm-2",
+            "StartVm",
+            "vm-nmi-order",
+            2,
+            "Succeeded",
+        )
+        .await;
+        let nmi_row = claimed_lifecycle_row("NmiVm-1", "InjectNmiVm", "vm-nmi-order", 1);
+        assert_eq!(
+            superseded_by(&pool, &nmi_row).await.unwrap(),
+            None,
+            "a newer power intent must not mark a journal-only NMI superseded"
+        );
+
+        seed_lifecycle_op(
+            &pool,
+            "StopVm-3",
+            "StopVm",
+            "vm-nmi-order",
+            3,
+            "RetryPending",
+        )
+        .await;
+        seed_lifecycle_op(
+            &pool,
+            "NmiVm-4",
+            "InjectNmiVm",
+            "vm-nmi-order",
+            4,
+            "Succeeded",
+        )
+        .await;
+        let stop_row = claimed_lifecycle_row("StopVm-3", "StopVm", "vm-nmi-order", 3);
+        assert_eq!(
+            superseded_by(&pool, &stop_row).await.unwrap(),
+            None,
+            "a newer NMI must not supersede an older desired-power intent"
+        );
     }
 
     /// #938 review: a non-Unimplemented tonic status (`Unavailable` from the
@@ -26430,6 +31443,216 @@ mod tests {
         assert_snapshot_intent(&pool, "vol-938-d", None).await;
     }
 
+    /// #1249 review Low 5: a malformed non-empty `started_at` on a generic
+    /// Core-managed execution observation must degrade to the long-running
+    /// message and 60-second cadence instead of leaking an unbounded short
+    /// poll. The malformed anchor is preserved rather than reset.
+    #[tokio::test]
+    async fn malformed_started_at_polls_generic_core_operation_degraded() {
+        let pool = create_test_pool().await;
+        let node = "node-938-malformed";
+        let volume = "vol-938-malformed";
+        let op = "op-938-malformed";
+        seed_snapshot_op(&pool, node, volume, op).await;
+        seed_snapshot_intent(&pool, volume, "snap-938-malformed", op).await;
+        seed_snapshot_operation_name(&pool, op, "snap-938-malformed").await;
+        sqlx::query(
+            "UPDATE operations SET started_at = 'not-a-timestamp', status = 'RetryPending' \
+             WHERE operation_id = ?",
+        )
+        .bind(op)
+        .execute(&pool)
+        .await
+        .expect("seed malformed started_at anchor");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::Running,
+            ..Default::default()
+        });
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+
+        let mut row = claimed_lifecycle_row(op, "SnapshotVolume", volume, 1);
+        row.node_id = Some(node.to_string());
+        row.resource_kind = "Volume".to_string();
+        row.correlation_id = Some("snap-938-malformed".to_string());
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        let before = time::OffsetDateTime::now_utc();
+        orchestrator
+            .poll_core_operation_execution(&row, "poll attempt")
+            .await
+            .expect("generic degraded poll");
+        let after = time::OffsetDateTime::now_utc();
+
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(error_code, None);
+        assert_eq!(
+            error_message.as_deref(),
+            Some(CORE_OPERATION_LONG_RUNNING_MESSAGE),
+            "malformed anchor must surface the degraded long-running message"
+        );
+        assert_eq!(retry_count, 0);
+        assert_eq!(completed_at, None);
+        let next = chv_common::datetime::parse_rfc3339(
+            next_retry_at.as_deref().expect("degraded poll scheduled"),
+        )
+        .expect("parse next_retry_at");
+        assert!(
+            next - before
+                >= time::Duration::seconds(CORE_OPERATION_DEGRADED_POLL_INTERVAL_SECONDS - 5)
+                && next - after
+                    <= time::Duration::seconds(CORE_OPERATION_DEGRADED_POLL_INTERVAL_SECONDS + 5),
+            "malformed anchor must use the 60s cadence, got {next_retry_at:?}"
+        );
+        let started_at: String =
+            sqlx::query_scalar("SELECT started_at FROM operations WHERE operation_id = ?")
+                .bind(op)
+                .fetch_one(&pool)
+                .await
+                .expect("read started_at");
+        assert_eq!(started_at, "not-a-timestamp");
+        assert_eq!(agent.operation_status_requests.lock().unwrap().len(), 1);
+        assert_snapshot_intent(&pool, volume, Some("create")).await;
+    }
+
+    /// #1249 review Low 6: accepted/retry claims for `InjectNmiVm` prefer the
+    /// durable `dispatch_node_id`, fall back to VM placement only for legacy
+    /// NULL rows, and use the same effective target for the removed-node guard.
+    #[tokio::test]
+    async fn inject_nmi_claims_use_dispatch_node_for_accept_retry_and_removed_guard() {
+        let pool = create_test_pool().await;
+        let home = "node-nmi-claim-home";
+        let pinned = "node-nmi-claim-pinned";
+        seed_node(&pool, pinned).await;
+
+        let vm = "vm-nmi-claim";
+        let op_accepted = "op-nmi-claim-accepted";
+        let op_retry = "op-nmi-claim-retry";
+        seed_core_inject_nmi_op(&pool, home, vm, op_accepted).await;
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+              status, desired_generation, requested_at, updated_at) \
+             VALUES (?, ?, 'vm', ?, 'InjectNmiVm', 'RetryPending', 1, \
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(op_retry)
+        .bind(format!("idem-{op_retry}"))
+        .bind(vm)
+        .execute(&pool)
+        .await
+        .expect("seed retry InjectNmiVm claim row");
+        sqlx::query(
+            "UPDATE operations SET dispatch_node_id = ?, \
+             next_retry_at = CASE WHEN operation_id = ? \
+                 THEN '2000-01-01T00:00:00Z' ELSE next_retry_at END \
+             WHERE operation_id IN (?, ?)",
+        )
+        .bind(pinned)
+        .bind(op_retry)
+        .bind(op_accepted)
+        .bind(op_retry)
+        .execute(&pool)
+        .await
+        .expect("pin immutable dispatch node for both NMI claim rows");
+
+        // A legacy NULL-dispatch-node NMI follows VM placement.
+        let fallback_vm = "vm-nmi-claim-fallback";
+        let op_fallback = "op-nmi-claim-fallback";
+        seed_vm(&pool, fallback_vm, pinned).await;
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+              status, desired_generation, requested_at, updated_at) \
+             VALUES (?, ?, 'vm', ?, 'InjectNmiVm', 'Accepted', 1, \
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(op_fallback)
+        .bind(format!("idem-{op_fallback}"))
+        .bind(fallback_vm)
+        .execute(&pool)
+        .await
+        .expect("seed legacy NULL-dispatch-node fallback NMI row");
+
+        // The home node is tombstoned. Pinned-dispatch rows and the pinned
+        // placement fallback still resolve/claim; nothing uses home.
+        sqlx::query("UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' WHERE node_id = ?")
+            .bind(home)
+            .execute(&pool)
+            .await
+            .expect("tombstone home node");
+
+        let accepted = sqlx::query_as::<_, AcceptedOperationRow>(CLAIM_ACCEPTED_SQL)
+            .fetch_all(&pool)
+            .await
+            .expect("accepted NMI claim");
+        let accepted_id = accepted
+            .iter()
+            .find(|row| row.operation_id == op_accepted)
+            .expect("accepted pinned NMI claimed");
+        assert_eq!(accepted_id.node_id.as_deref(), Some(pinned));
+        let fallback = accepted
+            .iter()
+            .find(|row| row.operation_id == op_fallback)
+            .expect("legacy NULL dispatch-node fallback claimed");
+        assert_eq!(fallback.node_id.as_deref(), Some(pinned));
+
+        let retry = sqlx::query_as::<_, AcceptedOperationRow>(CLAIM_RETRY_SQL)
+            .fetch_all(&pool)
+            .await
+            .expect("retry NMI claim");
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].operation_id, op_retry);
+        assert_eq!(retry[0].node_id.as_deref(), Some(pinned));
+
+        // Requeue and tombstone the effective dispatch node: neither query may
+        // claim any row once the effective target is removed.
+        sqlx::query("UPDATE operations SET status = 'Accepted' WHERE operation_id = ?")
+            .bind(op_retry)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE operations SET status = 'RetryPending', \
+             next_retry_at = '2000-01-01T00:00:00Z' WHERE operation_id = ?",
+        )
+        .bind(op_accepted)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE operations SET status = 'Accepted' WHERE operation_id = ?")
+            .bind(op_fallback)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' WHERE node_id = ?")
+            .bind(pinned)
+            .execute(&pool)
+            .await
+            .expect("tombstone pinned dispatch node");
+        assert!(
+            sqlx::query_as::<_, AcceptedOperationRow>(CLAIM_ACCEPTED_SQL)
+                .fetch_all(&pool)
+                .await
+                .expect("accepted NMI claim after removal")
+                .is_empty()
+        );
+        assert!(sqlx::query_as::<_, AcceptedOperationRow>(CLAIM_RETRY_SQL)
+            .fetch_all(&pool)
+            .await
+            .expect("retry NMI claim after removal")
+            .is_empty());
+    }
+
     /// #938 review: a dispatch transport error leaves the execution state
     /// unknown — the agent may have journaled and started the copy before the
     /// ack/connection was lost. It must stay non-terminal with the marker
@@ -26747,6 +31970,22 @@ mod tests {
         assert_eq!(kind, proto::CoreOperationKind::SnapshotVm);
         assert_eq!(subject, "vm-1");
         assert_eq!(generation, 2);
+
+        let mut nmi = claimed_lifecycle_row("op-id", "InjectNmiVm", "vm-nmi", 8);
+        nmi.idempotency_key = format!("{INJECT_NMI_AUTHORITY_PREFIX}core-managed;idem-op-id");
+        let (kind, subject, generation) =
+            core_operation_status_identity(&nmi).expect("vm NMI identity is buildable");
+        assert_eq!(kind, proto::CoreOperationKind::InjectNmiVm);
+        assert_eq!(subject, "vm-nmi");
+        assert_eq!(generation, 8);
+
+        // An unmarked legacy NMI row must never enter the Core status
+        // observation identity.
+        let legacy_nmi = claimed_lifecycle_row("op-id", "InjectNmiVm", "vm-nmi", 8);
+        assert!(
+            core_operation_status_identity(&legacy_nmi).is_none(),
+            "legacy NMI rows have no Core status identity"
+        );
 
         let resize = claimed_lifecycle_row("op-id", "ResizeVm", "vm-2", 3);
         let (kind, subject, generation) =
@@ -38432,6 +43671,7 @@ mod tests {
                 },
                 DispatchLane::Inline,
                 false,
+                false,
             )
             .await
             .expect("malformed persisted tuning must terminalise, not abort the tick");
@@ -38929,6 +44169,7 @@ mod tests {
                 },
                 DispatchLane::Inline,
                 false,
+                false,
             )
             .await
             .expect("Core dispatch error is never legacy-classified");
@@ -38963,6 +44204,7 @@ mod tests {
                     reason: "synthetic missing-row failure".to_string(),
                 },
                 DispatchLane::Inline,
+                false,
                 false,
             )
             .await

@@ -212,6 +212,117 @@ impl LeaseVmPauser for VmRuntime {
     }
 }
 
+/// #1249: legacy [`LeaseVmPauser`] that serializes lease-loss pause/stop with
+/// the shared per-VM lifecycle lock and records the observed power evidence in
+/// `NodeCache` so the legacy NMI gate cannot keep seeing stale `Running`
+/// evidence after a guest was paused or stopped for lease loss.
+pub struct LegacyLeaseVmPauser {
+    vm_runtime: VmRuntime,
+    cache: Arc<Mutex<crate::cache::NodeCache>>,
+    cache_path: Option<std::path::PathBuf>,
+    vm_lifecycle_locks: crate::lifecycle_locks::VmLifecycleLocks,
+}
+
+impl LegacyLeaseVmPauser {
+    pub fn new(
+        vm_runtime: VmRuntime,
+        cache: Arc<Mutex<crate::cache::NodeCache>>,
+        cache_path: Option<std::path::PathBuf>,
+        vm_lifecycle_locks: crate::lifecycle_locks::VmLifecycleLocks,
+    ) -> Self {
+        Self {
+            vm_runtime,
+            cache,
+            cache_path,
+            vm_lifecycle_locks,
+        }
+    }
+
+    async fn record_observed(&self, vm_id: &str, observed_state: &str) {
+        let mut cache = self.cache.lock().await;
+        cache.update_vm_observed_power_state(vm_id, observed_state);
+        if let Some(path) = self.cache_path.as_ref() {
+            if let Err(error) = cache.save(path).await {
+                tracing::warn!(
+                    vm_id = %vm_id,
+                    error = %error,
+                    "failed to persist lease-loss power evidence"
+                );
+            }
+        }
+    }
+}
+
+fn observed_state_for_ch_state(ch_state: &str) -> &'static str {
+    match ch_state {
+        "Running" => "running",
+        "Paused" => "paused",
+        "Shutdown" => "stopped",
+        _ => "created",
+    }
+}
+
+#[async_trait]
+impl LeaseVmPauser for LegacyLeaseVmPauser {
+    async fn pause_for_lease_loss(&self, vm_id: &str) -> Result<LeasePauseOutcome, ChvError> {
+        // Lock order: per-VM lifecycle lock, then cache (inside record_observed).
+        let _lifecycle_guard = self.vm_lifecycle_locks.lock(vm_id).await;
+        match self.vm_runtime.vm_info(vm_id).await {
+            Ok(info) if info.state == "Running" => {
+                if let Err(error) = self.vm_runtime.pause_vm(vm_id, None).await {
+                    self.record_observed(vm_id, "failed").await;
+                    return Err(error);
+                }
+                self.record_observed(vm_id, "paused").await;
+                Ok(LeasePauseOutcome::Paused)
+            }
+            Ok(info) if info.state == "Paused" => {
+                self.record_observed(vm_id, "paused").await;
+                Ok(LeasePauseOutcome::AlreadyPaused)
+            }
+            Ok(info) => {
+                self.record_observed(vm_id, observed_state_for_ch_state(&info.state))
+                    .await;
+                Ok(LeasePauseOutcome::AlreadyStopped)
+            }
+            Err(ChvError::NotFound { .. }) => {
+                // #1249 review: an absent runtime VM is already stopped; clear
+                // any cached Running evidence so NMI cannot authorize against it.
+                self.record_observed(vm_id, "stopped").await;
+                Ok(LeasePauseOutcome::AlreadyStopped)
+            }
+            Err(error) => {
+                self.record_observed(vm_id, "failed").await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn stop_for_lease_loss(&self, vm_id: &str) -> Result<(), ChvError> {
+        let _lifecycle_guard = self.vm_lifecycle_locks.lock(vm_id).await;
+        match self
+            .vm_runtime
+            .stop_vm(vm_id, true, Some("lease-unfenced"))
+            .await
+        {
+            Ok(()) => {
+                self.record_observed(vm_id, "stopped").await;
+                Ok(())
+            }
+            Err(ChvError::NotFound { .. }) => {
+                // #1249 review: record the absent VM as stopped rather than
+                // leaving stale cached Running evidence for the NMI gate.
+                self.record_observed(vm_id, "stopped").await;
+                Ok(())
+            }
+            Err(error) => {
+                self.record_observed(vm_id, "failed").await;
+                Err(error)
+            }
+        }
+    }
+}
+
 /// [`LeaseVmPauser`] for compositions that hold the raw hypervisor adapter
 /// instead of a [`VmRuntime`] (core-native).
 ///
@@ -2344,6 +2455,91 @@ mod tests {
             .stop_for_lease_loss("vm-absent")
             .await
             .expect("an absent VM is already stopped");
+    }
+
+    async fn legacy_pauser_fixture() -> (
+        LegacyLeaseVmPauser,
+        Arc<chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter>,
+        Arc<Mutex<NodeCache>>,
+    ) {
+        let adapter = Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        let runtime = VmRuntime::new(adapter.clone());
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        {
+            let mut cache = cache.lock().await;
+            cache.store_fragment(
+                "vm",
+                "vm-absent",
+                crate::cache::DesiredStateFragment {
+                    id: "vm-absent".to_string(),
+                    kind: "vm".to_string(),
+                    generation: "1".to_string(),
+                    spec_json: Vec::new(),
+                    policy_json: Vec::new(),
+                    updated_at: "1".to_string(),
+                    updated_by: "test".to_string(),
+                },
+            );
+            cache.vm_power_states.insert(
+                "vm-absent".to_string(),
+                crate::cache::VmPowerStateEvidence {
+                    desired_power_state: "running".to_string(),
+                    observed_power_state: "running".to_string(),
+                },
+            );
+        }
+        let pauser = LegacyLeaseVmPauser::new(
+            runtime,
+            cache.clone(),
+            None,
+            crate::lifecycle_locks::VmLifecycleLocks::new(),
+        );
+        (pauser, adapter, cache)
+    }
+
+    #[tokio::test]
+    async fn legacy_lease_pauser_not_found_records_stopped_evidence() {
+        let (pauser, _adapter, cache) = legacy_pauser_fixture().await;
+        assert_eq!(
+            pauser.pause_for_lease_loss("vm-absent").await.unwrap(),
+            LeasePauseOutcome::AlreadyStopped
+        );
+        {
+            let cache = cache.lock().await;
+            let evidence = cache
+                .vm_power_state_evidence("vm-absent")
+                .expect("evidence");
+            assert_eq!(
+                evidence.observed_power_state, "stopped",
+                "pause NotFound must clear stale Running evidence"
+            );
+            assert_eq!(
+                evidence.desired_power_state, "running",
+                "observed update preserves desired state"
+            );
+        }
+
+        let (pauser, adapter, cache) = legacy_pauser_fixture().await;
+        adapter.fail_next_stop_with(ChvError::NotFound {
+            resource: "vm".to_string(),
+            id: "vm-absent".to_string(),
+        });
+        pauser
+            .stop_for_lease_loss("vm-absent")
+            .await
+            .expect("an absent VM is already stopped");
+        let cache = cache.lock().await;
+        let evidence = cache
+            .vm_power_state_evidence("vm-absent")
+            .expect("evidence");
+        assert_eq!(
+            evidence.observed_power_state, "stopped",
+            "stop NotFound must clear stale Running evidence"
+        );
+        assert_eq!(
+            evidence.desired_power_state, "running",
+            "observed update preserves desired state"
+        );
     }
 
     #[tokio::test]

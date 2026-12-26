@@ -351,6 +351,14 @@ pub enum MutationCommand {
         expected_placement_generation: ResourceVersion,
         handoff_epoch: ResourceVersion,
     },
+    /// Journal-only diagnostic interrupt to a running guest.
+    ///
+    /// The operation subject is the VM. It never writes the VM desired-state
+    /// row or bumps its resource version, and requires strict desired+observed
+    /// Running evidence before acceptance.
+    InjectNmiVm {
+        vm_id: VmId,
+    },
 }
 
 impl MutationCommand {
@@ -378,7 +386,8 @@ impl MutationCommand {
             | Self::SnapshotVm { vm_id, .. }
             | Self::RestoreSnapshot { vm_id, .. }
             | Self::MigrateVm { vm_id, .. }
-            | Self::CancelMigration { vm_id, .. } => OperationSubject::Vm(vm_id.clone()),
+            | Self::CancelMigration { vm_id, .. }
+            | Self::InjectNmiVm { vm_id } => OperationSubject::Vm(vm_id.clone()),
             Self::SnapshotVolume { volume_id, .. }
             | Self::DeleteVolume { volume_id, .. }
             | Self::DeleteVolumeSnapshot { volume_id, .. }
@@ -410,7 +419,8 @@ impl MutationCommand {
             | Self::SnapshotVm { vm_id, .. }
             | Self::RestoreSnapshot { vm_id, .. }
             | Self::MigrateVm { vm_id, .. }
-            | Self::CancelMigration { vm_id, .. } => Some(vm_id),
+            | Self::CancelMigration { vm_id, .. }
+            | Self::InjectNmiVm { vm_id } => Some(vm_id),
             Self::SnapshotVolume { .. }
             | Self::CloneVolume { .. }
             | Self::DeleteVolume { .. }
@@ -546,6 +556,7 @@ impl MutationCommand {
             Self::RestoreSnapshot { .. } => OperationKind::RestoreSnapshot,
             Self::MigrateVm { .. } => OperationKind::MigrateVm,
             Self::CancelMigration { .. } => OperationKind::CancelMigration,
+            Self::InjectNmiVm { .. } => OperationKind::InjectNmiVm,
         }
     }
 }
@@ -781,6 +792,9 @@ const STORE_MIGRATION_REFUSAL_CODES: &[&str] = &[
     "ATTACH_VM_STATE_UNOBSERVED",
     "ATTACH_ATTACHMENT_CONFLICT",
     "ATTACH_LEGACY_ID_FORBIDDEN",
+    "INJECT_NMI_VM_NOT_FOUND",
+    "INJECT_NMI_VM_STATE_UNOBSERVED",
+    "INJECT_NMI_VM_NOT_RUNNING",
     "MIGRATION_UNSUPPORTED_LOCAL_STORAGE",
     "MIGRATION_UNSUPPORTED_QCOW2",
     "MIGRATION_VOLUME_READ_ONLY",
@@ -2176,6 +2190,51 @@ impl OperationService {
                 }
                 Ok(None)
             }
+            MutationCommand::InjectNmiVm { vm_id } => {
+                require_strict_safe_id(vm_id.as_str(), "vm_id")?;
+                // The journal must not accept a stale or missing generation:
+                // the store re-checks the same predicate while holding its
+                // write lock. A missing VM is a typed NMI admission refusal
+                // (not a generic store error) so the agent can mark it and
+                // the control plane can terminalise it without retry.
+                let current = self.store.get_vm(vm_id).map_err(|error| match error {
+                    cellhv_core_store::StoreError::NotFound { kind: "vm", .. } => {
+                        OperationServiceError::Refused {
+                            code: "INJECT_NMI_VM_NOT_FOUND".to_owned(),
+                            reason: format!("vm {vm_id} was not found"),
+                        }
+                    }
+                    other => map_migration_store_error(other),
+                })?;
+                if current.resource_version != expected {
+                    return Err(cellhv_core_store::StoreError::StaleVersion {
+                        kind: "vm",
+                        id: vm_id.to_string(),
+                        expected: expected.get(),
+                        actual: current.resource_version.get(),
+                    }
+                    .into());
+                }
+                if current.observed_power_state == ObservedPowerState::Unknown {
+                    return Err(OperationServiceError::Refused {
+                        code: "INJECT_NMI_VM_STATE_UNOBSERVED".to_owned(),
+                        reason: format!("vm {vm_id} has no observed power state"),
+                    });
+                }
+                if current.requested_power_state != RequestedPowerState::Running
+                    || current.observed_power_state != ObservedPowerState::Running
+                {
+                    return Err(OperationServiceError::Refused {
+                        code: "INJECT_NMI_VM_NOT_RUNNING".to_owned(),
+                        reason: format!(
+                            "vm {vm_id} must have desired and observed power state running (desired={:?}, observed={:?})",
+                            current.requested_power_state,
+                            current.observed_power_state
+                        ),
+                    });
+                }
+                Ok(None)
+            }
             MutationCommand::MigrateVm {
                 migration_id,
                 vm_id,
@@ -3381,6 +3440,9 @@ fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
                             .map_err(map_migration_definition_error)?;
                     }
                 }
+                MutationCommand::InjectNmiVm { vm_id } => {
+                    require_strict_safe_id(vm_id.as_str(), "vm_id")?;
+                }
                 MutationCommand::CancelMigration {
                     migration_id,
                     vm_id,
@@ -3620,6 +3682,15 @@ mod tests {
             (
                 "MIGRATION_PRECONDITION_FAILED",
                 "cancellation target operation differs from the durable marker",
+            ),
+            ("INJECT_NMI_VM_NOT_FOUND", "vm vm-missing was not found"),
+            (
+                "INJECT_NMI_VM_STATE_UNOBSERVED",
+                "vm vm-unknown has no observed power state",
+            ),
+            (
+                "INJECT_NMI_VM_NOT_RUNNING",
+                "vm vm-stopped must have desired and observed power state running",
             ),
         ] {
             let mapped =
@@ -3966,6 +4037,442 @@ mod tests {
                 .iter()
                 .all(|operation| operation.entry.operation.id != id),
             "resolved snapshot must be terminal and leave the restart set"
+        );
+    }
+
+    #[test]
+    fn inject_nmi_vm_rejects_unsafe_vm_id_before_journaling() {
+        let (_dir, _path, mut service) = service();
+        for (index, raw) in ["bad/vm", "../vm", "vm:bad", "bad vm"]
+            .into_iter()
+            .enumerate()
+        {
+            let operation = format!("nmi-bad-id-{index}");
+            let key = format!("nmi-bad-id-key-{index}");
+            let error = service
+                .submit(submission(
+                    MutationCommand::InjectNmiVm {
+                        vm_id: VmId::new(raw).unwrap(),
+                    },
+                    &operation,
+                    &key,
+                    1,
+                ))
+                .unwrap_err();
+            assert!(
+                matches!(error, OperationServiceError::Invalid(_)),
+                "{raw:?} must be refused as Invalid, got {error:?}"
+            );
+            assert!(
+                service
+                    .operation(&OperationId::new(operation).unwrap())
+                    .is_err(),
+                "unsafe vm_id must not journal an operation"
+            );
+        }
+    }
+
+    #[test]
+    fn inject_nmi_vm_accepts_journal_only_replays_and_preserves_vm_version() {
+        let (_dir, _path, mut service) = service();
+        let (vm_id, vm_version, _) = running_vm(&mut service, "nmi-running");
+        let command = MutationCommand::InjectNmiVm {
+            vm_id: vm_id.clone(),
+        };
+        let before = service.vm(&vm_id).unwrap();
+        let canonical = canonical_request(&command, Some(version(vm_version)));
+
+        let accepted = service
+            .submit(submission(
+                command.clone(),
+                "nmi-1",
+                "nmi-key-1",
+                vm_version,
+            ))
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(accepted.operation.kind, OperationKind::InjectNmiVm);
+        assert_eq!(
+            accepted.operation.subject,
+            OperationSubject::Vm(vm_id.clone())
+        );
+        assert_eq!(accepted.operation.vm_id(), Some(&vm_id));
+        assert_eq!(accepted.operation.status, OperationStatus::Accepted);
+        assert_eq!(accepted.accepted_resource_version, version(vm_version));
+
+        // Journal-only: no desired-state write and no VM version bump.
+        assert_eq!(
+            service.vm(&vm_id).unwrap(),
+            before,
+            "NMI acceptance must not mutate the VM desired state"
+        );
+        let entry = service
+            .operation(&OperationId::new("nmi-1").unwrap())
+            .unwrap();
+        assert_eq!(entry.request, canonical);
+        assert_eq!(
+            entry.request["command"]["command"],
+            serde_json::json!("inject_nmi_vm")
+        );
+        assert_eq!(
+            entry.request["command"]["vm_id"],
+            serde_json::json!(vm_id.as_str())
+        );
+        assert_eq!(
+            entry.request["expected_vm_version"],
+            serde_json::json!(vm_version)
+        );
+
+        // Exact replay converges on the same operation and version.
+        let replay = service
+            .submit(submission(
+                command.clone(),
+                "nmi-1-replay",
+                "nmi-key-1",
+                vm_version,
+            ))
+            .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(replay.operation.id, accepted.operation.id);
+        assert_eq!(replay.accepted_resource_version, version(vm_version));
+        assert_eq!(service.vm(&vm_id).unwrap(), before);
+
+        // Reusing the idempotency key for a different NMI target conflicts.
+        let (other_id, other_version, _) = running_vm(&mut service, "nmi-other");
+        let conflict = service
+            .submit(submission(
+                MutationCommand::InjectNmiVm { vm_id: other_id },
+                "nmi-conflict",
+                "nmi-key-1",
+                other_version,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                conflict,
+                OperationServiceError::Store(StoreError::IdempotencyConflict { .. })
+            ),
+            "expected idempotency conflict, got {conflict:?}"
+        );
+    }
+
+    #[test]
+    fn inject_nmi_vm_requires_running_observed_vm_and_strict_generation() {
+        let (_dir, _path, mut service) = service();
+        let refuse = |service: &mut OperationService,
+                      label: &str,
+                      command: MutationCommand,
+                      expected: u64,
+                      code: &str| {
+            let operation = format!("nmi-{label}");
+            let error = service
+                .submit(submission(
+                    command,
+                    &operation,
+                    &format!("{operation}-key"),
+                    expected,
+                ))
+                .expect_err(label);
+            assert!(
+                matches!(&error, OperationServiceError::Refused { code: actual, .. } if actual == code),
+                "{label} must refuse with {code}, got {error:?}"
+            );
+            assert!(
+                service
+                    .operation(&OperationId::new(operation).unwrap())
+                    .is_err(),
+                "{label} refusal must not journal an operation"
+            );
+        };
+        let refuse_missing =
+            |service: &mut OperationService, label: &str, vm_id: &VmId, expected: u64| {
+                let operation = format!("nmi-{label}");
+                let error = service
+                    .submit(submission(
+                        MutationCommand::InjectNmiVm {
+                            vm_id: vm_id.clone(),
+                        },
+                        &operation,
+                        &format!("{operation}-key"),
+                        expected,
+                    ))
+                    .expect_err(label);
+                assert!(
+                    matches!(
+                        &error,
+                        OperationServiceError::Refused { code, .. }
+                            if code == "INJECT_NMI_VM_NOT_FOUND"
+                    ),
+                    "{label} must refuse with typed missing VM, got {error:?}"
+                );
+                assert!(
+                    service
+                        .operation(&OperationId::new(operation).unwrap())
+                        .is_err(),
+                    "{label} refusal must not journal an operation"
+                );
+            };
+
+        // Missing target VM.
+        refuse_missing(
+            &mut service,
+            "missing",
+            &VmId::new("vm-missing").unwrap(),
+            1,
+        );
+
+        // Stale expected version against a genuinely running VM.
+        let (running_id, running_version, _) = running_vm(&mut service, "nmi-stale");
+        let stale = service
+            .submit(submission(
+                MutationCommand::InjectNmiVm {
+                    vm_id: running_id.clone(),
+                },
+                "nmi-stale",
+                "nmi-stale-key",
+                running_version + 1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                stale,
+                OperationServiceError::Store(StoreError::StaleVersion {
+                    kind: "vm",
+                    expected,
+                    actual,
+                    ..
+                }) if expected == running_version + 1 && actual == running_version
+            ),
+            "expected stale-version rejection, got {stale:?}"
+        );
+        assert!(
+            service
+                .operation(&OperationId::new("nmi-stale").unwrap())
+                .is_err(),
+            "stale NMI refusal must not journal an operation"
+        );
+
+        // Unknown observed state fails closed, even before checking desired
+        // power state.
+        let unknown_id = VmId::new("vm-nmi-unknown").unwrap();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("vm-nmi-unknown"),
+                },
+                "create-nmi-unknown",
+                "create-nmi-unknown-key",
+                1,
+            ))
+            .unwrap();
+        refuse(
+            &mut service,
+            "unknown",
+            MutationCommand::InjectNmiVm { vm_id: unknown_id },
+            1,
+            "INJECT_NMI_VM_STATE_UNOBSERVED",
+        );
+
+        // Desired Stopped but observed Running is still refused.
+        let desired_stopped = VmId::new("vm-nmi-desired-stopped").unwrap();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("vm-nmi-desired-stopped"),
+                },
+                "create-nmi-desired-stopped",
+                "create-nmi-desired-stopped-key",
+                1,
+            ))
+            .unwrap();
+        service
+            .persist_observed_vm_state(&desired_stopped, ObservedPowerState::Running)
+            .unwrap();
+        refuse(
+            &mut service,
+            "desired-stopped",
+            MutationCommand::InjectNmiVm {
+                vm_id: desired_stopped,
+            },
+            1,
+            "INJECT_NMI_VM_NOT_RUNNING",
+        );
+
+        // Desired Running with every non-Running observed state is refused;
+        // Unknown keeps its distinct unobserved code.
+        for (label, observed, code) in [
+            (
+                "stopped",
+                ObservedPowerState::Stopped,
+                "INJECT_NMI_VM_NOT_RUNNING",
+            ),
+            (
+                "paused",
+                ObservedPowerState::Paused,
+                "INJECT_NMI_VM_NOT_RUNNING",
+            ),
+            (
+                "created",
+                ObservedPowerState::Created,
+                "INJECT_NMI_VM_NOT_RUNNING",
+            ),
+            (
+                "failed",
+                ObservedPowerState::Failed,
+                "INJECT_NMI_VM_NOT_RUNNING",
+            ),
+            (
+                "unknown-running",
+                ObservedPowerState::Unknown,
+                "INJECT_NMI_VM_STATE_UNOBSERVED",
+            ),
+        ] {
+            let id = format!("vm-nmi-obs-{label}");
+            let vm_id = VmId::new(&id).unwrap();
+            service
+                .submit(submission(
+                    MutationCommand::CreateVm {
+                        definition: vm(&id),
+                    },
+                    &format!("create-nmi-obs-{label}"),
+                    &format!("create-nmi-obs-{label}-key"),
+                    1,
+                ))
+                .unwrap();
+            service
+                .persist_observed_vm_state(&vm_id, ObservedPowerState::Running)
+                .unwrap();
+            service
+                .submit(submission(
+                    MutationCommand::StartVm {
+                        vm_id: vm_id.clone(),
+                    },
+                    &format!("start-nmi-obs-{label}"),
+                    &format!("start-nmi-obs-{label}-key"),
+                    1,
+                ))
+                .unwrap();
+            service.persist_observed_vm_state(&vm_id, observed).unwrap();
+            refuse(
+                &mut service,
+                &format!("obs-{label}"),
+                MutationCommand::InjectNmiVm { vm_id },
+                2,
+                code,
+            );
+        }
+
+        // Desired Paused while observed Running is refused.
+        let paused_id = VmId::new("vm-nmi-desired-paused").unwrap();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("vm-nmi-desired-paused"),
+                },
+                "create-nmi-desired-paused",
+                "create-nmi-desired-paused-key",
+                1,
+            ))
+            .unwrap();
+        service
+            .persist_observed_vm_state(&paused_id, ObservedPowerState::Running)
+            .unwrap();
+        service
+            .submit(submission(
+                MutationCommand::StartVm {
+                    vm_id: paused_id.clone(),
+                },
+                "start-nmi-desired-paused",
+                "start-nmi-desired-paused-key",
+                1,
+            ))
+            .unwrap();
+        service
+            .submit(submission(
+                MutationCommand::PauseVm {
+                    vm_id: paused_id.clone(),
+                },
+                "pause-nmi-desired-paused",
+                "pause-nmi-desired-paused-key",
+                2,
+            ))
+            .unwrap();
+        refuse(
+            &mut service,
+            "desired-paused",
+            MutationCommand::InjectNmiVm { vm_id: paused_id },
+            3,
+            "INJECT_NMI_VM_NOT_RUNNING",
+        );
+    }
+
+    #[test]
+    fn inject_nmi_vm_restart_requires_inspection_and_never_replays() {
+        let (_dir, _path, mut service) = service();
+        let (vm_id, vm_version, _) = running_vm(&mut service, "nmi-restart");
+        let before = service.vm(&vm_id).unwrap();
+        let accepted = service
+            .submit(submission(
+                MutationCommand::InjectNmiVm {
+                    vm_id: vm_id.clone(),
+                },
+                "nmi-restart",
+                "nmi-restart-key",
+                vm_version,
+            ))
+            .unwrap();
+        let id = accepted.operation.id;
+        let token = AttemptToken::new("nmi-attempt").unwrap();
+        assert!(matches!(
+            service.claim_attempt(&id, &token).unwrap(),
+            ClaimResult::Acquired(_)
+        ));
+
+        let in_flight = service.restart_operations().unwrap();
+        assert!(
+            in_flight
+                .iter()
+                .all(|operation| operation.entry.operation.id != id),
+            "unmarked running NMI is in flight in this process"
+        );
+
+        let classified = service.classify_restart_interrupted_operations().unwrap();
+        assert_eq!(classified, vec![id.clone()]);
+        let pending = service.restart_operations().unwrap();
+        let snapshot = pending
+            .iter()
+            .find(|operation| operation.entry.operation.id == id)
+            .expect("NMI must be reported by restart classification");
+        assert_eq!(
+            snapshot.disposition,
+            RestartDisposition::InspectRequired,
+            "a crashed running NMI must be inspected and never replayed"
+        );
+        assert!(snapshot.recovery_assessment.is_some());
+
+        let entry = service.operation(&id).unwrap();
+        assert_eq!(entry.operation.kind, OperationKind::InjectNmiVm);
+        assert_eq!(entry.operation.status, OperationStatus::Running);
+        assert!(entry.recovery_assessment.is_some());
+        assert_eq!(
+            service.vm(&vm_id).unwrap(),
+            before,
+            "restart classification must not mutate the VM"
+        );
+
+        // No automatic re-claim/replay is possible while InspectRequired.
+        let replay = service
+            .claim_attempt(&id, &AttemptToken::new("nmi-replay-attempt").unwrap())
+            .unwrap_err();
+        assert!(
+            matches!(
+                replay,
+                OperationServiceError::Store(StoreError::Conflict {
+                    kind: "operation",
+                    ..
+                })
+            ),
+            "Inspected NMI must not be re-claimed, got {replay:?}"
         );
     }
 
