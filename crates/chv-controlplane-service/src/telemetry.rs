@@ -35,6 +35,14 @@ fn normalize_observed_power_state(raw: &str) -> Option<String> {
     Some(canonical.to_string())
 }
 
+/// Clamp an agent-supplied report timestamp to control-plane receive time.
+/// Historical timestamps are preserved verbatim; future timestamps are capped
+/// at receipt so clock skew cannot persist future-dated operational rows or
+/// keep a freshness gate open on observed state.
+fn clamp_reported_timestamp(reported_unix_ms: i64, received_unix_ms: i64) -> i64 {
+    reported_unix_ms.min(received_unix_ms)
+}
+
 #[async_trait]
 pub trait TelemetryService: Send + Sync {
     async fn report_node_state(
@@ -139,7 +147,10 @@ impl TelemetryService for TelemetryServiceImplementation {
             ))
         })?;
 
-        self.ensure_reporting_node(&node_id, request.reported_unix_ms)
+        let received_unix_ms = chv_common::now_unix_ms();
+        let observed_unix_ms = clamp_reported_timestamp(request.reported_unix_ms, received_unix_ms);
+
+        self.ensure_reporting_node(&node_id, observed_unix_ms)
             .await?;
 
         self.observed_state_repo
@@ -155,7 +166,7 @@ impl TelemetryService for TelemetryServiceImplementation {
                     Some(request.last_error)
                 },
                 entered_unix_ms: None,
-                observed_unix_ms: request.reported_unix_ms,
+                observed_unix_ms,
             })
             .await?;
 
@@ -191,7 +202,15 @@ impl TelemetryService for TelemetryServiceImplementation {
             })?
         };
 
-        self.ensure_reporting_node(&node_id, request.reported_unix_ms)
+        // #1249 review: VM observed timestamps are agent-clock supplied, so a
+        // skewed/future `reported_unix_ms` must not be persisted verbatim and
+        // keep the NMI freshness gate open. Clamp future timestamps to the
+        // control-plane receive time while preserving legitimate historical
+        // reports. Admission still fails closed on any future persisted row.
+        let received_unix_ms = chv_common::now_unix_ms();
+        let observed_unix_ms = clamp_reported_timestamp(request.reported_unix_ms, received_unix_ms);
+
+        self.ensure_reporting_node(&node_id, observed_unix_ms)
             .await?;
 
         self.observed_state_repo
@@ -210,7 +229,7 @@ impl TelemetryService for TelemetryServiceImplementation {
                     Some(request.last_error)
                 },
                 last_transition_unix_ms: None,
-                observed_unix_ms: request.reported_unix_ms,
+                observed_unix_ms,
             })
             .await?;
 
@@ -225,7 +244,7 @@ impl TelemetryService for TelemetryServiceImplementation {
                 .observed_state_repo
                 .insert_vm_metrics(&VmMetricsInput {
                     vm_id: vm_id.clone(),
-                    collected_unix_ms: request.reported_unix_ms,
+                    collected_unix_ms: observed_unix_ms,
                     cpu_percent: request.cpu_percent,
                     memory_bytes_used: request.memory_bytes_used,
                     memory_bytes_total: request.memory_bytes_total,
@@ -284,7 +303,10 @@ impl TelemetryService for TelemetryServiceImplementation {
             )
         };
 
-        self.ensure_reporting_node(&node_id, request.reported_unix_ms)
+        let received_unix_ms = chv_common::now_unix_ms();
+        let observed_unix_ms = clamp_reported_timestamp(request.reported_unix_ms, received_unix_ms);
+
+        self.ensure_reporting_node(&node_id, observed_unix_ms)
             .await?;
 
         self.observed_state_repo
@@ -297,7 +319,7 @@ impl TelemetryService for TelemetryServiceImplementation {
                 device_path: None,
                 export_path: None,
                 last_transition_unix_ms: None,
-                observed_unix_ms: request.reported_unix_ms,
+                observed_unix_ms,
                 reporting_node_id: Some(node_id.clone()),
             })
             .await?;
@@ -334,7 +356,10 @@ impl TelemetryService for TelemetryServiceImplementation {
             })?
         };
 
-        self.ensure_reporting_node(&node_id, request.reported_unix_ms)
+        let received_unix_ms = chv_common::now_unix_ms();
+        let observed_unix_ms = clamp_reported_timestamp(request.reported_unix_ms, received_unix_ms);
+
+        self.ensure_reporting_node(&node_id, observed_unix_ms)
             .await?;
 
         let upsert = self
@@ -346,7 +371,7 @@ impl TelemetryService for TelemetryServiceImplementation {
                 health_status: Some(request.health_status),
                 exposure_status: None,
                 applied_unix_ms: None,
-                observed_unix_ms: request.reported_unix_ms,
+                observed_unix_ms,
             })
             .await;
         match upsert {
@@ -407,7 +432,10 @@ impl TelemetryService for TelemetryServiceImplementation {
             ))
         })?;
 
-        self.ensure_reporting_node(&node_id, meta.request_unix_ms)
+        let received_unix_ms = chv_common::now_unix_ms();
+        let occurred_unix_ms = clamp_reported_timestamp(meta.request_unix_ms, received_unix_ms);
+
+        self.ensure_reporting_node(&node_id, occurred_unix_ms)
             .await?;
 
         if let Err(e) = self
@@ -429,7 +457,7 @@ impl TelemetryService for TelemetryServiceImplementation {
                         )
                     })?)
                 },
-                occurred_unix_ms: meta.request_unix_ms,
+                occurred_unix_ms,
                 actor_id: None,
                 requested_by: Some(meta.requested_by),
                 correlation_id: None,
@@ -478,7 +506,10 @@ impl TelemetryService for TelemetryServiceImplementation {
             ))
         })?;
 
-        self.ensure_reporting_node(&node_id, meta.request_unix_ms)
+        let received_unix_ms = chv_common::now_unix_ms();
+        let request_unix_ms = clamp_reported_timestamp(meta.request_unix_ms, received_unix_ms);
+
+        self.ensure_reporting_node(&node_id, request_unix_ms)
             .await?;
 
         // CREATE PERSISTENT ALERT
@@ -493,7 +524,7 @@ impl TelemetryService for TelemetryServiceImplementation {
                 status: ALERT_STATUS_OPEN.into(),
                 message: request.summary.clone(),
                 operation_id: Some(operation_id.to_string()),
-                opened_unix_ms: meta.request_unix_ms,
+                opened_unix_ms: request_unix_ms,
             })
             .await
         {
@@ -522,7 +553,7 @@ impl TelemetryService for TelemetryServiceImplementation {
                         })?,
                     )
                 },
-                occurred_unix_ms: meta.request_unix_ms,
+                occurred_unix_ms: request_unix_ms,
                 actor_id: None,
                 requested_by: Some(meta.requested_by),
                 correlation_id: None,
@@ -609,7 +640,7 @@ impl TelemetryService for TelemetryServiceImplementation {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_observed_power_state;
+    use super::{clamp_reported_timestamp, normalize_observed_power_state};
 
     #[test]
     fn normalize_observed_power_state_treats_empty_and_unknown_as_no_observation() {
@@ -641,5 +672,12 @@ mod tests {
             normalize_observed_power_state("Failed"),
             Some("Failed".to_string())
         );
+    }
+
+    #[test]
+    fn clamp_reported_timestamp_caps_future_and_preserves_historical() {
+        assert_eq!(clamp_reported_timestamp(2_000, 1_000), 1_000);
+        assert_eq!(clamp_reported_timestamp(1_000, 2_000), 1_000);
+        assert_eq!(clamp_reported_timestamp(1_000, 1_000), 1_000);
     }
 }

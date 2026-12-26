@@ -69,6 +69,10 @@ const NETWORK_ATTACHMENT_OPERATIONS_MIGRATION_SQL: &str =
 // shared-storage migration (P7-5).
 const MIGRATION_DESTINATION_STAGING_SQL: &str =
     include_str!("../migrations/0018_migration_destination_staging.sql");
+// Additive journal kind expansion for the journal-only VM-subject NMI
+// diagnostic operation (`inject_nmi_vm`).
+const INJECT_NMI_OPERATION_MIGRATION_SQL: &str =
+    include_str!("../migrations/0019_inject_nmi_operation.sql");
 const MAX_RECOVERY_EVIDENCE_BYTES: usize = 16 * 1024;
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -646,6 +650,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 18,
         name: "migration_destination_staging",
         sql: MIGRATION_DESTINATION_STAGING_SQL,
+    },
+    Migration {
+        version: 19,
+        name: "inject_nmi_operation",
+        sql: INJECT_NMI_OPERATION_MIGRATION_SQL,
     },
 ];
 
@@ -7029,6 +7038,56 @@ fn attach_volume_request(request: &serde_json::Value) -> Result<AttachVolumeRequ
 
 /// ADR-053 O2b: validate durable VM state and clean detached volume/attachment
 /// ownership for an online attach inside the acceptance transaction.
+/// #1249 review: transactional NMI acceptance guard. Mirrors the operations
+/// preflight order: missing/deleted VM -> NOT_FOUND, stale expected version ->
+/// StaleVersion, Unknown observed power -> STATE_UNOBSERVED, then desired and
+/// observed PowerState must both be Running else NOT_RUNNING. Refusals use
+/// stable code prefixes restored to typed `Refused` errors by the operations
+/// facade.
+fn validate_inject_nmi_vm_conn(
+    conn: &Connection,
+    vm_id: &VmId,
+    expected: ResourceVersion,
+) -> Result<()> {
+    let row: Option<(i64, String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT resource_version, requested_power_state, observed_power_state, deleted_at FROM vms WHERE vm_id=?1",
+            [vm_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((raw_version, requested, observed, deleted_at)) = row else {
+        return Err(StoreError::InvalidDomain(format!(
+            "INJECT_NMI_VM_NOT_FOUND: vm {vm_id} was not found"
+        )));
+    };
+    if deleted_at.is_some() {
+        return Err(StoreError::InvalidDomain(format!(
+            "INJECT_NMI_VM_NOT_FOUND: vm {vm_id} has been deleted"
+        )));
+    }
+    let actual = resource_version(raw_version)?;
+    if actual != expected {
+        return Err(StoreError::StaleVersion {
+            kind: "vm",
+            id: vm_id.to_string(),
+            expected: expected.get(),
+            actual: actual.get(),
+        });
+    }
+    if observed == "unknown" {
+        return Err(StoreError::InvalidDomain(format!(
+            "INJECT_NMI_VM_STATE_UNOBSERVED: vm {vm_id} has no observed power state"
+        )));
+    }
+    if requested != "running" || observed != "running" {
+        return Err(StoreError::InvalidDomain(format!(
+            "INJECT_NMI_VM_NOT_RUNNING: vm {vm_id} must have desired and observed power state running (desired={requested}, observed={observed})"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_online_attach_binding_conn(
     conn: &Connection,
     vm_id: &str,
@@ -7485,7 +7544,8 @@ fn persist_accepted_desired_state(
         | OperationKind::SnapshotVm
         | OperationKind::RestoreSnapshot
         | OperationKind::MigrateVm
-        | OperationKind::CancelMigration => {
+        | OperationKind::CancelMigration
+        | OperationKind::InjectNmiVm => {
             if request.desired_vm.is_some() {
                 return Err(StoreError::InvalidDomain(
                     "journal-only operation must not include desired VM state".to_owned(),
@@ -7509,6 +7569,16 @@ fn persist_accepted_desired_state(
                             "journal-only VM operation requires a VM subject".to_owned(),
                         )
                     })?;
+                    if operation.kind == OperationKind::InjectNmiVm {
+                        // #1249 review: the store is the single-writer
+                        // acceptance boundary. Re-check the same fail-closed
+                        // NMI predicate the operations preflight uses inside
+                        // this transaction so a state change between preflight
+                        // and acceptance can never journal a guest-crashing
+                        // NMI against a non-Running/unobserved/missing VM.
+                        validate_inject_nmi_vm_conn(conn, vm_id, expected)?;
+                        return Ok(expected);
+                    }
                     let current = vm_version(conn, vm_id)?;
                     if current != expected {
                         return Err(vm_version_error(conn, vm_id, expected)?);
@@ -9216,6 +9286,7 @@ fn operation_kind_text(value: OperationKind) -> &'static str {
         OperationKind::RestoreSnapshot => "restore_snapshot",
         OperationKind::MigrateVm => "migrate_vm",
         OperationKind::CancelMigration => "cancel_migration",
+        OperationKind::InjectNmiVm => "inject_nmi_vm",
     }
 }
 fn parse_operation_kind(value: &str) -> Result<OperationKind> {
@@ -9244,6 +9315,7 @@ fn parse_operation_kind(value: &str) -> Result<OperationKind> {
         "restore_snapshot" => Ok(OperationKind::RestoreSnapshot),
         "migrate_vm" => Ok(OperationKind::MigrateVm),
         "cancel_migration" => Ok(OperationKind::CancelMigration),
+        "inject_nmi_vm" => Ok(OperationKind::InjectNmiVm),
         _ => Err(StoreError::Schema(format!(
             "unknown operation kind {value}"
         ))),
@@ -10001,6 +10073,118 @@ mod tests {
         let fingerprint = schema_fingerprint(&tx).unwrap();
         tx.execute(
             "UPDATE schema_migrations SET schema_fingerprint=?1 WHERE version=16",
+            params![fingerprint],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+
+    /// Rewinds a freshly-created latest-schema store to the exact version-18
+    /// operations shape so migration 0019 can be exercised from a genuine
+    /// 0018 predecessor without touching the immutable migration files.
+    fn rewind_to_version_eighteen(path: &Path) {
+        let mut conn = Connection::open(path).unwrap();
+        configure(&conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute_batch(
+            r#"
+            CREATE TABLE operations_0018 (
+                operation_id TEXT PRIMARY KEY NOT NULL CHECK (length(trim(operation_id)) > 0),
+                kind TEXT NOT NULL CHECK (kind IN (
+                    'create_vm', 'update_vm', 'delete_vm', 'start_vm', 'stop_vm',
+                    'reboot_vm', 'attach_volume', 'detach_volume', 'attach_network',
+                    'detach_network', 'replace_network_attachment', 'snapshot_volume',
+                    'clone_volume', 'delete_volume', 'create_volume',
+                    'delete_volume_snapshot', 'resize_volume', 'restore_volume',
+                    'snapshot_vm', 'restore_snapshot', 'pause_vm', 'resume_vm',
+                    'migrate_vm', 'cancel_migration'
+                )),
+                vm_id TEXT REFERENCES vms(vm_id) ON DELETE RESTRICT,
+                volume_id TEXT CHECK (volume_id IS NULL OR length(trim(volume_id)) > 0),
+                request_fingerprint TEXT NOT NULL CHECK (length(trim(request_fingerprint)) > 0),
+                request_json TEXT NOT NULL CHECK (json_valid(request_json)),
+                result_json TEXT CHECK (result_json IS NULL OR json_valid(result_json)),
+                error_json TEXT CHECK (error_json IS NULL OR json_valid(error_json)),
+                status TEXT NOT NULL CHECK (status IN ('accepted', 'running', 'succeeded', 'failed', 'unsupported')),
+                retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+                max_retries INTEGER NOT NULL DEFAULT 0 CHECK (max_retries >= 0),
+                accepted_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                completed_at TEXT,
+                active_attempt_token TEXT CHECK (
+                    active_attempt_token IS NULL OR (
+                        length(active_attempt_token) BETWEEN 1 AND 128
+                        AND active_attempt_token NOT GLOB '*[^!-~]*'
+                    )
+                ),
+                completed_attempt_token TEXT CHECK (
+                    completed_attempt_token IS NULL OR (
+                        length(completed_attempt_token) BETWEEN 1 AND 128
+                        AND completed_attempt_token NOT GLOB '*[^!-~]*'
+                    )
+                ),
+                requested_by TEXT,
+                external_operation_id TEXT,
+                request_unix_ms INTEGER,
+                legacy_generation INTEGER,
+                CHECK ((vm_id IS NOT NULL) <> (volume_id IS NOT NULL)),
+                CHECK (
+                    (
+                        kind IN (
+                            'create_vm', 'update_vm', 'delete_vm', 'start_vm', 'stop_vm',
+                            'reboot_vm', 'attach_volume', 'detach_volume', 'attach_network',
+                            'detach_network', 'replace_network_attachment', 'snapshot_vm',
+                            'restore_snapshot', 'pause_vm', 'resume_vm', 'migrate_vm',
+                            'cancel_migration'
+                        )
+                        AND vm_id IS NOT NULL
+                        AND volume_id IS NULL
+                    )
+                    OR (
+                        kind IN (
+                            'snapshot_volume', 'clone_volume', 'delete_volume',
+                            'delete_volume_snapshot', 'create_volume', 'resize_volume', 'restore_volume'
+                        )
+                        AND volume_id IS NOT NULL
+                        AND vm_id IS NULL
+                    )
+                ),
+                CHECK (retry_count <= max_retries)
+            ) STRICT;
+            INSERT INTO operations_0018 (
+                operation_id, kind, vm_id, volume_id, request_fingerprint, request_json,
+                result_json, error_json, status, retry_count, max_retries, accepted_at,
+                completed_at, active_attempt_token, completed_attempt_token, requested_by,
+                external_operation_id, request_unix_ms, legacy_generation
+            )
+            SELECT
+                operation_id, kind, vm_id, volume_id, request_fingerprint, request_json,
+                result_json, error_json, status, retry_count, max_retries, accepted_at,
+                completed_at, active_attempt_token, completed_attempt_token, requested_by,
+                external_operation_id, request_unix_ms, legacy_generation
+            FROM operations
+            ORDER BY rowid;
+            DROP TABLE operations;
+            ALTER TABLE operations_0018 RENAME TO operations;
+            CREATE INDEX operations_vm_id_idx ON operations(vm_id);
+            CREATE INDEX operations_volume_id_idx ON operations(volume_id);
+            CREATE INDEX operations_recovery_idx ON operations(status, accepted_at, operation_id);
+            CREATE INDEX operations_listing_idx ON operations(accepted_at, operation_id);
+            CREATE INDEX operations_volume_recovery_idx
+            ON operations(volume_id, status, accepted_at, operation_id);
+            DELETE FROM schema_migrations WHERE version >= 19;
+            PRAGMA user_version = 18;
+            "#,
+        )
+        .unwrap();
+        let fingerprint = schema_fingerprint(&tx).unwrap();
+        tx.execute(
+            "UPDATE schema_migrations SET schema_fingerprint=?1 WHERE version=18",
             params![fingerprint],
         )
         .unwrap();
@@ -15954,6 +16138,358 @@ mod tests {
     }
 
     #[test]
+    fn inject_nmi_vm_operation_roundtrips_claims_and_reopens() {
+        let (_directory, path, mut store) = new_store();
+        let vm_id = VmId::new("vm-nmi").unwrap();
+        let mut desired = vm("vm-nmi", 1);
+        desired.requested_power_state = RequestedPowerState::Running;
+        desired.observed_power_state = ObservedPowerState::Running;
+        store.create_vm(&desired).unwrap();
+        let running = store.get_vm(&vm_id).unwrap();
+        let request = serde_json::json!({
+            "command": {
+                "command": "inject_nmi_vm",
+                "vm_id": "vm-nmi"
+            },
+            "expected_vm_version": 1
+        });
+        let operation = Operation {
+            id: OperationId::new("op-inject-nmi-store").unwrap(),
+            kind: OperationKind::InjectNmiVm,
+            subject: OperationSubject::Vm(vm_id.clone()),
+            status: OperationStatus::Accepted,
+            request_fingerprint: canonical_request_fingerprint(&request).unwrap(),
+            attempt_count: 0,
+            max_attempts: 3,
+        };
+        let accepted = store
+            .accept_operation(&AcceptOperation {
+                operation: &operation,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "inject-nmi-tests",
+                idempotency_key: &IdempotencyKey::new("inject-nmi").unwrap(),
+                expected_vm_version: Some(version(1)),
+            })
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(accepted.operation.kind, OperationKind::InjectNmiVm);
+        assert_eq!(
+            accepted.operation.subject,
+            OperationSubject::Vm(vm_id.clone())
+        );
+        assert_eq!(accepted.operation.vm_id(), Some(&vm_id));
+        assert_eq!(accepted.accepted_resource_version, version(1));
+        // Journal-only: no desired VM state write or version bump.
+        assert_eq!(store.get_vm(&vm_id).unwrap(), running);
+        store
+            .claim_operation(&operation.id, "inject-nmi-attempt")
+            .unwrap();
+        store
+            .persist_terminal_operation(
+                &operation.id,
+                "inject-nmi-attempt",
+                OperationStatus::Succeeded,
+                None,
+                None,
+            )
+            .unwrap();
+        drop(store);
+
+        let reopened = CoreStore::open_existing(&path).unwrap();
+        assert_eq!(reopened.get_vm(&vm_id).unwrap(), running);
+        let entry = reopened.operation_entry(&operation.id).unwrap();
+        assert_eq!(entry.operation.kind, OperationKind::InjectNmiVm);
+        assert_eq!(entry.operation.subject, OperationSubject::Vm(vm_id.clone()));
+        assert_eq!(entry.operation.status, OperationStatus::Succeeded);
+        assert_eq!(entry.request, request);
+    }
+
+    #[test]
+    fn inject_nmi_vm_acceptance_is_journal_only_and_version_fenced() {
+        let (_directory, _path, mut store) = new_store();
+        let original = vm("vm-nmi-fenced", 1);
+        store.create_vm(&original).unwrap();
+        let vm_id = VmId::new("vm-nmi-fenced").unwrap();
+        let request = serde_json::json!({
+            "command": {
+                "command": "inject_nmi_vm",
+                "vm_id": "vm-nmi-fenced"
+            },
+            "expected_vm_version": 1
+        });
+        let operation = Operation {
+            id: OperationId::new("op-inject-nmi-fenced").unwrap(),
+            kind: OperationKind::InjectNmiVm,
+            subject: OperationSubject::Vm(vm_id.clone()),
+            status: OperationStatus::Accepted,
+            request_fingerprint: canonical_request_fingerprint(&request).unwrap(),
+            attempt_count: 0,
+            max_attempts: 3,
+        };
+        let error = store
+            .accept_operation(&AcceptOperation {
+                operation: &operation,
+                request: &request,
+                desired_vm: Some(&original),
+                metadata: &test_metadata(),
+                idempotency_scope: "inject-nmi-fenced-tests",
+                idempotency_key: &IdempotencyKey::new("inject-nmi-desired").unwrap(),
+                expected_vm_version: Some(version(1)),
+            })
+            .expect_err("NMI must reject a desired VM row");
+        assert!(
+            matches!(error, StoreError::InvalidDomain(ref message) if message.contains("journal-only")),
+            "unexpected error: {error:?}"
+        );
+        let error = store
+            .accept_operation(&AcceptOperation {
+                operation: &operation,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "inject-nmi-fenced-tests",
+                idempotency_key: &IdempotencyKey::new("inject-nmi-no-version").unwrap(),
+                expected_vm_version: None,
+            })
+            .expect_err("NMI must require an expected VM version");
+        assert!(
+            matches!(error, StoreError::InvalidDomain(ref message) if message.contains("expected VM resource version")),
+            "unexpected error: {error:?}"
+        );
+        let error = store
+            .accept_operation(&AcceptOperation {
+                operation: &operation,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "inject-nmi-fenced-tests",
+                idempotency_key: &IdempotencyKey::new("inject-nmi-stale").unwrap(),
+                expected_vm_version: Some(version(2)),
+            })
+            .expect_err("NMI must reject a stale expected VM version");
+        assert!(
+            matches!(
+                error,
+                StoreError::StaleVersion {
+                    kind: "vm",
+                    expected: 2,
+                    actual: 1,
+                    ..
+                }
+            ),
+            "unexpected error: {error:?}"
+        );
+        let operations: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM operations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(operations, 0, "refused NMI acceptance journals nothing");
+        let keys: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM idempotency_keys", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(keys, 0, "refused NMI acceptance leaves no idempotency key");
+        assert_eq!(store.get_vm(&vm_id).unwrap(), original);
+    }
+
+    #[test]
+    fn inject_nmi_vm_store_acceptance_rechecks_power_state_after_preflight() {
+        let (_directory, _path, mut store) = new_store();
+        let vm_id = VmId::new("vm-nmi-race").unwrap();
+        let mut desired = vm("vm-nmi-race", 1);
+        desired.requested_power_state = RequestedPowerState::Running;
+        desired.observed_power_state = ObservedPowerState::Running;
+        store.create_vm(&desired).unwrap();
+        let request = serde_json::json!({
+            "command": {
+                "command": "inject_nmi_vm",
+                "vm_id": "vm-nmi-race"
+            },
+            "expected_vm_version": 1
+        });
+        let operation = Operation {
+            id: OperationId::new("op-inject-nmi-race").unwrap(),
+            kind: OperationKind::InjectNmiVm,
+            subject: OperationSubject::Vm(vm_id.clone()),
+            status: OperationStatus::Accepted,
+            request_fingerprint: canonical_request_fingerprint(&request).unwrap(),
+            attempt_count: 0,
+            max_attempts: 3,
+        };
+        let expect_code = |result: Result<AcceptedOperation>, code: &str| {
+            let error = result.expect_err(code);
+            assert!(
+                matches!(
+                    &error,
+                    StoreError::InvalidDomain(message)
+                        if message.starts_with(&format!("{code}:"))
+                ),
+                "expected {code}, got {error:?}"
+            );
+        };
+        let accept = |store: &mut CoreStore, key: &str, expected: Option<ResourceVersion>| {
+            store.accept_operation(&AcceptOperation {
+                operation: &operation,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "inject-nmi-race-tests",
+                idempotency_key: &IdempotencyKey::new(key).unwrap(),
+                expected_vm_version: expected,
+            })
+        };
+
+        // Preflight sees a Running VM, then the power state changes before the
+        // acceptance transaction commits. The store must fail closed with the
+        // same typed refusal code instead of journaling the NMI.
+        assert_eq!(
+            store.get_vm(&vm_id).unwrap().observed_power_state,
+            ObservedPowerState::Running
+        );
+        store
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Stopped)
+            .unwrap();
+        expect_code(
+            accept(&mut store, "inject-nmi-race-stopped", Some(version(1))),
+            "INJECT_NMI_VM_NOT_RUNNING",
+        );
+
+        // Desired Running + observed Running is required; observed Unknown is
+        // the distinct unobserved refusal, and a missing VM is NOT_FOUND.
+        store
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Unknown)
+            .unwrap();
+        expect_code(
+            accept(&mut store, "inject-nmi-race-unknown", Some(version(1))),
+            "INJECT_NMI_VM_STATE_UNOBSERVED",
+        );
+        store
+            .conn
+            .execute(
+                "UPDATE vms SET requested_power_state='stopped', observed_power_state='running' WHERE vm_id='vm-nmi-race'",
+                [],
+            )
+            .unwrap();
+        expect_code(
+            accept(
+                &mut store,
+                "inject-nmi-race-desired-stopped",
+                Some(version(1)),
+            ),
+            "INJECT_NMI_VM_NOT_RUNNING",
+        );
+        store
+            .conn
+            .execute("DELETE FROM vms WHERE vm_id='vm-nmi-race'", [])
+            .unwrap();
+        expect_code(
+            accept(&mut store, "inject-nmi-race-missing", Some(version(1))),
+            "INJECT_NMI_VM_NOT_FOUND",
+        );
+        let operations: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM operations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(operations, 0, "refused NMI acceptance journals nothing");
+    }
+
+    #[test]
+    fn inject_nmi_vm_interrupted_running_is_inspect_required_and_never_replayed() {
+        let (_directory, path, mut store) = new_store();
+        let vm_id = VmId::new("vm-nmi-interrupted").unwrap();
+        let mut desired = vm("vm-nmi-interrupted", 1);
+        desired.requested_power_state = RequestedPowerState::Running;
+        desired.observed_power_state = ObservedPowerState::Running;
+        store.create_vm(&desired).unwrap();
+        let request = serde_json::json!({
+            "command": {
+                "command": "inject_nmi_vm",
+                "vm_id": "vm-nmi-interrupted"
+            },
+            "expected_vm_version": 1
+        });
+        let operation = Operation {
+            id: OperationId::new("op-inject-nmi-interrupted").unwrap(),
+            kind: OperationKind::InjectNmiVm,
+            subject: OperationSubject::Vm(vm_id.clone()),
+            status: OperationStatus::Accepted,
+            request_fingerprint: canonical_request_fingerprint(&request).unwrap(),
+            attempt_count: 0,
+            max_attempts: 3,
+        };
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &operation,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "inject-nmi-interrupted-tests",
+                idempotency_key: &IdempotencyKey::new("inject-nmi-interrupted").unwrap(),
+                expected_vm_version: Some(version(1)),
+            })
+            .unwrap();
+        store
+            .claim_operation(&operation.id, "inject-nmi-attempt")
+            .unwrap();
+
+        let classified = store
+            .classify_running_operations_interrupted(
+                &serde_json::json!({"source": "restart-classification"}),
+            )
+            .unwrap();
+        assert_eq!(classified, vec![operation.id.clone()]);
+        let entry = store.operation_entry(&operation.id).unwrap();
+        assert_eq!(entry.operation.kind, OperationKind::InjectNmiVm);
+        assert_eq!(entry.operation.status, OperationStatus::Running);
+        let assessment = store
+            .latest_recovery_assessment(&operation.id)
+            .unwrap()
+            .expect("interrupted NMI must carry its recovery marker");
+        assert_eq!(
+            assessment.classification,
+            RecoveryClassification::ExitedOwned
+        );
+        assert_eq!(
+            assessment.disposition,
+            RecoveryDisposition::ExitedPendingPolicy
+        );
+        assert!(store
+            .list_incomplete_execution_operations()
+            .unwrap()
+            .iter()
+            .any(|item| item.entry.operation.id == operation.id));
+
+        // InspectRequired never auto-claims/replays the ambiguous NMI.
+        let replay = store
+            .claim_operation(&operation.id, "inject-nmi-replay")
+            .unwrap_err();
+        assert!(
+            matches!(
+                replay,
+                StoreError::Conflict {
+                    kind: "operation",
+                    ..
+                }
+            ),
+            "interrupted NMI must not be re-claimed, got {replay:?}"
+        );
+        drop(store);
+
+        let reopened = CoreStore::open_existing(&path).unwrap();
+        let entry = reopened.operation_entry(&operation.id).unwrap();
+        assert_eq!(entry.operation.kind, OperationKind::InjectNmiVm);
+        assert_eq!(entry.operation.status, OperationStatus::Running);
+        assert!(reopened
+            .latest_recovery_assessment(&operation.id)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
     fn resize_volume_operation_roundtrips_claims_and_reopens() {
         let (_directory, path, mut store) = new_store();
         let request = serde_json::json!({
@@ -20033,6 +20569,252 @@ mod tests {
             })
             .unwrap();
         assert_eq!(fk_violations, 0, "0017 upgrade must preserve foreign keys");
+        drop(upgraded);
+        CoreStore::open_existing(&path).expect("upgraded authority must validate and reopen");
+    }
+
+    #[test]
+    fn migration_0019_upgrades_populated_0018_schema_preserving_rows_and_checks_inject_nmi_kind() {
+        let (_dir, path, mut store, recovery_id) = running_recovery_store("op-recovery-0019");
+        store
+            .record_recovery_assessment(
+                &recovery_id,
+                "attempt-recovery",
+                0,
+                RecoveryClassification::AmbiguousPreserve,
+                RecoveryDisposition::Quarantined,
+                &serde_json::json!({"proof": "0019-upgrade"}),
+            )
+            .unwrap();
+        let metadata = migration_metadata(None);
+        let migration_request = serde_json::json!({"migration": "m-0019"});
+        accept_source_migration(
+            &mut store,
+            "m-0019",
+            "vm-1",
+            "migration:m-0019:source",
+            "key-0019",
+            &migration_request,
+            2,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        accept_cancel_migration(
+            &mut store,
+            "m-0019",
+            "vm-1",
+            MigrationRole::Source,
+            "key-0019-cancel",
+            &serde_json::json!({"cancel": "m-0019"}),
+            2,
+            3,
+            4,
+        )
+        .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO operation_steps (operation_id,step_index,name,status,attempt_count) \
+                 VALUES ('migration:m-0019:source',0,'prepare','pending',0)",
+                [],
+            )
+            .unwrap();
+
+        let snapshot = |conn: &Connection| -> Vec<(String, Vec<String>)> {
+            let mut tables = Vec::new();
+            for (label, sql) in [
+                (
+                    "operations",
+                    "SELECT operation_id || '|' || kind || '|' || coalesce(vm_id,'') || '|' || coalesce(volume_id,'') || '|' || request_fingerprint || '|' || request_json || '|' || status || '|' || retry_count || '|' || max_retries FROM operations ORDER BY rowid",
+                ),
+                (
+                    "operation_steps",
+                    "SELECT operation_id || '|' || step_index || '|' || name || '|' || status FROM operation_steps ORDER BY operation_id, step_index",
+                ),
+                (
+                    "idempotency_keys",
+                    "SELECT scope || '|' || idempotency_key || '|' || operation_id FROM idempotency_keys ORDER BY scope, idempotency_key",
+                ),
+                (
+                    "operation_recovery_assessments",
+                    "SELECT operation_id || '|' || revision || '|' || active_attempt_token || '|' || classification || '|' || disposition || '|' || evidence_fingerprint FROM operation_recovery_assessments ORDER BY operation_id, revision",
+                ),
+                (
+                    "migration_records",
+                    "SELECT migration_id || '|' || role || '|' || operation_id || '|' || local_phase FROM migration_records ORDER BY migration_id, role",
+                ),
+                (
+                    "migration_cancellations",
+                    "SELECT operation_id || '|' || migration_id || '|' || target_role || '|' || target_operation_id FROM migration_cancellations ORDER BY operation_id",
+                ),
+                (
+                    "events",
+                    "SELECT sequence || '|' || coalesce(operation_id,'') || '|' || coalesce(vm_id,'') || '|' || kind FROM events ORDER BY sequence",
+                ),
+            ] {
+                let mut statement = conn.prepare(sql).unwrap();
+                let rows = statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .unwrap();
+                tables.push((label.to_string(), rows));
+            }
+            tables
+        };
+        let before = snapshot(&store.conn);
+        assert_eq!(
+            before[0].1.len(),
+            3,
+            "recovery + migrate + cancel operations exist"
+        );
+        assert_eq!(before[1].1.len(), 1, "operation step exists");
+        assert!(before[2].1.len() >= 3, "idempotency mappings exist");
+        assert_eq!(before[3].1.len(), 1, "recovery assessment exists");
+        assert_eq!(before[4].1.len(), 1, "migration record exists");
+        assert_eq!(before[5].1.len(), 1, "migration cancellation exists");
+        assert!(
+            before[6]
+                .1
+                .iter()
+                .any(|row| row.contains("migration:m-0019:source")),
+            "events reference preserved operations"
+        );
+        drop(store);
+        rewind_to_version_eighteen(&path);
+
+        // The rewind really restores the 0018 rule rejecting the new kind.
+        {
+            let conn = Connection::open(&path).unwrap();
+            configure(&conn).unwrap();
+            let rejected = conn.execute(
+                "INSERT INTO operations (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,status,retry_count,max_retries) VALUES ('op-0018-nmi','inject_nmi_vm','vm-1',NULL,'fp','{}','accepted',0,0)",
+                [],
+            );
+            assert!(
+                rejected.is_err(),
+                "0018 predecessor must reject inject_nmi_vm"
+            );
+        }
+
+        let upgraded = CoreStore::open_existing(&path)
+            .expect("populated 0018 store must upgrade to migration 0019");
+        let user_version: i64 = upgraded
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, MIGRATIONS.last().unwrap().version);
+        let ledger_19: i64 = upgraded
+            .conn
+            .query_row(
+                "SELECT count(*) FROM schema_migrations WHERE version=19",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(ledger_19, 1);
+        assert_eq!(
+            snapshot(&upgraded.conn),
+            before,
+            "migration 0019 must preserve operations, children, events, and row order"
+        );
+
+        let index_names: Vec<String> = upgraded
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='operations' AND sql IS NOT NULL ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            index_names,
+            vec![
+                "operations_listing_idx",
+                "operations_recovery_idx",
+                "operations_vm_id_idx",
+                "operations_volume_id_idx",
+                "operations_volume_recovery_idx",
+            ]
+        );
+        for (index, expected_columns) in [
+            (
+                "operations_listing_idx",
+                vec!["accepted_at", "operation_id"],
+            ),
+            (
+                "operations_recovery_idx",
+                vec!["status", "accepted_at", "operation_id"],
+            ),
+            ("operations_vm_id_idx", vec!["vm_id"]),
+            ("operations_volume_id_idx", vec!["volume_id"]),
+            (
+                "operations_volume_recovery_idx",
+                vec!["volume_id", "status", "accepted_at", "operation_id"],
+            ),
+        ] {
+            let columns: Vec<String> = upgraded
+                .conn
+                .prepare(&format!("PRAGMA index_info({index})"))
+                .unwrap()
+                .query_map([], |row| row.get(2))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap();
+            assert_eq!(columns, expected_columns, "columns of {index}");
+        }
+
+        let insert_subject = |op_id: &str,
+                              kind: &str,
+                              vm_id: Option<&str>,
+                              volume_id: Option<&str>| {
+            upgraded.conn.execute(
+                "INSERT INTO operations (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,status,retry_count,max_retries) VALUES (?1,?2,?3,?4,'fp','{}','accepted',0,0)",
+                params![op_id, kind, vm_id, volume_id],
+            )
+        };
+        insert_subject("op-0019-nmi", "inject_nmi_vm", Some("vm-1"), None)
+            .expect("0019 must accept inject_nmi_vm with a VM subject");
+        for (label, vm_id, volume_id) in [
+            ("volume", None, Some("vol-1")),
+            ("both", Some("vm-1"), Some("vol-1")),
+            ("neither", None, None),
+        ] {
+            assert!(
+                insert_subject(
+                    &format!("op-0019-nmi-{label}"),
+                    "inject_nmi_vm",
+                    vm_id,
+                    volume_id
+                )
+                .is_err(),
+                "inject_nmi_vm with {label} subject must be rejected"
+            );
+        }
+        assert!(
+            insert_subject("op-0019-pause", "pause_vm", Some("vm-1"), None).is_ok(),
+            "existing VM-subject kinds must remain accepted"
+        );
+        assert!(
+            insert_subject("op-0019-unknown", "not_a_kind", Some("vm-1"), None).is_err(),
+            "unknown operation kind must remain rejected"
+        );
+        upgraded
+            .conn
+            .execute(
+                "DELETE FROM operations WHERE operation_id LIKE 'op-0019-%'",
+                [],
+            )
+            .unwrap();
+        let fk_violations: i64 = upgraded
+            .conn
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(fk_violations, 0, "0019 upgrade must preserve foreign keys");
         drop(upgraded);
         CoreStore::open_existing(&path).expect("upgraded authority must validate and reopen");
     }

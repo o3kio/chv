@@ -60,6 +60,11 @@ const ACTION_META: Record<
 		actionLabel: ACTION_LABELS.migrateInstance,
 		pendingNote: 'The migration target is not confirmed until the task completes.'
 	},
+	nmi: {
+		action: 'InjectNmiVm',
+		actionLabel: ACTION_LABELS.injectNmi,
+		pendingNote: 'NMI injection is a diagnostic side effect and may crash the guest OS.'
+	},
 	metadata: {
 		action: 'UpdateVmMetadata',
 		actionLabel: ACTION_LABELS.updateInstanceMetadata,

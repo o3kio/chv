@@ -376,6 +376,29 @@ impl VmRuntime {
         self.adapter.power_button(vm_id, operation_id).await
     }
 
+    /// Journal-only diagnostic NMI injection. Delegates to the adapter without
+    /// mutating runtime status: the guest may crash or continue.
+    pub async fn inject_nmi(
+        &self,
+        vm_id: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        self.adapter.inject_nmi(vm_id, operation_id).await
+    }
+
+    /// #1249 review: atomically prove the live VMM Running and inject NMI
+    /// under the adapter's per-VM lifecycle lock so legacy pause/stop/reconcile
+    /// paths cannot invalidate the proof between probe and send.
+    pub async fn inject_nmi_if_running(
+        &self,
+        vm_id: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        self.adapter
+            .inject_nmi_if_running(vm_id, operation_id)
+            .await
+    }
+
     pub async fn add_disk(
         &self,
         vm_id: &str,

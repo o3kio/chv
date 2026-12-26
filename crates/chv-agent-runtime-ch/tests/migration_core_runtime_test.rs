@@ -7052,7 +7052,8 @@ async fn runtime_lifecycle_persists_observed_power_state() {
         ObservedPowerState::Paused
     );
 
-    // Failed probe leaves persisted observation unchanged.
+    // Failed probe fails closed to Unknown instead of preserving a stale
+    // observation.
     h.adapter.fail_next_vm_info_with(ChvError::Internal {
         reason: "forced observed-state probe failure".to_string(),
     });
@@ -7071,7 +7072,7 @@ async fn runtime_lifecycle_persists_observed_power_state() {
             .await
             .unwrap()
             .observed_power_state,
-        ObservedPowerState::Paused
+        ObservedPowerState::Unknown
     );
 
     // Persistence failure (authority unavailable) must not mask a successful

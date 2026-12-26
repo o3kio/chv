@@ -134,16 +134,34 @@ describe('VmDetailActions', () => {
 		await expectTooltip(shutdown, 'Shutdown — Requires operator or admin role');
 	});
 
-	it('keeps only Migrate and Delete in More actions', async () => {
+	it('keeps Migrate, Inject NMI, and Delete in More actions', async () => {
 		const { onAction } = renderActions({ status: 'running', role: 'admin' });
 		await fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
 		expect(screen.queryByRole('menuitem', { name: /Power Off/ })).toBeNull();
 		expect(screen.queryByRole('menuitem', { name: /Rename/ })).toBeNull();
 		expect(screen.queryByText('Not yet supported')).toBeNull();
 		expect(screen.getByRole('menuitem', { name: /Migrate/ })).toBeTruthy();
+		const nmi = screen.getByRole('menuitem', { name: /Inject NMI/ });
+		expect(nmi.getAttribute('aria-disabled')).toBe('false');
+		expect(nmi.className).toContain('menu-item--danger');
 		expect(screen.getByRole('menuitem', { name: /Delete/ })).toBeTruthy();
-		await fireEvent.click(screen.getByRole('menuitem', { name: /Delete/ }));
-		expect(onAction).toHaveBeenCalledWith('delete');
+		await fireEvent.click(nmi);
+		expect(onAction).toHaveBeenCalledWith('nmi');
+	});
+
+	it('shows Inject NMI as admin-only and requires a running instance', async () => {
+		renderActions({ status: 'running', role: 'operator' });
+		await fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
+		const nmi = screen.getByRole('menuitem', { name: /Inject NMI/ });
+		expect(nmi.getAttribute('aria-disabled')).toBe('true');
+		expect(nmi.textContent).toContain('Requires admin role');
+		cleanup();
+
+		renderActions({ status: 'stopped', role: 'admin' });
+		await fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
+		const stopped = screen.getByRole('menuitem', { name: /Inject NMI/ });
+		expect(stopped.getAttribute('aria-disabled')).toBe('true');
+		expect(stopped.textContent).toContain('Instance is not running');
 	});
 
 	it('shows conservative unobserved reasons while keeping Start and Delete available', async () => {
@@ -167,19 +185,22 @@ describe('VmDetailActions', () => {
 		expect(trigger.getAttribute('aria-controls')).toBe('vm-detail-actions-menu');
 
 		const migrate = screen.getByRole('menuitem', { name: /Migrate/ });
+		const nmi = screen.getByRole('menuitem', { name: /Inject NMI/ });
 		const deleteItem = screen.getByRole('menuitem', { name: /Delete/ });
 		await waitFor(() => expect(document.activeElement).toBe(migrate));
 
 		await fireEvent.keyDown(menu, { key: 'ArrowDown' });
+		expect(document.activeElement).toBe(nmi);
+		await fireEvent.keyDown(menu, { key: 'ArrowDown' });
 		expect(document.activeElement).toBe(deleteItem);
 		await fireEvent.keyDown(menu, { key: 'ArrowUp' });
+		expect(document.activeElement).toBe(nmi);
+		await fireEvent.keyDown(menu, { key: 'Home' });
 		expect(document.activeElement).toBe(migrate);
 		await fireEvent.keyDown(menu, { key: 'End' });
 		expect(document.activeElement).toBe(deleteItem);
-		await fireEvent.keyDown(menu, { key: 'Home' });
-		expect(document.activeElement).toBe(migrate);
 		await fireEvent.keyDown(menu, { key: 'ArrowUp' });
-		expect(document.activeElement).toBe(deleteItem);
+		expect(document.activeElement).toBe(nmi);
 		expect(onAction).not.toHaveBeenCalled();
 	});
 

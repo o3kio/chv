@@ -15,6 +15,7 @@ pub mod inventory;
 pub mod lease_fence_oracle;
 pub mod legacy_copy_replay;
 pub mod legacy_core_adapter;
+pub mod lifecycle_locks;
 pub mod metrics_server;
 pub mod migration;
 pub mod migration_registry;
@@ -49,6 +50,7 @@ pub use enrollment::{BootstrapResponse, EnrollmentClient};
 pub use health::{check_host_resources, HealthAggregator, ResourcePressure};
 pub use inventory::InventoryReporter;
 pub use lease_fence_oracle::CacheLeaseFenceOracle;
+pub use lifecycle_locks::VmLifecycleLocks;
 pub use metrics_server::{metrics_router, MetricsState};
 pub use nfs_advertisement::{
     nfs_inventory_report, probe_for_inventory, to_proto_facts, NfsInventoryReport,
@@ -69,6 +71,6 @@ pub use volume_lease_client::{
 };
 pub use volume_lease_renewal::{
     spawn_volume_lease_renewal, AdapterLeasePauser, LeasePauseOutcome, LeaseVmPauser,
-    RenewalTickReport, VolumeLeaseRenewer, LEASE_RENEW_INTERVAL, LEASE_TTL_MS,
+    LegacyLeaseVmPauser, RenewalTickReport, VolumeLeaseRenewer, LEASE_RENEW_INTERVAL, LEASE_TTL_MS,
     NFS_LEASE_SELF_PAUSED_MARKER, NFS_WRITE_UNFENCED_MARKER,
 };

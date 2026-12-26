@@ -88,6 +88,38 @@ export async function deleteVmFromDetail(vmId: string, vmName: string): Promise<
 	}
 }
 
+/** Fresh safe operation id for one NMI diagnostic invocation. */
+export function generateNmiOperationId(): string {
+	const cryptoApi = globalThis.crypto as Crypto | undefined;
+	const suffix =
+		cryptoApi && typeof cryptoApi.randomUUID === 'function'
+			? cryptoApi.randomUUID()
+			: `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+	return `nmi-${suffix}`;
+}
+
+/** NMI is journal-only; never claim the guest rebooted, recovered, or survived. */
+export async function injectNmiFromDetail(vmId: string, vmName: string): Promise<boolean> {
+	const token = getStoredToken() ?? undefined;
+	const operation_id = generateNmiOperationId();
+	try {
+		await mutateWithRefresh(
+			() => mutateVm({ vm_id: vmId, action: 'nmi', force: false, operation_id }, token),
+			{
+				patterns: ['vms:'],
+				detailId: vmId,
+				successMessage: `NMI injection into instance ${vmId} accepted`,
+				errorMessage: 'NMI injection failed',
+				operation: vmOperationContext('nmi', { id: vmId, name: vmName })
+			}
+		);
+		return true;
+	} catch {
+		// Error already toasted by mutateWithRefresh
+		return false;
+	}
+}
+
 /** Migration is always stop-the-world (pause_first=true); live is never sent. */
 export async function migrateVmFromDetail(
 	vmId: string,

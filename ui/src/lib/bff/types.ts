@@ -408,6 +408,8 @@ export type MutateVmRequest = {
 	vm_id: string;
 	action: string;
 	force: boolean;
+	/** #1249: optional idempotency key for the journal-only `nmi` action. */
+	operation_id?: string;
 	target_node_id?: string;
 	pause_first?: boolean;
 	// Issue #1247: optional advanced CHV v53 migration send tuning. Omitted

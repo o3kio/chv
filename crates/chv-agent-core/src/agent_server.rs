@@ -528,6 +528,11 @@ type MigrationReceiverTestBinder =
 pub struct AgentServer {
     pub cache: Arc<tokio::sync::Mutex<NodeCache>>,
     pub vm_runtime: VmRuntime,
+    /// #1249: per-VM serialization shared by legacy NMI proof+adapter and the
+    /// legacy VM power-state-transition handlers. Always acquired before the
+    /// global cache lock, and never held across an adapter await while the
+    /// cache lock is held (`NodeCache` mutex ordering: per-VM lock -> cache).
+    vm_lifecycle_locks: crate::lifecycle_locks::VmLifecycleLocks,
     pub stord_socket: std::path::PathBuf,
     pub nwd_socket: std::path::PathBuf,
     pub cache_path: Option<std::path::PathBuf>,
@@ -869,6 +874,7 @@ impl AgentServer {
         Self {
             cache,
             vm_runtime,
+            vm_lifecycle_locks: crate::lifecycle_locks::VmLifecycleLocks::new(),
             stord_socket,
             nwd_socket,
             cache_path,
@@ -899,6 +905,22 @@ impl AgentServer {
     pub fn with_volume_leases(mut self, volume_leases: VolumeLeaseManager) -> Self {
         self.volume_leases = Some(volume_leases);
         self
+    }
+
+    /// #1249: share the per-VM lifecycle lock registry with the legacy
+    /// reconciler (and other legacy transition paths) so NMI proof+adapter
+    /// and reconcile transitions serialize on the same VM lock.
+    pub fn with_vm_lifecycle_locks(
+        mut self,
+        vm_lifecycle_locks: crate::lifecycle_locks::VmLifecycleLocks,
+    ) -> Self {
+        self.vm_lifecycle_locks = vm_lifecycle_locks;
+        self
+    }
+
+    /// Cloneable handle to the shared per-VM lifecycle lock registry.
+    pub fn vm_lifecycle_locks(&self) -> crate::lifecycle_locks::VmLifecycleLocks {
+        self.vm_lifecycle_locks.clone()
     }
 
     /// Install the parsed `[migration] advertise_address` (E09 §5.7). The
@@ -1178,6 +1200,44 @@ impl AgentServer {
         let mut cache = self.cache.lock().await;
         cache.observe_vm_generation(vm_id, generation);
         self.persist_cache(&cache).await;
+    }
+
+    /// #1249: acquire the per-VM lifecycle serialization lock. Legacy NMI
+    /// state proof + adapter injection and the legacy power-state transition
+    /// handlers share this lock so an NMI can never race a pause/stop/etc. out
+    /// of the cache's `Running` evidence. Lock order: per-VM lock, then cache.
+    async fn lock_vm_lifecycle(&self, vm_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.vm_lifecycle_locks.lock(vm_id).await
+    }
+
+    /// #1249: record successful legacy transition observed power evidence
+    /// under the cache lock. Never overwrites the cached desired state.
+    async fn record_legacy_observed_power_state(&self, vm_id: &str, observed_state: &str) {
+        let mut cache = self.cache.lock().await;
+        cache.update_vm_observed_power_state(vm_id, observed_state);
+        self.persist_cache(&cache).await;
+    }
+
+    /// #1249: after a legacy adapter transition whose resulting power state is
+    /// taken from the hypervisor itself (snapshot/restore), refresh the cached
+    /// observed evidence from `vm.info`. The caller holds the per-VM lifecycle
+    /// lock. A failed/unavailable probe records `unknown` (fail closed) so a
+    /// prior Running observation can never authorize NMI.
+    async fn refresh_legacy_observed_power_from_adapter(&self, vm_id: &str) {
+        let observed = match self.vm_runtime.vm_info(vm_id).await {
+            Ok(info) => crate::vm_runtime::VmRuntime::runtime_status_from_ch_state(&info.state),
+            Err(error) => {
+                warn!(
+                    vm_id = %vm_id,
+                    error = %error,
+                    "failed to observe legacy VM state after snapshot/restore; clearing observed \
+                     power evidence (fail closed)"
+                );
+                "unknown"
+            }
+        };
+        self.record_legacy_observed_power_state(vm_id, observed)
+            .await;
     }
 
     /// Reject a control-plane request whose asserted `node_id` is not this
@@ -2426,6 +2486,9 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        // #1249: serialize desired-state acceptance/evidence updates with
+        // legacy NMI proof+adapter and the reconciler's per-VM transitions.
+        let _lifecycle_guard = self.lock_vm_lifecycle(&inner.vm_id).await;
         // #1005: the legacy create is an accept-only shim — the reconciler
         // opens the disk later. A deterministic seed/capacity mismatch must
         // therefore be refused HERE, before the fragment is journaled, or the
@@ -2483,6 +2546,11 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
         if let Some(frag) = inner.fragment {
+            let desired_state =
+                crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap_or(""))
+                    .ok()
+                    .map(|spec| spec.desired_state)
+                    .unwrap_or_else(|| "unknown".to_string());
             cache.observe_generation("vm", &inner.vm_id, &frag.generation);
             cache.clear_local_vm_tombstone(&inner.vm_id);
             cache.store_fragment(
@@ -2498,6 +2566,11 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                     updated_by: frag.updated_by,
                 },
             );
+            // #1249: seed desired evidence from the accepted fragment while
+            // preserving any existing observed evidence until a transition
+            // actually observes a new state. A malformed spec records
+            // `unknown`, which fails closed at the NMI gate.
+            cache.update_vm_desired_state(&inner.vm_id, &desired_state);
             self.persist_cache(&cache).await;
         }
         Ok(Response::new(proto::AckResponse {
@@ -3844,6 +3917,47 @@ fn legacy_effector_error_status(error: &ChvError) -> Status {
     Status::internal(format!("{}: {}", error.error_code(), error))
 }
 
+/// #1249: map a legacy NMI adapter failure to a truthful, non-retryable
+/// typed status. An ambiguous `OutcomeUnknown`/`Timeout` may already have
+/// reached the guest, so it maps to `INJECT_NMI_VM_OUTCOME_UNKNOWN`; a missing
+/// VM keeps `INJECT_NMI_VM_NOT_FOUND`; typed preconditions keep their
+/// contract code; `Unimplemented`/stale-generation refusals keep their
+/// special status cues. Every other deterministic adapter failure is a
+/// non-retryable `failed_precondition` carrying its own stable error code
+/// (never a generic `Internal` and never silent success).
+fn legacy_inject_nmi_error_status(error: &ChvError) -> Status {
+    let precondition = |code: &str, reason: String| {
+        Status::from(ChvError::Precondition {
+            code: code.to_string(),
+            reason,
+        })
+    };
+    match error {
+        ChvError::Precondition { code, reason } => precondition(code, reason.clone()),
+        ChvError::OutcomeUnknown { .. } | ChvError::Timeout { .. } => precondition(
+            chv_errors::ErrorCode::INJECT_NMI_VM_OUTCOME_UNKNOWN,
+            error.to_string(),
+        ),
+        ChvError::NotFound { .. } => precondition("INJECT_NMI_VM_NOT_FOUND", error.to_string()),
+        ChvError::Unimplemented { reason } => Status::from(ChvError::Unimplemented {
+            reason: reason.clone(),
+        }),
+        ChvError::StaleGenerationRefused { reason } => {
+            Status::from(ChvError::StaleGenerationRefused {
+                reason: reason.clone(),
+            })
+        }
+        ChvError::CoreOperationPending {
+            operation_id,
+            waited_secs,
+        } => Status::from(ChvError::CoreOperationPending {
+            operation_id: operation_id.clone(),
+            waited_secs: *waited_secs,
+        }),
+        other => precondition(other.error_code(), other.to_string()),
+    }
+}
+
 /// Compatibility-matrix `FEATURE_UNAVAILABLE`: the required migration
 /// capability/authority is absent on this agent. Terminal for the operation,
 /// never a silent fallback to the legacy lane.
@@ -3891,6 +4005,29 @@ fn core_ack_failure_status(error_code: &str, summary: &str) -> Status {
             .insert(REFUSAL_CODE_METADATA_KEY, value);
     }
     status
+}
+
+/// #1249 review: NMI admission treats a missing VM as a marked, terminal
+/// refusal (`INJECT_NMI_VM_NOT_FOUND`) even though the generic Core authority
+/// mapping reports `NOT_FOUND` for a missing resource. The control plane
+/// relies on the refusal marker to terminalise instead of treating it as an
+/// ambiguous/retryable dispatch failure.
+fn map_inject_nmi_missing_vm_status(status: Status) -> Status {
+    if status.code() != tonic::Code::NotFound {
+        return status;
+    }
+    let code = "INJECT_NMI_VM_NOT_FOUND";
+    let mut refusal = Status::failed_precondition(format!("{code}: {}", status.message()));
+    if let Ok(value) = tonic::metadata::MetadataValue::try_from(code) {
+        refusal
+            .metadata_mut()
+            .insert(REFUSAL_CODE_METADATA_KEY, value);
+    }
+    refusal
+}
+
+fn map_inject_nmi_authority_error(e: cellhv_core_operations::AuthorityActorError) -> Status {
+    map_inject_nmi_missing_vm_status(map_authority_error(e))
 }
 
 fn map_authority_error(e: cellhv_core_operations::AuthorityActorError) -> Status {
@@ -4443,6 +4580,9 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .vm
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing vm"))?;
+        // #1249: serialize the legacy direct create + boot evidence updates
+        // with legacy NMI proof+adapter and other per-VM transitions.
+        let _lifecycle_guard = self.lock_vm_lifecycle(&vm.vm_id).await;
         {
             let cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &vm.vm_id)
@@ -4970,6 +5110,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .create_vm(&vm.vm_id, &meta.desired_state_version, &config, Some(op_id))
             .await
         {
+            // A failed create must never leave stale Running evidence for an
+            // older fragment with this VM id.
+            self.record_legacy_observed_power_state(&vm.vm_id, "failed")
+                .await;
             // The runtime never took the VM: release the volumes/NICs and
             // their leases instead of leaving an open session behind.
             prepared
@@ -4985,6 +5129,27 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 .await;
             self.persist_cache_after_unwind().await;
             return Err(legacy_create_failure_status(&e));
+        }
+        // #1249: record the created VM's desired-state fragment and power
+        // evidence before any boot attempt. The per-VM lock is held through
+        // boot, so NMI cannot observe Created as Running mid-transition.
+        {
+            let mut cache = self.cache.lock().await;
+            cache.store_fragment(
+                "vm",
+                &vm.vm_id,
+                crate::cache::DesiredStateFragment {
+                    id: vm.vm_id.clone(),
+                    kind: "vm".to_string(),
+                    generation: meta.desired_state_version.clone(),
+                    spec_json: vm.vm_spec_json.clone(),
+                    policy_json: Vec::new(),
+                    updated_at: String::new(),
+                    updated_by: meta.requested_by.clone(),
+                },
+            );
+            cache.update_vm_power_state(&vm.vm_id, &vm_spec.desired_state, "created");
+            self.persist_cache(&cache).await;
         }
         // #1036: a create whose spec requests `Running` must issue the boot
         // before the operation reports success. The runtime create only spawns
@@ -5012,6 +5177,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     "vm created but boot failed; compensating before the control plane releases \
                      the boot volume"
                 );
+                // The boot failed: never leave stale Running evidence for the
+                // NMI gate, whether or not compensation can remove the VMM.
+                self.record_legacy_observed_power_state(&vm.vm_id, "failed")
+                    .await;
                 match self.vm_runtime.delete_vm(&vm.vm_id, Some(op_id)).await {
                     Ok(()) => {
                         // The VMM is proven gone, so no guest can still own the
@@ -5028,6 +5197,15 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                             })
                             .await;
                         self.persist_cache_after_unwind().await;
+                        // The compensated VM no longer exists; drop the
+                        // fragment/evidence so reconcile does not treat the
+                        // failed create as desired state.
+                        {
+                            let mut cache = self.cache.lock().await;
+                            cache.vm_fragments.remove(&vm.vm_id);
+                            cache.vm_power_states.remove(&vm.vm_id);
+                            self.persist_cache(&cache).await;
+                        }
                     }
                     Err(cleanup_error) => {
                         // The VMM may still be alive. Detaching its storage or
@@ -5053,6 +5231,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     e
                 )));
             }
+            self.record_legacy_observed_power_state(&vm.vm_id, "running")
+                .await;
         }
         // The runtime now owns the VM and its attached resources.
         prepared.commit();
@@ -6031,6 +6211,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             }));
         }
 
+        let _lifecycle_guard = self.lock_vm_lifecycle(&inner.vm_id).await;
         let mut cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
@@ -6047,18 +6228,27 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         cache.update_vm_desired_state(&inner.vm_id, "Running");
         self.persist_cache(&cache).await;
         drop(cache);
-        self.vm_runtime
+        if let Err(error) = self
+            .vm_runtime
             .start_vm(&inner.vm_id, Some(&meta.operation_id))
             .await
-            .map_err(|e| match e {
+        {
+            // The start failed; record non-running evidence so a stale Running
+            // observation cannot authorize NMI after the failed transition.
+            self.record_legacy_observed_power_state(&inner.vm_id, "failed")
+                .await;
+            return Err(match error {
                 // Preserve the existing `not_found` class for an unknown VM;
                 // every other start failure is an internal effect failure.
                 ChvError::NotFound { .. } => {
-                    Status::not_found(format!("{}: {}", e.error_code(), e))
+                    Status::not_found(format!("{}: {}", error.error_code(), error))
                 }
-                _ => legacy_effector_error_status(&e),
-            })?;
+                _ => legacy_effector_error_status(&error),
+            });
+        }
         self.record_applied_vm_generation(&inner.vm_id, &meta.desired_state_version)
+            .await;
+        self.record_legacy_observed_power_state(&inner.vm_id, "running")
             .await;
         // An explicit, successful operator start is one of the only two ways
         // to lift a lease fence (the other is a successful reboot). A failed
@@ -6151,27 +6341,35 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        let _lifecycle_guard = self.lock_vm_lifecycle(&inner.vm_id).await;
         let mut cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
         cache.update_vm_desired_state(&inner.vm_id, "Stopped");
         self.persist_cache(&cache).await;
         drop(cache);
-        self.vm_runtime
+        if let Err(error) = self
+            .vm_runtime
             .stop_vm(&inner.vm_id, inner.force, Some(&meta.operation_id))
             .await
-            .map_err(|e| match e {
+        {
+            self.record_legacy_observed_power_state(&inner.vm_id, "failed")
+                .await;
+            return Err(match error {
                 // Unknown VM keeps the legacy not-found class. A real
                 // teardown failure (VMM still alive, unreadable liveness
                 // evidence) is an internal effect failure, not a missing
                 // resource: misreporting it as NotFound hides the live VMM
                 // and drives the CP into retry-to-DISPATCH_FAILED.
                 ChvError::NotFound { .. } => {
-                    Status::not_found(format!("{}: {}", e.error_code(), e))
+                    Status::not_found(format!("{}: {}", error.error_code(), error))
                 }
-                _ => legacy_effector_error_status(&e),
-            })?;
+                _ => legacy_effector_error_status(&error),
+            });
+        }
         self.record_applied_vm_generation(&inner.vm_id, &meta.desired_state_version)
+            .await;
+        self.record_legacy_observed_power_state(&inner.vm_id, "stopped")
             .await;
         let observed_generation = self.cache.lock().await.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
@@ -6262,6 +6460,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             }));
         }
 
+        let _lifecycle_guard = self.lock_vm_lifecycle(&inner.vm_id).await;
         {
             let cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
@@ -6269,23 +6468,29 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         }
         // The runtime reboot awaits the bounded boot-liveness gate; never hold
         // the global cache lock across it (an unrelated request would queue).
-        self.vm_runtime
+        if let Err(error) = self
+            .vm_runtime
             .reboot_vm(&inner.vm_id, Some(&meta.operation_id))
             .await
-            .map_err(|e| match e {
+        {
+            self.record_legacy_observed_power_state(&inner.vm_id, "failed")
+                .await;
+            return Err(match error {
                 // Preserve the existing `not_found` class for an unknown VM;
                 // every other reboot failure (including a boot-liveness
                 // timeout) is an internal effect failure with its code.
                 ChvError::NotFound { .. } => {
-                    Status::not_found(format!("{}: {}", e.error_code(), e))
+                    Status::not_found(format!("{}: {}", error.error_code(), error))
                 }
-                _ => legacy_effector_error_status(&e),
-            })?;
+                _ => legacy_effector_error_status(&error),
+            });
+        }
         self.vm_runtime
             .observe_generation(&inner.vm_id, &meta.desired_state_version)
             .await;
         let mut cache = self.cache.lock().await;
         cache.observe_vm_generation(&inner.vm_id, &meta.desired_state_version);
+        cache.update_vm_observed_power_state(&inner.vm_id, "running");
         // As with `StartVm`: only a successful explicit reboot lifts the
         // lease fence; a failure keeps it.
         cache.clear_lease_fence(&inner.vm_id);
@@ -6364,6 +6569,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        let _lifecycle_guard = self.lock_vm_lifecycle(&inner.vm_id).await;
         let observed_generation = {
             let cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
@@ -6388,7 +6594,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 || cache.has_local_vm_tombstone(&inner.vm_id)
         } || crate::reconcile::vm_runtime_dir(&self.runtime_dir, &inner.vm_id)
             .is_dir();
-        cleanup_vm_resources(
+        if let Err(e) = cleanup_vm_resources(
             &self.cache,
             &self.stord_socket,
             &self.nwd_socket,
@@ -6398,7 +6604,11 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             Some(&meta.operation_id),
         )
         .await
-        .map_err(|e| Status::internal(format!("vm cleanup failed: {}", e)))?;
+        {
+            self.record_legacy_observed_power_state(&inner.vm_id, "failed")
+                .await;
+            return Err(Status::internal(format!("vm cleanup failed: {}", e)));
+        }
         // #1005: deleting a VM that was never materialized (or whose runtime
         // entry was already force-stopped/removed) makes the runtime report
         // `NotFound { resource: "vm" }`. That is the idempotent end state of
@@ -6422,7 +6632,11 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     "delete_vm: runtime VM is already absent; treating delete as idempotent success"
                 );
             }
-            Err(e) => return Err(Status::not_found(e.to_string())),
+            Err(e) => {
+                self.record_legacy_observed_power_state(&inner.vm_id, "failed")
+                    .await;
+                return Err(Status::not_found(e.to_string()));
+            }
         }
         {
             let mut cache = self.cache.lock().await;
@@ -6560,6 +6774,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 }),
             }));
         }
+        // #1249: serialize the legacy resize with NMI proof+adapter and the
+        // other per-VM lifecycle transitions; resize does not change power
+        // state, so the existing desired/observed evidence is preserved.
+        let _lifecycle_guard = self.lock_vm_lifecycle(&inner.vm_id).await;
         if let Err(error) = self
             .vm_runtime
             .resize_vm(
@@ -6696,6 +6914,9 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 ),
             }));
         }
+        // #1249: serialize the legacy VM attachment mutation with the other
+        // per-VM lifecycle operations and NMI proof+adapter.
+        let _lifecycle_guard = self.lock_vm_lifecycle(&vol.vm_id).await;
         {
             let cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &vol.volume_id)
@@ -6820,6 +7041,9 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             }));
         }
 
+        // #1249: serialize the legacy VM detachment mutation with the other
+        // per-VM lifecycle operations and NMI proof+adapter.
+        let _lifecycle_guard = self.lock_vm_lifecycle(&inner.vm_id).await;
         // Extract what we need from cache, then drop the lock before I/O
         let volume_handle = {
             let cache = self.cache.lock().await;
@@ -7896,15 +8120,23 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        let _lifecycle_guard = self.lock_vm_lifecycle(&inner.vm_id).await;
         let cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
         drop(cache);
-        self.vm_runtime
+        if let Err(error) = self
+            .vm_runtime
             .pause_vm(&inner.vm_id, Some(&meta.operation_id))
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+        {
+            self.record_legacy_observed_power_state(&inner.vm_id, "failed")
+                .await;
+            return Err(Status::internal(error.to_string()));
+        }
         self.record_applied_vm_generation(&inner.vm_id, &meta.desired_state_version)
+            .await;
+        self.record_legacy_observed_power_state(&inner.vm_id, "paused")
             .await;
         let observed_generation = self.cache.lock().await.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
@@ -8031,15 +8263,23 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 }),
             }));
         }
+        let _lifecycle_guard = self.lock_vm_lifecycle(&inner.vm_id).await;
         let cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
         drop(cache);
-        self.vm_runtime
+        if let Err(error) = self
+            .vm_runtime
             .resume_vm(&inner.vm_id, Some(&meta.operation_id))
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+        {
+            self.record_legacy_observed_power_state(&inner.vm_id, "failed")
+                .await;
+            return Err(Status::internal(error.to_string()));
+        }
         self.record_applied_vm_generation(&inner.vm_id, &meta.desired_state_version)
+            .await;
+        self.record_legacy_observed_power_state(&inner.vm_id, "running")
             .await;
         let observed_generation = self.cache.lock().await.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
@@ -8049,6 +8289,145 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "vm resumed".to_string(),
+                receiver_url: String::new(),
+            }),
+        }))
+    }
+
+    /// Journal-only diagnostic NMI injection.
+    ///
+    /// Core-managed nodes route through the Core journal (`InjectNmiVm`,
+    /// additive Core migration 0019), which re-checks strict durable
+    /// desired+observed Running before the adapter call. Legacy nodes prove
+    /// the same state from NodeCache evidence before touching the adapter; a
+    /// missing, unobserved, or non-Running VM is refused with a typed
+    /// `failed_precondition` and zero hypervisor calls. NMI never mutates
+    /// desired/runtime power state or advances the observed generation.
+    async fn inject_nmi_vm(
+        &self,
+        req: Request<proto::InjectNmiVmRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "inject_nmi_vm")
+            .await?;
+        if !chv_common::is_safe_id(&req.get_ref().vm_id) {
+            return Err(Status::invalid_argument("invalid vm_id"));
+        }
+        if let Some(ref authority) = self.core_authority {
+            let inner = req.into_inner();
+            let meta = inner
+                .meta
+                .as_ref()
+                .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+            let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
+                operation_id: meta.operation_id.clone(),
+                requested_by: meta.requested_by.clone(),
+                target_node_id: meta.target_node_id.clone(),
+                desired_state_version: meta.desired_state_version.clone(),
+                request_unix_ms: meta.request_unix_ms,
+            };
+            let vm_id = cellhv_core_types::VmId::new(&inner.vm_id)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let expected_version = legacy_expected_core_version(
+                authority,
+                &meta.target_node_id,
+                &vm_id,
+                &meta.operation_id,
+            )
+            .await
+            .map_err(map_inject_nmi_missing_vm_status)?;
+            let intent = crate::legacy_core_adapter::adapt_legacy_vm_mutation(
+                &legacy_meta,
+                &meta.target_node_id,
+                crate::legacy_core_adapter::LegacyVmMutation::InjectNmi {
+                    vm_id: inner.vm_id.clone(),
+                },
+                expected_version,
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let accepted = authority
+                .submit(intent.submission)
+                .await
+                .map_err(map_inject_nmi_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result_wait_for_terminal(authority, &accepted).await;
+            return Ok(Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: meta.operation_id.clone(),
+                    status,
+                    node_observed_generation: self.cache.lock().await.observed_generation.clone(),
+                    error_code,
+                    human_summary,
+                    receiver_url: String::new(),
+                }),
+            }));
+        }
+
+        let inner = req.into_inner();
+        let meta = inner
+            .meta
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        // #1249 review: serialize the state proof and adapter call with the
+        // legacy power-state transition handlers so a concurrent pause/stop
+        // cannot invalidate the proof after it is taken and before the NMI
+        // reaches the guest. Lock order: per-VM lock, then cache.
+        let _lifecycle_guard = self.lock_vm_lifecycle(&inner.vm_id).await;
+        {
+            let cache = self.cache.lock().await;
+            ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
+                .map_err(|e| Status::failed_precondition(e.to_string()))?;
+            if cache.get_fragment("vm", &inner.vm_id).is_none() {
+                return Err(Status::from(ChvError::Precondition {
+                    code: "INJECT_NMI_VM_NOT_FOUND".to_string(),
+                    reason: format!("vm {} is not present on this node", inner.vm_id),
+                }));
+            }
+            let Some(evidence) = cache.vm_power_state_evidence(&inner.vm_id) else {
+                return Err(Status::from(ChvError::Precondition {
+                    code: "INJECT_NMI_VM_STATE_UNOBSERVED".to_string(),
+                    reason: format!(
+                        "vm {} has no desired/observed power-state evidence",
+                        inner.vm_id
+                    ),
+                }));
+            };
+            let desired = evidence.desired_power_state.trim().to_ascii_lowercase();
+            let observed = evidence.observed_power_state.trim().to_ascii_lowercase();
+            if desired.is_empty()
+                || observed.is_empty()
+                || desired == "unknown"
+                || observed == "unknown"
+            {
+                return Err(Status::from(ChvError::Precondition {
+                    code: "INJECT_NMI_VM_STATE_UNOBSERVED".to_string(),
+                    reason: format!(
+                        "vm {} power state is unobserved (desired={desired:?}, observed={observed:?})",
+                        inner.vm_id
+                    ),
+                }));
+            }
+            if desired != "running" || observed != "running" {
+                return Err(Status::from(ChvError::Precondition {
+                    code: "INJECT_NMI_VM_NOT_RUNNING".to_string(),
+                    reason: format!(
+                        "vm {} must have desired and observed power state running (desired={desired:?}, observed={observed:?})",
+                        inner.vm_id
+                    ),
+                }));
+            }
+        }
+        self.vm_runtime
+            .inject_nmi_if_running(&inner.vm_id, Some(&meta.operation_id))
+            .await
+            .map_err(|e| legacy_inject_nmi_error_status(&e))?;
+        let observed_generation = self.cache.lock().await.observed_generation.clone();
+        Ok(Response::new(proto::AckResponse {
+            result: Some(proto::ResultMeta {
+                operation_id: meta.operation_id.clone(),
+                status: "ok".to_string(),
+                node_observed_generation: observed_generation,
+                error_code: "".to_string(),
+                human_summary: "vm NMI injected".to_string(),
                 receiver_url: String::new(),
             }),
         }))
@@ -8073,6 +8452,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        // #1249: serialize the ACPI power-button side effect with legacy NMI
+        // proof+adapter and lifecycle transitions. The guest controls whether
+        // and when it transitions, so no immediate power evidence is invented.
+        let _lifecycle_guard = self.lock_vm_lifecycle(&inner.vm_id).await;
         let cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
@@ -8113,6 +8496,9 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        // #1249: serialize the legacy live device mutation with the per-VM
+        // lifecycle lock shared by NMI and power transitions.
+        let _lifecycle_guard = self.lock_vm_lifecycle(&inner.vm_id).await;
         let cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
@@ -8184,6 +8570,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        let _lifecycle_guard = self.lock_vm_lifecycle(&inner.vm_id).await;
         let cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
@@ -8224,6 +8611,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        let _lifecycle_guard = self.lock_vm_lifecycle(&inner.vm_id).await;
         let cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
@@ -8486,6 +8874,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        let _lifecycle_guard = self.lock_vm_lifecycle(&inner.vm_id).await;
         let cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
@@ -8569,14 +8958,25 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 }),
             }));
         }
+        // #1249: a snapshot pauses/resumes the guest internally; hold the
+        // per-VM lifecycle lock so an NMI cannot interleave with the paused
+        // window or a concurrent lifecycle transition.
+        let _lifecycle_guard = self.lock_vm_lifecycle(&inner.vm_id).await;
         let cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
         drop(cache);
-        self.vm_runtime
+        if let Err(error) = self
+            .vm_runtime
             .snapshot_vm(&inner.vm_id, &inner.destination, Some(&meta.operation_id))
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+        {
+            self.record_legacy_observed_power_state(&inner.vm_id, "failed")
+                .await;
+            return Err(Status::internal(error.to_string()));
+        }
+        self.refresh_legacy_observed_power_from_adapter(&inner.vm_id)
+            .await;
         let observed_generation = self.cache.lock().await.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
@@ -8690,14 +9090,24 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 }),
             }));
         }
+        // #1249: serialize snapshot restore with NMI proof+adapter and other
+        // per-VM lifecycle transitions.
+        let _lifecycle_guard = self.lock_vm_lifecycle(&inner.vm_id).await;
         let cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
         drop(cache);
-        self.vm_runtime
+        if let Err(error) = self
+            .vm_runtime
             .restore_snapshot(&inner.vm_id, &inner.source, Some(&meta.operation_id))
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+        {
+            self.record_legacy_observed_power_state(&inner.vm_id, "failed")
+                .await;
+            return Err(Status::internal(error.to_string()));
+        }
+        self.refresh_legacy_observed_power_from_adapter(&inner.vm_id)
+            .await;
         let observed_generation = self.cache.lock().await.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
@@ -8730,6 +9140,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        let _lifecycle_guard = self.lock_vm_lifecycle(&inner.vm_id).await;
         let cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
@@ -9191,6 +9602,11 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     self.cache_path.clone(),
                     inner.destination_node_id.clone(),
                 ));
+                let migration_power = Some(crate::migration::MigrationPowerHooks::new(
+                    self.cache.clone(),
+                    self.cache_path.clone(),
+                    self.vm_lifecycle_locks.clone(),
+                ));
                 let leases_for_reaper = self.volume_leases.clone();
                 let cache_for_failure = self.cache.clone();
                 let node_id_for_failure = my_node_id.clone();
@@ -9208,6 +9624,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                         cancel_for_task,
                         transfer_for_task,
                         intent_sink,
+                        migration_power,
                     )
                     .await
                 });
@@ -9382,12 +9799,18 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 let vm_id_for_failure = vm_id.clone();
                 let op_id_for_failure = operation_id.clone();
                 let readiness_runtime = vm_runtime.clone();
+                let migration_power = Some(crate::migration::MigrationPowerHooks::new(
+                    self.cache.clone(),
+                    self.cache_path.clone(),
+                    self.vm_lifecycle_locks.clone(),
+                ));
                 let handle = crate::migration::spawn_destination_migration(
                     vm_runtime,
                     vm_id,
                     operation_id.clone(),
                     receiver_url,
                     transfer_for_task,
+                    migration_power,
                 );
                 let abort_handle = handle.abort_handle();
                 self.migration_tasks.insert_with_transfer_window(
@@ -10406,6 +10829,14 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     cellhv_core_types::OperationSubject::Vm(vm_id),
                 )
             }
+            proto::CoreOperationKind::InjectNmiVm => {
+                let vm_id = cellhv_core_types::VmId::new(&inner.subject_id)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                (
+                    cellhv_core_types::OperationKind::InjectNmiVm,
+                    cellhv_core_types::OperationSubject::Vm(vm_id),
+                )
+            }
             proto::CoreOperationKind::UpdateVm => {
                 let vm_id = cellhv_core_types::VmId::new(&inner.subject_id)
                     .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -10475,8 +10906,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 return Err(Status::invalid_argument(
                     "kind is required (SNAPSHOT_VOLUME, CLONE_VOLUME, CREATE_VOLUME, \
                  DELETE_VOLUME, DELETE_VOLUME_SNAPSHOT, RESIZE_VOLUME, RESTORE_VOLUME, \
-                 RESTORE_SNAPSHOT, SNAPSHOT_VM, UPDATE_VM, MIGRATE_VM_SOURCE, \
-                 MIGRATE_VM_DESTINATION, or CANCEL_MIGRATION)",
+                 RESTORE_SNAPSHOT, SNAPSHOT_VM, INJECT_NMI_VM, UPDATE_VM, \
+                 MIGRATE_VM_SOURCE, MIGRATE_VM_DESTINATION, or CANCEL_MIGRATION)",
                 ))
             }
         };
@@ -12340,6 +12771,118 @@ mod tests {
         assert!(cache.get_fragment("vm", "vm-1").is_some());
     }
 
+    /// #1249: legacy `apply_vm_desired_state` seeds desired power evidence
+    /// from the accepted fragment while preserving any previously observed
+    /// evidence. A fresh accept has no observed state yet (so NMI fails closed
+    /// as unobserved); an update over a Running observation changes desired
+    /// only, and NMI then refuses as non-running without touching the adapter.
+    #[tokio::test]
+    async fn legacy_apply_desired_state_seeds_desired_and_preserves_observed_evidence() {
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        let apply = |operation_id: &str, vm_id: &str, generation: &str, desired: &str| {
+            let spec = serde_json::json!({
+                "name": vm_id,
+                "cpus": 1,
+                "memory_bytes": 1024,
+                "kernel_path": "/dev/null",
+                "disks": [],
+                "nics": [],
+                "desired_state": desired,
+            });
+            proto::ApplyVmDesiredStateRequest {
+                meta: Some(lifecycle_meta(operation_id, generation)),
+                node_id: "node-1".to_string(),
+                vm_id: vm_id.to_string(),
+                fragment: Some(proto::DesiredStateFragment {
+                    id: vm_id.to_string(),
+                    kind: "vm".to_string(),
+                    generation: generation.to_string(),
+                    spec_json: spec.to_string().into_bytes(),
+                    policy_json: Vec::new(),
+                    updated_at: "1".to_string(),
+                    updated_by: "cp".to_string(),
+                }),
+            }
+        };
+        let nmi_request =
+            |operation_id: &str, vm_id: &str, generation: &str| proto::InjectNmiVmRequest {
+                meta: Some(lifecycle_meta(operation_id, generation)),
+                node_id: "node-1".to_string(),
+                vm_id: vm_id.to_string(),
+            };
+        let refusal_code = |status: &tonic::Status| -> String {
+            status
+                .metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .expect("typed refusal code metadata")
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+
+        // Fresh accepted fragment: desired Running is seeded, observed stays
+        // unobserved rather than being invented.
+        let fresh_id = "vm-apply-fresh";
+        proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(apply("op-apply-fresh", fresh_id, "1", "Running")),
+        )
+        .await
+        .expect("fresh desired state accepted");
+        {
+            let cache = server.cache.lock().await;
+            let evidence = cache
+                .vm_power_state_evidence(fresh_id)
+                .expect("accepted fragment seeds desired evidence");
+            assert_eq!(evidence.desired_power_state, "running");
+            assert_eq!(
+                evidence.observed_power_state, "",
+                "accept must not invent an observed state"
+            );
+            assert!(cache.get_fragment("vm", fresh_id).is_some());
+        }
+        let unobserved = proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+            &server,
+            Request::new(nmi_request("op-nmi-apply-fresh", fresh_id, "1")),
+        )
+        .await
+        .expect_err("fresh accepted VM has no observed proof");
+        assert_eq!(refusal_code(&unobserved), "INJECT_NMI_VM_STATE_UNOBSERVED");
+
+        // Existing Running observation + desired update to Stopped: desired is
+        // updated from the accepted fragment, observed evidence is preserved.
+        let existing_id = "vm-apply-preserve";
+        seed_legacy_running_vm(&server, &mock, existing_id).await;
+        proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(apply("op-apply-preserve", existing_id, "2", "Stopped")),
+        )
+        .await
+        .expect("desired update accepted");
+        {
+            let cache = server.cache.lock().await;
+            let evidence = cache
+                .vm_power_state_evidence(existing_id)
+                .expect("desired update keeps evidence");
+            assert_eq!(evidence.desired_power_state, "stopped");
+            assert_eq!(
+                evidence.observed_power_state, "running",
+                "accepted desired state must preserve the cached observation"
+            );
+        }
+        let refusal = proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+            &server,
+            Request::new(nmi_request("op-nmi-apply-preserve", existing_id, "2")),
+        )
+        .await
+        .expect_err("non-Running desired state must refuse NMI");
+        assert_eq!(refusal_code(&refusal), "INJECT_NMI_VM_NOT_RUNNING");
+        assert!(
+            mock.nmi_calls.lock().unwrap().is_empty(),
+            "refused desired-state NMI cases must make zero adapter calls"
+        );
+    }
+
     /// #1005: a generation-1 legacy create whose declared boot capacity is
     /// smaller than the seed is refused in-band as a terminal
     /// `Failed/INVALID_ARGUMENT` ack. Nothing is journaled and the cache is
@@ -13152,6 +13695,87 @@ mod tests {
         );
     }
 
+    /// #1249: legacy direct create seeds the desired-state fragment and
+    /// power evidence under the per-VM lifecycle lock. A Running create boots
+    /// and becomes NMI-admissible; a Stopped create records desired Stopped /
+    /// observed Created so NMI fails closed without touching the adapter.
+    #[tokio::test]
+    async fn legacy_create_records_desired_observed_power_evidence() {
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        let running_id = "vm-create-evidence-running";
+        proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(create_vm_request(running_id, "Running")),
+        )
+        .await
+        .expect("Running create succeeds");
+        {
+            let cache = server.cache.lock().await;
+            let evidence = cache
+                .vm_power_state_evidence(running_id)
+                .expect("Running create seeds power evidence");
+            assert_eq!(evidence.desired_power_state, "running");
+            assert_eq!(evidence.observed_power_state, "running");
+            assert!(
+                cache.get_fragment("vm", running_id).is_some(),
+                "Running create stores the desired-state fragment"
+            );
+        }
+        let nmi_request = |operation_id: &str, vm_id: &str| proto::InjectNmiVmRequest {
+            meta: Some(lifecycle_meta(operation_id, "1")),
+            node_id: "node-1".to_string(),
+            vm_id: vm_id.to_string(),
+        };
+        proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+            &server,
+            Request::new(nmi_request("op-nmi-create-running", running_id)),
+        )
+        .await
+        .expect("a created-and-running VM is NMI-admissible");
+        assert_eq!(
+            mock.nmi_calls.lock().unwrap().as_slice(),
+            &[running_id.to_string()]
+        );
+
+        let stopped_id = "vm-create-evidence-stopped";
+        proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(create_vm_request(stopped_id, "Stopped")),
+        )
+        .await
+        .expect("Stopped create succeeds");
+        {
+            let cache = server.cache.lock().await;
+            let evidence = cache
+                .vm_power_state_evidence(stopped_id)
+                .expect("Stopped create seeds power evidence");
+            assert_eq!(evidence.desired_power_state, "stopped");
+            assert_eq!(evidence.observed_power_state, "created");
+            assert!(cache.get_fragment("vm", stopped_id).is_some());
+        }
+        let refusal = proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+            &server,
+            Request::new(nmi_request("op-nmi-create-stopped", stopped_id)),
+        )
+        .await
+        .expect_err("a Stopped/Created VM must refuse NMI");
+        assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            refusal
+                .metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "INJECT_NMI_VM_NOT_RUNNING"
+        );
+        assert_eq!(
+            mock.nmi_calls.lock().unwrap().as_slice(),
+            &[running_id.to_string()],
+            "a refused create-evidence NMI must not reach the adapter"
+        );
+    }
+
     struct BootFailureHarness {
         _dir: tempfile::TempDir,
         server: AgentServer,
@@ -13443,6 +14067,14 @@ mod tests {
         let cache = cache.lock().await;
         assert!(cache.volume_handles.is_empty());
         assert!(cache.vm_attachment_state("vm-boot-fail").is_none());
+        assert!(
+            cache.get_fragment("vm", "vm-boot-fail").is_none(),
+            "compensated create must drop the fragment"
+        );
+        assert!(
+            cache.vm_power_state_evidence("vm-boot-fail").is_none(),
+            "compensated create must not leave power evidence"
+        );
     }
 
     /// #1036/#1015 review: when the compensating VMM delete fails, the VMM may
@@ -13509,6 +14141,14 @@ mod tests {
         assert!(
             cache.vm_attachment_state("vm-boot-fail").is_some(),
             "the retained VM attachment must stay visible for cleanup"
+        );
+        let evidence = cache
+            .vm_power_state_evidence("vm-boot-fail")
+            .expect("retained failed create keeps power evidence");
+        assert_eq!(evidence.desired_power_state, "running");
+        assert_eq!(
+            evidence.observed_power_state, "failed",
+            "a failed boot must fail closed at the NMI gate"
         );
         drop(cache);
 
@@ -22817,7 +23457,7 @@ mod tests {
         UpdateOverlay => ("update_overlay", "9", "grpc-lifecycle", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
         SendGratuitousArp => ("send_gratuitous_arp", "9", "grpc-lifecycle", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
 
-        // Core-routed compatibility handlers (22), including Row 9 pause/resume
+        // Core-routed compatibility handlers (26), including Row 9 pause/resume
         // and the P7-4 shared-storage migration/cancel lanes.
         MigrateVm => ("migrate_vm", "5", "grpc-lifecycle", CoreRouted, "core-routed in core-managed for shared-storage memory migration (P7-4); destination ACK waits for durable receiver_ready_at, replays the durable URL, and fails closed on refused/rolled-back/NeedsAttention records; missing authority/unknown mode fail closed, explicit legacy mode retained", "core_managed_migrate_vm_routes_source_and_destination_to_core"),
         CancelMigration => ("cancel_migration", "9", "grpc-migration-control", CoreRouted, "core-routed in core-managed as journaled cancellation control (P7-4); not_tracked for absent/terminal targets, bounded stop-confirmed cancelled only pre-send, UNAVAILABLE post-boundary/timeout without false confirmation; never signals the legacy task registry; missing authority fails closed, explicit legacy mode retained", "core_managed_cancel_migration_journals_control_without_legacy_registry"),
@@ -22841,6 +23481,7 @@ mod tests {
         CloneVolume => ("clone_volume", "E04", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
         SnapshotVm => ("snapshot_vm", "E04", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
         RestoreSnapshot => ("restore_snapshot", "4", "grpc-lifecycle", CoreRouted, "core-routed for the narrow stopped-VM artifact slice (row 4); unqualified cases fail closed before side effects; legacy handler retained", CORE_ROUTED_EVIDENCE),
+        InjectNmiVm => ("inject_nmi_vm", "9", "grpc-lifecycle", CoreRouted, "Core-journaled InjectNmiVm via additive Core migration 0019; journal-only diagnostic with strict durable desired+observed running refusal codes and GetOperationStatus kind mapping; legacy handler retained with per-VM serialized NodeCache power-evidence gate and typed non-retryable refusals", "core_managed_inject_nmi_vm_routes_to_core_and_waits_for_terminal_outcome"),
 
         // B1 (#1201): Core-routed stopped-VM network attachment operations.
         AttachNetwork => ("attach_network", "8", "grpc-lifecycle", CoreRouted, "core-routed in core-managed: journaled AttachNetwork executed only for a stopped VM (runtime refuses running with typed Unsupported); legacy AddNet retained", "stopped_vm_network_attach_writes_config_and_nwd_port"),
@@ -22994,6 +23635,7 @@ mod tests {
                 Self::CloneVolume => lifecycle!(clone_volume, proto::CloneVolumeRequest),
                 Self::SnapshotVm => lifecycle!(snapshot_vm, proto::SnapshotVmRequest),
                 Self::RestoreSnapshot => lifecycle!(restore_snapshot, proto::RestoreSnapshotRequest),
+                Self::InjectNmiVm => lifecycle!(inject_nmi_vm, proto::InjectNmiVmRequest),
                 Self::ApplyNetworkPolicy => {
                     lifecycle!(apply_network_policy, proto::ApplyNetworkPolicyRequest)
                 }
@@ -23189,14 +23831,14 @@ mod tests {
                 .count()
         };
         assert_eq!(count(EffectorClass::FailClosedLegacyOnly), 14);
-        assert_eq!(count(EffectorClass::CoreRouted), 25);
+        assert_eq!(count(EffectorClass::CoreRouted), 26);
         assert_eq!(count(EffectorClass::CoreExecutorUnsupported), 0);
         assert_eq!(count(EffectorClass::SharedCarveOut), 7);
         assert_eq!(count(EffectorClass::CoreOnlyInverseGate), 1);
         assert_eq!(count(EffectorClass::ObservationSurface), 1);
         assert_eq!(count(EffectorClass::ControlPlaneOnly), 1);
-        assert_eq!(Row89Effector::ALL.len(), 49);
-        assert_eq!(table_grpc_names.len(), 49);
+        assert_eq!(Row89Effector::ALL.len(), 50);
+        assert_eq!(table_grpc_names.len(), 50);
 
         let out_of_scope: std::collections::BTreeSet<&str> = OUT_OF_SCOPE_AGENT_RPCS
             .iter()
@@ -23550,7 +24192,7 @@ mod tests {
                 effector.name()
             );
         }
-        assert_eq!(checked, 25, "all Core-routed handlers must be exercised");
+        assert_eq!(checked, 26, "all Core-routed handlers must be exercised");
     }
 
     /// Shared carve-out and gate surfaces keep their explicit contracts:
@@ -25377,6 +26019,7 @@ mod tests {
         external_operation_id: &str,
         generation: u64,
     ) -> cellhv_core_types::OperationId {
+        let mut expected_vm_version = None;
         if matches!(
             kind,
             proto::CoreOperationKind::MigrateVmSource
@@ -25587,6 +26230,21 @@ mod tests {
                     },
                 )
             }
+            proto::CoreOperationKind::InjectNmiVm => {
+                let vm_id = cellhv_core_types::VmId::new(subject_id).unwrap();
+                // InjectNmiVm is journal-only but still requires an expected
+                // VM version matching a durable strict-running VM.
+                expected_vm_version = Some(ensure_status_vm(authority, subject_id, true).await);
+                (
+                    crate::legacy_core_adapter::legacy_operation_id(
+                        node_id,
+                        &vm_id,
+                        external_operation_id,
+                    )
+                    .unwrap(),
+                    cellhv_core_operations::MutationCommand::InjectNmiVm { vm_id },
+                )
+            }
             proto::CoreOperationKind::UpdateVm => {
                 let vm_id = cellhv_core_types::VmId::new(subject_id).unwrap();
                 (
@@ -25632,7 +26290,7 @@ mod tests {
             authority,
             operation_id.clone(),
             command,
-            None,
+            expected_vm_version,
             external_operation_id,
             Some(generation),
             external_operation_id,
@@ -26722,6 +27380,1059 @@ mod tests {
 
         authority.shutdown().await.unwrap();
         join.join().await.unwrap();
+    }
+
+    /// Core-managed NMI routes through the Core journal (`InjectNmiVm`),
+    /// waits for the terminal outcome, preserves journaled typed failure
+    /// codes, and never mutates the VM definition/version.
+    #[tokio::test]
+    async fn core_managed_inject_nmi_vm_routes_to_core_and_waits_for_terminal_outcome() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let vm_id_text = "vm-nmi-core";
+        let expected_version = ensure_status_vm(&authority, vm_id_text, true).await;
+        let vm_id = cellhv_core_types::VmId::new(vm_id_text).unwrap();
+        let before = authority.vm(vm_id.clone()).await.unwrap();
+
+        let nmi_request = |operation_id: &str, generation: &str| proto::InjectNmiVmRequest {
+            meta: Some(lifecycle_meta(operation_id, generation)),
+            node_id: "node-1".to_string(),
+            vm_id: vm_id_text.to_string(),
+        };
+
+        let accepted = proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+            &server,
+            Request::new(nmi_request("op-nmi-ok", "1")),
+        )
+        .await
+        .expect("running VM NMI must be accepted")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(
+            accepted.status,
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "a journaled but unexecuted NMI is in progress, never ok"
+        );
+        let core_id =
+            crate::legacy_core_adapter::legacy_operation_id("node-1", &vm_id, "op-nmi-ok").unwrap();
+        let entry = authority.operation(core_id.clone()).await.unwrap();
+        assert_eq!(
+            entry.operation.kind,
+            cellhv_core_types::OperationKind::InjectNmiVm
+        );
+        assert_eq!(
+            entry.operation.subject,
+            cellhv_core_types::OperationSubject::Vm(vm_id.clone())
+        );
+        assert_eq!(
+            entry
+                .request_metadata
+                .as_ref()
+                .unwrap()
+                .external_operation_id,
+            "op-nmi-ok"
+        );
+        let after = authority.vm(vm_id.clone()).await.unwrap();
+        assert_eq!(
+            after.resource_version, expected_version,
+            "NMI must not bump the VM version"
+        );
+        assert_eq!(after, before, "NMI must not mutate durable VM state");
+
+        // Terminal success replay.
+        let token = claim_status_row(&authority, &core_id, "attempt-nmi-ok").await;
+        finish_status_row(
+            &authority,
+            &core_id,
+            token,
+            cellhv_core_operations::TerminalOutcome::Succeeded(None),
+        )
+        .await;
+        let succeeded = proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+            &server,
+            Request::new(nmi_request("op-nmi-ok", "1")),
+        )
+        .await
+        .expect("terminal NMI replay")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(succeeded.status, chv_common::ACK_STATUS_OK);
+
+        // Terminal failure: the typed journal code reaches the ack unchanged.
+        let failed = proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+            &server,
+            Request::new(nmi_request("op-nmi-fail", "2")),
+        )
+        .await
+        .expect("second NMI accepted")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(failed.status, chv_common::ACK_STATUS_IN_PROGRESS);
+        let failed_id =
+            crate::legacy_core_adapter::legacy_operation_id("node-1", &vm_id, "op-nmi-fail")
+                .unwrap();
+        let token = claim_status_row(&authority, &failed_id, "attempt-nmi-fail").await;
+        finish_status_row(
+            &authority,
+            &failed_id,
+            token,
+            cellhv_core_operations::TerminalOutcome::Failed(serde_json::json!({
+                "code": "INJECT_NMI_VM_NOT_RUNNING",
+                "reason": "VM stopped before NMI injection",
+            })),
+        )
+        .await;
+        let failed = proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+            &server,
+            Request::new(nmi_request("op-nmi-fail", "2")),
+        )
+        .await
+        .expect("terminal failure replay")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(failed.status, chv_common::ACK_STATUS_FAILED);
+        assert_eq!(failed.error_code, "INJECT_NMI_VM_NOT_RUNNING");
+        assert!(
+            failed.human_summary.contains("VM stopped"),
+            "the journaled failure reason must survive: {}",
+            failed.human_summary
+        );
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    /// #1249 review: a missing VM on a core-managed node is a marked terminal
+    /// NMI refusal (`INJECT_NMI_VM_NOT_FOUND`), not a bare `NOT_FOUND` the
+    /// control plane could mistake for an ambiguous dispatch failure. Both the
+    /// pre-submit version lookup and a submit-time race preserve the marker.
+    #[tokio::test]
+    async fn core_managed_inject_nmi_vm_missing_vm_is_marked_refusal() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let request = |operation_id: &str| proto::InjectNmiVmRequest {
+            meta: Some(lifecycle_meta(operation_id, "1")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-nmi-missing-core".to_string(),
+        };
+        let error = proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+            &server,
+            Request::new(request("op-nmi-missing-core")),
+        )
+        .await
+        .expect_err("missing core VM must be refused");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            error
+                .metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .expect("typed refusal metadata")
+                .to_str()
+                .unwrap(),
+            "INJECT_NMI_VM_NOT_FOUND"
+        );
+        assert!(
+            error.message().contains("INJECT_NMI_VM_NOT_FOUND"),
+            "refusal message should carry the stable code: {}",
+            error.message()
+        );
+        let derived = crate::legacy_core_adapter::legacy_operation_id(
+            "node-1",
+            &cellhv_core_types::VmId::new("vm-nmi-missing-core").unwrap(),
+            "op-nmi-missing-core",
+        )
+        .unwrap();
+        assert!(
+            authority.operation(derived).await.is_err(),
+            "missing-VM refusal must not journal an operation"
+        );
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    /// `GetOperationStatus` binds `CORE_OPERATION_KIND_INJECT_NMI_VM` to the
+    /// VM-subject `InjectNmiVm` journal row and its derived operation id.
+    #[tokio::test]
+    async fn core_operation_status_observes_inject_nmi_vm_kind_and_subject() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let operation_id = submit_status_row(
+            &authority,
+            "node-1",
+            proto::CoreOperationKind::InjectNmiVm,
+            "vm-nmi-status",
+            "op-nmi-status",
+            3,
+        )
+        .await;
+        let observation = observed_operation(
+            observe_core_status(
+                &server,
+                core_status_request(
+                    "op-nmi-status",
+                    proto::CoreOperationKind::InjectNmiVm,
+                    "vm-nmi-status",
+                    3,
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            observation.state,
+            proto::CoreOperationState::Accepted as i32
+        );
+        assert_eq!(
+            observation.kind,
+            proto::CoreOperationKind::InjectNmiVm as i32
+        );
+        assert_eq!(observation.subject_id, "vm-nmi-status");
+        assert_eq!(observation.generation, 3);
+        assert_eq!(observation.core_operation_id, operation_id.as_str());
+        assert_eq!(observation.external_operation_id, "op-nmi-status");
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    /// Legacy NMI requires strict desired+observed Running evidence from the
+    /// NodeCache power-state map before any adapter call. Missing/unobserved/
+    /// non-running VMs refuse with typed `failed_precondition` codes, zero
+    /// adapter calls, and no cache generation/power mutation; only proven
+    /// running calls the adapter once.
+    #[tokio::test]
+    async fn legacy_inject_nmi_vm_requires_strict_running_evidence() {
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        let vm_id = "vm-nmi-legacy";
+        let request = |operation_id: &str, id: &str| proto::InjectNmiVmRequest {
+            meta: Some(lifecycle_meta(operation_id, "1")),
+            node_id: "node-1".to_string(),
+            vm_id: id.to_string(),
+        };
+        let refusal_code = |status: &tonic::Status| -> String {
+            status
+                .metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .expect("typed refusal code metadata")
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+
+        // Missing VM (no cache fragment): NOT_FOUND, zero adapter calls.
+        let missing = proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+            &server,
+            Request::new(request("op-nmi-missing", "vm-missing")),
+        )
+        .await
+        .expect_err("missing VM must be refused");
+        assert_eq!(missing.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(refusal_code(&missing), "INJECT_NMI_VM_NOT_FOUND");
+        assert!(mock.nmi_calls.lock().unwrap().is_empty());
+
+        {
+            let mut cache = server.cache.lock().await;
+            cache.store_fragment(
+                "vm",
+                vm_id,
+                crate::cache::DesiredStateFragment {
+                    id: vm_id.to_string(),
+                    kind: "vm".to_string(),
+                    generation: "1".to_string(),
+                    spec_json: Vec::new(),
+                    policy_json: Vec::new(),
+                    updated_at: "1".to_string(),
+                    updated_by: "test".to_string(),
+                },
+            );
+        }
+
+        // Fragment exists but power-state evidence is absent: UNOBSERVED.
+        let unobserved = proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+            &server,
+            Request::new(request("op-nmi-unobserved", vm_id)),
+        )
+        .await
+        .expect_err("missing evidence must be refused");
+        assert_eq!(unobserved.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(refusal_code(&unobserved), "INJECT_NMI_VM_STATE_UNOBSERVED");
+
+        for (index, (desired, observed)) in [
+            ("running", "unknown"),
+            ("running", ""),
+            ("unknown", "running"),
+            ("unknown", "stopped"),
+            ("stopped", "running"),
+            ("paused", "running"),
+            ("running", "stopped"),
+            ("running", "paused"),
+            ("running", "created"),
+            ("running", "failed"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            {
+                let mut cache = server.cache.lock().await;
+                cache.vm_power_states.insert(
+                    vm_id.to_string(),
+                    crate::cache::VmPowerStateEvidence {
+                        desired_power_state: desired.to_string(),
+                        observed_power_state: observed.to_string(),
+                    },
+                );
+            }
+            let error = proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+                &server,
+                Request::new(request(&format!("op-nmi-refuse-{index}"), vm_id)),
+            )
+            .await
+            .expect_err("non-running/unobserved evidence must be refused");
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+            let code = refusal_code(&error);
+            let expected = if observed.is_empty()
+                || observed == "unknown"
+                || desired.is_empty()
+                || desired == "unknown"
+            {
+                "INJECT_NMI_VM_STATE_UNOBSERVED"
+            } else {
+                "INJECT_NMI_VM_NOT_RUNNING"
+            };
+            assert_eq!(
+                code, expected,
+                "desired={desired:?} observed={observed:?} must map to {expected}"
+            );
+        }
+        assert!(
+            mock.nmi_calls.lock().unwrap().is_empty(),
+            "every refusal must make zero adapter/CH calls"
+        );
+
+        {
+            let mut cache = server.cache.lock().await;
+            cache.vm_power_states.insert(
+                vm_id.to_string(),
+                crate::cache::VmPowerStateEvidence {
+                    desired_power_state: "running".to_string(),
+                    observed_power_state: "running".to_string(),
+                },
+            );
+        }
+        // #1249 review: the legacy handler now re-proves the live adapter state
+        // atomically under the per-VM lifecycle lock before sending NMI.
+        mock.seed_vm(vm_id, "Running");
+        let observed_generation_before = server.cache.lock().await.observed_generation.clone();
+        let accepted = proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+            &server,
+            Request::new(request("op-nmi-ok", vm_id)),
+        )
+        .await
+        .expect("strictly running VM must inject")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(accepted.status, "ok");
+        assert_eq!(
+            mock.nmi_calls.lock().unwrap().as_slice(),
+            &[vm_id.to_string()]
+        );
+        let cache = server.cache.lock().await;
+        assert_eq!(
+            cache.observed_generation, observed_generation_before,
+            "NMI must not advance the observed generation"
+        );
+        assert!(cache.get_generation("vm", vm_id).is_none());
+        assert_eq!(
+            cache
+                .vm_power_state_evidence(vm_id)
+                .unwrap()
+                .observed_power_state,
+            "running",
+            "NMI must not mutate power-state evidence"
+        );
+    }
+
+    /// #1249: seed a legacy VM that is durably and observably Running in both
+    /// the mock adapter and the NodeCache power evidence.
+    async fn seed_legacy_running_vm(
+        server: &AgentServer,
+        mock: &MockCloudHypervisorAdapter,
+        vm_id: &str,
+    ) {
+        mock.seed_vm(vm_id, "Running");
+        let mut cache = server.cache.lock().await;
+        cache.store_fragment(
+            "vm",
+            vm_id,
+            crate::cache::DesiredStateFragment {
+                id: vm_id.to_string(),
+                kind: "vm".to_string(),
+                generation: "1".to_string(),
+                spec_json: format!(
+                    r#"{{"name":"{vm_id}","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[],"nics":[],"desired_state":"Running"}}"#
+                )
+                .into_bytes(),
+                policy_json: Vec::new(),
+                updated_at: "1".to_string(),
+                updated_by: "test".to_string(),
+            },
+        );
+        cache.vm_power_states.insert(
+            vm_id.to_string(),
+            crate::cache::VmPowerStateEvidence {
+                desired_power_state: "running".to_string(),
+                observed_power_state: "running".to_string(),
+            },
+        );
+    }
+
+    /// #1249: legacy direct stop and delete update/remove power evidence under
+    /// the per-VM lifecycle lock. Successful stop records desired/observed
+    /// Stopped; successful delete removes fragment+evidence; a failed delete
+    /// records non-running observed evidence so stale Running cannot authorize
+    /// NMI.
+    #[tokio::test]
+    async fn legacy_stop_and_delete_update_or_remove_power_evidence() {
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        let stopped_id = "vm-stop-evidence";
+        seed_legacy_running_vm(&server, &mock, stopped_id).await;
+        proto::lifecycle_service_server::LifecycleService::stop_vm(
+            &server,
+            Request::new(proto::StopVmRequest {
+                meta: Some(lifecycle_meta("op-stop-evidence", "1")),
+                node_id: "node-1".to_string(),
+                vm_id: stopped_id.to_string(),
+                force: false,
+            }),
+        )
+        .await
+        .expect("stop succeeds");
+        {
+            let cache = server.cache.lock().await;
+            let evidence = cache
+                .vm_power_state_evidence(stopped_id)
+                .expect("stop keeps power evidence");
+            assert_eq!(evidence.desired_power_state, "stopped");
+            assert_eq!(evidence.observed_power_state, "stopped");
+        }
+        let nmi_request = |operation_id: &str, vm_id: &str| proto::InjectNmiVmRequest {
+            meta: Some(lifecycle_meta(operation_id, "1")),
+            node_id: "node-1".to_string(),
+            vm_id: vm_id.to_string(),
+        };
+        let refusal = proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+            &server,
+            Request::new(nmi_request("op-nmi-after-stop", stopped_id)),
+        )
+        .await
+        .expect_err("stopped VM must refuse NMI");
+        assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            refusal
+                .metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "INJECT_NMI_VM_NOT_RUNNING"
+        );
+
+        let deleted_id = "vm-delete-evidence";
+        seed_legacy_running_vm(&server, &mock, deleted_id).await;
+        proto::lifecycle_service_server::LifecycleService::delete_vm(
+            &server,
+            Request::new(proto::DeleteVmRequest {
+                meta: Some(lifecycle_meta("op-delete-evidence", "1")),
+                node_id: "node-1".to_string(),
+                vm_id: deleted_id.to_string(),
+                force: false,
+            }),
+        )
+        .await
+        .expect("delete succeeds");
+        {
+            let cache = server.cache.lock().await;
+            assert!(cache.get_fragment("vm", deleted_id).is_none());
+            assert!(
+                cache.vm_power_state_evidence(deleted_id).is_none(),
+                "delete must remove power evidence with the VM state"
+            );
+        }
+        let missing = proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+            &server,
+            Request::new(nmi_request("op-nmi-after-delete", deleted_id)),
+        )
+        .await
+        .expect_err("deleted VM must refuse NMI");
+        assert_eq!(
+            missing
+                .metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "INJECT_NMI_VM_NOT_FOUND"
+        );
+
+        // Failed delete: explicit non-running evidence, fragment retained for
+        // retry, and NMI refuses based on observed Failed rather than stale Running.
+        let (fail_server, fail_mock, _fail_dir) = test_server_with_mock_runtime();
+        let failed_id = "vm-delete-fail-evidence";
+        seed_legacy_running_vm(&fail_server, &fail_mock, failed_id).await;
+        *fail_mock.fail_delete.lock().unwrap() = true;
+        proto::lifecycle_service_server::LifecycleService::delete_vm(
+            &fail_server,
+            Request::new(proto::DeleteVmRequest {
+                meta: Some(lifecycle_meta("op-delete-fail", "1")),
+                node_id: "node-1".to_string(),
+                vm_id: failed_id.to_string(),
+                force: false,
+            }),
+        )
+        .await
+        .expect_err("forced delete failure must fail the RPC");
+        {
+            let cache = fail_server.cache.lock().await;
+            let evidence = cache
+                .vm_power_state_evidence(failed_id)
+                .expect("failed delete keeps power evidence");
+            assert_eq!(evidence.desired_power_state, "running");
+            assert_eq!(evidence.observed_power_state, "failed");
+        }
+        let refusal = proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+            &fail_server,
+            Request::new(nmi_request("op-nmi-after-delete-fail", failed_id)),
+        )
+        .await
+        .expect_err("failed-delete VM must refuse NMI");
+        assert_eq!(
+            refusal
+                .metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "INJECT_NMI_VM_NOT_RUNNING"
+        );
+        assert!(
+            fail_mock.nmi_calls.lock().unwrap().is_empty(),
+            "refused stop/delete NVMs must make zero adapter NMI calls"
+        );
+        assert!(
+            mock.nmi_calls.lock().unwrap().is_empty(),
+            "refused stop/delete VMs must make zero adapter NMI calls"
+        );
+    }
+
+    /// #1249 review: snapshot/restore observed-power refresh must fail closed
+    /// when `vm.info` is unavailable instead of leaving stale Running cache
+    /// evidence that would authorize NMI.
+    #[tokio::test]
+    async fn legacy_refresh_probe_failure_clears_running_evidence_fail_closed() {
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        let vm_id = "vm-nmi-refresh-fail";
+        seed_legacy_running_vm(&server, &mock, vm_id).await;
+        mock.fail_next_vm_info_with(ChvError::Internal {
+            reason: "probe unavailable".to_string(),
+        });
+        server
+            .refresh_legacy_observed_power_from_adapter(vm_id)
+            .await;
+        {
+            let cache = server.cache.lock().await;
+            let evidence = cache.vm_power_state_evidence(vm_id).expect("evidence");
+            assert_eq!(
+                evidence.observed_power_state, "unknown",
+                "failed refresh probe must clear prior Running evidence"
+            );
+            assert_eq!(evidence.desired_power_state, "running");
+        }
+        let refusal = proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+            &server,
+            Request::new(proto::InjectNmiVmRequest {
+                meta: Some(lifecycle_meta("op-nmi-after-refresh-fail", "1")),
+                node_id: "node-1".to_string(),
+                vm_id: vm_id.to_string(),
+            }),
+        )
+        .await
+        .expect_err("unknown observed evidence must refuse NMI");
+        assert_eq!(
+            refusal
+                .metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "INJECT_NMI_VM_STATE_UNOBSERVED"
+        );
+        assert!(
+            mock.nmi_calls.lock().unwrap().is_empty(),
+            "fail-closed refresh must make zero adapter NMI calls"
+        );
+    }
+
+    /// #1249 review: legacy NMI adapter failures must preserve truthful,
+    /// non-retryable classification instead of collapsing to `Status::internal`
+    /// (or silent success). Ambiguous `OutcomeUnknown`/`Timeout` become
+    /// `INJECT_NMI_VM_OUTCOME_UNKNOWN`, `NotFound` becomes
+    /// `INJECT_NMI_VM_NOT_FOUND`, typed preconditions keep their code, and
+    /// deterministic adapter failures keep their stable code.
+    #[tokio::test]
+    async fn legacy_inject_nmi_adapter_errors_map_to_typed_non_internal_refusals() {
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        let vm_id = "vm-nmi-errors";
+        seed_legacy_running_vm(&server, &mock, vm_id).await;
+        let request = |operation_id: &str| proto::InjectNmiVmRequest {
+            meta: Some(lifecycle_meta(operation_id, "1")),
+            node_id: "node-1".to_string(),
+            vm_id: vm_id.to_string(),
+        };
+        let refusal_code = |status: &tonic::Status| -> String {
+            status
+                .metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .expect("typed refusal code metadata")
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let cases = [
+            (
+                "outcome-unknown",
+                ChvError::OutcomeUnknown {
+                    operation: "inject_nmi".to_string(),
+                    reason: "reply lost".to_string(),
+                },
+                Some(chv_errors::ErrorCode::INJECT_NMI_VM_OUTCOME_UNKNOWN),
+            ),
+            (
+                "timeout",
+                ChvError::Timeout {
+                    operation: "inject_nmi".to_string(),
+                    secs: 2,
+                },
+                Some(chv_errors::ErrorCode::INJECT_NMI_VM_OUTCOME_UNKNOWN),
+            ),
+            (
+                "not-found",
+                ChvError::NotFound {
+                    resource: "vm".to_string(),
+                    id: vm_id.to_string(),
+                },
+                Some("INJECT_NMI_VM_NOT_FOUND"),
+            ),
+            (
+                "precondition",
+                ChvError::Precondition {
+                    code: "INJECT_NMI_VM_NOT_RUNNING".to_string(),
+                    reason: "guest stopped".to_string(),
+                },
+                Some("INJECT_NMI_VM_NOT_RUNNING"),
+            ),
+            (
+                "invalid-argument",
+                ChvError::InvalidArgument {
+                    field: "vm_id".to_string(),
+                    reason: "bad vm".to_string(),
+                },
+                Some(chv_errors::ErrorCode::INVALID_ARGUMENT),
+            ),
+            (
+                "internal",
+                ChvError::Internal {
+                    reason: "deterministic adapter failure".to_string(),
+                },
+                Some(chv_errors::ErrorCode::INTERNAL),
+            ),
+        ];
+
+        for (index, (label, error, expected_code)) in cases.into_iter().enumerate() {
+            mock.fail_next_nmi_with(error);
+            let status = proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+                &server,
+                Request::new(request(&format!("op-nmi-error-{label}"))),
+            )
+            .await
+            .expect_err("adapter failure must never become silent success");
+            assert_eq!(
+                status.code(),
+                tonic::Code::FailedPrecondition,
+                "{label}: must be a typed non-retryable refusal, got {status:?}"
+            );
+            assert_eq!(
+                refusal_code(&status),
+                expected_code.expect("typed code"),
+                "{label}: refusal code must be preserved"
+            );
+            assert_eq!(
+                mock.nmi_calls.lock().unwrap().len(),
+                index + 1,
+                "{label}: exactly one adapter attempt"
+            );
+        }
+
+        // Adapter Unimplemented keeps its fast-fail status class so the
+        // control plane can terminalise it as UNSUPPORTED_BY_AGENT.
+        mock.fail_next_nmi_with(ChvError::Unimplemented {
+            reason: "nmi unsupported by pinned hypervisor".to_string(),
+        });
+        let status = proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+            &server,
+            Request::new(request("op-nmi-error-unimplemented")),
+        )
+        .await
+        .expect_err("unimplemented adapter must not become success");
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
+    }
+
+    /// #1249 review: legacy NMI state proof + adapter call is serialized with
+    /// legacy pause/stop transitions via the per-VM lifecycle lock. A pause
+    /// already in flight (parked inside the adapter before it mutates state)
+    /// blocks a queued NMI; once pause finishes and records `paused` observed
+    /// evidence, the NMI refuses with `INJECT_NMI_VM_NOT_RUNNING` and makes
+    /// zero adapter NMI calls.
+    #[tokio::test]
+    async fn legacy_inject_nmi_queued_behind_pause_refuses_without_adapter_call() {
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        let vm_id = "vm-nmi-pause-race";
+        seed_legacy_running_vm(&server, &mock, vm_id).await;
+        mock.park_next_pause();
+
+        let pause_server = server.clone();
+        let pause_vm_id = vm_id.to_string();
+        let pause_task = tokio::spawn(async move {
+            let req = proto::PauseVmRequest {
+                meta: Some(lifecycle_meta("op-pause-race", "1")),
+                node_id: "node-1".to_string(),
+                vm_id: pause_vm_id,
+            };
+            proto::lifecycle_service_server::LifecycleService::pause_vm(
+                &pause_server,
+                Request::new(req),
+            )
+            .await
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            mock.pause_started.notified(),
+        )
+        .await
+        .expect("pause should enter the adapter and park");
+
+        let nmi_server = server.clone();
+        let nmi_vm_id = vm_id.to_string();
+        let nmi_task = tokio::spawn(async move {
+            let req = proto::InjectNmiVmRequest {
+                meta: Some(lifecycle_meta("op-nmi-pause-race", "1")),
+                node_id: "node-1".to_string(),
+                vm_id: nmi_vm_id,
+            };
+            proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+                &nmi_server,
+                Request::new(req),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            mock.nmi_calls.lock().unwrap().is_empty(),
+            "a paused-race NMI must wait for the in-flight pause lock, not call the adapter"
+        );
+
+        mock.pause_release.notify_one();
+        pause_task
+            .await
+            .expect("pause task joins")
+            .expect("pause succeeds");
+        let refusal = nmi_task
+            .await
+            .expect("nmi task joins")
+            .expect_err("queued NMI must be refused after pause");
+        assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            refusal
+                .metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "INJECT_NMI_VM_NOT_RUNNING"
+        );
+        assert!(
+            mock.nmi_calls.lock().unwrap().is_empty(),
+            "refused NMI must make zero adapter/CH NMI calls"
+        );
+        let cache = server.cache.lock().await;
+        let evidence = cache.vm_power_state_evidence(vm_id).expect("evidence");
+        assert_eq!(evidence.observed_power_state, "paused");
+        assert_eq!(
+            evidence.desired_power_state, "running",
+            "observed update must preserve the control-plane-owned desired state"
+        );
+    }
+
+    /// #1249 review: the same serialization holds for a legacy stop in
+    /// flight; a queued NMI waits for stop's observed evidence update, then
+    /// refuses without touching the adapter.
+    #[tokio::test]
+    async fn legacy_inject_nmi_queued_behind_stop_refuses_without_adapter_call() {
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        let vm_id = "vm-nmi-stop-race";
+        seed_legacy_running_vm(&server, &mock, vm_id).await;
+        mock.park_next_stop();
+
+        let stop_server = server.clone();
+        let stop_vm_id = vm_id.to_string();
+        let stop_task = tokio::spawn(async move {
+            let req = proto::StopVmRequest {
+                meta: Some(lifecycle_meta("op-stop-race", "1")),
+                node_id: "node-1".to_string(),
+                vm_id: stop_vm_id,
+                force: false,
+            };
+            proto::lifecycle_service_server::LifecycleService::stop_vm(
+                &stop_server,
+                Request::new(req),
+            )
+            .await
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            mock.stop_started.notified(),
+        )
+        .await
+        .expect("stop should enter the adapter and park");
+
+        let nmi_server = server.clone();
+        let nmi_vm_id = vm_id.to_string();
+        let nmi_task = tokio::spawn(async move {
+            let req = proto::InjectNmiVmRequest {
+                meta: Some(lifecycle_meta("op-nmi-stop-race", "1")),
+                node_id: "node-1".to_string(),
+                vm_id: nmi_vm_id,
+            };
+            proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+                &nmi_server,
+                Request::new(req),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(mock.nmi_calls.lock().unwrap().is_empty());
+
+        mock.stop_release.notify_one();
+        stop_task
+            .await
+            .expect("stop task joins")
+            .expect("stop succeeds");
+        let refusal = nmi_task
+            .await
+            .expect("nmi task joins")
+            .expect_err("queued NMI must be refused after stop");
+        assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            refusal
+                .metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "INJECT_NMI_VM_NOT_RUNNING"
+        );
+        assert!(mock.nmi_calls.lock().unwrap().is_empty());
+        let cache = server.cache.lock().await;
+        let evidence = cache.vm_power_state_evidence(vm_id).expect("evidence");
+        assert_eq!(evidence.observed_power_state, "stopped");
+        assert_eq!(evidence.desired_power_state, "stopped");
+    }
+
+    /// #1249 review: even when a pause/stop does not go through the legacy
+    /// per-VM lock (for example a lease-loss or raw-adapter path), the NMI
+    /// handler's adapter call re-proves Running under the adapter's own
+    /// lifecycle lock. A pause/stop that wins that adapter lock changes the
+    /// live state before the under-lock probe, so the legacy NMI refuses with
+    /// zero adapter NMI calls and leaves cache evidence unchanged.
+    #[tokio::test]
+    async fn legacy_inject_nmi_waits_for_adapter_lock_and_refuses_when_pause_or_stop_wins() {
+        use chv_hypervisor_api::HypervisorAdapter;
+        for state in ["Paused", "Stopped"] {
+            let (server, mock, _dir) = test_server_with_mock_runtime();
+            let vm_id = format!("vm-nmi-adapter-race-{}", state.to_ascii_lowercase());
+            seed_legacy_running_vm(&server, &mock, &vm_id).await;
+
+            let direct_mock = mock.clone();
+            let direct_vm_id = vm_id.clone();
+            let lifecycle_task = if state == "Paused" {
+                mock.park_next_pause();
+                tokio::spawn(async move {
+                    direct_mock
+                        .pause_vm(&direct_vm_id, Some("op-direct-pause"))
+                        .await
+                })
+            } else {
+                mock.park_next_stop();
+                tokio::spawn(async move {
+                    direct_mock
+                        .stop_vm(&direct_vm_id, false, Some("op-direct-stop"))
+                        .await
+                })
+            };
+            if state == "Paused" {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    mock.pause_started.notified(),
+                )
+                .await
+                .expect("direct pause holds adapter lifecycle lock");
+            } else {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    mock.stop_started.notified(),
+                )
+                .await
+                .expect("direct stop holds adapter lifecycle lock");
+            }
+
+            let nmi_server = server.clone();
+            let nmi_vm_id = vm_id.clone();
+            let nmi_task = tokio::spawn(async move {
+                let req = proto::InjectNmiVmRequest {
+                    meta: Some(lifecycle_meta("op-nmi-adapter-race", "1")),
+                    node_id: "node-1".to_string(),
+                    vm_id: nmi_vm_id,
+                };
+                proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+                    &nmi_server,
+                    Request::new(req),
+                )
+                .await
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(
+                mock.nmi_calls.lock().unwrap().is_empty(),
+                "{state}: queued NMI must not send while adapter lifecycle lock is held"
+            );
+
+            if state == "Paused" {
+                mock.pause_release.notify_one();
+            } else {
+                mock.stop_release.notify_one();
+            }
+            lifecycle_task
+                .await
+                .expect("lifecycle task joins")
+                .expect("direct pause/stop completes");
+            let refusal = nmi_task
+                .await
+                .expect("nmi task joins")
+                .expect_err("NMI after pause/stop must be refused");
+            assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+            assert_eq!(
+                refusal
+                    .metadata()
+                    .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                "INJECT_NMI_VM_NOT_RUNNING",
+                "{state}: under-lock probe must refuse non-Running"
+            );
+            assert!(
+                mock.nmi_calls.lock().unwrap().is_empty(),
+                "{state}: refused NMI must make zero adapter NMI calls"
+            );
+        }
+    }
+
+    /// #1249 review: NMI-before-pause is also serialized: while the NMI holds
+    /// the per-VM lock inside the adapter, a concurrent pause cannot reach the
+    /// adapter. Once NMI completes, pause runs and records the paused evidence.
+    #[tokio::test]
+    async fn legacy_inject_nmi_before_pause_serializes_then_pause_transitions() {
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        let vm_id = "vm-nmi-before-pause";
+        seed_legacy_running_vm(&server, &mock, vm_id).await;
+        mock.park_next_nmi();
+
+        let nmi_server = server.clone();
+        let nmi_vm_id = vm_id.to_string();
+        let nmi_task = tokio::spawn(async move {
+            let req = proto::InjectNmiVmRequest {
+                meta: Some(lifecycle_meta("op-nmi-before-pause", "1")),
+                node_id: "node-1".to_string(),
+                vm_id: nmi_vm_id,
+            };
+            proto::lifecycle_service_server::LifecycleService::inject_nmi_vm(
+                &nmi_server,
+                Request::new(req),
+            )
+            .await
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            mock.nmi_started.notified(),
+        )
+        .await
+        .expect("NMI should enter the adapter and park");
+
+        let pause_server = server.clone();
+        let pause_vm_id = vm_id.to_string();
+        let pause_task = tokio::spawn(async move {
+            let req = proto::PauseVmRequest {
+                meta: Some(lifecycle_meta("op-pause-after-nmi", "1")),
+                node_id: "node-1".to_string(),
+                vm_id: pause_vm_id,
+            };
+            proto::lifecycle_service_server::LifecycleService::pause_vm(
+                &pause_server,
+                Request::new(req),
+            )
+            .await
+        });
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                mock.pause_started.notified()
+            )
+            .await
+            .is_err(),
+            "pause must not reach the adapter while NMI holds the per-VM lock"
+        );
+
+        mock.nmi_release.notify_one();
+        let nmi_response = nmi_task
+            .await
+            .expect("nmi task joins")
+            .expect("NMI succeeds before pause")
+            .into_inner()
+            .result
+            .expect("ack result");
+        assert_eq!(nmi_response.status, "ok");
+        pause_task
+            .await
+            .expect("pause task joins")
+            .expect("pause succeeds after NMI");
+        assert_eq!(
+            mock.nmi_calls.lock().unwrap().as_slice(),
+            &[vm_id.to_string()]
+        );
+        assert_eq!(
+            mock.pause_calls.lock().unwrap().as_slice(),
+            &[vm_id.to_string()]
+        );
+        let cache = server.cache.lock().await;
+        assert_eq!(
+            cache
+                .vm_power_state_evidence(vm_id)
+                .unwrap()
+                .observed_power_state,
+            "paused"
+        );
     }
 
     /// Build a core-managed server whose `vm-1` is lease-fenced and attached

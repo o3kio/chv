@@ -41,6 +41,10 @@ describe('buildInstanceActions', () => {
 		expect(map.get('restart')?.enabled).toBe(true);
 		expect(map.get('shutdown')?.enabled).toBe(true);
 		expect(map.get('migrate')?.enabled).toBe(true);
+		expect(map.get('nmi')?.enabled).toBe(false);
+		expect(map.get('nmi')?.disabledReason).toBe('Requires admin role');
+		expect(map.get('nmi')?.dangerous).toBe(true);
+		expect(map.get('nmi')?.requiresConfirmation).toBe(true);
 		expect(map.get('poweroff')?.enabled).toBe(true);
 		expect(map.get('poweroff')?.dangerous).toBe(true);
 		expect(map.get('poweroff')?.requiresConfirmation).toBe(true);
@@ -140,13 +144,14 @@ describe('buildInstanceActions', () => {
 			'shutdown',
 			'poweroff',
 			'migrate',
+			'nmi',
 			'delete'
 		]);
 		const map = byId(actions);
 		for (const id of ['open', 'console', 'start', 'pause', 'restart', 'shutdown'] as const) {
 			expect(map.get(id)?.placement).toBe('toolbar');
 		}
-		for (const id of ['poweroff', 'migrate', 'delete'] as const) {
+		for (const id of ['poweroff', 'migrate', 'nmi', 'delete'] as const) {
 			expect(map.get(id)?.placement).toBe('menu');
 		}
 	});
@@ -169,6 +174,7 @@ describe('buildInstanceActions', () => {
 			'shutdown',
 			'poweroff',
 			'migrate',
+			'nmi',
 			'delete'
 		]);
 	});
@@ -223,7 +229,37 @@ describe('resolveInstanceActions role, capability, and pending matrix', () => {
 			expect(map.get('shutdown')?.enabled).toBe(true);
 			expect(map.get('delete')?.enabled).toBe(true);
 			expect(map.get('migrate')?.enabled).toBe(true);
+			expect(map.get('nmi')?.enabled).toBe(role === 'admin');
+			expect(map.get('nmi')?.disabledReason).toBe(role === 'admin' ? undefined : 'Requires admin role');
 		}
+	});
+
+	it('gates NMI to admins and running instances', () => {
+		const adminRunning = byId(resolveInstanceActions({ status: 'running', role: 'admin' }));
+		expect(adminRunning.get('nmi')?.enabled).toBe(true);
+		expect(adminRunning.get('nmi')?.placement).toBe('menu');
+		expect(adminRunning.get('nmi')?.disabledReason).toBeUndefined();
+
+		for (const role of ['operator', 'viewer'] as const) {
+			const map = byId(resolveInstanceActions({ status: 'running', role }));
+			expect(map.get('nmi')?.enabled).toBe(false);
+			expect(map.get('nmi')?.disabledReason).toBe('Requires admin role');
+		}
+		const unresolved = byId(
+			resolveInstanceActions({ status: 'running', role: null, roleResolved: false })
+		);
+		expect(unresolved.get('nmi')?.disabledReason).toBe('Checking permissions...');
+		const unknown = byId(resolveInstanceActions({ status: 'running', role: 'mystery' }));
+		expect(unknown.get('nmi')?.disabledReason).toBe('Role not confirmed; sign in again');
+
+		for (const status of ['stopped', 'paused', 'error'] as const) {
+			const map = byId(resolveInstanceActions({ status, role: 'admin' }));
+			expect(map.get('nmi')?.enabled).toBe(false);
+			expect(map.get('nmi')?.disabledReason).toBe('Instance is not running');
+		}
+		const unobserved = byId(resolveInstanceActions({ status: 'unknown', role: 'admin' }));
+		expect(unobserved.get('nmi')?.enabled).toBe(false);
+		expect(unobserved.get('nmi')?.disabledReason).toBe('Power state not observed');
 	});
 
 	it('respects explicit false capabilities and lets them override state reasons', () => {

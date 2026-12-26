@@ -2069,6 +2069,21 @@ impl NodeCache {
             .observed_power_state = normalize_power_state_label(observed_state);
     }
 
+    /// #1249: record only the observed power-state evidence after a successful
+    /// legacy lifecycle transition. The cached desired state is preserved
+    /// (the control plane owns desired intent), and the update applies only
+    /// when the VM is present in this cache. This keeps the legacy NMI proof
+    /// from seeing stale `Running` evidence after pause/stop.
+    pub fn update_vm_observed_power_state(&mut self, vm_id: &str, observed_state: &str) {
+        if !self.vm_fragments.contains_key(vm_id) {
+            return;
+        }
+        self.vm_power_states
+            .entry(vm_id.to_string())
+            .or_default()
+            .observed_power_state = normalize_power_state_label(observed_state);
+    }
+
     pub fn vm_volume_handles(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
         for (vm_id, frag) in &self.vm_fragments {

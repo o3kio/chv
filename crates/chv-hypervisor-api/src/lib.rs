@@ -611,6 +611,51 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
     async fn pause_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError>;
     async fn resume_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError>;
     async fn power_button(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError>;
+    /// Inject a non-maskable interrupt into a running guest.
+    ///
+    /// Diagnostic side effect only: implementations must not mutate persisted
+    /// desired/observed VM power state. The default fails closed so unrelated
+    /// adapters cannot silently report success.
+    ///
+    /// This low-level entry point does not probe the live VM state or acquire
+    /// an adapter-owned lifecycle lock beyond what the implementation itself
+    /// does. Lifecycle admission paths (Core runtime and legacy NMI handler)
+    /// MUST call [`Self::inject_nmi_if_running`] so the live Running proof and
+    /// the `vm.nmi` send are atomic against pause/stop.
+    async fn inject_nmi(&self, _vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+        Err(ChvError::Unimplemented {
+            reason: "NMI injection is unsupported by this hypervisor adapter".to_string(),
+        })
+    }
+
+    /// Atomically prove the live VMM is `Running` and inject an NMI under the
+    /// adapter's per-VM lifecycle lock.
+    ///
+    /// Implementations that own a per-VM lifecycle lock MUST acquire it before
+    /// probing `vm.info`, MUST hold it across the Running check and the
+    /// `vm.nmi` send, and MUST issue zero `vm.nmi` requests when the VM is not
+    /// Running, missing, or uninspectable. A pause/stop that wins the lock
+    /// before this operation must therefore prevent the NMI entirely.
+    ///
+    /// Refusals use the stable NMI precondition/not-found shapes:
+    /// `NotFound` for an absent VM, `Precondition("INJECT_NMI_VM_STATE_UNOBSERVED")`
+    /// when the live state cannot be read, and
+    /// `Precondition("INJECT_NMI_VM_NOT_RUNNING")` for any non-Running state.
+    /// Post-send transport ambiguity keeps `OutcomeUnknown`/`Timeout`.
+    ///
+    /// The default fails closed as `Unimplemented` so adapters that cannot
+    /// provide the atomic probe+send contract never silently weaken it.
+    async fn inject_nmi_if_running(
+        &self,
+        _vm_id: &str,
+        _operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        Err(ChvError::Unimplemented {
+            reason:
+                "atomic running-guarded NMI injection is unsupported by this hypervisor adapter"
+                    .to_string(),
+        })
+    }
 
     // --- Resource Management ---
     async fn resize_vm(

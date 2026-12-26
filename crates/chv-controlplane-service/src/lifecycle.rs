@@ -12,18 +12,19 @@ use async_trait::async_trait;
 use cellhv_core_types::NetworkAttachmentRef;
 use chv_config::AgentTransportConfig;
 use chv_controlplane_store::{
-    destroy_lease_gate, snapshot_name_from_correlation, AttachPlacementGuard,
-    AutoOperationCreateInput, AutoOperationKey, DesiredStateRepository, DestroyLeaseClearance,
-    DestroyLeaseRow, EventAppendInput, EventRepository, NetworkAttachmentRevert,
-    NetworkStatusPatchInput, NodeDrainIntentInput, NodeLifecycleRow, NodeRemovalInput,
-    NodeRepository, NodeSchedulingPatchInput, NodeStatePatchInput, NodeWorkloadRow,
-    OperationCreateInput, OperationRepository, OperationStatusUpdateInput, ReclaimCloneTarget,
-    ReclaimCloneTargetOutcome, RestoreSnapshotReplayRecord, RestoreVolumeReplayRecord,
-    SnapshotDeleteReplayRecord, SnapshotIntentClear, TerminalStatusGuard, VmDesiredStateInput,
-    VmPowerStatePatchInput, VmResourcesPatchInput, VmTeardownOperation, VolumeAttachmentPatchInput,
-    VolumeLeaseRepository, VolumePlacementGuard, VolumeResizePatchInput,
-    AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_LEGACY, DESIRED_GENERATION_AUTO,
-    ONLINE_NIC_ATTACH_CAPABILITY, VOLUME_COPY_AUTHORITY_PREFIX,
+    destroy_lease_gate, inject_nmi_key_with_authority, snapshot_name_from_correlation,
+    AttachPlacementGuard, AutoOperationCreateInput, AutoOperationKey, DesiredStateRepository,
+    DestroyLeaseClearance, DestroyLeaseRow, EventAppendInput, EventRepository,
+    NetworkAttachmentRevert, NetworkStatusPatchInput, NodeDrainIntentInput, NodeLifecycleRow,
+    NodeRemovalInput, NodeRepository, NodeSchedulingPatchInput, NodeStatePatchInput,
+    NodeWorkloadRow, OperationCreateInput, OperationRepository, OperationStatusUpdateInput,
+    ReclaimCloneTarget, ReclaimCloneTargetOutcome, RestoreSnapshotReplayRecord,
+    RestoreVolumeReplayRecord, SnapshotDeleteReplayRecord, SnapshotIntentClear,
+    TerminalStatusGuard, VmDesiredStateInput, VmPowerStatePatchInput, VmResourcesPatchInput,
+    VmTeardownOperation, VolumeAttachmentPatchInput, VolumeLeaseRepository, VolumePlacementGuard,
+    VolumeResizePatchInput, AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_LEGACY,
+    DESIRED_GENERATION_AUTO, INJECT_NMI_AUTHORITY_PREFIX, ONLINE_NIC_ATTACH_CAPABILITY,
+    VOLUME_COPY_AUTHORITY_PREFIX,
 };
 use chv_controlplane_types::domain::{
     EventSeverity, EventType, Generation, NodeId, NodeState, OperationId, OperationStatus,
@@ -356,6 +357,15 @@ pub trait LifecycleService: Send + Sync {
         audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
+    /// Journal-only diagnostic NMI injection. Requires strict durable
+    /// desired+observed `Running` for a fresh operation; no desired-state
+    /// write or generation advance. `audit` follows [`Self::start_vm`].
+    async fn inject_nmi_vm(
+        &self,
+        request: proto::InjectNmiVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
+
     async fn add_disk(
         &self,
         request: proto::AddDiskRequest,
@@ -642,6 +652,15 @@ enum RestoreVolumeAuthority {
 /// Missing/NULL/`core-native`/unknown values fail closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VolumeCopyAuthority {
+    Legacy,
+    CoreManaged,
+}
+
+/// #1249: authority class resolved at `InjectNmiVm` admission. Core-managed
+/// operations are durably marked on their idempotency key; legacy operations
+/// keep their historical raw key and never enter Core-journal observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InjectNmiAuthority {
     Legacy,
     CoreManaged,
 }
@@ -1092,6 +1111,101 @@ pub(crate) fn check_resize_online_vm_state(
     Ok(())
 }
 
+/// #1249: why durable VM state evidence refused a fresh NMI injection.
+/// NMI is a guest-crashing diagnostic: only a live VM with explicit desired
+/// and observed `Running` may receive one. Missing, unknown, stopped, paused,
+/// transitioning, or deleted VMs all fail closed before journaling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InjectNmiVmRefusal {
+    NotFound,
+    Unobserved,
+    NotRunning {
+        desired_power_state: Option<String>,
+        observed_power_state: Option<String>,
+    },
+}
+
+impl InjectNmiVmRefusal {
+    pub(crate) fn status(&self) -> u16 {
+        match self {
+            Self::NotFound => 404,
+            Self::Unobserved | Self::NotRunning { .. } => 409,
+        }
+    }
+
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::NotFound => "INJECT_NMI_VM_NOT_FOUND",
+            Self::Unobserved => "INJECT_NMI_VM_STATE_UNOBSERVED",
+            Self::NotRunning { .. } => "INJECT_NMI_VM_NOT_RUNNING",
+        }
+    }
+
+    pub(crate) fn message(&self, vm_id: &str) -> String {
+        match self {
+            Self::NotFound => format!(
+                "vm {vm_id} was not found or has been deleted; NMI injection requires a live \
+                 VM proven Running"
+            ),
+            Self::Unobserved => format!(
+                "vm {vm_id} is unobserved; NMI injection requires explicit desired and observed \
+                 power state Running"
+            ),
+            Self::NotRunning {
+                desired_power_state,
+                observed_power_state,
+            } => format!(
+                "vm {vm_id} must be Running in both desired and observed state for NMI injection \
+                 (desired_power_state={desired_power_state:?}, \
+                 observed_power_state={observed_power_state:?})"
+            ),
+        }
+    }
+
+    pub(crate) fn into_error(self, vm_id: &str) -> ControlPlaneServiceError {
+        ControlPlaneServiceError::ClusterApi {
+            status: self.status(),
+            code: self.code().to_string(),
+            message: self.message(vm_id),
+        }
+    }
+}
+
+pub(crate) fn check_inject_nmi_vm_state(
+    vm_present: bool,
+    desired_power_state: Option<&str>,
+    observed_power_state: Option<&str>,
+) -> Result<(), InjectNmiVmRefusal> {
+    if !vm_present {
+        return Err(InjectNmiVmRefusal::NotFound);
+    }
+    let normalize = |value: Option<&str>| {
+        value
+            .map(|state| state.trim().to_ascii_lowercase())
+            .filter(|state| !state.is_empty())
+    };
+    let desired = normalize(desired_power_state);
+    let observed = normalize(observed_power_state);
+    // #1249 review: missing/unknown evidence is `STATE_UNOBSERVED` even when
+    // the other half is a known non-Running state (e.g. desired Stopped with
+    // observed Unknown). Only fully-observed non-Running states are
+    // `NOT_RUNNING`, matching the Core, runtime, and legacy agent predicates.
+    if desired.is_none()
+        || observed.is_none()
+        || desired.as_deref() == Some("unknown")
+        || observed.as_deref() == Some("unknown")
+    {
+        return Err(InjectNmiVmRefusal::Unobserved);
+    }
+    if desired.as_deref() != Some("running") || observed.as_deref() != Some("running") {
+        return Err(InjectNmiVmRefusal::NotRunning {
+            desired_power_state: desired_power_state.map(str::to_string),
+            observed_power_state: observed_power_state.map(str::to_string),
+        });
+    }
+    Ok(())
+}
+
 /// ADR-053 O2a: strict control-plane online-resize request field validation.
 /// Returns the trimmed `(attached_vm_id, attachment_id)` only when online
 /// intent and both safe identifiers are present. Offline requests must carry
@@ -1188,6 +1302,50 @@ pub(crate) async fn load_resize_attached_vm_state(
     .fetch_one(pool)
     .await?;
     Ok((row.0 != 0, row.1, row.2))
+}
+
+/// #1249: load durable VM presence plus desired/observed power-state evidence
+/// and the observation timestamp for NMI admission. Unlike resize attachment
+/// checks, NMI additionally requires a fresh `vm_observed_state.observed_at`.
+pub(crate) async fn load_inject_nmi_vm_state(
+    pool: &chv_controlplane_store::StorePool,
+    vm_id: &str,
+) -> Result<(bool, Option<String>, Option<String>, Option<String>), sqlx::Error> {
+    let row: (i64, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        r#"
+        SELECT CASE WHEN lv.vm_id IS NULL THEN 0 ELSE 1 END,
+               vds.desired_power_state,
+               vos.observed_power_state,
+               vos.observed_at
+        FROM (SELECT ?1 AS vm_id) probe
+        LEFT JOIN live_vms lv ON lv.vm_id = probe.vm_id
+        LEFT JOIN vm_desired_state vds ON vds.vm_id = probe.vm_id
+        LEFT JOIN vm_observed_state vos ON vos.vm_id = probe.vm_id
+        "#,
+    )
+    .bind(vm_id)
+    .fetch_one(pool)
+    .await?;
+    Ok((row.0 != 0, row.1, row.2, row.3))
+}
+
+/// #1249: an NMI admission observation must be no older than the inventory
+/// staleness bound. Missing/unparseable timestamps fail closed.
+fn inject_nmi_observation_is_fresh(observed_at: Option<&str>, now: time::OffsetDateTime) -> bool {
+    observed_at
+        .and_then(|value| chv_common::datetime::parse_rfc3339(value).ok())
+        .map(|at| {
+            // #1249 review: a future timestamp is not a fresh observation. It
+            // usually means the reporting agent clock is ahead; reject it
+            // before comparing ages so even a sub-second future timestamp
+            // cannot truncate to zero and satisfy an upper-bound-only check.
+            now >= at
+                && now - at
+                    <= time::Duration::seconds(
+                        chv_controlplane_types::cluster::INVENTORY_STALE_AFTER_SECONDS,
+                    )
+        })
+        .unwrap_or(false)
 }
 
 /// Row 16: durable Core resize provenance resolved by `prepare_core_resize`.
@@ -8005,6 +8163,10 @@ impl LifecycleServiceImplementation {
         format!("{VOLUME_COPY_AUTHORITY_PREFIX}{AUTHORITY_MODE_CORE_MANAGED};")
     }
 
+    fn core_inject_nmi_key_prefix() -> String {
+        format!("{INJECT_NMI_AUTHORITY_PREFIX}{AUTHORITY_MODE_CORE_MANAGED};")
+    }
+
     /// SQL equivalent of [`snapshot_name_from_correlation`]: trim, then strip
     /// exactly the lowercase `snapshot_name=` prefix (14 ASCII bytes), then
     /// trim again. Deliberately not `LIKE`: SQLite `LIKE` is case-insensitive
@@ -12153,6 +12315,136 @@ impl LifecycleService for LifecycleServiceImplementation {
         Ok(Self::ok_ack(&operation_id, "power button vm accepted"))
     }
 
+    async fn inject_nmi_vm(
+        &self,
+        request: proto::InjectNmiVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+        let meta = self.meta_from_request(request.meta)?;
+        let node_id = Self::parse_node_id(request.node_id)?;
+        let vm_id = Self::parse_vm_id(request.vm_id)?;
+
+        // NMI is never a removed-node cleanup control: admission requires a
+        // live node (and the store re-checks the same guard atomically).
+        self.require_node_admits_operation("InjectNmiVm", &node_id)
+            .await?;
+
+        // #1249 review blocker: resolve authority explicitly at admission.
+        // Missing/NULL/unknown authority fails closed so a legacy row can
+        // never be misclassified as Core-managed (or vice versa). The durable
+        // marker on Core-managed rows lets the orchestrator distinguish the
+        // Core-journal observation contract from legacy non-retry semantics.
+        let authority_mode = self.node_repo.get_authority_mode(&node_id).await?;
+        let authority = match authority_mode.as_deref() {
+            Some(AUTHORITY_MODE_LEGACY) => InjectNmiAuthority::Legacy,
+            Some(AUTHORITY_MODE_CORE_MANAGED) => InjectNmiAuthority::CoreManaged,
+            other => {
+                return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                    "InjectNmiVm on node {node_id} requires an explicit 'legacy' or \
+                     'core-managed' authority, found {}",
+                    other.unwrap_or("<missing>")
+                )));
+            }
+        };
+        let core_managed = matches!(authority, InjectNmiAuthority::CoreManaged);
+
+        // Recognize an exact caller-operation-id replay BEFORE the power gate
+        // and independently of the node's current authority: an NMI may have
+        // crashed or stopped the guest, or the node may have flipped between
+        // legacy and core-managed since acceptance, so probe both durable key
+        // shapes and replay through the original one unchanged. The lookup
+        // still filters on operation type/resource kind/resource id in the
+        // store. A fresh operation runs the strict power gate and journals
+        // nothing when it refuses.
+        let caller_operation_id = meta.operation_id.trim().to_string();
+        let replay_key = if caller_operation_id.is_empty() {
+            None
+        } else {
+            let raw_key = format!("request:{caller_operation_id}");
+            let decorated_key =
+                inject_nmi_key_with_authority(raw_key.clone(), AUTHORITY_MODE_CORE_MANAGED);
+            let mut matched = None;
+            for key in [decorated_key, raw_key] {
+                if self
+                    .operation_repo
+                    .recorded_control_plane_operation_by_key(
+                        &key,
+                        "InjectNmiVm",
+                        "vm",
+                        vm_id.as_str(),
+                    )
+                    .await?
+                    .is_some()
+                {
+                    matched = Some(key);
+                    break;
+                }
+            }
+            matched
+        };
+        if replay_key.is_none() {
+            let (present, desired_power_state, observed_power_state, observed_at) =
+                load_inject_nmi_vm_state(self.desired_state_repo.pool(), vm_id.as_str())
+                    .await
+                    .map_err(|e| {
+                        ControlPlaneServiceError::Internal(format!(
+                            "failed to read power state for NMI vm {vm_id}: {e}"
+                        ))
+                    })?;
+            check_inject_nmi_vm_state(
+                present,
+                desired_power_state.as_deref(),
+                observed_power_state.as_deref(),
+            )
+            .map_err(|refusal| refusal.into_error(vm_id.as_str()))?;
+            if !inject_nmi_observation_is_fresh(
+                observed_at.as_deref(),
+                time::OffsetDateTime::now_utc(),
+            ) {
+                return Err(InjectNmiVmRefusal::Unobserved.into_error(vm_id.as_str()));
+            }
+        }
+
+        let key_prefix = core_managed.then(Self::core_inject_nmi_key_prefix);
+
+        // NMI does not advance desired generation, so two distinct NMIs at the
+        // same generation would collide on the per-generation auto key when
+        // the caller supplies no operation id. Mint a fresh discriminator for
+        // each such request; a caller-supplied id keeps the exact
+        // `request:<id>` fixed key so retries replay the same operation.
+        let idempotency_discriminator = if caller_operation_id.is_empty() {
+            Some(format!("nmi-{}", chv_common::gen_resource_id()))
+        } else {
+            None
+        };
+
+        let (operation_id, _desired_generation, _operation_created) = self
+            .create_operation_and_emit_with_correlation_and_dispatch(
+                "InjectNmiVm",
+                node_id.clone(),
+                ResourceKind::Vm,
+                Some(vm_id),
+                &meta,
+                idempotency_discriminator,
+                None,
+                // #1249 review: NMI dispatch is pinned to the node admitted at
+                // acceptance (`dispatch_node_id`), not live VM placement, so a
+                // later migration/deletion cannot redirect the reaper's
+                // observation or the claim path to another host.
+                Some(node_id.as_str()),
+                None,
+                None,
+                replay_key,
+                None,
+                key_prefix.as_deref(),
+            )
+            .await?;
+
+        self.accept_operation_adopted(&operation_id, audit).await?;
+
+        Ok(Self::ok_ack(&operation_id, "inject nmi vm accepted"))
+    }
+
     async fn add_disk(
         &self,
         request: proto::AddDiskRequest,
@@ -13701,5 +13993,85 @@ impl LifecycleService for LifecycleServiceImplementation {
                 )))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod inject_nmi_state_tests {
+    use super::{check_inject_nmi_vm_state, inject_nmi_observation_is_fresh, InjectNmiVmRefusal};
+
+    #[test]
+    fn unknown_desired_or_observed_power_state_is_unobserved() {
+        for (desired, observed) in [
+            (Some("unknown"), Some("running")),
+            (Some("Unknown"), Some("Running")),
+            (Some("unknown"), Some("stopped")),
+            (Some("stopped"), Some("unknown")),
+            (Some(""), Some("running")),
+            (Some("running"), Some("")),
+            (None, Some("running")),
+            (Some("running"), None),
+        ] {
+            assert_eq!(
+                check_inject_nmi_vm_state(true, desired, observed),
+                Err(InjectNmiVmRefusal::Unobserved),
+                "desired={desired:?} observed={observed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fully_observed_power_states_keep_not_found_and_not_running_classifications() {
+        assert_eq!(
+            check_inject_nmi_vm_state(false, Some("running"), Some("running")),
+            Err(InjectNmiVmRefusal::NotFound)
+        );
+        assert_eq!(
+            check_inject_nmi_vm_state(true, Some("stopped"), Some("running")),
+            Err(InjectNmiVmRefusal::NotRunning {
+                desired_power_state: Some("stopped".into()),
+                observed_power_state: Some("running".into()),
+            })
+        );
+        assert_eq!(
+            check_inject_nmi_vm_state(true, Some("Running"), Some("Running")),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn nmi_observation_freshness_gate_fails_closed() {
+        let now = chv_common::datetime::parse_rfc3339("2026-12-26T00:00:00Z").unwrap();
+        assert!(inject_nmi_observation_is_fresh(
+            Some("2026-12-26T00:00:00Z"),
+            now
+        ));
+        assert!(inject_nmi_observation_is_fresh(
+            Some("2026-12-25T23:59:15Z"),
+            now
+        ));
+        assert!(!inject_nmi_observation_is_fresh(
+            Some("2026-12-25T23:59:14Z"),
+            now
+        ));
+        assert!(!inject_nmi_observation_is_fresh(None, now));
+        assert!(!inject_nmi_observation_is_fresh(
+            Some("not-a-timestamp"),
+            now
+        ));
+        // A future observation is not fresh; otherwise an agent clock running
+        // ahead could keep the NMI gate open indefinitely.
+        assert!(!inject_nmi_observation_is_fresh(
+            Some("2026-12-26T00:00:00.500Z"),
+            now
+        ));
+        assert!(!inject_nmi_observation_is_fresh(
+            Some("2026-12-26T00:00:01Z"),
+            now
+        ));
+        assert!(!inject_nmi_observation_is_fresh(
+            Some("2026-12-26T01:00:00Z"),
+            now
+        ));
     }
 }

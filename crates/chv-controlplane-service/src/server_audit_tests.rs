@@ -168,6 +168,7 @@ mock_lifecycle_impl! {
     create_vm(proto::CreateVmRequest),
     resize_vm(proto::ResizeVmRequest),
     power_button_vm(proto::PowerButtonVmRequest),
+    inject_nmi_vm(proto::InjectNmiVmRequest),
     add_disk(proto::AddDiskRequest),
     remove_device(proto::RemoveDeviceRequest),
     add_net(proto::AddNetRequest),
@@ -4359,10 +4360,10 @@ async fn server_audit_volume_snapshot_oversized_payload_rolls_back_the_intent() 
 // ---------------------------------------------------------------------------
 // #1056 — remaining adopted lifecycle RPCs coupled to the audit outbox.
 //
-// `CreateVm`, `ResizeVm`, `PowerButtonVm`, `AddDisk`, `RemoveDevice`,
-// `AddNet`, `ResizeDisk`, `CoredumpVm`, the network lifecycle family,
-// `UpdateOverlay`, `SendGratuitousArp` and `MigrateVm` all mint an audit
-// ticket in the adapter and commit it inside the service's own mutation
+// `CreateVm`, `ResizeVm`, `PowerButtonVm`, `InjectNmiVm`, `AddDisk`,
+// `RemoveDevice`, `AddNet`, `ResizeDisk`, `CoredumpVm`, the network lifecycle
+// family, `UpdateOverlay`, `SendGratuitousArp` and `MigrateVm` all mint an
+// audit ticket in the adapter and commit it inside the service's own mutation
 // transaction. These tests pin that coupling through the real service and
 // adapter against `TestDb`.
 // ---------------------------------------------------------------------------
@@ -4372,6 +4373,7 @@ enum AdoptedLifecycleRpc {
     CreateVm,
     ResizeVm,
     PowerButtonVm,
+    InjectNmiVm,
     AddDisk,
     RemoveDevice,
     AddNet,
@@ -4386,10 +4388,11 @@ enum AdoptedLifecycleRpc {
 }
 
 impl AdoptedLifecycleRpc {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::CreateVm,
         Self::ResizeVm,
         Self::PowerButtonVm,
+        Self::InjectNmiVm,
         Self::AddDisk,
         Self::RemoveDevice,
         Self::AddNet,
@@ -4408,6 +4411,7 @@ impl AdoptedLifecycleRpc {
             Self::CreateVm => "CreateVm",
             Self::ResizeVm => "ResizeVm",
             Self::PowerButtonVm => "PowerButtonVm",
+            Self::InjectNmiVm => "InjectNmiVm",
             Self::AddDisk => "AddDisk",
             Self::RemoveDevice => "RemoveDevice",
             Self::AddNet => "AddNet",
@@ -4469,6 +4473,34 @@ async fn seed_adopted_lifecycle_rpc_fixture(db: &TestDb, rpc: AdoptedLifecycleRp
             .execute(&db.pool)
             .await
             .expect("seed vm desired state");
+        }
+        AdoptedLifecycleRpc::InjectNmiVm => {
+            seed_vm(&db.pool, "vm-a", "node-a").await;
+            sqlx::query(
+                "INSERT INTO node_inventory \
+                 (node_id, architecture, cpu_count, memory_bytes, authority_mode) \
+                 VALUES ('node-a', 'x86_64', 1, 1024, 'legacy')",
+            )
+            .execute(&db.pool)
+            .await
+            .expect("seed legacy inventory for NMI admission");
+            sqlx::query(
+                "INSERT INTO vm_desired_state \
+                 (vm_id, desired_generation, desired_power_state, cpu_count, memory_bytes) \
+                 VALUES ('vm-a', 1, 'Running', 1, 1024)",
+            )
+            .execute(&db.pool)
+            .await
+            .expect("seed vm desired state");
+            sqlx::query(
+                "INSERT INTO vm_observed_state \
+                 (vm_id, observed_generation, runtime_status, health_status, node_id, \
+                  observed_power_state) \
+                 VALUES ('vm-a', 1, 'Running', 'healthy', 'node-a', 'Running')",
+            )
+            .execute(&db.pool)
+            .await
+            .expect("seed vm observed state");
         }
         AdoptedLifecycleRpc::StartNetwork
         | AdoptedLifecycleRpc::StopNetwork
@@ -4558,6 +4590,19 @@ async fn call_adopted_lifecycle_rpc(
             server
                 .power_button_vm(node_transition_request(
                     proto::PowerButtonVmRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        vm_id: "vm-a".into(),
+                    },
+                    "node-a",
+                    operation_id,
+                ))
+                .await
+        }
+        AdoptedLifecycleRpc::InjectNmiVm => {
+            server
+                .inject_nmi_vm(node_transition_request(
+                    proto::InjectNmiVmRequest {
                         meta,
                         node_id: "node-a".into(),
                         vm_id: "vm-a".into(),
@@ -4785,6 +4830,18 @@ async fn call_adopted_lifecycle_rpc_service(
                 )
                 .await
         }
+        AdoptedLifecycleRpc::InjectNmiVm => {
+            service
+                .inject_nmi_vm(
+                    proto::InjectNmiVmRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        vm_id: "vm-a".into(),
+                    },
+                    audit,
+                )
+                .await
+        }
         AdoptedLifecycleRpc::AddDisk => {
             service
                 .add_disk(
@@ -4985,6 +5042,31 @@ async fn assert_adopted_lifecycle_rpc_state(
             .await
             .expect("power button desired state");
             assert_eq!(power.as_deref(), Some("Stopped"));
+        }
+        AdoptedLifecycleRpc::InjectNmiVm => {
+            let (desired_generation, desired_power): (i64, Option<String>) = sqlx::query_as(
+                "SELECT desired_generation, desired_power_state \
+                 FROM vm_desired_state WHERE vm_id = 'vm-a'",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .expect("nmi vm desired state");
+            assert_eq!(
+                desired_generation, 1,
+                "NMI must not advance desired generation"
+            );
+            assert_eq!(
+                desired_power.as_deref(),
+                Some("Running"),
+                "NMI must not mutate desired power state"
+            );
+            let observed: String = sqlx::query_scalar(
+                "SELECT runtime_status FROM vm_observed_state WHERE vm_id = 'vm-a'",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .expect("nmi vm observed state");
+            assert_eq!(observed, "Running", "NMI must not rewrite observed state");
         }
         AdoptedLifecycleRpc::StartNetwork
         | AdoptedLifecycleRpc::StopNetwork

@@ -387,6 +387,27 @@ fn results_and_runtime_errors_are_publicly_bounded() {
     );
 }
 
+#[test]
+fn inject_nmi_runtime_failure_codes_are_publicly_bounded() {
+    for (failure, code) in [
+        (
+            RuntimeFailure::InjectNmiVmNotRunning,
+            "INJECT_NMI_VM_NOT_RUNNING",
+        ),
+        (
+            RuntimeFailure::InjectNmiVmStateUnobserved,
+            "INJECT_NMI_VM_STATE_UNOBSERVED",
+        ),
+        (
+            RuntimeFailure::InjectNmiVmNotFound,
+            "INJECT_NMI_VM_NOT_FOUND",
+        ),
+    ] {
+        assert_eq!(failure.code(), code);
+        assert_eq!(failure.into_json(), serde_json::json!({"code": code}));
+    }
+}
+
 struct Blocking {
     entered: tokio::sync::Notify,
     release: tokio::sync::Semaphore,
@@ -2105,6 +2126,24 @@ fn submit_snapshot_vm(vm: &str, destination: &str, op: &str) -> SubmitMutation {
     }
 }
 
+fn submit_inject_nmi(vm: &str, op: &str, expected_version: u64) -> SubmitMutation {
+    SubmitMutation {
+        operation_id: OperationId::new(op).unwrap(),
+        idempotency_scope: "test".into(),
+        idempotency_key: IdempotencyKey::new(op).unwrap(),
+        expected_vm_version: Some(ResourceVersion::new(expected_version).unwrap()),
+        metadata: OperationRequestMetadata {
+            requested_by: "test-requester".to_owned(),
+            external_operation_id: "external-test".to_owned(),
+            request_unix_ms: 1_700_000_000_000,
+            legacy_generation: None,
+        },
+        command: MutationCommand::InjectNmiVm {
+            vm_id: VmId::new(vm).unwrap(),
+        },
+    }
+}
+
 /// Complete a VM create so later SnapshotVm commands have an existing VM at
 /// resource version 1 without leaving another non-terminal operation around.
 async fn create_vm_for_snapshot(f: &Fixture, vm: &str) {
@@ -2596,6 +2635,101 @@ async fn snapshot_vm_serializes_same_vm_operations() {
         runtime.max.load(Ordering::SeqCst),
         1,
         "two snapshots of the same VM must serialize on the VM subject lock"
+    );
+    stop(f).await;
+}
+
+/// Issue #1249 review L1: `InjectNmiVm` holds the same per-VM single-writer
+/// executor lock as the other VM operations, so the runtime's durable Running
+/// proof + adapter injection cannot overlap a same-VM lifecycle mutation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inject_nmi_vm_serializes_same_vm_operations() {
+    struct NmiConcurrency {
+        active: AtomicUsize,
+        max: AtomicUsize,
+    }
+    #[async_trait]
+    impl CoreVmRuntime for NmiConcurrency {
+        async fn execute(
+            &self,
+            _op: OperationJournalEntry,
+        ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max.fetch_max(active, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    let f = fixture();
+    let vm_id = VmId::new("vm-nmi-serialize").unwrap();
+    // Create the VM, record observed Running, then complete StartVm so both
+    // desired and observed power state are Running before NMI admission.
+    f.authority
+        .submit(submit("vm-nmi-serialize", "create-vm-nmi-serialize"))
+        .await
+        .unwrap();
+    let setup_runtime = Arc::new(Counting {
+        calls: AtomicUsize::new(0),
+        result: None,
+    });
+    let setup_executor =
+        JournalExecutor::start(f.execution.clone(), setup_runtime.clone(), 1, 2).unwrap();
+    setup_executor.scan_ready().await.unwrap();
+    setup_executor.shutdown().await.unwrap();
+    f.authority
+        .persist_observed_vm_state(vm_id.clone(), ObservedPowerState::Running)
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_start_version(
+            "vm-nmi-serialize",
+            "start-vm-nmi-serialize",
+            1,
+        ))
+        .await
+        .unwrap();
+    let setup_executor =
+        JournalExecutor::start(f.execution.clone(), setup_runtime.clone(), 1, 2).unwrap();
+    setup_executor.scan_ready().await.unwrap();
+    setup_executor.shutdown().await.unwrap();
+    let version = f
+        .authority
+        .vm(vm_id.clone())
+        .await
+        .unwrap()
+        .resource_version
+        .get();
+    let version_after_setup = f.authority.vm(vm_id.clone()).await.unwrap();
+
+    f.authority
+        .submit(submit_inject_nmi("vm-nmi-serialize", "op-nmi-one", version))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_inject_nmi("vm-nmi-serialize", "op-nmi-two", version))
+        .await
+        .unwrap();
+    let runtime = Arc::new(NmiConcurrency {
+        active: AtomicUsize::new(0),
+        max: AtomicUsize::new(0),
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 2, 2).unwrap();
+    let scan = executor.scan_ready().await.unwrap();
+    assert_eq!(scan.scheduled.len(), 2);
+    let report = executor.shutdown().await.unwrap();
+    assert_eq!(report.completed, 2);
+    assert!(report.failures.is_empty());
+    assert_eq!(
+        runtime.max.load(Ordering::SeqCst),
+        1,
+        "InjectNmiVm operations for the same VM must serialize on the VM subject lock"
+    );
+    assert_eq!(
+        f.authority.vm(vm_id).await.unwrap(),
+        version_after_setup,
+        "journal-only NMI execution must not mutate durable VM state"
     );
     stop(f).await;
 }

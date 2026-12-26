@@ -473,6 +473,12 @@ message PowerButtonVmRequest {
   string vm_id = 3;
 }
 
+message InjectNmiVmRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string vm_id = 3;
+}
+
 message AddDiskRequest {
   RequestMeta meta = 1;
   string node_id = 2;
@@ -962,6 +968,7 @@ service LifecycleService {
   rpc PauseVm(PauseVmRequest) returns (AckResponse);
   rpc ResumeVm(ResumeVmRequest) returns (AckResponse);
   rpc PowerButtonVm(PowerButtonVmRequest) returns (AckResponse);
+  rpc InjectNmiVm(InjectNmiVmRequest) returns (AckResponse);
   rpc AttachVolume(AttachVolumeRequest) returns (AckResponse);
   rpc DetachVolume(DetachVolumeRequest) returns (AckResponse);
   rpc ResizeVolume(ResizeVolumeRequest) returns (AckResponse);
@@ -1619,6 +1626,10 @@ enum CoreOperationKind {
   // Journal-only VM-subject control that writes a dispatch-scoped durable
   // cancellation marker and performs no hypervisor effect itself.
   CORE_OPERATION_KIND_CANCEL_MIGRATION = 13;
+  // Journal-only VM-subject diagnostic NMI injection
+  // (`MutationCommand::InjectNmiVm`). Not a desired-state mutation: no
+  // desired power-state intent, VM write, or resource version bump.
+  CORE_OPERATION_KIND_INJECT_NMI_VM = 14;
 }
 
 // Journal-derived state of one Core operation.

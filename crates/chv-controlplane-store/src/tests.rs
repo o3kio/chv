@@ -2052,7 +2052,7 @@ async fn test_upsert_vm_equal_generation_still_refreshes_status() {
 }
 
 #[tokio::test]
-async fn test_upsert_vm_observed_power_state_roundtrips_and_clears_explicit_observation() {
+async fn test_upsert_vm_observed_power_state_roundtrips_and_clears_absent_observation() {
     let test_db = TestDb::new().await;
     let pool = test_db.pool.clone();
     let repo = ObservedStateRepository::new(pool.clone());
@@ -2116,8 +2116,37 @@ async fn test_upsert_vm_observed_power_state_roundtrips_and_clears_explicit_obse
             .await
             .unwrap();
     assert_eq!(
-        stored, None,
-        "a newer report without an observation clears the explicit field rather than guessing"
+        stored.as_deref(),
+        None,
+        "a newer report without an observation clears stale observed power (fail closed)"
+    );
+
+    repo.upsert_vm(&input(4, "Stopped", Some("Stopped")))
+        .await
+        .unwrap();
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT observed_power_state FROM vm_observed_state WHERE vm_id = $1")
+            .bind(vm_id.as_str())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        stored.as_deref(),
+        Some("Stopped"),
+        "an explicit stopped observation still updates the value"
+    );
+
+    repo.upsert_vm(&input(5, "Running", None)).await.unwrap();
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT observed_power_state FROM vm_observed_state WHERE vm_id = $1")
+            .bind(vm_id.as_str())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        stored.as_deref(),
+        None,
+        "a later absent observation clears the explicit stopped value"
     );
 }
 
@@ -13318,6 +13347,1009 @@ async fn tombstone_node_uses_detach_dispatch_node_and_reverts_topology() {
         Some("vm-rm-detach"),
         "a failed detach must restore the runtime's live attachment"
     );
+}
+
+async fn seed_removal_node(pool: &StorePool, node_id: &str) {
+    sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', 'host')")
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn seed_removal_core_managed_node(pool: &StorePool, node_id: &str) {
+    seed_removal_node(pool, node_id).await;
+    sqlx::query(
+        "INSERT INTO node_inventory \
+         (node_id, architecture, cpu_count, memory_bytes, authority_mode) \
+         VALUES (?, 'x86_64', 1, 1024, 'core-managed')",
+    )
+    .bind(node_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn seed_removal_vm(pool: &StorePool, vm_id: &str, node_id: &str) {
+    sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?, ?, 'vm')")
+        .bind(vm_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state (vm_id, desired_generation, target_node_id) \
+         VALUES (?, 1, ?)",
+    )
+    .bind(vm_id)
+    .bind(node_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn move_removal_vm_placement(pool: &StorePool, vm_id: &str, node_id: &str) {
+    sqlx::query("UPDATE vms SET node_id = ? WHERE vm_id = ?")
+        .bind(node_id)
+        .bind(vm_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE vm_desired_state SET target_node_id = ? WHERE vm_id = ?")
+        .bind(node_id)
+        .bind(vm_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[allow(clippy::too_many_arguments)] // explicit seed row fields keep call sites readable
+async fn seed_removal_op(
+    pool: &StorePool,
+    operation_id: &str,
+    resource_kind: &str,
+    resource_id: &str,
+    operation_type: &str,
+    status: &str,
+    dispatch_node_id: Option<&str>,
+    correlation_id: Option<&str>,
+) {
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, desired_generation, correlation_id, dispatch_node_id, \
+          requested_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .bind(operation_id)
+    .bind(format!("idem-{operation_id}"))
+    .bind(resource_kind)
+    .bind(resource_id)
+    .bind(operation_type)
+    .bind(status)
+    .bind(correlation_id)
+    .bind(dispatch_node_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn seed_removal_volume(pool: &StorePool, volume_id: &str, node_id: &str) {
+    sqlx::query(
+        "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) \
+         VALUES (?, ?, ?, 1024)",
+    )
+    .bind(volume_id)
+    .bind(node_id)
+    .bind(volume_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn seed_removal_volume_snapshot_marker(
+    pool: &StorePool,
+    volume_id: &str,
+    marker: &str,
+    snapshot_name: &str,
+    owner_operation_id: &str,
+) {
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name, \
+          snapshot_operation_id) \
+         VALUES (?, 1, 'Available', ?, ?, ?)",
+    )
+    .bind(volume_id)
+    .bind(marker)
+    .bind(snapshot_name)
+    .bind(owner_operation_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn seed_removal_command(
+    pool: &StorePool,
+    node_id: &str,
+    operation_id: &str,
+    removed_unix_ms: i64,
+) -> NodeRemovalInput {
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status) \
+         VALUES (?, ?, 'Node', ?, 'RemoveNode', 'Pending')",
+    )
+    .bind(operation_id)
+    .bind(format!("RemoveNode:{node_id}:{operation_id}"))
+    .bind(node_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    NodeRemovalInput {
+        node_id: NodeId::new(node_id).unwrap(),
+        operation_id: operation_id.into(),
+        reason: "retire".into(),
+        removed_by: None,
+        removed_unix_ms,
+    }
+}
+
+/// #1249: a queued (Accepted/RetryPending) NMI pinned to node A is
+/// terminalized `NODE_REMOVED` when A is removed even after the VM's
+/// placement moved to node B. Without the pinned-node predicate both removal
+/// queries see only placement B and the row stays permanently unclaimable.
+#[tokio::test]
+async fn tombstone_node_terminalizes_queued_pinned_nmi_after_vm_placement_moves() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-nmi-rm-pinned", "node-nmi-rm-placement"] {
+        seed_removal_node(&pool, node).await;
+    }
+    let vm_id = "vm-nmi-rm-queued";
+    seed_removal_vm(&pool, vm_id, "node-nmi-rm-pinned").await;
+    for (op_id, status) in [
+        ("op-nmi-rm-accepted", "Accepted"),
+        ("op-nmi-rm-retry", "RetryPending"),
+    ] {
+        seed_removal_op(
+            &pool,
+            op_id,
+            "vm",
+            vm_id,
+            "InjectNmiVm",
+            status,
+            Some("node-nmi-rm-pinned"),
+            None,
+        )
+        .await;
+    }
+    move_removal_vm_placement(&pool, vm_id, "node-nmi-rm-placement").await;
+
+    let removal = seed_removal_command(&pool, "node-nmi-rm-pinned", "op-nmi-rm-remove", 2000).await;
+    let outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(&removal, None)
+        .await
+        .unwrap();
+    assert!(!outcome.already_removed);
+    assert!(outcome.in_flight_operations.is_empty());
+
+    for op_id in ["op-nmi-rm-accepted", "op-nmi-rm-retry"] {
+        let (status, code, completed_at): (String, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT status, error_code, completed_at FROM operations WHERE operation_id = ?",
+            )
+            .bind(op_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "Failed", "{op_id}");
+        assert_eq!(code.as_deref(), Some("NODE_REMOVED"), "{op_id}");
+        assert!(completed_at.is_some(), "{op_id}");
+    }
+}
+
+/// #1249: removing the VM placement node must not terminalize or block an NMI
+/// pinned to another live node, nor treat it as in flight on the placement
+/// node. Both the queued terminal write and the Running guard must resolve the
+/// effective node from `dispatch_node_id`.
+#[tokio::test]
+async fn tombstone_node_ignores_pinned_nmi_when_only_vm_placement_node_is_removed() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-nmi-rm-old-placement", "node-nmi-rm-other-pinned"] {
+        seed_removal_node(&pool, node).await;
+    }
+    let vm_id = "vm-nmi-rm-other";
+    seed_removal_vm(&pool, vm_id, "node-nmi-rm-old-placement").await;
+    for (op_id, status) in [
+        ("op-nmi-rm-other-accepted", "Accepted"),
+        ("op-nmi-rm-other-retry", "RetryPending"),
+        ("op-nmi-rm-other-running", "Running"),
+    ] {
+        seed_removal_op(
+            &pool,
+            op_id,
+            "vm",
+            vm_id,
+            "InjectNmiVm",
+            status,
+            Some("node-nmi-rm-other-pinned"),
+            None,
+        )
+        .await;
+    }
+
+    let removal = seed_removal_command(
+        &pool,
+        "node-nmi-rm-old-placement",
+        "op-nmi-rm-remove-old",
+        2000,
+    )
+    .await;
+    let outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(&removal, None)
+        .await
+        .unwrap();
+    assert!(!outcome.already_removed);
+    assert!(
+        outcome.in_flight_operations.is_empty(),
+        "pinned NMI belongs to another node: {:?}",
+        outcome.in_flight_operations
+    );
+
+    for (op_id, expected_status) in [
+        ("op-nmi-rm-other-accepted", "Accepted"),
+        ("op-nmi-rm-other-retry", "RetryPending"),
+        ("op-nmi-rm-other-running", "Running"),
+    ] {
+        let (status, code): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+                .bind(op_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, expected_status, "{op_id}");
+        assert_eq!(code, None, "{op_id}");
+    }
+}
+
+/// #1249: a Running NMI pinned to a removed node is in flight on that node
+/// even after the VM's placement moved away, so node removal must refuse via
+/// the in-flight guard instead of bypassing it.
+#[tokio::test]
+async fn tombstone_node_refuses_running_pinned_nmi_after_vm_placement_moves() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-nmi-rm-run-pinned", "node-nmi-rm-run-placement"] {
+        seed_removal_node(&pool, node).await;
+    }
+    let vm_id = "vm-nmi-rm-running";
+    seed_removal_vm(&pool, vm_id, "node-nmi-rm-run-pinned").await;
+    let op_id = "op-nmi-rm-running";
+    seed_removal_op(
+        &pool,
+        op_id,
+        "vm",
+        vm_id,
+        "InjectNmiVm",
+        "Running",
+        Some("node-nmi-rm-run-pinned"),
+        None,
+    )
+    .await;
+    move_removal_vm_placement(&pool, vm_id, "node-nmi-rm-run-placement").await;
+
+    let removal = seed_removal_command(
+        &pool,
+        "node-nmi-rm-run-pinned",
+        "op-nmi-rm-run-remove",
+        2000,
+    )
+    .await;
+    let outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(&removal, None)
+        .await
+        .unwrap();
+    assert!(!outcome.already_removed);
+    assert_eq!(outcome.in_flight_operations, vec![op_id.to_string()]);
+    let removed_at: Option<String> =
+        sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = 'node-nmi-rm-run-pinned'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(removed_at.is_none());
+    let status: String = sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+        .bind(op_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "Running");
+}
+
+async fn run_pinned_network_removal_case(
+    operation_type: &str,
+    status: &str,
+    prior: Option<crate::desired_state::VmNicDesiredStateRow>,
+    expected: Option<crate::desired_state::VmNicDesiredStateRow>,
+) {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let pinned = "node-net-pin-a";
+    let placement = "node-net-pin-b";
+    let vm_id = "vm-net-pin";
+    let nic_id = "nic-net-pin";
+    let network_id = "net-rm";
+    for node in [pinned, placement] {
+        seed_removal_node(&pool, node).await;
+    }
+    seed_removal_vm(&pool, vm_id, pinned).await;
+    sqlx::query("INSERT INTO networks (network_id, node_id, display_name) VALUES (?, ?, 'net')")
+        .bind(network_id)
+        .bind(placement)
+        .execute(&pool)
+        .await
+        .unwrap();
+    move_removal_vm_placement(&pool, vm_id, placement).await;
+    if let Some(row) = &expected {
+        write_nic_row_for_node_removal_test(&pool, row).await;
+    }
+    let revert = NetworkAttachmentRevert {
+        vm_id: vm_id.into(),
+        nic_id: nic_id.into(),
+        prior: prior.clone(),
+        expected: expected.clone(),
+    };
+    let correlation = serde_json::json!({ "revert": revert }).to_string();
+    seed_removal_op(
+        &pool,
+        "op-net-pin",
+        "vm",
+        vm_id,
+        operation_type,
+        status,
+        Some(pinned),
+        Some(&correlation),
+    )
+    .await;
+
+    // Removing the VM's new placement node must leave the pinned operation
+    // and its optimistic NIC state untouched.
+    let placement_removal =
+        seed_removal_command(&pool, placement, "op-rm-net-pin-placement", 1000).await;
+    let placement_outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(&placement_removal, None)
+        .await
+        .unwrap();
+    assert!(!placement_outcome.already_removed, "{operation_type}");
+    assert!(
+        placement_outcome.in_flight_operations.is_empty(),
+        "{operation_type}: removing placement must not see pinned op as in flight: {:?}",
+        placement_outcome.in_flight_operations
+    );
+    let (queued_status, queued_code): (String, Option<String>) = sqlx::query_as(
+        "SELECT status, error_code FROM operations WHERE operation_id = 'op-net-pin'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(queued_status, status, "{operation_type}");
+    assert_eq!(queued_code, None, "{operation_type}");
+    assert_eq!(
+        read_nic_row_for_node_removal_test(&pool, nic_id).await,
+        expected,
+        "{operation_type}: placement removal must not revert the optimistic row"
+    );
+
+    // Removing the pinned dispatch node terminalizes the queued operation and
+    // reverts its optimistic NIC state exactly as the failure arm would.
+    let pinned_removal = seed_removal_command(&pool, pinned, "op-rm-net-pin-pinned", 2000).await;
+    let pinned_outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(&pinned_removal, None)
+        .await
+        .unwrap();
+    assert!(!pinned_outcome.already_removed, "{operation_type}");
+    assert!(
+        pinned_outcome.in_flight_operations.is_empty(),
+        "{operation_type}: queued op must not block removal: {:?}",
+        pinned_outcome.in_flight_operations
+    );
+    assert_operation_failed_node_removed(&pool, "op-net-pin").await;
+    assert_eq!(
+        read_nic_row_for_node_removal_test(&pool, nic_id).await,
+        prior,
+        "{operation_type}: pinned-node removal must restore the pre-operation NIC state"
+    );
+}
+
+/// #1249 review: queued VM network attachment operations pinned to node A
+/// must follow A, not the VM's moved placement B: removing B leaves the
+/// operation and optimistic NIC row untouched; removing A terminalizes the
+/// operation and reverts the optimistic NIC row.
+#[tokio::test]
+async fn tombstone_node_pins_network_attachment_family_to_dispatch_node() {
+    let prior = nic_row_for_test(
+        "nic-net-pin",
+        "vm-net-pin",
+        "02:00:00:05:00:01",
+        "10.75.0.1",
+    );
+    let expected = nic_row_for_test(
+        "nic-net-pin",
+        "vm-net-pin",
+        "02:00:00:05:00:02",
+        "10.75.0.2",
+    );
+    run_pinned_network_removal_case("AttachNetwork", "Accepted", None, Some(expected.clone()))
+        .await;
+    run_pinned_network_removal_case("DetachNetwork", "RetryPending", Some(prior.clone()), None)
+        .await;
+    run_pinned_network_removal_case(
+        "ReplaceNetworkAttachment",
+        "Accepted",
+        Some(prior),
+        Some(expected),
+    )
+    .await;
+}
+
+/// #1249 review: a Running VM network attachment operation pinned to node A
+/// is in flight on A even after VM placement moves to B. Removing B succeeds
+/// and leaves all of them Running; removing A refuses with every pinned
+/// operation id in flight.
+#[tokio::test]
+async fn tombstone_node_refuses_running_pinned_network_attachment_family() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let pinned = "node-net-run-pin-a";
+    let placement = "node-net-run-pin-b";
+    for node in [pinned, placement] {
+        seed_removal_node(&pool, node).await;
+    }
+    let vm_id = "vm-net-run-pin";
+    seed_removal_vm(&pool, vm_id, pinned).await;
+    move_removal_vm_placement(&pool, vm_id, placement).await;
+    let ops = [
+        ("op-net-run-attach", "AttachNetwork"),
+        ("op-net-run-detach", "DetachNetwork"),
+        ("op-net-run-replace", "ReplaceNetworkAttachment"),
+    ];
+    for (op_id, operation_type) in ops {
+        seed_removal_op(
+            &pool,
+            op_id,
+            "vm",
+            vm_id,
+            operation_type,
+            "Running",
+            Some(pinned),
+            None,
+        )
+        .await;
+    }
+
+    let placement_removal =
+        seed_removal_command(&pool, placement, "op-rm-net-run-placement", 1000).await;
+    let placement_outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(&placement_removal, None)
+        .await
+        .unwrap();
+    assert!(!placement_outcome.already_removed);
+    assert!(
+        placement_outcome.in_flight_operations.is_empty(),
+        "removing placement must not treat pinned ops as in flight: {:?}",
+        placement_outcome.in_flight_operations
+    );
+    for (op_id, _) in ops {
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+                .bind(op_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "Running", "{op_id}");
+    }
+
+    let pinned_removal = seed_removal_command(&pool, pinned, "op-rm-net-run-pinned", 2000).await;
+    let pinned_outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(&pinned_removal, None)
+        .await
+        .unwrap();
+    assert!(!pinned_outcome.already_removed);
+    assert_eq!(
+        pinned_outcome.in_flight_operations,
+        vec![
+            "op-net-run-attach".to_string(),
+            "op-net-run-detach".to_string(),
+            "op-net-run-replace".to_string(),
+        ]
+    );
+    let removed_at: Option<String> =
+        sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = ?")
+            .bind(pinned)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(removed_at.is_none());
+    for (op_id, _) in ops {
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+                .bind(op_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "Running", "{op_id}");
+    }
+}
+
+/// #1249 review: queued RestoreSnapshot rows pinned to A follow A after the
+/// VM's placement moves to B. Removing B terminalizes only a legacy
+/// NULL-dispatch row falling back to B; removing A terminalizes the pinned
+/// rows.
+#[tokio::test]
+async fn tombstone_node_pins_restore_snapshot_to_dispatch_node() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let pinned = "node-rs-pin-a";
+    let placement = "node-rs-pin-b";
+    for node in [pinned, placement] {
+        seed_removal_node(&pool, node).await;
+    }
+    let vm_id = "vm-rs-pin";
+    seed_removal_vm(&pool, vm_id, pinned).await;
+    move_removal_vm_placement(&pool, vm_id, placement).await;
+    for (op_id, status, dispatch) in [
+        ("op-rs-pin-accepted", "Accepted", Some(pinned)),
+        ("op-rs-pin-retry", "RetryPending", Some(pinned)),
+        ("op-rs-pin-fallback", "Accepted", None),
+    ] {
+        seed_removal_op(
+            &pool,
+            op_id,
+            "vm",
+            vm_id,
+            "RestoreSnapshot",
+            status,
+            dispatch,
+            None,
+        )
+        .await;
+    }
+
+    let placement_removal = seed_removal_command(&pool, placement, "op-rm-rs-pin-b", 1000).await;
+    let placement_outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(&placement_removal, None)
+        .await
+        .unwrap();
+    assert!(!placement_outcome.already_removed);
+    assert!(placement_outcome.in_flight_operations.is_empty());
+    assert_operation_failed_node_removed(&pool, "op-rs-pin-fallback").await;
+    for (op_id, expected_status) in [
+        ("op-rs-pin-accepted", "Accepted"),
+        ("op-rs-pin-retry", "RetryPending"),
+    ] {
+        let (status, code): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+                .bind(op_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, expected_status, "{op_id}");
+        assert_eq!(code, None, "{op_id}");
+    }
+
+    let pinned_removal = seed_removal_command(&pool, pinned, "op-rm-rs-pin-a", 2000).await;
+    let pinned_outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(&pinned_removal, None)
+        .await
+        .unwrap();
+    assert!(!pinned_outcome.already_removed);
+    assert!(pinned_outcome.in_flight_operations.is_empty());
+    for (op_id, _, _) in [
+        ("op-rs-pin-accepted", "Accepted", Some(pinned)),
+        ("op-rs-pin-retry", "RetryPending", Some(pinned)),
+    ] {
+        let (status, code, completed_at): (String, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT status, error_code, completed_at FROM operations WHERE operation_id = ?",
+            )
+            .bind(op_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "Failed", "{op_id}");
+        assert_eq!(code.as_deref(), Some("NODE_REMOVED"), "{op_id}");
+        assert!(completed_at.is_some(), "{op_id}");
+    }
+}
+
+/// #1249 review: a Running RestoreSnapshot pinned to A refuses removal of A
+/// after VM placement moves to B, while removing B succeeds and ignores it.
+#[tokio::test]
+async fn tombstone_node_refuses_running_pinned_restore_snapshot() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let pinned = "node-rs-run-a";
+    let placement = "node-rs-run-b";
+    for node in [pinned, placement] {
+        seed_removal_node(&pool, node).await;
+    }
+    let vm_id = "vm-rs-run";
+    seed_removal_vm(&pool, vm_id, pinned).await;
+    move_removal_vm_placement(&pool, vm_id, placement).await;
+    let op_id = "op-rs-run";
+    seed_removal_op(
+        &pool,
+        op_id,
+        "vm",
+        vm_id,
+        "RestoreSnapshot",
+        "Running",
+        Some(pinned),
+        None,
+    )
+    .await;
+
+    let placement_removal = seed_removal_command(&pool, placement, "op-rm-rs-run-b", 1000).await;
+    let placement_outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(&placement_removal, None)
+        .await
+        .unwrap();
+    assert!(!placement_outcome.already_removed);
+    assert!(placement_outcome.in_flight_operations.is_empty());
+    let status: String = sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+        .bind(op_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "Running");
+
+    let pinned_removal = seed_removal_command(&pool, pinned, "op-rm-rs-run-a", 2000).await;
+    let pinned_outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(&pinned_removal, None)
+        .await
+        .unwrap();
+    assert!(!pinned_outcome.already_removed);
+    assert_eq!(pinned_outcome.in_flight_operations, vec![op_id.to_string()]);
+    let status: String = sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+        .bind(op_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "Running");
+    let removed_at: Option<String> =
+        sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = ?")
+            .bind(pinned)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(removed_at.is_none());
+}
+
+/// #1249 re-review High 1: an unfenced Core-managed `RestoreSnapshot` pinned
+/// to node A follows its immutable dispatch pin even when the live VM,
+/// desired placement, and physical VM row all moved to node B. Removing B
+/// succeeds and ignores the A-pinned intent; removing pinned A must hit the
+/// unfenced start/power guard instead of bypassing it through placement.
+#[tokio::test]
+async fn tombstone_node_unfenced_restore_snapshot_honors_pinned_dispatch_node() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let pinned = "node-rs-unfenced-a";
+    let placement = "node-rs-unfenced-b";
+    for node in [pinned, placement] {
+        seed_removal_core_managed_node(&pool, node).await;
+    }
+    let vm_id = "vm-rs-unfenced";
+    seed_removal_vm(&pool, vm_id, pinned).await;
+    move_removal_vm_placement(&pool, vm_id, placement).await;
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, node_id) \
+         VALUES (?, 1, 'Running', ?)",
+    )
+    .bind(vm_id)
+    .bind(placement)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let live_node: Option<String> =
+        sqlx::query_scalar("SELECT node_id FROM live_vms WHERE vm_id = ?")
+            .bind(vm_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(live_node.as_deref(), Some(placement));
+
+    let op_id = "op-rs-unfenced";
+    seed_removal_op(
+        &pool,
+        op_id,
+        "vm",
+        vm_id,
+        "RestoreSnapshot",
+        "Succeeded",
+        Some(pinned),
+        None,
+    )
+    .await;
+
+    let placement_removal =
+        seed_removal_command(&pool, placement, "op-rm-rs-unfenced-b", 1000).await;
+    let placement_outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(&placement_removal, None)
+        .await
+        .unwrap();
+    assert!(!placement_outcome.already_removed);
+    assert!(
+        placement_outcome.in_flight_operations.is_empty(),
+        "removing placement B must ignore the A-pinned RestoreSnapshot: {:?}",
+        placement_outcome.in_flight_operations
+    );
+    assert!(
+        !placement_outcome.removed_at.is_empty(),
+        "placement B removal must succeed"
+    );
+    let (status, removed_at): (String, Option<String>) = sqlx::query_as(
+        "SELECT o.status, n.removed_at FROM operations o, nodes n \
+         WHERE o.operation_id = ? AND n.node_id = ?",
+    )
+    .bind(op_id)
+    .bind(pinned)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "Succeeded");
+    assert!(removed_at.is_none());
+
+    let pinned_removal = seed_removal_command(&pool, pinned, "op-rm-rs-unfenced-a", 2000).await;
+    let pinned_outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(&pinned_removal, None)
+        .await
+        .unwrap();
+    assert!(!pinned_outcome.already_removed);
+    assert_eq!(
+        pinned_outcome.in_flight_operations,
+        vec![op_id.to_string()],
+        "removing pinned A must enforce the unfenced start/power guard"
+    );
+    assert!(pinned_outcome.removed_at.is_empty());
+    let removed_at: Option<String> =
+        sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = ?")
+            .bind(pinned)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(removed_at.is_none());
+    let status: String = sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+        .bind(op_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "Succeeded");
+}
+
+async fn read_volume_snapshot_marker_for_test(
+    pool: &StorePool,
+    volume_id: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    sqlx::query_as(
+        "SELECT snapshot_op, snapshot_name, snapshot_operation_id \
+         FROM volume_desired_state WHERE volume_id = ?",
+    )
+    .bind(volume_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// #1249 review: queued bounded snapshot-family volume operations pinned to A
+/// follow A after the volume's home node moves to B, and their snapshot
+/// markers are cleared only when the pinned node is removed. The unpinned
+/// SnapshotVolume still follows the volume home.
+#[tokio::test]
+async fn tombstone_node_pins_volume_snapshot_family_to_dispatch_node() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let pinned = "node-vol-snap-pin-a";
+    let home = "node-vol-snap-pin-b";
+    for node in [pinned, home] {
+        seed_removal_node(&pool, node).await;
+    }
+    let cases = [
+        (
+            "vol-snap-pin-delete",
+            "DeleteVolumeSnapshot",
+            "delete",
+            "snap-delete",
+            "snap-delete",
+            "Accepted",
+            Some(pinned),
+        ),
+        (
+            "vol-snap-pin-restore",
+            "RestoreVolume",
+            "restore",
+            "snap-restore",
+            "snapshot_name=snap-restore",
+            "RetryPending",
+            Some(pinned),
+        ),
+        (
+            "vol-snap-unpinned",
+            "SnapshotVolume",
+            "create",
+            "snap-create",
+            "snap-create",
+            "Accepted",
+            None,
+        ),
+    ];
+    for (volume_id, operation_type, marker, snapshot_name, correlation, status, dispatch) in cases {
+        seed_removal_volume(&pool, volume_id, home).await;
+        seed_removal_volume_snapshot_marker(
+            &pool,
+            volume_id,
+            marker,
+            snapshot_name,
+            &format!("op-{volume_id}"),
+        )
+        .await;
+        seed_removal_op(
+            &pool,
+            &format!("op-{volume_id}"),
+            "volume",
+            volume_id,
+            operation_type,
+            status,
+            dispatch,
+            Some(correlation),
+        )
+        .await;
+    }
+
+    let home_removal = seed_removal_command(&pool, home, "op-rm-vol-snap-home", 1000).await;
+    let home_outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(&home_removal, None)
+        .await
+        .unwrap();
+    assert!(!home_outcome.already_removed);
+    assert!(home_outcome.in_flight_operations.is_empty());
+    assert_operation_failed_node_removed(&pool, "op-vol-snap-unpinned").await;
+    assert_eq!(
+        read_volume_snapshot_marker_for_test(&pool, "vol-snap-unpinned").await,
+        (None, None, None),
+        "removing the volume home must clear the unpinned SnapshotVolume marker"
+    );
+    for (volume_id, operation_type, expected_status) in [
+        ("vol-snap-pin-delete", "DeleteVolumeSnapshot", "Accepted"),
+        ("vol-snap-pin-restore", "RestoreVolume", "RetryPending"),
+    ] {
+        let (actual_status, code): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+                .bind(format!("op-{volume_id}"))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(actual_status, expected_status, "{operation_type}");
+        assert_eq!(code, None, "{operation_type}");
+        let marker = operation_type == "DeleteVolumeSnapshot";
+        let expected_marker = if marker { "delete" } else { "restore" };
+        let expected_name = if marker {
+            "snap-delete"
+        } else {
+            "snap-restore"
+        };
+        assert_eq!(
+            read_volume_snapshot_marker_for_test(&pool, volume_id).await,
+            (
+                Some(expected_marker.to_string()),
+                Some(expected_name.to_string()),
+                Some(format!("op-{volume_id}"))
+            ),
+            "{operation_type}: home removal must leave pinned operation marker intact"
+        );
+    }
+
+    let pinned_removal = seed_removal_command(&pool, pinned, "op-rm-vol-snap-pinned", 2000).await;
+    let pinned_outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(&pinned_removal, None)
+        .await
+        .unwrap();
+    assert!(!pinned_outcome.already_removed);
+    assert!(pinned_outcome.in_flight_operations.is_empty());
+    for volume_id in ["vol-snap-pin-delete", "vol-snap-pin-restore"] {
+        assert_operation_failed_node_removed(&pool, &format!("op-{volume_id}")).await;
+        assert_eq!(
+            read_volume_snapshot_marker_for_test(&pool, volume_id).await,
+            (None, None, None),
+            "{volume_id}: removing the pinned node must clear its marker"
+        );
+    }
+}
+
+/// #1249 review: Running DeleteVolumeSnapshot/RestoreVolume operations pinned
+/// to A refuse removal of A after the volume's home moves to B; removing B
+/// succeeds and leaves them Running.
+#[tokio::test]
+async fn tombstone_node_refuses_running_pinned_volume_snapshot_family() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let pinned = "node-vol-snap-run-a";
+    let home = "node-vol-snap-run-b";
+    for node in [pinned, home] {
+        seed_removal_node(&pool, node).await;
+    }
+    let ops = [
+        (
+            "op-vol-run-delete",
+            "vol-run-delete",
+            "DeleteVolumeSnapshot",
+        ),
+        ("op-vol-run-restore", "vol-run-restore", "RestoreVolume"),
+    ];
+    for (op_id, volume_id, operation_type) in ops {
+        seed_removal_volume(&pool, volume_id, home).await;
+        seed_removal_op(
+            &pool,
+            op_id,
+            "volume",
+            volume_id,
+            operation_type,
+            "Running",
+            Some(pinned),
+            None,
+        )
+        .await;
+    }
+
+    let home_removal = seed_removal_command(&pool, home, "op-rm-vol-run-home", 1000).await;
+    let home_outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(&home_removal, None)
+        .await
+        .unwrap();
+    assert!(!home_outcome.already_removed);
+    assert!(home_outcome.in_flight_operations.is_empty());
+    for (op_id, _, _) in ops {
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+                .bind(op_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "Running", "{op_id}");
+    }
+
+    let pinned_removal = seed_removal_command(&pool, pinned, "op-rm-vol-run-pinned", 2000).await;
+    let pinned_outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(&pinned_removal, None)
+        .await
+        .unwrap();
+    assert!(!pinned_outcome.already_removed);
+    assert_eq!(
+        pinned_outcome.in_flight_operations,
+        vec![
+            "op-vol-run-delete".to_string(),
+            "op-vol-run-restore".to_string(),
+        ]
+    );
+    let removed_at: Option<String> =
+        sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = ?")
+            .bind(pinned)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(removed_at.is_none());
+    for (op_id, _, _) in ops {
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+                .bind(op_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "Running", "{op_id}");
+    }
 }
 
 /// #1081 (HIGH): ambiguous non-successful attach/detach attempts are

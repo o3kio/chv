@@ -6331,6 +6331,55 @@ impl OperationRepository {
         Ok(result.rows_affected() > 0)
     }
 
+    /// #1249: persist a non-terminal Core observation for a running operation
+    /// without making it claimable.
+    ///
+    /// Core-managed `InjectNmiVm` rows are reconciled directly against their
+    /// durable Core journal and must never re-enter the claimable
+    /// `RetryPending`/`Accepted` re-dispatch path. This write changes only the
+    /// operator-visible observation message and `updated_at`; `status`,
+    /// `retry_count`, and `next_retry_at` are left untouched. An unchanged
+    /// observation message performs no write (no `updated_at` churn on every
+    /// poll). Returns `None` when no live `Running` row matched, or
+    /// `Some(message_changed)` when it did.
+    pub async fn record_running_core_observation(
+        &self,
+        operation_id: &OperationId,
+        error_message: &str,
+        updated_unix_ms: i64,
+    ) -> Result<Option<bool>, StoreError> {
+        let previous_message: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT error_message FROM operations \
+             WHERE operation_id = ?1 AND status = 'Running'",
+        )
+        .bind(operation_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(previous_message) = previous_message else {
+            return Ok(None);
+        };
+        let message_changed = previous_message.as_deref() != Some(error_message);
+        if !message_changed {
+            return Ok(Some(false));
+        }
+        let result = sqlx::query(
+            r#"UPDATE operations SET
+                error_message = ?2,
+                updated_by = 'orchestrator',
+                updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', ?3 / 1000.0, 'unixepoch')
+            WHERE operation_id = ?1 AND status = 'Running'"#,
+        )
+        .bind(operation_id.as_str())
+        .bind(error_message)
+        .bind(updated_unix_ms)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        Ok(Some(message_changed))
+    }
+
     pub async fn mark_for_retry(
         &self,
         operation_id: &OperationId,

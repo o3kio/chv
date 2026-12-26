@@ -1771,6 +1771,21 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         )
     }
 
+    async fn inject_nmi_vm(
+        &self,
+        request: Request<proto::InjectNmiVmRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        audited_adopted_lifecycle_call!(
+            self,
+            request,
+            "InjectNmiVm",
+            "inject_nmi_vm",
+            inject_nmi_vm,
+            Some("vm"),
+            non_empty(&request.get_ref().vm_id)
+        )
+    }
+
     async fn add_disk(
         &self,
         request: Request<proto::AddDiskRequest>,

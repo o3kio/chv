@@ -103,6 +103,14 @@ pub enum RuntimeFailure {
     AttachNetLiveStateUnknown,
     /// ADR-053 O2c: a network hot-add was proven not applied.
     AttachNetNotApplied,
+    /// Issue #1249: NMI injection requires the target VM to have durable
+    /// desired and observed power state Running.
+    InjectNmiVmNotRunning,
+    /// Issue #1249: NMI injection requires explicit observed power-state
+    /// evidence; an unobserved VM fails closed.
+    InjectNmiVmStateUnobserved,
+    /// Issue #1249: NMI injection target VM is missing.
+    InjectNmiVmNotFound,
     /// #1036/#1032: the create reached the hypervisor and materialised the
     /// VMM and its attached storage, but the subsequent boot did not execute.
     /// Distinct from `Internal`: the control plane must NOT treat the boot
@@ -237,6 +245,9 @@ impl RuntimeFailure {
             Self::AttachNetLiveSpecUnresolved => "ATTACH_NET_LIVE_SPEC_UNRESOLVED",
             Self::AttachNetLiveStateUnknown => "ATTACH_NET_LIVE_STATE_UNKNOWN",
             Self::AttachNetNotApplied => "ATTACH_NET_NOT_APPLIED",
+            Self::InjectNmiVmNotRunning => "INJECT_NMI_VM_NOT_RUNNING",
+            Self::InjectNmiVmStateUnobserved => "INJECT_NMI_VM_STATE_UNOBSERVED",
+            Self::InjectNmiVmNotFound => "INJECT_NMI_VM_NOT_FOUND",
             Self::BootDidNotExecute => "BOOT_DID_NOT_EXECUTE",
             Self::BootArtifactMissingEsp => "BOOT_ARTIFACT_MISSING_ESP",
             Self::BootArtifactProbeFailed => "BOOT_ARTIFACT_PROBE_FAILED",
