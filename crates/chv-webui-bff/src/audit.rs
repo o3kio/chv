@@ -897,6 +897,7 @@ fn action_and_kind(method: &Method, path: &str) -> (String, &'static str) {
         "/v1/networks/update" => ("network.update", "network"),
         "/v1/networks/mutate" => ("network.mutate", "network"),
         "/v1/images/import" => ("image.import", "image"),
+        "/v1/images/prepare-boot" => ("image.prepare_boot", "image"),
         "/v1/images/delete" => ("image.delete", "image"),
         "/v1/volumes/create" => ("volume.create", "volume"),
         "/v1/volumes/mutate" => ("volume.mutate", "volume"),
@@ -1211,6 +1212,10 @@ mod tests {
         let class = classify_mutation(&Method::POST, "/v1/vms/create").expect("mutation");
         assert_eq!(class.action, "vm.create");
         assert_eq!(class.resource_kind.as_deref(), Some("vm"));
+
+        let class = classify_mutation(&Method::POST, "/v1/images/prepare-boot").expect("mutation");
+        assert_eq!(class.action, "image.prepare_boot");
+        assert_eq!(class.resource_kind.as_deref(), Some("image"));
 
         let class = classify_mutation(&Method::DELETE, "/v1/vm-templates/t-1").expect("mutation");
         assert_eq!(class.action, "vm_template.delete");

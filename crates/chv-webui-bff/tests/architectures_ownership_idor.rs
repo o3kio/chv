@@ -162,6 +162,7 @@ async fn build_state() -> AppState {
     chv_controlplane_store::run_migrations(&pool, None)
         .await
         .expect("run migrations");
+    chv_controlplane_store::test_util::seed_test_firmware_artifact(&pool).await;
 
     AppState {
         network_vlan_enabled: false,

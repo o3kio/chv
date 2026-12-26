@@ -75,6 +75,80 @@ impl Drop for VmOpGuard {
     }
 }
 
+/// Derive the bounded ADR-022 boot-mode label from a resolved VmConfig.
+/// Legacy configs keep their historical semantic interpretation so the label
+/// remains bounded to `firmware` / `direct_kernel`.
+fn boot_mode_label_from_config(config: &VmConfig) -> chv_observability::VmBootModeLabel {
+    use chv_observability::VmBootModeLabel;
+    match config.boot_mode {
+        Some(chv_common::BootMode::Firmware) => VmBootModeLabel::Firmware,
+        Some(chv_common::BootMode::DirectKernel) => VmBootModeLabel::DirectKernel,
+        None if config.firmware_path.is_some() => VmBootModeLabel::Firmware,
+        None => VmBootModeLabel::DirectKernel,
+    }
+}
+
+/// Derive the bounded boot-mode label from a persisted `vm-config.json`
+/// payload directory. Unknown/unreadable payloads fall back to `firmware`
+/// (the historical default) rather than inventing an unbounded label.
+fn boot_mode_label_from_vm_dir(vm_dir: &Path) -> chv_observability::VmBootModeLabel {
+    use chv_observability::VmBootModeLabel;
+    let Ok(body) = std::fs::read_to_string(vm_config_file(vm_dir)) else {
+        return VmBootModeLabel::Firmware;
+    };
+    let Ok(config) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return VmBootModeLabel::Firmware;
+    };
+    // The persisted Cloud Hypervisor create payload nests boot media under
+    // `payload`: firmware boot carries `payload.firmware`, while direct
+    // kernel boot carries `payload.kernel` (plus optional initramfs/cmdline).
+    let payload = config.get("payload");
+    if payload
+        .and_then(|payload| payload.get("firmware"))
+        .is_some_and(|value| !value.is_null())
+    {
+        VmBootModeLabel::Firmware
+    } else if payload
+        .and_then(|payload| payload.get("kernel"))
+        .is_some_and(|value| !value.is_null())
+    {
+        VmBootModeLabel::DirectKernel
+    } else {
+        VmBootModeLabel::Firmware
+    }
+}
+
+/// RAII guard that records bounded ADR-022 boot operation metrics.
+struct VmBootOpGuard {
+    boot_mode: chv_observability::VmBootModeLabel,
+    start: std::time::Instant,
+    succeeded: bool,
+}
+
+impl VmBootOpGuard {
+    fn new(boot_mode: chv_observability::VmBootModeLabel) -> Self {
+        Self {
+            boot_mode,
+            start: std::time::Instant::now(),
+            succeeded: false,
+        }
+    }
+
+    fn mark_succeeded(&mut self) {
+        self.succeeded = true;
+    }
+
+    fn record_stage(&self, stage: chv_observability::VmBootStage) {
+        chv_observability::record_vm_boot_stage(self.boot_mode, stage, self.start.elapsed());
+    }
+}
+
+impl Drop for VmBootOpGuard {
+    fn drop(&mut self) {
+        chv_observability::record_vm_boot_operation(self.boot_mode, self.succeeded);
+    }
+}
+
 use crate::adapter::{
     AddDiskParams, AddNetParams, BootObservation, CloudHypervisorAdapter, ComputeUpdateOutcome,
     LiveVmNetworkAttachMutation, LiveVmNetworkAttachMutationError, StoppedVmNetworkMutation,
@@ -3424,6 +3498,7 @@ impl ProcessCloudHypervisorAdapter {
     /// recorded before the first poll, so a caller cancelled by a control-plane
     /// deadline still leaves the already-running retry path evidence to
     /// re-probe instead of returning idempotent success.
+    #[cfg(test)]
     async fn await_fresh_boot_liveness(
         &self,
         vm_id: &str,
@@ -3431,6 +3506,30 @@ impl ProcessCloudHypervisorAdapter {
         watermark: u64,
         console_log: &Path,
     ) -> Result<(), ChvError> {
+        self.await_fresh_boot_liveness_timed(
+            vm_id,
+            vmm_pid,
+            watermark,
+            console_log,
+            std::time::Instant::now(),
+        )
+        .await
+    }
+
+    /// Timed variant used by lifecycle paths so the measured stage starts
+    /// before the `vm.boot`/`vm.reboot` request, not after it.
+    async fn await_fresh_boot_liveness_timed(
+        &self,
+        vm_id: &str,
+        vmm_pid: Option<u32>,
+        watermark: u64,
+        console_log: &Path,
+        boot_started: std::time::Instant,
+    ) -> Result<(), ChvError> {
+        let boot_mode = console_log
+            .parent()
+            .map(boot_mode_label_from_vm_dir)
+            .unwrap_or(chv_observability::VmBootModeLabel::Firmware);
         let deadline = std::time::Instant::now()
             .checked_add(self.boot_liveness_timeout)
             .ok_or_else(|| ChvError::InvalidArgument {
@@ -3450,9 +3549,19 @@ impl ProcessCloudHypervisorAdapter {
                 .await
             {
                 self.clear_boot_liveness_pending(vm_id);
+                chv_observability::record_vm_boot_stage(
+                    boot_mode,
+                    chv_observability::VmBootStage::BootStartToKernelBanner,
+                    boot_started.elapsed(),
+                );
                 return Ok(());
             }
             if std::time::Instant::now() >= deadline {
+                chv_observability::record_vm_boot_stage(
+                    boot_mode,
+                    chv_observability::VmBootStage::BootStartToKernelBanner,
+                    boot_started.elapsed(),
+                );
                 warn!(
                     vm_id = %vm_id,
                     watermark,
@@ -4940,7 +5049,68 @@ impl ProcessCloudHypervisorAdapter {
                 ),
             });
         }
-        if let Some(ref fw) = config.firmware_path {
+        if matches!(
+            config.boot_mode,
+            Some(cellhv_core_types::BootMode::DirectKernel)
+        ) {
+            if config.firmware_path.is_some() {
+                return Err(ChvError::InvalidArgument {
+                    field: "firmware_path".to_string(),
+                    reason: "direct_kernel boot must not carry a firmware path".to_string(),
+                });
+            }
+            let cmdline = config
+                .cmdline
+                .as_deref()
+                .ok_or_else(|| ChvError::InvalidArgument {
+                    field: "cmdline".to_string(),
+                    reason: "direct_kernel boot requires cmdline".to_string(),
+                })?;
+            cellhv_core_types::validate_boot_cmdline("cmdline", cmdline)?;
+            if !config.kernel_path.exists() {
+                return Err(ChvError::InvalidArgument {
+                    field: "kernel_path".to_string(),
+                    reason: format!("kernel not found: {}", config.kernel_path.display()),
+                });
+            }
+            if let Some(ref initramfs) = config.initramfs_path {
+                if !initramfs.exists() {
+                    return Err(ChvError::InvalidArgument {
+                        field: "initramfs_path".to_string(),
+                        reason: format!("initramfs not found: {}", initramfs.display()),
+                    });
+                }
+            }
+        } else if matches!(
+            config.boot_mode,
+            Some(cellhv_core_types::BootMode::Firmware)
+        ) {
+            if config.cmdline.is_some() || config.initramfs_path.is_some() {
+                return Err(ChvError::InvalidArgument {
+                    field: "boot_mode".to_string(),
+                    reason: "firmware boot forbids cmdline and initramfs".to_string(),
+                });
+            }
+            if !config.kernel_path.as_os_str().is_empty() {
+                return Err(ChvError::InvalidArgument {
+                    field: "kernel_path".to_string(),
+                    reason: "firmware boot must not carry a kernel path".to_string(),
+                });
+            }
+            let fw = config
+                .firmware_path
+                .as_ref()
+                .ok_or_else(|| ChvError::InvalidArgument {
+                    field: "firmware_path".to_string(),
+                    reason: "firmware boot requires a resolved firmware path".to_string(),
+                })?;
+            if !fw.exists() {
+                return Err(ChvError::InvalidArgument {
+                    field: "firmware_path".to_string(),
+                    reason: format!("firmware not found: {}", fw.display()),
+                });
+            }
+        } else if let Some(ref fw) = config.firmware_path {
             if !fw.exists() {
                 return Err(ChvError::InvalidArgument {
                     field: "firmware_path".to_string(),
@@ -5565,16 +5735,66 @@ fn build_vm_create_payload(
     }
 
     let mut payload = serde_json::Map::new();
-    if let Some(ref fw) = config.firmware_path {
-        payload.insert(
-            "firmware".into(),
-            serde_json::Value::from(fw.to_string_lossy().to_string()),
-        );
-    } else {
-        payload.insert(
-            "kernel".into(),
-            serde_json::Value::from(config.kernel_path.to_string_lossy().to_string()),
-        );
+    match config.boot_mode {
+        Some(cellhv_core_types::BootMode::DirectKernel) => {
+            if config.firmware_path.is_some() {
+                return Err(ChvError::InvalidArgument {
+                    field: "firmware_path".to_string(),
+                    reason: "direct_kernel boot must not carry a firmware path".to_string(),
+                });
+            }
+            let cmdline = config
+                .cmdline
+                .as_deref()
+                .ok_or_else(|| ChvError::InvalidArgument {
+                    field: "cmdline".to_string(),
+                    reason: "direct_kernel boot requires cmdline".to_string(),
+                })?;
+            cellhv_core_types::validate_boot_cmdline("cmdline", cmdline)?;
+            payload.insert(
+                "kernel".into(),
+                serde_json::Value::from(config.kernel_path.to_string_lossy().to_string()),
+            );
+            if let Some(ref initramfs) = config.initramfs_path {
+                payload.insert(
+                    "initramfs".into(),
+                    serde_json::Value::from(initramfs.to_string_lossy().to_string()),
+                );
+            }
+            payload.insert("cmdline".into(), serde_json::Value::from(cmdline));
+        }
+        Some(cellhv_core_types::BootMode::Firmware) => {
+            if config.cmdline.is_some() || config.initramfs_path.is_some() {
+                return Err(ChvError::InvalidArgument {
+                    field: "boot_mode".to_string(),
+                    reason: "firmware boot forbids cmdline and initramfs".to_string(),
+                });
+            }
+            let fw = config
+                .firmware_path
+                .as_ref()
+                .ok_or_else(|| ChvError::InvalidArgument {
+                    field: "firmware_path".to_string(),
+                    reason: "firmware boot requires a resolved firmware path".to_string(),
+                })?;
+            payload.insert(
+                "firmware".into(),
+                serde_json::Value::from(fw.to_string_lossy().to_string()),
+            );
+        }
+        None => {
+            if let Some(ref fw) = config.firmware_path {
+                payload.insert(
+                    "firmware".into(),
+                    serde_json::Value::from(fw.to_string_lossy().to_string()),
+                );
+            } else {
+                payload.insert(
+                    "kernel".into(),
+                    serde_json::Value::from(config.kernel_path.to_string_lossy().to_string()),
+                );
+            }
+        }
     }
 
     let hv = config.hypervisor_overrides.as_ref();
@@ -7389,6 +7609,136 @@ fn verify_persisted_device_queues(
     Ok(())
 }
 
+/// Restore the exact previous `vm-config.json` bytes after a post-rename
+/// config failure or sidecar failure. Returns an error string rather than a
+/// typed error so callers can attach it to their outcome classification.
+fn rollback_persisted_config_body(config_path: &Path, old_body: &str) -> Result<(), String> {
+    write_vm_config_atomically(config_path, old_body)
+        .map_err(|error| format!("rollback write failed: {error}"))?;
+    let readback = std::fs::read_to_string(config_path)
+        .map_err(|error| format!("rollback readback failed: {error}"))?;
+    if readback != old_body {
+        return Err("rollback readback did not restore the original payload".to_string());
+    }
+    Ok(())
+}
+
+fn restore_sidecar_after_failed_update(
+    vm_dir: &Path,
+    previous: Option<&crate::vm_boot_identity::PersistedVmBootIdentity>,
+) -> Result<(), String> {
+    crate::vm_boot_identity::restore_platform_identity_sidecar(vm_dir, previous)
+        .map_err(|error| error.to_string())
+}
+
+/// Commit a persisted `vm-config.json` update and, when needed, the matching
+/// `vm-boot-identity.json` platform-identity sidecar as one rollback-capable
+/// unit.
+///
+/// The config write happens first, is verified by `verify_readback`, and only
+/// then is the sidecar written. Any post-rename config failure or sidecar
+/// failure attempts to restore the exact previous config payload and sidecar
+/// state. If restoration succeeds the operation fails definitively
+/// (`Internal` for a sidecar failure, `OutcomeUnknown` for a config durability
+/// or readback failure); if restoration is incomplete the result is
+/// `OutcomeUnknown` and names the unresolved state because the caller must not
+/// treat the update as successful.
+struct PersistedConfigWriters<'a, W, S, V> {
+    write_config: &'a mut W,
+    write_sidecar: &'a mut S,
+    verify_readback: &'a mut V,
+}
+
+fn persist_config_and_sidecar<W, S, V>(
+    vm_dir: &Path,
+    old_config_body: &str,
+    new_config_body: &str,
+    sidecar_sync: Option<&crate::vm_boot_identity::PlatformIdentitySidecarSync>,
+    operation: &str,
+    writers: PersistedConfigWriters<'_, W, S, V>,
+) -> Result<(), ChvError>
+where
+    W: FnMut(&Path, &str) -> Result<(), AtomicWriteError>,
+    S: FnMut(&Path, &crate::vm_boot_identity::PersistedVmBootIdentity) -> Result<(), ChvError>,
+    V: FnMut(&Path) -> Result<(), String>,
+{
+    let config_path = vm_config_file(vm_dir);
+    match (writers.write_config)(&config_path, new_config_body) {
+        Ok(()) => {}
+        Err(AtomicWriteError::BeforeRename(error)) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist {operation} to {}: {error}",
+                    config_path.display()
+                ),
+            });
+        }
+        Err(AtomicWriteError::AfterRename(error)) => {
+            let rollback = rollback_persisted_config_body(&config_path, old_config_body);
+            return Err(ChvError::OutcomeUnknown {
+                operation: operation.to_string(),
+                reason: match rollback {
+                    Ok(()) => format!(
+                        "persisted vm-config {} was renamed but durability is uncertain: {error}; restored previous config",
+                        config_path.display()
+                    ),
+                    Err(rollback_error) => format!(
+                        "persisted vm-config {} was renamed but durability is uncertain: {error}; restoring previous config failed: {rollback_error}",
+                        config_path.display()
+                    ),
+                },
+            });
+        }
+    }
+    if let Err(verify_error) = (writers.verify_readback)(&config_path) {
+        let rollback = rollback_persisted_config_body(&config_path, old_config_body);
+        return Err(ChvError::OutcomeUnknown {
+            operation: operation.to_string(),
+            reason: match rollback {
+                Ok(()) => format!(
+                    "persisted vm-config {} readback failed ({verify_error}); restored previous config",
+                    config_path.display()
+                ),
+                Err(rollback_error) => format!(
+                    "persisted vm-config {} readback failed ({verify_error}); restoring previous config failed: {rollback_error}",
+                    config_path.display()
+                ),
+            },
+        });
+    }
+    let Some(sync) = sidecar_sync else {
+        return Ok(());
+    };
+    if let Err(sidecar_error) = (writers.write_sidecar)(vm_dir, &sync.next) {
+        let sidecar_rollback = restore_sidecar_after_failed_update(vm_dir, sync.previous.as_ref());
+        let config_rollback = rollback_persisted_config_body(&config_path, old_config_body);
+        return match (sidecar_rollback, config_rollback) {
+            (Ok(()), Ok(())) => Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist durable boot identity sidecar for {}: {sidecar_error}; rolled back persisted vm-config and sidecar",
+                    config_path.display()
+                ),
+            }),
+            (sidecar_result, config_result) => Err(ChvError::OutcomeUnknown {
+                operation: operation.to_string(),
+                reason: format!(
+                    "cannot persist durable boot identity sidecar for {}: {sidecar_error}; rollback incomplete (sidecar: {}; config: {})",
+                    config_path.display(),
+                    match sidecar_result {
+                        Ok(()) => "restored".to_string(),
+                        Err(error) => error,
+                    },
+                    match config_result {
+                        Ok(()) => "restored".to_string(),
+                        Err(error) => error,
+                    },
+                ),
+            }),
+        };
+    }
+    Ok(())
+}
+
 /// Atomically converge `vm-config.json` (the payload replayed by the next
 /// VMM respawn/start) to the target compute and, when `platform` is `Some`,
 /// atomically merge the canonical platform identity into the same replacement.
@@ -7398,36 +7748,77 @@ fn verify_persisted_device_queues(
 /// already matches the requested canonical identity. When `platform` is `None`
 /// any existing persisted platform configuration is preserved unchanged. A
 /// pre-rename failure is a definitive terminal error (the old payload is
-/// intact). A post-rename durability failure or readback mismatch is
-/// `OutcomeUnknown` because the rename may already have altered the file;
-/// callers must not report success.
+/// intact). A post-rename durability failure or readback mismatch restores the
+/// previous payload and is reported as `OutcomeUnknown` because the rename may
+/// already have altered the file; a sidecar failure rolls both files back and
+/// is reported as `Internal` when rollback succeeds, otherwise
+/// `OutcomeUnknown`. Callers must not report success on any error.
 fn update_persisted_compute_config(
     vm_dir: &Path,
     cpus: u32,
     memory_bytes: u64,
     platform: Option<&chv_common::platform::PlatformIdentity>,
 ) -> Result<(), ChvError> {
-    update_persisted_compute_config_with_writer(
+    update_persisted_compute_config_with_writers(
         vm_dir,
         cpus,
         memory_bytes,
         platform,
         write_vm_config_atomically,
+        |vm_dir, document| {
+            crate::vm_boot_identity::write_platform_identity_sidecar_sync(
+                vm_dir,
+                document,
+                "vm.update-compute",
+            )
+        },
     )
 }
 
 /// Writer-injectable form of [`update_persisted_compute_config`] for tests
 /// that need to model a pre-rename failure or a post-rename durability
 /// failure without a faulty filesystem.
+#[cfg_attr(not(test), allow(dead_code))]
 fn update_persisted_compute_config_with_writer<W>(
     vm_dir: &Path,
     cpus: u32,
     memory_bytes: u64,
     platform: Option<&chv_common::platform::PlatformIdentity>,
-    mut write_config: W,
+    write_config: W,
 ) -> Result<(), ChvError>
 where
     W: FnMut(&Path, &str) -> Result<(), AtomicWriteError>,
+{
+    update_persisted_compute_config_with_writers(
+        vm_dir,
+        cpus,
+        memory_bytes,
+        platform,
+        write_config,
+        |vm_dir, document| {
+            crate::vm_boot_identity::write_platform_identity_sidecar_sync(
+                vm_dir,
+                document,
+                "vm.update-compute",
+            )
+        },
+    )
+}
+
+/// Config- and sidecar-writer injectable form of
+/// [`update_persisted_compute_config`] for tests that need to model config or
+/// sidecar write failures without a faulty filesystem.
+fn update_persisted_compute_config_with_writers<W, S>(
+    vm_dir: &Path,
+    cpus: u32,
+    memory_bytes: u64,
+    platform: Option<&chv_common::platform::PlatformIdentity>,
+    mut write_config: W,
+    mut write_sidecar: S,
+) -> Result<(), ChvError>
+where
+    W: FnMut(&Path, &str) -> Result<(), AtomicWriteError>,
+    S: FnMut(&Path, &crate::vm_boot_identity::PersistedVmBootIdentity) -> Result<(), ChvError>,
 {
     let platform_vm_id = match platform {
         Some(identity) => {
@@ -7483,7 +7874,18 @@ where
         }
         _ => true,
     };
+    let platform_sidecar_sync = match (platform, platform_vm_id) {
+        (Some(identity), Some(vm_id)) => {
+            crate::vm_boot_identity::prepare_platform_identity_sidecar_sync(
+                vm_dir, vm_id, identity,
+            )?
+        }
+        _ => None,
+    };
     if compute_matches && platform_matches {
+        if let Some(sync) = &platform_sidecar_sync {
+            write_sidecar(vm_dir, &sync.next)?;
+        }
         return Ok(());
     }
     if !compute_matches {
@@ -7528,85 +7930,65 @@ where
             });
         }
     }
-    match write_config(&path, &serialized) {
-        Ok(()) => {}
-        Err(AtomicWriteError::BeforeRename(error)) => {
-            return Err(ChvError::Internal {
-                reason: format!(
-                    "cannot persist updated compute to {}: {error}",
-                    path.display()
-                ),
-            });
-        }
-        Err(AtomicWriteError::AfterRename(error)) => {
-            return Err(ChvError::OutcomeUnknown {
-                operation: "vm.update-compute".to_string(),
-                reason: format!(
-                    "persisted vm-config {} was renamed but durability is uncertain: {error}",
-                    path.display()
-                ),
-            });
-        }
-    }
-    let readback = std::fs::read_to_string(&path).map_err(|error| ChvError::OutcomeUnknown {
-        operation: "vm.update-compute".to_string(),
-        reason: format!(
-            "updated vm-config {} could not be read back after rename: {error}",
-            path.display()
-        ),
-    })?;
-    let readback_payload: serde_json::Value =
-        serde_json::from_str(&readback).map_err(|error| ChvError::OutcomeUnknown {
-            operation: "vm.update-compute".to_string(),
-            reason: format!(
-                "updated vm-config {} could not be reparsed after rename: {error}",
-                path.display()
-            ),
+    let mut verify_readback = |readback_path: &Path| -> Result<(), String> {
+        let readback = std::fs::read_to_string(readback_path).map_err(|error| {
+            format!(
+                "updated vm-config {} could not be read back after rename: {error}",
+                readback_path.display()
+            )
         })?;
-    if persisted_compute_from_payload(&readback_payload) != Some((cpus, memory_bytes)) {
-        return Err(ChvError::OutcomeUnknown {
-            operation: "vm.update-compute".to_string(),
-            reason: format!(
+        let readback_payload: serde_json::Value =
+            serde_json::from_str(&readback).map_err(|error| {
+                format!(
+                    "updated vm-config {} could not be reparsed after rename: {error}",
+                    readback_path.display()
+                )
+            })?;
+        if persisted_compute_from_payload(&readback_payload) != Some((cpus, memory_bytes)) {
+            return Err(format!(
                 "updated vm-config {} readback did not converge to the target compute",
-                path.display()
-            ),
-        });
-    }
-    if reconcile_device_queues {
-        verify_persisted_device_queues(&readback_payload, vm_dir, cpus).map_err(|error| {
-            ChvError::OutcomeUnknown {
-                operation: "vm.update-compute".to_string(),
-                reason: format!(
+                readback_path.display()
+            ));
+        }
+        if reconcile_device_queues {
+            verify_persisted_device_queues(&readback_payload, vm_dir, cpus).map_err(|error| {
+                format!(
                     "updated vm-config {} readback did not converge to the target device queues: {error}",
-                    path.display()
-                ),
-            }
-        })?;
-    }
-    if let (Some(identity), Some(vm_id)) = (platform, platform_vm_id) {
-        match persisted_platform_matches_identity(&readback_payload, vm_id, identity) {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(ChvError::OutcomeUnknown {
-                    operation: "vm.update-compute".to_string(),
-                    reason: format!(
+                    readback_path.display()
+                )
+            })?;
+        }
+        if let (Some(identity), Some(vm_id)) = (platform, platform_vm_id) {
+            match persisted_platform_matches_identity(&readback_payload, vm_id, identity) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(format!(
                         "updated vm-config {} readback did not converge to the target platform identity",
-                        path.display()
-                    ),
-                });
-            }
-            Err(error) => {
-                return Err(ChvError::OutcomeUnknown {
-                    operation: "vm.update-compute".to_string(),
-                    reason: format!(
+                        readback_path.display()
+                    ));
+                }
+                Err(error) => {
+                    return Err(format!(
                         "updated vm-config {} readback could not verify the target platform identity: {error}",
-                        path.display()
-                    ),
-                });
+                        readback_path.display()
+                    ));
+                }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    };
+    persist_config_and_sidecar(
+        vm_dir,
+        &body,
+        &serialized,
+        platform_sidecar_sync.as_ref(),
+        "vm.update-compute",
+        PersistedConfigWriters {
+            write_config: &mut write_config,
+            write_sidecar: &mut write_sidecar,
+            verify_readback: &mut verify_readback,
+        },
+    )
 }
 
 /// Return whether the persisted payload already carries exactly the canonical
@@ -7764,21 +8146,61 @@ fn update_persisted_platform_config(
     vm_id: &str,
     identity: &chv_common::platform::PlatformIdentity,
 ) -> Result<bool, ChvError> {
-    update_persisted_platform_config_with_writer(vm_dir, vm_id, identity, |path, payload| {
-        write_vm_config_atomically(path, payload)
-    })
+    update_persisted_platform_config_with_writers(
+        vm_dir,
+        vm_id,
+        identity,
+        write_vm_config_atomically,
+        |vm_dir, document| {
+            crate::vm_boot_identity::write_platform_identity_sidecar_sync(
+                vm_dir,
+                document,
+                "vm.update-platform-identity",
+            )
+        },
+    )
 }
 
 /// Writer-injectable form of [`update_persisted_platform_config`] for tests
 /// that need to model a pre-rename or post-rename durability failure.
+#[cfg_attr(not(test), allow(dead_code))]
 fn update_persisted_platform_config_with_writer<W>(
     vm_dir: &Path,
     vm_id: &str,
     identity: &chv_common::platform::PlatformIdentity,
-    mut write_config: W,
+    write_config: W,
 ) -> Result<bool, ChvError>
 where
     W: FnMut(&Path, &str) -> Result<(), AtomicWriteError>,
+{
+    update_persisted_platform_config_with_writers(
+        vm_dir,
+        vm_id,
+        identity,
+        write_config,
+        |vm_dir, document| {
+            crate::vm_boot_identity::write_platform_identity_sidecar_sync(
+                vm_dir,
+                document,
+                "vm.update-platform-identity",
+            )
+        },
+    )
+}
+
+/// Config- and sidecar-writer injectable form of
+/// [`update_persisted_platform_config`] for tests that need to model config
+/// or sidecar write failures without a faulty filesystem.
+fn update_persisted_platform_config_with_writers<W, S>(
+    vm_dir: &Path,
+    vm_id: &str,
+    identity: &chv_common::platform::PlatformIdentity,
+    mut write_config: W,
+    mut write_sidecar: S,
+) -> Result<bool, ChvError>
+where
+    W: FnMut(&Path, &str) -> Result<(), AtomicWriteError>,
+    S: FnMut(&Path, &crate::vm_boot_identity::PersistedVmBootIdentity) -> Result<(), ChvError>,
 {
     identity
         .validate_with_vm_id(vm_id)
@@ -7806,7 +8228,14 @@ where
                 path.display()
             ),
         })?;
-    if !rewrite_persisted_platform_payload(&mut payload, vm_id, identity)? {
+    let payload_changed = rewrite_persisted_platform_payload(&mut payload, vm_id, identity)?;
+    let sidecar_sync =
+        crate::vm_boot_identity::prepare_platform_identity_sidecar_sync(vm_dir, vm_id, identity)?;
+    if !payload_changed {
+        if let Some(sync) = &sidecar_sync {
+            write_sidecar(vm_dir, &sync.next)?;
+            return Ok(true);
+        }
         return Ok(false);
     }
     let serialized = serde_json::to_string(&payload).map_err(|error| ChvError::Internal {
@@ -7824,50 +8253,44 @@ where
             ),
         });
     }
-    match write_config(&path, &serialized) {
-        Ok(()) => {}
-        Err(AtomicWriteError::BeforeRename(error)) => {
-            return Err(ChvError::Internal {
-                reason: format!(
-                    "cannot persist platform identity to {}: {error}",
-                    path.display()
-                ),
-            });
-        }
-        Err(AtomicWriteError::AfterRename(error)) => {
-            return Err(ChvError::OutcomeUnknown {
-                operation: "vm.update-platform-identity".to_string(),
-                reason: format!(
-                    "persisted vm-config {} was renamed but durability is uncertain: {error}",
-                    path.display()
-                ),
-            });
-        }
-    }
-    let readback = std::fs::read_to_string(&path).map_err(|error| ChvError::OutcomeUnknown {
-        operation: "vm.update-platform-identity".to_string(),
-        reason: format!(
-            "updated vm-config {} could not be read back after rename: {error}",
-            path.display()
-        ),
-    })?;
-    let readback_payload: serde_json::Value =
-        serde_json::from_str(&readback).map_err(|error| ChvError::OutcomeUnknown {
-            operation: "vm.update-platform-identity".to_string(),
-            reason: format!(
-                "updated vm-config {} could not be reparsed after rename: {error}",
-                path.display()
-            ),
+    let mut verify_readback = |readback_path: &Path| -> Result<(), String> {
+        let readback = std::fs::read_to_string(readback_path).map_err(|error| {
+            format!(
+                "updated vm-config {} could not be read back after rename: {error}",
+                readback_path.display()
+            )
         })?;
-    if !persisted_platform_matches_identity(&readback_payload, vm_id, identity)? {
-        return Err(ChvError::OutcomeUnknown {
-            operation: "vm.update-platform-identity".to_string(),
-            reason: format!(
+        let readback_payload: serde_json::Value =
+            serde_json::from_str(&readback).map_err(|error| {
+                format!(
+                    "updated vm-config {} could not be reparsed after rename: {error}",
+                    readback_path.display()
+                )
+            })?;
+        match persisted_platform_matches_identity(&readback_payload, vm_id, identity) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!(
                 "updated vm-config {} readback did not converge to the target platform identity",
-                path.display()
-            ),
-        });
-    }
+                readback_path.display()
+            )),
+            Err(error) => Err(format!(
+                "updated vm-config {} readback could not verify the target platform identity: {error}",
+                readback_path.display()
+            )),
+        }
+    };
+    persist_config_and_sidecar(
+        vm_dir,
+        &body,
+        &serialized,
+        sidecar_sync.as_ref(),
+        "vm.update-platform-identity",
+        PersistedConfigWriters {
+            write_config: &mut write_config,
+            write_sidecar: &mut write_sidecar,
+            verify_readback: &mut verify_readback,
+        },
+    )?;
     Ok(true)
 }
 
@@ -8320,31 +8743,78 @@ fn persist_create_vm_artifacts_with_payload(
     vm_dir: &Path,
     payload_body: &str,
 ) -> Result<(), ChvError> {
+    // Preserve any existing regular sidecar before create mutates it so a
+    // later vm-config failure restores prior durable identity state instead
+    // of deleting or losing it.
+    let previous_boot_identity =
+        crate::vm_boot_identity::snapshot_boot_identity_for_rollback(vm_dir)?;
     let metadata = build_persisted_network_attachment_metadata(config)?;
-    let metadata_path = vm_dir.join(VM_NETWORK_METADATA_FILE_NAME);
     let wrote_metadata = !metadata.is_empty();
     if wrote_metadata {
         write_network_attachment_metadata_confined(vm_dir, &metadata)?;
-    } else if let Err(error) = std::fs::remove_file(&metadata_path) {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            warn!(
-                vm_id = %config.vm_id,
-                path = %metadata_path.display(),
-                %error,
-                "failed to remove stale network attachment metadata during create"
-            );
-        }
+    } else {
+        remove_confined_regular_file_best_effort(
+            vm_dir,
+            VM_NETWORK_METADATA_FILE_NAME,
+            &config.vm_id,
+            "stale network attachment metadata during create",
+        );
     }
+    let _wrote_boot_identity = match crate::vm_boot_identity::persist_boot_identity_confined(
+        vm_dir, config,
+    ) {
+        Ok(wrote) => wrote,
+        Err(error) => {
+            if wrote_metadata {
+                remove_confined_regular_file_best_effort(
+                    vm_dir,
+                    VM_NETWORK_METADATA_FILE_NAME,
+                    &config.vm_id,
+                    "network attachment metadata rollback after boot identity failure",
+                );
+            }
+            return match crate::vm_boot_identity::restore_boot_identity_snapshot(
+                    vm_dir,
+                    previous_boot_identity.as_deref(),
+                ) {
+                    Ok(()) => Err(error),
+                    Err(rollback_error) => Err(ChvError::OutcomeUnknown {
+                        operation: "vm.create".to_string(),
+                        reason: format!(
+                            "cannot persist durable boot identity for vm {}: {error}; restoring prior sidecar failed: {rollback_error}",
+                            config.vm_id
+                        ),
+                    }),
+                };
+        }
+    };
     if let Err(error) = write_vm_config_file_confined(vm_dir, payload_body) {
         if wrote_metadata {
-            let _ = std::fs::remove_file(&metadata_path);
+            remove_confined_regular_file_best_effort(
+                vm_dir,
+                VM_NETWORK_METADATA_FILE_NAME,
+                &config.vm_id,
+                "network attachment metadata rollback after config persistence failure",
+            );
         }
-        return Err(ChvError::Internal {
-            reason: format!(
-                "cannot persist vm-config.json for vm {}: {error}",
-                config.vm_id
-            ),
-        });
+        return match crate::vm_boot_identity::restore_boot_identity_snapshot(
+            vm_dir,
+            previous_boot_identity.as_deref(),
+        ) {
+            Ok(()) => Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist vm-config.json for vm {}: {error}",
+                    config.vm_id
+                ),
+            }),
+            Err(rollback_error) => Err(ChvError::OutcomeUnknown {
+                operation: "vm.create".to_string(),
+                reason: format!(
+                    "cannot persist vm-config.json for vm {}: {error}; restoring prior boot identity sidecar failed: {rollback_error}",
+                    config.vm_id
+                ),
+            }),
+        };
     }
     Ok(())
 }
@@ -8593,13 +9063,20 @@ pub(crate) async fn persist_network_attachment_update(
                     restore_failures.push("metadata: cannot open vm dir".to_string());
                 }
             }
-            None => {
-                if let Err(error) = std::fs::remove_file(&metadata_path) {
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        restore_failures.push(format!("metadata remove: {error}"));
-                    }
+            None => match restore_marker::ConfinedVmDir::open(vm_dir).and_then(|confined| {
+                confined.remove_regular_file_checked(VM_NETWORK_METADATA_FILE_NAME)
+            }) {
+                Ok(
+                    restore_marker::ConfinedRegularFileCleanup::Removed
+                    | restore_marker::ConfinedRegularFileCleanup::Missing,
+                ) => {}
+                Ok(restore_marker::ConfinedRegularFileCleanup::NotRegular) => {
+                    restore_failures.push(
+                        "metadata remove: refusing to remove non-regular artifact".to_string(),
+                    );
                 }
-            }
+                Err(error) => restore_failures.push(format!("metadata remove: {error}")),
+            },
         }
         if let Err(error) = write_vm_config_file_confined(vm_dir, &old_config_body) {
             restore_failures.push(format!("vm-config: {error}"));
@@ -11934,6 +12411,42 @@ impl ProcessCloudHypervisorAdapter {
             })?
             .to_path_buf();
 
+        let config_path = vm_config_file(&vm_dir);
+        let body = tokio::fs::read_to_string(&config_path).await.map_err(|e| {
+            ChvError::Internal {
+                reason: format!(
+                    "cannot restart vm {}: no persisted cloud-hypervisor config at {} ({}); re-create the VM",
+                    vm_id,
+                    config_path.display(),
+                    e
+                ),
+            }
+        })?;
+        let persisted_boot_config =
+            restore_marker::parse_strict_json(body.as_bytes(), "persisted vm config").map_err(
+                |reason| ChvError::Internal {
+                    reason: format!(
+                        "cannot restart vm {}: persisted cloud-hypervisor config is malformed: {}",
+                        vm_id, reason
+                    ),
+                },
+            )?;
+        {
+            let boot_vm_dir = vm_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::vm_boot_identity::validate_persisted_boot_identity(
+                    &boot_vm_dir,
+                    &persisted_boot_config,
+                )
+            })
+            .await
+            .map_err(|error| ChvError::Internal {
+                reason: format!(
+                    "boot identity validation task failed for vm {}: {}",
+                    vm_id, error
+                ),
+            })??;
+        }
         // Stale sockets from an unclean VMM death would fail both binds
         // (api socket, serial listener). Only ever files this adapter
         // owns. The vsock device socket has the same hazard (the muxer
@@ -11969,17 +12482,6 @@ impl ProcessCloudHypervisorAdapter {
             }
         }
 
-        let config_path = vm_config_file(&vm_dir);
-        let body = tokio::fs::read_to_string(&config_path).await.map_err(|e| {
-            ChvError::Internal {
-                reason: format!(
-                    "cannot restart vm {}: no persisted cloud-hypervisor config at {} ({}); re-create the VM",
-                    vm_id,
-                    config_path.display(),
-                    e
-                ),
-            }
-        })?;
         // #1032: `Off`/`Null` persisted serial modes have no console endpoint
         // on the new VMM either. Do not try to attach one, and skip the
         // liveness gate (reported as unobservable, never Healthy).
@@ -12190,6 +12692,7 @@ impl ProcessCloudHypervisorAdapter {
             current_generation,
         );
 
+        let boot_started = std::time::Instant::now();
         let (boot_status, boot_body) =
             Self::ch_api_request_with_body(&api_socket, "PUT", "/api/v1/vm.boot", None).await?;
         if boot_status != 200 && boot_status != 204 {
@@ -12208,11 +12711,12 @@ impl ProcessCloudHypervisorAdapter {
         // pending state and require a kernel banner at/after the watermark.
         self.clear_boot_liveness_pending(vm_id);
         let observation = if capture_enabled {
-            self.await_fresh_boot_liveness(
+            self.await_fresh_boot_liveness_timed(
                 vm_id,
                 vmm_pid,
                 boot_watermark,
                 &vm_console_log(&vm_dir),
+                boot_started,
             )
             .await?;
             BootObservation::Observed
@@ -12323,6 +12827,7 @@ impl ProcessCloudHypervisorAdapter {
         // producer was already retired. The failure path below re-establishes
         // capture forward on a fresh generation; it never restores the old
         // runtime handle.
+        let boot_started = std::time::Instant::now();
         let reboot_result = async {
             let (status, boot_body) =
                 Self::ch_api_request_with_body(&api_socket, "PUT", "/api/v1/vm.reboot", None)
@@ -12455,8 +12960,14 @@ impl ProcessCloudHypervisorAdapter {
             let vm_dir = vm_dir
                 .as_deref()
                 .ok_or_else(|| self.missing_console_generation_error(vm_id))?;
-            self.await_fresh_boot_liveness(vm_id, vmm_pid, boot_watermark, &vm_console_log(vm_dir))
-                .await?;
+            self.await_fresh_boot_liveness_timed(
+                vm_id,
+                vmm_pid,
+                boot_watermark,
+                &vm_console_log(vm_dir),
+                boot_started,
+            )
+            .await?;
             BootObservation::Observed
         } else {
             self.warn_unobservable_liveness_once(vm_id);
@@ -12901,12 +13412,17 @@ impl ProcessCloudHypervisorAdapter {
         }
         let persisted = restore_marker::read_vm_config_json(vm_dir)
             .map_err(|reason| Self::marker_precondition("RESTORE_CONFIG_INVALID", reason))?;
-        restore_marker::validate_snapshot_config_against_persisted(
+        crate::vm_boot_identity::validate_restore_boot_contract(
+            vm_dir,
             &inspected.config,
             &persisted,
-            vm_dir,
         )
-        .map_err(|reason| Self::marker_precondition("RESTORE_MARKER_SNAPSHOT_INVALID", reason))?;
+        .map_err(|error| match error {
+            error @ ChvError::Precondition { .. } => error,
+            other => {
+                Self::marker_precondition("RESTORE_MARKER_SNAPSHOT_INVALID", other.to_string())
+            }
+        })?;
         inspected
             .canonical_path
             .to_str()
@@ -13343,14 +13859,17 @@ impl ProcessCloudHypervisorAdapter {
             field: "snapshot_dir".to_string(),
             reason,
         })?;
-        restore_marker::validate_snapshot_config_against_persisted(
+        crate::vm_boot_identity::validate_restore_boot_contract(
+            &vm_dir,
             &inspected.config,
             &persisted,
-            &vm_dir,
         )
-        .map_err(|reason| ChvError::InvalidArgument {
-            field: "snapshot_dir".to_string(),
-            reason,
+        .map_err(|error| match error {
+            error @ ChvError::Precondition { .. } => error,
+            other => ChvError::InvalidArgument {
+                field: "snapshot_dir".to_string(),
+                reason: other.to_string(),
+            },
         })?;
         let staged = restore_marker::stage_confined_snapshot(&vms_root, vm_id, snapshot_dir)
             .map_err(|reason| ChvError::InvalidArgument {
@@ -13363,14 +13882,17 @@ impl ProcessCloudHypervisorAdapter {
                 reason: "staged snapshot canonical path changed unexpectedly".to_string(),
             });
         }
-        restore_marker::validate_snapshot_config_against_persisted(
+        crate::vm_boot_identity::validate_restore_boot_contract(
+            &vm_dir,
             &staged.config,
             &persisted,
-            &vm_dir,
         )
-        .map_err(|reason| ChvError::InvalidArgument {
-            field: "snapshot_dir".to_string(),
-            reason,
+        .map_err(|error| match error {
+            error @ ChvError::Precondition { .. } => error,
+            other => ChvError::InvalidArgument {
+                field: "snapshot_dir".to_string(),
+                reason: other.to_string(),
+            },
         })?;
         #[cfg(test)]
         if self.crash_after_restore_staging {
@@ -14098,6 +14620,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         operation_id: Option<&str>,
     ) -> Result<String, ChvError> {
         let mut __guard = VmOpGuard::new("create");
+        let mut __boot_guard = VmBootOpGuard::new(boot_mode_label_from_config(config));
         // Serialize with the other lifecycle ops for this VM (see
         // `lifecycle_locks`): a concurrent stop/delete/start while this
         // create runs must not interleave process spawns and socket
@@ -14282,9 +14805,30 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         {
             let _ = child.start_kill();
             let _ = child.wait().await;
-            let _ = std::fs::remove_file(vm_config_file(vm_runtime_dir));
-            let _ = std::fs::remove_file(vm_runtime_dir.join(VM_NETWORK_METADATA_FILE_NAME));
-            let _ = std::fs::remove_file(vm_runtime_dir.join(VM_PID_FILE_NAME));
+            remove_confined_regular_file_best_effort(
+                vm_runtime_dir,
+                VM_CONFIG_FILE_NAME,
+                &config.vm_id,
+                "vm config cleanup after create persistence failure",
+            );
+            remove_confined_regular_file_best_effort(
+                vm_runtime_dir,
+                VM_NETWORK_METADATA_FILE_NAME,
+                &config.vm_id,
+                "network attachment metadata cleanup after create persistence failure",
+            );
+            remove_confined_regular_file_best_effort(
+                vm_runtime_dir,
+                crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME,
+                &config.vm_id,
+                "boot identity sidecar cleanup after create persistence failure",
+            );
+            remove_confined_regular_file_best_effort(
+                vm_runtime_dir,
+                VM_PID_FILE_NAME,
+                &config.vm_id,
+                "pidfile cleanup after create persistence failure",
+            );
             remove_confined_socket_best_effort(
                 &config.api_socket_path,
                 &config.vm_id,
@@ -14355,6 +14899,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 ),
             });
         }
+        __boot_guard.record_stage(chv_observability::VmBootStage::CreateToVmmCreated);
 
         // Acquire the guest serial-console I/O endpoint — guest output is
         // read from it and user keystrokes are written to it. Socket mode
@@ -14481,6 +15026,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         self.ensure_vsock_relay(&config.vm_id, Some(vm_runtime_dir))
             .await;
 
+        __boot_guard.mark_succeeded();
         __guard.succeeded = true;
         Ok(config.vm_id.clone())
     }
@@ -14500,9 +15046,14 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // is re-restored from the confined snapshot (never `/vm.create`), and
         // a malformed/inconsistent marker fails closed.
         if let Some((vm_dir, marker)) = self.read_restore_marker_for_vm(vm_id)? {
-            return self
+            let mut __boot_guard = VmBootOpGuard::new(boot_mode_label_from_vm_dir(&vm_dir));
+            let result = self
                 .start_vm_from_restore_marker(vm_id, &vm_dir, &marker, operation_id, &mut __guard)
                 .await;
+            if result.is_ok() {
+                __boot_guard.mark_succeeded();
+            }
+            return result;
         }
 
         // Clean guest poweroff normally leaves the VMM alive under
@@ -14522,6 +15073,13 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         if !self.vms.read().await.contains_key(vm_id) {
             self.readopt_stopped_vm(vm_id, operation_id).await?;
         }
+        let boot_mode_label = {
+            let vms = self.vms.read().await;
+            vms.get(vm_id)
+                .and_then(|proc| proc.api_socket.parent().map(boot_mode_label_from_vm_dir))
+                .unwrap_or(chv_observability::VmBootModeLabel::Firmware)
+        };
+        let mut __boot_guard = VmBootOpGuard::new(boot_mode_label);
         let liveness = {
             let mut vms = self.vms.write().await;
             let Some(proc) = vms.get_mut(vm_id) else {
@@ -14537,6 +15095,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             Liveness::Exited => {
                 info!(vm_id = %vm_id, op = operation_id.unwrap_or("-"), "vmm process exited, re-spawning");
                 let observation = self.respawn_vmm(vm_id, operation_id).await?;
+                __boot_guard.mark_succeeded();
                 __guard.succeeded = true;
                 return Ok(observation);
             }
@@ -14661,6 +15220,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 // Idempotent success: VM is already in the desired state.
                 // The guard's succeeded flag must be set on every Ok return
                 // so RED metrics classify this as ok, not err.
+                __boot_guard.mark_succeeded();
                 __guard.succeeded = true;
                 return Ok(observation);
             }
@@ -14738,6 +15298,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         let boot_generation =
             self.require_capture_generation(vm_id, capture_enabled, boot_generation)?;
 
+        let boot_started = std::time::Instant::now();
         let (boot_status, boot_body) =
             Self::ch_api_request_with_body(&api_socket, "PUT", "/api/v1/vm.boot", None).await?;
         if boot_status != 200 && boot_status != 204 {
@@ -14792,8 +15353,14 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         let observation = if capture_enabled {
             let (vmm_pid, watermark, console_log) =
                 boot_generation.ok_or_else(|| self.missing_console_generation_error(vm_id))?;
-            self.await_fresh_boot_liveness(vm_id, vmm_pid, watermark, &console_log)
-                .await?;
+            self.await_fresh_boot_liveness_timed(
+                vm_id,
+                vmm_pid,
+                watermark,
+                &console_log,
+                boot_started,
+            )
+            .await?;
             BootObservation::Observed
         } else {
             self.warn_unobservable_liveness_once(vm_id);
@@ -14806,6 +15373,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // idempotent path below).
         self.ensure_vsock_relay(vm_id, api_socket.parent()).await;
 
+        __boot_guard.mark_succeeded();
         __guard.succeeded = true;
         Ok(observation)
     }
@@ -15114,6 +15682,12 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 VM_NETWORK_METADATA_FILE_NAME,
                 vm_id,
                 "deleted vm network attachment metadata",
+            );
+            remove_confined_regular_file_best_effort(
+                &vm_dir,
+                crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME,
+                vm_id,
+                "deleted vm boot identity sidecar",
             );
         }
         // G5: the VM (and with it the vsock device and its host-side
@@ -18267,14 +18841,28 @@ impl ProcessCloudHypervisorAdapter {
                 .ok()
                 .and_then(|info| info.get("config").cloned())
             {
-                Some(config) => {
+                Some(mut config) => {
                     if let Some(vm_dir) = api_socket.parent() {
-                        if let Err(e) = write_vm_config_file_confined(vm_dir, &config.to_string()) {
-                            warn!(
+                        match crate::vm_boot_identity::reconcile_received_vm_config_for_adoption(
+                            vm_dir,
+                            &mut config,
+                        ) {
+                            Ok(()) => {
+                                if let Err(e) =
+                                    write_vm_config_file_confined(vm_dir, &config.to_string())
+                                {
+                                    warn!(
+                                        vm_id = %vm_id,
+                                        error = %e,
+                                        "failed to persist the received vm config; a later respawn will use the standby payload"
+                                    );
+                                }
+                            }
+                            Err(e) => warn!(
                                 vm_id = %vm_id,
                                 error = %e,
-                                "failed to persist the received vm config; a later respawn will use the standby payload"
-                            );
+                                "refusing to persist the received vm config because it does not match the durable destination boot identity; keeping the standby payload"
+                            ),
                         }
                     }
                 }
@@ -18699,6 +19287,12 @@ impl ProcessCloudHypervisorAdapter {
             VM_NETWORK_METADATA_FILE_NAME,
             vm_id,
             "deleted untracked vm network attachment metadata",
+        );
+        remove_confined_regular_file_best_effort(
+            &vm_dir,
+            crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME,
+            vm_id,
+            "deleted untracked vm boot identity sidecar",
         );
         info!(
             vm_id = %vm_id,
@@ -19219,6 +19813,11 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         };
         let rebuilt = build_vm_create_payload(&resumed, None, &vm_dir).unwrap();
         assert_eq!(rebuilt["disks"][0]["image_type"], "Qcow2");
@@ -19347,6 +19946,11 @@ done
                 hypervisor_overrides: None,
                 vsock: None,
                 platform_identity: None,
+
+                boot_mode: None,
+                initramfs_path: None,
+                cmdline: None,
+                boot_identity: None,
             },
             None,
             &vm_dir,
@@ -19486,6 +20090,11 @@ done
                 hypervisor_overrides: None,
                 vsock: None,
                 platform_identity: None,
+
+                boot_mode: None,
+                initramfs_path: None,
+                cmdline: None,
+                boot_identity: None,
             },
             None,
             &vm_dir,
@@ -31252,6 +31861,11 @@ done
         let vm_dir = runtime_root.join("vms").join("vm-orphan");
         std::fs::create_dir_all(&vm_dir).unwrap();
         std::fs::write(vm_config_file(&vm_dir), r#"{"cpus":1}"#).unwrap();
+        std::fs::write(
+            vm_dir.join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME),
+            "{}",
+        )
+        .unwrap();
         let api_socket = vm_dir.join("vm.sock");
 
         // RAII (see `StandinVmm`): the guard reaps the whole group on
@@ -31275,6 +31889,12 @@ done
             "pid file must be removed after the reap"
         );
         assert!(!api_socket.exists(), "api socket must be removed");
+        assert!(
+            !vm_dir
+                .join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME)
+                .exists(),
+            "untracked boot identity sidecar must be removed"
+        );
 
         // (group teardown is the guard's Drop — it also reaps the sleep
         // child orphaned when the adapter reaped only the shell)
@@ -31295,6 +31915,11 @@ done
         drop(std::os::unix::net::UnixListener::bind(&api_socket).unwrap());
         std::fs::write(vm_dir.join("ch.pid"), "12345").unwrap();
         std::fs::write(vm_dir.join("vm-config.json"), "{}").unwrap();
+        std::fs::write(
+            vm_dir.join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME),
+            "{}",
+        )
+        .unwrap();
 
         let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
         let (fanout, _) = ConsoleFanout::new(Vec::new());
@@ -31324,6 +31949,12 @@ done
         assert!(
             !vm_dir.join("vm-config.json").exists(),
             "persisted config must be removed"
+        );
+        assert!(
+            !vm_dir
+                .join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME)
+                .exists(),
+            "boot identity sidecar must be removed"
         );
         assert!(!adapter.vms.read().await.contains_key("vm-del"));
     }
@@ -31469,6 +32100,11 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         };
         let err = adapter.ensure_no_live_vmm(&cfg).await.unwrap_err();
         match &err {
@@ -31512,6 +32148,11 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         };
         let err = adapter.ensure_no_live_vmm(&cfg_anon).await.unwrap_err();
         match &err {
@@ -31545,6 +32186,11 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         };
         let err = adapter.validate_vm_config(&cfg).unwrap_err();
         assert!(matches!(err, ChvError::InvalidArgument { field, .. } if field == "kernel_path"));
@@ -31581,6 +32227,11 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         };
         adapter.validate_vm_config(&cfg).unwrap();
     }
@@ -31628,6 +32279,11 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         };
 
         let adapter = ProcessCloudHypervisorAdapter::new(chv_bin);
@@ -31665,6 +32321,11 @@ done
                 socket_path: dir.path().join("vms/vm-vsock/vsock.sock"),
             }),
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         };
         let payload =
             build_vm_create_payload(&cfg, None, dir.path().join("vms/vm-vsock").as_path()).unwrap();
@@ -31705,6 +32366,11 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         };
         let payload =
             build_vm_create_payload(&cfg, None, dir.path().join("vms/vm-plain").as_path()).unwrap();
@@ -31743,6 +32409,11 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         };
         let payload = build_vm_create_payload(&cfg, None, &vm_dir).unwrap();
         assert_eq!(
@@ -31825,6 +32496,11 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         };
         let disk = |path: &str, image_type: Option<&str>| VmDiskConfig {
             path: PathBuf::from(path),
@@ -31891,6 +32567,11 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         };
         let payload = build_vm_create_payload(&cfg, Some(&seed_path), &vm_dir).unwrap();
         assert_eq!(
@@ -31958,6 +32639,11 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         };
 
         let plain = build_vm_create_payload(&base, None, &vm_dir).unwrap();
@@ -33404,6 +34090,469 @@ done
             uuid: "550e8400-e29b-41d4-a716-446655440000".to_string(),
             oem_strings: vec!["asset-01".to_string(), "rack-2".to_string()],
         }
+    }
+
+    fn write_boot_identity_sidecar(
+        vm_dir: &Path,
+        platform: Option<&chv_common::platform::PlatformIdentity>,
+    ) -> crate::vm_boot_identity::PersistedVmBootIdentity {
+        let document = crate::vm_boot_identity::PersistedVmBootIdentity {
+            version: 1,
+            boot: cellhv_core_types::VmBootSpecV1::DirectKernel {
+                boot_set: cellhv_core_types::BootArtifactSetRef::new(format!(
+                    "sha256:{}",
+                    "c".repeat(64)
+                ))
+                .unwrap(),
+                cmdline: "console=ttyS0 root=/dev/vda1 rw".to_string(),
+            },
+            platform_identity: platform.cloned(),
+        };
+        std::fs::write(
+            vm_dir.join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+        document
+    }
+
+    fn sidecar_platform(vm_dir: &Path) -> Option<chv_common::platform::PlatformIdentity> {
+        crate::vm_boot_identity::read_boot_identity(vm_dir)
+            .unwrap()
+            .expect("boot identity sidecar")
+            .platform_identity
+    }
+
+    /// #1253 finding 6: platform-only persisted updates synchronize the
+    /// existing boot identity sidecar (including None -> Some) while preserving
+    /// the sidecar version/boot contract and keeping legacy/no-sidecar VMs
+    /// untouched. A config that already matches still repairs a stale sidecar.
+    #[test]
+    fn update_persisted_platform_config_syncs_existing_boot_identity_sidecar() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-platform-sidecar";
+        let vm_dir = dir.path().join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+        let original = compute_update_payload(1, 1024);
+        std::fs::write(&config_path, original.to_string()).unwrap();
+        let sidecar_before = write_boot_identity_sidecar(&vm_dir, None);
+        let identity = platform_identity_fixture(vm_id);
+
+        assert!(update_persisted_platform_config(&vm_dir, vm_id, &identity).unwrap());
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted["platform"],
+            serde_json::json!({
+                "system_uuid": identity.uuid,
+                "system_serial_number": vm_id,
+                "oem_strings": identity.oem_strings,
+            })
+        );
+        assert_eq!(persisted["payload"], original["payload"]);
+        let sidecar = crate::vm_boot_identity::read_boot_identity(&vm_dir)
+            .unwrap()
+            .expect("sidecar");
+        assert_eq!(sidecar.version, 1);
+        assert_eq!(sidecar.boot, sidecar_before.boot);
+        assert_eq!(sidecar.platform_identity.as_ref(), Some(&identity));
+        let sidecar_value: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(vm_dir.join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sidecar_value,
+            serde_json::json!({
+                "version": 1,
+                "boot": {
+                    "version": 1,
+                    "mode": "direct_kernel",
+                    "boot_set": { "digest": format!("sha256:{}", "c".repeat(64)) },
+                    "cmdline": "console=ttyS0 root=/dev/vda1 rw",
+                },
+                "platform_identity": {
+                    "uuid": identity.uuid,
+                    "oem_strings": identity.oem_strings,
+                },
+            }),
+            "sidecar version/boot/strict shape must be preserved"
+        );
+
+        // Both config and sidecar converged: idempotent no-op.
+        let config_before = std::fs::read(&config_path).unwrap();
+        let sidecar_bytes =
+            std::fs::read(vm_dir.join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME))
+                .unwrap();
+        assert!(!update_persisted_platform_config(&vm_dir, vm_id, &identity).unwrap());
+        assert_eq!(std::fs::read(&config_path).unwrap(), config_before);
+        assert_eq!(
+            std::fs::read(vm_dir.join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME))
+                .unwrap(),
+            sidecar_bytes
+        );
+
+        // Config already matches canonical platform, but the sidecar is stale:
+        // the update repairs the sidecar without rewriting vm-config.json.
+        write_boot_identity_sidecar(&vm_dir, None);
+        assert!(update_persisted_platform_config(&vm_dir, vm_id, &identity).unwrap());
+        assert_eq!(std::fs::read(&config_path).unwrap(), config_before);
+        assert_eq!(sidecar_platform(&vm_dir), Some(identity.clone()));
+
+        // Legacy VM without a sidecar: only vm-config.json is updated.
+        let legacy_vm_id = "vm-platform-sidecar-legacy";
+        let legacy_dir = dir.path().join("vms").join(legacy_vm_id);
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_config = vm_config_file(&legacy_dir);
+        std::fs::write(&legacy_config, compute_update_payload(1, 1024).to_string()).unwrap();
+        let legacy_identity = platform_identity_fixture(legacy_vm_id);
+        assert!(
+            update_persisted_platform_config(&legacy_dir, legacy_vm_id, &legacy_identity).unwrap()
+        );
+        assert!(
+            !legacy_dir
+                .join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME)
+                .exists(),
+            "legacy VM must not acquire a sidecar"
+        );
+    }
+
+    /// #1253 finding 6: compute-with-platform persisted updates synchronize the
+    /// existing boot identity sidecar on both rewrite and compute-no-op paths,
+    /// while compute-only updates (platform=None) leave the sidecar unchanged.
+    #[test]
+    fn update_persisted_compute_config_with_platform_syncs_existing_sidecar() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-compute-platform-sidecar";
+        let vm_dir = dir.path().join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+        std::fs::write(&config_path, compute_update_payload(1, 1024).to_string()).unwrap();
+        let sidecar_before = write_boot_identity_sidecar(&vm_dir, None);
+        let identity = platform_identity_fixture(vm_id);
+
+        update_persisted_compute_config(&vm_dir, 4, 4096, Some(&identity)).unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted.pointer("/cpus/boot_vcpus"),
+            Some(&serde_json::json!(4))
+        );
+        assert_eq!(
+            persisted.pointer("/memory/size"),
+            Some(&serde_json::json!(4096))
+        );
+        assert_eq!(
+            persisted["platform"],
+            serde_json::json!({
+                "system_uuid": identity.uuid,
+                "system_serial_number": vm_id,
+                "oem_strings": identity.oem_strings,
+            })
+        );
+        let sidecar = crate::vm_boot_identity::read_boot_identity(&vm_dir)
+            .unwrap()
+            .expect("sidecar");
+        assert_eq!(sidecar.version, 1);
+        assert_eq!(sidecar.boot, sidecar_before.boot);
+        assert_eq!(sidecar.platform_identity, Some(identity.clone()));
+
+        // Compute-only update must preserve the existing sidecar (even when
+        // its platform_identity is still absent).
+        write_boot_identity_sidecar(&vm_dir, None);
+        update_persisted_compute_config(&vm_dir, 6, 8192, None).unwrap();
+        assert_eq!(sidecar_platform(&vm_dir), None);
+
+        // Compute already converged and config platform matches, but sidecar is
+        // stale: the no-op path still synchronizes the sidecar.
+        let config_before = std::fs::read(&config_path).unwrap();
+        update_persisted_compute_config(&vm_dir, 6, 8192, Some(&identity)).unwrap();
+        assert_eq!(std::fs::read(&config_path).unwrap(), config_before);
+        assert_eq!(sidecar_platform(&vm_dir), Some(identity));
+    }
+
+    /// #1253 finding 6: corrupt/symlinked sidecars fail closed with a typed
+    /// BOOT_IDENTITY_INVALID refusal before any persisted config write, and
+    /// pre-/post-rename writer failures leave the sidecar unsynchronized.
+    #[test]
+    fn persisted_update_sidecar_sync_failures_are_typed_and_preserve_config() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-sidecar-failure";
+        let vm_dir = dir.path().join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+        let original = compute_update_payload(1, 1024).to_string();
+        std::fs::write(&config_path, &original).unwrap();
+        let identity = platform_identity_fixture(vm_id);
+        let sidecar_path = vm_dir.join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME);
+
+        std::fs::write(&sidecar_path, b"{not-json").unwrap();
+        for error in [
+            update_persisted_platform_config(&vm_dir, vm_id, &identity).unwrap_err(),
+            update_persisted_compute_config(&vm_dir, 4, 4096, Some(&identity)).unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, ChvError::Precondition { ref code, .. } if code == "BOOT_IDENTITY_INVALID"),
+                "expected BOOT_IDENTITY_INVALID, got {error:?}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+
+        // Symlinked sidecar fails closed before config mutation too.
+        let outside = dir.path().join("outside-sidecar.json");
+        write_boot_identity_sidecar(&vm_dir, None);
+        std::fs::rename(&sidecar_path, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &sidecar_path).unwrap();
+        let error = update_persisted_platform_config(&vm_dir, vm_id, &identity).unwrap_err();
+        assert!(
+            matches!(error, ChvError::Precondition { ref code, .. } if code == "BOOT_IDENTITY_INVALID"),
+            "expected BOOT_IDENTITY_INVALID, got {error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+        std::fs::remove_file(&sidecar_path).unwrap();
+
+        // Writer-injected pre-/post-rename behavior is preserved and the
+        // prepared sidecar is never committed on a failed config write.
+        write_boot_identity_sidecar(&vm_dir, None);
+        let pre_error = super::update_persisted_compute_config_with_writer(
+            &vm_dir,
+            4,
+            4096,
+            Some(&identity),
+            |_, _| {
+                Err(super::AtomicWriteError::BeforeRename(
+                    std::io::Error::other("injected pre-rename failure"),
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(pre_error, ChvError::Internal { .. }),
+            "compute pre-rename must remain Internal, got {pre_error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+        assert_eq!(sidecar_platform(&vm_dir), None);
+
+        let post_error = super::update_persisted_compute_config_with_writer(
+            &vm_dir,
+            4,
+            4096,
+            Some(&identity),
+            |_, _| {
+                Err(super::AtomicWriteError::AfterRename(std::io::Error::other(
+                    "injected post-rename failure",
+                )))
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                post_error,
+                ChvError::OutcomeUnknown { ref operation, .. } if operation == "vm.update-compute"
+            ),
+            "compute post-rename must remain OutcomeUnknown(vm.update-compute), got {post_error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+        assert_eq!(sidecar_platform(&vm_dir), None);
+
+        let platform_pre = super::update_persisted_platform_config_with_writer(
+            &vm_dir,
+            vm_id,
+            &identity,
+            |_, _| {
+                Err(super::AtomicWriteError::BeforeRename(
+                    std::io::Error::other("injected pre-rename failure"),
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(platform_pre, ChvError::Internal { .. }),
+            "platform pre-rename must remain Internal, got {platform_pre:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+        assert_eq!(sidecar_platform(&vm_dir), None);
+
+        let platform_post = super::update_persisted_platform_config_with_writer(
+            &vm_dir,
+            vm_id,
+            &identity,
+            |_, _| {
+                Err(super::AtomicWriteError::AfterRename(std::io::Error::other(
+                    "injected post-rename failure",
+                )))
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                platform_post,
+                ChvError::OutcomeUnknown { ref operation, .. }
+                    if operation == "vm.update-platform-identity"
+            ),
+            "platform post-rename must remain OutcomeUnknown(vm.update-platform-identity), got {platform_post:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+        assert_eq!(sidecar_platform(&vm_dir), None);
+    }
+
+    /// Sidecar write failures after a successful config commit roll back both
+    /// files, and real post-rename/readback config failures restore the
+    /// previous persisted payload instead of leaving config and sidecar
+    /// divergent.
+    #[test]
+    fn persisted_update_sidecar_and_config_failures_roll_back_both_files() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-sidecar-rollback";
+        let vm_dir = dir.path().join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+        let original = compute_update_payload(1, 1024).to_string();
+        std::fs::write(&config_path, &original).unwrap();
+        let identity = platform_identity_fixture(vm_id);
+        let sidecar_path = vm_dir.join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME);
+        let sidecar_before = write_boot_identity_sidecar(&vm_dir, None);
+        let sidecar_bytes_before = std::fs::read(&sidecar_path).unwrap();
+
+        // Sidecar writer fails before writing for compute update.
+        let pre_error = super::update_persisted_compute_config_with_writers(
+            &vm_dir,
+            4,
+            4096,
+            Some(&identity),
+            super::write_vm_config_atomically,
+            |_, _| {
+                Err(ChvError::Internal {
+                    reason: "injected sidecar pre-write failure".to_string(),
+                })
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(pre_error, ChvError::Internal { .. }),
+            "compute sidecar failure must roll back to Internal, got {pre_error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+        assert_eq!(std::fs::read(&sidecar_path).unwrap(), sidecar_bytes_before);
+
+        // Sidecar writer mutates the sidecar then fails (post-rename shape):
+        // both config and previous sidecar are restored.
+        let post_error = super::update_persisted_compute_config_with_writers(
+            &vm_dir,
+            4,
+            4096,
+            Some(&identity),
+            super::write_vm_config_atomically,
+            |dir, document| {
+                std::fs::write(
+                    dir.join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME),
+                    serde_json::to_vec(document).unwrap(),
+                )
+                .unwrap();
+                Err(ChvError::Internal {
+                    reason: "injected sidecar post-write failure".to_string(),
+                })
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(post_error, ChvError::Internal { .. }),
+            "compute sidecar post-write failure must roll back to Internal, got {post_error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+        assert_eq!(std::fs::read(&sidecar_path).unwrap(), sidecar_bytes_before);
+        assert_eq!(
+            crate::vm_boot_identity::read_boot_identity(&vm_dir)
+                .unwrap()
+                .expect("sidecar"),
+            sidecar_before
+        );
+
+        // Platform-owned update: same rollback guarantees.
+        let platform_error = super::update_persisted_platform_config_with_writers(
+            &vm_dir,
+            vm_id,
+            &identity,
+            super::write_vm_config_atomically,
+            |dir, document| {
+                std::fs::write(
+                    dir.join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME),
+                    serde_json::to_vec(document).unwrap(),
+                )
+                .unwrap();
+                Err(ChvError::Internal {
+                    reason: "injected platform sidecar failure".to_string(),
+                })
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(platform_error, ChvError::Internal { .. }),
+            "platform sidecar failure must roll back to Internal, got {platform_error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+        assert_eq!(std::fs::read(&sidecar_path).unwrap(), sidecar_bytes_before);
+
+        // Simulated production post-rename failure: the config file actually
+        // carries the new payload when AfterRename is returned, yet rollback
+        // restores the exact previous payload and the sidecar is untouched.
+        let after_rename_error = super::update_persisted_compute_config_with_writers(
+            &vm_dir,
+            4,
+            4096,
+            Some(&identity),
+            |path, payload| {
+                std::fs::write(path, payload).unwrap();
+                Err(super::AtomicWriteError::AfterRename(std::io::Error::other(
+                    "injected post-rename failure after write",
+                )))
+            },
+            |dir, document| {
+                std::fs::write(
+                    dir.join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME),
+                    serde_json::to_vec(document).unwrap(),
+                )
+                .unwrap();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(after_rename_error, ChvError::OutcomeUnknown { .. }),
+            "post-rename failure must remain OutcomeUnknown, got {after_rename_error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+        assert_eq!(std::fs::read(&sidecar_path).unwrap(), sidecar_bytes_before);
+
+        // Config write succeeds but readback verification fails (writer
+        // persisted a malformed payload): rollback restores the old config and
+        // no sidecar write occurs.
+        let readback_error = super::update_persisted_compute_config_with_writers(
+            &vm_dir,
+            4,
+            4096,
+            Some(&identity),
+            |path, _| {
+                std::fs::write(path, b"{not-json").unwrap();
+                Ok(())
+            },
+            |dir, document| {
+                std::fs::write(
+                    dir.join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME),
+                    serde_json::to_vec(document).unwrap(),
+                )
+                .unwrap();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(readback_error, ChvError::OutcomeUnknown { .. }),
+            "readback failure must remain OutcomeUnknown, got {readback_error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+        assert_eq!(std::fs::read(&sidecar_path).unwrap(), sidecar_bytes_before);
     }
 
     /// #1250: the persisted next-boot platform rewrite removes deprecated
@@ -37531,6 +38680,11 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         };
         let body = build_vm_create_payload(&cfg, None, &vm_dir)
             .unwrap()
@@ -38039,6 +39193,11 @@ done
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         };
 
         // Reserved CID (0-2): rejected — our API layer is the only
@@ -38106,6 +39265,11 @@ done
             }),
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         };
 
         let cpus = build_cpus_config(&cfg);
@@ -40194,8 +41358,11 @@ while True:
             .restore_snapshot_fresh("vm-fresh-tampered", &canonical, Some("op"))
             .await;
         assert!(
-            matches!(result, Err(ChvError::InvalidArgument { .. })),
-            "tampered snapshot config must be refused as InvalidArgument, got {result:?}"
+            matches!(
+                result,
+                Err(ChvError::Precondition { ref code, .. }) if code == "BOOT_SNAPSHOT_MISMATCH"
+            ),
+            "tampered snapshot config must preserve BOOT_SNAPSHOT_MISMATCH, got {result:?}"
         );
         assert!(fake_started_pids(&fixture.vm_dir).is_empty());
         assert!(fake_requests(&fixture.vm_dir).is_empty());
@@ -41595,7 +42762,7 @@ while True:
             .await;
         match result {
             Err(ChvError::Precondition { code, .. }) => {
-                assert_eq!(code, "RESTORE_MARKER_SNAPSHOT_INVALID")
+                assert_eq!(code, "BOOT_SNAPSHOT_MISMATCH")
             }
             other => panic!("tampered marker snapshot must fail closed, got {other:?}"),
         }
@@ -42294,6 +43461,192 @@ while True:
         );
     }
 
+    fn serve_one_vm_info(listener: std::os::unix::net::UnixListener, config: serde_json::Value) {
+        let body = serde_json::json!({ "config": config }).to_string();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = conn.read(&mut request);
+            write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+    }
+
+    fn register_adopt_direct_boot_set(
+        runtime_root: &Path,
+        with_initramfs: bool,
+    ) -> (
+        cellhv_core_types::BootArtifactSetRef,
+        PathBuf,
+        Option<PathBuf>,
+        crate::boot_artifacts::BootArtifactStore,
+    ) {
+        let store = crate::boot_artifacts::boot_artifact_store_for_runtime_dir(runtime_root);
+        let arch = crate::boot_artifacts::current_boot_architecture();
+        let kernel_bytes = b"vm-adopt-test-kernel";
+        let kernel = cellhv_core_types::BootArtifactRef {
+            digest: format!("sha256:{}", chv_common::sha256_hex_bytes(kernel_bytes)),
+            size_bytes: kernel_bytes.len() as u64,
+            media_type: cellhv_core_types::BootArtifactMediaType::Kernel,
+            architecture: arch.to_string(),
+        };
+        store
+            .register_artifact_bytes(&kernel, kernel_bytes)
+            .unwrap();
+        let initramfs = if with_initramfs {
+            let bytes = b"vm-adopt-test-initramfs";
+            let artifact = cellhv_core_types::BootArtifactRef {
+                digest: format!("sha256:{}", chv_common::sha256_hex_bytes(bytes)),
+                size_bytes: bytes.len() as u64,
+                media_type: cellhv_core_types::BootArtifactMediaType::Initramfs,
+                architecture: arch.to_string(),
+            };
+            store.register_artifact_bytes(&artifact, bytes).unwrap();
+            Some(artifact)
+        } else {
+            None
+        };
+        let manifest = cellhv_core_types::BootArtifactSetManifest {
+            version: 1,
+            architecture: arch.to_string(),
+            kernel_release: "6.8.0-adopt-test".to_string(),
+            source_image_digest: format!("sha256:{}", "d".repeat(64)),
+            kernel,
+            initramfs,
+        };
+        let reference = store.register_manifest(&manifest).unwrap();
+        let resolved = store.resolve_boot_set(&reference).unwrap();
+        (
+            reference,
+            resolved.kernel_path,
+            resolved.initramfs_path,
+            store,
+        )
+    }
+
+    #[tokio::test]
+    async fn adopt_received_vm_reconciles_destination_boot_identity_and_preserves_standby_on_mismatch(
+    ) {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let vm_id = "vm-adopt-boot-rewrite";
+        let runtime_root = base.join("runtime");
+        let vm_dir = runtime_root.join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let (set_ref, kernel_path, initramfs_path, _store) =
+            register_adopt_direct_boot_set(&runtime_root, true);
+        let initramfs_path = initramfs_path.expect("initramfs");
+        let identity = chv_common::platform::PlatformIdentity {
+            uuid: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            oem_strings: vec!["asset-adopt".to_string()],
+        };
+        let cmdline = "console=ttyS0 root=/dev/vda1 rw";
+        let sidecar = crate::vm_boot_identity::PersistedVmBootIdentity {
+            version: 1,
+            boot: cellhv_core_types::VmBootSpecV1::DirectKernel {
+                boot_set: set_ref,
+                cmdline: cmdline.to_string(),
+            },
+            platform_identity: Some(identity.clone()),
+        };
+        std::fs::write(
+            vm_dir.join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME),
+            serde_json::to_vec(&sidecar).unwrap(),
+        )
+        .unwrap();
+        let standby = serde_json::json!({ "standby": true }).to_string();
+        std::fs::write(vm_dir.join("vm-config.json"), &standby).unwrap();
+        let api_socket = vm_dir.join("vm.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&api_socket).unwrap();
+        let received = serde_json::json!({
+            "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
+            "memory": {"size": 1024},
+            "payload": {
+                "kernel": "/source/runtime/boot/kernel",
+                "initramfs": "/source/runtime/boot/initramfs",
+                "cmdline": cmdline,
+            },
+            "platform": {
+                "system_uuid": identity.uuid,
+                "system_serial_number": vm_id,
+                "oem_strings": identity.oem_strings,
+            },
+        });
+        serve_one_vm_info(listener, received);
+        let adapter = super::ProcessCloudHypervisorAdapter::new(base.join("chv"));
+        adapter.adopt_received_vm(vm_id, &api_socket).await;
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_dir.join("vm-config.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            persisted["payload"]["kernel"],
+            serde_json::json!(kernel_path.to_string_lossy())
+        );
+        assert_eq!(
+            persisted["payload"]["initramfs"],
+            serde_json::json!(initramfs_path.to_string_lossy())
+        );
+        crate::vm_boot_identity::validate_persisted_boot_identity(&vm_dir, &persisted).unwrap();
+
+        // Differing source platform identity fails closed and leaves the
+        // standby payload untouched for the next respawn.
+        let bad_vm_id = "vm-adopt-boot-mismatch";
+        let bad_vm_dir = runtime_root.join("vms").join(bad_vm_id);
+        std::fs::create_dir_all(&bad_vm_dir).unwrap();
+        let bad_identity = chv_common::platform::PlatformIdentity {
+            uuid: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            oem_strings: vec!["asset-adopt".to_string()],
+        };
+        let bad_sidecar = crate::vm_boot_identity::PersistedVmBootIdentity {
+            version: 1,
+            boot: cellhv_core_types::VmBootSpecV1::DirectKernel {
+                boot_set: match &sidecar.boot {
+                    cellhv_core_types::VmBootSpecV1::DirectKernel { boot_set, .. } => {
+                        boot_set.clone()
+                    }
+                    _ => unreachable!(),
+                },
+                cmdline: cmdline.to_string(),
+            },
+            platform_identity: Some(bad_identity.clone()),
+        };
+        std::fs::write(
+            bad_vm_dir.join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME),
+            serde_json::to_vec(&bad_sidecar).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(bad_vm_dir.join("vm-config.json"), &standby).unwrap();
+        let bad_socket = bad_vm_dir.join("vm.sock");
+        let bad_listener = std::os::unix::net::UnixListener::bind(&bad_socket).unwrap();
+        let mismatched = serde_json::json!({
+            "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
+            "memory": {"size": 1024},
+            "payload": {
+                "kernel": "/source/runtime/boot/kernel",
+                "initramfs": "/source/runtime/boot/initramfs",
+                "cmdline": cmdline,
+            },
+            "platform": {
+                "system_uuid": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+                "system_serial_number": bad_vm_id,
+                "oem_strings": bad_identity.oem_strings,
+            },
+        });
+        serve_one_vm_info(bad_listener, mismatched);
+        adapter.adopt_received_vm(bad_vm_id, &bad_socket).await;
+        assert_eq!(
+            std::fs::read_to_string(bad_vm_dir.join("vm-config.json")).unwrap(),
+            standby,
+            "incompatible received config must preserve the standby payload"
+        );
+    }
+
     #[test]
     fn read_vm_pid_file_rejects_symlinks_nonregular_and_oversized() {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
@@ -42399,6 +43752,11 @@ while True:
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         };
         match adapter.ensure_no_live_vmm(&linked_cfg).await {
             Err(ChvError::Internal { reason }) => assert!(
@@ -42691,6 +44049,11 @@ while True:
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         };
         let expected = |vcpus: u32, queue_fields: Option<(u32, u32)>| {
             let mut disk = serde_json::json!({
@@ -43590,6 +44953,16 @@ while True:
         std::fs::create_dir_all(&fail_config_dir).unwrap();
         let mut fail_config = multiqueue_payload_config("vm-config-fail", 1, &fail_config_dir);
         fail_config.nics[0].id = Some("nic-mq::net-mq".to_string());
+        fail_config.boot_mode = Some(cellhv_core_types::BootMode::DirectKernel);
+        fail_config.cmdline = Some("console=hvc0 root=/dev/vda1 rw".to_string());
+        fail_config.boot_identity = Some(cellhv_core_types::VmBootSpecV1::DirectKernel {
+            boot_set: cellhv_core_types::BootArtifactSetRef::new(format!(
+                "sha256:{}",
+                "d".repeat(64)
+            ))
+            .unwrap(),
+            cmdline: "console=hvc0 root=/dev/vda1 rw".to_string(),
+        });
         std::fs::create_dir(vm_config_file(&fail_config_dir)).unwrap();
         let error = super::persist_create_vm_artifacts(&fail_config, &fail_config_dir, None)
             .expect_err("vm-config write failure must fail create");
@@ -43598,7 +44971,66 @@ while True:
             !fail_config_dir
                 .join(super::VM_NETWORK_METADATA_FILE_NAME)
                 .exists(),
-            "sidecar must be removed when vm-config persistence fails"
+            "network sidecar must be removed when vm-config persistence fails"
+        );
+        assert!(
+            !fail_config_dir
+                .join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME)
+                .exists(),
+            "v1 boot identity sidecar must be removed when vm-config persistence fails"
+        );
+
+        // A pre-existing regular sidecar is restored when a legacy create
+        // removes it and then vm-config persistence fails (instead of leaving
+        // the prior durable identity state lost).
+        let legacy_restore_dir = dir.path().join("vms/vm-create-legacy-sidecar-restore");
+        std::fs::create_dir_all(&legacy_restore_dir).unwrap();
+        let legacy_previous = br#"{"prior":"legacy-sidecar-bytes"}"#.to_vec();
+        let legacy_sidecar_path =
+            legacy_restore_dir.join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME);
+        std::fs::write(&legacy_sidecar_path, &legacy_previous).unwrap();
+        let mut legacy_fail =
+            multiqueue_payload_config("vm-legacy-sidecar-restore", 1, &legacy_restore_dir);
+        legacy_fail.nics[0].id = Some("nic-mq::net-mq".to_string());
+        std::fs::create_dir(vm_config_file(&legacy_restore_dir)).unwrap();
+        let error = super::persist_create_vm_artifacts(&legacy_fail, &legacy_restore_dir, None)
+            .expect_err("legacy vm-config write failure must fail create");
+        assert!(matches!(error, ChvError::Internal { .. }), "{error:?}");
+        assert_eq!(
+            std::fs::read(&legacy_sidecar_path).unwrap(),
+            legacy_previous,
+            "previous sidecar bytes must be restored after create rollback"
+        );
+
+        // A v1 create replacing an existing VM restores the old sidecar bytes
+        // rather than deleting the sidecar when vm-config persistence fails.
+        let replace_dir = dir.path().join("vms/vm-create-replace-sidecar-restore");
+        std::fs::create_dir_all(&replace_dir).unwrap();
+        let replace_previous = br#"{"prior":"v1-sidecar-bytes"}"#.to_vec();
+        let replace_sidecar_path =
+            replace_dir.join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME);
+        std::fs::write(&replace_sidecar_path, &replace_previous).unwrap();
+        let mut replace_fail =
+            multiqueue_payload_config("vm-replace-sidecar-restore", 1, &replace_dir);
+        replace_fail.nics[0].id = Some("nic-mq::net-mq".to_string());
+        replace_fail.boot_mode = Some(cellhv_core_types::BootMode::DirectKernel);
+        replace_fail.cmdline = Some("console=hvc0 root=/dev/vda1 rw".to_string());
+        replace_fail.boot_identity = Some(cellhv_core_types::VmBootSpecV1::DirectKernel {
+            boot_set: cellhv_core_types::BootArtifactSetRef::new(format!(
+                "sha256:{}",
+                "e".repeat(64)
+            ))
+            .unwrap(),
+            cmdline: "console=hvc0 root=/dev/vda1 rw".to_string(),
+        });
+        std::fs::create_dir(vm_config_file(&replace_dir)).unwrap();
+        let error = super::persist_create_vm_artifacts(&replace_fail, &replace_dir, None)
+            .expect_err("v1 replacement vm-config write failure must fail create");
+        assert!(matches!(error, ChvError::Internal { .. }), "{error:?}");
+        assert_eq!(
+            std::fs::read(&replace_sidecar_path).unwrap(),
+            replace_previous,
+            "previous v1 sidecar bytes must be restored after create rollback"
         );
 
         // A sidecar write failure must not leave a vm-config.json behind.
@@ -43678,6 +45110,10 @@ while True:
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         }
     }
 
@@ -47487,5 +48923,195 @@ while True:
             .is_symlink());
         assert!(symlink_target.join("foreign.bin").is_file());
         assert!(fixture.adapter.vms.read().await.is_empty());
+    }
+
+    fn boot_test_config(vm_dir: &Path) -> VmConfig {
+        VmConfig {
+            vm_id: "vm-boot".to_string(),
+            cpus: 1,
+            memory_bytes: 512 * 1024 * 1024,
+            kernel_path: PathBuf::new(),
+            firmware_path: None,
+            disks: vec![],
+            nics: vec![],
+            api_socket_path: vm_dir.join("vm.sock"),
+            cloud_init_userdata: None,
+            hypervisor_overrides: None,
+            vsock: None,
+            platform_identity: None,
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
+        }
+    }
+
+    #[test]
+    fn vm_create_payload_firmware_v1_is_firmware_only() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-boot");
+        let mut cfg = boot_test_config(&vm_dir);
+        cfg.boot_mode = Some(cellhv_core_types::BootMode::Firmware);
+        cfg.firmware_path = Some(PathBuf::from(
+            "/var/lib/chv/boot-artifacts/objects/sha256/fw",
+        ));
+        let payload = build_vm_create_payload(&cfg, None, &vm_dir).unwrap();
+        assert_eq!(
+            payload["payload"],
+            serde_json::json!({
+                "firmware": "/var/lib/chv/boot-artifacts/objects/sha256/fw"
+            }),
+            "firmware v1 maps only to Cloud Hypervisor payload.firmware"
+        );
+        let boot = payload["payload"].as_object().unwrap();
+        assert!(!boot.contains_key("kernel"));
+        assert!(!boot.contains_key("initramfs"));
+        assert!(!boot.contains_key("cmdline"));
+    }
+
+    #[test]
+    fn vm_create_payload_direct_kernel_with_initramfs_carries_exact_fields() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-boot");
+        let mut cfg = boot_test_config(&vm_dir);
+        cfg.boot_mode = Some(cellhv_core_types::BootMode::DirectKernel);
+        cfg.kernel_path = PathBuf::from("/var/lib/chv/boot-artifacts/objects/sha256/k");
+        cfg.initramfs_path = Some(PathBuf::from(
+            "/var/lib/chv/boot-artifacts/objects/sha256/i",
+        ));
+        cfg.cmdline = Some("console=hvc0 root=/dev/vda1 rw".to_string());
+        let payload = build_vm_create_payload(&cfg, None, &vm_dir).unwrap();
+        assert_eq!(
+            payload["payload"],
+            serde_json::json!({
+                "kernel": "/var/lib/chv/boot-artifacts/objects/sha256/k",
+                "initramfs": "/var/lib/chv/boot-artifacts/objects/sha256/i",
+                "cmdline": "console=hvc0 root=/dev/vda1 rw"
+            }),
+            "direct-kernel v1 carries exactly kernel, optional initramfs, and cmdline"
+        );
+        assert!(payload["payload"].get("firmware").is_none());
+    }
+
+    #[test]
+    fn vm_create_payload_direct_kernel_without_initramfs_omits_it() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-boot");
+        let mut cfg = boot_test_config(&vm_dir);
+        cfg.boot_mode = Some(cellhv_core_types::BootMode::DirectKernel);
+        cfg.kernel_path = PathBuf::from("/managed/kernel");
+        cfg.cmdline = Some("root=/dev/vda1 rw".to_string());
+        let payload = build_vm_create_payload(&cfg, None, &vm_dir).unwrap();
+        assert_eq!(
+            payload["payload"],
+            serde_json::json!({
+                "kernel": "/managed/kernel",
+                "cmdline": "root=/dev/vda1 rw"
+            })
+        );
+        assert!(payload["payload"].get("initramfs").is_none());
+        assert!(payload["payload"].get("firmware").is_none());
+    }
+
+    #[test]
+    fn vm_create_payload_rejects_mixed_or_incomplete_v1_boot_payloads() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-boot");
+
+        // Direct kernel + firmware path (mixed modes) refused.
+        let mut mixed = boot_test_config(&vm_dir);
+        mixed.boot_mode = Some(cellhv_core_types::BootMode::DirectKernel);
+        mixed.kernel_path = PathBuf::from("/k");
+        mixed.firmware_path = Some(PathBuf::from("/fw"));
+        mixed.cmdline = Some("root=/dev/vda1".to_string());
+        assert!(matches!(
+            build_vm_create_payload(&mixed, None, &vm_dir),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "firmware_path"
+        ));
+
+        // Direct kernel without cmdline refused.
+        let mut missing_cmdline = boot_test_config(&vm_dir);
+        missing_cmdline.boot_mode = Some(cellhv_core_types::BootMode::DirectKernel);
+        missing_cmdline.kernel_path = PathBuf::from("/k");
+        assert!(matches!(
+            build_vm_create_payload(&missing_cmdline, None, &vm_dir),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "cmdline"
+        ));
+
+        // Firmware + cmdline/initramfs refused (no silently ignored fields).
+        let mut fw_cmdline = boot_test_config(&vm_dir);
+        fw_cmdline.boot_mode = Some(cellhv_core_types::BootMode::Firmware);
+        fw_cmdline.firmware_path = Some(PathBuf::from("/fw"));
+        fw_cmdline.cmdline = Some("root=/dev/vda1".to_string());
+        assert!(matches!(
+            build_vm_create_payload(&fw_cmdline, None, &vm_dir),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "boot_mode"
+        ));
+        let mut fw_initramfs = boot_test_config(&vm_dir);
+        fw_initramfs.boot_mode = Some(cellhv_core_types::BootMode::Firmware);
+        fw_initramfs.firmware_path = Some(PathBuf::from("/fw"));
+        fw_initramfs.initramfs_path = Some(PathBuf::from("/i"));
+        assert!(matches!(
+            build_vm_create_payload(&fw_initramfs, None, &vm_dir),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "boot_mode"
+        ));
+
+        // Firmware without firmware path refused.
+        let mut fw_missing = boot_test_config(&vm_dir);
+        fw_missing.boot_mode = Some(cellhv_core_types::BootMode::Firmware);
+        assert!(matches!(
+            build_vm_create_payload(&fw_missing, None, &vm_dir),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "firmware_path"
+        ));
+
+        // Control characters in cmdline refused.
+        let mut control = boot_test_config(&vm_dir);
+        control.boot_mode = Some(cellhv_core_types::BootMode::DirectKernel);
+        control.kernel_path = PathBuf::from("/k");
+        control.cmdline = Some("root=/dev/vda1\nreboot".to_string());
+        assert!(build_vm_create_payload(&control, None, &vm_dir).is_err());
+    }
+
+    #[test]
+    fn boot_mode_label_from_vm_dir_reads_nested_payload_boot_media() {
+        use chv_observability::VmBootModeLabel;
+
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-label");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+
+        std::fs::write(
+            &config_path,
+            serde_json::json!({ "payload": { "kernel": "/k", "cmdline": "root=/dev/vda1" } })
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            super::boot_mode_label_from_vm_dir(&vm_dir),
+            VmBootModeLabel::DirectKernel
+        );
+
+        std::fs::write(
+            &config_path,
+            serde_json::json!({ "payload": { "firmware": "/fw" } }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            super::boot_mode_label_from_vm_dir(&vm_dir),
+            VmBootModeLabel::Firmware
+        );
+
+        // Missing or malformed persisted payloads keep the historical default.
+        std::fs::write(&config_path, "not-json").unwrap();
+        assert_eq!(
+            super::boot_mode_label_from_vm_dir(&vm_dir),
+            VmBootModeLabel::Firmware
+        );
+        std::fs::remove_file(&config_path).unwrap();
+        assert_eq!(
+            super::boot_mode_label_from_vm_dir(&vm_dir),
+            VmBootModeLabel::Firmware
+        );
     }
 }

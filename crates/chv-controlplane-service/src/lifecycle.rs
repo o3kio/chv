@@ -9160,6 +9160,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                         vsock_enabled: None,
                         platform_uuid: Some(chv_common::platform::generate_platform_uuid()),
                         requested_unix_ms: Self::now_ms(),
+                        boot: None,
                     },
                     audit.map(AdoptedAudit::insert),
                 )

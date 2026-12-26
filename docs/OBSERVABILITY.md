@@ -190,6 +190,8 @@ Exported by the agent's `/metrics` endpoint from the global process registry
 |---|---|---|---|
 | `chv_vm_ops_total` | counter | `op`, `result` | VM lifecycle operation count. `op` ∈ {create,start,stop,delete,pause,resume}; `result` ∈ {ok,err} |
 | `chv_vm_op_duration_seconds` | histogram | `op` | Duration of VM lifecycle operations (both ok and err paths) |
+| `chv_vm_boot_operations_total` | counter | `boot_mode`, `result` | ADR-022 boot-mode operation count. `boot_mode` ∈ {firmware,direct_kernel}; `result` ∈ {ok,err}. Labels are bounded and never include VM ID, image ID, digest, host path, kernel release, or cmdline. |
+| `chv_vm_boot_stage_duration_seconds` | histogram | `boot_mode`, `stage` | Separated ADR-022 boot lifecycle timings currently emitted by the runtime. `stage` ∈ {create_to_vmm_created,boot_start_to_kernel_banner}; stages the runtime does not observe are not exported with invented values. You can measure the other ADR-022 lifecycle stages (first console output, userspace-ready) outside the runtime metrics, as in the live qualification harness. The same bounded labels apply. These are measurements, not correctness or boot-time SLO gates. |
 
 ### gRPC server (`chv-observability GrpcMetricsLayer`)
 

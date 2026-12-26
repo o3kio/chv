@@ -75,6 +75,11 @@ pub struct PlacementRequest {
     pub cpu_count: i64,
     pub memory_bytes: i64,
     pub storage_class: Option<String>,
+    /// Required node architecture from the VM's durable boot identity. `None`
+    /// preserves the legacy unconstrained behavior; a non-empty value binds
+    /// placement to a node whose inventory advertises the same architecture
+    /// (trimmed, ASCII-case-insensitive).
+    pub required_architecture: Option<String>,
     /// The requested network's class (`networks.network_class`), when the
     /// reference resolves unambiguously. Binding: the node must advertise it
     /// (an empty capability list fails closed).
@@ -195,6 +200,7 @@ struct CandidateRow {
     memory_bytes: i64,
     storage_classes: Option<String>,
     network_capabilities: Option<String>,
+    architecture: Option<String>,
     committed_cpu: i64,
     committed_memory: i64,
 }
@@ -334,6 +340,7 @@ impl PlacementRepository {
             "cpu_count": request.cpu_count,
             "memory_bytes": request.memory_bytes,
             "storage_class": request.storage_class,
+            "required_architecture": request.required_architecture,
             "network_class": request.network_class,
         }))
         .map_err(|error| PlacementRefusal::InvalidRequest {
@@ -570,6 +577,7 @@ async fn load_candidates(conn: &mut SqliteConnection) -> Result<Vec<CandidateRow
             COALESCE(ni.memory_bytes, 0) AS memory_bytes,
             ni.storage_classes,
             ni.network_capabilities,
+            ni.architecture,
             COALESCE((
                 SELECT SUM(COALESCE(vds.cpu_count, 0))
                 FROM live_vms v
@@ -653,6 +661,19 @@ fn evaluate_candidate(
     let network_uplink_missing =
         node_offers_network_uplink(&advertised_network, request.network_uplink.as_deref())
             == Some(false);
+    let required_architecture = request
+        .required_architecture
+        .as_deref()
+        .map(str::trim)
+        .filter(|architecture| !architecture.is_empty());
+    let node_architecture = row
+        .architecture
+        .as_deref()
+        .map(str::trim)
+        .filter(|architecture| !architecture.is_empty());
+    let architecture_mismatch = required_architecture.is_some_and(|required| {
+        node_architecture.is_none_or(|actual| !actual.eq_ignore_ascii_case(required))
+    });
     let mut schedulable = true;
     let mut refusal: Option<PlacementRefusal> = None;
 
@@ -703,7 +724,18 @@ fn evaluate_candidate(
             .as_deref()
             .and_then(|raw| serde_json::from_str(raw).ok())
             .unwrap_or_default();
-        if node_offers_storage_class(&advertised, request.storage_class.as_deref()) == Some(false) {
+        if architecture_mismatch {
+            refusal = Some(PlacementRefusal::PlacementUnsatisfiable {
+                reason: format!(
+                    "node {} architecture {} does not match required architecture {}",
+                    row.node_id,
+                    node_architecture.unwrap_or("<missing>"),
+                    required_architecture.unwrap_or("<missing>")
+                ),
+            });
+        } else if node_offers_storage_class(&advertised, request.storage_class.as_deref())
+            == Some(false)
+        {
             refusal = Some(PlacementRefusal::PlacementUnsatisfiable {
                 reason: format!(
                     "node {} does not offer storage class {} (advertised: {})",
@@ -943,6 +975,15 @@ mod tests {
             .expect("seed network capabilities");
     }
 
+    async fn set_node_architecture(pool: &StorePool, node_id: &str, architecture: Option<&str>) {
+        sqlx::query("UPDATE node_inventory SET architecture = ? WHERE node_id = ?")
+            .bind(architecture.unwrap_or_default())
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .expect("seed node architecture");
+    }
+
     async fn seed_vm(pool: &StorePool, vm_id: &str, node_id: &str, cpu: i64, memory: i64) {
         sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?, ?, ?)")
             .bind(vm_id)
@@ -974,6 +1015,7 @@ mod tests {
             cpu_count: 2,
             memory_bytes: 1024,
             storage_class: None,
+            required_architecture: None,
             network_class: None,
             network_uplink: None,
             network_legacy_compatible: true,
@@ -1458,6 +1500,134 @@ mod tests {
             .unwrap_err();
         // The missing desired-state row must not make the VM consume zero.
         assert!(error.to_string().contains("desired-state"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn required_architecture_matches_node_inventory_trimmed_and_case_insensitively() {
+        let pool = test_pool().await;
+        seed_node(&pool, "n-a", "TenantReady", "healthy", 1, 8, 8192, None).await;
+        set_node_architecture(&pool, "n-a", Some("x86_64")).await;
+        let repo = PlacementRepository::new(pool);
+        let mut placement = request(PlacementPolicy::Explicit);
+        placement.node_id = Some("n-a".into());
+        placement.required_architecture = Some("  X86_64 ".into());
+        let decision = repo.decide(&placement).await.unwrap();
+        assert_eq!(decision.chosen_node_id, "n-a");
+    }
+
+    #[tokio::test]
+    async fn missing_required_architecture_preserves_unconstrained_placement() {
+        let pool = test_pool().await;
+        seed_node(&pool, "n-arm", "TenantReady", "healthy", 1, 8, 8192, None).await;
+        set_node_architecture(&pool, "n-arm", Some("aarch64")).await;
+        let repo = PlacementRepository::new(pool);
+        let mut placement = request(PlacementPolicy::Explicit);
+        placement.node_id = Some("n-arm".into());
+        placement.required_architecture = None;
+        let decision = repo.decide(&placement).await.unwrap();
+        assert_eq!(decision.chosen_node_id, "n-arm");
+
+        // Blank is also unconstrained, matching legacy request normalization.
+        placement.required_architecture = Some("   ".into());
+        let decision = repo.decide(&placement).await.unwrap();
+        assert_eq!(decision.chosen_node_id, "n-arm");
+    }
+
+    #[tokio::test]
+    async fn explicit_placement_refuses_mismatched_or_missing_architecture() {
+        let pool = test_pool().await;
+        seed_node(&pool, "n-a", "TenantReady", "healthy", 1, 8, 8192, None).await;
+        let repo = PlacementRepository::new(pool.clone());
+
+        set_node_architecture(&pool, "n-a", Some("aarch64")).await;
+        let mut placement = request(PlacementPolicy::Explicit);
+        placement.node_id = Some("n-a".into());
+        placement.required_architecture = Some("x86_64".into());
+        let error = repo.decide(&placement).await.unwrap_err();
+        let PlacementError::Refused(refusal) = error else {
+            panic!("expected a typed refusal");
+        };
+        assert_eq!(refusal.code(), "PLACEMENT_UNSATISFIABLE");
+        assert!(
+            refusal.to_string().contains("architecture")
+                && refusal.to_string().contains("aarch64")
+                && refusal.to_string().contains("x86_64"),
+            "{refusal}"
+        );
+
+        set_node_architecture(&pool, "n-a", None).await;
+        let error = repo.decide(&placement).await.unwrap_err();
+        let PlacementError::Refused(refusal) = error else {
+            panic!("expected a typed refusal");
+        };
+        assert_eq!(refusal.code(), "PLACEMENT_UNSATISFIABLE");
+        assert!(
+            refusal.to_string().contains("architecture")
+                && refusal.to_string().contains("<missing>"),
+            "{refusal}"
+        );
+
+        set_node_architecture(&pool, "n-a", Some("")).await;
+        let error = repo.decide(&placement).await.unwrap_err();
+        let PlacementError::Refused(refusal) = error else {
+            panic!("expected a typed refusal");
+        };
+        assert_eq!(refusal.code(), "PLACEMENT_UNSATISFIABLE");
+    }
+
+    #[tokio::test]
+    async fn least_allocated_excludes_nodes_with_wrong_architecture() {
+        let pool = test_pool().await;
+        seed_node(&pool, "n-arm", "TenantReady", "healthy", 1, 8, 8192, None).await;
+        seed_node(&pool, "n-x86", "TenantReady", "healthy", 1, 8, 8192, None).await;
+        set_node_architecture(&pool, "n-arm", Some("aarch64")).await;
+        let repo = PlacementRepository::new(pool);
+        let mut placement = request(PlacementPolicy::LeastAllocated);
+        placement.required_architecture = Some("x86_64".into());
+        let decision = repo.decide(&placement).await.unwrap();
+        assert_eq!(decision.chosen_node_id, "n-x86");
+        let arm = decision
+            .candidates
+            .iter()
+            .find(|candidate| candidate.node_id == "n-arm")
+            .expect("n-arm candidate");
+        assert!(arm.schedulable);
+        assert!(!arm.eligible);
+        assert_eq!(arm.refusal_code, Some("PLACEMENT_UNSATISFIABLE"));
+    }
+
+    #[tokio::test]
+    async fn least_allocated_refuses_when_no_node_matches_required_architecture() {
+        let pool = test_pool().await;
+        seed_node(&pool, "n-arm-a", "TenantReady", "healthy", 1, 8, 8192, None).await;
+        seed_node(&pool, "n-arm-b", "TenantReady", "healthy", 1, 8, 8192, None).await;
+        set_node_architecture(&pool, "n-arm-a", Some("aarch64")).await;
+        set_node_architecture(&pool, "n-arm-b", Some("aarch64")).await;
+        let repo = PlacementRepository::new(pool);
+        let mut placement = request(PlacementPolicy::LeastAllocated);
+        placement.required_architecture = Some("x86_64".into());
+        let error = repo.decide(&placement).await.unwrap_err();
+        let PlacementError::Refused(refusal) = error else {
+            panic!("expected a typed refusal");
+        };
+        assert_eq!(refusal.code(), "PLACEMENT_UNSATISFIABLE");
+        assert!(refusal.to_string().contains("architecture"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn implicit_placement_refuses_a_single_mismatched_node() {
+        let pool = test_pool().await;
+        seed_node(&pool, "n-arm", "TenantReady", "healthy", 1, 8, 8192, None).await;
+        set_node_architecture(&pool, "n-arm", Some("aarch64")).await;
+        let repo = PlacementRepository::new(pool);
+        let mut placement = request(PlacementPolicy::Implicit);
+        placement.required_architecture = Some("x86_64".into());
+        let error = repo.decide(&placement).await.unwrap_err();
+        let PlacementError::Refused(refusal) = error else {
+            panic!("expected a typed refusal");
+        };
+        assert_eq!(refusal.code(), "PLACEMENT_UNSATISFIABLE");
+        assert!(refusal.to_string().contains("architecture"), "{refusal}");
     }
 
     #[tokio::test]

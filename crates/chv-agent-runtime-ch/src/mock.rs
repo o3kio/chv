@@ -1812,6 +1812,11 @@ impl MockCloudHypervisorAdapter {
                 hypervisor_overrides: None,
                 vsock: None,
                 platform_identity: None,
+
+                boot_mode: None,
+                initramfs_path: None,
+                cmdline: None,
+                boot_identity: None,
             });
         self.vm_states
             .lock()
@@ -1977,6 +1982,12 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
                 crate::process::VM_NETWORK_METADATA_FILE_NAME,
                 vm_id,
                 "mock deleted vm network attachment metadata",
+            );
+            crate::process::remove_confined_regular_file_best_effort(
+                &vm_dir,
+                crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME,
+                vm_id,
+                "mock deleted vm boot identity sidecar",
             );
         }
         self.migration_receive_aborted.fire();
@@ -2625,6 +2636,11 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
                 hypervisor_overrides: None,
                 vsock: None,
                 platform_identity: None,
+
+                boot_mode: None,
+                initramfs_path: None,
+                cmdline: None,
+                boot_identity: None,
             });
         self.vm_states
             .lock()
@@ -3324,5 +3340,34 @@ mod tests {
             .await
             .unwrap());
         assert_eq!(*controller.standby_promote_acquires.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn delete_vm_removes_runtime_artifacts_including_boot_identity_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("runtime");
+        let vm_id = "vm-mock-delete-sidecar";
+        let vm_dir = chv_hypervisor_api::resources::vm_runtime_dir(&runtime_dir, vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_dir.join(crate::process::VM_CONFIG_FILE_NAME);
+        let metadata_path = vm_dir.join(crate::process::VM_NETWORK_METADATA_FILE_NAME);
+        let identity_path = vm_dir.join(crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME);
+        std::fs::write(&config_path, "{}").unwrap();
+        std::fs::write(&metadata_path, "{}").unwrap();
+        std::fs::write(&identity_path, "{}").unwrap();
+
+        let adapter = MockCloudHypervisorAdapter::default().with_runtime_dir(runtime_dir);
+        adapter.seed_vm(vm_id, "Stopped");
+        adapter
+            .delete_vm(vm_id, Some("op-mock-delete-sidecar"))
+            .await
+            .expect("mock delete must succeed");
+
+        assert!(!config_path.exists(), "config must be removed");
+        assert!(!metadata_path.exists(), "network metadata must be removed");
+        assert!(
+            !identity_path.exists(),
+            "boot identity sidecar must be removed"
+        );
     }
 }

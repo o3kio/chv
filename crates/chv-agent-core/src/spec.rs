@@ -44,6 +44,22 @@ pub struct VmSpec {
     pub kernel_path: String,
     #[serde(default)]
     pub firmware_path: Option<String>,
+    /// ADR-022 explicit v1 boot mode. Absent preserves the legacy
+    /// path-based interpretation (firmware_path present => firmware,
+    /// otherwise direct kernel).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_mode: Option<cellhv_core_types::BootMode>,
+    /// ADR-022 direct-kernel boot artifact set digest
+    /// (`sha256:<64 lowercase hex>`); required for `direct_kernel`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_set_digest: Option<String>,
+    /// ADR-022 direct-kernel command line; required for `direct_kernel`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmdline: Option<String>,
+    /// ADR-022 v1 firmware artifact identity; required for explicit v1
+    /// `firmware` mode. The node-local path is never carried here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firmware_artifact: Option<cellhv_core_types::BootArtifactRef>,
     #[serde(default)]
     pub disk_seed_path: Option<String>,
     pub disks: Vec<DiskSpec>,
@@ -498,12 +514,145 @@ pub struct NicSpec {
     pub role: Option<String>,
 }
 
+/// Runtime-only resolved boot fields for one legacy-path `VmConfig`.
+///
+/// The durable identity fields on [`VmSpec`] are resolved to node-local
+/// managed paths here; the resolved paths never leave the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedVmBootConfig {
+    pub kernel_path: PathBuf,
+    pub firmware_path: Option<PathBuf>,
+    pub boot_mode: Option<cellhv_core_types::BootMode>,
+    pub initramfs_path: Option<PathBuf>,
+    pub cmdline: Option<String>,
+    pub boot_identity: Option<cellhv_core_types::VmBootSpecV1>,
+}
+
 impl VmSpec {
     pub fn from_json(raw: &str) -> Result<VmSpec, ChvError> {
         serde_json::from_str(raw).map_err(|e| ChvError::InvalidArgument {
             field: "vm_spec_json".to_string(),
             reason: e.to_string(),
         })
+    }
+
+    /// Resolve the spec's boot identity into runtime-only local paths.
+    ///
+    /// Legacy path-based specs keep their historical shape. Explicit v1
+    /// firmware/direct-kernel specs resolve and verify the exact referenced
+    /// artifacts from the node-local managed store; failures are typed and
+    /// never fall back to the other boot mode.
+    pub fn resolve_boot_config(
+        &self,
+        runtime_dir: &std::path::Path,
+    ) -> Result<ResolvedVmBootConfig, ChvError> {
+        match self.boot_mode {
+            Some(cellhv_core_types::BootMode::Firmware) => {
+                if self.firmware_path.is_some() || !self.kernel_path.is_empty() {
+                    return Err(ChvError::InvalidArgument {
+                        field: "boot_mode".to_string(),
+                        reason: "v1 firmware boot selects artifacts by digest, not host paths"
+                            .to_string(),
+                    });
+                }
+                if self.boot_set_digest.is_some() || self.cmdline.is_some() {
+                    return Err(ChvError::InvalidArgument {
+                        field: "boot_mode".to_string(),
+                        reason: "firmware boot forbids boot_set_digest and cmdline".to_string(),
+                    });
+                }
+                let firmware =
+                    self.firmware_artifact
+                        .as_ref()
+                        .ok_or_else(|| ChvError::InvalidArgument {
+                            field: "firmware_artifact".to_string(),
+                            reason: "v1 firmware boot requires firmware_artifact".to_string(),
+                        })?;
+                let store =
+                    chv_agent_runtime_ch::boot_artifacts::boot_artifact_store_for_runtime_dir(
+                        runtime_dir,
+                    );
+                let path = store.resolve_firmware(firmware)?;
+                Ok(ResolvedVmBootConfig {
+                    kernel_path: PathBuf::new(),
+                    firmware_path: Some(path),
+                    boot_mode: Some(cellhv_core_types::BootMode::Firmware),
+                    initramfs_path: None,
+                    cmdline: None,
+                    boot_identity: Some(cellhv_core_types::VmBootSpecV1::Firmware {
+                        firmware: firmware.clone(),
+                    }),
+                })
+            }
+            Some(cellhv_core_types::BootMode::DirectKernel) => {
+                if self.firmware_path.is_some() || self.firmware_artifact.is_some() {
+                    return Err(ChvError::InvalidArgument {
+                        field: "firmware_artifact".to_string(),
+                        reason: "direct_kernel boot forbids firmware_path and firmware_artifact"
+                            .to_string(),
+                    });
+                }
+                if !self.kernel_path.is_empty() {
+                    return Err(ChvError::InvalidArgument {
+                        field: "kernel_path".to_string(),
+                        reason: "direct_kernel boot selects artifacts by digest, not kernel_path"
+                            .to_string(),
+                    });
+                }
+                let digest =
+                    self.boot_set_digest
+                        .as_deref()
+                        .ok_or_else(|| ChvError::InvalidArgument {
+                            field: "boot_set_digest".to_string(),
+                            reason: "direct_kernel boot requires boot_set_digest".to_string(),
+                        })?;
+                let boot_set = cellhv_core_types::BootArtifactSetRef::new(digest)?;
+                let cmdline = self
+                    .cmdline
+                    .as_deref()
+                    .ok_or_else(|| ChvError::InvalidArgument {
+                        field: "cmdline".to_string(),
+                        reason: "direct_kernel boot requires cmdline".to_string(),
+                    })?;
+                cellhv_core_types::validate_boot_cmdline("cmdline", cmdline)?;
+                let store =
+                    chv_agent_runtime_ch::boot_artifacts::boot_artifact_store_for_runtime_dir(
+                        runtime_dir,
+                    );
+                let resolved = store.resolve_boot_set(&boot_set)?;
+                Ok(ResolvedVmBootConfig {
+                    kernel_path: resolved.kernel_path,
+                    firmware_path: None,
+                    boot_mode: Some(cellhv_core_types::BootMode::DirectKernel),
+                    initramfs_path: resolved.initramfs_path,
+                    cmdline: Some(cmdline.to_string()),
+                    boot_identity: Some(cellhv_core_types::VmBootSpecV1::DirectKernel {
+                        boot_set,
+                        cmdline: cmdline.to_string(),
+                    }),
+                })
+            }
+            None => {
+                if self.boot_set_digest.is_some()
+                    || self.cmdline.is_some()
+                    || self.firmware_artifact.is_some()
+                {
+                    return Err(ChvError::InvalidArgument {
+                        field: "boot_mode".to_string(),
+                        reason: "boot_set_digest/cmdline/firmware_artifact require explicit v1 boot mode"
+                            .to_string(),
+                    });
+                }
+                Ok(ResolvedVmBootConfig {
+                    kernel_path: PathBuf::from(&self.kernel_path),
+                    firmware_path: self.firmware_path.as_ref().map(PathBuf::from),
+                    boot_mode: None,
+                    initramfs_path: None,
+                    cmdline: None,
+                    boot_identity: None,
+                })
+            }
+        }
     }
 
     pub fn validate(&self) -> Result<(), ChvError> {
@@ -522,11 +671,88 @@ impl VmSpec {
                 reason: "cpus must be > 0".to_string(),
             });
         }
-        if self.kernel_path.is_empty() {
-            return Err(ChvError::InvalidArgument {
-                field: "kernel_path".to_string(),
-                reason: "kernel_path is required".to_string(),
-            });
+        match self.boot_mode {
+            Some(cellhv_core_types::BootMode::DirectKernel) => {
+                if self.firmware_path.is_some() {
+                    return Err(ChvError::InvalidArgument {
+                        field: "firmware_path".to_string(),
+                        reason: "direct_kernel boot forbids firmware_path".to_string(),
+                    });
+                }
+                if self.firmware_artifact.is_some() {
+                    return Err(ChvError::InvalidArgument {
+                        field: "firmware_artifact".to_string(),
+                        reason: "direct_kernel boot forbids firmware_artifact".to_string(),
+                    });
+                }
+                if !self.kernel_path.is_empty() {
+                    return Err(ChvError::InvalidArgument {
+                        field: "kernel_path".to_string(),
+                        reason: "direct_kernel boot selects artifacts by digest, not kernel_path"
+                            .to_string(),
+                    });
+                }
+                let digest =
+                    self.boot_set_digest
+                        .as_deref()
+                        .ok_or_else(|| ChvError::InvalidArgument {
+                            field: "boot_set_digest".to_string(),
+                            reason: "direct_kernel boot requires boot_set_digest".to_string(),
+                        })?;
+                cellhv_core_types::BootArtifactSetRef::new(digest)?;
+                let cmdline = self
+                    .cmdline
+                    .as_deref()
+                    .ok_or_else(|| ChvError::InvalidArgument {
+                        field: "cmdline".to_string(),
+                        reason: "direct_kernel boot requires cmdline".to_string(),
+                    })?;
+                cellhv_core_types::validate_boot_cmdline("cmdline", cmdline)?;
+            }
+            Some(cellhv_core_types::BootMode::Firmware) => {
+                if self.boot_set_digest.is_some() || self.cmdline.is_some() {
+                    return Err(ChvError::InvalidArgument {
+                        field: "boot_mode".to_string(),
+                        reason: "firmware boot forbids boot_set_digest and cmdline".to_string(),
+                    });
+                }
+                if self.firmware_path.is_some() || !self.kernel_path.is_empty() {
+                    return Err(ChvError::InvalidArgument {
+                        field: "boot_mode".to_string(),
+                        reason: "v1 firmware boot selects artifacts by digest, not host paths"
+                            .to_string(),
+                    });
+                }
+                let firmware =
+                    self.firmware_artifact
+                        .as_ref()
+                        .ok_or_else(|| ChvError::InvalidArgument {
+                            field: "firmware_artifact".to_string(),
+                            reason: "v1 firmware boot requires firmware_artifact".to_string(),
+                        })?;
+                firmware.validate(
+                    "firmware_artifact",
+                    cellhv_core_types::BootArtifactMediaType::Firmware,
+                )?;
+            }
+            None => {
+                if self.boot_set_digest.is_some()
+                    || self.cmdline.is_some()
+                    || self.firmware_artifact.is_some()
+                {
+                    return Err(ChvError::InvalidArgument {
+                        field: "boot_mode".to_string(),
+                        reason: "boot_set_digest/cmdline/firmware_artifact require explicit v1 boot mode"
+                            .to_string(),
+                    });
+                }
+                if self.kernel_path.is_empty() {
+                    return Err(ChvError::InvalidArgument {
+                        field: "kernel_path".to_string(),
+                        reason: "kernel_path is required".to_string(),
+                    });
+                }
+            }
         }
         for nic in &self.nics {
             if nic.mac_address.is_empty() {
@@ -1301,6 +1527,10 @@ mod tests {
             memory_bytes: 512,
             kernel_path: "/kernel".to_string(),
             firmware_path: None,
+            boot_mode: None,
+            boot_set_digest: None,
+            cmdline: None,
+            firmware_artifact: None,
             disk_seed_path: None,
             disks: vec![],
             nics: vec![],
@@ -1328,6 +1558,10 @@ mod tests {
             memory_bytes: 512,
             kernel_path: "".to_string(),
             firmware_path: None,
+            boot_mode: None,
+            boot_set_digest: None,
+            cmdline: None,
+            firmware_artifact: None,
             disk_seed_path: None,
             disks: vec![],
             nics: vec![],
@@ -1355,6 +1589,10 @@ mod tests {
             memory_bytes: 512,
             kernel_path: "/kernel".to_string(),
             firmware_path: None,
+            boot_mode: None,
+            boot_set_digest: None,
+            cmdline: None,
+            firmware_artifact: None,
             disk_seed_path: None,
             disks: vec![],
             nics: vec![NicSpec {
@@ -1385,5 +1623,213 @@ mod tests {
             ChvError::InvalidArgument { field, .. } => assert_eq!(field, "mac_address"),
             _ => panic!("expected InvalidArgument error"),
         }
+    }
+
+    fn boot_spec_json(extra: serde_json::Value) -> VmSpec {
+        let mut base = serde_json::json!({
+            "name": "boot-vm",
+            "cpus": 1,
+            "memory_bytes": 512,
+            "kernel_path": "",
+            "disks": [],
+            "nics": []
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            base[key] = value.clone();
+        }
+        let spec: VmSpec = serde_json::from_value(base).expect("spec parse");
+        spec.validate().expect("spec valid");
+        spec
+    }
+
+    fn register_test_boot_set(
+        runtime_dir: &std::path::Path,
+        with_initramfs: bool,
+    ) -> (cellhv_core_types::BootArtifactSetRef, Option<Vec<u8>>) {
+        use cellhv_core_types::{
+            BootArtifactMediaType, BootArtifactRef, BootArtifactSetManifest, BootArtifactSetRef,
+        };
+        let store =
+            chv_agent_runtime_ch::boot_artifacts::boot_artifact_store_for_runtime_dir(runtime_dir);
+        let arch = chv_agent_runtime_ch::boot_artifacts::current_boot_architecture().to_string();
+        let kernel_bytes = b"test-kernel-bytes".to_vec();
+        let kernel = BootArtifactRef {
+            digest: format!("sha256:{}", chv_common::sha256_hex_bytes(&kernel_bytes)),
+            size_bytes: kernel_bytes.len() as u64,
+            media_type: BootArtifactMediaType::Kernel,
+            architecture: arch.clone(),
+        };
+        store
+            .register_artifact_bytes(&kernel, &kernel_bytes)
+            .expect("register kernel");
+        let initramfs = if with_initramfs {
+            let bytes = b"test-initramfs-bytes".to_vec();
+            let artifact = BootArtifactRef {
+                digest: format!("sha256:{}", chv_common::sha256_hex_bytes(&bytes)),
+                size_bytes: bytes.len() as u64,
+                media_type: BootArtifactMediaType::Initramfs,
+                architecture: arch.clone(),
+            };
+            store
+                .register_artifact_bytes(&artifact, &bytes)
+                .expect("register initramfs");
+            Some((artifact, bytes))
+        } else {
+            None
+        };
+        let manifest = BootArtifactSetManifest {
+            version: 1,
+            architecture: arch,
+            kernel_release: "6.8.0-test-generic".to_string(),
+            source_image_digest: format!("sha256:{}", "a".repeat(64)),
+            kernel,
+            initramfs: initramfs.as_ref().map(|(artifact, _)| artifact.clone()),
+        };
+        let set_ref = store
+            .register_manifest(&manifest)
+            .expect("register manifest");
+        let _ = BootArtifactSetRef::new(&set_ref.digest).expect("set ref");
+        (set_ref, initramfs.map(|(_, bytes)| bytes))
+    }
+
+    fn register_test_firmware(runtime_dir: &std::path::Path) -> cellhv_core_types::BootArtifactRef {
+        use cellhv_core_types::{BootArtifactMediaType, BootArtifactRef};
+        let bytes = b"test-firmware-bytes";
+        let store =
+            chv_agent_runtime_ch::boot_artifacts::boot_artifact_store_for_runtime_dir(runtime_dir);
+        let artifact = BootArtifactRef {
+            digest: format!("sha256:{}", chv_common::sha256_hex_bytes(bytes)),
+            size_bytes: bytes.len() as u64,
+            media_type: BootArtifactMediaType::Firmware,
+            architecture: chv_agent_runtime_ch::boot_artifacts::current_boot_architecture()
+                .to_string(),
+        };
+        store
+            .register_artifact_bytes(&artifact, bytes)
+            .expect("register firmware");
+        artifact
+    }
+
+    #[test]
+    fn resolve_boot_config_direct_kernel_resolves_verified_boot_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("vms/vm-boot");
+        let (set_ref, _) = register_test_boot_set(&runtime_dir, true);
+        let spec = boot_spec_json(serde_json::json!({
+            "boot_mode": "direct_kernel",
+            "boot_set_digest": set_ref.digest,
+            "cmdline": "console=hvc0 root=/dev/vda1 rw"
+        }));
+        let resolved = spec.resolve_boot_config(&runtime_dir).expect("resolve");
+        assert_eq!(resolved.boot_mode, Some(chv_common::BootMode::DirectKernel));
+        assert!(resolved.kernel_path.is_file());
+        assert!(resolved.initramfs_path.as_ref().unwrap().is_file());
+        assert_eq!(
+            resolved.cmdline.as_deref(),
+            Some("console=hvc0 root=/dev/vda1 rw")
+        );
+        assert!(resolved.firmware_path.is_none());
+    }
+
+    #[test]
+    fn resolve_boot_config_firmware_resolves_verified_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("vms/vm-boot");
+        let firmware = register_test_firmware(&runtime_dir);
+        let spec = boot_spec_json(serde_json::json!({
+            "boot_mode": "firmware",
+            "firmware_artifact": firmware
+        }));
+        let resolved = spec.resolve_boot_config(&runtime_dir).expect("resolve");
+        assert_eq!(resolved.boot_mode, Some(chv_common::BootMode::Firmware));
+        assert!(resolved.firmware_path.as_ref().unwrap().is_file());
+        assert!(resolved.kernel_path.as_os_str().is_empty());
+        assert!(resolved.initramfs_path.is_none());
+        assert!(resolved.cmdline.is_none());
+    }
+
+    #[test]
+    fn resolve_boot_config_failures_are_typed_and_never_fall_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("vms/vm-boot");
+        let missing = format!("sha256:{}", "9".repeat(64));
+        let spec = boot_spec_json(serde_json::json!({
+            "boot_mode": "direct_kernel",
+            "boot_set_digest": missing,
+            "cmdline": "root=/dev/vda1"
+        }));
+        assert!(matches!(
+            spec.resolve_boot_config(&runtime_dir),
+            Err(ChvError::Precondition { ref code, .. }) if code == "BOOT_ARTIFACT_SET_MISSING"
+        ));
+
+        // Corrupt an existing artifact: resolution must fail typed, not
+        // silently use a different local kernel or firmware.
+        let (set_ref, _) = register_test_boot_set(&runtime_dir, true);
+        let real_spec = boot_spec_json(serde_json::json!({
+            "boot_mode": "direct_kernel",
+            "boot_set_digest": set_ref.digest,
+            "cmdline": "root=/dev/vda1"
+        }));
+        let kernel_path = real_spec
+            .resolve_boot_config(&runtime_dir)
+            .expect("baseline resolve")
+            .kernel_path;
+        std::fs::write(&kernel_path, b"corrupted").unwrap();
+        assert!(matches!(
+            real_spec.resolve_boot_config(&runtime_dir),
+            Err(ChvError::Precondition { ref code, .. }) if code == "BOOT_ARTIFACT_DIGEST_MISMATCH"
+        ));
+
+        // Firmware artifact absent from the managed store: typed refusal, no
+        // fallback to any configured default firmware path.
+        let firmware = cellhv_core_types::BootArtifactRef {
+            digest: format!("sha256:{}", "8".repeat(64)),
+            size_bytes: 10,
+            media_type: cellhv_core_types::BootArtifactMediaType::Firmware,
+            architecture: chv_agent_runtime_ch::boot_artifacts::current_boot_architecture()
+                .to_string(),
+        };
+        let firmware_spec = boot_spec_json(serde_json::json!({
+            "boot_mode": "firmware",
+            "firmware_artifact": firmware
+        }));
+        assert!(matches!(
+            firmware_spec.resolve_boot_config(&runtime_dir),
+            Err(ChvError::Precondition { ref code, .. }) if code == "BOOT_ARTIFACT_UNAVAILABLE"
+        ));
+    }
+
+    #[test]
+    fn explicit_v1_boot_rejects_host_path_injection() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("vms/vm-boot");
+        let (set_ref, _) = register_test_boot_set(&runtime_dir, false);
+        let mut kernel_injected =
+            boot_spec_json(serde_json::json!({ "kernel_path": "/var/lib/chv/kernel" }));
+        kernel_injected.boot_mode = Some(cellhv_core_types::BootMode::DirectKernel);
+        kernel_injected.kernel_path = "/host/injected/vmlinuz".to_string();
+        kernel_injected.boot_set_digest = Some(set_ref.digest);
+        kernel_injected.cmdline = Some("root=/dev/vda1".to_string());
+        assert!(matches!(
+            kernel_injected.validate(),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "kernel_path"
+        ));
+        assert!(matches!(
+            kernel_injected.resolve_boot_config(&runtime_dir),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "kernel_path"
+        ));
+        let mut firmware_injected =
+            boot_spec_json(serde_json::json!({ "kernel_path": "/var/lib/chv/kernel" }));
+        firmware_injected.boot_mode = Some(cellhv_core_types::BootMode::Firmware);
+        firmware_injected.firmware_path = Some("/host/injected/fw.fd".to_string());
+        assert!(matches!(
+            firmware_injected.validate(),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "boot_mode"
+        ));
+        assert!(matches!(
+            firmware_injected.resolve_boot_config(&runtime_dir),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "boot_mode"
+        ));
     }
 }

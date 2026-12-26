@@ -27,6 +27,7 @@ netbox-demo = ["chv-controlplane-service/netbox-demo"]
 
 [dependencies]
 chv-config = { path = "../../crates/chv-config" }
+chv-agent-runtime-ch = { path = "../../crates/chv-agent-runtime-ch" }
 chv-controlplane-service = { path = "../../crates/chv-controlplane-service" }
 chv-monitoring-store = { path = "../../crates/chv-monitoring-store" }
 chv-controlplane-store = { path = "../../crates/chv-controlplane-store" }

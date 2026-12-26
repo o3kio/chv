@@ -2753,6 +2753,9 @@ const TERMINAL_MIGRATION_REFUSALS: &[&str] = &[
     "MIGRATION_UNSUPPORTED_NETWORK",
     "MIGRATION_UNSUPPORTED_NAT",
     "MIGRATION_CPU_INCOMPATIBLE",
+    "MIGRATION_ARCHITECTURE_MISMATCH",
+    "MIGRATION_BOOT_IDENTITY_INVALID",
+    "MIGRATION_BOOT_ARCHITECTURE_UNRESOLVED",
     "MIGRATION_MEMORY_NOT_SHARED",
     "MIGRATION_DEST_PATH_MISMATCH",
     "MIGRATION_DEST_CAPACITY",
@@ -3869,6 +3872,41 @@ pub(crate) async fn notify_overlay_after_migration(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn terminal_migration_refusals_cover_every_contract_5_1_code() {
+        // chv-live-migration-v1 §5.1 / §6.4: every deterministic preflight
+        // refusal code is terminal and must not spend the retry budget.
+        for code in [
+            "MIGRATION_UNSUPPORTED_LOCAL_STORAGE",
+            "MIGRATION_UNSUPPORTED_QCOW2",
+            "MIGRATION_VOLUME_READ_ONLY",
+            "MIGRATION_DISK_BUFFERED_IO",
+            "MIGRATION_DISK_SPEC_UNRESOLVED",
+            "MIGRATION_UNSUPPORTED_NETWORK",
+            "MIGRATION_UNSUPPORTED_NAT",
+            "MIGRATION_CPU_INCOMPATIBLE",
+            "MIGRATION_ARCHITECTURE_MISMATCH",
+            "MIGRATION_BOOT_IDENTITY_INVALID",
+            "MIGRATION_BOOT_ARCHITECTURE_UNRESOLVED",
+            "MIGRATION_MEMORY_NOT_SHARED",
+            "MIGRATION_DEST_PATH_MISMATCH",
+            "MIGRATION_DEST_CAPACITY",
+            "MIGRATION_IN_PROGRESS",
+            "MIGRATION_NETWORK_UNISOLATED",
+            "MIGRATION_LEASE_CONFLICT",
+            "MIGRATION_PAUSE_FIRST_UNSUPPORTED",
+            "MIGRATION_VM_UNHEALTHY",
+            "MIGRATION_SEED_LOCAL",
+            "MIGRATION_ANTI_AFFINITY",
+            "MIGRATION_DEST_CONFLICT",
+        ] {
+            assert!(
+                TERMINAL_MIGRATION_REFUSALS.contains(&code),
+                "§5.1 code {code} must be classified terminal"
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

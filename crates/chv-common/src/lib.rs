@@ -120,6 +120,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+pub mod boot;
 pub mod build_info;
 pub mod clock;
 pub mod datetime;
@@ -132,6 +133,7 @@ pub mod platform;
 pub mod restore_options;
 pub mod restore_pin;
 
+pub use boot::BootMode;
 pub use clock::{Clock, ManualClock, SystemClock};
 
 /// Streaming SHA-256 helper used by bounded snapshot-artifact fingerprinting.

@@ -880,6 +880,10 @@ mod tests {
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         }
     }
 

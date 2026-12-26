@@ -160,6 +160,7 @@ async fn build_state() -> AppState {
     chv_controlplane_store::run_migrations(&pool, None)
         .await
         .expect("run migrations");
+    chv_controlplane_store::test_util::seed_test_firmware_artifact(&pool).await;
     build_state_with_pool(pool).await
 }
 
@@ -185,6 +186,7 @@ async fn build_file_state() -> (tempfile::TempDir, AppState) {
     chv_controlplane_store::run_migrations(&pool, None)
         .await
         .expect("run migrations");
+    chv_controlplane_store::test_util::seed_test_firmware_artifact(&pool).await;
     (dir, build_state_with_pool(pool).await)
 }
 

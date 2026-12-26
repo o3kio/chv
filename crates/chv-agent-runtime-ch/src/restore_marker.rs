@@ -1607,6 +1607,24 @@ pub enum ConfinedRegularFileCleanup {
     NotRegular,
 }
 
+/// Stage-aware failure from [`ConfinedVmDir::write_file_atomic_staged`].
+#[derive(Debug)]
+pub(crate) enum ConfinedAtomicWriteError {
+    /// The destination was not replaced; the previous entry (if any) is intact.
+    BeforeRename(io::Error),
+    /// The atomic rename replaced the destination; directory durability is
+    /// uncertain.
+    AfterRename(io::Error),
+}
+
+impl ConfinedAtomicWriteError {
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::BeforeRename(error) | Self::AfterRename(error) => error,
+        }
+    }
+}
+
 /// A pinned, no-follow handle to a VM runtime directory plus its clean
 /// canonical path. All helper operations are resolved relative to the held
 /// directory fd, so a symlink swapped in on an ancestor path after opening
@@ -1748,6 +1766,31 @@ impl ConfinedVmDir {
         }
     }
 
+    /// Read a bounded regular file relative to the pinned directory.
+    ///
+    /// Returns `Ok(None)` when the leaf is absent. A symlink, non-regular
+    /// file, oversized file, or unreadable entry fails closed.
+    pub fn read_bounded_file(
+        &self,
+        name: &str,
+        max_bytes: u64,
+        label: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        match fstatat_nofollow(self.dir_fd.as_raw_fd(), name) {
+            Ok(None) => return Ok(None),
+            Ok(Some(stat)) => {
+                if stat_is_type(&stat, libc::S_IFLNK) {
+                    return Err(format!("{label} must not be a symlink"));
+                }
+                if !stat_is_type(&stat, libc::S_IFREG) {
+                    return Err(format!("{label} must be a regular file"));
+                }
+            }
+            Err(error) => return Err(format!("cannot inspect {label}: {error}")),
+        }
+        read_named_regular_file(self.dir_fd.as_raw_fd(), name, max_bytes, label).map(Some)
+    }
+
     /// Read `name` as a bounded numeric pidfile relative to the pinned dir,
     /// never following a symlink leaf or reading unbounded content.
     pub fn read_pid_file(&self, name: &str) -> Option<u32> {
@@ -1793,10 +1836,23 @@ impl ConfinedVmDir {
     /// `openat`+`renameat`. A pre-existing symlink entry is replaced itself,
     /// never followed.
     pub fn write_file_atomic(&self, name: &str, contents: &[u8]) -> io::Result<()> {
-        let leaf_c = cstring_name(name)?;
+        self.write_file_atomic_staged(name, contents)
+            .map_err(ConfinedAtomicWriteError::into_io)
+    }
+
+    /// Like [`Self::write_file_atomic`], but preserves whether the failure
+    /// occurred before or after the atomic rename so callers can distinguish a
+    /// definite pre-commit failure from durability-uncertain post-commit
+    /// state.
+    pub(crate) fn write_file_atomic_staged(
+        &self,
+        name: &str,
+        contents: &[u8],
+    ) -> Result<(), ConfinedAtomicWriteError> {
+        let leaf_c = cstring_name(name).map_err(ConfinedAtomicWriteError::BeforeRename)?;
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let temp_name = format!(".{name}.{}.{}.tmp", std::process::id(), counter);
-        let temp_c = cstring_name(&temp_name)?;
+        let temp_c = cstring_name(&temp_name).map_err(ConfinedAtomicWriteError::BeforeRename)?;
         // SAFETY: `dir_fd` is a live directory fd and `temp_c` is
         // NUL-terminated; O_CREAT|O_EXCL|O_NOFOLLOW creates a fresh private
         // file relative to it.
@@ -1809,7 +1865,9 @@ impl ConfinedVmDir {
             )
         };
         if fd < 0 {
-            return Err(io::Error::last_os_error());
+            return Err(ConfinedAtomicWriteError::BeforeRename(
+                io::Error::last_os_error(),
+            ));
         }
         // SAFETY: `openat` returned a fresh owned descriptor transferred once.
         let mut temp = unsafe { File::from_raw_fd(fd) };
@@ -1824,7 +1882,7 @@ impl ConfinedVmDir {
             unsafe {
                 libc::unlinkat(self.dir_fd.as_raw_fd(), temp_c.as_ptr(), 0);
             }
-            return Err(error);
+            return Err(ConfinedAtomicWriteError::BeforeRename(error));
         }
         // SAFETY: both fds are the same live directory and both names are
         // NUL-terminated C strings valid for the call; renameat atomically
@@ -1843,9 +1901,11 @@ impl ConfinedVmDir {
             unsafe {
                 libc::unlinkat(self.dir_fd.as_raw_fd(), temp_c.as_ptr(), 0);
             }
-            return Err(error);
+            return Err(ConfinedAtomicWriteError::BeforeRename(error));
         }
-        self.dir_fd.sync_all()
+        self.dir_fd
+            .sync_all()
+            .map_err(ConfinedAtomicWriteError::AfterRename)
     }
 
     /// Remove `name` only when the leaf is a regular file; missing entries and
@@ -4891,8 +4951,34 @@ pub fn validate_live_platform_matches_identity(
         ConfigSource::Persisted,
         "live vm info",
     )?;
-    let object = live
-        .as_ref()
+    validate_normalized_platform_matches_identity(live.as_ref(), vm_id, identity)
+}
+
+/// Validate that the persisted authorized `vm-config.json` platform section
+/// matches the VM's durable platform identity.
+pub fn validate_persisted_platform_matches_identity(
+    persisted_config: &serde_json::Value,
+    vm_id: &str,
+    identity: Option<&chv_common::platform::PlatformIdentity>,
+) -> Result<(), String> {
+    if !persisted_config.is_object() {
+        return Err("persisted vm config must be a JSON object".to_string());
+    }
+    let null = serde_json::Value::Null;
+    let persisted = normalize_platform(
+        persisted_config.get("platform").unwrap_or(&null),
+        ConfigSource::Persisted,
+        "persisted vm config",
+    )?;
+    validate_normalized_platform_matches_identity(persisted.as_ref(), vm_id, identity)
+}
+
+fn validate_normalized_platform_matches_identity(
+    normalized_platform: Option<&serde_json::Value>,
+    vm_id: &str,
+    identity: Option<&chv_common::platform::PlatformIdentity>,
+) -> Result<(), String> {
+    let object = normalized_platform
         .and_then(serde_json::Value::as_object)
         .cloned()
         .unwrap_or_default();
@@ -4903,7 +4989,7 @@ pub fn validate_live_platform_matches_identity(
                 .and_then(serde_json::Value::as_str);
             if uuid != Some(identity.uuid.as_str()) {
                 return Err(format!(
-                    "live vm platform system_uuid {uuid:?} does not match definition uuid {:?}",
+                    "vm platform system_uuid {uuid:?} does not match definition uuid {:?}",
                     identity.uuid
                 ));
             }
@@ -4912,7 +4998,7 @@ pub fn validate_live_platform_matches_identity(
                 .and_then(serde_json::Value::as_str);
             if serial != Some(vm_id) {
                 return Err(format!(
-                    "live vm platform system_serial_number {serial:?} does not match vm id {vm_id:?}"
+                    "vm platform system_serial_number {serial:?} does not match vm id {vm_id:?}"
                 ));
             }
             let oem_matches = if identity.oem_strings.is_empty() {
@@ -4936,7 +5022,7 @@ pub fn validate_live_platform_matches_identity(
             };
             if !oem_matches {
                 return Err(format!(
-                    "live vm platform oem_strings {:?} do not match definition oem_strings {:?}",
+                    "vm platform oem_strings {:?} do not match definition oem_strings {:?}",
                     object.get("oem_strings"),
                     identity.oem_strings
                 ));
@@ -4947,7 +5033,7 @@ pub fn validate_live_platform_matches_identity(
             for key in ["system_uuid", "system_serial_number", "oem_strings"] {
                 if object.contains_key(key) {
                     return Err(format!(
-                        "live vm platform carries {key} but the definition has no platform identity"
+                        "vm platform carries {key} but the definition has no platform identity"
                     ));
                 }
             }

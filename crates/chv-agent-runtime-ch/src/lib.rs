@@ -1,4 +1,5 @@
 pub mod adapter;
+pub use chv_boot_artifacts as boot_artifacts;
 pub mod ch_api;
 pub mod core_runtime;
 #[cfg(target_os = "linux")]
@@ -8,6 +9,7 @@ pub(crate) mod linux_observation;
 pub mod mock;
 pub mod process;
 pub mod restore_marker;
+pub mod vm_boot_identity;
 pub mod vsock_relay;
 
 pub use adapter::{CloudHypervisorAdapter, VmConfig};

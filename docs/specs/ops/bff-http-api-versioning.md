@@ -55,6 +55,58 @@ The following are non-breaking and may ship in a minor release:
 Examples of additive changes in the current surface include new read
 endpoints and new typed error codes. They do not require a `/v2`.
 
+### ADR-022 boot contract additions (additive within `/v1`)
+
+The dual VM boot model adds only optional fields and routes within `/v1`:
+
+- `POST /v1/vms/create` accepts optional `boot_mode` (`firmware` or
+  `direct_kernel`) and `cmdline` (required for `direct_kernel`, forbidden
+  otherwise). Omitted `boot_mode` preserves the historical default (`firmware`).
+  Unknown modes, forbidden field combinations, and host-path or digest override
+  fields (`kernel_path`, `initramfs_path`, `firmware_path`, `boot_set_digest`,
+  `boot_ref_digest`) are refused with `400`/typed codes; the route never accepts
+  arbitrary host paths. New v1 rows persist `boot_contract_version = 1` with
+  content identity; legacy rows continue to dispatch through the historical
+  path compatibility path.
+- `POST /v1/vms` and `POST /v1/vms/get` add optional logical boot identity
+  fields (`boot_mode`, `boot_contract_version`, `boot_set_digest`,
+  `firmware_digest`, `kernel_release`, `cmdline`). Legacy rows report
+  `boot_mode = firmware` and null v1 fields. Managed host artifact paths are
+  never exposed. Malformed, partial, unsupported-version, or cross-mode v1
+  desired-state rows fail closed rather than being coerced into a boot-mode
+  projection.
+- `POST /v1/images/import` normalizes `architecture` (`trim` + ASCII
+  lowercase). `POST /v1/images/prepare-boot` (admin/operator, operator-gated
+  route) copies a local registered image read-only into a private staging file
+  while hashing it, binds the digest to any recorded `images.checksum`
+  (mismatch is typed `422 IMAGE_CHECKSUM_MISMATCH`), and inspects/extracts
+  from that private copy into the node-local managed boot artifact store.
+  When `images.checksum` is absent or blank, prepare-boot persists the computed
+  `sha256:<hex>` source digest there so a subsequent `direct_kernel` create can
+  bind the prepared boot set. Architecture tokens are trimmed/lowercased for
+  import/prepare and compared ASCII-case-insensitively at prepare and create;
+  both the image-declared and request-declared architecture must match the
+  execution architecture and each other (a request cannot override a
+  conflicting image architecture), and stored boot-set/manifest/DB identities
+  use the canonical lowercase execution architecture. Idempotent repeat
+  prepare-boot responses return the same shape as the creating call, including
+  `initramfs_present` and canonical `architecture`. The route accepts the image id/name selector only
+  (no host path override), is idempotent for an already prepared matching
+  image, and refuses unsupported images, mismatched kernel/initramfs sets,
+  unsupported architectures, invalid or oversized boot artifacts, and
+  recorded-checksum mismatches with typed `422` codes. Missing or unavailable
+  artifacts and an unavailable or timed-out `guestfish` helper return typed
+  `503` (`BOOT_ARTIFACT_UNAVAILABLE` / `BOOT_ARTIFACT_SET_MISSING` as
+  applicable). Boot-set rows and image capability flags are durable capability
+  metadata keyed by image, architecture, and source digest; the artifact bytes
+  remain node-local to the preparing node. Multi-node artifact distribution is
+  out of scope for v1, so a node without the exact referenced digest refuses at
+  runtime without falling back to another mode or default artifact.
+
+All new fields and response metadata are additive; clients that ignore unknown
+fields keep working. Direct-kernel boot is code-supported and unqualified;
+firmware remains the default.
+
 ## What is breaking and requires a new major path
 
 The following require a new major HTTP prefix (for example `/v2`) and a

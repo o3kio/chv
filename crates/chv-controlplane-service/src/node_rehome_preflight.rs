@@ -121,6 +121,9 @@
 //! shared state changed, it returns the ineligible decision for that exact
 //! destination (or an `Err` for infrastructure failure).
 
+use crate::migration_boot_identity::{
+    load_required_boot_architecture, BootArchitectureRequirement,
+};
 use chv_controlplane_store::{
     MigrationRepository, NfsMountRepository, PlacementError, PlacementPolicy, PlacementRefusal,
     PlacementRepository, PlacementRequest, StorePool, VolumeLeaseError, VolumeLeaseRepository,
@@ -416,6 +419,16 @@ async fn evaluate_rehome_preflight_excluding_migration(
         ));
         }
     };
+    let required_architecture = match load_required_boot_architecture(pool, &input.vm_id).await? {
+        BootArchitectureRequirement::NotRequired => None,
+        BootArchitectureRequirement::Required(architecture) => Some(architecture),
+        BootArchitectureRequirement::Refused { code, message } => {
+            return Ok(decision_refused(
+                input,
+                PreflightRefusal::new(code, message),
+            ));
+        }
+    };
 
     if let Some(refusal) = check_active_migration(pool, &input.vm_id, excluded_migration_id).await?
     {
@@ -454,6 +467,7 @@ async fn evaluate_rehome_preflight_excluding_migration(
             &volumes,
             &network_bindings,
             anti_affinity_group.as_deref(),
+            required_architecture.as_deref(),
             explicit,
             handoff_operation_id,
         )
@@ -491,6 +505,7 @@ async fn evaluate_rehome_preflight_excluding_migration(
                     &volumes,
                     &network_bindings,
                     anti_affinity_group.as_deref(),
+                    required_architecture.as_deref(),
                     &candidate_id,
                     handoff_operation_id,
                 )
@@ -1308,6 +1323,7 @@ fn check_network_bindings(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_placement_request(
     input: &RehomePreflightInput,
     destination_node_id: &str,
@@ -1316,6 +1332,7 @@ fn build_placement_request(
     vm_memory: i64,
     volumes: &[AttachedVolumeFact],
     network_bindings: &[NetworkBindingFact],
+    required_architecture: Option<&str>,
 ) -> PlacementRequest {
     let storage_class = volumes
         .first()
@@ -1329,6 +1346,7 @@ fn build_placement_request(
         cpu_count: vm_cpu,
         memory_bytes: vm_memory,
         storage_class,
+        required_architecture: required_architecture.map(str::to_string),
         network_class: first_binding
             .and_then(NetworkBindingFact::class)
             .map(str::to_string),
@@ -1377,6 +1395,8 @@ fn map_placement_error(
                     "MIGRATION_UNSUPPORTED_NETWORK"
                 } else if reason.contains("unaccounted live VM") {
                     "MIGRATION_DEST_CONFLICT"
+                } else if reason.contains("architecture") {
+                    "MIGRATION_ARCHITECTURE_MISMATCH"
                 } else {
                     "PLACEMENT_UNSATISFIABLE"
                 };
@@ -1529,6 +1549,7 @@ async fn evaluate_destination_candidate(
     volumes: &[AttachedVolumeFact],
     network_bindings: &[NetworkBindingFact],
     anti_affinity_group: Option<&str>,
+    required_architecture: Option<&str>,
     destination_node_id: &str,
     handoff_operation_id: Option<&str>,
 ) -> Result<DestinationCandidateEval, ChvError> {
@@ -1646,6 +1667,7 @@ async fn evaluate_destination_candidate(
         vm_memory,
         volumes,
         network_bindings,
+        required_architecture,
     );
     let placement = match PlacementRepository::new(pool.clone())
         .decide(&placement_request)
@@ -1730,5 +1752,441 @@ async fn check_volume_leases(
              source {source_node_id} to destination {destination_node_id}: {error}"
             ),
         ))),
+    }
+}
+
+#[cfg(test)]
+mod boot_architecture_tests {
+    use super::*;
+
+    fn digest(byte: char) -> String {
+        format!("sha256:{}", byte.to_string().repeat(64))
+    }
+
+    async fn set_boot_identity(
+        pool: &StorePool,
+        vm_id: &str,
+        version: Option<i64>,
+        mode: Option<&str>,
+        architecture: Option<&str>,
+        digest: Option<&str>,
+    ) {
+        sqlx::query(
+            "UPDATE vm_desired_state \
+             SET boot_contract_version = ?, \
+                 boot_v1_mode = ?, \
+                 boot_ref_architecture = ?, \
+                 boot_ref_digest = ?, \
+                 boot_cmdline = NULL, \
+                 boot_kernel_release = NULL, \
+                 boot_ref_size_bytes = NULL, \
+                 boot_ref_media_type = NULL \
+             WHERE vm_id = ?",
+        )
+        .bind(version)
+        .bind(mode)
+        .bind(architecture)
+        .bind(digest)
+        .bind(vm_id)
+        .execute(pool)
+        .await
+        .expect("update boot identity");
+        match mode {
+            Some("firmware") => {
+                sqlx::query(
+                    "UPDATE vm_desired_state \
+                     SET boot_ref_size_bytes = 4194304, \
+                         boot_ref_media_type = 'application/vnd.chv.boot.firmware' \
+                     WHERE vm_id = ?",
+                )
+                .bind(vm_id)
+                .execute(pool)
+                .await
+                .expect("set firmware fields");
+            }
+            Some("direct_kernel") => {
+                sqlx::query(
+                    "UPDATE vm_desired_state \
+                     SET boot_cmdline = 'console=hvc0 root=/dev/vda1 rw' \
+                     WHERE vm_id = ?",
+                )
+                .bind(vm_id)
+                .execute(pool)
+                .await
+                .expect("set direct-kernel cmdline");
+            }
+            _ => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn boot_architecture_resolves_firmware_and_direct_kernel_boot_identities() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ('vm-boot', 'vm-boot')")
+            .execute(&pool)
+            .await
+            .expect("seed vm");
+        sqlx::query(
+            "INSERT INTO vm_desired_state (vm_id, desired_generation) VALUES ('vm-boot', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed vm desired state");
+        sqlx::query("INSERT INTO images (image_id, display_name) VALUES ('img-boot', 'img-boot')")
+            .execute(&pool)
+            .await
+            .expect("seed image");
+        let old_digest = digest('a');
+        let new_digest = digest('b');
+        let missing_digest = digest('c');
+        sqlx::query(
+            "INSERT INTO image_boot_sets \
+             (image_id, boot_set_digest, architecture, kernel_release, source_image_digest, \
+              kernel_digest, created_at) \
+             VALUES ('img-boot', ?, 'aarch64', '6.1', 'src', 'kern', \
+                     '2026-01-01T00:00:00Z'), \
+                    ('img-boot', ?, 'x86_64', '6.1', 'src', 'kern', \
+                     '2026-01-02T00:00:00Z')",
+        )
+        .bind(&old_digest)
+        .bind(&new_digest)
+        .execute(&pool)
+        .await
+        .expect("seed boot sets");
+
+        // Legacy all-NULL rows impose no architecture.
+        set_boot_identity(&pool, "vm-boot", None, None, None, None).await;
+        assert_eq!(
+            load_required_boot_architecture(&pool, "vm-boot")
+                .await
+                .expect("read architecture"),
+            BootArchitectureRequirement::NotRequired
+        );
+        // Partial/unknown/incomplete v1 rows fail closed instead of behaving
+        // like legacy rows.
+        for (mode, architecture, boot_digest) in [
+            (None, Some("x86_64"), None),
+            (Some("legacy_magic"), None, None),
+            (Some("firmware"), Some("   "), Some(old_digest.as_str())),
+            (Some("firmware"), Some("x86_64"), None),
+            (Some("direct_kernel"), None, None),
+        ] {
+            set_boot_identity(&pool, "vm-boot", Some(1), mode, architecture, boot_digest).await;
+            assert!(
+                matches!(
+                    load_required_boot_architecture(&pool, "vm-boot")
+                        .await
+                        .expect("read architecture"),
+                    BootArchitectureRequirement::Refused {
+                        code: "MIGRATION_BOOT_IDENTITY_INVALID",
+                        ..
+                    }
+                ),
+                "expected identity refusal for mode={mode:?} arch={architecture:?} digest={boot_digest:?}"
+            );
+        }
+        sqlx::query(
+            "UPDATE vm_desired_state SET boot_ref_architecture = 'x86_64' \
+             WHERE vm_id = 'vm-boot'",
+        )
+        .execute(&pool)
+        .await
+        .expect("set partial version-null field");
+        assert!(matches!(
+            load_required_boot_architecture(&pool, "vm-boot")
+                .await
+                .expect("read architecture"),
+            BootArchitectureRequirement::Refused {
+                code: "MIGRATION_BOOT_IDENTITY_INVALID",
+                ..
+            }
+        ));
+
+        // Firmware uses the normalized durable boot_ref_architecture.
+        set_boot_identity(
+            &pool,
+            "vm-boot",
+            Some(1),
+            Some("firmware"),
+            Some(" X86_64 "),
+            Some(&old_digest),
+        )
+        .await;
+        assert_eq!(
+            load_required_boot_architecture(&pool, "vm-boot")
+                .await
+                .expect("read architecture"),
+            BootArchitectureRequirement::Required("x86_64".to_string())
+        );
+        set_boot_identity(
+            &pool,
+            "vm-boot",
+            Some(1),
+            Some("firmware"),
+            Some("   "),
+            Some(&old_digest),
+        )
+        .await;
+        assert!(matches!(
+            load_required_boot_architecture(&pool, "vm-boot")
+                .await
+                .expect("read architecture"),
+            BootArchitectureRequirement::Refused {
+                code: "MIGRATION_BOOT_IDENTITY_INVALID",
+                ..
+            }
+        ));
+
+        // Direct kernel resolves recorded image_boot_sets architecture.
+        set_boot_identity(
+            &pool,
+            "vm-boot",
+            Some(1),
+            Some("direct_kernel"),
+            None,
+            Some(&new_digest),
+        )
+        .await;
+        assert_eq!(
+            load_required_boot_architecture(&pool, "vm-boot")
+                .await
+                .expect("read architecture"),
+            BootArchitectureRequirement::Required("x86_64".to_string())
+        );
+        set_boot_identity(
+            &pool,
+            "vm-boot",
+            Some(1),
+            Some("direct_kernel"),
+            None,
+            Some(&old_digest),
+        )
+        .await;
+        assert_eq!(
+            load_required_boot_architecture(&pool, "vm-boot")
+                .await
+                .expect("read architecture"),
+            BootArchitectureRequirement::Required("aarch64".to_string())
+        );
+        // Unknown digest fails closed as unresolved instead of waiving the
+        // architecture gate.
+        set_boot_identity(
+            &pool,
+            "vm-boot",
+            Some(1),
+            Some("direct_kernel"),
+            None,
+            Some(&missing_digest),
+        )
+        .await;
+        assert!(matches!(
+            load_required_boot_architecture(&pool, "vm-boot")
+                .await
+                .expect("read architecture"),
+            BootArchitectureRequirement::Refused {
+                code: "MIGRATION_BOOT_ARCHITECTURE_UNRESOLVED",
+                ..
+            }
+        ));
+
+        // The same digest recorded under two image ids with conflicting
+        // architectures is ambiguous and fails closed; a blank architecture
+        // also fails closed.
+        sqlx::query(
+            "INSERT INTO images (image_id, display_name) VALUES ('img-other', 'img-other')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed conflicting image");
+        sqlx::query(
+            "INSERT INTO image_boot_sets \
+             (image_id, boot_set_digest, architecture, kernel_release, source_image_digest, \
+              kernel_digest) \
+             VALUES ('img-other', ?, 'arm64', '6.1', 'src', 'kern')",
+        )
+        .bind(&old_digest)
+        .execute(&pool)
+        .await
+        .expect("seed conflicting architecture");
+        set_boot_identity(
+            &pool,
+            "vm-boot",
+            Some(1),
+            Some("direct_kernel"),
+            None,
+            Some(&old_digest),
+        )
+        .await;
+        assert!(matches!(
+            load_required_boot_architecture(&pool, "vm-boot")
+                .await
+                .expect("read architecture"),
+            BootArchitectureRequirement::Refused {
+                code: "MIGRATION_BOOT_ARCHITECTURE_UNRESOLVED",
+                ..
+            }
+        ));
+        sqlx::query("DELETE FROM image_boot_sets WHERE image_id = 'img-other'")
+            .execute(&pool)
+            .await
+            .expect("remove conflicting architecture");
+        sqlx::query(
+            "UPDATE image_boot_sets SET architecture = '   ' \
+             WHERE boot_set_digest = ?",
+        )
+        .bind(&old_digest)
+        .execute(&pool)
+        .await
+        .expect("blank recorded architecture");
+        assert!(matches!(
+            load_required_boot_architecture(&pool, "vm-boot")
+                .await
+                .expect("read architecture"),
+            BootArchitectureRequirement::Refused {
+                code: "MIGRATION_BOOT_ARCHITECTURE_UNRESOLVED",
+                ..
+            }
+        ));
+
+        // Image-scoped resolution uses image_ref (image id or local source
+        // path) against image_boot_sets' composite (image_id, digest) key so
+        // an unrelated image's conflicting row does not poison a VM that
+        // explicitly references its own image.
+        sqlx::query(
+            "UPDATE image_boot_sets SET architecture = 'aarch64'              WHERE image_id = 'img-boot' AND boot_set_digest = ?",
+        )
+        .bind(&old_digest)
+        .execute(&pool)
+        .await
+        .expect("restore img-boot architecture");
+        sqlx::query(
+            "UPDATE images SET source_url = '/images/ubuntu.raw' WHERE image_id = 'img-boot'",
+        )
+        .execute(&pool)
+        .await
+        .expect("set source_url");
+        sqlx::query(
+            "INSERT INTO images (image_id, display_name, source_url)              VALUES ('img-path', 'img-path', '/images/other.raw')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed second image");
+        sqlx::query(
+            "INSERT INTO image_boot_sets              (image_id, boot_set_digest, architecture, kernel_release, source_image_digest,               kernel_digest)              VALUES ('img-path', ?, 'riscv64', '6.1', 'src', 'kern')",
+        )
+        .bind(&old_digest)
+        .execute(&pool)
+        .await
+        .expect("seed conflicting architecture for other image");
+        sqlx::query("UPDATE vm_desired_state SET image_ref = 'img-boot' WHERE vm_id = 'vm-boot'")
+            .execute(&pool)
+            .await
+            .expect("scope by image id");
+        set_boot_identity(
+            &pool,
+            "vm-boot",
+            Some(1),
+            Some("direct_kernel"),
+            None,
+            Some(&old_digest),
+        )
+        .await;
+        assert_eq!(
+            load_required_boot_architecture(&pool, "vm-boot")
+                .await
+                .expect("read architecture"),
+            BootArchitectureRequirement::Required("aarch64".to_string())
+        );
+        // A source-path image_ref resolves the same image row, including a
+        // file:// URI form.
+        for image_ref in ["/images/ubuntu.raw", "file:///images/ubuntu.raw"] {
+            sqlx::query("UPDATE vm_desired_state SET image_ref = ? WHERE vm_id = 'vm-boot'")
+                .bind(image_ref)
+                .execute(&pool)
+                .await
+                .expect("scope by source path");
+            assert_eq!(
+                load_required_boot_architecture(&pool, "vm-boot")
+                    .await
+                    .expect("read architecture"),
+                BootArchitectureRequirement::Required("aarch64".to_string()),
+                "image_ref {image_ref}"
+            );
+        }
+        // Scoped image with no row for that digest refuses instead of borrowing
+        // another image's boot set.
+        sqlx::query("UPDATE vm_desired_state SET image_ref = 'img-path' WHERE vm_id = 'vm-boot'")
+            .execute(&pool)
+            .await
+            .expect("scope by unrelated image");
+        sqlx::query("DELETE FROM image_boot_sets WHERE image_id = 'img-path'")
+            .execute(&pool)
+            .await
+            .expect("remove unrelated boot set");
+        assert!(matches!(
+            load_required_boot_architecture(&pool, "vm-boot")
+                .await
+                .expect("read architecture"),
+            BootArchitectureRequirement::Refused {
+                code: "MIGRATION_BOOT_ARCHITECTURE_UNRESOLVED",
+                ..
+            }
+        ));
+        // Multiple source-path candidates with conflicting architectures still
+        // fail closed without a deterministic image scope.
+        sqlx::query(
+            "INSERT INTO images (image_id, display_name, source_url)              VALUES ('img-dup', 'img-dup', '/images/ubuntu.raw')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed duplicate source image");
+        sqlx::query(
+            "INSERT INTO image_boot_sets              (image_id, boot_set_digest, architecture, kernel_release, source_image_digest,               kernel_digest)              VALUES ('img-dup', ?, 'x86_64', '6.1', 'src', 'kern')",
+        )
+        .bind(&old_digest)
+        .execute(&pool)
+        .await
+        .expect("seed duplicate conflict");
+        sqlx::query(
+            "UPDATE vm_desired_state SET image_ref = '/images/ubuntu.raw' WHERE vm_id = 'vm-boot'",
+        )
+        .execute(&pool)
+        .await
+        .expect("scope by duplicated source path");
+        assert!(matches!(
+            load_required_boot_architecture(&pool, "vm-boot")
+                .await
+                .expect("read architecture"),
+            BootArchitectureRequirement::Refused {
+                code: "MIGRATION_BOOT_ARCHITECTURE_UNRESOLVED",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn build_placement_request_carries_required_architecture() {
+        let input = RehomePreflightInput {
+            vm_id: "vm-boot".to_string(),
+            source_node_id: "node-a".to_string(),
+            explicit_target_node_id: Some("node-b".to_string()),
+            now_ms: 1,
+        };
+        let volumes: Vec<AttachedVolumeFact> = Vec::new();
+        let bindings: Vec<NetworkBindingFact> = Vec::new();
+        let with_arch = build_placement_request(
+            &input,
+            "node-b",
+            None,
+            1,
+            1024,
+            &volumes,
+            &bindings,
+            Some("x86_64"),
+        );
+        assert_eq!(with_arch.required_architecture.as_deref(), Some("x86_64"));
+        let without_arch =
+            build_placement_request(&input, "node-b", None, 1, 1024, &volumes, &bindings, None);
+        assert_eq!(without_arch.required_architecture, None);
     }
 }

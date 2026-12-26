@@ -45,6 +45,9 @@ use crate::migration::{
     notify_overlay_after_migration, transition_phase, validate_preconditions, MigrationPhase,
     MigrationState, PhaseTimeouts,
 };
+use crate::migration_boot_identity::{
+    load_required_boot_architecture, BootArchitectureRequirement,
+};
 use crate::orchestrator::Orchestrator;
 
 /// How long the destination standby definition may take to appear after the
@@ -1140,17 +1143,18 @@ pub(crate) async fn shared_preflight_for(
         ));
     }
 
-    let dest_inventory_at: Option<(String,)> =
-        sqlx::query_as("SELECT last_reported_at FROM node_inventory WHERE node_id = ?")
-            .bind(&target.dest_node_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| ChvError::Internal {
-                reason: format!("failed to read destination inventory timestamp: {e}"),
-            })?;
+    let dest_inventory_at: Option<(String, String)> = sqlx::query_as(
+        "SELECT last_reported_at, architecture FROM node_inventory WHERE node_id = ?",
+    )
+    .bind(&target.dest_node_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ChvError::Internal {
+        reason: format!("failed to read destination inventory timestamp: {e}"),
+    })?;
     let dest_inventory_age = dest_inventory_at
         .as_ref()
-        .and_then(|(value,)| chv_common::datetime::parse_rfc3339(value).ok())
+        .and_then(|(value, _)| chv_common::datetime::parse_rfc3339(value).ok())
         .map(|reported| (now - reported).whole_seconds())
         .ok_or_else(|| {
             refusal(
@@ -1171,6 +1175,35 @@ pub(crate) async fn shared_preflight_for(
                 chv_controlplane_types::cluster::INVENTORY_STALE_AFTER_SECONDS
             ),
         ));
+    }
+
+    // Boot-contract v1 requires the destination to be able to resolve and
+    // execute the VM's exact firmware/kernel artifact identity. Enforce the
+    // durable boot identity and architecture at shared migration admission as
+    // well as at create/placement so ordinary migrations cannot be journaled
+    // toward a malformed identity or wrong-architecture destination.
+    let dest_architecture = dest_inventory_at
+        .as_ref()
+        .map(|(_, architecture)| architecture.trim())
+        .unwrap_or("");
+    match load_required_boot_architecture(pool, &target.vm_id).await? {
+        BootArchitectureRequirement::NotRequired => {}
+        BootArchitectureRequirement::Refused { code, message } => {
+            return Err(refusal(code, message));
+        }
+        BootArchitectureRequirement::Required(required_architecture) => {
+            if dest_architecture.is_empty()
+                || !dest_architecture.eq_ignore_ascii_case(&required_architecture)
+            {
+                return Err(refusal(
+                    "MIGRATION_ARCHITECTURE_MISMATCH",
+                    format!(
+                        "vm {} requires boot architecture {required_architecture:?} but destination node {} reports architecture {dest_architecture:?}",
+                        target.vm_id, target.dest_node_id
+                    ),
+                ));
+            }
+        }
     }
 
     // Every disk must be migratable raw on the shared `nfs` class.
@@ -4958,6 +4991,167 @@ mod tests {
             .expect("valid shared migration passes preflight");
         assert_eq!(plan.volumes.len(), 1);
         assert_eq!(plan.dest_address, "10.44.0.12".parse::<Ipv4Addr>().unwrap());
+    }
+
+    #[tokio::test]
+    async fn shared_preflight_refuses_v1_boot_architecture_mismatch() {
+        let pool = create_test_pool().await;
+        let state = seed_valid_migration(&pool).await;
+        let orchestrator = test_orchestrator(&pool, Some(cidr()));
+        let digest = format!("sha256:{}", "d".repeat(64));
+
+        sqlx::query("INSERT INTO images (image_id, display_name) VALUES ('img-arch', 'img-arch')")
+            .execute(&pool)
+            .await
+            .expect("seed image");
+        sqlx::query(
+            "INSERT INTO image_boot_sets \
+             (image_id, boot_set_digest, architecture, kernel_release, source_image_digest, \
+              kernel_digest) \
+             VALUES ('img-arch', ?, 'aarch64', '6.8', 'src', 'kern')",
+        )
+        .bind(&digest)
+        .execute(&pool)
+        .await
+        .expect("seed boot set");
+
+        // Direct-kernel v1 identity resolves the boot set architecture
+        // (aarch64) and refuses destination node-b (x86_64) before journaling.
+        sqlx::query(
+            "UPDATE vm_desired_state SET boot_contract_version = 1, \
+             boot_v1_mode = 'direct_kernel', boot_ref_digest = ?, \
+             boot_cmdline = 'console=hvc0 root=/dev/vda1 rw' WHERE vm_id = 'vm-a'",
+        )
+        .bind(&digest)
+        .execute(&pool)
+        .await
+        .expect("set direct-kernel identity");
+        let error = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("wrong-architecture destination must refuse");
+        match error {
+            ChvError::Precondition { code, reason } => {
+                assert_eq!(code, "MIGRATION_ARCHITECTURE_MISMATCH");
+                assert!(reason.contains("aarch64"), "{reason}");
+                assert!(reason.contains("x86_64"), "{reason}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        // Matching architecture (trimmed, case-insensitive) is allowed.
+        sqlx::query(
+            "UPDATE image_boot_sets SET architecture = '  X86_64 ' \
+             WHERE image_id = 'img-arch' AND boot_set_digest = ?",
+        )
+        .bind(&digest)
+        .execute(&pool)
+        .await
+        .expect("update boot set architecture");
+        shared_preflight(&orchestrator, &state)
+            .await
+            .expect("matching direct-kernel architecture passes");
+
+        // Firmware v1 identity uses boot_ref_architecture directly.
+        sqlx::query(
+            "UPDATE vm_desired_state SET boot_v1_mode = 'firmware', boot_cmdline = NULL, \
+             boot_kernel_release = NULL, boot_ref_size_bytes = 4194304, \
+             boot_ref_media_type = 'application/vnd.chv.boot.firmware', \
+             boot_ref_architecture = 'AARCH64' WHERE vm_id = 'vm-a'",
+        )
+        .execute(&pool)
+        .await
+        .expect("set firmware identity");
+        let error = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("wrong-architecture firmware destination must refuse");
+        match error {
+            ChvError::Precondition { code, reason } => {
+                assert_eq!(code, "MIGRATION_ARCHITECTURE_MISMATCH");
+                assert!(reason.contains("aarch64"), "{reason}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        sqlx::query(
+            "UPDATE vm_desired_state SET boot_ref_architecture = ' x86_64 ' WHERE vm_id = 'vm-a'",
+        )
+        .execute(&pool)
+        .await
+        .expect("set matching firmware architecture");
+        shared_preflight(&orchestrator, &state)
+            .await
+            .expect("matching firmware architecture passes");
+
+        // Missing/blank destination architecture fails closed.
+        sqlx::query("UPDATE node_inventory SET architecture = '   ' WHERE node_id = 'node-b'")
+            .execute(&pool)
+            .await
+            .expect("blank destination architecture");
+        let error = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("blank destination architecture must refuse");
+        assert!(
+            matches!(
+                error,
+                ChvError::Precondition { ref code, .. }
+                    if code == "MIGRATION_ARCHITECTURE_MISMATCH"
+            ),
+            "{error:?}"
+        );
+
+        // Malformed/incomplete v1 rows and unresolved direct-kernel boot sets
+        // fail closed with their own typed codes instead of waiving the
+        // architecture gate or falling back to legacy dispatch.
+        sqlx::query("UPDATE node_inventory SET architecture = 'x86_64' WHERE node_id = 'node-b'")
+            .execute(&pool)
+            .await
+            .expect("restore destination architecture");
+        sqlx::query(
+            "UPDATE vm_desired_state SET boot_contract_version = 1, \
+             boot_v1_mode = 'firmware', boot_ref_digest = NULL, \
+             boot_cmdline = NULL, boot_kernel_release = NULL, \
+             boot_ref_size_bytes = 4194304, \
+             boot_ref_media_type = 'application/vnd.chv.boot.firmware', \
+             boot_ref_architecture = NULL WHERE vm_id = 'vm-a'",
+        )
+        .execute(&pool)
+        .await
+        .expect("set incomplete firmware identity");
+        let error = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("incomplete v1 identity must refuse");
+        assert!(
+            matches!(
+                error,
+                ChvError::Precondition { ref code, .. }
+                    if code == "MIGRATION_BOOT_IDENTITY_INVALID"
+            ),
+            "{error:?}"
+        );
+
+        sqlx::query(
+            "UPDATE vm_desired_state SET boot_contract_version = 1, \
+             boot_v1_mode = 'direct_kernel', boot_ref_digest = ?, \
+             boot_cmdline = 'console=hvc0 root=/dev/vda1 rw', \
+             boot_kernel_release = NULL, boot_ref_size_bytes = NULL, \
+             boot_ref_media_type = NULL, boot_ref_architecture = NULL \
+             WHERE vm_id = 'vm-a'",
+        )
+        .bind(format!("sha256:{}", "e".repeat(64)))
+        .execute(&pool)
+        .await
+        .expect("set unresolved direct-kernel identity");
+        let error = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("unresolved direct-kernel boot set must refuse");
+        assert!(
+            matches!(
+                error,
+                ChvError::Precondition { ref code, .. }
+                    if code == "MIGRATION_BOOT_ARCHITECTURE_UNRESOLVED"
+            ),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]

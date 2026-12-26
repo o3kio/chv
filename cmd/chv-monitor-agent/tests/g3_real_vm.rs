@@ -610,6 +610,11 @@ async fn g3_real_vm_guest_agent_enrolls_collects_and_revokes() {
         hypervisor_overrides: None,
         vsock: None,
         platform_identity: None,
+
+        boot_mode: None,
+        initramfs_path: None,
+        cmdline: None,
+        boot_identity: None,
     };
 
     checkpoint("creating vm (production adapter, seed built)");

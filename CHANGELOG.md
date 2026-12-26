@@ -8,6 +8,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **ADR-022 dual VM boot model (`firmware` + `direct_kernel`).** Post-cut
+  work on `main` after rc.23 (not in `v0.4.0-rc.23`): the runtime payload and
+  agent lifecycle support a kernel plus optional initramfs and validated
+  command line selected from a content-addressed managed boot-artifact set,
+  with durable v1 boot identity persisted in a per-VM sidecar and re-verified
+  on respawn/restore. The BFF adds `boot_mode`/`cmdline` selection and
+  operator-gated `POST /v1/images/prepare-boot` (bounded read-only extraction
+  into a node-local managed store; no host-path override), CLI boot selection
+  (`--boot-mode`/`--cmdline`; no WebUI boot selector), and
+  control-plane/migration fail-closed identity handling (including
+  image-scoped direct-kernel architecture resolution), cross-mode validation,
+  transactional config/sidecar updates, migration-adoption boot-identity
+  reconciliation, and destination architecture admission. Firmware
+  remains the default; direct-kernel remains Linux-only, local
+  content/digest identity only (no signatures/Secure Boot), with no multi-node
+  artifact distribution. Direct-kernel is **CODE-SUPPORTED, UNQUALIFIED**:
+  snapshot/migration and full-stack live qualification remain open, and
+  `#1253` stays open for the remaining qualification gaps. Evidence:
+  [`docs/evidence/adr-022-direct-kernel-1253.md`](docs/evidence/adr-022-direct-kernel-1253.md).
 - **WebUI Day-2 ergonomics and maintenance actions (post-rc.23, not in `v0.4.0-rc.23`).**
   The SvelteKit WebUI now restores the `/templates` route (keeping `/storage`
   as the `/volumes` compatibility redirect), adds bounded bulk delete,

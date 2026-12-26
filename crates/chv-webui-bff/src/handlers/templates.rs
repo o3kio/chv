@@ -434,6 +434,9 @@ pub async fn clone_vm_template(
         cpu_count: template.cpu_count,
         memory_bytes: template.memory_bytes,
         storage_class: None,
+        // Legacy templates do not select an ADR-022 v1 boot identity, so they
+        // impose no boot-architecture placement constraint.
+        required_architecture: None,
         network_class: network_binding.class,
         network_uplink: network_binding.uplink_iface,
         network_legacy_compatible: network_binding.legacy_compatible,

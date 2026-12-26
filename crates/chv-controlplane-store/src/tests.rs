@@ -2498,6 +2498,7 @@ async fn test_upsert_vm_rejects_stale_generation() {
         vsock_enabled: None,
         platform_uuid: None,
         requested_unix_ms: 1000,
+        boot: None,
     };
 
     repo.upsert_vm(&input, None).await.unwrap();
@@ -2545,6 +2546,7 @@ async fn test_upsert_vm_accepts_newer_generation() {
         vsock_enabled: None,
         platform_uuid: None,
         requested_unix_ms: 1000,
+        boot: None,
     };
 
     repo.upsert_vm(&input, None).await.unwrap();
@@ -2589,6 +2591,7 @@ async fn test_upsert_vm_accepts_same_generation_idempotent() {
         vsock_enabled: None,
         platform_uuid: None,
         requested_unix_ms: 1000,
+        boot: None,
     };
 
     repo.upsert_vm(&input, None).await.unwrap();
@@ -2624,6 +2627,7 @@ async fn test_upsert_vm_audit_is_atomic_with_the_desired_state_write() {
         vsock_enabled: None,
         platform_uuid: None,
         requested_unix_ms: 1000,
+        boot: None,
     };
     repo.upsert_vm(&input, None).await.unwrap();
 
@@ -2733,6 +2737,7 @@ async fn test_upsert_vm_audit_commit_failure_rolls_back_the_desired_state_write(
         vsock_enabled: None,
         platform_uuid: None,
         requested_unix_ms: 1000,
+        boot: None,
     };
     repo.upsert_vm(&input, None).await.unwrap();
 
@@ -5478,6 +5483,7 @@ async fn test_set_vm_resources_stale_vs_not_found() {
         vsock_enabled: None,
         platform_uuid: None,
         requested_unix_ms: 1000,
+        boot: None,
     };
     repo.upsert_vm(&vm_input, None).await.unwrap();
 
@@ -5546,6 +5552,7 @@ async fn test_set_vm_metadata_atomic_cas_clear_and_tombstone() {
             vsock_enabled: None,
             platform_uuid: None,
             requested_unix_ms: 1_000,
+            boot: None,
         },
         None,
     )
@@ -5764,6 +5771,7 @@ async fn test_vm_fragment_reconcile_preserves_operator_metadata() {
         vsock_enabled: None,
         platform_uuid: None,
         requested_unix_ms: generation as i64 * 1_000,
+        boot: None,
     };
     repo.upsert_vm(&fragment(1), None).await.unwrap();
     repo.set_vm_metadata(
@@ -7515,6 +7523,7 @@ async fn test_upsert_vm_vsock_opt_in_defaults_off_and_is_preserved_by_unspecifie
         vsock_enabled: None,
         platform_uuid: None,
         requested_unix_ms: 1000,
+        boot: None,
     };
 
     // Fresh insert, unspecified: off.
@@ -23904,13 +23913,13 @@ async fn migration_0105_clean_populated_upgrade_preserves_rows_and_enforces_uniq
 
     crate::run_migrations(&pool, None)
         .await
-        .expect("clean populated pre-0105 database must upgrade through 0111");
+        .expect("clean populated pre-0105 database must upgrade through 0112");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        111
+        112
     );
     let indexes: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master \
@@ -24042,6 +24051,7 @@ fn platform_desired_state_input(vm_id: &str, platform_uuid: Option<&str>) -> VmD
         desired_power_state: Some("Running".to_string()),
         vsock_enabled: None,
         platform_uuid: platform_uuid.map(str::to_string),
+        boot: None,
         requested_unix_ms: 1000,
     }
 }

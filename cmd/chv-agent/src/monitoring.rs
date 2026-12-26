@@ -918,6 +918,11 @@ mod tests {
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         };
         runtime.create_vm("vm-1", "1", &config, None).await.unwrap();
         runtime.start_vm("vm-1", None).await.unwrap();
@@ -1150,6 +1155,11 @@ mod tests {
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         };
         checkpoint("creating vm");
         runtime

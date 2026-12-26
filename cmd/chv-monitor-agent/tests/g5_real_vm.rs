@@ -861,6 +861,11 @@ async fn g5_real_vm_vsock_transport_and_lifecycle_matrix() {
         hypervisor_overrides: None,
         vsock: Some(vsock),
         platform_identity: None,
+
+        boot_mode: None,
+        initramfs_path: None,
+        cmdline: None,
+        boot_identity: None,
     };
 
     checkpoint("creating vm (production adapter, vsock device, seed built)");
@@ -1326,6 +1331,11 @@ async fn g5_real_vm_vsock_transport_and_lifecycle_matrix() {
         hypervisor_overrides: None,
         vsock: Some(vsock_2),
         platform_identity: None,
+
+        boot_mode: None,
+        initramfs_path: None,
+        cmdline: None,
+        boot_identity: None,
     };
     runtime
         .create_vm(VM_ID_2, "g5-2", &config_2, None)

@@ -464,6 +464,10 @@ pub fn bff_router_unaudited(state: AppState) -> Router<AppState> {
             post(crate::handlers::images::import_image),
         )
         .route(
+            "/v1/images/prepare-boot",
+            post(crate::handlers::images::prepare_image_boot),
+        )
+        .route(
             "/v1/images/delete",
             post(crate::handlers::images::delete_image),
         )

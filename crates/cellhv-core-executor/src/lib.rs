@@ -127,6 +127,31 @@ pub enum RuntimeFailure {
     /// exposed an ESP. Fail closed; the image shape is unknown, so no VMM is
     /// created.
     BootArtifactProbeFailed,
+    /// ADR-022: the exact referenced boot artifact is not materialized in the
+    /// node-local managed store. Deterministic pre-VMM refusal; never fallback.
+    BootArtifactUnavailable,
+    /// ADR-022: a boot artifact or boot-set manifest failed size/digest
+    /// verification. Deterministic pre-VMM refusal; never fallback.
+    BootArtifactDigestMismatch,
+    /// ADR-022: the referenced boot artifact set manifest is absent locally.
+    BootArtifactSetMissing,
+    /// ADR-022: boot artifact architecture differs from the execution host.
+    BootArchitectureMismatch,
+    /// ADR-022: a managed v1 boot payload is missing its durable boot identity
+    /// sidecar. Deterministic pre-VMM refusal; never fallback.
+    BootIdentityMissing,
+    /// ADR-022: the durable boot identity sidecar is corrupt, malformed, or
+    /// unsafe (oversized/symlinked/non-regular). Deterministic refusal.
+    BootIdentityInvalid,
+    /// ADR-022: the persisted platform identity disagrees with the durable
+    /// boot identity. Deterministic refusal; never fallback.
+    BootIdentityMismatch,
+    /// ADR-022: the persisted boot payload disagrees with the durable boot
+    /// identity (kernel/firmware/initramfs/cmdline/path). Never fallback.
+    BootPayloadMismatch,
+    /// ADR-022: a snapshot restore's config disagrees with the authorized
+    /// persisted configuration before any side effect.
+    BootSnapshotMismatch,
     /// The runtime issued a side effect whose outcome could not be determined
     /// (for example a timeout or connection loss after a hypervisor resize
     /// request, or an unverifiable post-write state). The operation must stay
@@ -251,6 +276,15 @@ impl RuntimeFailure {
             Self::BootDidNotExecute => "BOOT_DID_NOT_EXECUTE",
             Self::BootArtifactMissingEsp => "BOOT_ARTIFACT_MISSING_ESP",
             Self::BootArtifactProbeFailed => "BOOT_ARTIFACT_PROBE_FAILED",
+            Self::BootArtifactUnavailable => "BOOT_ARTIFACT_UNAVAILABLE",
+            Self::BootArtifactDigestMismatch => "BOOT_ARTIFACT_DIGEST_MISMATCH",
+            Self::BootArtifactSetMissing => "BOOT_ARTIFACT_SET_MISSING",
+            Self::BootArchitectureMismatch => "BOOT_ARCHITECTURE_MISMATCH",
+            Self::BootIdentityMissing => "BOOT_IDENTITY_MISSING",
+            Self::BootIdentityInvalid => "BOOT_IDENTITY_INVALID",
+            Self::BootIdentityMismatch => "BOOT_IDENTITY_MISMATCH",
+            Self::BootPayloadMismatch => "BOOT_PAYLOAD_MISMATCH",
+            Self::BootSnapshotMismatch => "BOOT_SNAPSHOT_MISMATCH",
             Self::Ambiguous => "AMBIGUOUS",
             Self::MigrationInProgress => "MIGRATION_IN_PROGRESS",
             Self::MigrationPreconditionFailed => "MIGRATION_PRECONDITION_FAILED",

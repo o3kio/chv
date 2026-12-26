@@ -315,6 +315,7 @@ async fn build_state(t0: time::OffsetDateTime) -> TestState {
     chv_controlplane_store::run_migrations(&pool, None)
         .await
         .expect("run migrations");
+    chv_controlplane_store::test_util::seed_test_firmware_artifact(&pool).await;
     chv_controlplane_store::test_util::seed_test_users(&pool).await;
 
     let clock = ManualClock::new(t0);

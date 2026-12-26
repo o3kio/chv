@@ -623,6 +623,7 @@ impl ReconcileService for ReconcileServiceImplementation {
                     vsock_enabled: None,
                     platform_uuid: None,
                     requested_unix_ms: now,
+                    boot: None,
                 },
                 audit.map(AdoptedAudit::insert),
             )

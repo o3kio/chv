@@ -42,6 +42,15 @@ fn legacy_create_failure_status(error: &ChvError) -> Status {
     let message = format!("{}: {error}", error.error_code());
     match error {
         ChvError::BootArtifactMissingEsp { .. } => Status::failed_precondition(message),
+        ChvError::Precondition { code, reason } => {
+            let mut status = Status::failed_precondition(format!("{code}: {reason}"));
+            if let Ok(value) = tonic::metadata::MetadataValue::try_from(code.as_str()) {
+                status
+                    .metadata_mut()
+                    .insert(chv_errors::REFUSAL_CODE_METADATA_KEY, value);
+            }
+            status
+        }
         _ => Status::internal(message),
     }
 }
@@ -4780,6 +4789,12 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        // #1253: resolve/verify v1 boot identity from the node-local managed
+        // artifact store before any volume/NIC side effect. Failures are typed
+        // and never fall back to the other boot mode.
+        let resolved_boot = vm_spec
+            .resolve_boot_config(&self.runtime_dir)
+            .map_err(|error| legacy_create_failure_status(&error))?;
         let op_id = meta.operation_id.as_str();
         let mut disks = Vec::new();
         let mut prepared = PreparedVolumes::new();
@@ -5262,8 +5277,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             vm_id: vm.vm_id.clone(),
             cpus: vm_spec.cpus,
             memory_bytes: vm_spec.memory_bytes,
-            kernel_path: std::path::PathBuf::from(vm_spec.kernel_path),
-            firmware_path: vm_spec.firmware_path.as_ref().map(std::path::PathBuf::from),
+            kernel_path: resolved_boot.kernel_path,
+            firmware_path: resolved_boot.firmware_path,
             disks,
             nics,
             api_socket_path: vm_dir.join("vm.sock"),
@@ -5271,6 +5286,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             hypervisor_overrides: vm_spec.hypervisor_overrides.clone(),
             vsock,
             platform_identity: vm_spec.platform.clone(),
+            boot_mode: resolved_boot.boot_mode,
+            initramfs_path: resolved_boot.initramfs_path,
+            cmdline: resolved_boot.cmdline,
+            boot_identity: resolved_boot.boot_identity,
         };
         if let Err(e) = self
             .vm_runtime
@@ -15870,6 +15889,11 @@ mod tests {
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         };
         runtime
             .create_vm("vm-1", "1", &config, Some("op-1"))
@@ -15950,6 +15974,11 @@ mod tests {
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         };
         server
             .vm_runtime
@@ -21639,6 +21668,11 @@ mod tests {
             hypervisor_overrides: None,
             vsock: None,
             platform_identity: None,
+
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
         };
         runtime.create_vm("vm-1", "1", &config, None).await.unwrap();
         runtime.stop_vm("vm-1", false, None).await.unwrap();

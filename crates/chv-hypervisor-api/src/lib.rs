@@ -126,6 +126,17 @@ pub struct VmConfig {
     pub memory_bytes: u64,
     pub kernel_path: PathBuf,
     pub firmware_path: Option<PathBuf>,
+    /// Explicit v1 boot mode. `None` preserves the legacy path-based behavior
+    /// (firmware path present => firmware, otherwise direct kernel).
+    pub boot_mode: Option<chv_common::BootMode>,
+    /// Direct-kernel initramfs path resolved from the same boot artifact set.
+    pub initramfs_path: Option<PathBuf>,
+    /// Direct-kernel command line (contract §7).
+    pub cmdline: Option<String>,
+    /// Durable v1 boot identity (contract §6/§7) carried only in memory and
+    /// persisted in the per-VM `vm-boot-identity.json` sidecar; never written
+    /// into `vm-config.json`. `None` preserves the legacy path-based behavior.
+    pub boot_identity: Option<cellhv_core_types::VmBootSpecV1>,
     pub disks: Vec<VmDiskConfig>,
     pub nics: Vec<VmNicConfig>,
     pub api_socket_path: PathBuf,
@@ -143,6 +154,20 @@ pub struct VmConfig {
     /// `vm-config.json` and the CH `platform` create payload. `None` preserves
     /// the pre-change payload shape (optional `kvm_hyperv` only).
     pub platform_identity: Option<chv_common::platform::PlatformIdentity>,
+}
+
+/// Runtime-only resolved boot payload (contract §10). Never persisted by the
+/// control plane or written into the Core journal as host paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedVmBootPayload {
+    Firmware {
+        firmware_path: PathBuf,
+    },
+    DirectKernel {
+        kernel_path: PathBuf,
+        initramfs_path: Option<PathBuf>,
+        cmdline: String,
+    },
 }
 
 /// The virtio-vsock device contract (cloud-hypervisor `VsockConfig`:

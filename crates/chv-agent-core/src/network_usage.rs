@@ -125,6 +125,7 @@ mod tests {
                 kernel: "kernel".to_owned(),
                 firmware: None,
                 initial_disk: None,
+                v1: None,
             },
             compute: cellhv_core_types::ComputeSpec::new(1, 1024).unwrap(),
             storage: vec![],

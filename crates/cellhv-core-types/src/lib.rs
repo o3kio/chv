@@ -21,6 +21,14 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
 
+mod boot;
+pub use boot::{
+    is_valid_sha256_digest, validate_boot_cmdline, validate_boot_kernel_release,
+    validate_sha256_digest, BootArtifactMediaType, BootArtifactRef, BootArtifactSetManifest,
+    BootArtifactSetRef, BootSpec, VmBootSpecV1, MAX_BOOT_CMDLINE_BYTES, MAX_KERNEL_RELEASE_BYTES,
+};
+pub use chv_common::BootMode;
+
 /// Deterministically normalizes a JSON value for durable request identity.
 pub fn canonical_json(value: &serde_json::Value) -> Result<String, serde_json::Error> {
     fn normalize(value: &serde_json::Value) -> serde_json::Value {
@@ -46,7 +54,7 @@ pub fn canonical_request_fingerprint(
     Ok(hex::encode(Sha256::digest(canonical_json(value)?)))
 }
 
-fn require_non_empty(field: &str, value: &str) -> Result<(), ChvError> {
+pub(crate) fn require_non_empty(field: &str, value: &str) -> Result<(), ChvError> {
     if value.trim().is_empty() {
         return Err(ChvError::InvalidArgument {
             field: field.to_string(),
@@ -1044,52 +1052,6 @@ pub struct HostCapabilities {
     pub live_update_vcpus: bool,
     pub live_update_memory: bool,
     pub event_watch: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, try_from = "RawBootSpec")]
-pub struct BootSpec {
-    pub kernel: String,
-    pub firmware: Option<String>,
-    pub initial_disk: Option<String>,
-}
-
-impl BootSpec {
-    pub fn new(kernel: impl Into<String>) -> Result<Self, ChvError> {
-        let kernel = kernel.into();
-        require_non_empty("boot.kernel", &kernel)?;
-        Ok(Self {
-            kernel,
-            firmware: None,
-            initial_disk: None,
-        })
-    }
-
-    pub fn validate(&self) -> Result<(), ChvError> {
-        require_non_empty("boot.kernel", &self.kernel)
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawBootSpec {
-    kernel: String,
-    firmware: Option<String>,
-    initial_disk: Option<String>,
-}
-
-impl TryFrom<RawBootSpec> for BootSpec {
-    type Error = ChvError;
-
-    fn try_from(raw: RawBootSpec) -> Result<Self, Self::Error> {
-        let value = Self {
-            kernel: raw.kernel,
-            firmware: raw.firmware,
-            initial_disk: raw.initial_disk,
-        };
-        value.validate()?;
-        Ok(value)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

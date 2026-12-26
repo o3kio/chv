@@ -1179,6 +1179,7 @@ dependencies = [
  "cellhv-core-runtime-ownership",
  "cellhv-core-store",
  "cellhv-core-types",
+ "chv-boot-artifacts",
  "chv-common",
  "chv-errors",
  "chv-hypervisor-api",
@@ -1233,6 +1234,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "chv-boot-artifacts"
+version = "0.4.0"
+dependencies = [
+ "cellhv-core-types",
+ "chv-common",
+ "nix",
+ "serde_json",
+]
+
+[[package]]
 name = "chv-common"
 version = "0.4.0"
 dependencies = [
@@ -1268,6 +1279,7 @@ name = "chv-controlplane"
 version = "0.4.0"
 dependencies = [
  "axum 0.7.9",
+ "chv-agent-runtime-ch",
  "chv-common",
  "chv-config",
  "chv-controlplane-seed",
@@ -1413,6 +1425,7 @@ name = "chv-hypervisor-api"
 version = "0.4.0"
 dependencies = [
  "async-trait",
+ "cellhv-core-types",
  "chv-common",
  "chv-errors",
  "crc32fast",
@@ -1686,6 +1699,7 @@ dependencies = [
  "cellhv-core-types",
  "chv-architecture-reconcile",
  "chv-architecture-validate",
+ "chv-boot-artifacts",
  "chv-common",
  "chv-controlplane-store",
  "chv-controlplane-types",
@@ -1698,6 +1712,7 @@ dependencies = [
  "chv-webui-bff-api",
  "hex",
  "jsonwebtoken",
+ "libc",
  "metrics",
  "metrics-exporter-prometheus",
  "moka",

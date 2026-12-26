@@ -132,6 +132,7 @@ impl TestCluster {
                     vsock_enabled: None,
                     platform_uuid: None,
                     requested_unix_ms: 1000,
+                    boot: None,
                 },
                 None,
             )

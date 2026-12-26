@@ -18,6 +18,7 @@ mod fabric_planner;
 mod inventory;
 mod lifecycle;
 pub mod migration;
+mod migration_boot_identity;
 mod migration_core;
 mod migration_reaper;
 mod migration_shared;

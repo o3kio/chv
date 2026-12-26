@@ -6,9 +6,10 @@
 
 use cellhv_core_operations::{MigrationDisposition, OperationService, OperationServiceError};
 use cellhv_core_types::{
-    BootSpec, ComputeSpec, HostId, HostIdentity, NetworkAttachmentL2, NetworkAttachmentRef,
-    ObservedPowerState, PlatformIdentity, RequestedPowerState, ResourceVersion,
-    StorageAttachmentRef, VmDefinition, VmId, VsockDeviceSpec,
+    BootArtifactRef, BootArtifactSetRef, BootMode, BootSpec, ComputeSpec, HostId, HostIdentity,
+    NetworkAttachmentL2, NetworkAttachmentRef, ObservedPowerState, PlatformIdentity,
+    RequestedPowerState, ResourceVersion, StorageAttachmentRef, VmDefinition, VmId,
+    VsockDeviceSpec,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -333,6 +334,67 @@ fn convert_vm(
     }
     validate_attachment_projection(id, &storage, &networks, observed)?;
     let platform = spec.platform;
+    let boot = match spec.boot_mode {
+        Some(BootMode::Firmware) => {
+            if spec.firmware_path.is_some() || !spec.kernel_path.is_empty() {
+                return Err(malformed(&format!(
+                    "VM {id} v1 firmware boot must not carry firmware_path or kernel_path"
+                )));
+            }
+            if spec.boot_set_digest.is_some() || spec.cmdline.is_some() {
+                return Err(malformed(&format!(
+                    "VM {id} v1 firmware boot forbids boot_set_digest and cmdline"
+                )));
+            }
+            let firmware = spec.firmware_artifact.ok_or_else(|| {
+                malformed(&format!(
+                    "VM {id} v1 firmware boot requires firmware_artifact"
+                ))
+            })?;
+            BootSpec::firmware_v1(firmware)
+                .map_err(|error| malformed(&format!("VM {id} boot: {error}")))?
+        }
+        Some(BootMode::DirectKernel) => {
+            if spec.firmware_path.is_some() || spec.firmware_artifact.is_some() {
+                return Err(malformed(&format!(
+                    "VM {id} v1 direct_kernel boot forbids firmware_path and firmware_artifact"
+                )));
+            }
+            if !spec.kernel_path.is_empty() {
+                return Err(malformed(&format!(
+                    "VM {id} v1 direct_kernel boot must not carry kernel_path"
+                )));
+            }
+            let digest = spec.boot_set_digest.as_deref().ok_or_else(|| {
+                malformed(&format!(
+                    "VM {id} v1 direct_kernel boot requires boot_set_digest"
+                ))
+            })?;
+            let boot_set = BootArtifactSetRef::new(digest)
+                .map_err(|error| malformed(&format!("VM {id} boot_set_digest: {error}")))?;
+            let cmdline = spec.cmdline.as_deref().ok_or_else(|| {
+                malformed(&format!("VM {id} v1 direct_kernel boot requires cmdline"))
+            })?;
+            BootSpec::direct_kernel(boot_set, cmdline)
+                .map_err(|error| malformed(&format!("VM {id} boot: {error}")))?
+        }
+        None => {
+            if spec.boot_set_digest.is_some()
+                || spec.cmdline.is_some()
+                || spec.firmware_artifact.is_some()
+            {
+                return Err(malformed(&format!(
+                    "VM {id} boot_set_digest/cmdline/firmware_artifact require explicit v1 boot mode"
+                )));
+            }
+            BootSpec {
+                kernel: spec.kernel_path,
+                firmware: spec.firmware_path,
+                initial_disk: seed_path,
+                v1: None,
+            }
+        }
+    };
     let definition = VmDefinition {
         id: VmId::new(id.to_owned()).map_err(|error| malformed(&error.to_string()))?,
 
@@ -340,11 +402,7 @@ fn convert_vm(
         description: None,
         labels: std::collections::BTreeMap::new(),
         name: spec.name,
-        boot: BootSpec {
-            kernel: spec.kernel_path,
-            firmware: spec.firmware_path,
-            initial_disk: seed_path,
-        },
+        boot,
         compute: ComputeSpec::new(spec.cpus, spec.memory_bytes)
             .map_err(|error| malformed(&error.to_string()))?,
         storage,
@@ -709,6 +767,17 @@ struct LegacyVmSpec {
     kernel_path: String,
     #[serde(default)]
     firmware_path: Option<String>,
+    /// ADR-022 explicit v1 boot mode projected by post-#1253 agents. Declared
+    /// because `deny_unknown_fields` must still parse caches carrying v1 boot
+    /// identities across the legacy → Core import path.
+    #[serde(default)]
+    boot_mode: Option<BootMode>,
+    #[serde(default)]
+    boot_set_digest: Option<String>,
+    #[serde(default)]
+    cmdline: Option<String>,
+    #[serde(default)]
+    firmware_artifact: Option<BootArtifactRef>,
     #[serde(default)]
     disk_seed_path: Option<String>,
     disks: Vec<LegacyDisk>,
