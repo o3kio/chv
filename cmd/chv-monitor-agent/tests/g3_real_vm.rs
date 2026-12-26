@@ -584,6 +584,8 @@ async fn g3_real_vm_guest_agent_enrolls_collects_and_revokes() {
         vm_id: VM_ID.to_string(),
         cpus: 2,
         memory_bytes: 512 * 1024 * 1024,
+        topology: None,
+        core_scheduling: None,
         kernel_path: PathBuf::from("/dev/null"),
         firmware_path: Some(PathBuf::from(&firmware)),
         disks: vec![chv_hypervisor_api::VmDiskConfig {
