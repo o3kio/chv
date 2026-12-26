@@ -32,6 +32,45 @@ pub enum VolumeCommands {
         /// checks (#372 DP9 / #513 DP5)
         #[arg(long)]
         storage_class: Option<String>,
+        /// #1258: sustained bandwidth cap in bytes/second
+        #[arg(long, value_name = "BYTES_PER_SEC")]
+        max_bytes_per_sec: Option<i64>,
+        /// #1258: sustained I/O operations cap per second
+        #[arg(long, value_name = "IOPS")]
+        max_iops: Option<i64>,
+        /// #1258: optional one-time bandwidth burst in bytes (requires --max-bytes-per-sec)
+        #[arg(long, value_name = "BYTES")]
+        max_bytes_burst: Option<i64>,
+        /// #1258: optional one-time operations burst (requires --max-iops)
+        #[arg(long, value_name = "IOPS")]
+        max_iops_burst: Option<i64>,
+    },
+    /// Update a volume's durable per-disk QoS (next boot or remove/re-add only)
+    ///
+    /// Replaces the whole QoS configuration (absent fields are cleared).
+    /// Cloud Hypervisor enforces the token buckets only when a disk is created
+    /// or re-added; this command never changes a live disk's limits.
+    UpdateQos {
+        /// Volume identifier
+        volume_id: String,
+        /// Sustained bandwidth cap in bytes/second
+        #[arg(long, value_name = "BYTES_PER_SEC")]
+        max_bytes_per_sec: Option<i64>,
+        /// Sustained I/O operations cap per second
+        #[arg(long, value_name = "IOPS")]
+        max_iops: Option<i64>,
+        /// Optional one-time bandwidth burst in bytes (requires --max-bytes-per-sec)
+        #[arg(long, value_name = "BYTES")]
+        max_bytes_burst: Option<i64>,
+        /// Optional one-time operations burst (requires --max-iops)
+        #[arg(long, value_name = "IOPS")]
+        max_iops_burst: Option<i64>,
+        /// Clear all configured QoS (mutually exclusive with QoS flags)
+        #[arg(long)]
+        clear: bool,
+        /// Caller-observed desired generation (positive) for CAS fencing
+        #[arg(long, value_name = "GENERATION")]
+        expected_generation: Option<u64>,
     },
     /// Attach a standalone volume to a VM
     Attach {
@@ -175,6 +214,23 @@ pub enum VolumeCommands {
     },
 }
 
+/// #1258: validate and normalize client-supplied disk QoS flags with the same
+/// shared rules the BFF/runtime enforce. All absent means "no QoS configured".
+pub(crate) fn parse_disk_qos_flags(
+    max_bytes_per_sec: Option<i64>,
+    max_iops: Option<i64>,
+    max_bytes_burst: Option<i64>,
+    max_iops_burst: Option<i64>,
+) -> Result<Option<chv_common::disk_qos::DiskQos>, CliError> {
+    chv_common::disk_qos::DiskQos::validated_option(Some(chv_common::disk_qos::DiskQos {
+        max_bytes_per_sec,
+        max_iops,
+        max_bytes_burst,
+        max_iops_burst,
+    }))
+    .map_err(|reason| CliError::Usage(format!("invalid disk QoS: {reason}")))
+}
+
 /// Render a task-bearing mutation response as `, task <id>` so acceptance
 /// output names the operation without claiming it completed.
 pub(crate) fn task_suffix(resp: &serde_json::Value) -> String {
@@ -227,7 +283,13 @@ pub async fn execute_with_confirmation(
             node,
             size,
             storage_class,
+            max_bytes_per_sec,
+            max_iops,
+            max_bytes_burst,
+            max_iops_burst,
         } => {
+            let qos =
+                parse_disk_qos_flags(max_bytes_per_sec, max_iops, max_bytes_burst, max_iops_burst)?;
             // #513 DP9: the wire contract is POST /v1/volumes/create —
             // `name`, a REQUIRED `node_id` (the flag is clap-required,
             // so the client never sends a node-less create; the BFF has
@@ -268,12 +330,66 @@ pub async fn execute_with_confirmation(
                 validate_storage_class(class)?;
                 body["storage_class"] = json!(class);
             }
+            if let Some(qos) = qos {
+                body["qos"] = json!(qos);
+            }
             // The reserved keys (`attached_vm_id`, `seed_image_ref`)
             // are deliberately NOT expressible from the CLI — the BFF
             // rejects both with a loud 400 (DP4), and chvctl has no
             // flag for them; attach is the mutate path's job.
             let resp = client.post("/v1/volumes/create", &body).await?;
             output::print_status(format, "Volume created successfully.");
+            output::print_value(&resp, format)?;
+        }
+        VolumeCommands::UpdateQos {
+            volume_id,
+            max_bytes_per_sec,
+            max_iops,
+            max_bytes_burst,
+            max_iops_burst,
+            clear,
+            expected_generation,
+        } => {
+            let has_qos_flags = max_bytes_per_sec.is_some()
+                || max_iops.is_some()
+                || max_bytes_burst.is_some()
+                || max_iops_burst.is_some();
+            if clear && has_qos_flags {
+                return Err(CliError::Usage(
+                    "--clear is mutually exclusive with QoS flags".into(),
+                ));
+            }
+            if !clear && !has_qos_flags {
+                return Err(CliError::Usage(
+                    "provide at least one QoS flag (--max-bytes-per-sec, --max-iops, \
+                     --max-bytes-burst, --max-iops-burst) or --clear"
+                        .into(),
+                ));
+            }
+            if matches!(expected_generation, Some(0)) {
+                return Err(CliError::Usage(
+                    "--expected-generation must be greater than zero".into(),
+                ));
+            }
+            let qos = if clear {
+                None
+            } else {
+                parse_disk_qos_flags(max_bytes_per_sec, max_iops, max_bytes_burst, max_iops_burst)?
+            };
+            let mut body = json!({
+                "volume_id": volume_id,
+                "action": "update_qos",
+                "qos": qos,
+            });
+            if let Some(generation) = expected_generation {
+                body["expected_generation"] = json!(generation);
+            }
+            let resp = client.post("/v1/volumes/mutate", &body).await?;
+            let summary = resp
+                .get("summary")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Volume QoS updated");
+            output::print_status(format, summary);
             output::print_value(&resp, format)?;
         }
         VolumeCommands::Attach {

@@ -835,6 +835,7 @@ async fn g4b_real_vm_alerting_and_signed_notifications() {
             serial: None,
             image_type: None,
             direct: false,
+            qos: None,
         }],
         nics: vec![chv_hypervisor_api::VmNicConfig {
             id: Some(format!("{VM_ID}-nic0::g4b-evidence")),

@@ -2321,7 +2321,7 @@ fn normalize_token_bucket(
     }
 }
 
-fn normalize_rate_limiter_config(
+pub(crate) fn normalize_rate_limiter_config(
     value: &serde_json::Value,
     path: &str,
 ) -> Result<Option<serde_json::Value>, String> {

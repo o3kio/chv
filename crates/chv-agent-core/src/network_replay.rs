@@ -244,6 +244,7 @@ mod tests {
                 migratable: None,
                 direct: None,
                 locator: None,
+                qos: None,
             }],
             networks,
             requested_power_state: RequestedPowerState::Running,

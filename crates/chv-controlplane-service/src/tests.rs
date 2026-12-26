@@ -10811,6 +10811,10 @@ async fn clone_volume_creates_target_volume_row() {
     DesiredStateRepository::new(pool.clone())
         .upsert_volume(
             &VolumeDesiredStateInput {
+                max_bytes_per_sec: None,
+                max_iops: None,
+                max_bytes_burst: None,
+                max_iops_burst: None,
                 volume_id: ResourceId::new("vol-src-1").unwrap(),
                 node_id: Some(NodeId::new("node-clone-1").unwrap()),
                 display_name: "vol-src-1".into(),
@@ -10885,6 +10889,10 @@ async fn clone_volume_creates_target_volume_row() {
     DesiredStateRepository::new(pool.clone())
         .upsert_volume(
             &VolumeDesiredStateInput {
+                max_bytes_per_sec: None,
+                max_iops: None,
+                max_bytes_burst: None,
+                max_iops_burst: None,
                 volume_id: ResourceId::new("vol-dst-1").unwrap(),
                 node_id: Some(NodeId::new("node-clone-1").unwrap()),
                 display_name: "vol-dst-1".into(),
@@ -10941,6 +10949,10 @@ async fn clone_volume_rejects_existing_target() {
         DesiredStateRepository::new(pool.clone())
             .upsert_volume(
                 &VolumeDesiredStateInput {
+                    max_bytes_per_sec: None,
+                    max_iops: None,
+                    max_bytes_burst: None,
+                    max_iops_burst: None,
                     volume_id: ResourceId::new(id).unwrap(),
                     node_id: Some(NodeId::new("node-clone-1").unwrap()),
                     display_name: id.into(),
@@ -11079,6 +11091,10 @@ async fn seed_clone_source(pool: &StorePool, volume_id: &str, capacity_bytes: i6
     DesiredStateRepository::new(pool.clone())
         .upsert_volume(
             &VolumeDesiredStateInput {
+                max_bytes_per_sec: None,
+                max_iops: None,
+                max_bytes_burst: None,
+                max_iops_burst: None,
                 volume_id: ResourceId::new(volume_id).unwrap(),
                 node_id: Some(NodeId::new("node-clone-1").unwrap()),
                 display_name: volume_id.into(),
@@ -11861,6 +11877,10 @@ async fn seed_volume(pool: &StorePool, volume_id: &str, node_id: Option<&str>) {
     DesiredStateRepository::new(pool.clone())
         .upsert_volume(
             &VolumeDesiredStateInput {
+                max_bytes_per_sec: None,
+                max_iops: None,
+                max_bytes_burst: None,
+                max_iops_burst: None,
                 volume_id: ResourceId::new(volume_id).unwrap(),
                 node_id: node_id.map(|n| NodeId::new(n).unwrap()),
                 display_name: volume_id.into(),
@@ -17234,6 +17254,10 @@ async fn seed_volume_with_class(
     DesiredStateRepository::new(pool.clone())
         .upsert_volume(
             &VolumeDesiredStateInput {
+                max_bytes_per_sec: None,
+                max_iops: None,
+                max_bytes_burst: None,
+                max_iops_burst: None,
                 volume_id: ResourceId::new(volume_id).unwrap(),
                 node_id: node_id.map(|n| NodeId::new(n).unwrap()),
                 display_name: volume_id.into(),

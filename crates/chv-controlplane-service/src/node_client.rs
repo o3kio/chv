@@ -1241,6 +1241,7 @@ impl NodeClient {
         volume_kind: Option<&str>,
         image_type: Option<&str>,
         nfs: Option<&NfsSpec>,
+        qos: Option<&chv_hypervisor_api::DiskQos>,
     ) -> Result<proto::AckResponse, ChvError> {
         self.attach_volume_with_online(
             node_id,
@@ -1255,6 +1256,7 @@ impl NodeClient {
             nfs,
             false,
             None,
+            qos,
         )
         .await
     }
@@ -1280,11 +1282,26 @@ impl NodeClient {
         nfs: Option<&NfsSpec>,
         online: bool,
         attachment_id: Option<&str>,
+        qos: Option<&chv_hypervisor_api::DiskQos>,
     ) -> Result<proto::AckResponse, ChvError> {
         let volume_spec_json = if online {
-            volume_attach_spec_json(volume_id, Some("local"), Some("data"), Some("raw"), None)
+            volume_attach_spec_json_with_qos(
+                volume_id,
+                Some("local"),
+                Some("data"),
+                Some("raw"),
+                None,
+                qos,
+            )
         } else {
-            volume_attach_spec_json(volume_id, backend_class, volume_kind, image_type, nfs)
+            volume_attach_spec_json_with_qos(
+                volume_id,
+                backend_class,
+                volume_kind,
+                image_type,
+                nfs,
+                qos,
+            )
         };
         let req = proto::AttachVolumeRequest {
             meta: Some(proto::RequestMeta {
@@ -1351,6 +1368,7 @@ impl NodeClient {
         owner_id: &str,
         volume_kind: &str,
         migratable: Option<bool>,
+        qos: Option<&chv_hypervisor_api::DiskQos>,
     ) -> Result<proto::AckResponse, ChvError> {
         let req = proto::CreateVolumeRequest {
             meta: Some(proto::RequestMeta {
@@ -1367,12 +1385,13 @@ impl NodeClient {
                 // attach-at-create); the field is part of the shared
                 // mutation-spec shape, unused here.
                 vm_id: String::new(),
-                volume_spec_json: volume_create_spec_json_with_migratable(
+                volume_spec_json: volume_create_spec_json_with_migratable_and_qos(
                     size_bytes,
                     backend_class,
                     image_type,
                     nfs,
                     migratable,
+                    qos,
                 ),
             }),
             owner_id: owner_id.to_string(),
@@ -3804,12 +3823,27 @@ pub(crate) fn declared_spec_image_type<'a>(
 /// path's O_DIRECT intent (`direct: true` for a migratable volume).
 /// Non-`nfs` calls pass `None` and stay byte-identical to the pre-E07
 /// payload.
+#[cfg(test)]
 pub(crate) fn volume_attach_spec_json(
     volume_id: &str,
     storage_class: Option<&str>,
     volume_kind: Option<&str>,
     image_type: Option<&str>,
     nfs: Option<&NfsSpec>,
+) -> Vec<u8> {
+    volume_attach_spec_json_with_qos(volume_id, storage_class, volume_kind, image_type, nfs, None)
+}
+
+/// #1258: attach carrier with optional per-volume disk QoS. QoS is emitted
+/// only when configured so unconfigured attaches stay byte-identical to the
+/// pre-#1258 payload.
+pub(crate) fn volume_attach_spec_json_with_qos(
+    volume_id: &str,
+    storage_class: Option<&str>,
+    volume_kind: Option<&str>,
+    image_type: Option<&str>,
+    nfs: Option<&NfsSpec>,
+    qos: Option<&chv_hypervisor_api::DiskQos>,
 ) -> Vec<u8> {
     let standalone = volume_kind == Some("data");
     let mut payload = serde_json::Map::new();
@@ -3824,6 +3858,11 @@ pub(crate) fn volume_attach_spec_json(
     }
     if let Some(declared) = declared_spec_image_type(storage_class, image_type) {
         payload.insert("image_type".to_string(), serde_json::json!(declared));
+    }
+    if let Some(qos) = chv_hypervisor_api::DiskQos::normalize_option(qos.copied()) {
+        if let Ok(value) = serde_json::to_value(qos) {
+            payload.insert("qos".to_string(), value);
+        }
     }
     if let Some(nfs) = nfs {
         // Infallible for this field set; a serialization failure would
@@ -3894,6 +3933,7 @@ pub(crate) fn volume_create_spec_json(
 /// Row 1: Core-managed local create carries the durable `migratable` fact so
 /// the Core journal/adapter/runtime validate the same metadata the row holds.
 /// Legacy dispatch passes `None`, keeping its wire bytes unchanged.
+#[cfg(test)]
 pub(crate) fn volume_create_spec_json_with_migratable(
     size_bytes: u64,
     storage_class: Option<&str>,
@@ -3901,7 +3941,32 @@ pub(crate) fn volume_create_spec_json_with_migratable(
     nfs: Option<&NfsSpec>,
     migratable: Option<bool>,
 ) -> Vec<u8> {
+    volume_create_spec_json_with_migratable_and_qos(
+        size_bytes,
+        storage_class,
+        image_type,
+        nfs,
+        migratable,
+        None,
+    )
+}
+
+/// #1258: create carrier with optional per-volume disk QoS. Emitted only
+/// when configured so unconfigured creates keep the historical bytes.
+pub(crate) fn volume_create_spec_json_with_migratable_and_qos(
+    size_bytes: u64,
+    storage_class: Option<&str>,
+    image_type: Option<&str>,
+    nfs: Option<&NfsSpec>,
+    migratable: Option<bool>,
+    qos: Option<&chv_hypervisor_api::DiskQos>,
+) -> Vec<u8> {
     let mut payload = serde_json::Map::new();
+    if let Some(qos) = chv_hypervisor_api::DiskQos::normalize_option(qos.copied()) {
+        if let Ok(value) = serde_json::to_value(qos) {
+            payload.insert("qos".to_string(), value);
+        }
+    }
     if let Some(class) = storage_class {
         payload.insert("backend_class".to_string(), serde_json::json!(class));
     }
@@ -3974,8 +4039,9 @@ fn now_iso() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_serial_not_revoked, volume_attach_spec_json, volume_create_spec_json,
-        volume_create_spec_json_with_migratable, volume_delete_spec_json, with_deadline,
+        ensure_serial_not_revoked, volume_attach_spec_json, volume_attach_spec_json_with_qos,
+        volume_create_spec_json, volume_create_spec_json_with_migratable,
+        volume_create_spec_json_with_migratable_and_qos, volume_delete_spec_json, with_deadline,
         with_operation_id_metadata, with_timeout, DispatchAuth, NfsSpec, NodeClient,
         ADMINISTRATIVE_RPC_TIMEOUT, LIFECYCLE_BOOT_RPC_TIMEOUT,
     };
@@ -4659,6 +4725,79 @@ mod tests {
         assert_eq!(
             volume_attach_spec_json("vol-x", Some("lvm"), None, None, None),
             br#"{"backend_class":"lvm"}"#.to_vec()
+        );
+    }
+
+    /// #1258: configured disk QoS rides both create and attach carriers
+    /// exactly once; absent/empty QoS keeps the historical carrier bytes.
+    #[test]
+    fn disk_qos_rides_create_and_attach_carriers_only_when_configured() {
+        let qos = chv_hypervisor_api::DiskQos {
+            max_bytes_per_sec: Some(1_048_576),
+            max_iops: Some(500),
+            max_bytes_burst: Some(2_097_152),
+            max_iops_burst: None,
+        };
+        let expected_qos = serde_json::json!({
+            "max_bytes_per_sec": 1_048_576,
+            "max_iops": 500,
+            "max_bytes_burst": 2_097_152
+        });
+
+        let create = volume_create_spec_json_with_migratable_and_qos(
+            1073741824,
+            Some("local"),
+            Some("raw"),
+            None,
+            Some(true),
+            Some(&qos),
+        );
+        let create: serde_json::Value = serde_json::from_slice(&create).unwrap();
+        assert_eq!(create["qos"], expected_qos);
+
+        let attach = volume_attach_spec_json_with_qos(
+            "vol-qos",
+            Some("local"),
+            Some("data"),
+            Some("raw"),
+            None,
+            Some(&qos),
+        );
+        let attach: serde_json::Value = serde_json::from_slice(&attach).unwrap();
+        assert_eq!(attach["qos"], expected_qos);
+
+        let empty = chv_hypervisor_api::DiskQos::default();
+        let create_none = volume_create_spec_json_with_migratable_and_qos(
+            1073741824,
+            Some("local"),
+            Some("raw"),
+            None,
+            Some(true),
+            Some(&empty),
+        );
+        assert_eq!(
+            create_none,
+            volume_create_spec_json_with_migratable(
+                1073741824,
+                Some("local"),
+                Some("raw"),
+                None,
+                Some(true)
+            ),
+            "all-absent QoS must preserve byte-identical create carrier"
+        );
+        let attach_none = volume_attach_spec_json_with_qos(
+            "vol-qos",
+            Some("local"),
+            Some("data"),
+            Some("raw"),
+            None,
+            Some(&empty),
+        );
+        assert_eq!(
+            attach_none,
+            volume_attach_spec_json("vol-qos", Some("local"), Some("data"), Some("raw"), None),
+            "all-absent QoS must preserve byte-identical attach carrier"
         );
     }
 

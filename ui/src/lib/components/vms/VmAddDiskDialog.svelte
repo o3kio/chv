@@ -10,8 +10,10 @@
 	} from '#lib/stores/mutation.svelte.ts';
 	import { operationOutcomes } from '#lib/stores/operation-outcome.svelte.ts';
 	import { buildDeleteVolumePayload } from '#lib/webui/volume-delete.ts';
+	import { emptyDiskQosForm, type DiskQosFormValues } from '#lib/webui/disk-qos.ts';
 	import type { VolumeCreateFieldErrors } from '#lib/webui/volume-create.ts';
 	import {
+		diskMutationErrorText as errorText,
 		addDiskFooterMode,
 		attachDiskOperation,
 		attachDiskRecovery,
@@ -44,6 +46,7 @@
 	let name = $state('');
 	let sizeGib = $state(10);
 	let storageClass = $state('');
+	let qosValues = $state<DiskQosFormValues>(emptyDiskQosForm());
 	let errors = $state<VolumeCreateFieldErrors>({});
 	let formError = $state('');
 	let submitting = $state(false);
@@ -76,6 +79,7 @@
 				name = suggestDiskName(vmName, vmId);
 				sizeGib = 10;
 				storageClass = '';
+				qosValues = emptyDiskQosForm();
 				errors = {};
 				formError = '';
 				submitting = false;
@@ -87,10 +91,6 @@
 			});
 		}
 	});
-
-	function errorText(err: unknown, fallback: string): string {
-		return err instanceof Error && err.message ? err.message : fallback;
-	}
 
 	function clearOutcome() {
 		outcomeKey = null;
@@ -112,7 +112,7 @@
 		event?.preventDefault();
 		if (submitting || recovery || outcomeLocked) return;
 		formError = '';
-		const validation = validateAddDiskInput({ name, nodeId, sizeGib, storageClass });
+		const validation = validateAddDiskInput({ name, nodeId, sizeGib, storageClass, qos: qosValues });
 		errors = validation.errors;
 		if (!validation.ok) return;
 
@@ -275,6 +275,7 @@
 			bind:name
 			bind:sizeGib
 			bind:storageClass
+			bind:qosValues
 			{errors}
 			{nodeId}
 			{nodeUnavailable}

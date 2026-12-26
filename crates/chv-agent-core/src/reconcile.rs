@@ -1968,6 +1968,7 @@ async fn prepare_vm_resources(
             // handed to Cloud Hypervisor as Raw.
             image_type: disk.declared_image_type()?.map(str::to_string),
             direct: disk.direct_io(),
+            qos: disk.qos,
         });
         volume_ids.push(disk.volume_id.clone());
         let mut cache_guard = cache.lock().await;

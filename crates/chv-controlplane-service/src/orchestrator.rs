@@ -1714,6 +1714,10 @@ const CLAIM_ACCEPTED_OPERATIONS_SQL: &str = concat!(
         (SELECT capacity_bytes FROM volumes WHERE volume_id = operations.resource_id) AS volume_capacity_bytes,
         (SELECT image_type FROM volumes WHERE volume_id = operations.resource_id) AS volume_image_type,
         (SELECT migratable FROM volumes WHERE volume_id = operations.resource_id) AS volume_migratable,
+        (SELECT max_bytes_per_sec FROM volumes WHERE volume_id = operations.resource_id) AS volume_max_bytes_per_sec,
+        (SELECT max_iops FROM volumes WHERE volume_id = operations.resource_id) AS volume_max_iops,
+        (SELECT max_bytes_burst FROM volumes WHERE volume_id = operations.resource_id) AS volume_max_bytes_burst,
+        (SELECT max_iops_burst FROM volumes WHERE volume_id = operations.resource_id) AS volume_max_iops_burst,
         (SELECT volume_kind FROM volumes WHERE volume_id = operations.resource_id) AS volume_kind,
         (SELECT owner_id FROM volumes WHERE volume_id = operations.resource_id) AS volume_owner_id,
         (SELECT export_ref FROM volumes WHERE volume_id = operations.resource_id) AS export_ref,
@@ -1761,6 +1765,10 @@ const CLAIM_RETRY_OPERATIONS_SQL: &str = concat!(
         (SELECT capacity_bytes FROM volumes WHERE volume_id = operations.resource_id) AS volume_capacity_bytes,
         (SELECT image_type FROM volumes WHERE volume_id = operations.resource_id) AS volume_image_type,
         (SELECT migratable FROM volumes WHERE volume_id = operations.resource_id) AS volume_migratable,
+        (SELECT max_bytes_per_sec FROM volumes WHERE volume_id = operations.resource_id) AS volume_max_bytes_per_sec,
+        (SELECT max_iops FROM volumes WHERE volume_id = operations.resource_id) AS volume_max_iops,
+        (SELECT max_bytes_burst FROM volumes WHERE volume_id = operations.resource_id) AS volume_max_bytes_burst,
+        (SELECT max_iops_burst FROM volumes WHERE volume_id = operations.resource_id) AS volume_max_iops_burst,
         (SELECT volume_kind FROM volumes WHERE volume_id = operations.resource_id) AS volume_kind,
         (SELECT owner_id FROM volumes WHERE volume_id = operations.resource_id) AS volume_owner_id,
         (SELECT export_ref FROM volumes WHERE volume_id = operations.resource_id) AS export_ref,
@@ -6874,6 +6882,7 @@ impl Orchestrator {
                         });
                     }
                 }
+                let attach_qos = row.disk_qos()?;
                 // E07/E09: an `nfs` attach carries the same fresh export
                 // identity the create carrier does, so the agent's open and
                 // lease hint cannot disagree with the dispatch that minted
@@ -6922,6 +6931,7 @@ impl Orchestrator {
                             nfs_spec.as_ref(),
                             true,
                             journaled_attachment_id,
+                            attach_qos.as_ref(),
                         )
                         .await
                 } else {
@@ -6951,6 +6961,7 @@ impl Orchestrator {
                             // the key, keeping the pre-#984 bytes.
                             row.volume_image_type.as_deref(),
                             nfs_spec.as_ref(),
+                            attach_qos.as_ref(),
                         )
                         .await
                 }
@@ -8521,6 +8532,7 @@ impl Orchestrator {
                 // dispatch: missing, stale, or ineligible facts fail the
                 // operation and the class is never lowered to local. Core
                 // local qualification already refused NFS above.
+                let create_qos = row.disk_qos()?;
                 let nfs_spec = if authority == AUTHORITY_MODE_LEGACY {
                     self.nfs_dispatch_spec(
                         node_id,
@@ -8557,6 +8569,7 @@ impl Orchestrator {
                         &owner_id,
                         &volume_kind,
                         migratable,
+                        create_qos.as_ref(),
                     )
                     .await
             }
@@ -11730,7 +11743,11 @@ impl Orchestrator {
                 v.storage_class,
                 v.image_type,
                 v.migratable,
-                v.export_ref
+                v.export_ref,
+                v.max_bytes_per_sec,
+                v.max_iops,
+                v.max_bytes_burst,
+                v.max_iops_burst
             FROM volume_desired_state vds
             JOIN volumes v ON v.volume_id = vds.volume_id
             WHERE vds.attached_vm_id = ?
@@ -11914,8 +11931,20 @@ impl Orchestrator {
 
         let disks: Vec<AgentDiskSpec> = volume_rows
             .into_iter()
-            .map(|v| {
+            .map(|v| -> Result<AgentDiskSpec, ChvError> {
                 let is_nfs = v.storage_class.as_deref() == Some("nfs");
+                let qos = chv_hypervisor_api::DiskQos::validated_option(Some(
+                    chv_hypervisor_api::DiskQos {
+                        max_bytes_per_sec: v.max_bytes_per_sec,
+                        max_iops: v.max_iops,
+                        max_bytes_burst: v.max_bytes_burst,
+                        max_iops_burst: v.max_iops_burst,
+                    },
+                ))
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "qos".to_string(),
+                    reason: format!("volume {} disk QoS is invalid: {reason}", v.volume_id),
+                })?;
                 // #984: declare the format for a non-nfs qcow2 volume. The
                 // nfs block below already carries its own, and a
                 // raw/undeclared row keeps the pre-#984 wire bytes.
@@ -11938,7 +11967,7 @@ impl Orchestrator {
                 } else {
                     None
                 };
-                AgentDiskSpec {
+                Ok(AgentDiskSpec {
                     volume_id: v.volume_id,
                     read_only: v.read_only.unwrap_or(false),
                     size_bytes: v.capacity_bytes.and_then(|b| {
@@ -11967,9 +11996,10 @@ impl Orchestrator {
                     // presents prepared tickets. Every other create keeps
                     // the pre-E09 wire shape (absent = write lease).
                     lease_purpose: (standby && is_nfs).then(|| "handoff_prepare".to_string()),
-                }
+                    qos,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, ChvError>>()?;
 
         let mut network_configs: std::collections::HashMap<String, NetworkNicConfig> =
             std::collections::HashMap::new();
@@ -12366,6 +12396,12 @@ struct AcceptedOperationRow {
     /// can shape the agent's `nfs` block without a follow-up query.
     volume_image_type: Option<String>,
     volume_migratable: Option<bool>,
+    /// #1258: durable per-volume disk QoS columns, resolved in the same claim
+    /// statement so create/attach dispatch carry QoS without a follow-up query.
+    volume_max_bytes_per_sec: Option<i64>,
+    volume_max_iops: Option<i64>,
+    volume_max_bytes_burst: Option<i64>,
+    volume_max_iops_burst: Option<i64>,
     /// #533: the volume's kind, resolved in the same claim statement
     /// for Volume-kind rows (NULL for other kinds and for every
     /// embedded/boot/pre-#513 volume) so the AttachVolume dispatch can
@@ -12387,6 +12423,27 @@ struct AcceptedOperationRow {
     volume_desired_generation: Option<i64>,
     volume_resize_to_bytes: Option<i64>,
     volume_resize_operation_id: Option<String>,
+}
+
+impl AcceptedOperationRow {
+    /// #1258: reconstruct and validate the durable volume QoS carried to disk
+    /// create/attach dispatch. Absent columns collapse to `None` so historical
+    /// carrier bytes stay identical.
+    fn disk_qos(&self) -> Result<Option<chv_hypervisor_api::DiskQos>, ChvError> {
+        chv_hypervisor_api::DiskQos::validated_option(Some(chv_hypervisor_api::DiskQos {
+            max_bytes_per_sec: self.volume_max_bytes_per_sec,
+            max_iops: self.volume_max_iops,
+            max_bytes_burst: self.volume_max_bytes_burst,
+            max_iops_burst: self.volume_max_iops_burst,
+        }))
+        .map_err(|reason| ChvError::InvalidArgument {
+            field: "qos".to_string(),
+            reason: format!(
+                "volume {} durable disk QoS is invalid: {reason}",
+                self.resource_id
+            ),
+        })
+    }
 }
 
 /// #1249 review: minimal row shape read by the NMI reaper for stale Running
@@ -12422,6 +12479,10 @@ impl StaleRunningInjectNmiRow {
             node_id: self.dispatch_node_id.or(self.node_id),
             correlation_id: self.correlation_id,
             volume_storage_class: None,
+            volume_max_bytes_per_sec: None,
+            volume_max_iops: None,
+            volume_max_bytes_burst: None,
+            volume_max_iops_burst: None,
             volume_capacity_bytes: None,
             volume_image_type: None,
             volume_migratable: None,
@@ -12535,6 +12596,11 @@ struct VolumeDesiredStateRow {
     migratable: bool,
     /// E07: portable-export linkage for this disk (NULL = legacy path).
     export_ref: Option<String>,
+    /// #1258: durable per-volume disk QoS columns (migration 0111).
+    max_bytes_per_sec: Option<i64>,
+    max_iops: Option<i64>,
+    max_bytes_burst: Option<i64>,
+    max_iops_burst: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -12620,6 +12686,10 @@ struct AgentVsockSpec {
 struct AgentDiskSpec {
     volume_id: String,
     read_only: bool,
+    /// #1258: validated per-volume disk QoS; omitted when unconfigured so
+    /// historical agent wire bytes stay identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    qos: Option<chv_hypervisor_api::DiskQos>,
     #[serde(skip_serializing_if = "Option::is_none")]
     size_bytes: Option<u64>,
     /// #379 PR 2 (A5): the volume's stord backend class, from
@@ -13129,6 +13199,10 @@ mod tests {
             node_id: Some(node_id.to_string()),
             correlation_id: Some(correlation_id.to_string()),
             volume_storage_class: None,
+            volume_max_bytes_per_sec: None,
+            volume_max_iops: None,
+            volume_max_bytes_burst: None,
+            volume_max_iops_burst: None,
             volume_capacity_bytes: None,
             volume_image_type: None,
             volume_migratable: None,
@@ -13140,6 +13214,42 @@ mod tests {
             volume_resize_to_bytes: None,
             volume_resize_operation_id: None,
         }
+    }
+
+    /// #1258: dispatch reconstructs the durable volume QoS from the claimed
+    /// operation row, keeps absent QoS byte-identical, and fails closed on an
+    /// invalid stored combination.
+    #[test]
+    fn accepted_operation_row_disk_qos_round_trips_and_refuses_invalid() {
+        let mut row = claimed_volume_attachment_row(
+            "op-qos",
+            "AttachVolume",
+            "vol-qos",
+            1,
+            "node-1",
+            "corr-qos",
+        );
+        assert_eq!(row.disk_qos().unwrap(), None);
+        row.volume_max_bytes_per_sec = Some(1_048_576);
+        row.volume_max_iops = Some(500);
+        row.volume_max_bytes_burst = Some(2_097_152);
+        row.volume_max_iops_burst = Some(100);
+        assert_eq!(
+            row.disk_qos().unwrap(),
+            Some(chv_hypervisor_api::DiskQos {
+                max_bytes_per_sec: Some(1_048_576),
+                max_iops: Some(500),
+                max_bytes_burst: Some(2_097_152),
+                max_iops_burst: Some(100),
+            })
+        );
+        row.volume_max_bytes_per_sec = None;
+        let error = row.disk_qos().expect_err("orphan burst must fail closed");
+        assert!(
+            matches!(&error, ChvError::InvalidArgument { field, reason }
+                if field == "qos" && reason.contains("durable disk QoS is invalid")),
+            "unexpected error: {error:?}"
+        );
     }
 
     /// #935: seeds a genuine pre-fix operation row. Before the payload fix
@@ -13225,6 +13335,10 @@ mod tests {
             node_id: Some("node-a".to_string()),
             correlation_id: None,
             volume_storage_class: None,
+            volume_max_bytes_per_sec: None,
+            volume_max_iops: None,
+            volume_max_bytes_burst: None,
+            volume_max_iops_burst: None,
             volume_capacity_bytes: None,
             volume_image_type: None,
             volume_migratable: None,
@@ -13496,6 +13610,10 @@ mod tests {
             volume_desired_generation: None,
             volume_resize_to_bytes: None,
             volume_resize_operation_id: None,
+            volume_max_bytes_per_sec: None,
+            volume_max_iops: None,
+            volume_max_bytes_burst: None,
+            volume_max_iops_burst: None,
         };
         orchestrator
             .revert_volume_topology_after_failed_dispatch(&row)
@@ -13556,6 +13674,10 @@ mod tests {
             node_id: Some("node-m2".into()),
             correlation_id: Some("vm=vm-still-attached:force=false".into()),
             volume_storage_class: None,
+            volume_max_bytes_per_sec: None,
+            volume_max_iops: None,
+            volume_max_bytes_burst: None,
+            volume_max_iops_burst: None,
             volume_capacity_bytes: None,
             volume_image_type: None,
             volume_migratable: None,
@@ -13612,6 +13734,10 @@ mod tests {
             node_id: Some("node-m2".into()),
             correlation_id: Some("vm=vm-old".into()),
             volume_storage_class: None,
+            volume_max_bytes_per_sec: None,
+            volume_max_iops: None,
+            volume_max_bytes_burst: None,
+            volume_max_iops_burst: None,
             volume_capacity_bytes: None,
             volume_image_type: None,
             volume_migratable: None,
@@ -13686,6 +13812,10 @@ mod tests {
             node_id: Some("node-m4".into()),
             correlation_id: Some("vm=vm-b:prev=vm-a".into()),
             volume_storage_class: None,
+            volume_max_bytes_per_sec: None,
+            volume_max_iops: None,
+            volume_max_bytes_burst: None,
+            volume_max_iops_burst: None,
             volume_capacity_bytes: None,
             volume_image_type: None,
             volume_migratable: None,
@@ -13890,6 +14020,10 @@ mod tests {
             node_id: Some("node-topo-detach".into()),
             correlation_id: Some("vm=vm-still-attached:force=false".into()),
             volume_storage_class: None,
+            volume_max_bytes_per_sec: None,
+            volume_max_iops: None,
+            volume_max_bytes_burst: None,
+            volume_max_iops_burst: None,
             volume_capacity_bytes: None,
             volume_image_type: None,
             volume_migratable: None,
@@ -13983,6 +14117,10 @@ mod tests {
             node_id: Some("node-m4-rm".into()),
             correlation_id: Some("vm=vm-b:prev=vm-a".into()),
             volume_storage_class: None,
+            volume_max_bytes_per_sec: None,
+            volume_max_iops: None,
+            volume_max_bytes_burst: None,
+            volume_max_iops_burst: None,
             volume_capacity_bytes: None,
             volume_image_type: None,
             volume_migratable: None,
@@ -15459,6 +15597,10 @@ mod tests {
             node_id: Some("node-937-terminal".into()),
             correlation_id: Some("vm=vm-target:prev=vm-prior".into()),
             volume_storage_class: None,
+            volume_max_bytes_per_sec: None,
+            volume_max_iops: None,
+            volume_max_bytes_burst: None,
+            volume_max_iops_burst: None,
             volume_capacity_bytes: None,
             volume_image_type: None,
             volume_migratable: None,
@@ -16200,6 +16342,7 @@ mod tests {
             nfs: None,
             direct: None,
             lease_purpose: None,
+            qos: None,
         };
         assert_eq!(
             serde_json::to_vec(&spec).unwrap(),
@@ -16218,6 +16361,7 @@ mod tests {
             nfs: None,
             direct: None,
             lease_purpose: None,
+            qos: None,
         };
         assert_eq!(
             serde_json::to_vec(&lvm).unwrap(),
@@ -16237,6 +16381,7 @@ mod tests {
             nfs: None,
             direct: None,
             lease_purpose: None,
+            qos: None,
         };
         assert_eq!(
             serde_json::to_vec(&local_qcow2).unwrap(),
@@ -16260,6 +16405,7 @@ mod tests {
             }),
             direct: Some(true),
             lease_purpose: None,
+            qos: None,
         };
         assert_eq!(
             serde_json::to_vec(&nfs).unwrap(),
@@ -16283,6 +16429,7 @@ mod tests {
             }),
             direct: None,
             lease_purpose: None,
+            qos: None,
         };
         assert_eq!(
             serde_json::to_vec(&nfs_static).unwrap(),
@@ -16660,6 +16807,10 @@ mod tests {
         DesiredStateRepository::new(pool.clone())
             .upsert_volume(
                 &chv_controlplane_store::VolumeDesiredStateInput {
+                    max_bytes_per_sec: None,
+                    max_iops: None,
+                    max_bytes_burst: None,
+                    max_iops_burst: None,
                     volume_id: ResourceId::new("vol-clone-src").unwrap(),
                     node_id: Some(NodeId::new("node-att").unwrap()),
                     display_name: "vol-clone-src".into(),
@@ -18356,6 +18507,10 @@ mod tests {
             node_id: Some("node-payload-terminal".into()),
             correlation_id: None,
             volume_storage_class: None,
+            volume_max_bytes_per_sec: None,
+            volume_max_iops: None,
+            volume_max_bytes_burst: None,
+            volume_max_iops_burst: None,
             volume_capacity_bytes: None,
             volume_image_type: None,
             volume_migratable: None,
@@ -30893,6 +31048,10 @@ mod tests {
             node_id: Some("node-988-restore-removed".into()),
             correlation_id: Some("snap-family".into()),
             volume_storage_class: None,
+            volume_max_bytes_per_sec: None,
+            volume_max_iops: None,
+            volume_max_bytes_burst: None,
+            volume_max_iops_burst: None,
             volume_capacity_bytes: None,
             volume_image_type: None,
             volume_migratable: None,
@@ -43408,6 +43567,10 @@ mod tests {
             node_id: Some("node-a".to_string()),
             correlation_id: Some(correlation_id.to_string()),
             volume_storage_class: None,
+            volume_max_bytes_per_sec: None,
+            volume_max_iops: None,
+            volume_max_bytes_burst: None,
+            volume_max_iops_burst: None,
             volume_capacity_bytes: None,
             volume_image_type: None,
             volume_migratable: None,

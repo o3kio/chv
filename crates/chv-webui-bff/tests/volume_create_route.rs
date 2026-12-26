@@ -1482,3 +1482,148 @@ async fn nfs_export_ref_refuses_unknown_disabled_and_non_nfs_with_zero_journalin
         assert_create_journaled_nothing(&state).await;
     }
 }
+
+// ─────────────────────────────────────────────────────────────────────
+// #1258: per-volume disk QoS create persistence and validation
+// ─────────────────────────────────────────────────────────────────────
+
+async fn post_path(
+    state: &AppState,
+    token: &str,
+    path: &str,
+    body: &str,
+) -> (StatusCode, serde_json::Value) {
+    let app = chv_webui_bff::bff_router(state.clone()).with_state(state.clone());
+    let req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+    };
+    (status, body)
+}
+
+#[tokio::test]
+async fn create_persists_qos_and_list_get_expose_it() {
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+    let token = token_for(&state, "u-operator", "operator");
+
+    let (status, body) = create(
+        &state,
+        r#"{
+            "name": "qos-vol",
+            "node_id": "n-1",
+            "capacity_bytes": 1073741824,
+            "qos": {
+                "max_bytes_per_sec": 1048576,
+                "max_iops": 500,
+                "max_bytes_burst": 2097152,
+                "max_iops_burst": 100
+            }
+        }"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let volume_id = body["volume_id"].as_str().unwrap().to_string();
+    let columns: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT max_bytes_per_sec, max_iops, max_bytes_burst, max_iops_burst \
+         FROM volumes WHERE volume_id = ?",
+    )
+    .bind(&volume_id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        columns,
+        (Some(1_048_576), Some(500), Some(2_097_152), Some(100))
+    );
+    let expected_qos = serde_json::json!({
+        "max_bytes_per_sec": 1_048_576,
+        "max_iops": 500,
+        "max_bytes_burst": 2_097_152,
+        "max_iops_burst": 100
+    });
+
+    let (status, body) = post_path(
+        &state,
+        &token,
+        "/v1/volumes/get",
+        &format!(r#"{{"volume_id":"{volume_id}"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "get body: {body}");
+    assert_eq!(body["summary"]["qos"], expected_qos);
+
+    let (status, body) = post_path(&state, &token, "/v1/volumes", "{}").await;
+    assert_eq!(status, StatusCode::OK, "list body: {body}");
+    let item = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["volume_id"] == volume_id.as_str())
+        .expect("created volume in list");
+    assert_eq!(item["qos"], expected_qos);
+
+    // A create without QoS keeps all four columns NULL and exposes qos null.
+    let (status, body) = create(
+        &state,
+        r#"{"name":"no-qos-vol","node_id":"n-1","capacity_bytes":1024}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let plain_id = body["volume_id"].as_str().unwrap().to_string();
+    let columns: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT max_bytes_per_sec, max_iops, max_bytes_burst, max_iops_burst \
+         FROM volumes WHERE volume_id = ?",
+    )
+    .bind(&plain_id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(columns, (None, None, None, None));
+    let (status, body) = post_path(
+        &state,
+        &token,
+        "/v1/volumes/get",
+        &format!(r#"{{"volume_id":"{plain_id}"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["summary"]["qos"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn create_refuses_invalid_qos_with_zero_journaling() {
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+    for bad in [
+        r#""qos":{"max_bytes_per_sec":0}"#,
+        r#""qos":{"max_iops":-1}"#,
+        r#""qos":{"max_bytes_burst":1024}"#,
+        r#""qos":{"max_iops_burst":10}"#,
+        r#""qos":{"max_iops":1,"unknown_field":2}"#,
+        r#""qos":{"max_iops":"fast"}"#,
+        r#""qos":"128MiB/s""#,
+    ] {
+        let body = format!(r#"{{"name":"bad-qos","node_id":"n-1","capacity_bytes":1024,{bad}}}"#);
+        let (status, response) = create(&state, &body).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "invalid QoS must be 400: {body} -> {response}"
+        );
+        assert_create_journaled_nothing(&state).await;
+    }
+}

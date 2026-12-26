@@ -862,6 +862,7 @@ mod tests {
             serial: None,
             image_type: image_type.map(str::to_string),
             direct: false,
+            qos: None,
         }
     }
 

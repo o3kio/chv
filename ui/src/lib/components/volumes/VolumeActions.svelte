@@ -2,7 +2,7 @@
 	import Button from '#lib/components/primitives/Button.svelte';
 	import ActionStrip from '#lib/components/shell/ActionStrip.svelte';
 	import { buildDeleteConfirmText } from '#lib/webui/volume-delete.ts';
-	import { Link2, Unlink, Maximize2, Trash2 } from 'lucide-svelte';
+	import { Activity, Link2, Unlink, Maximize2, Trash2 } from 'lucide-svelte';
 
 	interface Props {
 		volumeName: string;
@@ -12,6 +12,7 @@
 		onAttach: () => void;
 		onDetach: () => void;
 		onResize: () => void;
+		onEditQos: () => void;
 		onDelete: () => void;
 	}
 
@@ -23,6 +24,7 @@
 		onAttach,
 		onDetach,
 		onResize,
+		onEditQos,
 		onDelete
 	}: Props = $props();
 
@@ -35,6 +37,8 @@
 			onAttach();
 		} else if (action === 'resize') {
 			onResize();
+		} else if (action === 'edit-qos') {
+			onEditQos();
 		}
 	}
 </script>
@@ -106,6 +110,16 @@
 			>
 				<Maximize2 size={14} />
 				{pendingAction === 'resize' ? 'Resizing...' : 'Resize'}
+			</Button>
+			<Button
+				variant="secondary"
+				size="sm"
+				disabled={pendingAction !== null}
+				title="Applies on next boot or after remove/re-add; never live"
+				onclick={() => handleActionClick('edit-qos')}
+			>
+				<Activity size={14} />
+				{pendingAction === 'update_qos' ? 'Updating QoS...' : 'Edit QoS'}
 			</Button>
 			<!-- #522 DP12: detail-page-only danger Delete. Disabled while
 			     attached — the DP5 mirror made visible (the guard's 400 names

@@ -58,6 +58,17 @@ pub struct VolumeSpec {
     /// control plane, for the same reason as [`Self::snapshot_op`].
     pub snapshot_name: Option<String>,
     pub clone_source_volume_id: Option<String>,
+    /// #1258: additive per-volume disk QoS fields. Absent keeps pre-#1258
+    /// fragment bytes and behavior identical (unconfigured). Validated and
+    /// persisted by the control plane when present.
+    #[serde(default)]
+    pub max_bytes_per_sec: Option<i64>,
+    #[serde(default)]
+    pub max_iops: Option<i64>,
+    #[serde(default)]
+    pub max_bytes_burst: Option<i64>,
+    #[serde(default)]
+    pub max_iops_burst: Option<i64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]

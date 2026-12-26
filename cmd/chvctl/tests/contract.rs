@@ -5050,6 +5050,10 @@ async fn volume_create_row() {
             // trimmed value ("local") is what must reach the wire and
             // the journaled volume row.
             storage_class: Some("local ".to_string()),
+            max_bytes_per_sec: None,
+            max_iops: None,
+            max_bytes_burst: None,
+            max_iops_burst: None,
         },
         &OutputFormat::Json,
     )
@@ -5161,6 +5165,10 @@ async fn volume_create_core_managed_local_row_and_non_local_rejection() {
             node: "n-core".to_string(),
             size: "1G".to_string(),
             storage_class: Some("local".to_string()),
+            max_bytes_per_sec: None,
+            max_iops: None,
+            max_bytes_burst: None,
+            max_iops_burst: None,
         },
         &OutputFormat::Json,
     )
@@ -5186,6 +5194,10 @@ async fn volume_create_core_managed_local_row_and_non_local_rejection() {
             node: "n-core".to_string(),
             size: "1G".to_string(),
             storage_class: Some("lvm".to_string()),
+            max_bytes_per_sec: None,
+            max_iops: None,
+            max_bytes_burst: None,
+            max_iops_burst: None,
         },
         &OutputFormat::Json,
     )
@@ -5224,6 +5236,10 @@ async fn volume_create_storage_class_rejection_row() {
             node: "n-local".to_string(),
             size: "1G".to_string(),
             storage_class: Some("lvm".to_string()),
+            max_bytes_per_sec: None,
+            max_iops: None,
+            max_bytes_burst: None,
+            max_iops_burst: None,
         },
         &OutputFormat::Json,
     )
@@ -5266,6 +5282,10 @@ async fn volume_create_requires_node_row() {
             node: "   ".to_string(),
             size: "1G".to_string(),
             storage_class: None,
+            max_bytes_per_sec: None,
+            max_iops: None,
+            max_bytes_burst: None,
+            max_iops_burst: None,
         },
         &OutputFormat::Json,
     )
@@ -7162,6 +7182,10 @@ async fn vm_disk_add_row() {
                 size: 2,
                 class: Some("local ".to_string()),
                 name: Some("data-disk".to_string()),
+                max_bytes_per_sec: None,
+                max_iops: None,
+                max_bytes_burst: None,
+                max_iops_burst: None,
                 wait: false,
                 timeout: 900,
             },
@@ -7256,6 +7280,10 @@ async fn vm_disk_add_defaults_row() {
                 size: 1,
                 class: None,
                 name: None,
+                max_bytes_per_sec: None,
+                max_iops: None,
+                max_bytes_burst: None,
+                max_iops_burst: None,
                 wait: false,
                 timeout: 900,
             },
@@ -7292,6 +7320,10 @@ async fn vm_disk_add_wait_timeout_stops_before_attach_row() {
                 size: 1,
                 class: None,
                 name: Some("slow-disk".to_string()),
+                max_bytes_per_sec: None,
+                max_iops: None,
+                max_bytes_burst: None,
+                max_iops_burst: None,
                 wait: true,
                 timeout: 0,
             },
@@ -8867,6 +8899,10 @@ async fn new_wait_commands_timeout_overflow_sends_no_request() {
                         size: 1,
                         class: None,
                         name: None,
+                        max_bytes_per_sec: None,
+                        max_iops: None,
+                        max_bytes_burst: None,
+                        max_iops_burst: None,
                         wait: true,
                         timeout: u64::MAX,
                     },
@@ -9127,6 +9163,10 @@ async fn new_commands_local_validation_sends_no_request() {
                     size,
                     class: None,
                     name: None,
+                    max_bytes_per_sec: None,
+                    max_iops: None,
+                    max_bytes_burst: None,
+                    max_iops_burst: None,
                     wait: false,
                     timeout: 900,
                 },
@@ -9146,6 +9186,10 @@ async fn new_commands_local_validation_sends_no_request() {
                 size: 1,
                 class: Some("bogus".to_string()),
                 name: None,
+                max_bytes_per_sec: None,
+                max_iops: None,
+                max_bytes_burst: None,
+                max_iops_burst: None,
                 wait: false,
                 timeout: 900,
             },
@@ -9165,6 +9209,10 @@ async fn new_commands_local_validation_sends_no_request() {
                 size: 1,
                 class: None,
                 name: Some("bad/name".to_string()),
+                max_bytes_per_sec: None,
+                max_iops: None,
+                max_bytes_burst: None,
+                max_iops_burst: None,
                 wait: false,
                 timeout: 900,
             },
@@ -9994,4 +10042,307 @@ async fn cli_new_async_mutations_acceptance_output_row() {
         "{disk_add}"
     );
     assert!(disk_add.contains("task op-"), "{disk_add}");
+}
+
+// ---------------------------------------------------------------------------
+// #1258: per-volume disk QoS CLI contract rows
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn volume_create_with_qos_row() {
+    let h = Harness::start().await;
+    h.seed_node_with_storage_classes("n-local", &["local"])
+        .await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    volume::execute(
+        &client,
+        volume::VolumeCommands::Create {
+            name: "qos-contract-vol".to_string(),
+            node: "n-local".to_string(),
+            size: "1G".to_string(),
+            storage_class: Some("local".to_string()),
+            max_bytes_per_sec: Some(1_048_576),
+            max_iops: Some(500),
+            max_bytes_burst: Some(2_097_152),
+            max_iops_burst: None,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl volume create with QoS flags");
+
+    assert_eq!(
+        h.request_bodies("POST", "/v1/volumes/create"),
+        vec![serde_json::json!({
+            "name": "qos-contract-vol",
+            "node_id": "n-local",
+            "capacity_bytes": 1_073_741_824i64,
+            "storage_class": "local",
+            "qos": {
+                "max_bytes_per_sec": 1_048_576,
+                "max_iops": 500,
+                "max_bytes_burst": 2_097_152,
+            },
+        })]
+    );
+    let columns: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT max_bytes_per_sec, max_iops, max_bytes_burst, max_iops_burst \
+         FROM volumes WHERE display_name = 'qos-contract-vol'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .expect("journaled QoS columns");
+    assert_eq!(columns, (Some(1_048_576), Some(500), Some(2_097_152), None));
+
+    // Invalid combinations are refused client-side before any request.
+    let err = volume::execute(
+        &client,
+        volume::VolumeCommands::Create {
+            name: "bad-qos".to_string(),
+            node: "n-local".to_string(),
+            size: "1G".to_string(),
+            storage_class: Some("local".to_string()),
+            max_bytes_per_sec: None,
+            max_iops: None,
+            max_bytes_burst: Some(1024),
+            max_iops_burst: None,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect_err("orphan burst must be refused client-side");
+    assert!(matches!(err, CliError::Usage(_)), "{err:?}");
+    assert_eq!(
+        h.request_bodies("POST", "/v1/volumes/create").len(),
+        1,
+        "invalid QoS must not send a second create request"
+    );
+}
+
+#[tokio::test]
+async fn volume_update_qos_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_data_volume("vol-qos", None).await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    volume::execute(
+        &client,
+        volume::VolumeCommands::UpdateQos {
+            volume_id: "vol-qos".to_string(),
+            max_bytes_per_sec: Some(2_097_152),
+            max_iops: None,
+            max_bytes_burst: None,
+            max_iops_burst: None,
+            clear: false,
+            expected_generation: Some(1),
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl volume update-qos");
+
+    assert_eq!(
+        h.request_bodies("POST", "/v1/volumes/mutate"),
+        vec![serde_json::json!({
+            "volume_id": "vol-qos",
+            "action": "update_qos",
+            "qos": { "max_bytes_per_sec": 2_097_152 },
+            "expected_generation": 1,
+        })]
+    );
+    let max_bytes: Option<i64> =
+        sqlx::query_scalar("SELECT max_bytes_per_sec FROM volumes WHERE volume_id = 'vol-qos'")
+            .fetch_one(&h.pool)
+            .await
+            .expect("updated QoS column");
+    assert_eq!(max_bytes, Some(2_097_152));
+    assert!(
+        h.mutations.calls().is_empty(),
+        "update_qos is handled by the BFF durable QoS mutation, not the lifecycle service"
+    );
+
+    volume::execute(
+        &client,
+        volume::VolumeCommands::UpdateQos {
+            volume_id: "vol-qos".to_string(),
+            max_bytes_per_sec: None,
+            max_iops: None,
+            max_bytes_burst: None,
+            max_iops_burst: None,
+            clear: true,
+            expected_generation: None,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl volume update-qos --clear");
+    let max_bytes: Option<i64> =
+        sqlx::query_scalar("SELECT max_bytes_per_sec FROM volumes WHERE volume_id = 'vol-qos'")
+            .fetch_one(&h.pool)
+            .await
+            .expect("cleared QoS column");
+    assert_eq!(max_bytes, None);
+
+    // Client-side refusal: no flags, --clear + flags, invalid burst, zero generation.
+    let requests_before = h.request_bodies("POST", "/v1/volumes/mutate").len();
+    for command in [
+        volume::VolumeCommands::UpdateQos {
+            volume_id: "vol-qos".to_string(),
+            max_bytes_per_sec: None,
+            max_iops: None,
+            max_bytes_burst: None,
+            max_iops_burst: None,
+            clear: false,
+            expected_generation: None,
+        },
+        volume::VolumeCommands::UpdateQos {
+            volume_id: "vol-qos".to_string(),
+            max_bytes_per_sec: Some(1024),
+            max_iops: None,
+            max_bytes_burst: None,
+            max_iops_burst: None,
+            clear: true,
+            expected_generation: None,
+        },
+        volume::VolumeCommands::UpdateQos {
+            volume_id: "vol-qos".to_string(),
+            max_bytes_per_sec: None,
+            max_iops: None,
+            max_bytes_burst: Some(1024),
+            max_iops_burst: None,
+            clear: false,
+            expected_generation: None,
+        },
+        volume::VolumeCommands::UpdateQos {
+            volume_id: "vol-qos".to_string(),
+            max_bytes_per_sec: Some(1024),
+            max_iops: None,
+            max_bytes_burst: None,
+            max_iops_burst: None,
+            clear: false,
+            expected_generation: Some(0),
+        },
+    ] {
+        let err = volume::execute(&client, command, &OutputFormat::Json)
+            .await
+            .expect_err("invalid update-qos flags must be refused client-side");
+        assert!(matches!(err, CliError::Usage(_)), "{err:?}");
+    }
+    assert_eq!(
+        h.request_bodies("POST", "/v1/volumes/mutate").len(),
+        requests_before,
+        "invalid update-qos commands must not reach the BFF"
+    );
+}
+
+#[tokio::test]
+async fn vm_disk_add_with_qos_forwards_to_volume_create() {
+    let h = Harness::start().await;
+    h.seed_node_with_storage_classes("n-1", &["local"]).await;
+    h.seed_vm("vm-1").await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute(
+        &client,
+        vm::VmCommands::Disk {
+            command: vm::VmDiskCommands::Add {
+                vm_id: "vm-1".to_string(),
+                size: 1,
+                class: Some("local".to_string()),
+                name: Some("qos-disk".to_string()),
+                max_bytes_per_sec: None,
+                max_iops: Some(250),
+                max_bytes_burst: None,
+                max_iops_burst: Some(50),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm disk add with QoS flags");
+
+    assert_eq!(
+        h.request_bodies("POST", "/v1/volumes/create"),
+        vec![serde_json::json!({
+            "name": "qos-disk",
+            "node_id": "n-1",
+            "capacity_bytes": 1024i64 * 1024 * 1024,
+            "storage_class": "local",
+            "qos": {
+                "max_iops": 250,
+                "max_iops_burst": 50,
+            },
+        })]
+    );
+    let columns: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT max_bytes_per_sec, max_iops, max_bytes_burst, max_iops_burst \
+         FROM volumes WHERE display_name = 'qos-disk'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .expect("journaled QoS columns");
+    assert_eq!(columns, (None, Some(250), None, Some(50)));
+}
+
+#[tokio::test]
+async fn vm_detail_attached_volume_projection_exposes_qos() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-qos-view").await;
+    h.seed_data_volume("vol-qos-attached", Some("vm-qos-view"))
+        .await;
+    sqlx::query(
+        "UPDATE volumes SET max_bytes_per_sec = 1048576, max_iops = 500, \
+         max_bytes_burst = 2097152, max_iops_burst = 100 WHERE volume_id = 'vol-qos-attached'",
+    )
+    .execute(&h.pool)
+    .await
+    .expect("seed attached volume QoS columns");
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute(
+        &client,
+        vm::VmCommands::Disk {
+            command: vm::VmDiskCommands::List {
+                vm_id: "vm-qos-view".to_string(),
+            },
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm disk list with QoS");
+
+    let detail = client
+        .post(
+            "/v1/vms/get",
+            &serde_json::json!({ "vm_id": "vm-qos-view" }),
+        )
+        .await
+        .expect("vm detail through harness");
+    let item = detail
+        .pointer("/summary/attached_volumes")
+        .and_then(Value::as_array)
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item["volume_id"] == "vol-qos-attached")
+        })
+        .expect("attached volume in VM detail");
+    assert_eq!(
+        item["qos"],
+        serde_json::json!({
+            "max_bytes_per_sec": 1_048_576,
+            "max_iops": 500,
+            "max_bytes_burst": 2_097_152,
+            "max_iops_burst": 100
+        })
+    );
 }

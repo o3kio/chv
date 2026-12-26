@@ -94,6 +94,7 @@ fn definition(vm_id: &str, nvols: usize, nnics: usize) -> VmDefinition {
             migratable: None,
             direct: None,
             locator: None,
+            qos: None,
         })
         .collect();
     let networks = (0..nnics)
@@ -7257,6 +7258,7 @@ async fn attach_and_detach_volume_hotplug_through_the_runtime() {
         migratable: None,
         direct: None,
         locator: None,
+        qos: None,
     };
     let result = h
         .runtime
@@ -7386,6 +7388,7 @@ async fn migratable_attach_carries_direct_to_the_adapter() {
         migratable: Some(true),
         direct: Some(true),
         locator: None,
+        qos: None,
     };
     let result = h
         .runtime
@@ -7446,6 +7449,7 @@ async fn attach_carries_declared_qcow2_type_for_an_img_path() {
         migratable: Some(false),
         direct: None,
         locator: None,
+        qos: None,
     };
     let result = h
         .runtime
@@ -7501,6 +7505,7 @@ async fn attach_rejects_an_unknown_declared_image_type() {
         migratable: Some(true),
         direct: None,
         locator: None,
+        qos: None,
     };
     let result = h
         .runtime
@@ -7561,6 +7566,7 @@ async fn add_disk_not_applied_unwinds_the_attach_session() {
         migratable: None,
         direct: None,
         locator: None,
+        qos: None,
     };
     let result = h
         .runtime
@@ -7635,6 +7641,7 @@ async fn already_live_add_disk_failure_does_not_unwind_the_session() {
         migratable: None,
         direct: Some(true),
         locator: None,
+        qos: None,
     };
     let result = h
         .runtime
@@ -7700,6 +7707,7 @@ async fn unknown_live_add_disk_failure_does_not_unwind_the_session() {
         migratable: None,
         direct: Some(true),
         locator: None,
+        qos: None,
     };
     let result = h
         .runtime
@@ -7763,6 +7771,7 @@ async fn detach_close_failure_escalates_after_device_removal() {
         migratable: None,
         direct: None,
         locator: None,
+        qos: None,
     };
     h.runtime
         .execute(entry(
@@ -7845,6 +7854,7 @@ async fn indeterminate_vm_probe_fails_closed_without_unwinding_the_attach() {
         migratable: None,
         direct: None,
         locator: None,
+        qos: None,
     };
     let result = h
         .runtime
@@ -7926,6 +7936,7 @@ async fn persist_for_next_boot_failure_fails_without_unwinding_the_attach() {
         migratable: None,
         direct: None,
         locator: None,
+        qos: None,
     };
     let result = h
         .runtime
@@ -8562,6 +8573,7 @@ async fn create_vm_nfs_open_shapes_the_export_locator_options_and_direct() {
         migratable: Some(true),
         direct: Some(true),
         locator: None,
+        qos: None,
     }];
 
     h.runtime
@@ -8656,6 +8668,7 @@ async fn create_vm_nfs_carries_declared_qcow2_image_type_for_img_locator() {
         migratable: Some(false),
         direct: None,
         locator: None,
+        qos: None,
     }];
 
     h.runtime
@@ -8754,6 +8767,7 @@ async fn create_vm_non_nfs_open_keeps_the_historical_locator_and_options() {
         migratable: None,
         direct: None,
         locator: None,
+        qos: None,
     }];
 
     h.runtime
@@ -8826,6 +8840,7 @@ async fn create_vm_refuses_an_nfs_identity_on_a_non_nfs_class_before_any_open() 
         migratable: Some(true),
         direct: None,
         locator: None,
+        qos: None,
     }];
 
     let result = h
@@ -8910,6 +8925,7 @@ async fn stopped_vm_attach_persists_the_disk_for_the_next_boot() {
         migratable: None,
         direct: Some(true),
         locator: None,
+        qos: None,
     };
     let result = h
         .runtime
@@ -9022,6 +9038,7 @@ async fn stopped_vm_attach_reaches_the_live_vmms_device_manager() {
         migratable: None,
         direct: Some(true),
         locator: None,
+        qos: None,
     };
     let result = h
         .runtime
@@ -11164,6 +11181,7 @@ fn seed_online_running_service(service: &mut OperationService) {
                     migratable: None,
                     direct: None,
                     locator: None,
+                    qos: None,
                 },
                 online: false,
             },
@@ -14647,6 +14665,7 @@ fn online_attach_attachment(volume_id: &str, attachment_id: &str) -> StorageAtta
         migratable: None,
         direct: None,
         locator: Some(format!("{volume_id}.img")),
+        qos: None,
     }
 }
 
@@ -15396,6 +15415,7 @@ async fn online_attach_refuses_authority_vmm_state_and_attachment_conflicts_with
                     migratable: None,
                     direct: None,
                     locator: None,
+                    qos: None,
                 },
                 online: false,
             }),
@@ -15565,6 +15585,7 @@ async fn attach_failure_followed_by_close_failure_escalates_with_both_causes() {
         migratable: None,
         direct: None,
         locator: None,
+        qos: None,
     };
     let result = h
         .runtime

@@ -3999,6 +3999,116 @@ async fn test_materialize_clone_target_inserts_rows_in_one_tx() {
     assert_eq!(clone_source.as_deref(), Some("vol-ct-src"));
 }
 
+/// #1258: migration 0111's per-volume disk QoS columns round-trip, survive a
+/// generic upsert that omits them, are copied verbatim by clone, and reject
+/// non-positive values at the schema boundary.
+#[tokio::test]
+async fn volume_disk_qos_round_trips_preserves_and_clones() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    seed_clone_source_volume(&pool, "vol-qos-src", 4096).await;
+    let input =
+        |qos: (Option<i64>, Option<i64>, Option<i64>, Option<i64>)| VolumeDesiredStateInput {
+            max_bytes_per_sec: qos.0,
+            max_iops: qos.1,
+            max_bytes_burst: qos.2,
+            max_iops_burst: qos.3,
+            volume_id: ResourceId::new("vol-qos-src").unwrap(),
+            node_id: Some(NodeId::new("node-clone-a").unwrap()),
+            display_name: "vol-qos-src-name".into(),
+            capacity_bytes: 4096,
+            volume_kind: Some("disk".into()),
+            storage_class: Some("local".into()),
+            owner_id: Some("user-a".into()),
+            image_type: Some("raw".into()),
+            migratable: Some(true),
+            export_ref: None,
+            desired_generation: Generation::new(1),
+            desired_status: None,
+            requested_by: Some("test-user".into()),
+            updated_by: None,
+            attached_vm_id: None,
+            attachment_mode: None,
+            device_name: None,
+            read_only: false,
+            resize_to_bytes: None,
+            snapshot_op: None,
+            snapshot_name: None,
+            clone_source_volume_id: None,
+            requested_unix_ms: 1000,
+        };
+
+    repo.upsert_volume(
+        &input((Some(1_048_576), Some(500), Some(2_097_152), Some(100))),
+        None,
+    )
+    .await
+    .unwrap();
+    let row = repo
+        .get_volume_summary(&ResourceId::new("vol-qos-src").unwrap())
+        .await
+        .unwrap()
+        .expect("volume summary");
+    assert_eq!(row.max_bytes_per_sec, Some(1_048_576));
+    assert_eq!(row.max_iops, Some(500));
+    assert_eq!(row.max_bytes_burst, Some(2_097_152));
+    assert_eq!(row.max_iops_burst, Some(100));
+
+    // A generic fragment upsert that omits QoS preserves every column.
+    repo.upsert_volume(&input((None, None, None, None)), None)
+        .await
+        .unwrap();
+    let row = repo
+        .get_volume_summary(&ResourceId::new("vol-qos-src").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.max_bytes_per_sec, Some(1_048_576));
+    assert_eq!(row.max_iops, Some(500));
+    assert_eq!(row.max_bytes_burst, Some(2_097_152));
+    assert_eq!(row.max_iops_burst, Some(100));
+
+    // The live_volumes view was recreated by migration 0111 and exposes QoS.
+    let view_qos: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT max_bytes_per_sec, max_iops, max_bytes_burst, max_iops_burst          FROM live_volumes WHERE volume_id = 'vol-qos-src'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        view_qos,
+        (Some(1_048_576), Some(500), Some(2_097_152), Some(100))
+    );
+
+    // Clone copies the source QoS verbatim.
+    repo.materialize_clone_target(
+        &ResourceId::new("vol-qos-src").unwrap(),
+        &clone_target_spec("vol-qos-dst", "op-qos-create"),
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    let cloned = repo
+        .get_volume_summary(&ResourceId::new("vol-qos-dst").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cloned.max_bytes_per_sec, Some(1_048_576));
+    assert_eq!(cloned.max_iops, Some(500));
+    assert_eq!(cloned.max_bytes_burst, Some(2_097_152));
+    assert_eq!(cloned.max_iops_burst, Some(100));
+
+    // Schema CHECK constraints refuse zero at the database boundary.
+    assert!(sqlx::query(
+        "UPDATE volumes SET max_bytes_per_sec = 0 WHERE volume_id = 'vol-qos-src'",
+    )
+    .execute(&pool)
+    .await
+    .is_err());
+}
+
 /// E07: a generic fragment upsert must preserve portable-export linkage
 /// when the caller does not carry it, and clone must copy the source's
 /// linkage to its materialized target.
@@ -4020,6 +4130,10 @@ async fn volume_export_ref_is_preserved_by_upsert_and_copied_by_clone() {
     // must not clear it.
     repo.upsert_volume(
         &VolumeDesiredStateInput {
+            max_bytes_per_sec: None,
+            max_iops: None,
+            max_bytes_burst: None,
+            max_iops_burst: None,
             volume_id: ResourceId::new("vol-exp-src").unwrap(),
             node_id: Some(NodeId::new("node-clone-a").unwrap()),
             display_name: "vol-exp-src-name".into(),
@@ -6691,6 +6805,10 @@ async fn volume_upsert_round_trips_and_preserves_image_type_and_migratability() 
                  generation: u64,
                  image_type: Option<&str>,
                  migratable: Option<bool>| VolumeDesiredStateInput {
+        max_bytes_per_sec: None,
+        max_iops: None,
+        max_bytes_burst: None,
+        max_iops_burst: None,
         volume_id: ResourceId::new(volume_id).unwrap(),
         node_id: Some(NodeId::new("n-img").unwrap()),
         display_name: volume_id.into(),
@@ -6794,6 +6912,10 @@ async fn volume_fragment_upsert_never_writes_snapshot_markers() {
     .await;
 
     let input = |volume_id: &str, snapshot_op: &str, snapshot_name: &str| VolumeDesiredStateInput {
+        max_bytes_per_sec: None,
+        max_iops: None,
+        max_bytes_burst: None,
+        max_iops_burst: None,
         volume_id: ResourceId::new(volume_id).unwrap(),
         node_id: None,
         display_name: volume_id.into(),
@@ -6882,6 +7004,10 @@ async fn volume_fragment_upsert_preserves_attachment_evidence_only_while_pointer
     .unwrap();
 
     let input = |generation: u64, vm: &str| VolumeDesiredStateInput {
+        max_bytes_per_sec: None,
+        max_iops: None,
+        max_bytes_burst: None,
+        max_iops_burst: None,
         volume_id: ResourceId::new("vol-attach-marker").unwrap(),
         node_id: None,
         display_name: "vol-attach-marker".into(),
@@ -23778,13 +23904,13 @@ async fn migration_0105_clean_populated_upgrade_preserves_rows_and_enforces_uniq
 
     crate::run_migrations(&pool, None)
         .await
-        .expect("clean populated pre-0105 database must upgrade through 0110");
+        .expect("clean populated pre-0105 database must upgrade through 0111");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        110
+        111
     );
     let indexes: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master \

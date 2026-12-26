@@ -7,6 +7,8 @@
 	import { listNodes } from '#lib/bff/nodes.ts';
 	import { createVolume } from '#lib/bff/volumes.ts';
 	import { mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
+	import DiskQosFields from '#lib/components/shared/DiskQosFields.svelte';
+	import { emptyDiskQosForm, type DiskQosFormValues } from '#lib/webui/disk-qos.ts';
 	import {
 		STORAGE_CLASSES,
 		buildCreateVolumePayload,
@@ -26,6 +28,7 @@
 	let nodeId = $state('');
 	let sizeGib = $state(10);
 	let storageClass = $state('');
+	let qosValues = $state<DiskQosFormValues>(emptyDiskQosForm());
 	let submitting = $state(false);
 	let formError = $state('');
 	let errors = $state<VolumeCreateFieldErrors>({});
@@ -51,6 +54,7 @@
 		nodeId = '';
 		sizeGib = 10;
 		storageClass = '';
+		qosValues = emptyDiskQosForm();
 		formError = '';
 		errors = {};
 	}
@@ -71,18 +75,22 @@
 	}
 
 	function validateField(field: keyof VolumeCreateFieldErrors) {
-		const fieldErrors = validateVolumeCreateInput({ name, nodeId, sizeGib, storageClass });
+		const fieldErrors = validateVolumeCreateInput({ name, nodeId, sizeGib, storageClass, qos: qosValues });
 		errors = { ...errors, [field]: fieldErrors[field] };
 	}
 
 	function isValid(): boolean {
-		return Object.keys(validateVolumeCreateInput({ name, nodeId, sizeGib, storageClass })).length === 0;
+		return (
+			Object.keys(
+				validateVolumeCreateInput({ name, nodeId, sizeGib, storageClass, qos: qosValues })
+			).length === 0
+		);
 	}
 
 	async function handleSubmit(event?: Event) {
 		event?.preventDefault();
 
-		const input = { name, nodeId, sizeGib, storageClass };
+		const input = { name, nodeId, sizeGib, storageClass, qos: qosValues };
 		errors = validateVolumeCreateInput(input);
 		if (Object.keys(errors).length > 0) return;
 
@@ -200,6 +208,8 @@
 				disabled={submitting}
 			/>
 		</FormField>
+
+		<DiskQosFields idPrefix="volume-create" bind:values={qosValues} errors={errors} disabled={submitting} />
 	</form>
 
 	{#snippet footer()}

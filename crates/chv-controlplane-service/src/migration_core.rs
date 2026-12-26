@@ -375,6 +375,11 @@ struct VolumeRow {
     image_type: String,
     migratable: bool,
     export_ref: Option<String>,
+    /// #1258: durable per-volume disk QoS columns (migration 0111).
+    max_bytes_per_sec: Option<i64>,
+    max_iops: Option<i64>,
+    max_bytes_burst: Option<i64>,
+    max_iops_burst: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -536,7 +541,11 @@ pub(crate) async fn build_core_destination_definition(
             v.storage_class,
             v.image_type,
             v.migratable,
-            v.export_ref
+            v.export_ref,
+            v.max_bytes_per_sec,
+            v.max_iops,
+            v.max_bytes_burst,
+            v.max_iops_burst
         FROM volume_desired_state vds
         JOIN volumes v ON v.volume_id = vds.volume_id
         WHERE vds.attached_vm_id = ?
@@ -733,6 +742,20 @@ pub(crate) async fn build_core_destination_definition(
                 migratable: Some(v.migratable),
                 direct: (v.migratable && v.storage_class.as_deref() == Some("nfs")).then_some(true),
                 locator: None,
+                qos: chv_hypervisor_api::DiskQos::validated_option(Some(
+                    chv_hypervisor_api::DiskQos {
+                        max_bytes_per_sec: v.max_bytes_per_sec,
+                        max_iops: v.max_iops,
+                        max_bytes_burst: v.max_bytes_burst,
+                        max_iops_burst: v.max_iops_burst,
+                    },
+                ))
+                .map_err(|reason| {
+                    invalid(
+                        "qos",
+                        format!("volume {} disk QoS is invalid: {reason}", v.volume_id),
+                    )
+                })?,
             })
         })
         .collect::<Result<Vec<_>, ChvError>>()?;
@@ -1647,6 +1670,7 @@ pub(crate) mod tests {
                 migratable: Some(true),
                 direct: Some(true),
                 locator: None,
+                qos: None,
             }],
             networks: Vec::<NetworkAttachmentRef>::new(),
             requested_power_state: RequestedPowerState::Running,
@@ -1744,6 +1768,35 @@ pub(crate) mod tests {
             "migration:mig-MigrateVm-vm-core-validate:destination"
         );
         assert!(validated.report.destination_definition().is_ok());
+    }
+
+    #[test]
+    fn persisted_core_row_refuses_invalid_destination_disk_qos() {
+        let mut row = core_migration_test_row("vm-core-qos-invalid");
+        let mut definition = core_migration_test_definition("vm-core-qos-invalid");
+        definition.storage[0].qos = Some(chv_hypervisor_api::DiskQos {
+            max_iops_burst: Some(10),
+            ..Default::default()
+        });
+        let report = CoreMigrationPreflightReport::new(
+            serde_json::to_string(&definition).unwrap(),
+            7,
+            11,
+            1,
+            8,
+        );
+        row.preflight_report_json = Some(report.to_json().unwrap());
+        let err = validate_persisted_core_migration_row(&row).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                ChvError::Precondition { code, reason }
+                    if code == "MIGRATION_PRECONDITION_FAILED"
+                        && reason.contains("storage.qos")
+                        && reason.contains("max_iops_burst requires max_iops")
+            ),
+            "expected migration precondition refusal naming invalid storage.qos, got {err:?}"
+        );
     }
 
     #[test]

@@ -591,3 +591,166 @@ async fn non_resize_volume_action_ingress_is_unchanged_for_existing_fields() {
     assert!(!calls[0].online);
     assert_eq!(calls[0].attachment_id, None);
 }
+
+// ─────────────────────────────────────────────────────────────────────
+// #1258: update_qos durable mutation, authorization, audit, refusal
+// ─────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn update_qos_persists_clears_and_audits_without_live_claim() {
+    let (state, mutations) = build_state().await;
+    seed_owned_volume(&state, "vol-http").await;
+    let token = token_for(&state, "u-operator", "operator");
+
+    let (status, response) = post_mutate(
+        &state,
+        &token,
+        r#"{
+            "volume_id": "vol-http",
+            "action": "update_qos",
+            "expected_generation": 1,
+            "qos": {
+                "max_bytes_per_sec": 1048576,
+                "max_iops": 500,
+                "max_bytes_burst": 2097152,
+                "max_iops_burst": 100
+            }
+        }"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "update_qos response: {response}");
+    assert_eq!(response["accepted"], true);
+    let summary = response["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("next boot") && summary.contains("remove/re-add"),
+        "summary must state the live-change limitation: {summary}"
+    );
+    let qos: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT max_bytes_per_sec, max_iops, max_bytes_burst, max_iops_burst \
+         FROM volumes WHERE volume_id = 'vol-http'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        qos,
+        (Some(1_048_576), Some(500), Some(2_097_152), Some(100))
+    );
+    assert!(
+        mutations.calls.lock().unwrap().is_empty(),
+        "update_qos is a BFF-direct audited durable mutation and must not call the lifecycle mutation service"
+    );
+    let (operations, outbox) = journal_and_audit_counts(&state).await;
+    assert_eq!(operations, 0);
+    assert_eq!(
+        outbox, 1,
+        "successful update_qos must adopt one audit outbox row"
+    );
+    let generation: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM volume_desired_state WHERE volume_id = 'vol-http'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(generation, 1, "durable QoS edit does not mutate generation");
+
+    // Clearing with qos:null removes every column and writes another audit row.
+    let (status, response) = post_mutate(
+        &state,
+        &token,
+        r#"{"volume_id":"vol-http","action":"update_qos","qos":null}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "clear response: {response}");
+    assert!(response["summary"]
+        .as_str()
+        .unwrap()
+        .contains("Cleared QoS"));
+    let qos: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT max_bytes_per_sec, max_iops, max_bytes_burst, max_iops_burst \
+         FROM volumes WHERE volume_id = 'vol-http'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(qos, (None, None, None, None));
+    assert_eq!(journal_and_audit_counts(&state).await, (0, 2));
+
+    // Admin may update any volume owner's QoS; non-owner operator is refused.
+    let admin = token_for(&state, "u-admin", "admin");
+    let (status, _) = post_mutate(
+        &state,
+        &admin,
+        r#"{"volume_id":"vol-http","action":"update_qos","qos":{"max_iops":10}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let other = token_for(&state, "u-bob", "operator");
+    let (status, _) = post_mutate(
+        &state,
+        &other,
+        r#"{"volume_id":"vol-http","action":"update_qos","qos":{"max_iops":20}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let max_iops: Option<i64> =
+        sqlx::query_scalar("SELECT max_iops FROM volumes WHERE volume_id = 'vol-http'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(max_iops, Some(10), "refused owner edit must not mutate");
+}
+
+#[tokio::test]
+async fn update_qos_refuses_malformed_generation_and_deleting_volume() {
+    let (state, mutations) = build_state().await;
+    seed_owned_volume(&state, "vol-http").await;
+    let token = token_for(&state, "u-operator", "operator");
+    let baseline = journal_and_audit_counts(&state).await;
+    for body in [
+        r#"{"volume_id":"vol-http","action":"update_qos","qos":{"max_bytes_per_sec":0}}"#,
+        r#"{"volume_id":"vol-http","action":"update_qos","qos":{"max_iops":-5}}"#,
+        r#"{"volume_id":"vol-http","action":"update_qos","qos":{"max_bytes_burst":1}}"#,
+        r#"{"volume_id":"vol-http","action":"update_qos","qos":{"max_iops":1,"bogus":2}}"#,
+        r#"{"volume_id":"vol-http","action":"update_qos","qos":"fast"}"#,
+        r#"{"volume_id":"vol-http","action":"update_qos","qos":{"max_iops":1},"force":true}"#,
+        r#"{"volume_id":"vol-http","action":"update_qos","qos":{"max_iops":1},"expected_generation":0}"#,
+        r#"{"volume_id":"vol-http","action":"update_qos","qos":{"max_iops":1},"extra":"x"}"#,
+    ] {
+        let (status, response) = post_mutate(&state, &token, body).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "malformed update_qos must be 400: {body} -> {response}"
+        );
+    }
+    assert!(mutations.calls.lock().unwrap().is_empty());
+    assert_eq!(journal_and_audit_counts(&state).await, baseline);
+    assert_no_journal_or_audit(&state, baseline).await;
+
+    // A stale expected_generation conflicts before mutating QoS.
+    let (status, _) = post_mutate(
+        &state,
+        &token,
+        r#"{"volume_id":"vol-http","action":"update_qos","qos":{"max_iops":1},"expected_generation":99}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(journal_and_audit_counts(&state).await, baseline);
+
+    // A volume being deleted refuses before mutating QoS.
+    sqlx::query(
+        "UPDATE volume_desired_state SET desired_status = 'Deleting' WHERE volume_id = 'vol-http'",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let (status, _) = post_mutate(
+        &state,
+        &token,
+        r#"{"volume_id":"vol-http","action":"update_qos","qos":{"max_iops":1}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(journal_and_audit_counts(&state).await, baseline);
+}

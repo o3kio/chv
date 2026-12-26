@@ -125,6 +125,48 @@ describe('volume-create form helpers (#513 DP10)', () => {
 			expect('storage_class' in payload).toBe(false);
 		});
 
+		it('carries configured disk QoS and omits the key when blank', () => {
+			const withQos = buildCreateVolumePayload({
+				name: 'data-1',
+				nodeId: 'node-abc',
+				sizeGib: 10,
+				qos: {
+					maxBytesPerSec: '1048576',
+					maxIops: '500',
+					maxBytesBurst: '',
+					maxIopsBurst: '100'
+				}
+			});
+			expect(withQos.qos).toEqual({
+				max_bytes_per_sec: 1_048_576,
+				max_iops: 500,
+				max_iops_burst: 100
+			});
+			const blank = buildCreateVolumePayload({
+				name: 'data-1',
+				nodeId: 'node-abc',
+				sizeGib: 10,
+				qos: { maxBytesPerSec: '', maxIops: ' ', maxBytesBurst: '', maxIopsBurst: '' }
+			});
+			expect('qos' in blank).toBe(false);
+		});
+
+		it('reports invalid QoS combinations through validateVolumeCreateInput', () => {
+			const errors = validateVolumeCreateInput({
+				name: 'data-1',
+				nodeId: 'node-abc',
+				sizeGib: 10,
+				qos: {
+					maxBytesPerSec: '',
+					maxIops: '',
+					maxBytesBurst: '1024',
+					maxIopsBurst: '10'
+				}
+			});
+			expect(errors.maxBytesBurst).toMatch(/requires max bandwidth/);
+			expect(errors.maxIopsBurst).toMatch(/requires max IOPS/);
+		});
+
 		it('never expresses the reserved keys (attached_vm_id, seed_image_ref)', () => {
 			const payload = buildCreateVolumePayload({
 				name: 'data-1',

@@ -65,6 +65,7 @@ fn migration_definition(vm_id: &str) -> VmDefinition {
             migratable: Some(true),
             direct: Some(true),
             locator: None,
+            qos: None,
         }],
         networks: vec![],
         requested_power_state: RequestedPowerState::Stopped,
@@ -350,6 +351,14 @@ impl MigrationHarness {
             disk.insert("image_type".to_owned(), image_type.into());
             if storage.direct.unwrap_or(false) {
                 disk.insert("direct".to_owned(), true.into());
+            }
+            if let Some(qos) = storage.qos {
+                if let Some(config) = qos
+                    .to_rate_limiter_config()
+                    .expect("test migration QoS must be valid")
+                {
+                    disk.insert("rate_limiter_config".to_owned(), config);
+                }
             }
             disks.push(serde_json::Value::Object(disk));
         }
@@ -3159,6 +3168,70 @@ async fn source_applied_disk_spec_is_required_and_must_prove_direct_io() {
     )
     .await;
 
+    // #1258: the persisted source disk must carry the exact token-bucket
+    // QoS declared by the authoritative definition; a missing, divergent, or
+    // malformed live rate limiter refuses before intent/send.
+    let qos = chv_hypervisor_api::DiskQos {
+        max_bytes_per_sec: Some(1_048_576),
+        max_iops: Some(500),
+        max_bytes_burst: Some(2_097_152),
+        max_iops_burst: None,
+    };
+    let mut qos_definition = migration_definition("vm-disk-qos-missing");
+    qos_definition.storage[0].qos = Some(qos);
+    let vm = h.create_running_source_with(qos_definition).await;
+    let config_path = h.vm_dir("vm-disk-qos-missing").join("vm-config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    assert!(config["disks"][0].get("rate_limiter_config").is_some());
+    config["disks"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("rate_limiter_config");
+    h.write_source_disk_config("vm-disk-qos-missing", &config);
+    assert_source_refused(
+        &h,
+        "m-disk-qos-missing",
+        &vm,
+        RuntimeFailure::MigrationDiskSpecUnresolved,
+        "MIGRATION_DISK_SPEC_UNRESOLVED",
+    )
+    .await;
+
+    let mut qos_definition = migration_definition("vm-disk-qos-mismatch");
+    qos_definition.storage[0].qos = Some(qos);
+    let vm = h.create_running_source_with(qos_definition).await;
+    let config_path = h.vm_dir("vm-disk-qos-mismatch").join("vm-config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    config["disks"][0]["rate_limiter_config"]["bandwidth"]["size"] = serde_json::json!(999u64);
+    h.write_source_disk_config("vm-disk-qos-mismatch", &config);
+    assert_source_refused(
+        &h,
+        "m-disk-qos-mismatch",
+        &vm,
+        RuntimeFailure::MigrationDiskSpecUnresolved,
+        "MIGRATION_DISK_SPEC_UNRESOLVED",
+    )
+    .await;
+
+    let mut qos_definition = migration_definition("vm-disk-qos-malformed");
+    qos_definition.storage[0].qos = Some(qos);
+    let vm = h.create_running_source_with(qos_definition).await;
+    let config_path = h.vm_dir("vm-disk-qos-malformed").join("vm-config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    config["disks"][0]["rate_limiter_config"] = serde_json::json!({"bandwidth": {"size": 1}});
+    h.write_source_disk_config("vm-disk-qos-malformed", &config);
+    assert_source_refused(
+        &h,
+        "m-disk-qos-malformed",
+        &vm,
+        RuntimeFailure::MigrationDiskSpecUnresolved,
+        "MIGRATION_DISK_SPEC_UNRESOLVED",
+    )
+    .await;
+
     // The runtime-generated read-only raw seed ISO at `{vm_dir}/seed.iso` is
     // the one recognized non-storage disk and is accepted.
     let vm = h.create_running_source("vm-disk-seed-ok").await;
@@ -3193,6 +3266,26 @@ async fn source_applied_disk_spec_is_required_and_must_prove_direct_io() {
     assert_eq!(h.runtime.execute(seed_entry).await.unwrap(), None);
     assert_eq!(
         h.record("m-disk-seed-ok", MigrationRole::Source)
+            .await
+            .local_phase,
+        MigrationPhase::Completed
+    );
+
+    let mut qos_definition = migration_definition("vm-disk-qos-ok");
+    qos_definition.storage[0].qos = Some(qos);
+    let vm = h.create_running_source_with(qos_definition).await;
+    let qos_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-disk-qos-ok",
+            &vm,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(h.runtime.execute(qos_entry).await.unwrap(), None);
+    assert_eq!(
+        h.record("m-disk-qos-ok", MigrationRole::Source)
             .await
             .local_phase,
         MigrationPhase::Completed

@@ -548,7 +548,11 @@ pub async fn get_vm(
                     COALESCE(v.storage_class, '') AS storage_class,
                     COALESCE(v.image_type, '') AS image_type,
                     COALESCE(v.owner_id, '') AS owner_id,
-                    COALESCE(v.export_ref, '') AS export_ref
+                    COALESCE(v.export_ref, '') AS export_ref,
+                    v.max_bytes_per_sec,
+                    v.max_iops,
+                    v.max_bytes_burst,
+                    v.max_iops_burst
                 -- #887: a succeeded-delete tombstone must not remain displayed
                 -- as attached, even when a not-yet-completed VM delete still
                 -- leaves its volume_desired_state.attached_vm_id pointing here.
@@ -591,6 +595,12 @@ pub async fn get_vm(
                         "image_type": v.image_type,
                         "owner_id": v.owner_id,
                         "export_ref": v.export_ref,
+                        "qos": super::volumes::disk_qos_json(
+                            v.max_bytes_per_sec,
+                            v.max_iops,
+                            v.max_bytes_burst,
+                            v.max_iops_burst,
+                        ),
                     }))
                 })
                 .collect::<Result<_, _>>()?;
@@ -3072,6 +3082,10 @@ struct VmVolumeRow {
     image_type: String,
     owner_id: String,
     export_ref: String,
+    max_bytes_per_sec: Option<i64>,
+    max_iops: Option<i64>,
+    max_bytes_burst: Option<i64>,
+    max_iops_burst: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]

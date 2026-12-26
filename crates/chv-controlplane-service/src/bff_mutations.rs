@@ -56,6 +56,11 @@ struct VolumeLookupRow {
     migratable: i64,
     /// E07 portable-export linkage (NULL = legacy per-node mount path).
     export_ref: Option<String>,
+    /// #1258: durable per-volume disk QoS columns.
+    max_bytes_per_sec: Option<i64>,
+    max_iops: Option<i64>,
+    max_bytes_burst: Option<i64>,
+    max_iops_burst: Option<i64>,
     /// Row 16: durable resize provenance and VDS ownership facts.
     owner_id: Option<String>,
     desired_generation: i64,
@@ -772,6 +777,10 @@ impl ControlPlaneMutationService {
                 v.image_type as image_type,
                 v.migratable as migratable,
                 v.export_ref as export_ref,
+                v.max_bytes_per_sec as max_bytes_per_sec,
+                v.max_iops as max_iops,
+                v.max_bytes_burst as max_bytes_burst,
+                v.max_iops_burst as max_iops_burst,
                 v.owner_id as owner_id,
                 vds.desired_generation as desired_generation,
                 vds.resize_to_bytes as resize_to_bytes,
@@ -793,6 +802,18 @@ impl ControlPlaneMutationService {
         .map_err(|e| BffError::Internal(format!("failed to look up volume: {}", e)))?
         .ok_or_else(|| BffError::NotFound(format!("volume {} not found", volume_id)))?;
 
+        let row_qos =
+            chv_hypervisor_api::DiskQos::validated_option(Some(chv_hypervisor_api::DiskQos {
+                max_bytes_per_sec: row.max_bytes_per_sec,
+                max_iops: row.max_iops,
+                max_bytes_burst: row.max_bytes_burst,
+                max_iops_burst: row.max_iops_burst,
+            }))
+            .map_err(|reason| {
+                BffError::BadRequest(format!(
+                    "volume {volume_id} durable disk QoS is invalid: {reason}"
+                ))
+            })?;
         let meta = Some(self.build_meta(row.node_id.clone(), requested_by).await?);
 
         let ack = match action.as_str() {
@@ -1208,13 +1229,15 @@ impl ControlPlaneMutationService {
                                 // volume's attach opens at the #513 create
                                 // carrier's `{volume_id}.img` locator — not
                                 // the A4 bare-id default's second file.
-                                volume_spec_json: crate::node_client::volume_attach_spec_json(
-                                    &volume_id,
-                                    row.storage_class.as_deref(),
-                                    row.volume_kind.as_deref(),
-                                    row.image_type.as_deref(),
-                                    nfs_spec.as_ref(),
-                                ),
+                                volume_spec_json:
+                                    crate::node_client::volume_attach_spec_json_with_qos(
+                                        &volume_id,
+                                        row.storage_class.as_deref(),
+                                        row.volume_kind.as_deref(),
+                                        row.image_type.as_deref(),
+                                        nfs_spec.as_ref(),
+                                        row_qos.as_ref(),
+                                    ),
                             }),
                             attachment_id: online_attachment_id.clone(),
                             online,
@@ -1605,6 +1628,10 @@ impl ControlPlaneMutationService {
                 v.image_type as image_type,
                 v.migratable as migratable,
                 v.export_ref as export_ref,
+                v.max_bytes_per_sec as max_bytes_per_sec,
+                v.max_iops as max_iops,
+                v.max_bytes_burst as max_bytes_burst,
+                v.max_iops_burst as max_iops_burst,
                 v.owner_id as owner_id,
                 vds.desired_generation as desired_generation,
                 vds.resize_to_bytes as resize_to_bytes,
@@ -1681,6 +1708,10 @@ impl ControlPlaneMutationService {
                 v.image_type as image_type,
                 v.migratable as migratable,
                 v.export_ref as export_ref,
+                v.max_bytes_per_sec as max_bytes_per_sec,
+                v.max_iops as max_iops,
+                v.max_bytes_burst as max_bytes_burst,
+                v.max_iops_burst as max_iops_burst,
                 v.owner_id as owner_id,
                 vds.desired_generation as desired_generation,
                 vds.resize_to_bytes as resize_to_bytes,
@@ -1758,6 +1789,10 @@ impl ControlPlaneMutationService {
                 v.image_type as image_type,
                 v.migratable as migratable,
                 v.export_ref as export_ref,
+                v.max_bytes_per_sec as max_bytes_per_sec,
+                v.max_iops as max_iops,
+                v.max_bytes_burst as max_bytes_burst,
+                v.max_iops_burst as max_iops_burst,
                 v.owner_id as owner_id,
                 vds.desired_generation as desired_generation,
                 vds.resize_to_bytes as resize_to_bytes,
@@ -1834,6 +1869,10 @@ impl ControlPlaneMutationService {
                 v.image_type as image_type,
                 v.migratable as migratable,
                 v.export_ref as export_ref,
+                v.max_bytes_per_sec as max_bytes_per_sec,
+                v.max_iops as max_iops,
+                v.max_bytes_burst as max_bytes_burst,
+                v.max_iops_burst as max_iops_burst,
                 v.owner_id as owner_id,
                 vds.desired_generation as desired_generation,
                 vds.resize_to_bytes as resize_to_bytes,

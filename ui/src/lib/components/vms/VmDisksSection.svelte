@@ -7,11 +7,11 @@
 	import type { AttachedVolume } from '#lib/bff/types.ts';
 	import { healthPresentation } from '#lib/webui/detail-presentation.ts';
 	import {
-		DISK_SERIAL_GUEST_NOTE,
 		diskSerialPresentation,
 		evaluateAttachedDiskResize,
-		GUEST_FILESYSTEM_GROWTH_NOTE
+		formatAttachedDiskQos
 	} from '#lib/webui/vm-disks.ts';
+	import VmDiskGuidance from './VmDiskGuidance.svelte';
 	import VmAddDiskDialog from './VmAddDiskDialog.svelte';
 	import VmAttachDiskDialog from './VmAttachDiskDialog.svelte';
 	import VmDetachDiskDialog from './VmDetachDiskDialog.svelte';
@@ -55,6 +55,7 @@
 		{ key: 'size', label: 'Size', align: 'right' as const },
 		{ key: 'device_name', label: 'Device' },
 		{ key: 'serial', label: 'Serial' },
+		{ key: 'qos', label: 'QoS' },
 		{ key: 'health', label: 'Health', align: 'center' as const },
 		{ key: 'actions', label: 'Actions', align: 'right' as const }
 	];
@@ -73,6 +74,7 @@
 				size: volume.size || 'Not available',
 				device_name: volume.device_name || 'Not observed',
 				serial: diskSerialPresentation(volume.serial),
+				qos: formatAttachedDiskQos(volume.qos),
 				health: { label: health.value, tone: health.tone },
 				resize
 			};
@@ -138,6 +140,8 @@
 					{#if row.serial}
 						<span class="cell-text" data-testid={`disk-serial-${row.volume_id}`}><code>{row.serial.serial}</code><br />{row.serial.byIdPath}</span>
 					{/if}
+				{:else if column.key === 'qos'}
+					<span class="cell-text" data-testid={`disk-qos-${row.volume_id}`}>{row.qos}</span>
 				{:else if column.key === 'health'}
 					<StatusBadge label={row.health.label} tone={row.health.tone} />
 				{:else if column.key === 'actions'}
@@ -174,17 +178,7 @@
 				{/if}
 			{/snippet}
 		</InventoryTable>
-		{#if disabledResizeReasons.length > 0}
-			<div id={resizeReasonId} class="resize-note" data-testid="disk-resize-reason">
-				{#each disabledResizeReasons as item (item.id)}
-					<p>{item.reason}</p>
-				{/each}
-			</div>
-		{/if}
-		<p class="resize-note" data-testid="disk-resize-guest-note">
-			{GUEST_FILESYSTEM_GROWTH_NOTE}
-		</p>
-		<p class="resize-note" data-testid="disk-serial-guest-note">{DISK_SERIAL_GUEST_NOTE}</p>
+		<VmDiskGuidance {resizeReasonId} {disabledResizeReasons} />
 	{/if}
 </SectionCard>
 
@@ -274,12 +268,6 @@
 	.inline-action[aria-disabled='true']:hover {
 		background: var(--content-disabled-bg);
 		border-color: var(--content-border);
-	}
-
-	.resize-note {
-		margin: 0.75rem 0 0;
-		font-size: var(--chv-text-xs);
-		color: var(--shell-text-muted);
 	}
 
 	@media (pointer: coarse) {

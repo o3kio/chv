@@ -521,6 +521,12 @@ pub fn validate_migration_definition(
                 reason: "unsafe storage id".to_string(),
             });
         }
+        if let Some(qos) = storage.qos {
+            qos.validate().map_err(|reason| ChvError::InvalidArgument {
+                field: "storage.qos".to_string(),
+                reason: format!("volume {}: {reason}", storage.storage_ref),
+            })?;
+        }
         let backend_class = storage
             .backend_class
             .as_deref()
@@ -1198,6 +1204,11 @@ pub struct StorageAttachmentRef {
     /// historical class/VM-dir locator derivation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locator: Option<String>,
+    /// #1258: validated per-disk I/O QoS (Cloud Hypervisor token buckets).
+    /// Absent keeps historical carrier bytes identical; an all-absent object
+    /// normalizes to `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qos: Option<chv_common::disk_qos::DiskQos>,
 }
 
 impl StorageAttachmentRef {
@@ -1251,6 +1262,12 @@ impl StorageAttachmentRef {
         if let Some(locator) = &self.locator {
             require_non_empty("storage.locator", locator)?;
         }
+        if let Some(qos) = &self.qos {
+            qos.validate().map_err(|reason| ChvError::InvalidArgument {
+                field: "storage.qos".to_string(),
+                reason,
+            })?;
+        }
         Ok(())
     }
 }
@@ -1286,6 +1303,8 @@ struct RawStorageAttachmentRef {
     direct: Option<bool>,
     #[serde(default)]
     locator: Option<String>,
+    #[serde(default)]
+    qos: Option<chv_common::disk_qos::DiskQos>,
 }
 
 impl TryFrom<RawStorageAttachmentRef> for StorageAttachmentRef {
@@ -1305,6 +1324,7 @@ impl TryFrom<RawStorageAttachmentRef> for StorageAttachmentRef {
             migratable: raw.migratable,
             direct: raw.direct,
             locator: raw.locator,
+            qos: chv_common::disk_qos::DiskQos::normalize_option(raw.qos),
         };
         value.validate()?;
         Ok(value)
@@ -2493,6 +2513,7 @@ mod tests {
                 migratable: None,
                 direct: None,
                 locator: None,
+                qos: None,
             }],
             networks: vec![],
             requested_power_state: RequestedPowerState::Stopped,
@@ -2558,6 +2579,7 @@ mod tests {
             migratable: None,
             direct: None,
             locator: None,
+            qos: None,
         };
         let encoded = serde_json::to_string(&none_class).unwrap();
         assert!(
@@ -2576,6 +2598,119 @@ mod tests {
             "backend_class": ""
         }"#;
         assert!(serde_json::from_str::<StorageAttachmentRef>(empty_class).is_err());
+    }
+
+    #[test]
+    fn migration_definition_validation_refuses_invalid_disk_qos() {
+        let definition = VmDefinition {
+            id: VmId::new("vm-qos-invalid").unwrap(),
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
+            name: "qos-invalid".to_string(),
+            boot: BootSpec::new("kernel-ref").unwrap(),
+            compute: ComputeSpec::new(1, 512 * 1024 * 1024).unwrap(),
+            storage: vec![StorageAttachmentRef {
+                attachment_id: "disk-0".to_string(),
+                storage_ref: "volume-1".to_string(),
+                read_only: false,
+                size_bytes: Some(1024),
+                seed_from: None,
+                backend_class: Some("nfs".to_string()),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                image_type: None,
+                migratable: None,
+                direct: None,
+                locator: None,
+                qos: Some(chv_common::disk_qos::DiskQos {
+                    max_bytes_burst: Some(1024),
+                    ..Default::default()
+                }),
+            }],
+            networks: vec![],
+            requested_power_state: RequestedPowerState::Stopped,
+            observed_power_state: ObservedPowerState::Unknown,
+            resource_version: ResourceVersion::ONE,
+            cloud_init_userdata: None,
+            hypervisor_tuning: None,
+            vsock: None,
+            platform: None,
+        };
+        let error = validate_migration_definition(&definition, "local").unwrap_err();
+        assert!(
+            matches!(&error, ChvError::InvalidArgument { field, reason }
+                if field == "storage.qos" && reason.contains("max_bytes_burst requires max_bytes_per_sec")),
+            "invalid QoS must fail migration validation closed: {error:?}"
+        );
+    }
+
+    #[test]
+    fn storage_attachment_disk_qos_is_serde_additive_and_validated() {
+        let pre = r#"{
+            "attachment_id": "disk-0",
+            "storage_ref": "volume-1",
+            "read_only": false
+        }"#;
+        let decoded: StorageAttachmentRef = serde_json::from_str(pre).unwrap();
+        assert_eq!(decoded.qos, None);
+        let encoded = serde_json::to_string(&decoded).unwrap();
+        assert!(!encoded.contains("qos"), "{encoded}");
+
+        let with_qos: StorageAttachmentRef = serde_json::from_str(
+            r#"{
+                "attachment_id": "disk-0",
+                "storage_ref": "volume-1",
+                "read_only": false,
+                "qos": {
+                    "max_bytes_per_sec": 1048576,
+                    "max_iops": 500,
+                    "max_bytes_burst": 2097152,
+                    "max_iops_burst": 100
+                }
+            }"#,
+        )
+        .unwrap();
+        let qos = with_qos.qos.expect("qos parsed");
+        assert_eq!(qos.max_bytes_per_sec, Some(1_048_576));
+        assert_eq!(qos.max_iops, Some(500));
+        assert_eq!(qos.max_bytes_burst, Some(2_097_152));
+        assert_eq!(qos.max_iops_burst, Some(100));
+        let encoded = serde_json::to_string(&with_qos).unwrap();
+        assert_eq!(
+            serde_json::from_str::<StorageAttachmentRef>(&encoded).unwrap(),
+            with_qos
+        );
+
+        // An all-absent object normalizes to None and serializes without the key.
+        let empty: StorageAttachmentRef = serde_json::from_str(
+            r#"{
+                "attachment_id": "disk-0",
+                "storage_ref": "volume-1",
+                "read_only": false,
+                "qos": {}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(empty.qos, None);
+        assert!(!serde_json::to_string(&empty).unwrap().contains("qos"));
+
+        // Unknown keys, non-positive values, and orphan bursts are refused.
+        for bad in [
+            r#"{"max_iops": 1, "bogus": true}"#,
+            r#"{"max_bytes_per_sec": 0}"#,
+            r#"{"max_iops": -1}"#,
+            r#"{"max_bytes_burst": 1024}"#,
+            r#"{"max_iops_burst": 10}"#,
+        ] {
+            let json = format!(
+                r#"{{"attachment_id":"disk-0","storage_ref":"volume-1","read_only":false,"qos":{bad}}}"#
+            );
+            assert!(
+                serde_json::from_str::<StorageAttachmentRef>(&json).is_err(),
+                "invalid qos must be refused: {bad}"
+            );
+        }
     }
 
     #[test]
@@ -2637,6 +2772,7 @@ mod tests {
             migratable: None,
             direct: None,
             locator: None,
+            qos: None,
         };
         let encoded = serde_json::to_string(&none).unwrap();
         for key in [
@@ -2737,6 +2873,7 @@ mod tests {
                 migratable: None,
                 direct: None,
                 locator: None,
+                qos: None,
             }],
             networks: vec![NetworkAttachmentRef {
                 attachment_id: "nic-0".to_string(),

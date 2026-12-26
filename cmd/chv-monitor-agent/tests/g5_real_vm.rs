@@ -844,6 +844,7 @@ async fn g5_real_vm_vsock_transport_and_lifecycle_matrix() {
             serial: None,
             image_type: None,
             direct: false,
+            qos: None,
         }],
         nics: vec![chv_hypervisor_api::VmNicConfig {
             id: Some(format!("{VM_ID}-nic0::g5-evidence")),
@@ -1316,6 +1317,7 @@ async fn g5_real_vm_vsock_transport_and_lifecycle_matrix() {
             serial: None,
             image_type: None,
             direct: false,
+            qos: None,
         }],
         nics: vec![],
         api_socket_path: vm_dir_2.join("vm.sock"),

@@ -1602,6 +1602,7 @@ impl CloudHypervisorCoreRuntime {
             // Absent stays absent on the wire and is false here, exactly
             // like the legacy `DiskSpec::direct_io()` accessor.
             direct: storage.direct.unwrap_or(false),
+            qos: storage.qos,
         });
         Ok(())
     }
@@ -1955,6 +1956,7 @@ impl CloudHypervisorCoreRuntime {
                 serial: Some(serial.clone()),
                 image_type: Some("raw".to_string()),
                 direct: false,
+                qos: attachment.qos,
             };
             let parsed_op = cellhv_core_types::OperationId::new(op_id.to_string())
                 .map_err(|_| RuntimeFailure::InvalidRequest)?;
@@ -2070,6 +2072,7 @@ impl CloudHypervisorCoreRuntime {
             serial: Some(serial.clone()),
             image_type: image_type.map(str::to_string),
             direct: attachment.direct.unwrap_or(false),
+            qos: attachment.qos,
         };
         // M1: a stopped VM must still end up with the disk, either attached to
         // a live-but-powered-off VMM (a guest-initiated shutdown keeps the
@@ -7535,6 +7538,7 @@ impl CloudHypervisorCoreRuntime {
             read_only: bool,
             image_type: Option<&'a str>,
             direct: bool,
+            rate_limiter_config: Option<serde_json::Value>,
         }
 
         // Parse the complete disk projection strictly before matching:
@@ -7566,6 +7570,27 @@ impl CloudHypervisorCoreRuntime {
                     }
                 }
             }
+            if object.get("vhost_user").and_then(|value| value.as_bool()) == Some(true)
+                && object
+                    .get("rate_limiter_config")
+                    .is_some_and(|value| !value.is_null())
+            {
+                return Err(unresolved_spec(format!(
+                    "disks[{index}].rate_limiter_config is not supported with vhost_user disks"
+                )));
+            }
+            let rate_limiter_config = match object.get("rate_limiter_config") {
+                None => None,
+                Some(value) => restore_marker::normalize_rate_limiter_config(
+                    value,
+                    &format!("disks[{index}].rate_limiter_config"),
+                )
+                .map_err(|reason| {
+                    unresolved_spec(format!(
+                        "disks[{index}].rate_limiter_config is malformed: {reason}"
+                    ))
+                })?,
+            };
             parsed.push(PersistedDisk {
                 id: object.get("id").and_then(|value| value.as_str()),
                 path: object.get("path").and_then(|value| value.as_str()),
@@ -7579,6 +7604,7 @@ impl CloudHypervisorCoreRuntime {
                     .get("direct")
                     .and_then(|value| value.as_bool())
                     .unwrap_or(false),
+                rate_limiter_config,
             });
         }
 
@@ -7695,6 +7721,19 @@ impl CloudHypervisorCoreRuntime {
                     "vm-config.json entry image_type {persisted_image_type:?} does not match definition {expected_image_type:?}"
                 )));
             }
+            let expected_rate_limiter =
+                match chv_hypervisor_api::DiskQos::normalize_option(storage.qos) {
+                    Some(qos) => qos.to_rate_limiter_config().map_err(|reason| {
+                        unresolved(format!("definition qos is invalid: {reason}"))
+                    })?,
+                    None => None,
+                };
+            if disk.rate_limiter_config != expected_rate_limiter {
+                return Err(unresolved(format!(
+                    "vm-config.json entry rate_limiter_config {:?} does not match definition {:?}",
+                    disk.rate_limiter_config, expected_rate_limiter
+                )));
+            }
             if !disk.direct {
                 return Err(Self::migration_precondition(
                     "MIGRATION_DISK_BUFFERED_IO",
@@ -7733,7 +7772,8 @@ impl CloudHypervisorCoreRuntime {
                 && disk.serial.is_none()
                 && disk.read_only
                 && canonical_persisted_migration_image_type(disk.image_type) == Some("raw")
-                && !disk.direct;
+                && !disk.direct
+                && disk.rate_limiter_config.is_none();
             if !is_recognized_seed_iso {
                 return Err(unaccounted(format!(
                     "id {:?} path {:?} serial {:?} readonly={} image_type={:?} direct={}",
@@ -10788,6 +10828,7 @@ impl CloudHypervisorCoreRuntime {
                 serial: Some(serial),
                 image_type: image_type.or_else(|| normalized.ok().flatten().map(str::to_string)),
                 direct: storage.direct.unwrap_or(false),
+                qos: storage.qos,
             });
         }
 
@@ -11863,6 +11904,7 @@ mod tests {
                 migratable: Some(true),
                 direct: Some(true),
                 locator: None,
+                qos: None,
             }],
             networks: vec![],
             requested_power_state: RequestedPowerState::Stopped,

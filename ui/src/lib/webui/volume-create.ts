@@ -5,6 +5,13 @@
 // instead of a server round-trip (the chvctl `--storage-class`
 // discipline).
 import type { CreateVolumeRequest } from '#lib/bff/types.ts';
+import {
+	buildDiskQosPayload,
+	emptyDiskQosForm,
+	validateDiskQosForm,
+	type DiskQosFormErrors,
+	type DiskQosFormValues
+} from './disk-qos.ts';
 
 // Mirror of chv_hypervisor_api::resources::MAX_VOLUME_BYTES (64 TiB) —
 // the single Rust-side constant of record (consolidated in #513 PR 3).
@@ -68,6 +75,7 @@ export interface VolumeCreateInput {
 	nodeId: string;
 	sizeGib: number;
 	storageClass?: string;
+	qos?: DiskQosFormValues;
 }
 
 export type VolumeCreateFieldErrors = {
@@ -75,7 +83,7 @@ export type VolumeCreateFieldErrors = {
 	nodeId?: string;
 	size?: string;
 	storageClass?: string;
-};
+} & DiskQosFormErrors;
 
 export function validateVolumeCreateInput(input: VolumeCreateInput): VolumeCreateFieldErrors {
 	const errors: VolumeCreateFieldErrors = {};
@@ -93,13 +101,15 @@ export function validateVolumeCreateInput(input: VolumeCreateInput): VolumeCreat
 	if (capacityError) errors.size = capacityError;
 	const classError = validateStorageClass(input.storageClass ?? '');
 	if (classError) errors.storageClass = classError;
-	return errors;
+	const qosErrors = validateDiskQosForm(input.qos ?? emptyDiskQosForm());
+	return { ...errors, ...qosErrors };
 }
 
-// Builds the wire payload: exactly the DP3 contract keys. The reserved
-// keys (`attached_vm_id`, `seed_image_ref`) are never expressible —
-// they exist nowhere in this module or the form, so the payload cannot
-// carry them (the BFF's loud 400s are the API-user story, not ours).
+// Builds the wire payload: exactly the DP3 contract keys plus optional #1258
+// disk QoS (omitted entirely when unconfigured). The reserved keys
+// (`attached_vm_id`, `seed_image_ref`) are never expressible — they exist
+// nowhere in this module or the form, so the payload cannot carry them (the
+// BFF's loud 400s are the API-user story, not ours).
 export function buildCreateVolumePayload(input: VolumeCreateInput): CreateVolumeRequest {
 	const payload: CreateVolumeRequest = {
 		name: input.name.trim(),
@@ -109,6 +119,10 @@ export function buildCreateVolumePayload(input: VolumeCreateInput): CreateVolume
 	const storageClass = (input.storageClass ?? '').trim();
 	if (storageClass !== '') {
 		payload.storage_class = storageClass;
+	}
+	const qos = buildDiskQosPayload(input.qos ?? emptyDiskQosForm());
+	if (qos) {
+		payload.qos = qos;
 	}
 	return payload;
 }

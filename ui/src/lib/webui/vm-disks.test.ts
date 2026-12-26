@@ -3,6 +3,8 @@ import type { ListVolumesResponse, VolumeListItem } from '#lib/bff/types.ts';
 import {
 	buildResizeVolumePayload,
 	collectAllVolumePages,
+	formatAttachedDiskQos,
+	validateAddDiskInput,
 	DISK_SERIAL_BY_ID_PREFIX,
 	DISK_SERIAL_GUEST_NOTE,
 	diskSerialPresentation,
@@ -156,5 +158,56 @@ describe('diskSerialPresentation', () => {
 		expect(diskSerialPresentation()).toBeNull();
 		expect(diskSerialPresentation(null)).toBeNull();
 		expect(diskSerialPresentation('   ')).toBeNull();
+	});
+});
+
+
+describe('add-disk QoS (#1258)', () => {
+	it('forwards configured QoS into the create-volume payload', () => {
+		const result = validateAddDiskInput({
+			name: 'data-disk',
+			nodeId: 'node-1',
+			sizeGib: 2,
+			storageClass: 'local',
+			qos: {
+				maxBytesPerSec: '2097152',
+				maxIops: '250',
+				maxBytesBurst: '',
+				maxIopsBurst: ''
+			}
+		});
+		expect(result.ok).toBe(true);
+		if (result.ok) {
+			expect(result.payload.qos).toEqual({
+				max_bytes_per_sec: 2_097_152,
+				max_iops: 250
+			});
+		}
+	});
+
+	it('refuses an orphan burst before any create request', () => {
+		const result = validateAddDiskInput({
+			name: 'data-disk',
+			nodeId: 'node-1',
+			sizeGib: 2,
+			storageClass: 'local',
+			qos: {
+				maxBytesPerSec: '',
+				maxIops: '',
+				maxBytesBurst: '1024',
+				maxIopsBurst: ''
+			}
+		});
+		expect(result.ok).toBe(false);
+		if (!result.ok) {
+			expect(result.errors.maxBytesBurst).toMatch(/requires max bandwidth/);
+		}
+	});
+
+	it('shows configured QoS read-only for attached disk rows', () => {
+		expect(formatAttachedDiskQos({ max_iops: 500, max_iops_burst: 100 })).toBe(
+			'500 IOPS (burst 100 IOPS)'
+		);
+		expect(formatAttachedDiskQos(null)).toBe('Not configured');
 	});
 });

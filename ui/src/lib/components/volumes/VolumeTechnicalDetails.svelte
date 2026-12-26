@@ -5,6 +5,7 @@
 	import type { VolumeDetailModel } from '#lib/webui/volume-detail-model.ts';
 	import type { RelatedTask } from '#lib/bff/types.ts';
 	import { sanitizeDiagnosticText } from '#lib/webui/task-detail.ts';
+	import { formatDiskQos } from '#lib/webui/disk-qos.ts';
 	import {
 		notAvailable,
 		notObserved,
@@ -59,6 +60,12 @@
 					})
 		},
 		{ label: 'Read only', ...readOnly },
+		{
+			label: 'Disk QoS',
+			value: formatDiskQos(summary.qos),
+			subtext:
+				'Cloud Hypervisor per-disk token buckets; applied at disk create or re-add (not live).'
+		},
 		{
 			label: 'Desired generation',
 			value: Number.isFinite(summary.desired_generation)

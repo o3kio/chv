@@ -3,6 +3,8 @@
 	import { getStoredToken } from '#lib/api/client.ts';
 	import { deleteVolume, mutateVolume } from '#lib/bff/volumes.ts';
 	import { buildDeleteVolumePayload } from '#lib/webui/volume-delete.ts';
+	import { buildUpdateVolumeQosPayload } from '#lib/webui/disk-qos.ts';
+	import type { DiskQos } from '#lib/bff/types.ts';
 	import { normalizeTone } from '#lib/webui/volume-detail-view.ts';
 	import { mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
 	import ResourceDetailHeader from '#lib/components/shell/ResourceDetailHeader.svelte';
@@ -12,6 +14,7 @@
 	import VolumeActions from '#lib/components/volumes/VolumeActions.svelte';
 	import VolumeAttachModal from '#lib/components/volumes/VolumeAttachModal.svelte';
 	import VolumeResizeModal from '#lib/components/volumes/VolumeResizeModal.svelte';
+	import VolumeQosModal from '#lib/components/volumes/VolumeQosModal.svelte';
 	import VolumeDetailContent from '#lib/components/volumes/VolumeDetailContent.svelte';
 	import VolumeDetailAside from '#lib/components/volumes/VolumeDetailAside.svelte';
 	import { goto } from '$app/navigation';
@@ -25,6 +28,7 @@
 	// load their own VM options; the page keeps only the open flag.
 	let attachModalOpen = $state(false);
 	let resizeModalOpen = $state(false);
+	let qosModalOpen = $state(false);
 
 	async function executeAttach(selectedVmId: string) {
 		attachModalOpen = false;
@@ -59,6 +63,36 @@
 					patterns: ['volumes:'],
 					successMessage: 'Volume resize accepted',
 					errorMessage: 'Resize failed'
+				}
+			);
+		} catch {
+			// Error already toasted by mutateWithRefresh
+		} finally {
+			pendingAction = null;
+		}
+	}
+
+	async function executeQos(qos: DiskQos | null) {
+		pendingAction = 'update_qos';
+		const token = getStoredToken() ?? undefined;
+		const volume_id = detail.summary.volume_id;
+		try {
+			await mutateWithRefresh(
+				() =>
+					mutateVolume(
+						buildUpdateVolumeQosPayload(
+							volume_id,
+							qos,
+							detail.summary.desired_generation
+						),
+						token
+					),
+				{
+					patterns: ['volumes:'],
+					detailId: volume_id,
+					successMessage:
+						'Volume QoS updated; applies on next boot or after remove/re-add',
+					errorMessage: 'Failed to update volume QoS'
 				}
 			);
 		} catch {
@@ -156,6 +190,7 @@
 					onAttach={() => (attachModalOpen = true)}
 					onDetach={() => executeAction('detach')}
 					onResize={() => (resizeModalOpen = true)}
+					onEditQos={() => (qosModalOpen = true)}
 					onDelete={executeDelete}
 				/>
 			{/snippet}
@@ -187,6 +222,13 @@
 	currentBytes={detail.summary.capacity_bytes ?? 0}
 	currentSizeLabel={detail.summary.size}
 	onResize={executeResize}
+/>
+
+<VolumeQosModal
+	bind:open={qosModalOpen}
+	volumeId={detail.summary.volume_id}
+	currentQos={detail.summary.qos ?? null}
+	onSave={executeQos}
 />
 
 <style>

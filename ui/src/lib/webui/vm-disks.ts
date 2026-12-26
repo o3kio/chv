@@ -7,6 +7,7 @@
 import type {
 	AttachedVolume,
 	CreateVolumeRequest,
+	DiskQos,
 	ListVolumesResponse,
 	MutateVolumeRequest,
 	PageMeta,
@@ -17,6 +18,7 @@ import {
 	validateVolumeCreateInput,
 	type VolumeCreateFieldErrors
 } from './volume-create.ts';
+import { formatDiskQos as formatDiskQosValue, type DiskQosFormValues } from './disk-qos.ts';
 import type { OperationContext, OperationOutcomePhase } from './operation-outcome.ts';
 
 export const DISK_RESIZE_DISABLED_REASON =
@@ -299,6 +301,12 @@ export interface AddDiskInput {
 	nodeId: string;
 	sizeGib: number;
 	storageClass: string;
+	qos?: DiskQosFormValues;
+}
+
+/** Read-only QoS presentation for attached VM disk rows (#1258). */
+export function formatAttachedDiskQos(qos?: DiskQos | null): string {
+	return formatDiskQosValue(qos);
 }
 
 export type AddDiskValidation =
@@ -320,7 +328,8 @@ export function validateAddDiskInput(input: AddDiskInput): AddDiskValidation {
 		name: input.name,
 		nodeId: input.nodeId,
 		sizeGib: input.sizeGib,
-		storageClass: input.storageClass
+		storageClass: input.storageClass,
+		qos: input.qos
 	});
 	if (input.nodeId.trim() === '') {
 		errors.nodeId = MISSING_NODE_ERROR;
@@ -335,7 +344,8 @@ export function validateAddDiskInput(input: AddDiskInput): AddDiskValidation {
 			name: input.name,
 			nodeId: input.nodeId,
 			sizeGib: input.sizeGib,
-			storageClass: input.storageClass
+			storageClass: input.storageClass,
+			qos: input.qos
 		})
 	};
 }
@@ -411,6 +421,10 @@ export async function collectAllVolumePages(
 		page += 1;
 	}
 	return items;
+}
+
+export function diskMutationErrorText(err: unknown, fallback: string): string {
+	return err instanceof Error && err.message ? err.message : fallback;
 }
 
 export function formatAttachFailureMessage(

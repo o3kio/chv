@@ -717,6 +717,20 @@ impl ReconcileService for ReconcileServiceImplementation {
             ControlPlaneServiceError::InvalidArgument(format!("invalid spec_json: {}", e))
         })?;
 
+        let volume_qos =
+            chv_common::disk_qos::DiskQos::validated_option(Some(chv_common::disk_qos::DiskQos {
+                max_bytes_per_sec: spec.max_bytes_per_sec,
+                max_iops: spec.max_iops,
+                max_bytes_burst: spec.max_bytes_burst,
+                max_iops_burst: spec.max_iops_burst,
+            }))
+            .map_err(|reason| {
+                ControlPlaneServiceError::InvalidArgument(format!(
+                    "invalid volume disk QoS: {reason}"
+                ))
+            })?
+            .unwrap_or_default();
+
         let attached_vm_id = spec
             .attached_vm_id
             .as_ref()
@@ -744,6 +758,10 @@ impl ReconcileService for ReconcileServiceImplementation {
             .desired_state_repo
             .upsert_volume(
                 &VolumeDesiredStateInput {
+                    max_bytes_per_sec: volume_qos.max_bytes_per_sec,
+                    max_iops: volume_qos.max_iops,
+                    max_bytes_burst: volume_qos.max_bytes_burst,
+                    max_iops_burst: volume_qos.max_iops_burst,
                     volume_id: volume_id.clone(),
                     node_id: Some(node_id.clone()),
                     display_name: fragment.id.clone(),

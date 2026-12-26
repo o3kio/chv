@@ -53,6 +53,7 @@ fn definition(vm_id: &str) -> VmDefinition {
                 migratable: None,
                 direct: None,
                 locator: None,
+                qos: None,
             },
             StorageAttachmentRef {
                 attachment_id: format!("{vm_id}-vol-1"),
@@ -67,6 +68,7 @@ fn definition(vm_id: &str) -> VmDefinition {
                 migratable: None,
                 direct: None,
                 locator: None,
+                qos: None,
             },
         ],
         networks: vec![NetworkAttachmentRef {
