@@ -871,6 +871,8 @@ mod tests {
             vm_id: "vm-boot-preflight".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/tmp/kernel"),
             firmware_path,
             disks,

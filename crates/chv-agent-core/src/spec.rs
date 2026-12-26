@@ -21,6 +21,14 @@ where
     Option::<String>::deserialize(deserializer).map(Some)
 }
 
+fn deserialize_present_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct VmSpec {
     pub name: String,
@@ -41,6 +49,30 @@ pub struct VmSpec {
     pub labels: Option<BTreeMap<String, String>>,
     pub cpus: u32,
     pub memory_bytes: u64,
+    /// ADR-055 slice 1: optional explicit guest CPU topology. On create an
+    /// absent/null field leaves topology unconfigured; on update an omitted
+    /// field preserves the current Core definition while an explicit object or
+    /// `null` replaces/clears it. `None` (outer) distinguishes omitted from an
+    /// explicit value.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_nullable"
+    )]
+    pub topology: Option<Option<cellhv_core_types::CpuTopology>>,
+    /// ADR-055 slice 1: optional explicit `cpus.core_scheduling` policy,
+    /// tri-state on update like `topology`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_nullable"
+    )]
+    pub core_scheduling: Option<Option<cellhv_core_types::CoreScheduling>>,
+    /// Named performance profile input (ADR-055). Resolved at the boundary
+    /// into the explicit slice-1 knobs; explicitly cannot combine with
+    /// `topology`/`core_scheduling`. Not stored in the Core definition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<cellhv_core_types::PerformanceProfile>,
     pub kernel_path: String,
     #[serde(default)]
     pub firmware_path: Option<String>,
@@ -671,6 +703,28 @@ impl VmSpec {
                 reason: "cpus must be > 0".to_string(),
             });
         }
+        cellhv_core_types::validate_vcpu_count(self.cpus).map_err(|_| {
+            ChvError::InvalidArgument {
+                field: "cpus".to_string(),
+                reason: format!(
+                    "cpus must not exceed {} on this target",
+                    cellhv_core_types::MAX_SUPPORTED_VCPUS
+                ),
+            }
+        })?;
+        if self.profile.is_some() && (self.topology.is_some() || self.core_scheduling.is_some()) {
+            return Err(ChvError::InvalidArgument {
+                field: "profile".to_string(),
+                reason: "profile cannot be combined with explicit topology or core_scheduling"
+                    .to_string(),
+            });
+        }
+        cellhv_core_types::resolve_cpu_placement(
+            self.cpus,
+            self.profile,
+            self.topology.flatten(),
+            self.core_scheduling.flatten(),
+        )?;
         match self.boot_mode {
             Some(cellhv_core_types::BootMode::DirectKernel) => {
                 if self.firmware_path.is_some() {
@@ -1525,6 +1579,9 @@ mod tests {
             labels: None,
             cpus: 0,
             memory_bytes: 512,
+            topology: None,
+            core_scheduling: None,
+            profile: None,
             kernel_path: "/kernel".to_string(),
             firmware_path: None,
             boot_mode: None,
@@ -1556,6 +1613,9 @@ mod tests {
             labels: None,
             cpus: 1,
             memory_bytes: 512,
+            topology: None,
+            core_scheduling: None,
+            profile: None,
             kernel_path: "".to_string(),
             firmware_path: None,
             boot_mode: None,
@@ -1587,6 +1647,9 @@ mod tests {
             labels: None,
             cpus: 1,
             memory_bytes: 512,
+            topology: None,
+            core_scheduling: None,
+            profile: None,
             kernel_path: "/kernel".to_string(),
             firmware_path: None,
             boot_mode: None,

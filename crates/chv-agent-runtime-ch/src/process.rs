@@ -2221,6 +2221,7 @@ struct PersistedNetTapReconcileNic {
 struct ComputeUpdateTarget {
     cpus: u32,
     memory_bytes: u64,
+    placement: PersistedPlacementUpdate,
 }
 
 struct ComputeUpdateReconcile<'a> {
@@ -5028,6 +5029,7 @@ impl ProcessCloudHypervisorAdapter {
     }
 
     fn validate_vm_config(&self, config: &VmConfig) -> Result<(), ChvError> {
+        validate_cpu_placement_fields(config.cpus, config.topology.as_ref())?;
         if !self.chv_binary.exists() {
             return Err(ChvError::InvalidArgument {
                 field: "chv_binary_path".to_string(),
@@ -5212,6 +5214,27 @@ fn read_stderr_tail(path: &std::path::Path) -> String {
     lines.join(" | ")
 }
 
+fn validate_cpu_placement_fields(
+    cpus: u32,
+    topology: Option<&chv_common::hypervisor::CpuTopology>,
+) -> Result<(), ChvError> {
+    chv_common::hypervisor::validate_vcpu_count(cpus).map_err(|reason| {
+        ChvError::InvalidArgument {
+            field: "cpus".to_string(),
+            reason,
+        }
+    })?;
+    if let Some(topology) = topology {
+        chv_common::hypervisor::validate_cpu_topology(topology, cpus).map_err(|reason| {
+            ChvError::InvalidArgument {
+                field: "cpus.topology".to_string(),
+                reason,
+            }
+        })?;
+    }
+    Ok(())
+}
+
 fn build_cpus_config(config: &VmConfig) -> serde_json::Value {
     let hv = config.hypervisor_overrides.as_ref();
     let mut cpus = serde_json::json!({
@@ -5221,13 +5244,23 @@ fn build_cpus_config(config: &VmConfig) -> serde_json::Value {
     if let Some(true) = hv.and_then(|h| h.cpu_amx) {
         cpus["features"] = serde_json::json!({ "amx": true });
     }
-    if let Some(true) = hv.and_then(|h| h.cpu_nested) {
+    if let Some(topology) = config.topology {
+        cpus["topology"] = serde_json::json!({
+            "threads_per_core": topology.threads_per_core,
+            "cores_per_die": topology.cores_per_die,
+            "dies_per_package": topology.dies_per_package,
+            "packages": topology.packages,
+        });
+    } else if let Some(true) = hv.and_then(|h| h.cpu_nested) {
         cpus["topology"] = serde_json::json!({
             "threads_per_core": 1,
             "cores_per_die": config.cpus,
             "dies_per_package": 1,
             "packages": 1,
         });
+    }
+    if let Some(core_scheduling) = config.core_scheduling {
+        cpus["core_scheduling"] = serde_json::json!(core_scheduling.as_str());
     }
     cpus
 }
@@ -5634,6 +5667,7 @@ fn build_vm_create_payload(
     seed_iso_path: Option<&std::path::Path>,
     vm_runtime_dir: &std::path::Path,
 ) -> Result<serde_json::Value, ChvError> {
+    validate_cpu_placement_fields(config.cpus, config.topology.as_ref())?;
     // #1250: validate the identity and VM-id serial before mutating the
     // payload so an invalid identity can never reach a partial/config payload.
     if let Some(platform) = &config.platform_identity {
@@ -7224,16 +7258,219 @@ fn persisted_compute_from_payload(payload: &serde_json::Value) -> Option<(u32, u
 /// The cloud-init seed ISO is identified by exact path (`vm_dir/seed.iso`) and
 /// is never a multiqueue data disk. Any malformed device container/entry or
 /// queue field fails closed before the caller can replace the config.
+/// How an explicit compute update treats ADR-055 placement fields in the
+/// persisted `vm-config.json`. `Preserve` is the legacy compute-update
+/// behavior (keep existing `topology`/`core_scheduling`); `Replace` carries the
+/// resolved explicit fields of a Core `UpdateVm` definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PersistedPlacementUpdate {
+    Preserve,
+    Replace {
+        topology: Option<chv_common::hypervisor::CpuTopology>,
+        core_scheduling: Option<chv_common::hypervisor::CoreScheduling>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PersistedTopologyAction {
+    Leave,
+    UpdateDerived,
+    Set(chv_common::hypervisor::CpuTopology),
+    Remove,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PersistedCoreSchedulingAction {
+    Leave,
+    Set(chv_common::hypervisor::CoreScheduling),
+    Remove,
+}
+
+fn persisted_topology_parts(value: &serde_json::Value) -> Option<(u64, u64, u64, u64)> {
+    let object = value.as_object()?;
+    let threads = object.get("threads_per_core")?.as_u64()?;
+    let cores = object.get("cores_per_die")?.as_u64()?;
+    let dies = object
+        .get("dies_per_package")
+        .or_else(|| object.get("dies_per_socket"))?
+        .as_u64()?;
+    let packages = object
+        .get("packages")
+        .or_else(|| object.get("sockets"))?
+        .as_u64()?;
+    Some((threads, cores, dies, packages))
+}
+
+fn persisted_topology_is_derived_default(
+    value: &serde_json::Value,
+    boot_vcpus: u32,
+) -> Option<(bool, u64)> {
+    let (threads, cores, dies, packages) = persisted_topology_parts(value)?;
+    let old_vcpus = u64::from(boot_vcpus);
+    let derived = threads == 1 && dies == 1 && packages == 1 && cores == old_vcpus;
+    Some((derived, threads * cores * dies * packages))
+}
+
+fn persisted_placement_matches(
+    cpus_object: &serde_json::Map<String, serde_json::Value>,
+    existing_boot_vcpus: u32,
+    placement: PersistedPlacementUpdate,
+) -> Result<bool, ChvError> {
+    let PersistedPlacementUpdate::Replace {
+        topology,
+        core_scheduling,
+    } = placement
+    else {
+        return Ok(true);
+    };
+    let topology_matches = match topology {
+        Some(target) => cpus_object.get("topology").is_some_and(|value| {
+            persisted_topology_parts(value)
+                == Some((
+                    u64::from(target.threads_per_core),
+                    u64::from(target.cores_per_die),
+                    u64::from(target.dies_per_package),
+                    u64::from(target.packages),
+                ))
+        }),
+        None => match cpus_object.get("topology") {
+            None | Some(serde_json::Value::Null) => true,
+            Some(value) => persisted_topology_is_derived_default(value, existing_boot_vcpus)
+                .map(|(derived, _)| derived)
+                .ok_or_else(|| ChvError::Internal {
+                    reason: "persisted vm-config cpus.topology is not a complete topology"
+                        .to_string(),
+                })?,
+        },
+    };
+    let core_matches = match core_scheduling {
+        Some(target) => {
+            cpus_object
+                .get("core_scheduling")
+                .and_then(serde_json::Value::as_str)
+                == Some(target.as_str())
+        }
+        None => !cpus_object.contains_key("core_scheduling"),
+    };
+    Ok(topology_matches && core_matches)
+}
+
+fn persisted_placement_matches_config_file(
+    vm_dir: &Path,
+    existing_boot_vcpus: u32,
+    placement: PersistedPlacementUpdate,
+) -> Result<bool, ChvError> {
+    if matches!(placement, PersistedPlacementUpdate::Preserve) {
+        return Ok(true);
+    }
+    let path = vm_config_file(vm_dir);
+    let body = std::fs::read_to_string(&path).map_err(|error| ChvError::Internal {
+        reason: format!(
+            "cannot verify cpu placement: persisted config {} is unreadable: {error}",
+            path.display()
+        ),
+    })?;
+    let payload: serde_json::Value =
+        serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot verify cpu placement: persisted config {} is unparseable: {error}",
+                path.display()
+            ),
+        })?;
+    let cpus_object = payload
+        .get("cpus")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| ChvError::Internal {
+            reason: "persisted vm-config payload has no cpus object".to_string(),
+        })?;
+    persisted_placement_matches(cpus_object, existing_boot_vcpus, placement)
+}
+
 fn rewrite_persisted_compute_payload(
     payload: &mut serde_json::Value,
     vm_dir: &Path,
     existing_boot_vcpus: u32,
     cpus: u32,
     memory_bytes: u64,
+    placement: PersistedPlacementUpdate,
 ) -> Result<(), ChvError> {
     let object = payload.as_object_mut().ok_or_else(|| ChvError::Internal {
         reason: "persisted vm-config payload is not a JSON object".to_string(),
     })?;
+    let existing_cpus = object
+        .get("cpus")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| ChvError::Internal {
+            reason: "persisted vm-config payload has no cpus object".to_string(),
+        })?;
+    // Plan placement changes and validate before mutating any payload field.
+    let existing_topology = existing_cpus
+        .get("topology")
+        .filter(|value| !value.is_null());
+    let topology_action = match placement {
+        PersistedPlacementUpdate::Preserve => match existing_topology {
+            None => PersistedTopologyAction::Leave,
+            Some(value) => {
+                let (derived, product) =
+                    persisted_topology_is_derived_default(value, existing_boot_vcpus).ok_or_else(
+                        || ChvError::Internal {
+                            reason: "persisted vm-config cpus.topology is not a complete topology"
+                                .to_string(),
+                        },
+                    )?;
+                if derived {
+                    PersistedTopologyAction::UpdateDerived
+                } else {
+                    if product != u64::from(cpus) {
+                        return Err(ChvError::InvalidArgument {
+                            field: "cpus.topology".to_string(),
+                            reason: format!(
+                                "cannot change vcpus from {existing_boot_vcpus} to {cpus}: the explicit persisted topology product is {product}; update or clear cpus.topology first"
+                            ),
+                        });
+                    }
+                    PersistedTopologyAction::Leave
+                }
+            }
+        },
+        PersistedPlacementUpdate::Replace { topology, .. } => match topology {
+            Some(target) => {
+                chv_common::hypervisor::validate_cpu_topology(&target, cpus).map_err(|reason| {
+                    ChvError::InvalidArgument {
+                        field: "cpus.topology".to_string(),
+                        reason,
+                    }
+                })?;
+                PersistedTopologyAction::Set(target)
+            }
+            None => match existing_topology {
+                None => PersistedTopologyAction::Remove,
+                Some(value) => {
+                    let (derived, _) =
+                        persisted_topology_is_derived_default(value, existing_boot_vcpus)
+                            .ok_or_else(|| ChvError::Internal {
+                                reason:
+                                    "persisted vm-config cpus.topology is not a complete topology"
+                                        .to_string(),
+                            })?;
+                    if derived {
+                        PersistedTopologyAction::UpdateDerived
+                    } else {
+                        PersistedTopologyAction::Remove
+                    }
+                }
+            },
+        },
+    };
+    let core_scheduling_action = match placement {
+        PersistedPlacementUpdate::Preserve => PersistedCoreSchedulingAction::Leave,
+        PersistedPlacementUpdate::Replace {
+            core_scheduling, ..
+        } => match core_scheduling {
+            Some(target) => PersistedCoreSchedulingAction::Set(target),
+            None => PersistedCoreSchedulingAction::Remove,
+        },
+    };
     let cpus_object = object
         .get_mut("cpus")
         .and_then(serde_json::Value::as_object_mut)
@@ -7242,11 +7479,42 @@ fn rewrite_persisted_compute_payload(
         })?;
     cpus_object.insert("boot_vcpus".to_string(), serde_json::Value::from(cpus));
     cpus_object.insert("max_vcpus".to_string(), serde_json::Value::from(cpus));
-    if let Some(topology) = cpus_object
-        .get_mut("topology")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        topology.insert("cores_per_die".to_string(), serde_json::Value::from(cpus));
+    match topology_action {
+        PersistedTopologyAction::Leave => {}
+        PersistedTopologyAction::UpdateDerived => {
+            if let Some(topology) = cpus_object
+                .get_mut("topology")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                topology.insert("cores_per_die".to_string(), serde_json::Value::from(cpus));
+            }
+        }
+        PersistedTopologyAction::Set(target) => {
+            cpus_object.insert(
+                "topology".to_string(),
+                serde_json::json!({
+                    "threads_per_core": target.threads_per_core,
+                    "cores_per_die": target.cores_per_die,
+                    "dies_per_package": target.dies_per_package,
+                    "packages": target.packages,
+                }),
+            );
+        }
+        PersistedTopologyAction::Remove => {
+            cpus_object.remove("topology");
+        }
+    }
+    match core_scheduling_action {
+        PersistedCoreSchedulingAction::Leave => {}
+        PersistedCoreSchedulingAction::Set(target) => {
+            cpus_object.insert(
+                "core_scheduling".to_string(),
+                serde_json::Value::from(target.as_str()),
+            );
+        }
+        PersistedCoreSchedulingAction::Remove => {
+            cpus_object.remove("core_scheduling");
+        }
     }
     let memory_object = object
         .get_mut("memory")
@@ -7759,11 +8027,28 @@ fn update_persisted_compute_config(
     memory_bytes: u64,
     platform: Option<&chv_common::platform::PlatformIdentity>,
 ) -> Result<(), ChvError> {
-    update_persisted_compute_config_with_writers(
+    update_persisted_compute_config_with_placement(
         vm_dir,
         cpus,
         memory_bytes,
         platform,
+        PersistedPlacementUpdate::Preserve,
+    )
+}
+
+fn update_persisted_compute_config_with_placement(
+    vm_dir: &Path,
+    cpus: u32,
+    memory_bytes: u64,
+    platform: Option<&chv_common::platform::PlatformIdentity>,
+    placement: PersistedPlacementUpdate,
+) -> Result<(), ChvError> {
+    update_persisted_compute_config_with_writers_and_placement(
+        vm_dir,
+        cpus,
+        memory_bytes,
+        platform,
+        placement,
         write_vm_config_atomically,
         |vm_dir, document| {
             crate::vm_boot_identity::write_platform_identity_sidecar_sync(
@@ -7813,6 +8098,30 @@ fn update_persisted_compute_config_with_writers<W, S>(
     cpus: u32,
     memory_bytes: u64,
     platform: Option<&chv_common::platform::PlatformIdentity>,
+    write_config: W,
+    write_sidecar: S,
+) -> Result<(), ChvError>
+where
+    W: FnMut(&Path, &str) -> Result<(), AtomicWriteError>,
+    S: FnMut(&Path, &crate::vm_boot_identity::PersistedVmBootIdentity) -> Result<(), ChvError>,
+{
+    update_persisted_compute_config_with_writers_and_placement(
+        vm_dir,
+        cpus,
+        memory_bytes,
+        platform,
+        PersistedPlacementUpdate::Preserve,
+        write_config,
+        write_sidecar,
+    )
+}
+
+fn update_persisted_compute_config_with_writers_and_placement<W, S>(
+    vm_dir: &Path,
+    cpus: u32,
+    memory_bytes: u64,
+    platform: Option<&chv_common::platform::PlatformIdentity>,
+    placement: PersistedPlacementUpdate,
     mut write_config: W,
     mut write_sidecar: S,
 ) -> Result<(), ChvError>
@@ -7820,6 +8129,18 @@ where
     W: FnMut(&Path, &str) -> Result<(), AtomicWriteError>,
     S: FnMut(&Path, &crate::vm_boot_identity::PersistedVmBootIdentity) -> Result<(), ChvError>,
 {
+    if let PersistedPlacementUpdate::Replace {
+        topology: Some(topology),
+        ..
+    } = placement
+    {
+        chv_common::hypervisor::validate_cpu_topology(&topology, cpus).map_err(|reason| {
+            ChvError::InvalidArgument {
+                field: "cpus.topology".to_string(),
+                reason,
+            }
+        })?;
+    }
     let platform_vm_id = match platform {
         Some(identity) => {
             let vm_id = vm_dir
@@ -7868,6 +8189,15 @@ where
     persisted_vm_has_data_disk_or_nic(&payload, vm_dir)?;
     let compute_matches = existing == (cpus, memory_bytes);
     let reconcile_device_queues = existing_boot_vcpus != cpus;
+    let placement_matches = {
+        let cpus_map = payload
+            .get("cpus")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| ChvError::Internal {
+                reason: "persisted vm-config payload has no cpus object".to_string(),
+            })?;
+        persisted_placement_matches(cpus_map, existing_boot_vcpus, placement)?
+    };
     let platform_matches = match (platform, platform_vm_id) {
         (Some(identity), Some(vm_id)) => {
             persisted_platform_matches_identity(&payload, vm_id, identity)?
@@ -7882,19 +8212,20 @@ where
         }
         _ => None,
     };
-    if compute_matches && platform_matches {
+    if compute_matches && placement_matches && platform_matches {
         if let Some(sync) = &platform_sidecar_sync {
             write_sidecar(vm_dir, &sync.next)?;
         }
         return Ok(());
     }
-    if !compute_matches {
+    if !compute_matches || !placement_matches {
         rewrite_persisted_compute_payload(
             &mut payload,
             vm_dir,
             existing_boot_vcpus,
             cpus,
             memory_bytes,
+            placement,
         )?;
     }
     if let (Some(identity), Some(vm_id)) = (platform, platform_vm_id) {
@@ -7916,6 +8247,22 @@ where
                 path.display()
             ),
         });
+    }
+    {
+        let intended_cpus = intended
+            .get("cpus")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| ChvError::Internal {
+                reason: "updated vm-config payload has no cpus object".to_string(),
+            })?;
+        if !persisted_placement_matches(intended_cpus, cpus, placement)? {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "updated vm-config payload for {} does not carry the target cpu placement",
+                    path.display()
+                ),
+            });
+        }
     }
     if reconcile_device_queues {
         verify_persisted_device_queues(&intended, vm_dir, cpus)?;
@@ -7949,6 +8296,25 @@ where
                 "updated vm-config {} readback did not converge to the target compute",
                 readback_path.display()
             ));
+        }
+        {
+            let readback_cpus = readback_payload
+                .get("cpus")
+                .and_then(serde_json::Value::as_object)
+                .ok_or_else(|| {
+                    format!(
+                        "updated vm-config {} readback has no cpus object",
+                        readback_path.display()
+                    )
+                })?;
+            let matches = persisted_placement_matches(readback_cpus, cpus, placement)
+                .map_err(|error| error.to_string())?;
+            if !matches {
+                return Err(format!(
+                    "updated vm-config {} readback did not converge to the target cpu placement",
+                    readback_path.display()
+                ));
+            }
         }
         if reconcile_device_queues {
             verify_persisted_device_queues(&readback_payload, vm_dir, cpus).map_err(|error| {
@@ -15871,6 +16237,38 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         .await
     }
 
+    async fn update_vm_compute_spec(
+        &self,
+        vm_id: &str,
+        compute: &cellhv_core_types::ComputeSpec,
+        platform: Option<&chv_common::platform::PlatformIdentity>,
+        operation_id: Option<&str>,
+    ) -> Result<ComputeUpdateOutcome, ChvError> {
+        compute.validate()?;
+        let placement = PersistedPlacementUpdate::Replace {
+            topology: compute.topology,
+            core_scheduling: compute.core_scheduling,
+        };
+        self.update_vm_compute_with_persist_placement(
+            vm_id,
+            compute.vcpus,
+            compute.memory_bytes,
+            platform,
+            operation_id,
+            placement,
+            |vm_dir, cpus, memory_bytes, platform, placement| {
+                update_persisted_compute_config_with_placement(
+                    vm_dir,
+                    cpus,
+                    memory_bytes,
+                    platform,
+                    placement,
+                )
+            },
+        )
+        .await
+    }
+
     async fn update_vm_platform_identity(
         &self,
         vm_id: &str,
@@ -17769,6 +18167,8 @@ impl ProcessCloudHypervisorAdapter {
         vm_id: &str,
         vm_dir: &Path,
         cpus: u32,
+        memory_bytes: u64,
+        placement: PersistedPlacementUpdate,
     ) -> Result<Option<PreparedNetTapReconciliation>, ChvError> {
         let config_path = vm_config_file(vm_dir);
         let body = std::fs::read_to_string(&config_path).map_err(|error| ChvError::Internal {
@@ -17796,18 +18196,38 @@ impl ProcessCloudHypervisorAdapter {
         // still fail closed before persistence or any no-op success.
         persisted_vm_has_data_disk_or_nic(&payload, vm_dir)?;
         if existing_boot_vcpus == cpus {
+            // Even without a vCPU change, a placement-only update must fail
+            // closed before persist if the persisted topology is malformed or
+            // the requested placement is invalid.
+            if matches!(placement, PersistedPlacementUpdate::Replace { .. }) {
+                let cpus_map = payload
+                    .get("cpus")
+                    .and_then(serde_json::Value::as_object)
+                    .ok_or_else(|| ChvError::Internal {
+                        reason: "persisted vm-config payload has no cpus object".to_string(),
+                    })?;
+                let _ = persisted_placement_matches(cpus_map, existing_boot_vcpus, placement)?;
+            }
             return Ok(None);
         }
         let new_queues = derive_boot_vcpu_queues(cpus)
             .map_err(|reason| persisted_device_queue_error(&config_path, reason))?;
         let target_multi_queue = net_queues_require_multi_queue(new_queues.net);
 
-        // Preflight the full persisted payload device rewrite on a clone so
-        // malformed queues/disks/net/seed fail closed before any nwd side
-        // effect or config replacement. The clone is discarded; persist
-        // performs the authoritative rewrite under its own validation.
+        // Preflight the full persisted payload compute+placement rewrite on a
+        // clone so malformed queues/disks/net/seed or an incompatible explicit
+        // topology product fails closed before any nwd side effect or config
+        // replacement. The clone is discarded; persist performs the
+        // authoritative rewrite under its own validation.
         let mut validated_payload = payload.clone();
-        rewrite_persisted_device_queues(&mut validated_payload, vm_dir, existing_boot_vcpus, cpus)?;
+        rewrite_persisted_compute_payload(
+            &mut validated_payload,
+            vm_dir,
+            existing_boot_vcpus,
+            cpus,
+            memory_bytes,
+            placement,
+        )?;
 
         let Some(net_value) = payload.get("net") else {
             return Ok(None);
@@ -18037,6 +18457,7 @@ impl ProcessCloudHypervisorAdapter {
                 u32,
                 u64,
                 Option<&chv_common::platform::PlatformIdentity>,
+                PersistedPlacementUpdate,
             ) -> Result<(), ChvError>
             + Send
             + Sync,
@@ -18052,9 +18473,17 @@ impl ProcessCloudHypervisorAdapter {
             vm_id,
             vm_dir,
             target.cpus,
+            target.memory_bytes,
+            target.placement,
         )?
         else {
-            return persist(vm_dir, target.cpus, target.memory_bytes, platform);
+            return persist(
+                vm_dir,
+                target.cpus,
+                target.memory_bytes,
+                platform,
+                target.placement,
+            );
         };
         let PreparedNetTapReconciliation {
             resources,
@@ -18109,7 +18538,13 @@ impl ProcessCloudHypervisorAdapter {
                 }
             }
         }
-        match persist(vm_dir, target.cpus, target.memory_bytes, platform) {
+        match persist(
+            vm_dir,
+            target.cpus,
+            target.memory_bytes,
+            platform,
+            target.placement,
+        ) {
             Ok(()) => {
                 guard.disarm();
                 Ok(())
@@ -18155,6 +18590,42 @@ impl ProcessCloudHypervisorAdapter {
                 u32,
                 u64,
                 Option<&chv_common::platform::PlatformIdentity>,
+            ) -> Result<(), ChvError>
+            + Send
+            + Sync,
+    {
+        self.update_vm_compute_with_persist_placement(
+            vm_id,
+            cpus,
+            memory_bytes,
+            platform,
+            operation_id,
+            PersistedPlacementUpdate::Preserve,
+            move |vm_dir, cpus, memory_bytes, platform, _placement| {
+                persist(vm_dir, cpus, memory_bytes, platform)
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn update_vm_compute_with_persist_placement<F>(
+        &self,
+        vm_id: &str,
+        cpus: u32,
+        memory_bytes: u64,
+        platform: Option<&chv_common::platform::PlatformIdentity>,
+        operation_id: Option<&str>,
+        placement: PersistedPlacementUpdate,
+        persist: F,
+    ) -> Result<ComputeUpdateOutcome, ChvError>
+    where
+        F: Fn(
+                &Path,
+                u32,
+                u64,
+                Option<&chv_common::platform::PlatformIdentity>,
+                PersistedPlacementUpdate,
             ) -> Result<(), ChvError>
             + Send
             + Sync,
@@ -18236,7 +18707,18 @@ impl ProcessCloudHypervisorAdapter {
                         matches!(state_key.as_str(), "running" | "paused" | "breakpoint");
                     if running_like {
                         if observed_cpus == cpus && observed_memory == memory_bytes {
-                            persist(&vm_dir, cpus, memory_bytes, platform)?;
+                            if !persisted_placement_matches_config_file(
+                                &vm_dir,
+                                observed_cpus,
+                                placement,
+                            )? {
+                                return Err(ChvError::Unimplemented {
+                                    reason: format!(
+                                        "live cpu topology/core_scheduling update for running vm {vm_id} is unsupported; stop the VM and retry for next-boot application"
+                                    ),
+                                });
+                            }
+                            persist(&vm_dir, cpus, memory_bytes, platform, placement)?;
                             __guard.succeeded = true;
                             return Ok(ComputeUpdateOutcome::AlreadyConverged);
                         }
@@ -18267,7 +18749,11 @@ impl ProcessCloudHypervisorAdapter {
                         let request = ComputeUpdateReconcile {
                             vm_id,
                             vm_dir: &vm_dir,
-                            target: ComputeUpdateTarget { cpus, memory_bytes },
+                            target: ComputeUpdateTarget {
+                                cpus,
+                                memory_bytes,
+                                placement,
+                            },
                             platform,
                             operation_id,
                         };
@@ -18380,7 +18866,11 @@ impl ProcessCloudHypervisorAdapter {
                             let request = ComputeUpdateReconcile {
                                 vm_id,
                                 vm_dir: &vm_dir,
-                                target: ComputeUpdateTarget { cpus, memory_bytes },
+                                target: ComputeUpdateTarget {
+                                    cpus,
+                                    memory_bytes,
+                                    placement,
+                                },
                                 platform,
                                 operation_id,
                             };
@@ -18500,7 +18990,11 @@ impl ProcessCloudHypervisorAdapter {
         let request = ComputeUpdateReconcile {
             vm_id,
             vm_dir: &vm_dir,
-            target: ComputeUpdateTarget { cpus, memory_bytes },
+            target: ComputeUpdateTarget {
+                cpus,
+                memory_bytes,
+                placement,
+            },
             platform,
             operation_id,
         };
@@ -19796,6 +20290,8 @@ done
             vm_id: "vm-image-type".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/tmp/kernel"),
             firmware_path: None,
             disks: vec![VmDiskConfig {
@@ -19929,6 +20425,8 @@ done
                 vm_id: "vm-serial-hot".to_string(),
                 cpus: 1,
                 memory_bytes: 512 * 1024 * 1024,
+                topology: None,
+                core_scheduling: None,
                 kernel_path: PathBuf::from("/tmp/kernel"),
                 firmware_path: None,
                 disks: vec![VmDiskConfig {
@@ -20073,6 +20571,8 @@ done
                 vm_id: "vm-qos".to_string(),
                 cpus: 1,
                 memory_bytes: 512 * 1024 * 1024,
+                topology: None,
+                core_scheduling: None,
                 kernel_path: PathBuf::from("/tmp/kernel"),
                 firmware_path: None,
                 disks: vec![VmDiskConfig {
@@ -32091,6 +32591,8 @@ done
             vm_id: "vm-live".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: dir.path().join("kernel"), // unused by the guard
             firmware_path: None,
             disks: vec![],
@@ -32139,6 +32641,8 @@ done
             vm_id: "vm-anon".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: dir.path().join("kernel"),
             firmware_path: None,
             disks: vec![],
@@ -32177,6 +32681,8 @@ done
             vm_id: "vm-1".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: dir.path().join("missing-kernel"),
             firmware_path: None,
             disks: vec![],
@@ -32210,6 +32716,8 @@ done
             vm_id: "vm-1".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: kernel,
             firmware_path: None,
             disks: vec![VmDiskConfig {
@@ -32262,6 +32770,8 @@ done
             vm_id: "vm-no-esp".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: dir.path().join("kernel-unused-by-firmware-boot"),
             firmware_path: Some(firmware),
             disks: vec![VmDiskConfig {
@@ -32309,6 +32819,8 @@ done
             vm_id: "vm-vsock".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/tmp/kernel"),
             firmware_path: None,
             disks: vec![],
@@ -32357,6 +32869,8 @@ done
             vm_id: "vm-plain".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/tmp/kernel"),
             firmware_path: None,
             disks: vec![],
@@ -32392,6 +32906,8 @@ done
             vm_id: "vm-direct".to_string(),
             cpus: 2,
             memory_bytes: 512 * 1024 * 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/tmp/kernel"),
             firmware_path: None,
             disks: vec![VmDiskConfig {
@@ -32487,6 +33003,8 @@ done
             vm_id: "vm-image-type".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/tmp/kernel"),
             firmware_path: None,
             disks: vec![],
@@ -32550,6 +33068,8 @@ done
             vm_id: "vm-serial".to_string(),
             cpus: 2,
             memory_bytes: 512 * 1024 * 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/tmp/kernel"),
             firmware_path: None,
             disks: vec![VmDiskConfig {
@@ -32630,6 +33150,8 @@ done
             vm_id: "vm-platform".to_string(),
             cpus: 2,
             memory_bytes: 512 * 1024 * 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/tmp/kernel"),
             firmware_path: None,
             disks: vec![],
@@ -38663,6 +39185,8 @@ done
             vm_id: "vm-respawn".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/tmp/kernel"),
             firmware_path: None,
             disks: vec![VmDiskConfig {
@@ -39184,6 +39708,8 @@ done
             vm_id: "vm-1".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: kernel.clone(),
             firmware_path: None,
             disks: vec![],
@@ -39253,6 +39779,8 @@ done
             vm_id: "vm-1".to_string(),
             cpus: 2,
             memory_bytes: 512 * 1024 * 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/tmp/kernel"),
             firmware_path: None,
             disks: vec![],
@@ -43743,6 +44271,8 @@ while True:
             vm_id: "vm-real".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: base.join("kernel"),
             firmware_path: None,
             disks: vec![],
@@ -44023,6 +44553,8 @@ while True:
             vm_id: "vm-multiqueue-payload".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/tmp/kernel"),
             firmware_path: None,
             disks: vec![VmDiskConfig {
@@ -45084,6 +45616,8 @@ while True:
             vm_id: vm_id.to_string(),
             cpus,
             memory_bytes: 512 * 1024 * 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/tmp/kernel"),
             firmware_path: None,
             disks: vec![VmDiskConfig {
@@ -48930,6 +49464,8 @@ while True:
             vm_id: "vm-boot".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::new(),
             firmware_path: None,
             disks: vec![],
@@ -49113,5 +49649,415 @@ while True:
             super::boot_mode_label_from_vm_dir(&vm_dir),
             VmBootModeLabel::Firmware
         );
+    }
+    #[test]
+    fn build_cpus_config_emits_exact_cloud_hypervisor_placement_json() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_dir = dir.path().join("vms").join("vm-placement-payload");
+        let mut cfg = boot_test_config(&vm_dir);
+        cfg.cpus = 4;
+        cfg.memory_bytes = 4096;
+
+        // Absent placement preserves the pre-change cpus object exactly.
+        assert_eq!(
+            build_cpus_config(&cfg),
+            serde_json::json!({
+                "boot_vcpus": 4,
+                "max_vcpus": 4
+            })
+        );
+
+        // Explicit topology and core_scheduling emit the exact Cloud
+        // Hypervisor v53 keys/values only, with no raw config passthrough.
+        let topology = chv_common::hypervisor::CpuTopology {
+            threads_per_core: 2,
+            cores_per_die: 2,
+            dies_per_package: 1,
+            packages: 1,
+        };
+        cfg.topology = Some(topology);
+        cfg.core_scheduling = Some(chv_common::hypervisor::CoreScheduling::Vcpu);
+        assert_eq!(
+            build_cpus_config(&cfg),
+            serde_json::json!({
+                "boot_vcpus": 4,
+                "max_vcpus": 4,
+                "topology": {
+                    "threads_per_core": 2,
+                    "cores_per_die": 2,
+                    "dies_per_package": 1,
+                    "packages": 1
+                },
+                "core_scheduling": "Vcpu"
+            })
+        );
+
+        // Explicit topology takes precedence over the legacy nested-CPU
+        // derived topology; core_scheduling strings use exact PascalCase.
+        cfg.hypervisor_overrides = Some(chv_common::hypervisor::HypervisorOverrides {
+            cpu_nested: Some(true),
+            ..Default::default()
+        });
+        cfg.core_scheduling = Some(chv_common::hypervisor::CoreScheduling::Off);
+        assert_eq!(
+            build_cpus_config(&cfg),
+            serde_json::json!({
+                "boot_vcpus": 4,
+                "max_vcpus": 4,
+                "topology": {
+                    "threads_per_core": 2,
+                    "cores_per_die": 2,
+                    "dies_per_package": 1,
+                    "packages": 1
+                },
+                "core_scheduling": "Off"
+            })
+        );
+
+        // build_vm_create_payload carries the same exact cpus object.
+        let payload = build_vm_create_payload(&cfg, None, &vm_dir).unwrap();
+        assert_eq!(
+            payload["cpus"],
+            serde_json::json!({
+                "boot_vcpus": 4,
+                "max_vcpus": 4,
+                "topology": {
+                    "threads_per_core": 2,
+                    "cores_per_die": 2,
+                    "dies_per_package": 1,
+                    "packages": 1
+                },
+                "core_scheduling": "Off"
+            })
+        );
+
+        // Absent placement plus nested override keeps the historical derived
+        // topology, and an explicit core_scheduling value is additive.
+        let mut nested = boot_test_config(&vm_dir);
+        nested.cpus = 2;
+        nested.hypervisor_overrides = Some(chv_common::hypervisor::HypervisorOverrides {
+            cpu_nested: Some(true),
+            ..Default::default()
+        });
+        nested.core_scheduling = Some(chv_common::hypervisor::CoreScheduling::Vm);
+        assert_eq!(
+            build_cpus_config(&nested),
+            serde_json::json!({
+                "boot_vcpus": 2,
+                "max_vcpus": 2,
+                "topology": {
+                    "threads_per_core": 1,
+                    "cores_per_die": 2,
+                    "dies_per_package": 1,
+                    "packages": 1
+                },
+                "core_scheduling": "Vm"
+            })
+        );
+    }
+
+    #[test]
+    fn invalid_and_partial_cpu_placement_refuses_before_payload_or_vmm_side_effects() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_dir = dir.path().join("vms").join("vm-placement-invalid");
+
+        // Partial topology JSON is rejected at the model boundary.
+        assert!(
+            serde_json::from_value::<chv_common::hypervisor::CpuTopology>(serde_json::json!({
+                "threads_per_core": 1,
+                "cores_per_die": 2,
+                "dies_per_package": 1
+            }))
+            .is_err()
+        );
+        for bad in ["vm", "vcpu", "off", "Bogus"] {
+            assert!(
+                serde_json::from_value::<chv_common::hypervisor::CoreScheduling>(
+                    serde_json::json!(bad)
+                )
+                .is_err()
+            );
+        }
+
+        let mut base = boot_test_config(&vm_dir);
+        base.cpus = 4;
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("cloud-hypervisor"));
+        let mut cases = Vec::new();
+        let mut mismatch = base.clone();
+        mismatch.topology = Some(chv_common::hypervisor::CpuTopology {
+            threads_per_core: 1,
+            cores_per_die: 3,
+            dies_per_package: 1,
+            packages: 1,
+        });
+        cases.push(("product mismatch", mismatch));
+        let mut zero = base.clone();
+        zero.topology = Some(chv_common::hypervisor::CpuTopology {
+            threads_per_core: 0,
+            cores_per_die: 4,
+            dies_per_package: 1,
+            packages: 1,
+        });
+        cases.push(("zero dimension", zero));
+        let mut too_many = base.clone();
+        too_many.cpus = cellhv_core_types::MAX_SUPPORTED_VCPUS + 1;
+        cases.push(("vcpu cap", too_many));
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut smt = base.clone();
+            smt.cpus = 4;
+            smt.topology = Some(chv_common::hypervisor::CpuTopology {
+                threads_per_core: 4,
+                cores_per_die: 1,
+                dies_per_package: 1,
+                packages: 1,
+            });
+            cases.push(("x86 smt bound", smt));
+        }
+        for (label, candidate) in cases {
+            let error = adapter
+                .validate_vm_config(&candidate)
+                .expect_err(&format!("{label} must be refused by validate_vm_config"));
+            assert!(
+                matches!(
+                    error,
+                    ChvError::InvalidArgument { ref field, .. }
+                        if field == "cpus.topology" || field == "cpus"
+                ),
+                "{label}: unexpected error {error:?}"
+            );
+            let error = build_vm_create_payload(&candidate, None, &vm_dir)
+                .expect_err(&format!("{label} must be refused by payload build"));
+            assert!(
+                matches!(
+                    error,
+                    ChvError::InvalidArgument { ref field, .. }
+                        if field == "cpus.topology" || field == "cpus"
+                ),
+                "{label}: unexpected payload error {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn update_vm_compute_spec_persists_replaces_and_clears_cpu_placement() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-update-placement";
+        let vm_dir = dir.path().join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+        let original = serde_json::json!({
+            "cpus": {"boot_vcpus": 2, "max_vcpus": 2},
+            "memory": {"size": 2048},
+            "payload": {"kernel": "/kernel"},
+            "disks": [],
+            "net": [],
+            "serial": {"mode": "Off"},
+            "console": {"mode": "Off"}
+        });
+        std::fs::write(&config_path, original.to_string()).unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        adapter.adopt_running_vms(dir.path()).await.unwrap();
+
+        let topology = chv_common::hypervisor::CpuTopology {
+            threads_per_core: 2,
+            cores_per_die: 2,
+            dies_per_package: 1,
+            packages: 1,
+        };
+        let compute = cellhv_core_types::ComputeSpec::new_with_placement(
+            4,
+            4096,
+            Some(topology),
+            Some(chv_common::hypervisor::CoreScheduling::Off),
+        )
+        .unwrap();
+        let outcome = adapter
+            .update_vm_compute_spec(vm_id, &compute, None, Some("op-placement-set"))
+            .await
+            .expect("stopped placement update must persist");
+        assert_eq!(outcome, ComputeUpdateOutcome::PersistedForNextBoot);
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted["cpus"],
+            serde_json::json!({
+                "boot_vcpus": 4,
+                "max_vcpus": 4,
+                "topology": {
+                    "threads_per_core": 2,
+                    "cores_per_die": 2,
+                    "dies_per_package": 1,
+                    "packages": 1
+                },
+                "core_scheduling": "Off"
+            })
+        );
+        assert_eq!(persisted["memory"]["size"], serde_json::json!(4096));
+        assert_eq!(persisted["payload"], original["payload"]);
+        let after_set = std::fs::read_to_string(&config_path).unwrap();
+
+        // Legacy compute update preserves explicit placement for memory-only
+        // changes and refuses a vCPU product mismatch before mutating disk.
+        adapter
+            .update_vm_compute(vm_id, 4, 8192, None, Some("op-placement-preserve"))
+            .await
+            .expect("memory-only update must preserve explicit placement");
+        let preserved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(preserved["cpus"]["topology"], persisted["cpus"]["topology"]);
+        assert_eq!(
+            preserved["cpus"]["core_scheduling"],
+            serde_json::json!("Off")
+        );
+        assert_eq!(preserved["memory"]["size"], serde_json::json!(8192));
+        let before_refusal = std::fs::read_to_string(&config_path).unwrap();
+        let error = adapter
+            .update_vm_compute(vm_id, 8, 8192, None, Some("op-placement-refuse"))
+            .await
+            .expect_err("explicit topology product mismatch must be refused");
+        assert!(
+            matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "cpus.topology"),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            before_refusal,
+            "refusal must leave persisted config unchanged"
+        );
+
+        // Replacing topology and core_scheduling together converges even when
+        // vcpus/memory are unchanged.
+        let replacement_topology = chv_common::hypervisor::CpuTopology {
+            threads_per_core: 1,
+            cores_per_die: 2,
+            dies_per_package: 2,
+            packages: 1,
+        };
+        let compute = cellhv_core_types::ComputeSpec::new_with_placement(
+            4,
+            8192,
+            Some(replacement_topology),
+            Some(chv_common::hypervisor::CoreScheduling::Vcpu),
+        )
+        .unwrap();
+        let outcome = adapter
+            .update_vm_compute_spec(vm_id, &compute, None, Some("op-placement-replace"))
+            .await
+            .expect("placement-only replacement must persist");
+        assert_eq!(outcome, ComputeUpdateOutcome::PersistedForNextBoot);
+        let replaced: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            replaced["cpus"]["topology"],
+            serde_json::json!({
+                "threads_per_core": 1,
+                "cores_per_die": 2,
+                "dies_per_package": 2,
+                "packages": 1
+            })
+        );
+        assert_eq!(
+            replaced["cpus"]["core_scheduling"],
+            serde_json::json!("Vcpu")
+        );
+
+        // Explicit absence clears the opt-in fields while keeping legacy
+        // default payload shape.
+        let compute = cellhv_core_types::ComputeSpec::new(4, 8192).unwrap();
+        let outcome = adapter
+            .update_vm_compute_spec(vm_id, &compute, None, Some("op-placement-clear"))
+            .await
+            .expect("clearing placement must persist");
+        assert_eq!(outcome, ComputeUpdateOutcome::PersistedForNextBoot);
+        let cleared: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            cleared["cpus"],
+            serde_json::json!({"boot_vcpus": 4, "max_vcpus": 4})
+        );
+        assert_ne!(std::fs::read_to_string(&config_path).unwrap(), after_set);
+    }
+
+    #[test]
+    fn persisted_cpu_placement_replays_exactly_across_respawn_shape() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms").join("vm-placement-respawn");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let mut cfg = boot_test_config(&vm_dir);
+        cfg.cpus = 4;
+        cfg.memory_bytes = 4096;
+        cfg.topology = Some(chv_common::hypervisor::CpuTopology {
+            threads_per_core: 2,
+            cores_per_die: 2,
+            dies_per_package: 1,
+            packages: 1,
+        });
+        cfg.core_scheduling = Some(chv_common::hypervisor::CoreScheduling::Vcpu);
+        let body = build_vm_create_payload(&cfg, None, &vm_dir)
+            .unwrap()
+            .to_string();
+        // Exactly what create_vm persists and respawn_vmm replays verbatim.
+        std::fs::write(vm_config_file(&vm_dir), &body).unwrap();
+        let replayed = std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap();
+        assert_eq!(replayed, body);
+        let parsed: serde_json::Value = serde_json::from_str(&replayed).unwrap();
+        assert_eq!(
+            parsed["cpus"],
+            serde_json::json!({
+                "boot_vcpus": 4,
+                "max_vcpus": 4,
+                "topology": {
+                    "threads_per_core": 2,
+                    "cores_per_die": 2,
+                    "dies_per_package": 1,
+                    "packages": 1
+                },
+                "core_scheduling": "Vcpu"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn update_vm_compute_spec_running_placement_change_refuses_before_side_effects() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-update-placement-running";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 4).await;
+        let config_path = vm_config_file(&vm_dir);
+        let original = compute_update_payload(4, 4096);
+        std::fs::write(&config_path, original.to_string()).unwrap();
+        mock.set_vm_info_state("Running");
+        mock.set_vm_info_compute(4, 4, 4096, None, 0);
+        let compute = cellhv_core_types::ComputeSpec::new_with_placement(
+            4,
+            4096,
+            Some(chv_common::hypervisor::CpuTopology {
+                threads_per_core: 2,
+                cores_per_die: 2,
+                dies_per_package: 1,
+                packages: 1,
+            }),
+            Some(chv_common::hypervisor::CoreScheduling::Off),
+        )
+        .unwrap();
+
+        let error = adapter
+            .update_vm_compute_spec(vm_id, &compute, None, Some("op-placement-running"))
+            .await
+            .expect_err("running placement change must be refused");
+        assert!(
+            matches!(error, ChvError::Unimplemented { ref reason } if reason.contains("topology/core_scheduling")),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            original.to_string(),
+            "running placement refusal must happen before config write"
+        );
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1, "unexpected side effects: {requests:?}");
+        assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+        teardown_watchdog_vm(&adapter, vm_id).await;
     }
 }

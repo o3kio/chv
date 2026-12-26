@@ -1692,6 +1692,15 @@ async fn prepare_vm_resources(
     stord_backend: &crate::stord_backend::StordBackendInfo,
     volume_leases: Option<&VolumeLeaseManager>,
 ) -> Result<(VmConfig, PreparedVolumes), ChvError> {
+    // ADR-055 slice 1: resolve and validate CPU placement (including named
+    // profile refusal) before any stord/nwd/filesystem side effect, and carry
+    // the resolved explicit knobs into the runtime config.
+    let cpu_placement = cellhv_core_types::resolve_cpu_placement(
+        vm_spec.cpus,
+        vm_spec.profile,
+        vm_spec.topology.flatten(),
+        vm_spec.core_scheduling.flatten(),
+    )?;
     // #1252a: derive tap multi_queue from vm_spec.cpus before any stord/nwd
     // side effect; fail closed on an invalid vCPU count.
     let nic_multi_queue = chv_agent_runtime_ch::process::multi_queue_required_for_boot_vcpus(
@@ -2192,6 +2201,8 @@ async fn prepare_vm_resources(
             vm_id: vm_id.to_string(),
             cpus: vm_spec.cpus,
             memory_bytes: vm_spec.memory_bytes,
+            topology: cpu_placement.topology,
+            core_scheduling: cpu_placement.core_scheduling,
             kernel_path: resolved_boot.kernel_path,
             firmware_path: resolved_boot.firmware_path,
             disks,
@@ -5749,6 +5760,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconcile_create_propagates_cpu_placement_and_refuses_invalid_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let mut cache = empty_cache();
+        let placed = serde_json::json!({
+            "name": "vm-placement-reconcile",
+            "cpus": 4,
+            "memory_bytes": 1024,
+            "kernel_path": "/dev/null",
+            "disks": [],
+            "nics": [],
+            "desired_state": "Stopped",
+            "topology": {
+                "threads_per_core": 2,
+                "cores_per_die": 2,
+                "dies_per_package": 1,
+                "packages": 1
+            },
+            "core_scheduling": "Off"
+        });
+        let refused = serde_json::json!({
+            "name": "vm-profile-reconcile",
+            "cpus": 2,
+            "memory_bytes": 1024,
+            "kernel_path": "/dev/null",
+            "disks": [],
+            "nics": [],
+            "desired_state": "Stopped",
+            "profile": "numa-aligned"
+        });
+        for (vm_id, spec) in [
+            ("vm-placement-reconcile", placed),
+            ("vm-profile-reconcile", refused),
+        ] {
+            cache.vm_fragments.insert(
+                vm_id.to_string(),
+                crate::cache::DesiredStateFragment {
+                    id: vm_id.to_string(),
+                    kind: "vm".to_string(),
+                    generation: "1".to_string(),
+                    spec_json: serde_json::to_vec(&spec).unwrap(),
+                    policy_json: vec![],
+                    updated_at: "2024-01-01T00:00:00Z".to_string(),
+                    updated_by: "cp".to_string(),
+                },
+            );
+        }
+        let mock =
+            std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        let mut rec = Reconciler::new_legacy(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(mock.clone()),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+        rec.reconcile_vms().await.unwrap();
+
+        let vms = mock.vms.lock().unwrap();
+        let config = vms
+            .get("vm-placement-reconcile")
+            .expect("placement VM created");
+        assert_eq!(
+            config.topology,
+            Some(chv_common::hypervisor::CpuTopology {
+                threads_per_core: 2,
+                cores_per_die: 2,
+                dies_per_package: 1,
+                packages: 1,
+            })
+        );
+        assert_eq!(
+            config.core_scheduling,
+            Some(chv_common::hypervisor::CoreScheduling::Off)
+        );
+        assert!(
+            vms.get("vm-profile-reconcile").is_none(),
+            "unsupported profile must fail before runtime creation"
+        );
+    }
+
+    #[tokio::test]
     async fn prepare_vm_threads_disk_backend_class_to_stord_open() {
         // #379 PR 1 pin (A1): the legacy VM-create open in
         // prepare_vm_resources resolves the backend class from the disk
@@ -7845,6 +7944,8 @@ mod tests {
             vm_id: "vm-orphan".to_string(),
             cpus: 1,
             memory_bytes: 512,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/dev/null"),
             firmware_path: None,
             disks: vec![],
@@ -7891,6 +7992,8 @@ mod tests {
             vm_id: "vm-drain-1".to_string(),
             cpus: 1,
             memory_bytes: 512,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/dev/null"),
             firmware_path: None,
             disks: vec![],
@@ -7916,6 +8019,8 @@ mod tests {
             vm_id: "vm-drain-2".to_string(),
             cpus: 1,
             memory_bytes: 512,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/dev/null"),
             firmware_path: None,
             disks: vec![],
@@ -8018,6 +8123,8 @@ mod tests {
             vm_id: "vm-already".to_string(),
             cpus: 1,
             memory_bytes: 512,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/dev/null"),
             firmware_path: None,
             disks: vec![],
@@ -8090,6 +8197,8 @@ mod tests {
             vm_id: "vm-1".to_string(),
             cpus: 1,
             memory_bytes: 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/dev/null"),
             firmware_path: None,
             disks: vec![],
@@ -8145,6 +8254,8 @@ mod tests {
             vm_id: "vm-1".to_string(),
             cpus: 1,
             memory_bytes: 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/dev/null"),
             firmware_path: None,
             disks: vec![],
@@ -8214,6 +8325,8 @@ mod tests {
                 vm_id: "vm-1".to_string(),
                 cpus: 1,
                 memory_bytes: 1024,
+                topology: None,
+                core_scheduling: None,
                 kernel_path: PathBuf::from("/dev/null"),
                 firmware_path: None,
                 disks: vec![],
@@ -8431,6 +8544,8 @@ mod tests {
             vm_id: "vm-1".to_string(),
             cpus: 1,
             memory_bytes: 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/dev/null"),
             firmware_path: None,
             disks: vec![],
@@ -8953,6 +9068,8 @@ mod tests {
             vm_id: "vm-flip".to_string(),
             cpus: 1,
             memory_bytes: 512,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/dev/null"),
             firmware_path: None,
             disks: vec![],
@@ -9009,6 +9126,8 @@ mod tests {
             vm_id: "vm-1".to_string(),
             cpus: 1,
             memory_bytes: 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/dev/null"),
             firmware_path: None,
             disks: vec![],
@@ -9117,6 +9236,8 @@ mod tests {
             vm_id: "vm-bad".to_string(),
             cpus: 1,
             memory_bytes: 512,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/dev/null"),
             firmware_path: None,
             disks: vec![],

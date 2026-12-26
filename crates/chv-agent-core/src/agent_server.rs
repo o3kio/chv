@@ -2416,7 +2416,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                     &current,
                     current.resource_version,
                 )
-                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                .map_err(legacy_adapter_refusal)?;
                 let accepted = authority
                     .submit(intent.submission)
                     .await
@@ -2502,7 +2502,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                     // for a task the journal has never seen.
                     cellhv_core_types::ResourceVersion::ONE,
                 )
-                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                .map_err(legacy_adapter_refusal)?;
                 let accepted = authority
                     .submit(intent.submission)
                     .await
@@ -2604,7 +2604,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                 // by Core; a duplicate create surfaces as already_exists).
                 cellhv_core_types::ResourceVersion::ONE,
             )
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            .map_err(legacy_adapter_refusal)?;
             let accepted = authority
                 .submit(intent.submission)
                 .await
@@ -4119,6 +4119,18 @@ fn legacy_inject_nmi_error_status(error: &ChvError) -> Status {
 /// Compatibility-matrix `FEATURE_UNAVAILABLE`: the required migration
 /// capability/authority is absent on this agent. Terminal for the operation,
 /// never a silent fallback to the legacy lane.
+/// Map a legacy adapter/mutation failure to gRPC status. Historically these
+/// paths flattened every adapter error into `InvalidArgument`; keep that for
+/// invalid input, but preserve a typed `Unimplemented` refusal (for example
+/// ADR-055 named profiles that require slices 2-4) so callers can distinguish
+/// unsupported capability from malformed input.
+fn legacy_adapter_refusal(error: ChvError) -> Status {
+    match error {
+        ChvError::Unimplemented { .. } => Status::from(error),
+        other => Status::invalid_argument(other.to_string()),
+    }
+}
+
 fn migration_feature_unavailable(handler: &str) -> Status {
     let mut status = Status::unimplemented(format!(
         "FEATURE_UNAVAILABLE: {handler} requires Core migration authority \
@@ -4710,7 +4722,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 },
                 cellhv_core_types::ResourceVersion::ONE,
             )
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            .map_err(legacy_adapter_refusal)?;
             let accepted = authority
                 .submit(intent.submission)
                 .await
@@ -4764,9 +4776,13 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         let vm_spec =
             crate::spec::VmSpec::from_json(std::str::from_utf8(&vm.vm_spec_json).unwrap_or(""))
                 .map_err(|e| Status::invalid_argument(format!("invalid vm_spec_json: {}", e)))?;
-        vm_spec
-            .validate()
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        vm_spec.validate().map_err(Status::from)?;
+        let cpu_placement = cellhv_core_types::resolve_cpu_placement(
+            vm_spec.cpus,
+            vm_spec.profile,
+            vm_spec.topology.flatten(),
+            vm_spec.core_scheduling.flatten(),
+        )?;
         // #1252a: derive the tap's multi_queue requirement from vm_spec.cpus
         // before any stord/nwd side effect; fail closed on an invalid count.
         let nic_multi_queue =
@@ -5277,6 +5293,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             vm_id: vm.vm_id.clone(),
             cpus: vm_spec.cpus,
             memory_bytes: vm_spec.memory_bytes,
+            topology: cpu_placement.topology,
+            core_scheduling: cpu_placement.core_scheduling,
             kernel_path: resolved_boot.kernel_path,
             firmware_path: resolved_boot.firmware_path,
             disks,
@@ -6961,7 +6979,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 &current,
                 current.resource_version,
             )
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            .map_err(legacy_adapter_refusal)?;
             let accepted = authority
                 .submit(intent.submission)
                 .await
@@ -14210,6 +14228,110 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn legacy_create_propagates_cpu_placement_and_refuses_invalid_profile() {
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        let topology = serde_json::json!({
+            "threads_per_core": 2,
+            "cores_per_die": 2,
+            "dies_per_package": 1,
+            "packages": 1
+        });
+        let spec = serde_json::json!({
+            "name": "vm-placement-legacy",
+            "cpus": 4,
+            "memory_bytes": 1024,
+            "kernel_path": "/dev/null",
+            "disks": [],
+            "nics": [],
+            "desired_state": "Stopped",
+            "topology": topology,
+            "core_scheduling": "Vcpu"
+        });
+        proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(proto::CreateVmRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm: Some(proto::VmMutationSpec {
+                    vm_id: "vm-placement-legacy".to_string(),
+                    vm_spec_json: serde_json::to_vec(&spec).unwrap(),
+                }),
+            }),
+        )
+        .await
+        .expect("legacy create with placement must succeed");
+        {
+            let vms = mock.vms.lock().unwrap();
+            let config = vms.get("vm-placement-legacy").expect("created config");
+            assert_eq!(
+                config.topology,
+                Some(chv_common::hypervisor::CpuTopology {
+                    threads_per_core: 2,
+                    cores_per_die: 2,
+                    dies_per_package: 1,
+                    packages: 1,
+                })
+            );
+            assert_eq!(
+                config.core_scheduling,
+                Some(chv_common::hypervisor::CoreScheduling::Vcpu)
+            );
+        }
+
+        // Named profiles resolve at the boundary; unsupported profiles fail
+        // before any adapter/VMM side effect.
+        let mut standard = spec.clone();
+        standard["profile"] = serde_json::json!("standard");
+        standard.as_object_mut().unwrap().remove("topology");
+        standard.as_object_mut().unwrap().remove("core_scheduling");
+        proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(proto::CreateVmRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm: Some(proto::VmMutationSpec {
+                    vm_id: "vm-standard-legacy".to_string(),
+                    vm_spec_json: serde_json::to_vec(&standard).unwrap(),
+                }),
+            }),
+        )
+        .await
+        .expect("standard profile create must succeed");
+        {
+            let vms = mock.vms.lock().unwrap();
+            let config = vms.get("vm-standard-legacy").expect("standard config");
+            assert_eq!(config.topology, None);
+            assert_eq!(config.core_scheduling, None);
+        }
+        let mut dedicated = spec.clone();
+        dedicated["profile"] = serde_json::json!("dedicated");
+        dedicated.as_object_mut().unwrap().remove("topology");
+        dedicated.as_object_mut().unwrap().remove("core_scheduling");
+        let error = proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(proto::CreateVmRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm: Some(proto::VmMutationSpec {
+                    vm_id: "vm-dedicated-refused".to_string(),
+                    vm_spec_json: serde_json::to_vec(&dedicated).unwrap(),
+                }),
+            }),
+        )
+        .await
+        .expect_err("dedicated profile must fail closed in slice 1");
+        assert_eq!(error.code(), tonic::Code::Unimplemented, "{error}");
+        assert!(
+            mock.vms
+                .lock()
+                .unwrap()
+                .get("vm-dedicated-refused")
+                .is_none(),
+            "refused profile must not produce a VM config"
+        );
+    }
+
     /// #1249: legacy direct create seeds the desired-state fragment and
     /// power evidence under the per-VM lifecycle lock. A Running create boots
     /// and becomes NMI-admissible; a Stopped create records desired Stopped /
@@ -15880,6 +16002,8 @@ mod tests {
             vm_id: "vm-1".to_string(),
             cpus: 1,
             memory_bytes: 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: std::path::PathBuf::from("/dev/null"),
             firmware_path: None,
             disks: vec![],
@@ -15965,6 +16089,8 @@ mod tests {
             vm_id: "vm-1".to_string(),
             cpus: 1,
             memory_bytes: 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: std::path::PathBuf::from("/dev/null"),
             firmware_path: None,
             disks: vec![],
@@ -21659,6 +21785,8 @@ mod tests {
             vm_id: "vm-1".to_string(),
             cpus: 1,
             memory_bytes: 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: std::path::PathBuf::from("/dev/null"),
             firmware_path: None,
             disks: vec![],
