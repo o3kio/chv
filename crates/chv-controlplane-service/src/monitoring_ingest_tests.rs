@@ -88,6 +88,7 @@ impl Fixture {
                     boot_mode: None,
                     desired_power_state: None,
                     vsock_enabled: None,
+                    balloon: None,
                     platform_uuid: None,
                     requested_unix_ms: 0,
                     boot: None,

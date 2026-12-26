@@ -11716,6 +11716,10 @@ impl Orchestrator {
                 vds.boot_ref_size_bytes,
                 vds.boot_ref_media_type,
                 vds.boot_ref_architecture,
+                vds.balloon_enabled,
+                vds.balloon_size_bytes,
+                vds.balloon_deflate_on_oom,
+                vds.balloon_free_page_reporting,
                 vds.target_node_id,
                 v.hv_cpu_nested,
                 v.hv_cpu_amx,
@@ -12341,6 +12345,15 @@ impl Orchestrator {
             }
             _ => std::collections::BTreeMap::new(),
         };
+        let effective_memory_bytes = vm_row.memory_bytes.unwrap_or(512 * 1024 * 1024) as u64;
+        let balloon = decode_persisted_balloon(
+            vm_id,
+            effective_memory_bytes,
+            vm_row.balloon_enabled,
+            vm_row.balloon_size_bytes,
+            vm_row.balloon_deflate_on_oom,
+            vm_row.balloon_free_page_reporting,
+        )?;
         let spec = AgentVmSpec {
             name: vm_row
                 .display_name
@@ -12352,7 +12365,7 @@ impl Orchestrator {
             description: Some(vm_row.description),
             labels: Some(labels),
             cpus: vm_row.cpu_count.unwrap_or(1) as u32,
-            memory_bytes: vm_row.memory_bytes.unwrap_or(512 * 1024 * 1024) as u64,
+            memory_bytes: effective_memory_bytes,
             kernel_path,
             firmware_path: v1_boot
                 .as_ref()
@@ -12392,6 +12405,7 @@ impl Orchestrator {
                 .unwrap_or(false)
                 .then_some(AgentVsockSpec { enabled: true }),
             platform: Some(chv_common::platform::PlatformIdentity::new(platform_uuid)),
+            balloon,
         };
 
         serde_json::to_string(&spec).map_err(|e| ChvError::Internal {
@@ -12691,6 +12705,11 @@ struct VmDesiredStateRow {
     boot_ref_size_bytes: Option<i64>,
     boot_ref_media_type: Option<String>,
     boot_ref_architecture: Option<String>,
+    /// #1254: optional virtio-balloon desired state (migration 0113).
+    balloon_enabled: Option<bool>,
+    balloon_size_bytes: Option<i64>,
+    balloon_deflate_on_oom: Option<bool>,
+    balloon_free_page_reporting: Option<bool>,
     /// E07.2b: the node the VM is placed on — the node whose fresh `nfs`
     /// facts shape every `nfs` disk's export identity.
     target_node_id: Option<String>,
@@ -12781,6 +12800,48 @@ enum V1BootDispatch {
     Firmware(cellhv_core_types::BootArtifactRef),
 }
 
+/// Decode nullable `vm_desired_state.balloon_*` columns strictly. All-NULL is
+/// the only absence form (preserving pre-#1254 behavior). Any partial tuple or
+/// disabled row fails closed as incoherent persisted desired state instead of
+/// guessing defaults, and a coherent row is validated against effective RAM.
+pub(crate) fn decode_persisted_balloon(
+    vm_id: &str,
+    memory_bytes: u64,
+    enabled: Option<bool>,
+    size_bytes: Option<i64>,
+    deflate_on_oom: Option<bool>,
+    free_page_reporting: Option<bool>,
+) -> Result<Option<chv_common::balloon::BalloonConfig>, ChvError> {
+    match (enabled, size_bytes, deflate_on_oom, free_page_reporting) {
+        (None, None, None, None) => Ok(None),
+        (Some(true), Some(size), Some(deflate), Some(free)) => {
+            let size = u64::try_from(size).map_err(|_| ChvError::InvalidArgument {
+                field: "balloon".to_string(),
+                reason: format!("vm {vm_id} has a negative persisted balloon size"),
+            })?;
+            let config = chv_common::balloon::BalloonConfig {
+                enabled: true,
+                size_bytes: size,
+                deflate_on_oom: deflate,
+                free_page_reporting: free,
+            };
+            config
+                .validate_for_memory(memory_bytes)
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "balloon".to_string(),
+                    reason: format!("vm {vm_id} has invalid persisted balloon state: {reason}"),
+                })?;
+            Ok(Some(config))
+        }
+        _ => Err(ChvError::InvalidArgument {
+            field: "balloon".to_string(),
+            reason: format!(
+                "vm {vm_id} has an incoherent persisted balloon tuple (enabled/size/deflate/free must be all NULL or an enabled coherent device)"
+            ),
+        }),
+    }
+}
+
 #[derive(serde::Serialize)]
 struct AgentVmSpec {
     name: String,
@@ -12823,6 +12884,10 @@ struct AgentVmSpec {
     /// agent/runtime uses the durable VM id as the SMBIOS serial).
     #[serde(skip_serializing_if = "Option::is_none")]
     platform: Option<chv_common::platform::PlatformIdentity>,
+    /// #1254: additive opt-in virtio-balloon config. Omitted when the VM did
+    /// not opt in so pre-#1254 agent spec bytes stay identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    balloon: Option<chv_common::balloon::BalloonConfig>,
 }
 
 /// The wire mirror of the agent-side `VsockSpec` opt-in marker.

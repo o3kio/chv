@@ -6515,9 +6515,12 @@ fn derive_update_vm_effect(
         })?;
     let current: VmDefinition = serde_json::from_str(&current_json)?;
     let compute_changed = desired.compute != current.compute;
+    let balloon_changed = desired.balloon != current.balloon;
     let platform_assigned = current.platform.is_none() && desired.platform.is_some();
     let effect = if compute_changed {
         UpdateVmEffect::ComputeChanged
+    } else if balloon_changed {
+        UpdateVmEffect::BalloonTargetChanged
     } else {
         UpdateVmEffect::MetadataOnly
     };
@@ -9368,6 +9371,7 @@ mod tests {
     }
     fn vm(id: &str, resource_version: u64) -> VmDefinition {
         VmDefinition {
+            balloon: None,
             id: VmId::new(id).unwrap(),
 
             display_name: None,
@@ -24501,6 +24505,7 @@ mod tests {
     fn migration_vm(id: &str) -> VmDefinition {
         use cellhv_core_types::{HypervisorTuning, ObservedPowerState, RequestedPowerState};
         VmDefinition {
+            balloon: None,
             id: VmId::new(id).unwrap(),
             display_name: None,
             description: None,
@@ -25437,5 +25442,62 @@ mod tests {
             )
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn update_vm_balloon_target_effect_persists_and_replays() {
+        let (_directory, _path, mut store) = new_store();
+        let original = vm("vm-1", 1);
+        store.create_vm(&original).unwrap();
+
+        let mut balloon = original.clone();
+        balloon.resource_version = version(2);
+        balloon.balloon = Some(cellhv_core_types::BalloonConfig {
+            size_bytes: 1024,
+            ..Default::default()
+        });
+        let request = serde_json::json!({
+            "command": {"update_vm": {"definition": balloon}},
+            "expected_vm_version": 1,
+        });
+        let accepted = accept_update_vm(
+            &mut store,
+            &balloon,
+            &request,
+            "op-balloon-effect",
+            "balloon-effect-key",
+            1,
+        )
+        .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        let entry = store
+            .operation_entry(&OperationId::new("op-balloon-effect").unwrap())
+            .unwrap();
+        assert_eq!(
+            entry.update_vm_effect,
+            Some(UpdateVmEffect::BalloonTargetChanged)
+        );
+        let event_payload: String = store
+            .conn
+            .query_row(
+                "SELECT payload_json FROM events WHERE operation_id='op-balloon-effect' AND kind='operation.update_vm_effect'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(event_payload, r#"{"effect":"balloon_target_changed"}"#);
+        assert_eq!(store.get_vm(&balloon.id).unwrap(), balloon);
+
+        let replay = accept_update_vm(
+            &mut store,
+            &balloon,
+            &request,
+            "op-balloon-effect-replay",
+            "balloon-effect-key",
+            1,
+        )
+        .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(replay.operation.id.as_str(), "op-balloon-effect");
     }
 }

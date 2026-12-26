@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 // #1258: shared per-disk I/O QoS vocabulary lives in `chv-common` so
 // `cellhv-core-types`, the control plane, and the runtime share one
 // validation/conversion implementation without adding crate edges.
+pub use chv_common::balloon::BalloonConfig;
 pub use chv_common::disk_qos::{DiskQos, DISK_QOS_REFILL_TIME_MS};
 
 /// The canonical default stord backend class for volume opens (#379).

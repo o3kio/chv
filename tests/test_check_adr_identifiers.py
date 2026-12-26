@@ -71,6 +71,7 @@ EXPECTED_CANONICAL_FILES = """
 051-active-passive-control-plane-replication.md
 052-live-vm-cpu-memory-hotplug-reservations.md
 053-online-volume-and-network-attachment.md
+054-virtio-balloon-and-memory-reclaim.md
 055-vm-performance-profiles.md
 056-migration-memory-stream-tls.md
 """.split()

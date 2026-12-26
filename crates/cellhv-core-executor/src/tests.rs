@@ -40,6 +40,7 @@ fn submit(vm: &str, op: &str) -> SubmitMutation {
         },
         command: MutationCommand::CreateVm {
             definition: VmDefinition {
+                balloon: None,
                 id: VmId::new(vm).unwrap(),
 
                 display_name: None,
@@ -121,6 +122,7 @@ fn submit_update(
         },
         command: MutationCommand::UpdateVm {
             definition: VmDefinition {
+                balloon: None,
                 id: VmId::new(vm).unwrap(),
 
                 display_name: None,

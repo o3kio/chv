@@ -4548,6 +4548,7 @@ mod tests {
 
     fn online_resize_vm_definition(vm_id: &str) -> cellhv_core_types::VmDefinition {
         cellhv_core_types::VmDefinition {
+            balloon: None,
             id: cellhv_core_types::VmId::new(vm_id).unwrap(),
             display_name: None,
             description: None,

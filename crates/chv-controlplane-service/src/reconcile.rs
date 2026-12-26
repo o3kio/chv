@@ -594,6 +594,7 @@ impl ReconcileService for ReconcileServiceImplementation {
         let spec: VmSpec = serde_json::from_slice(&fragment.spec_json).map_err(|e| {
             ControlPlaneServiceError::InvalidArgument(format!("invalid spec_json: {}", e))
         })?;
+        let balloon = crate::lifecycle::validated_vm_spec_balloon(&spec)?;
 
         let now = Self::now_ms();
 
@@ -621,6 +622,7 @@ impl ReconcileService for ReconcileServiceImplementation {
                     boot_mode: spec.boot_mode,
                     desired_power_state: spec.desired_power_state,
                     vsock_enabled: None,
+                    balloon,
                     platform_uuid: None,
                     requested_unix_ms: now,
                     boot: None,

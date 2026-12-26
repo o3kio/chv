@@ -2496,6 +2496,7 @@ async fn test_upsert_vm_rejects_stale_generation() {
         boot_mode: None,
         desired_power_state: Some("on".to_string()),
         vsock_enabled: None,
+        balloon: None,
         platform_uuid: None,
         requested_unix_ms: 1000,
         boot: None,
@@ -2544,6 +2545,7 @@ async fn test_upsert_vm_accepts_newer_generation() {
         boot_mode: None,
         desired_power_state: Some("on".to_string()),
         vsock_enabled: None,
+        balloon: None,
         platform_uuid: None,
         requested_unix_ms: 1000,
         boot: None,
@@ -2589,6 +2591,7 @@ async fn test_upsert_vm_accepts_same_generation_idempotent() {
         boot_mode: None,
         desired_power_state: Some("on".to_string()),
         vsock_enabled: None,
+        balloon: None,
         platform_uuid: None,
         requested_unix_ms: 1000,
         boot: None,
@@ -2625,6 +2628,7 @@ async fn test_upsert_vm_audit_is_atomic_with_the_desired_state_write() {
         boot_mode: None,
         desired_power_state: Some("on".to_string()),
         vsock_enabled: None,
+        balloon: None,
         platform_uuid: None,
         requested_unix_ms: 1000,
         boot: None,
@@ -2735,6 +2739,7 @@ async fn test_upsert_vm_audit_commit_failure_rolls_back_the_desired_state_write(
         boot_mode: None,
         desired_power_state: Some("on".to_string()),
         vsock_enabled: None,
+        balloon: None,
         platform_uuid: None,
         requested_unix_ms: 1000,
         boot: None,
@@ -5481,6 +5486,7 @@ async fn test_set_vm_resources_stale_vs_not_found() {
         boot_mode: None,
         desired_power_state: Some("on".to_string()),
         vsock_enabled: None,
+        balloon: None,
         platform_uuid: None,
         requested_unix_ms: 1000,
         boot: None,
@@ -5550,6 +5556,7 @@ async fn test_set_vm_metadata_atomic_cas_clear_and_tombstone() {
             boot_mode: None,
             desired_power_state: Some("Running".into()),
             vsock_enabled: None,
+            balloon: None,
             platform_uuid: None,
             requested_unix_ms: 1_000,
             boot: None,
@@ -5769,6 +5776,7 @@ async fn test_vm_fragment_reconcile_preserves_operator_metadata() {
         boot_mode: None,
         desired_power_state: Some("Running".into()),
         vsock_enabled: None,
+        balloon: None,
         platform_uuid: None,
         requested_unix_ms: generation as i64 * 1_000,
         boot: None,
@@ -7521,6 +7529,7 @@ async fn test_upsert_vm_vsock_opt_in_defaults_off_and_is_preserved_by_unspecifie
         boot_mode: None,
         desired_power_state: Some("Running".to_string()),
         vsock_enabled: None,
+        balloon: None,
         platform_uuid: None,
         requested_unix_ms: 1000,
         boot: None,
@@ -23913,13 +23922,13 @@ async fn migration_0105_clean_populated_upgrade_preserves_rows_and_enforces_uniq
 
     crate::run_migrations(&pool, None)
         .await
-        .expect("clean populated pre-0105 database must upgrade through 0112");
+        .expect("clean populated pre-0105 database must upgrade through 0113");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        112
+        113
     );
     let indexes: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master \
@@ -24050,6 +24059,7 @@ fn platform_desired_state_input(vm_id: &str, platform_uuid: Option<&str>) -> VmD
         boot_mode: None,
         desired_power_state: Some("Running".to_string()),
         vsock_enabled: None,
+        balloon: None,
         platform_uuid: platform_uuid.map(str::to_string),
         boot: None,
         requested_unix_ms: 1000,
@@ -24286,4 +24296,116 @@ async fn test_migration_0110_backfills_existing_vm_platform_uuids_once() {
         after, rows,
         "a repeat migration run must not regenerate UUIDs"
     );
+}
+
+#[tokio::test]
+async fn test_vm_balloon_upsert_preserves_shape_and_target_patch_is_fenced() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    let vm_id = ResourceId::new("vm-balloon-store").unwrap();
+    let balloon = chv_common::balloon::BalloonConfig {
+        enabled: true,
+        size_bytes: 512,
+        deflate_on_oom: false,
+        free_page_reporting: true,
+    };
+    let mut input = VmDesiredStateInput {
+        vm_id: vm_id.clone(),
+        node_id: None,
+        display_name: "vm-balloon-store".into(),
+        tenant_id: None,
+        placement_policy: None,
+        desired_generation: Generation::new(5),
+        desired_status: Some("Running".into()),
+        requested_by: Some("tester".into()),
+        updated_by: Some("tester".into()),
+        target_node_id: None,
+        cpu_count: Some(2),
+        memory_bytes: Some(4096),
+        image_ref: Some("img".into()),
+        boot_mode: None,
+        desired_power_state: Some("Running".into()),
+        vsock_enabled: None,
+        balloon: Some(balloon),
+        platform_uuid: None,
+        requested_unix_ms: 1_000,
+        boot: None,
+    };
+    repo.upsert_vm(&input, None).await.unwrap();
+    let stored: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT balloon_enabled, balloon_size_bytes, balloon_deflate_on_oom, \
+                balloon_free_page_reporting FROM vm_desired_state WHERE vm_id = ?",
+    )
+    .bind(vm_id.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, (Some(1), Some(512), Some(0), Some(1)));
+
+    // A later upsert omitting balloon must preserve the configured device.
+    input.desired_generation = Generation::new(6);
+    input.requested_unix_ms = 2_000;
+    input.balloon = None;
+    repo.upsert_vm(&input, None).await.unwrap();
+    let preserved: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT balloon_enabled, balloon_size_bytes, balloon_deflate_on_oom, \
+                balloon_free_page_reporting FROM vm_desired_state WHERE vm_id = ?",
+    )
+    .bind(vm_id.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(preserved, (Some(1), Some(512), Some(0), Some(1)));
+
+    let target = |generation: u64, size: u64| VmBalloonTargetPatchInput {
+        vm_id: vm_id.clone(),
+        balloon_size_bytes: size,
+        desired_generation: Generation::new(generation),
+        requested_by: Some("tester".into()),
+        target_node_id: None,
+        requested_unix_ms: 3_000 + generation as i64,
+    };
+    repo.set_vm_balloon_target(&target(7, 1024), None)
+        .await
+        .unwrap();
+    let patched: (i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT desired_generation, balloon_enabled, balloon_size_bytes, \
+                balloon_deflate_on_oom, balloon_free_page_reporting \
+         FROM vm_desired_state WHERE vm_id = ?",
+    )
+    .bind(vm_id.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(patched, (7, Some(1), Some(1024), Some(0), Some(1)));
+
+    assert!(matches!(
+        repo.set_vm_balloon_target(&target(6, 2048), None).await,
+        Err(StoreError::StaleGeneration { .. })
+    ));
+    assert!(matches!(
+        repo.set_vm_balloon_target(&target(8, i64::MAX as u64 + 1), None)
+            .await,
+        Err(StoreError::InvalidConfiguration { .. })
+    ));
+
+    // A VM without a configured balloon refuses the target patch.
+    let plain_id = ResourceId::new("vm-balloon-absent").unwrap();
+    let mut plain = input.clone();
+    plain.vm_id = plain_id.clone();
+    plain.balloon = None;
+    repo.upsert_vm(&plain, None).await.unwrap();
+    let plain_patch = VmBalloonTargetPatchInput {
+        vm_id: plain_id,
+        balloon_size_bytes: 0,
+        desired_generation: Generation::new(9),
+        requested_by: Some("tester".into()),
+        target_node_id: None,
+        requested_unix_ms: 9_000,
+    };
+    assert!(matches!(
+        repo.set_vm_balloon_target(&plain_patch, None).await,
+        Err(StoreError::InvalidConfiguration { .. })
+    ));
 }

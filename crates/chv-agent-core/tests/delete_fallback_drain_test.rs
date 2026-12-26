@@ -31,6 +31,7 @@ use tempfile::TempDir;
 
 fn definition(vm_id: &str) -> VmDefinition {
     VmDefinition {
+        balloon: None,
         id: VmId::new(vm_id).expect("vm id"),
 
         display_name: None,

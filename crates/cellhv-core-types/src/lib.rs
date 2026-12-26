@@ -27,6 +27,7 @@ pub use boot::{
     validate_sha256_digest, BootArtifactMediaType, BootArtifactRef, BootArtifactSetManifest,
     BootArtifactSetRef, BootSpec, VmBootSpecV1, MAX_BOOT_CMDLINE_BYTES, MAX_KERNEL_RELEASE_BYTES,
 };
+pub use chv_common::balloon::BalloonConfig;
 pub use chv_common::hypervisor::{
     CoreScheduling, CpuTopology, PerformanceProfile, ResolvedCpuPlacement, MAX_SUPPORTED_VCPUS,
 };
@@ -1650,6 +1651,10 @@ impl TryFrom<RawNetworkAttachmentRef> for NetworkAttachmentRef {
 pub enum UpdateVmEffect {
     MetadataOnly,
     ComputeChanged,
+    /// #1254: compute is unchanged and only the virtio-balloon target
+    /// (`size_bytes`) changed. The runtime executes the live balloon resize
+    /// seam, never the compute update path.
+    BalloonTargetChanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1697,6 +1702,11 @@ pub struct VmDefinition {
     /// `None -> Some` exactly once at dispatch, and once set it is immutable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<PlatformIdentity>,
+    /// #1254: optional virtio-balloon config, mirrored verbatim from the
+    /// legacy spec. Absent ⇒ no device. Device features are create-time
+    /// immutable; only `size_bytes` is mutable after create.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balloon: Option<chv_common::balloon::BalloonConfig>,
 }
 
 /// Core mirror of the vsock device opt-in (see [`VmDefinition::vsock`]).
@@ -1844,6 +1854,8 @@ struct RawVmDefinition {
     vsock: Option<VsockDeviceSpec>,
     #[serde(default)]
     platform: Option<PlatformIdentity>,
+    #[serde(default)]
+    balloon: Option<chv_common::balloon::BalloonConfig>,
 }
 
 impl TryFrom<RawVmDefinition> for VmDefinition {
@@ -1867,6 +1879,7 @@ impl TryFrom<RawVmDefinition> for VmDefinition {
             hypervisor_tuning: raw.hypervisor_tuning,
             vsock: raw.vsock,
             platform: raw.platform,
+            balloon: raw.balloon,
         };
         value.validate()?;
         Ok(value)
@@ -1954,6 +1967,14 @@ impl VmDefinition {
                 .validate_with_vm_id(self.id.as_str())
                 .map_err(|reason| ChvError::InvalidArgument {
                     field: "vm.platform".to_string(),
+                    reason,
+                })?;
+        }
+        if let Some(balloon) = &self.balloon {
+            balloon
+                .validate_for_memory(self.compute.memory_bytes)
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "vm.balloon".to_string(),
                     reason,
                 })?;
         }
@@ -2557,6 +2578,7 @@ mod tests {
     #[test]
     fn vm_definition_round_trips() {
         let definition = VmDefinition {
+            balloon: None,
             id: VmId::new("vm-1").unwrap(),
 
             display_name: None,
@@ -2668,6 +2690,7 @@ mod tests {
     #[test]
     fn migration_definition_validation_refuses_invalid_disk_qos() {
         let definition = VmDefinition {
+            balloon: None,
             id: VmId::new("vm-qos-invalid").unwrap(),
             display_name: None,
             description: None,
@@ -2917,6 +2940,7 @@ mod tests {
         // addressing on the NIC, and userdata/tuning on the definition all
         // survive a round trip.
         let definition = VmDefinition {
+            balloon: None,
             id: VmId::new("vm-1").unwrap(),
 
             display_name: None,
@@ -3029,6 +3053,7 @@ mod tests {
         let reparsed: VmDefinition = serde_json::from_str(&encoded).unwrap();
         assert_eq!(reparsed, decoded);
         let none_encoded = serde_json::to_string(&VmDefinition {
+            balloon: None,
             vsock: None,
             ..decoded.clone()
         })
@@ -3177,6 +3202,7 @@ mod tests {
     #[test]
     fn vm_definition_validation_rejects_invalid_tuning() {
         let mut definition = VmDefinition {
+            balloon: None,
             id: VmId::new("vm-1").unwrap(),
 
             display_name: None,
@@ -3276,6 +3302,7 @@ mod tests {
                 l2: None,
             };
         let definition_with = |networks: Vec<NetworkAttachmentRef>| VmDefinition {
+            balloon: None,
             id: VmId::new("vm-1").unwrap(),
             display_name: None,
             description: None,
@@ -4673,5 +4700,53 @@ mod tests {
                 "{label} must be refused before destination rebuild: {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn balloon_is_additive_opt_in_and_bounded_by_memory() {
+        let definition: VmDefinition = serde_json::from_value(serde_json::json!({
+            "id": "vm-balloon",
+            "name": "vm-balloon",
+            "boot": {"kernel": "kernel-ref"},
+            "compute": {"vcpus": 2, "memory_bytes": 1024},
+            "storage": [],
+            "networks": [],
+            "requested_power_state": "stopped",
+            "observed_power_state": "unknown",
+            "resource_version": 1
+        }))
+        .unwrap();
+        assert_eq!(definition.balloon, None);
+        let absent = serde_json::to_value(&definition).unwrap();
+        assert!(
+            absent.get("balloon").is_none(),
+            "absent balloon must omit the key: {absent}"
+        );
+
+        let mut configured = definition.clone();
+        configured.balloon = Some(chv_common::balloon::BalloonConfig::default());
+        let encoded = serde_json::to_value(&configured).unwrap();
+        let decoded: VmDefinition = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, configured);
+
+        let mut invalid = configured.clone();
+        invalid.balloon = Some(chv_common::balloon::BalloonConfig {
+            size_bytes: 1024,
+            ..Default::default()
+        });
+        assert!(
+            invalid.validate().is_err(),
+            "balloon at RAM must be refused"
+        );
+
+        let mut disabled = configured.clone();
+        disabled.balloon = Some(chv_common::balloon::BalloonConfig {
+            enabled: false,
+            ..Default::default()
+        });
+        assert!(
+            disabled.validate().is_err(),
+            "enabled:false must be refused"
+        );
     }
 }

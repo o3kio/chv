@@ -53,6 +53,7 @@ fn base_submission(vm_id: &str, op_id: &str, command: MutationCommand) -> Submit
 
 fn create_submission(vm_id: &str, op_id: &str) -> SubmitMutation {
     let definition = VmDefinition {
+        balloon: None,
         id: VmId::new(vm_id).unwrap(),
 
         display_name: None,

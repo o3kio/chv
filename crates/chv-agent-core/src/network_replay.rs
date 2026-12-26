@@ -223,6 +223,7 @@ mod tests {
 
     fn definition(vm_id: &str, networks: Vec<NetworkAttachmentRef>) -> VmDefinition {
         VmDefinition {
+            balloon: None,
             id: VmId::new(vm_id).unwrap(),
 
             display_name: None,

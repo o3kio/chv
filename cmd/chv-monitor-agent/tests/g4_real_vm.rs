@@ -861,6 +861,7 @@ async fn g4_real_vm_collectors_checks_and_plugin_constraints() {
     // network-config) and the rig's cloud-config userdata (ssh key +
     // the loopback HTTP unit).
     let config = chv_hypervisor_api::VmConfig {
+        balloon: None,
         vm_id: VM_ID.to_string(),
         cpus: 2,
         memory_bytes: 512 * 1024 * 1024,

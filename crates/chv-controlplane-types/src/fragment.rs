@@ -37,6 +37,10 @@ pub struct VmSpec {
     pub image_ref: Option<String>,
     pub boot_mode: Option<String>,
     pub desired_power_state: Option<String>,
+    /// #1254: additive opt-in virtio-balloon configuration. Absent preserves
+    /// pre-#1254 fragment bytes and behavior identical (no device).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balloon: Option<chv_common::balloon::BalloonConfig>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
