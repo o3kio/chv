@@ -750,19 +750,90 @@ pub fn clear_pin(vm_dir: &Path) -> Result<(), MarkerReadError> {
     Ok(())
 }
 
+/// Derive the allowed `memory-ranges` artifact size from the snapshot config.
+///
+/// Cloud Hypervisor v53 writes a guest-memory image whose length matches the
+/// configured RAM (plus any hotplug allocations). Parsing the strict config
+/// here ties the bound to the snapshot being validated instead of imposing a
+/// fixed small-VM cap that made realistic guests unrestorable. The result is
+/// clamped to an independent absolute ceiling so an untrusted snapshot config
+/// cannot make the bound unbounded.
+fn snapshot_memory_ranges_max_bytes(config_bytes: &[u8]) -> Result<u64, String> {
+    let config = parse_strict_json(config_bytes, "snapshot config.json")?;
+    let Some(memory) = config.get("memory") else {
+        return Ok(MAX_SNAPSHOT_MEMORY_RANGES_BYTES);
+    };
+    let object = memory
+        .as_object()
+        .ok_or_else(|| "snapshot config.json memory must be an object".to_string())?;
+    let Some(size) = object.get("size") else {
+        return Ok(MAX_SNAPSHOT_MEMORY_RANGES_BYTES);
+    };
+    let size = size.as_u64().ok_or_else(|| {
+        "snapshot config.json memory.size must be a non-negative integer".to_string()
+    })?;
+    let mut bound = size.max(MAX_SNAPSHOT_MEMORY_RANGES_BYTES);
+    for key in ["hotplug_size", "hotplugged_size"] {
+        let Some(value) = object.get(key) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        let extra = value.as_u64().ok_or_else(|| {
+            format!("snapshot config.json memory.{key} must be a non-negative integer")
+        })?;
+        bound = bound
+            .checked_add(extra)
+            .ok_or_else(|| "snapshot memory-ranges size bound overflow".to_string())?;
+    }
+    Ok(bound.min(MAX_SNAPSHOT_MEMORY_RANGES_ABSOLUTE_BYTES))
+}
+
 /// Stream-fingerprint the three required snapshot artifacts in `snapshot_dir`
 /// through no-follow directory/file descriptors.
 pub fn fingerprint_snapshot_dir(
     snapshot_dir: &Path,
 ) -> Result<Vec<chv_common::restore_pin::SnapshotFileFingerprint>, String> {
     let dir_fd = open_dir_path_no_follow(snapshot_dir, "snapshot directory")?;
+    let config_bytes = read_named_regular_file(
+        dir_fd.as_raw_fd(),
+        SNAPSHOT_CONFIG_FILE,
+        MAX_SNAPSHOT_JSON_BYTES,
+        "snapshot config.json",
+    )?;
+    let memory_ranges_max = snapshot_memory_ranges_max_bytes(&config_bytes)?;
     let mut out = Vec::with_capacity(SNAPSHOT_ARTIFACTS.len());
     let mut buffer = vec![0u8; STAGE_COPY_CHUNK_BYTES];
     for (name, max_bytes, label) in SNAPSHOT_ARTIFACTS {
-        let (file, expected_len) =
+        let max_bytes = if name == SNAPSHOT_MEMORY_RANGES_FILE {
+            memory_ranges_max
+        } else {
+            max_bytes
+        };
+        let (mut file, expected_len) =
             open_named_regular_file(dir_fd.as_raw_fd(), name, max_bytes, label)?;
-        let mut file = file;
         let mut hasher = chv_common::Sha256Hasher::new();
+        if name == SNAPSHOT_CONFIG_FILE {
+            // Hash the same config bytes that derived the memory-ranges bound;
+            // reject a config that changed after that read instead of pinning
+            // a fingerprint that does not match the derived limit.
+            let mut current = Vec::new();
+            (&file)
+                .take(MAX_SNAPSHOT_JSON_BYTES.saturating_add(1))
+                .read_to_end(&mut current)
+                .map_err(|error| format!("cannot read {label}: {error}"))?;
+            if expected_len != config_bytes.len() as u64 || current != config_bytes {
+                return Err(format!("{label} changed while being fingerprinted"));
+            }
+            hasher.update(&config_bytes);
+            out.push(chv_common::restore_pin::SnapshotFileFingerprint {
+                name: name.to_string(),
+                size: config_bytes.len() as u64,
+                sha256: hasher.finalize_hex(),
+            });
+            continue;
+        }
         let mut total = 0u64;
         loop {
             let read = file
@@ -819,8 +890,16 @@ pub const SNAPSHOT_STATE_FILE: &str = "state.json";
 pub const SNAPSHOT_MEMORY_RANGES_FILE: &str = "memory-ranges";
 /// Bounded read limit for snapshot JSON artifacts.
 pub const MAX_SNAPSHOT_JSON_BYTES: u64 = 4 * 1024 * 1024;
-/// Bound on the opaque memory-ranges metadata file.
+/// Minimum bound on the Cloud Hypervisor v53 `memory-ranges` guest-memory
+/// image. In CH v53 the artifact length tracks configured guest RAM (not a
+/// small metadata header), so the real limit is derived from the validated
+/// snapshot config's memory size; this floor keeps small fixtures bounded and
+/// rejects clearly oversized files even when config memory lacks a size.
 pub const MAX_SNAPSHOT_MEMORY_RANGES_BYTES: u64 = 256 * 1024 * 1024;
+/// Independent absolute ceiling (1 TiB) for the config-derived
+/// `memory-ranges` bound. The snapshot config is untrusted input, so its
+/// declared memory size must never make the bound unbounded.
+pub const MAX_SNAPSHOT_MEMORY_RANGES_ABSOLUTE_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 const MAX_SNAPSHOT_PATH_BYTES_FOR_RESOLVE: usize = 4096;
 const SNAPSHOT_ARTIFACTS: [(&str, u64, &str); 3] = [
     (
@@ -1435,13 +1514,14 @@ pub fn inspect_confined_snapshot(
         MAX_SNAPSHOT_JSON_BYTES,
         "snapshot state.json",
     )?;
+    let config = validate_snapshot_artifacts(&config_bytes, &state_bytes)?;
+    let memory_ranges_max = snapshot_memory_ranges_max_bytes(&config_bytes)?;
     validate_named_regular_file(
         pinned.leaf_fd.as_raw_fd(),
         SNAPSHOT_MEMORY_RANGES_FILE,
-        MAX_SNAPSHOT_MEMORY_RANGES_BYTES,
+        memory_ranges_max,
         "snapshot memory-ranges",
     )?;
-    let config = validate_snapshot_artifacts(&config_bytes, &state_bytes)?;
     Ok(InspectedSnapshot {
         canonical_path: pinned.canonical_path,
         config,
@@ -2370,13 +2450,14 @@ pub fn stage_confined_snapshot(
         MAX_SNAPSHOT_JSON_BYTES,
         "snapshot state.json",
     )?;
+    validate_snapshot_artifacts(&config_bytes, &state_bytes)?;
+    let memory_ranges_max = snapshot_memory_ranges_max_bytes(&config_bytes)?;
     validate_named_regular_file(
         pinned.leaf_fd.as_raw_fd(),
         SNAPSHOT_MEMORY_RANGES_FILE,
-        MAX_SNAPSHOT_MEMORY_RANGES_BYTES,
+        memory_ranges_max,
         "snapshot memory-ranges",
     )?;
-    validate_snapshot_artifacts(&config_bytes, &state_bytes)?;
 
     let (staging_dir_fd, staging_name) = make_staging_dir(pinned.vm_dir_fd.as_raw_fd())?;
     let handle = StagingHandle {
@@ -2387,6 +2468,11 @@ pub fn stage_confined_snapshot(
     let staging_path = pinned.canonical_vm_dir.join(&staging_name);
     let result = (|| -> Result<serde_json::Value, String> {
         for (name, max_bytes, label) in SNAPSHOT_ARTIFACTS {
+            let max_bytes = if name == SNAPSHOT_MEMORY_RANGES_FILE {
+                memory_ranges_max
+            } else {
+                max_bytes
+            };
             let expected = match name {
                 SNAPSHOT_CONFIG_FILE => Some(config_bytes.as_slice()),
                 SNAPSHOT_STATE_FILE => Some(state_bytes.as_slice()),
@@ -8242,6 +8328,51 @@ mod tests {
             leftovers.is_empty(),
             "rejected oversized memory-ranges must leave no staging dirs: {leftovers:?}"
         );
+    }
+
+    #[test]
+    fn memory_ranges_limit_tracks_config_memory_size() {
+        assert_eq!(
+            snapshot_memory_ranges_max_bytes(br#"{"memory":{"size":4294967296}}"#).unwrap(),
+            4 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            snapshot_memory_ranges_max_bytes(
+                br#"{"memory":{"size":1073741824,"hotplug_size":1073741824,"hotplugged_size":1024}}"#
+            )
+            .unwrap(),
+            2 * 1024 * 1024 * 1024 + 1024
+        );
+        assert_eq!(
+            snapshot_memory_ranges_max_bytes(br#"{"cpus":{}}"#).unwrap(),
+            MAX_SNAPSHOT_MEMORY_RANGES_BYTES
+        );
+        assert_eq!(
+            snapshot_memory_ranges_max_bytes(br#"{"memory":{"size":18446744073709551615}}"#)
+                .unwrap(),
+            MAX_SNAPSHOT_MEMORY_RANGES_ABSOLUTE_BYTES,
+            "untrusted config memory must be clamped to the absolute ceiling"
+        );
+        assert!(snapshot_memory_ranges_max_bytes(br#"{"memory":{"size":-1}}"#).is_err());
+        assert!(snapshot_memory_ranges_max_bytes(
+            br#"{"memory":{"size":18446744073709551615,"hotplug_size":1}}"#
+        )
+        .is_err());
+
+        // Inspect accepts a CH-v53-sized guest memory image up to configured
+        // RAM without reading or buffering it, and rejects one page beyond.
+        let ctx = snapshot_ctx("vm-1");
+        let config_path = ctx.snapshot.join(SNAPSHOT_CONFIG_FILE);
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        let four_gib = 4u64 * 1024 * 1024 * 1024;
+        config["memory"]["size"] = serde_json::json!(four_gib);
+        fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let memory = File::create(ctx.snapshot.join(SNAPSHOT_MEMORY_RANGES_FILE)).unwrap();
+        memory.set_len(four_gib).unwrap();
+        assert!(inspect_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").is_ok());
+        memory.set_len(four_gib + 1).unwrap();
+        assert!(inspect_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").is_err());
     }
 
     /// #1252a: disk/net queue defaults normalize equal to absent, non-default
