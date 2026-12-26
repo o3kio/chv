@@ -2,7 +2,9 @@
 
 ## Status
 
-Proposed — 2026-12-08. Drafted for the `cluster-1.0` program
+Proposed — 2026-12-08; amended 2026-12-26 by
+[ADR-056](056-migration-memory-stream-tls.md) (native TLS migration memory
+stream, design-only until L3b). Drafted for the `cluster-1.0` program
 ([brief](../../plans/2026-12-08-chv-cluster-program-brief.md) D3) and its
 timeline ([transition plan](../../plans/2026-11-02-multihost-and-volvisor-transition.md)).
 
@@ -23,6 +25,11 @@ Relationship to existing decisions:
   dirty-bitmap problem is not on the path.
 - **Consumes** [ADR-032](032-cluster-network-vlan-model.md) for the migration
   network, guest-network L2 continuity, GARP, and MTU checks.
+- **Amended by** [ADR-056](056-migration-memory-stream-tls.md) (design-only):
+  for `tcp:` memory streams the stream MUST use Cloud Hypervisor v53 native
+  mTLS via `tls_dir` with a dedicated migration CA, no unencrypted fallback,
+  and fail-closed preflight; D-CL7 isolation remains mandatory in addition.
+  `unix:` same-node migration and the stord disk channel are unchanged.
 - **Consumed by** [ADR-035](035-rolling-upgrade-and-cluster-compatibility.md)
   (drain evacuates VMs with this mode). The former ADR-034 HA-lite consumer is
   superseded by ADR-051/E14; live-migration ownership/lease invariants remain
@@ -83,9 +90,12 @@ Memory-only migration is not "just send-migration". The hard parts are:
   volumes are raw by ADR-031 (`process.rs:1888-1903`).
 - `pause_first` is a disk concept (`proto/controlplane/control-plane-node.proto:708-717`),
   not the memory cutover.
-- Migration uses plaintext TCP on ports 49152–49200
-  (`crates/chv-agent-core/src/migration.rs:22-23,57-68,70-78`); CHV has no TLS
-  for this socket.
+- Migration uses TCP on ports 49152–49200
+  (`crates/chv-agent-core/src/migration.rs:22-23,57-68,70-78`). At the time of
+  this ADR CHV sent that stream in plaintext and had no TLS for this socket;
+  [ADR-056](056-migration-memory-stream-tls.md) (design-only) now requires CH
+  v53 native mTLS via `tls_dir` for every `tcp:` stream, while the pre-L3b tree
+  remains plaintext until implemented.
 - Preflight checks heartbeat and destination schedulability but explicitly has
   **no destination capacity check** (`live-migration-spec.md:81-83`).
 - The only overlay interaction is post-migration GARP
@@ -218,7 +228,10 @@ recheck: state may have changed between admission and dispatch.
 12. The destination tap can be pre-created and attached to the correct bridge
     before the pause.
 13. The migration channel (49152–49200) is reachable source→destination and
-    satisfies the transport rule in §7.
+    satisfies the transport rule in §7: for `tcp:`, mandatory D-CL7 isolation
+    **and** ADR-056 native TLS capability/material validation on both nodes
+    (refused before journaling with `MIGRATION_TLS_*` when missing/invalid/
+    expired/mismatched); `unix:` same-node is unchanged.
 
 **Operations**
 
@@ -332,19 +345,35 @@ Rules:
 
 ### 7. Transport and isolation
 
-Cloud Hypervisor's migration socket is plaintext TCP. CHV does not wrap it in
-TLS today (`migration.rs:70-78`).
+**Amended by [ADR-056](056-migration-memory-stream-tls.md) (design-only,
+2026-12-26).** At the time of this ADR Cloud Hypervisor's migration socket was
+plaintext TCP and CHV did not wrap it in TLS (`migration.rs:70-78`). The pinned
+Cloud Hypervisor v53 now supports native mutual TLS through `tls_dir`, and
+ADR-056 requires it for every `tcp:` memory stream. Until L3b implements
+ADR-056, the current tree remains plaintext TCP and the D-CL7 isolation rule
+below is the transport control.
 
 - `shared_storage_memory` migration MUST run on an isolated migration L2/L3: a
   dedicated VLAN with no tenant or management access (ADR-032 role
   `migration`), or a WireGuard/IPsec tunnel dedicated to migration traffic.
-  There is **no `transport_security` toggle and no insecure override**: the
-  stream is plaintext, so the boundary is the security control (D-CL7).
-- The control plane MUST refuse the mode (`MIGRATION_NETWORK_UNISOLATED`) when
-  the configured channel is neither isolated nor tunneled, before journaling.
+  There is **no `transport_security` toggle and no insecure override**: D-CL7 is
+  unconditional, and the control plane MUST refuse the mode
+  (`MIGRATION_NETWORK_UNISOLATED`) when the configured channel is neither
+  isolated nor tunneled, before journaling.
+- For `tcp:`, ADR-056 additionally requires a role-correct, agent-materialized,
+  confined per-migration `tls_dir` snapshot (`ca-cert.pem` plus client or
+  server cert/key; directories `0700`, files `0600`), a dedicated migration CA,
+  and agent-local CSR-issued keys. Missing/malformed/expired/mismatched
+  material is refused before journaling/`migration_intent` with the contract
+  §5.1 `MIGRATION_TLS_*` codes; there is no unencrypted fallback for `tcp:` and
+  no plaintext retry. TLS is **not** a replacement for isolation; both controls
+  are mandatory. `unix:` same-node migration is unchanged.
 - The migration VLAN must not be reachable from tenant or management networks;
-  the qualification gate proves the stream is confined. TLS on the migration
-  socket is a future option, not part of this ADR.
+  qualification gate 8 proves the stream is confined and, per ADR-056, that
+  captured `tcp:` migration traffic carries TLS records with no plaintext guest
+  memory. Native `tls_dir` supersedes the earlier "TLS is a future option"
+  position; a TLS-terminating proxy remains rejected because CH v53 provides
+  native mTLS.
 
 ### 8. What this does not claim
 
@@ -359,6 +388,10 @@ TLS today (`migration.rs:70-78`).
   with a local seed ISO, SR-IOV, NAT, or overlay NIC is not migratable.
 - **Concurrent migrations** are bounded by the existing per-node in-flight
   limits and the migration port pool; this ADR does not raise them.
+- **No transport-encryption claim from this ADR alone.** Native TLS for `tcp:`
+  memory streams is designed in ADR-056 (design-only until L3b); until that
+  implementation and qualification evidence land, the stream is not claimed
+  encrypted.
 
 ### 9. Blackout target and measurement
 
@@ -396,8 +429,10 @@ wrappers, so v1 does not claim one.
 - A shared-storage outage affects every VM on the export; migration cannot
   help because the destination has no disk either.
 - Raw-only and no qcow2 reduce flexibility for migratable VMs.
-- Plaintext transport requires network isolation, which is operator work and a
-  new failure mode when the migration VLAN is misconfigured.
+- In the pre-L3b tree, plaintext transport requires network isolation, which is
+  operator work and a new failure mode when the migration VLAN is misconfigured.
+  ADR-056 adds mandatory native mTLS and a fourth trust domain (migration CA)
+  to provision, rotate, and qualify; isolation remains required in addition.
 - Post-cutover failures have no automatic recovery; they are operator events
   by design.
 - CPU compatibility refusal will reject some heterogeneous fleets that
@@ -411,7 +446,7 @@ wrappers, so v1 does not claim one.
 | Preflight misses a local disk (seed ISO, extra device) | Medium | Critical (guest corruption/panic) | Enumerate every disk source, not just volumes; refuse unknown devices; test with a seed ISO |
 | CPU feature mismatch passes preflight and fails resume | Medium | High | Explicit CPU baseline check; homogeneous-fleet qualification; negative test with masked features |
 | Post-cutover failure leaves no owner | Medium | High (outage) | Destination keeps lease and state; `Failed` is operator-visible; backup/restore path; no auto-rollback |
-| Migration stream exposed on shared L2 | Medium | High (memory disclosure) | Dedicated migration VLAN or WireGuard/IPsec; refuse a non-isolated channel unconditionally; capture test |
+| Migration stream exposed on shared L2 | Medium | High (memory disclosure) | Dedicated migration VLAN or WireGuard/IPsec; refuse a non-isolated channel unconditionally; ADR-056 native mTLS for `tcp:` (design-only until L3b); capture test proves isolation and TLS/no plaintext |
 | Blackout exceeds 5 s under load | Medium | Medium | Measure, cap guest size in the profile, qualify on 10 GbE, report per-migration |
 | #656 gate is weakened by mistake for local_precopy | Low | Critical | Mode is explicit and orthogonal; `local_precopy` tests unchanged; negative test that `shared` refuses a local disk |
 | NFS latency makes the final memory round slow | Medium | Medium | Preflight export health/latency; blackout measurement; document the profile |
@@ -427,7 +462,7 @@ wrappers, so v1 does not claim one.
 | Ceph RBD / iSCSI as the substrate | Unqualified in CHV, and requires infrastructure the target site does not run (ADR-031 alternatives). |
 | Cold migration (stop, copy, start) | Simple but downtime equals the disk copy; defeats the purpose of the program. Remains the fallback for non-migratable VMs. |
 | Provider-managed migration (libvirt) | ADR-018 keeps delegation out of the core path; CHV's own cutover is the qualified mechanism. |
-| TLS on the migration socket now | Would be better, but Cloud Hypervisor's migration socket protocol is not TLS; adding a proxy is a separate project. Isolation is the v1 control. |
+| TLS terminator/proxy in front of Cloud Hypervisor | At v43 the migration socket had no TLS and a proxy would add a data-path component; the pinned Cloud Hypervisor v53 provides native mTLS via `tls_dir`, which [ADR-056](056-migration-memory-stream-tls.md) requires for `tcp:` instead of a proxy. |
 | Zero-downtime claim via multi-queue/early resume | Not measured, not implemented; claiming it would be dishonest. |
 
 ## Implementation plan
@@ -513,9 +548,15 @@ Evidence artifacts under `docs/evidence/cluster-1.0/033-live-migration/`.
 7. **CP restart mid-migration**: restart during `Prepared`, `Transferring`, and
    after cutover; rows reconcile per D-CL2, operator-only for ambiguity, no
    auto-resume, and activation/placement complete after cutover.
-8. **Transport isolation**: capture on the migration VLAN shows the memory
-   stream confined; a tenant VM cannot reach the migration port range; a
-   non-isolated or shared-management channel is refused unconditionally.
+8. **Transport isolation and native TLS**: capture on the migration VLAN shows
+   the memory stream confined; a tenant VM cannot reach the migration port
+   range; a non-isolated or shared-management channel is refused
+   unconditionally. Per ADR-056 (design-only until L3b), `tcp:` capture also
+   shows TLS records and **no plaintext guest memory**; missing/invalid/expired
+   material is refused before journaling/`migration_intent`; a mismatched CA
+   fails the handshake with the source `Running`/resumable and attributable
+   logs; rotation during an in-flight migration leaves its snapshot intact;
+   `unix:` remains unchanged.
 9. **Network continuity**: GARP observed after cutover; guest ping resumes
    within blackout; switch MAC table moves; no duplicate IP.
 10. **Repeatability**: 20 migrations with no leaked ports, taps, or leases and
@@ -533,6 +574,8 @@ Evidence artifacts under `docs/evidence/cluster-1.0/033-live-migration/`.
 - [`../cluster/core-managed-live-migration-design.md`](../cluster/core-managed-live-migration-design.md)
   (Proposed Phase 7 P7-2 addendum for Core-managed authority and explicit
   drain/re-homing; design only, no behavior or qualification claim)
+- [ADR-056 — Native TLS for the Cloud Hypervisor Migration Memory Stream](056-migration-memory-stream-tls.md)
+  (design-only amendment for `tcp:` native mTLS; D-CL7 remains mandatory)
 - [ADR-032 — Cluster Network and VLAN Model](032-cluster-network-vlan-model.md)
 - [ADR-034 — HA Fencing and Failure Recovery](034-ha-fencing-and-failure-recovery.md)
   (superseded by ADR-051; ownership/lease invariants remain in force)

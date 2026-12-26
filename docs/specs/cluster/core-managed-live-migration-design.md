@@ -7,7 +7,9 @@ is claimed by this document.
 §2.2 (P7-2), resolving the design gates for P7-3 through P7-6.
 **Extends:** [`live-migration-cluster-spec.md`](live-migration-cluster-spec.md)
 and [`chv-live-migration-v1`](../contracts/chv-live-migration-v1.md), within
-[ADR-033](../adr/033-live-migration-shared-storage.md). Those documents remain
+[ADR-033](../adr/033-live-migration-shared-storage.md), as amended by
+[ADR-056](../adr/056-migration-memory-stream-tls.md) (design-only until L3b)
+for native TLS on `tcp:` memory streams. Those documents remain
 authoritative for the migration protocol, phases, typed refusal registry,
 cutover rules, and lease mechanics; this addendum decides how that protocol is
 hosted under CellHV Core authority and how explicit node re-homing uses it.
@@ -48,7 +50,11 @@ It does **not**:
 - claim release qualification, production readiness, blackout targets, or
   that the operator WireGuard lab tunnel is an E03 VLAN qualification; or
 - change the disposition status of any row in
-  [`legacy-authority-retirement.md`](../ops/legacy-authority-retirement.md).
+  [`legacy-authority-retirement.md`](../ops/legacy-authority-retirement.md);
+- claim that native TLS for the Cloud Hypervisor migration memory stream
+  (ADR-056) is implemented or qualified. Until L3b lands, the current tree and
+  the existing lab lane remain plaintext TCP under mandatory D-CL7 isolation,
+  and this addendum does not describe the stream as encrypted.
 
 ## 2. Verified baseline facts
 
@@ -268,7 +274,7 @@ must have one authoritative enforcement point plus defense-in-depth checks:
 | **Cancel before/after send** | CP cancel tombstone/cancel request scoped to dispatch; before send rollback deletes destination/releases tickets; after send (including after durable destination `receiver_ready_at`) cancel only requests safe stop/forward completion, never rollback/resume; in-flight CH task is not force-dropped. | Core cancel is idempotent; `null`/unknown task counts as already absent; cancellation marker is consumed at safe points; executor/task cancellation must not clear intent or make post-send source startable; destination rollback/refusal is forbidden once `receiver_ready_at` is durable. Bounded stop confirmation mirrors existing agent behavior. | Pre-send → `RolledBack`; post-send / post-receiver-ready → `NeedsAttention`/forward only. |
 | **Reaper / stall** | CP reaper keys on durable progress/`updated_at` and cutover/send markers; pre-send stale shared rows release tickets and clean standby; post-send/unknown rows go to `NeedsAttention`/blocked, never rollback; agent cancels queued durably; no auto retry of deterministic refusals. | Core operations expose status/progress so CP can distinguish in-flight from stalled; restart produces `InspectRequired`; CP reaper/cancel must not assume a Core task was force-dropped; operator resolution is explicit. | Bounded cleanup retries; alert on stuck rows; no source resume after send. |
 | **Idempotency / fencing / placement conflicts** | CP `operation_id` keys migration row; changed payload under same key → conflict; one active row per VM; `expected_placement_generation` fence; placement commit atomic with `Completed`; migration rows with unknown mode/lane refused on downgrade. | Core `(scope,key)` replay returns original acceptance; same key different fingerprint ≠ replay; expected version/generation/authority mismatch refuses before side effect; duplicate role operation cannot start a second send/receive/standby; stale attempt tokens cannot finish another attempt. | Existing contract codes only: `MIGRATION_IN_PROGRESS`, `MIGRATION_PRECONDITION_FAILED`, `MIGRATION_LEASE_CONFLICT`, `MIGRATION_DEST_CONFLICT`, `CONFLICT` family; no invented refusal code. |
-| **Typed refusals / network isolation** | Normative registry `chv-live-migration-v1` §5.1/§5.2; `MIGRATION_NETWORK_UNISOLATED` is unconditional and has no toggle; preflight refused before journaling; deterministic refusals are terminal. | Core preflight/executor re-validates every applicable refusal with fresh local state (including O_DIRECT proof, receiver URL bind/validation, standby/ticket authority, destination conflict) and preserves the contract code through Core results/`chv-errors`; unknown mode/unsupported capability fails closed. | Deterministic refusal → terminal `Failed`/`Refused` before side effect (or contract-allowed post-preflight `NeedsAttention` when agent contradicts CP spec); reaper never retries it. |
+| **Typed refusals / network isolation / native TLS** | Normative registry `chv-live-migration-v1` §5.1/§5.2; `MIGRATION_NETWORK_UNISOLATED` is unconditional and has no toggle; for `tcp:`, ADR-056 (design-only until L3b) additionally requires native mTLS `tls_dir` material and fail-closed `MIGRATION_TLS_*` preflight; preflight refused before journaling; deterministic refusals are terminal. | Core preflight/executor re-validates every applicable refusal with fresh local state (including O_DIRECT proof, receiver URL bind/validation, standby/ticket authority, destination conflict, and for `tcp:` migration-TLS capability/CA/material/expiry/trust/SAN) and preserves the contract code through Core results/`chv-errors`; unknown mode/unsupported capability fails closed. | Deterministic refusal → terminal `Failed`/`Refused` before side effect (or contract-allowed post-preflight `NeedsAttention` when agent contradicts CP spec); reaper never retries it; no plaintext fallback or TLS-error-string source resume. |
 | **No legacy downgrade / mixed version** | Contract §7 rule 2/5; explicit mode required; `migration.live` remains fenced on legacy; CP must not silently fall back to `local_precopy`/legacy replay when Core path is unavailable. | Capability/authority mismatch refuses typed before dispatch; core-managed `migrate_vm`/`cancel_migration` route only to Core; legacy handlers unchanged for explicit legacy nodes; core-managed rows are linked to Core operation identity and are refused on unsupported downgrade. | Fail closed; no silent lane entry or downgrade. |
 
 The network-isolation check is unconditional as specified in
@@ -279,7 +285,13 @@ explicit, not derived from management/public interfaces; preflight refuses
 unset/outside-CIDR/same/management addresses; the destination receiver binds
 exactly that address and the URL port is in the approved receiver pool. The
 Core path must reproduce these checks at agent preflight; it must not introduce
-a bypass or toggle.
+a bypass or toggle. For `tcp:`, ADR-056 adds native mTLS as a second mandatory
+control: the Core path must also reproduce the migration-TLS capability, CA
+trust, identity/SAN/expiry/revocation preflight and confined per-migration
+`tls_dir` materialization before source `migration_intent`/send and before
+destination standby create/receive; failure refuses before side effects with
+the contract §5.1 `MIGRATION_TLS_*` codes. `unix:` same-node migration is
+unchanged.
 
 ## 5. Cancellation, restart, and recovery
 
@@ -381,7 +393,8 @@ on health failure.
    evaluates migration eligibility with fresh source/destination observations
    and the normative preflight checks: shared-storage raw/O_DIRECT disks,
    shared memory, same export/path, bridged/access-VLAN networking,
-   unconditional migration-network isolation, CPU baseline, destination
+   unconditional migration-network isolation, for `tcp:` native TLS
+   capability/material/trust/validity (ADR-056), CPU baseline, destination
    capacity (`MIGRATION_DEST_CAPACITY`), destination schedulability/health/
    freshness, anti-affinity, dest conflict, active-migration/volume conflict,
    and local seed/unsupported devices. A VM that fails preflight is reported
@@ -482,12 +495,16 @@ host-pair concurrent-migration limit, and the CP has no destination-agent
 tap/VM-definition inventory; destination staging/pre-create remains
 authoritative and must still fail closed.
 
-## 7. Migration-network isolation rationale
+## 7. Migration-network isolation and native-TLS rationale
 
-Cloud Hypervisor's migration stream is plaintext TCP on ports
-`49152–49200`; CHV does not terminate TLS on that socket. Isolation is the
-security control. `MIGRATION_NETWORK_UNISOLATED` is unconditional: there is no
-disable switch, no insecure override, and no weakening in core-managed mode.
+Cloud Hypervisor's migration stream uses ports `49152–49200`. In the current
+pre-L3b tree it is plaintext TCP; [ADR-056](../adr/056-migration-memory-stream-tls.md)
+(design-only until L3b) requires Cloud Hypervisor v53 native mTLS via
+`tls_dir` for every `tcp:` stream with no unencrypted fallback. Isolation
+remains a mandatory, unconditional control either way:
+`MIGRATION_NETWORK_UNISOLATED` has no disable switch, no insecure override, and
+no weakening in core-managed mode. TLS is additional confidentiality and
+authentication, **not** a replacement for isolation.
 
 - The CP requires an explicitly configured migration segment (`[migration]
   network_cidr`); unset refuses before journaling. The agent reports only its
@@ -497,22 +514,31 @@ disable switch, no insecure override, and no weakening in core-managed mode.
   advertised address and the approved receiver port range, never `0.0.0.0`.
   These checks exist in the legacy shared path (`migration_shared.rs`
   `shared_preflight`/`validate_receiver_url`); P7-3/P7-4/P7-5 must preserve
-  them in the Core path at both CP and agent.
-- ADR-033 §7 permits either a dedicated migration VLAN with no tenant or
-  management access, or an operator-provided WireGuard/IPsec tunnel dedicated
-  to migration traffic. The nested lab sets each node's advertise address to
-  its `wg0` peer address inside `10.77.0.0/24`, so the plaintext CH stream
-  traverses the operator WireGuard tunnel and passes the CP address/CIDR/
-  receiver-URL checks. This is a lab configuration satisfying the configured
-  isolation boundary; it is not a general proof and is **lab evidence only**.
+  them in the Core path at both CP and agent. ADR-056 binds the migration
+  server leaf IP SAN to that same advertised address and adds fail-closed
+  `MIGRATION_TLS_*` preflight refusal before journaling/`migration_intent`;
+  no TLS field may relax the address/CIDR/bind checks.
+- ADR-033 §7 (as amended by ADR-056) permits either a dedicated migration VLAN
+  with no tenant or management access, or an operator-provided WireGuard/IPsec
+  tunnel dedicated to migration traffic, **and** requires native mTLS for
+  `tcp:` streams. The nested lab sets each node's advertise address to its
+  `wg0` peer address inside `10.77.0.0/24`, so the CH stream traverses the
+  operator WireGuard tunnel and passes the CP address/CIDR/receiver-URL checks.
+  That existing lab lane predates ADR-056 and is plaintext under isolation; it
+  is **lab evidence only**, not an encryption or general isolation proof.
 - The CP's configuration/address checks do not by themselves prove that a
   tunnel is dedicated or that a VLAN has no tenant/management access. The
   required independent transport-isolation proof (packet capture confined to
   the migration VLAN/tunnel, tenants cannot reach ports 49152–49200, no
   management path) is an E03/E09-qualification requirement. The three/five-node
   lanes and E09-qual still depend on the E03 VLAN environment (#865 remains
-  open). The WireGuard tunnel does not remove that dependency, and this design
-  does not describe the migration stream as encrypted.
+  open). The WireGuard tunnel does not remove that dependency. Until L3b
+  implements and qualifies ADR-056 (including nested-KVM packet capture
+  showing TLS records and no plaintext guest memory, preflight refusal before
+  journaling/`migration_intent`, rotation isolation, and mismatched-CA
+  handshake failure with the source `Running`/resumable and attributable logs),
+  this design does not describe the migration stream as encrypted; `unix:`
+  same-node migration and the stord disk channel are unchanged.
 
 ## 8. Implementation and test slicing (P7-3..P7-6)
 

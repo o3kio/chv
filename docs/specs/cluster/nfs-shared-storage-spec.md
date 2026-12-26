@@ -819,7 +819,10 @@ claimed. Because AUTH_SYS trusts asserted UIDs, §5.4 is a security control, not
 cosmetics. Default `root_squash`; file/dir modes as §5.4; the class refuses a
 file owned by another UID. The lease file is owner-only; the CP records the last
 epoch and flags a regression. No credentials or keys are stored on the export.
-Memory migration is a separate plaintext stream requiring an isolated network
+Memory migration is a separate stream requiring an isolated network; for
+`tcp:` streams [ADR-056](../adr/056-migration-memory-stream-tls.md) (design-only
+until L3b) additionally requires Cloud Hypervisor v53 native mTLS via
+`tls_dir`, while the current tree remains plaintext until that lands
 ([live-migration spec](live-migration-cluster-spec.md) §10).
 
 ## 11. Observability

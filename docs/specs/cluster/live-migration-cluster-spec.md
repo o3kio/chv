@@ -1,8 +1,8 @@
 # Live Migration (Cluster, Shared Storage) Spec
 
-**Status:** Proposed — 2026-12-08
+**Status:** Proposed — 2026-12-08; amended 2026-12-26 by [ADR-056](../adr/056-migration-memory-stream-tls.md) (native TLS migration memory stream, design-only until L3b)
 **Owner:** `chv-controlplane-service` (`migration.rs`, `migration_reaper.rs`, orchestrator) and `chv-agent-core` (pause/resume coordination)
-**Authority:** [ADR-012](../adr/012-disk-migration-precopy.md) (disk pre-copy; **not used** in shared mode), [ADR-029](../adr/029-multi-host-dispatch.md) (dispatch/identity), [ADR-004](../adr/004-storage-datapath.md) as amended by the [NFS spec](nfs-shared-storage-spec.md); new ADR-033 `docs/specs/adr/033-live-migration-shared-storage.md` (Proposed)
+**Authority:** [ADR-012](../adr/012-disk-migration-precopy.md) (disk pre-copy; **not used** in shared mode), [ADR-029](../adr/029-multi-host-dispatch.md) (dispatch/identity), [ADR-004](../adr/004-storage-datapath.md) as amended by the [NFS spec](nfs-shared-storage-spec.md); new ADR-033 `docs/specs/adr/033-live-migration-shared-storage.md` (Proposed); [ADR-056](../adr/056-migration-memory-stream-tls.md) (Proposed, design-only) owns native TLS for `tcp:` memory streams
 
 **Extends:** [`docs/specs/component/live-migration-spec.md`](../component/live-migration-spec.md), which remains authoritative for disk pre-copy, convergence constants, the stord migration protocol, flow control, finalize digests, and the pause-first disk path. This spec adds **shared-storage, memory-only** mode and cluster behavior; it does not restate or modify the disk protocol.
 **Contract:** proposed [`chv-live-migration-v1`](../contracts/chv-live-migration-v1.md); [`chv-cluster-api-v1`](../contracts/chv-cluster-api-v1.md) for the BFF surface.
@@ -38,8 +38,13 @@ reaper.
   attachment (brief §D3).
 - Cross-control-plane migration (each CP manages its own cluster); multi-VM
   batch migration (v1 moves one VM per operation).
-- Encrypting Cloud Hypervisor's memory stream in-band; it is plaintext TCP and
-  isolation is the control (§10).
+- Native TLS for the Cloud Hypervisor memory stream is no longer a non-goal:
+  [ADR-056](../adr/056-migration-memory-stream-tls.md) (design-only until L3b)
+  requires Cloud Hypervisor v53 mTLS via `tls_dir` for every `tcp:` migration,
+  with unconditional network isolation (D-CL7) still mandatory and no
+  unencrypted fallback. Out of scope here: changing the stord disk-migration
+  channel (already mTLS), multi-connection/timeout tuning (#1247), and
+  post-copy; `unix:` same-node migration is unchanged.
 - Automatic retry of a failed migration.
 
 ## 4. Terminology
@@ -57,17 +62,31 @@ reaper.
 ### 5.1 Shared-storage path
 
 ```text
- CP: preflight → journal MigrateVm(mode=shared_storage_memory)
+ CP: preflight (incl. D-CL7 + ADR-056 TLS) → journal MigrateVm(mode=shared_storage_memory)
    ├─► CP: commit handoff_prepared(E+1) for every volume
-   ├─► dest agent: dest VM dir, tap/bridge, vm.create (standby, not booted),
+   ├─► dest agent: validate/materialize destination tls_dir snapshot;
+   │               dest VM dir, tap/bridge, vm.create (standby, not booted),
    │               same disk path, direct=true, memory.shared=true
-   ├─► dest agent: vm.receive-migration(receiver_url=tcp://dest:port)
-   ├─► source agent: persist migration_intent; vm.send-migration(destination_url)
+   ├─► dest agent: vm.receive-migration(receiver_url=tcp://dest:port,
+   │                                     tls_dir=<destination snapshot>)
+   ├─► source agent: validate/materialize source tls_dir snapshot;
+   │               persist migration_intent;
+   │               vm.send-migration(destination_url,
+   │                               tls_dir=<source snapshot>)
    │     (CH pre-copies memory while the guest runs)
    ├─► CH stops vCPUs at convergence, sends final state
    ├─► dest: resume VM, GARP, confirm Running
    └─► CP: atomic (migration=Completed, placement=dest)
 ```
+
+For `tcp:` URLs, both agents validate and materialize a confined, immutable
+per-migration `tls_dir` snapshot before any side effect (destination before
+standby `vm.create`/`receive-migration`; source before persisting
+`migration_intent`); CP preflight refuses missing/invalid/expired/mismatched
+material before journaling and agent revalidation refuses the same conditions
+with the same code before `migration_intent`/side effects (rolling back
+pre-send if admission was journaled), never as a mid-transfer failure. `unix:`
+same-node migration carries no `tls_dir` and is unchanged (ADR-056).
 
 Source-side disk phases are skipped. The source holds the volume lease during
 pre-copy. The CP pre-commits every volume's `handoff_prepared` grant at `E+1`
@@ -120,13 +139,20 @@ stale).
 | 13 | Seed disk on shared export or regenerable | volume rows | `MIGRATION_SEED_LOCAL` |
 | 14 | Anti-affinity group not violated on dest | anti-affinity model | `MIGRATION_ANTI_AFFINITY` |
 | 15 | No stale tap/VM with the same id on dest | dest agent | `MIGRATION_DEST_CONFLICT` |
+| 16 | For `tcp:` only: both nodes advertise `live-migration.memory-stream-tls` and CH v53 native TLS support; request selects `stream_security = TLS_REQUIRED` (`UNSPECIFIED` refused). `unix:` skips 16–18 and must not carry TLS fields. | `ServiceVersions` inventory + CP config/request | `MIGRATION_TLS_UNSUPPORTED` |
+| 17 | For `tcp:` only: CP migration CA configured/consistent; both node migration identities issued, non-revoked, chained to the same CA; server leaf IP SAN equals destination `[migration] advertise_address`; CA fingerprint matches CP/request | CP migration CA + fresh inventory | `MIGRATION_TLS_MATERIAL_MISSING` / `MIGRATION_TLS_TRUST_MISMATCH` |
+| 18 | For `tcp:` only: both sides' migration material is present, confined, regular, readable, `0700`/`0600`, keypair/cert/CA match, required EKUs/SANs, and valid now and through the resolved transfer deadline plus bounded skew; agents revalidate/materialize before side effects | fresh inventory + agent materialization recheck | `MIGRATION_TLS_MATERIAL_MISSING` / `MIGRATION_TLS_MATERIAL_INVALID` / `MIGRATION_TLS_MATERIAL_EXPIRED` |
 
 Codes are normative in [`chv-live-migration-v1`](../contracts/chv-live-migration-v1.md)
 §5.1; codes not yet listed there (`MIGRATION_LEASE_CONFLICT`,
 `MIGRATION_VM_UNHEALTHY`, `MIGRATION_SEED_LOCAL`, `MIGRATION_ANTI_AFFINITY`,
 `MIGRATION_DEST_CONFLICT`) MUST be added to the contract before implementation.
 Checks 3–6 and 12–13 are the ones the current tree does not perform; they are
-this wave's acceptance criteria.
+this wave's acceptance criteria. Checks 16–18 are the ADR-056 native-TLS
+preflight and refuse before journaling; the destination validates/materializes
+before standby create/receive and the source before `migration_intent`/send.
+The full TLS decision, materialization/rotation lifecycle, CH v53 assumptions,
+and qualification requirements are in ADR-056.
 
 **P7-6 bounded re-home source exception (core-managed only).** The table above
 remains the ordinary shared/legacy migration preflight. For an explicit,
@@ -266,7 +292,15 @@ toggle:
   endpoint. The destination URL is `tcp://<dest advertise_address>:<receiver
   port>` and the receiver binds **exactly** that address, never `0.0.0.0`.
 - The nested lab sets `advertise_address` to the WireGuard peer address on each
-  node, so the plaintext memory stream only traverses the tunnel.
+  node, so the memory stream only traverses the tunnel. ADR-056 (design-only)
+  additionally requires native mTLS on `tcp:` streams, so isolation is no
+  longer the sole control but remains mandatory; TLS never relaxes CIDR/bind/
+  receiver-URL checks or adds a toggle.
+- The migration server leaf IP SAN MUST equal the destination
+  `[migration] advertise_address` used in the receiver URL, binding CH v53
+  hostname verification to the isolated endpoint; a mismatch refuses
+  `MIGRATION_TLS_TRUST_MISMATCH` before journaling. No TLS configuration may
+  cause the receiver to bind `0.0.0.0` or a management address.
 
 ## 6. State machines
 
@@ -322,6 +356,17 @@ rollback. (D-CL2.)
 `blackout_guest_ms`, `blackout_clock_verified`, `cutover_at`, and
 `preflight_report` (check/result/reason).
 
+ADR-056 additive carriers (design-only; exact tags in contract §7 and ADR-056
+§8): `MigrationConfig.stream_security = 14`
+(`MIGRATION_STREAM_SECURITY_UNSPECIFIED = 0`,
+`MIGRATION_STREAM_SECURITY_TLS_REQUIRED = 1`; no plaintext enum value),
+`MigrationConfig.migration_tls_ca_sha256 = 15`, `NodeInventory.migration_tls = 20`
+(public certificate metadata only, never keys/PEM/CSR bodies), additive
+migration CSR/identity fields on enrollment/rotation, and feature token
+`live-migration.memory-stream-tls`. `MigrateVmRequest` carries these through
+its `config = 6`; no separate operator TLS field, BFF toggle, or
+`transport.security` override is added. `unix:` migration omits them.
+
 ### 7.2 Typed refusals
 
 `MIGRATION_UNSUPPORTED_LOCAL_STORAGE`, `MIGRATION_UNSUPPORTED_QCOW2`,
@@ -331,10 +376,17 @@ rollback. (D-CL2.)
 `MIGRATION_IN_PROGRESS`, `MIGRATION_VM_UNHEALTHY`,
 `MIGRATION_SOURCE_UNREACHABLE`, `MIGRATION_DEST_UNREACHABLE`,
 `MIGRATION_LEASE_CONFLICT`, `MIGRATION_SEED_LOCAL`,
-`MIGRATION_PAUSE_FIRST_UNSUPPORTED`. This list is a convenience view only;
-the normative registry is [`chv-live-migration-v1`](../contracts/chv-live-migration-v1.md)
-§5.1. A code not in that registry MUST NOT be used. Refusals are terminal and
-returned **before journaling** (brief §D3). The reaper MUST NOT retry them.
+`MIGRATION_PAUSE_FIRST_UNSUPPORTED`, `MIGRATION_TLS_UNSUPPORTED`,
+`MIGRATION_TLS_MATERIAL_MISSING`, `MIGRATION_TLS_MATERIAL_INVALID`,
+`MIGRATION_TLS_MATERIAL_EXPIRED`, `MIGRATION_TLS_TRUST_MISMATCH`. Runtime
+`MIGRATION_TLS_HANDSHAKE_FAILED` (contract §5.2) is used only when a handshake
+failure is proven to leave the source `Running`/resumable; otherwise the
+existing ambiguous/no-source-resume rules apply. This list is a convenience
+view only; the normative registry is
+[`chv-live-migration-v1`](../contracts/chv-live-migration-v1.md) §5.1. A code
+not in that registry MUST NOT be used. Refusals are terminal and returned
+**before journaling** (brief §D3). The reaper MUST NOT retry them; no refusal
+falls back to plaintext or auto-resumes the source.
 
 ### 7.3 `pause_first` semantics change
 
@@ -436,11 +488,33 @@ this spec fixes #394 or enables live migration on local storage.
 
 ## 10. Security
 
-- **The CH memory stream is plaintext TCP.** Shared migration requires a
+- **For `tcp:`, the CH memory stream uses native mTLS (ADR-056, design-only
+  until L3b) and remains subject to D-CL7.** Both controls are mandatory: a
   dedicated `role = migration` network (exclusive VLAN/segment, firewalled to
-  cluster nodes) or an operator-provided WireGuard/IPsec tunnel. This is
-  unconditional; there is no `migration.transport.security` toggle. A
-  non-isolated network is refused (`MIGRATION_NETWORK_UNISOLATED`).
+  cluster nodes) or an operator-provided WireGuard/IPsec tunnel, **and** a
+  role-correct confined `tls_dir` snapshot per migration (`ca-cert.pem` plus
+  client or server cert/key, directories `0700`, files `0600`; never a secret
+  in CP journals). There is no unencrypted fallback for `tcp:` and no
+  `migration.transport.security` toggle/insecure override; existing
+  development-only `allow_insecure_unauthenticated` /
+  `allow_insecure_migration_dispatch` flags cover only stord disk-token
+  dispatch and cannot disable memory-stream TLS. A non-isolated
+  network is refused (`MIGRATION_NETWORK_UNISOLATED`); missing/malformed/
+  expired/mismatched material is refused before journaling/`migration_intent`
+  with `MIGRATION_TLS_*`; a runtime handshake failure fails before memory
+  transfer, leaves the source `Running`/resumable only with observed proof,
+  logs attributable role/stage/peer details (compare #402), and never retries
+  in plaintext or auto-resumes on a TLS error string. `unix:` same-node
+  migration and the stord disk channel are unchanged.
+- **Migration TLS trust domain:** a dedicated migration CA separate from node,
+  CP, and stord trust; migration keys are agent-local CSR-issued identities
+  (private keys never reach the CP), server leaf IP SAN binds to destination
+  `[migration] advertise_address`, preflight validates CA/trust/EKU/SAN/expiry/
+  revocation on both nodes, and rotation affects only new handshakes (in-flight
+  migrations stay pinned to their materialized snapshot). CH v53 verifies the
+  client CA chain, not source node identity; residual risk is documented in
+  ADR-056 §10 and mitigated by the dedicated CA, per-node certs, revocation/
+  preflight, and mandatory D-CL7.
 - **Control-plane dispatch** uses ADR-029 mTLS and per-node identities; no new
   transport here.
 - **Migration token:** the existing CP-minted HMAC binds
@@ -449,10 +523,13 @@ this spec fixes #394 or enables live migration on local storage.
   per-volume migration authorizations and does not use the token to grant disk
   access; storage authority is the CP `volume_lease` transaction (D-CL1). The
   token remains for the `local_precopy` disk stream.
-- **Destination authenticity** comes from node identity at dispatch, not the CH
-  stream; the CP supplies the endpoint. **Tenant isolation:** migration never
-  changes tenant ownership, and the destination must be in the same
-  tenant/project scope; cross-tenant is refused.
+- **Destination and source authenticity:** dispatch uses node identity
+  (ADR-029) and the CP-supplied endpoint. For `tcp:` memory streams, the CH
+  stream additionally authenticates the destination server certificate against
+  the dedicated migration CA and destination IP SAN and requires a migration
+  client certificate (CA chain only; no source CN pinning in CH v53). **Tenant
+  isolation:** migration never changes tenant ownership, and the destination
+  must be in the same tenant/project scope; cross-tenant is refused.
 
 ## 11. Observability
 
@@ -513,6 +590,23 @@ is unchanged and owned by
    no DHCP conflict; console reconnect targets the destination and the source
    token is refused; evidence under `docs/evidence/cluster-1.0/` records exact
    CHV/CH versions and host count ([qualification spec](cluster-qualification-spec.md)).
+6. Native TLS migration stream (ADR-056, issue #1246): nested-KVM qualification
+   evidence under `docs/evidence/` with exact CHV commit and CH v53 hash shows
+   TCP `shared_storage_memory` migration succeeds with mTLS on both sides;
+   packet capture at a point where plaintext would be visible absent TLS
+   (inside/decapsulated from the operator tunnel or on the exclusive migration
+   segment before encapsulation) shows TLS records and **no plaintext guest
+   memory**; missing/invalid/expired material is refused before journaling/
+   `migration_intent` with the VM untouched; a mismatched CA fails the handshake
+   with source `Running`/resumable and attributable logs; rotation during an
+   in-flight migration does not break its pinned snapshot; `unix:` same-node
+   migration remains unchanged; D-CL7 isolation is still enforced with no
+   toggle/downgrade. The `local_precopy` (pause-first disk+memory) `tcp:` path
+   requires its own separate nested-KVM evidence with the same checks and
+   no-plaintext packet capture; shared-storage evidence does not substitute for
+   it, and until it is recorded `local_precopy` `tcp:` TLS remains explicitly
+   unqualified/blocked with no encrypted-migration claim covering that path.
+   Keep #1246 open without this evidence.
 
 ## 15. Open questions
 
@@ -531,3 +625,10 @@ is unchanged and owned by
 6. Hugepages as an alternative to `memory.shared`: supported or refused?
 7. Is migration allowed while a backup snapshot runs ([backup spec](backup-restore-spec.md)
    §6)? Current answer: no concurrent migration and backup for the same VM.
+8. Resolved (design-only) by [ADR-056](../adr/056-migration-memory-stream-tls.md):
+   `tcp:` memory streams use Cloud Hypervisor v53 native mTLS via `tls_dir`
+   with a dedicated migration CA, fail-closed `MIGRATION_TLS_*` preflight,
+   confined per-migration snapshots, rotation isolation, attributable handshake
+   logs, and D-CL7 still mandatory; `unix:` and stord unchanged. L3b must verify
+   the pinned CH v53 runtime assumptions in ADR-056 §12 and record evidence
+   before any encryption/qualification claim.

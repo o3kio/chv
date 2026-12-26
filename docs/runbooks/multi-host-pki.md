@@ -55,6 +55,16 @@ server certificate, any node could mint itself a valid control-plane identity.
 The control plane checks this at startup (`multi-host control-plane TLS:`
 prefix) and the agent checks it after enrollment.
 
+**Migration TLS trust domain (ADR-056, design-only until L3b).** Native TLS for
+the Cloud Hypervisor `tcp:` migration memory stream uses a fourth independent
+migration CA, separate from the three CAs below and from stord trust. The
+migration CA private key stays on the control plane; agents generate migration
+keypairs locally and receive CP-signed certificates via CSRs; only public
+material is reported in inventory and stored in `{runtime_dir}/identity/`
+generations, then copied into confined per-migration `0700`/`0600` `tls_dir`
+snapshots. This script does not generate or install migration CA material yet;
+L3b owns the tooling and rollout.
+
 ## 2. Generate the credential set
 
 ```bash

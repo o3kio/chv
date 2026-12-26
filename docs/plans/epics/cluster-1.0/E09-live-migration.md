@@ -42,9 +42,13 @@ journaling with a code the operator can act on.
 - Local-storage block migration; #394 is out of scope.
 - Post-copy, multi-VM batch, cross-cluster migration.
 - Disk pre-copy (ADR-012 pause-first remains the fallback).
-- Encrypted migration; the memory stream is plaintext TCP and shared migration
-  requires unconditional network isolation (an exclusive migration VLAN or an
-  operator tunnel).
+- Out of scope: changing the stord disk-migration channel (already mTLS),
+  multi-connection/timeout tuning (#1247), or post-copy. Native TLS for the
+  Cloud Hypervisor `tcp:` memory stream is governed by
+  [ADR-056](../../../specs/adr/056-migration-memory-stream-tls.md) (design-only
+  until L3b); shared migration still requires unconditional network isolation
+  (an exclusive migration VLAN or an operator tunnel, D-CL7), which TLS does
+  not replace. `unix:` same-node migration is unchanged.
 
 ## 5. Dependencies
 
@@ -120,13 +124,18 @@ NOT be used: `MIGRATION_UNSUPPORTED_LOCAL_STORAGE`,
 `MIGRATION_IN_PROGRESS`, `MIGRATION_NETWORK_UNISOLATED`,
 `MIGRATION_LEASE_CONFLICT`, `MIGRATION_PAUSE_FIRST_UNSUPPORTED`,
 `MIGRATION_VM_UNHEALTHY`, `MIGRATION_SEED_LOCAL`,
-`MIGRATION_ANTI_AFFINITY`, `MIGRATION_DEST_CONFLICT`.
+`MIGRATION_ANTI_AFFINITY`, `MIGRATION_DEST_CONFLICT`,
+`MIGRATION_TLS_UNSUPPORTED`, `MIGRATION_TLS_MATERIAL_MISSING`,
+`MIGRATION_TLS_MATERIAL_INVALID`, `MIGRATION_TLS_MATERIAL_EXPIRED`,
+`MIGRATION_TLS_TRUST_MISMATCH`.
 
 Runtime: `MIGRATION_PRECONDITION_FAILED` (re-preflight),
 `MIGRATION_DEST_UNREACHABLE` / `MIGRATION_SOURCE_UNREACHABLE` (bounded),
 `MIGRATION_ACTIVATION_FAILED` (no rollback, `NeedsAttention`),
 `MIGRATION_DID_NOT_CONVERGE` (pre-copy cap),
-`MIGRATION_CUTOVER_UNKNOWN` (in-doubt; never mapped to success).
+`MIGRATION_CUTOVER_UNKNOWN` (in-doubt; never mapped to success),
+`MIGRATION_TLS_HANDSHAKE_FAILED` (only with observed source-running proof;
+otherwise ambiguous/no-source-resume; never a plaintext retry).
 
 ## 9. Tests and evidence
 
@@ -147,6 +156,17 @@ Runtime: `MIGRATION_PRECONDITION_FAILED` (re-preflight),
   partition during preflight.
 - Evidence (proposed): `docs/evidence/cluster-1.0/E09-live-migration.md` with the run
   matrix, blackout percentiles, and rollback results.
+- Native TLS qualification (ADR-056 / issue #1246, after L3b): packet capture
+  at a point where plaintext would be visible absent TLS shows TLS records and
+  no plaintext guest memory; missing/invalid/expired material is refused before
+  journaling/`migration_intent`; mismatched CA fails the handshake with the
+  source `Running`/resumable and attributable logs; rotation during an in-flight
+  migration leaves its pinned snapshot intact; `unix:` unchanged; D-CL7 still
+  enforced. Cover `shared_storage_memory` and `local_precopy` `tcp:` paths
+  separately; shared-storage evidence does not qualify `local_precopy`, and
+  absent separate `local_precopy` evidence keeps that path explicitly
+  unqualified/blocked. Evidence goes under `docs/evidence/`; keep #1246 open
+  without it.
 
 ### 9.1 Lane split (E09-lab vs E09-qual)
 
@@ -183,6 +203,7 @@ records the lane explicitly.
 ## 11. References
 
 - `docs/specs/adr/033-live-migration-shared-storage.md`
+- `docs/specs/adr/056-migration-memory-stream-tls.md` (native TLS memory stream, design-only until L3b)
 - `docs/specs/adr/012-*` (pause-first fallback)
 - `docs/specs/adr/029-multi-host-dispatch.md` (dispatch transport)
 - `docs/specs/cluster/live-migration-cluster-spec.md`
@@ -190,5 +211,8 @@ records the lane explicitly.
 - `docs/specs/contracts/chv-live-migration-v1.md` (§3–§6)
 
 **No capability claim.** Passing E09 proves shared-storage memory migration
-only; local-storage live migration, post-copy, and encrypted migration remain
-unclaimed and must not appear in UI or release notes.
+only; local-storage live migration and post-copy remain unclaimed and must not
+appear in UI or release notes. Native TLS for `tcp:` migration memory streams
+(ADR-056) is also unclaimed until L3b implements and qualifies it with
+nested-KVM packet-capture evidence under `docs/evidence/`; no document or UI
+may describe the current plaintext stream as encrypted before then.
