@@ -8,6 +8,16 @@
  * leave it empty to enable client-only fallback behavior.
  */
 
+/**
+ * Truthful re-home plan read (`GET /v1/nodes/{node_id}/rehome`).
+ * Encodes the path segment and supports the backend's bounded `limit`.
+ */
+export function nodeRehomeEndpoint(nodeId: string, limit?: number): string {
+	const encoded = encodeURIComponent(nodeId);
+	const query = typeof limit === 'number' ? `?limit=${encodeURIComponent(String(limit))}` : '';
+	return `/v1/nodes/${encoded}/rehome${query}`;
+}
+
 export const BFFEndpoints = {
 	overview: '/v1/overview',
 	listNodes: '/v1/nodes',

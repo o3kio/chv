@@ -1,10 +1,11 @@
 import { bffFetch } from './client';
-import { BFFEndpoints } from './endpoints';
+import { BFFEndpoints, nodeRehomeEndpoint } from './endpoints';
 import type {
 	ListNodesRequest,
 	ListNodesResponse,
 	GetNodeRequest,
 	GetNodeResponse,
+	GetNodeRehomeResponse,
 	MutateNodeRequest,
 	MutateNodeResponse,
 	EnrollNodeResponse
@@ -25,6 +26,17 @@ export async function getNode(req: GetNodeRequest, token?: string): Promise<GetN
 	return bffFetch<GetNodeResponse>(BFFEndpoints.getNode, {
 		method: 'POST',
 		body: JSON.stringify(req),
+		token
+	});
+}
+
+export async function getNodeRehome(
+	nodeId: string,
+	token?: string,
+	limit?: number
+): Promise<GetNodeRehomeResponse> {
+	return bffFetch<GetNodeRehomeResponse>(nodeRehomeEndpoint(nodeId, limit), {
+		method: 'GET',
 		token
 	});
 }

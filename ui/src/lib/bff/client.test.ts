@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { bffFetch, BFFError } from './client';
 import { loadOverview } from './overview';
-import { listNodes, getNode } from './nodes';
+import { listNodes, getNode, getNodeRehome } from './nodes';
 import { listVms, getVm, getVmBootLog, mutateVm } from './vms';
 import { listTasks } from './tasks';
 
@@ -236,6 +236,40 @@ describe('nodes', () => {
 
 		const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
 		expect(JSON.parse(init.body as string)).toEqual({ node_id: 'n1' });
+	});
+
+	it('getNodeRehome reads the encoded node rehome route with the token', async () => {
+		const fetchMock = vi.fn().mockResolvedValue({
+			ok: true,
+			status: 200,
+			headers: jsonHeaders(),
+			json: async () => ({
+				node_id: 'node/1',
+				summary: {
+					unresolved_plan: false,
+					unresolved_plan_id: null,
+					unresolved_plan_state: null,
+					blocks_maintenance_entry: false,
+					plan_count: 0,
+					returned_plan_count: 0,
+					blocked_entry_count: 0,
+					needs_attention_entry_count: 0,
+					in_flight_entry_count: 0,
+					non_terminal_migration_count: 0
+				},
+				limit: 20,
+				truncated: false,
+				plans: []
+			})
+		});
+		vi.stubGlobal('fetch', fetchMock);
+
+		await getNodeRehome('node/1', 'tok');
+
+		const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+		expect(url).toContain('/v1/nodes/node%2F1/rehome');
+		expect(init.method).toBe('GET');
+		expect((init.headers as Headers).get('Authorization')).toBe('Bearer tok');
 	});
 });
 

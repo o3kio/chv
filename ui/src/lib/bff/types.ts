@@ -712,6 +712,108 @@ export type GetMaintenanceResponse = {
 	pending_actions: number;
 };
 
+export type NodeRehomeNodeEmptyProof = {
+	present: boolean;
+	observed_at_ms: number | null;
+	recorded_at: string | null;
+	fresh_until_ms: number | null;
+	evidence: unknown | null;
+	evidence_truncated: boolean;
+};
+
+export type NodeRehomePreflightReport = {
+	present: boolean;
+	report: unknown | null;
+	truncated: boolean;
+};
+
+export type NodeRehomeEntry = {
+	plan_id: string;
+	vm_id: string;
+	state: string;
+	destination_node_id: string | null;
+	migration_id: string | null;
+	operation_id: string | null;
+	placement_generation: number | null;
+	source_expected_vm_version: number | null;
+	destination_expected_vm_version: number | null;
+	handoff_epoch: number | null;
+	preflight_report?: NodeRehomePreflightReport;
+	refusal_code: string | null;
+	refusal_reason: string | null;
+	error_message: string | null;
+	requested_by: string | null;
+	updated_by: string | null;
+	resolved_at: string | null;
+	resolved_by: string | null;
+	resolution_reason: string | null;
+	cancelled_at: string | null;
+	cancelled_by: string | null;
+	cancel_reason: string | null;
+	started_at: string | null;
+	completed_at: string | null;
+	created_at: string;
+	updated_at: string;
+	generation: number;
+};
+
+export type NodeRehomePlan = {
+	plan_id: string;
+	node_id: string;
+	target_node_id: string | null;
+	state: string;
+	allow_workload_stop: boolean;
+	requested_by: string | null;
+	requested_at: string;
+	reason: string;
+	operation_id: string | null;
+	refusal_code: string | null;
+	refusal_reason: string | null;
+	error_message: string | null;
+	generation: number;
+	node_empty_proof?: NodeRehomeNodeEmptyProof;
+	cancel_requested_at: string | null;
+	cancel_requested_by: string | null;
+	cancel_reason: string | null;
+	cancelled_at: string | null;
+	cancelled_by: string | null;
+	resolved_at: string | null;
+	resolved_by: string | null;
+	resolution_reason: string | null;
+	resumed_at: string | null;
+	resumed_by: string | null;
+	resume_reason: string | null;
+	updated_by: string | null;
+	created_at: string;
+	updated_at: string;
+	completed_at: string | null;
+	entry_count: number;
+	returned_entry_count: number;
+	entries_truncated: boolean;
+	entries: NodeRehomeEntry[];
+};
+
+export type NodeRehomeSummary = {
+	unresolved_plan: boolean;
+	unresolved_plan_id: string | null;
+	unresolved_plan_state: string | null;
+	blocks_maintenance_entry: boolean;
+	plan_count: number;
+	returned_plan_count: number;
+	blocked_entry_count: number;
+	needs_attention_entry_count: number;
+	in_flight_entry_count: number;
+	non_terminal_migration_count: number;
+};
+
+export type GetNodeRehomeResponse = {
+	node_id: string;
+	summary: NodeRehomeSummary;
+	limit: number;
+	truncated: boolean;
+	plans: NodeRehomePlan[];
+};
+
 // View-model types used by the UI
 export type VmLifecycleAction = 'start' | 'stop' | 'restart';
 

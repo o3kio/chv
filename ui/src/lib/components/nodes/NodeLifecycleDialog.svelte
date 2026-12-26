@@ -59,7 +59,7 @@
 		action === 'remove'
 			? 'Removal takes this host out of service, tombstones the host identity, and revokes its certificate. It cannot be undone, and the host ID cannot be reused for re-enrollment.'
 			: action === 'drain'
-				? 'Drain pauses new placement on this host. If any affected instance may still run, the control plane refuses the request unless you opt in to stopping those instances.'
+				? 'Drain pauses new placement on this host. On core-managed hosts, preflight-clean migratable instances still follow the re-home path; the stop opt-in only explicitly stops preflight-refused or Blocked instances (failed/rolled-back/cancelled outcomes are neither migrated nor stopped). On legacy hosts, the control plane refuses the request unless you opt in to stopping affected instances.'
 				: 'Maintenance moves this host out of placement. If any affected instance may still run, the request is refused unless you force it with a reason. Forcing does not stop instances.'
 	);
 	const reasonRequired = $derived(action === 'remove' || (action === 'enter_maintenance' && force));
@@ -174,11 +174,14 @@
 		{:else if action === 'drain'}
 			<label class="checkbox">
 				<input type="checkbox" bind:checked={allowWorkloadStop} />
-				<span>Allow CHV to stop affected instances (graceful stop; causes downtime)</span>
+				<span>On core-managed hosts, stop opt-in explicitly stops only preflight-refused or Blocked instances; preflight-clean migratable instances still re-home (failed/rolled-back/cancelled outcomes are neither migrated nor stopped). On legacy hosts, opt-in stops affected instances (graceful stop; causes downtime).</span>
 			</label>
 			{#if workloads.length > 0 && !allowWorkloadStop}
 				<p class="note" role="status">
-					Affected instances may block drain until you allow stopping them. Volumes are not deleted.
+					Without the stop opt-in, core-managed hosts keep preflight-refused or Blocked
+					instances running and refuse the drain; preflight-clean migratable instances still
+					follow the re-home path. Legacy hosts may block drain until you opt in to stopping
+					affected instances. Volumes are not deleted.
 				</p>
 			{/if}
 		{:else}
