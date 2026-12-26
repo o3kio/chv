@@ -56,9 +56,11 @@ Current release status has stable `v0.4.0` untagged and the Stage C window open,
 and prior phase plans classify this dependency migration as post-stable. Do not
 open or merge an implementation PR for `#1024` in this wave. It remains queued
 as a separate post-stable contract/lockfile lane; if a maintainer records an
-explicit exception superseding the gate, use the bounded scope from the Wave 2
-plan (three workspace consumers, parser options/tests, YAML contract, fixture
-audit, Dependabot ignore removal, coordinated `Cargo.lock` ownership).
+explicit exception superseding the gate, use the bounded scope recorded in
+issue `#1024` and the Phase 5 plan P5-P2
+(`docs/plans/2026-12-20-phase-5-evidence-legacy-parity-and-cluster-execution-plan.md`):
+three workspace consumers, parser options/tests, YAML contract, fixture audit,
+Dependabot ignore removal, coordinated `Cargo.lock` ownership.
 
 ## L2 — `#1259` release-build OnDemand restore evidence
 
@@ -79,9 +81,13 @@ faster than `Copy`, without changing product behavior.
 3. Update `docs/evidence/snapshot-restore-options-1259.md` with exact build
    profile, commands, artifact hashes, observed numbers, and explicit
    non-claims.
-4. If the release-build evidence proves measurable faster resume, record it
-   and close `#1259` after review/merge. If it does not, truthfully report the
-   result and keep the issue open; do not weaken the acceptance criterion.
+4. Tie closeout to the defined metrics: close `#1259` only if repeated
+   release-build runs show `OnDemand` has a measurably lower fresh
+   restore-to-`Running` total than `Copy`, while explicitly reporting the
+   time-to-first-observed-vCPU-execution result and not claiming a speedup if
+   it is worse or unchanged. If the defined metrics do not show improvement,
+   truthfully report the result and keep the issue open; do not weaken the
+   acceptance criterion.
 
 ### Tests / evidence
 - Live release-build qualification using real KVM and real Cloud Hypervisor
@@ -188,7 +194,8 @@ while the ADR is Proposed.
 
 ## Review, PR, and merge workflow
 
-For every lane:
+For every active lane (L2/L3; deferred L1 `#1024` is exempt and must not be
+opened or merged in this wave):
 1. Implement on its own worktree/branch from current `origin/main`.
 2. Run targeted tests and checks; fix failures.
 3. Run an independent read-only review subagent against the branch diff; fix
