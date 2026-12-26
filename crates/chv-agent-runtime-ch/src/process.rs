@@ -8510,6 +8510,20 @@ fn render_cloud_init_network_config(
                         .to_string(),
                 });
             }
+            if let Some(mac_less_mtu) = mac_less_mtus.iter().next().copied() {
+                let mixed_mtu = nics
+                    .iter()
+                    .zip(normalized_mtus.iter())
+                    .any(|(nic, mtu)| !nic.mac_address.is_empty() && *mtu != mac_less_mtu);
+                if mixed_mtu {
+                    return Err(ChvError::InvalidArgument {
+                        field: "network.mtu".to_string(),
+                        reason: "DHCP fallback mixes a MAC-less NIC with MAC-addressed NICs \
+                                 carrying a different MTU and cannot be matched unambiguously"
+                            .to_string(),
+                    });
+                }
+            }
             let mut rendered_mac_less = false;
             for (idx, nic) in nics.iter().enumerate() {
                 let entry_mtu = normalized_mtus[idx];
@@ -33581,15 +33595,41 @@ done
         let mut no_mac_a = dhcp_default.clone();
         no_mac_a.mac_address.clear();
         no_mac_a.mtu = Some(1380);
-        let mut no_mac_b = dhcp_default;
+        let mut no_mac_b = dhcp_default.clone();
         no_mac_b.mac_address.clear();
         no_mac_b.mtu = Some(1400);
-        let err = super::render_cloud_init_network_config(&[no_mac_a, no_mac_b])
+        let err = super::render_cloud_init_network_config(&[no_mac_a.clone(), no_mac_b])
             .expect_err("conflicting MAC-less DHCP MTUs must fail closed");
         match err {
             ChvError::InvalidArgument { field, .. } => assert_eq!(field, "network.mtu"),
             other => panic!("expected InvalidArgument, got {other:?}"),
         }
+
+        // A MAC-less fallback entry coexisting with MAC-addressed fallback
+        // entries carrying a different MTU is ambiguous (wildcard virtio*
+        // plus a MAC match) and must fail closed.
+        let mut mac_with_different_mtu = dhcp_default.clone();
+        mac_with_different_mtu.mac_address = "02:00:00:00:00:06".to_string();
+        mac_with_different_mtu.mtu = Some(1400);
+        let err =
+            super::render_cloud_init_network_config(&[no_mac_a.clone(), mac_with_different_mtu])
+                .expect_err("mixed MAC-less/MAC-addressed DHCP MTUs must fail closed");
+        match err {
+            ChvError::InvalidArgument { field, .. } => assert_eq!(field, "network.mtu"),
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+
+        // Same MTU across mixed fallback entries remains renderable.
+        let mut mac_with_same_mtu = dhcp_default;
+        mac_with_same_mtu.mac_address = "02:00:00:00:00:07".to_string();
+        mac_with_same_mtu.mtu = Some(1380);
+        let mixed_same =
+            super::render_cloud_init_network_config(&[no_mac_a, mac_with_same_mtu]).unwrap();
+        assert!(mixed_same.contains("driver: virtio*"), "{mixed_same}");
+        assert!(
+            mixed_same.contains("macaddress: \"02:00:00:00:00:07\""),
+            "{mixed_same}"
+        );
 
         // Every NIC MTU is validated up front before any config is rendered.
         for invalid_mtu in [Some(1), Some(1279), Some(9001)] {

@@ -2440,14 +2440,9 @@ impl NwdClient {
         mtu: u32,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
-        // Effective network MTU is propagated into DHCP option 26 by nwd;
-        // zero means unspecified on the wire, so resolve the historical
-        // default explicitly instead of forwarding 0.
-        let effective_mtu = if mtu == 0 {
-            chv_hypervisor_api::DEFAULT_NET_MTU
-        } else {
-            mtu
-        };
+        // Option 26 is single-sourced in nwd from the network's effective
+        // MTU: forward 0 as unspecified so nwd resolves the topology/fabric
+        // MTU instead of this client hardcoding a historical default.
         let req = EnsureDhcpScopeRequest {
             meta: Some(chv_nwd_api::chv_nwd_api::Meta {
                 operation_id: operation_id.unwrap_or("").to_string(),
@@ -2462,7 +2457,7 @@ impl NwdClient {
                 range_start: range_start.to_string(),
                 range_end: range_end.to_string(),
                 dns_servers,
-                mtu: effective_mtu,
+                mtu,
             }),
         };
         let span = tracing::info_span!(
@@ -2573,7 +2568,7 @@ impl NwdClient {
         fdb_entries: Vec<chv_nwd_api::chv_nwd_api::FdbEntry>,
         fabric: Option<chv_nwd_api::chv_nwd_api::FabricPlan>,
         operation_id: Option<&str>,
-    ) -> Result<(), ChvError> {
+    ) -> Result<u32, ChvError> {
         let req = UpdateOverlayRequest {
             network_id: network_id.to_string(),
             vni,
@@ -2603,7 +2598,7 @@ impl NwdClient {
                 });
             }
         }
-        Ok(())
+        Ok(resp.effective_tenant_mtu)
     }
 
     pub async fn send_gratuitous_arp(
@@ -2669,6 +2664,9 @@ pub(crate) mod fabric_test_support {
     #[derive(Default)]
     pub(crate) struct FabricNwdCalls {
         pub overlay_fabrics: Mutex<Vec<chv_nwd_api::chv_nwd_api::FabricPlan>>,
+        /// Test hook to simulate a missing/invalid/mismatched
+        /// `UpdateOverlayResponse.effective_tenant_mtu`.
+        pub effective_tenant_mtu_override: Mutex<Option<u32>>,
     }
 
     pub(crate) struct MockFabricNwd {
@@ -2721,6 +2719,23 @@ pub(crate) mod fabric_test_support {
             req: Request<chv_nwd_api::chv_nwd_api::UpdateOverlayRequest>,
         ) -> Result<Response<chv_nwd_api::chv_nwd_api::UpdateOverlayResponse>, Status> {
             let inner = req.into_inner();
+            let derived_effective_mtu = inner
+                .fabric
+                .as_ref()
+                .map(|plan| {
+                    if plan.tenant_mtu == 0 {
+                        1380
+                    } else {
+                        plan.tenant_mtu
+                    }
+                })
+                .unwrap_or(0);
+            let effective_tenant_mtu = self
+                .calls
+                .effective_tenant_mtu_override
+                .lock()
+                .unwrap()
+                .unwrap_or(derived_effective_mtu);
             self.calls
                 .overlay_fabrics
                 .lock()
@@ -2729,6 +2744,7 @@ pub(crate) mod fabric_test_support {
             Ok(Response::new(
                 chv_nwd_api::chv_nwd_api::UpdateOverlayResponse {
                     result: Some(ok_result()),
+                    effective_tenant_mtu,
                 },
             ))
         }
@@ -4551,7 +4567,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nwd_ensure_dhcp_scope_sends_effective_mtu_and_defaults_zero() {
+    async fn nwd_ensure_dhcp_scope_sends_effective_mtu_and_forwards_zero() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("nwd.sock");
 
@@ -4600,8 +4616,8 @@ mod tests {
         assert_eq!(captured[0].scope.as_ref().unwrap().mtu, 1400);
         assert_eq!(
             captured[1].scope.as_ref().unwrap().mtu,
-            chv_hypervisor_api::DEFAULT_NET_MTU,
-            "zero must resolve to the historical default 1500 on the wire"
+            0,
+            "zero must reach nwd unspecified so nwd resolves the effective MTU"
         );
     }
 
@@ -4743,10 +4759,11 @@ mod tests {
         };
 
         let mut client = NwdClient::connect(&socket).await.unwrap();
-        client
+        let effective_mtu = client
             .update_overlay("net-1", 42, vec![], vec![], Some(plan), Some("op-1"))
             .await
             .unwrap();
+        assert_eq!(effective_mtu, 1380);
 
         let recorded = calls.overlay_fabrics.lock().unwrap();
         assert_eq!(recorded.len(), 1);

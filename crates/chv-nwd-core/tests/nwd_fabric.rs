@@ -2265,20 +2265,39 @@ async fn ensure_dhcp_scope_resolves_or_honors_effective_mtu() {
         executor.calls()
     );
 
-    // An explicit valid scope.mtu wins over the topology value.
-    let explicit = service
-        .ensure_dhcp_scope(request("net-scope-mtu", 1380))
+    // An explicit scope.mtu matching the topology effective MTU is accepted.
+    let matching = service
+        .ensure_dhcp_scope(request("net-scope-mtu", 1400))
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(explicit.status, "OK", "{explicit:?}");
+    assert_eq!(matching.status, "OK", "{matching:?}");
     assert!(
         executor
             .calls()
             .iter()
-            .any(|c| c == "dhcp_scope:net-scope-mtu:1380"),
-        "an explicit valid scope.mtu must be honored, got {:?}",
+            .any(|c| c == "dhcp_scope:net-scope-mtu:1400"),
+        "a matching explicit scope.mtu must be honored, got {:?}",
         executor.calls()
+    );
+
+    // An explicit scope.mtu that contradicts the topology effective MTU is a
+    // single-source violation and must fail closed before the executor.
+    let before = executor.count("dhcp_scope:");
+    let conflicting = service
+        .ensure_dhcp_scope(request("net-scope-mtu", 1380))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(conflicting.status, "OK", "{conflicting:?}");
+    assert_eq!(
+        conflicting.error_code, "INVALID_ARGUMENT",
+        "{conflicting:?}"
+    );
+    assert_eq!(
+        executor.count("dhcp_scope:"),
+        before,
+        "a conflicting explicit scope.mtu must never reach the executor"
     );
 
     // Out-of-range explicit MTU fails closed before the executor.
@@ -2410,6 +2429,10 @@ async fn fabric_tenant_mtu_reaches_attach_reassert_and_dhcp_for_default_plan() {
         .unwrap()
         .into_inner();
     assert_eq!(update.result.as_ref().unwrap().status, "OK");
+    assert_eq!(
+        update.effective_tenant_mtu, 1420,
+        "update_overlay must report the applied explicit tenant MTU"
+    );
     assert!(
         executor
             .calls()
@@ -2439,6 +2462,69 @@ async fn fabric_tenant_mtu_reaches_attach_reassert_and_dhcp_for_default_plan() {
         .calls()
         .iter()
         .any(|c| c == "dhcp_scope:net-mtu-default:1420"));
+
+    // Plan tenant_mtu 0 re-resolves to the daemon default 1380 and the
+    // update response reports that effective value so callers can propagate
+    // it into cached fragments instead of preserving a stale MTU.
+    let default_again = service
+        .update_overlay(TonicRequest::new(UpdateOverlayRequest {
+            network_id: "net-mtu-default".to_string(),
+            vni: 100,
+            vtep_endpoints: vec![],
+            fdb_entries: vec![],
+            fabric: fabric_plan(3, 0),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(default_again.result.as_ref().unwrap().status, "OK");
+    assert_eq!(
+        default_again.effective_tenant_mtu, 1380,
+        "tenant_mtu 0 must report nwd's resolved default"
+    );
+    assert_eq!(table.get("net-mtu-default").unwrap().tenant_mtu, Some(1380));
+    assert!(
+        executor
+            .calls()
+            .iter()
+            .any(|c| c == "reassert_mtu:net-mtu-default:1380"),
+        "default-plan update must re-assert the resolved 1380 MTU, got {:?}",
+        executor.calls()
+    );
+
+    // A legacy caller sending an explicit contradictory DHCP MTU must be
+    // rejected, never override the 1380 fabric effective MTU on dnsmasq.
+    let conflict_before = executor.count("dhcp_scope:");
+    let conflicting = service
+        .ensure_dhcp_scope(TonicRequest::new(EnsureDhcpScopeRequest {
+            meta: None,
+            scope: Some(DhcpScope {
+                network_id: "net-mtu-default".to_string(),
+                cidr: "10.0.50.0/24".to_string(),
+                range_start: "10.0.50.50".to_string(),
+                range_end: "10.0.50.100".to_string(),
+                dns_servers: vec!["10.0.50.1".to_string()],
+                mtu: 1500,
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(conflicting.status, "error", "{conflicting:?}");
+    assert_eq!(
+        conflicting.error_code, "INVALID_ARGUMENT",
+        "{conflicting:?}"
+    );
+    assert!(
+        conflicting.human_summary.contains("1500") && conflicting.human_summary.contains("1380"),
+        "conflict error must name both MTUs: {}",
+        conflicting.human_summary
+    );
+    assert_eq!(
+        executor.count("dhcp_scope:"),
+        conflict_before,
+        "a conflicting DHCP MTU must not reach dnsmasq"
+    );
 }
 
 #[tokio::test]

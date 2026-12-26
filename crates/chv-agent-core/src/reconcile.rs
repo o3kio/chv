@@ -1035,10 +1035,15 @@ impl Reconciler {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        let effective_mtu = network_l2
+                        // Forward only an explicit fragment MTU; when the
+                        // fragment leaves it unspecified send 0 so nwd
+                        // resolves the topology/fabric effective MTU instead
+                        // of this path hardcoding 1500.
+                        let scope_mtu = network_l2
                             .get(net_id)
-                            .map(|l2| l2.effective_mtu())
-                            .unwrap_or(chv_hypervisor_api::DEFAULT_NET_MTU);
+                            .and_then(|l2| l2.mtu)
+                            .filter(|mtu| *mtu > 0)
+                            .unwrap_or(0);
                         if let Err(e) = nwd
                             .ensure_dhcp_scope(
                                 net_id,
@@ -1046,7 +1051,7 @@ impl Reconciler {
                                 range_start,
                                 range_end,
                                 dns_servers,
-                                effective_mtu,
+                                scope_mtu,
                                 Some(&dhcp_op_id),
                             )
                             .await
@@ -4825,6 +4830,7 @@ mod tests {
                         error_code: "".to_string(),
                         human_summary: "".to_string(),
                     }),
+                    effective_tenant_mtu: 0,
                 },
             ))
         }
@@ -7684,7 +7690,8 @@ mod tests {
         );
         assert_eq!(
             calls.dhcp_mtus.lock().unwrap().as_slice(),
-            [("net-1".to_string(), 1500)]
+            [("net-1".to_string(), 0)],
+            "unspecified fragment MTU must let nwd resolve the effective MTU"
         );
     }
 

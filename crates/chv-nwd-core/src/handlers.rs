@@ -2373,13 +2373,24 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                 return Ok(Response::new(Self::err_result(&e)));
             }
         };
+        let topology_effective_mtu = match Self::state_effective_mtu(&topology) {
+            Ok(mtu) => mtu,
+            Err(e) => return Ok(Response::new(Self::err_result(&e))),
+        };
         let effective_mtu = if scope.mtu > 0 {
+            if scope.mtu != topology_effective_mtu {
+                let e = ChvError::InvalidArgument {
+                    field: "mtu".to_string(),
+                    reason: format!(
+                        "dhcp scope mtu {} conflicts with network {} effective mtu {}",
+                        scope.mtu, scope.network_id, topology_effective_mtu
+                    ),
+                };
+                return Ok(Response::new(Self::err_result(&e)));
+            }
             scope.mtu
         } else {
-            match Self::state_effective_mtu(&topology) {
-                Ok(mtu) => mtu,
-                Err(e) => return Ok(Response::new(Self::err_result(&e))),
-            }
+            topology_effective_mtu
         };
 
         match self
@@ -2526,6 +2537,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                 };
                 return Ok(Response::new(proto::UpdateOverlayResponse {
                     result: Some(Self::err_result(&e)),
+                    effective_tenant_mtu: 0,
                 }));
             }
         };
@@ -2537,6 +2549,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             };
             return Ok(Response::new(proto::UpdateOverlayResponse {
                 result: Some(Self::err_result(&e)),
+                effective_tenant_mtu: 0,
             }));
         }
 
@@ -2548,6 +2561,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             };
             return Ok(Response::new(proto::UpdateOverlayResponse {
                 result: Some(Self::err_result(&e)),
+                effective_tenant_mtu: 0,
             }));
         }
 
@@ -2568,6 +2582,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                 };
                 return Ok(Response::new(proto::UpdateOverlayResponse {
                     result: Some(Self::err_result(&e)),
+                    effective_tenant_mtu: 0,
                 }));
             }
         };
@@ -2582,6 +2597,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                 };
                 return Ok(Response::new(proto::UpdateOverlayResponse {
                     result: Some(Self::err_result(&e)),
+                    effective_tenant_mtu: 0,
                 }));
             }
         }
@@ -2601,6 +2617,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                 };
                 return Ok(Response::new(proto::UpdateOverlayResponse {
                     result: Some(Self::err_result(&e)),
+                    effective_tenant_mtu: 0,
                 }));
             }
         }
@@ -2615,6 +2632,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             };
             return Ok(Response::new(proto::UpdateOverlayResponse {
                 result: Some(Self::err_result(&e)),
+                effective_tenant_mtu: 0,
             }));
         }
         if let Err(e) = Self::validate_l2_fabric_mtu_conflict(
@@ -2625,6 +2643,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
         ) {
             return Ok(Response::new(proto::UpdateOverlayResponse {
                 result: Some(Self::err_result(&e)),
+                effective_tenant_mtu: 0,
             }));
         }
 
@@ -2637,6 +2656,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
         if let Some(e) = self.rejection_error(&req.network_id) {
             return Ok(Response::new(proto::UpdateOverlayResponse {
                 result: Some(Self::err_result(&e)),
+                effective_tenant_mtu: 0,
             }));
         }
 
@@ -2718,6 +2738,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                     };
                     return Ok(Response::new(proto::UpdateOverlayResponse {
                         result: Some(Self::err_result(&e)),
+                        effective_tenant_mtu: 0,
                     }));
                 }
                 // Effective-MTU change (m8 parity with ensure): the running
@@ -2732,6 +2753,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                     Err(e) => {
                         return Ok(Response::new(proto::UpdateOverlayResponse {
                             result: Some(Self::err_result(&e)),
+                            effective_tenant_mtu: 0,
                         }));
                     }
                 };
@@ -2741,6 +2763,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                         Err(e) => {
                             return Ok(Response::new(proto::UpdateOverlayResponse {
                                 result: Some(Self::err_result(&e)),
+                                effective_tenant_mtu: 0,
                             }));
                         }
                     };
@@ -2758,6 +2781,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                     {
                         return Ok(Response::new(proto::UpdateOverlayResponse {
                             result: Some(Self::err_result(&e)),
+                            effective_tenant_mtu: 0,
                         }));
                     }
                 }
@@ -2771,12 +2795,14 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                 );
                 Ok(Response::new(proto::UpdateOverlayResponse {
                     result: Some(Self::ok_result()),
+                    effective_tenant_mtu: applied.tenant_mtu,
                 }))
             }
             Err(e) => {
                 self.metrics.increment_nwd_fabric_apply("failure");
                 Ok(Response::new(proto::UpdateOverlayResponse {
                     result: Some(Self::err_result(&e)),
+                    effective_tenant_mtu: 0,
                 }))
             }
         };

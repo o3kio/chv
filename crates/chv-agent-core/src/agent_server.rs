@@ -3109,10 +3109,15 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let effective_mtu = l2
+                    // Forward only an explicit fragment MTU; when the fragment
+                    // leaves it unspecified send 0 so nwd resolves the
+                    // topology/fabric effective MTU as the single source of
+                    // truth for DHCP option 26.
+                    let scope_mtu = l2
                         .as_ref()
-                        .map(|l2| l2.effective_mtu())
-                        .unwrap_or(chv_hypervisor_api::DEFAULT_NET_MTU);
+                        .and_then(|l2| l2.mtu)
+                        .filter(|mtu| *mtu > 0)
+                        .unwrap_or(0);
                     if let Err(e) = nwd
                         .ensure_dhcp_scope(
                             &inner.network_id,
@@ -3120,7 +3125,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                             range_start,
                             range_end,
                             dns_servers,
-                            effective_mtu,
+                            scope_mtu,
                             Some(&dhcp_op_id),
                         )
                         .await
@@ -10419,9 +10424,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         let operation_id = meta.operation_id.clone();
         // Fabric tenant MTU is authoritative on the VXLAN datapath; validate
         // it before relaying so a malformed plan cannot reach nwd or leave
-        // the cached fragments out of sync. `None` (no fabric plan or plan
-        // default 0) leaves the cached MTU untouched.
-        let overlay_mtu_update = match inner.fabric.as_ref().map(|plan| plan.tenant_mtu) {
+        // the cached fragments out of sync. Plan tenant_mtu == 0 means the
+        // daemon default, so the value nwd resolves is propagated after the
+        // apply instead of leaving cached fragments stale.
+        let requested_normalized_mtu = match inner.fabric.as_ref().map(|plan| plan.tenant_mtu) {
             Some(mtu) if mtu > 0 => Some(
                 chv_hypervisor_api::normalize_net_mtu(Some(mtu))
                     .map_err(|error| Status::invalid_argument(error.to_string()))?,
@@ -10433,34 +10439,55 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .await
             .map_err(|e| Status::unavailable(format!("nwd unavailable: {}", e)))?;
 
-        nwd.update_overlay(
-            &inner.network_id,
-            inner.vni,
-            inner
-                .vtep_endpoints
-                .iter()
-                .map(|ep| chv_nwd_api::chv_nwd_api::VtepEndpoint {
-                    node_id: ep.node_id.clone(),
-                    vtep_ip: ep.vtep_ip.clone(),
-                    vtep_port: ep.vtep_port,
-                })
-                .collect(),
-            inner
-                .fdb_entries
-                .iter()
-                .map(|fdb| chv_nwd_api::chv_nwd_api::FdbEntry {
-                    mac_address: fdb.mac_address.clone(),
-                    vtep_ip: fdb.vtep_ip.clone(),
-                })
-                .collect(),
-            inner.fabric.as_ref().map(fabric_plan_to_nwd),
-            Some(&operation_id),
-        )
-        .await
-        .map_err(|e| Status::internal(format!("update_overlay failed: {}", e)))?;
+        let applied_tenant_mtu = nwd
+            .update_overlay(
+                &inner.network_id,
+                inner.vni,
+                inner
+                    .vtep_endpoints
+                    .iter()
+                    .map(|ep| chv_nwd_api::chv_nwd_api::VtepEndpoint {
+                        node_id: ep.node_id.clone(),
+                        vtep_ip: ep.vtep_ip.clone(),
+                        vtep_port: ep.vtep_port,
+                    })
+                    .collect(),
+                inner
+                    .fdb_entries
+                    .iter()
+                    .map(|fdb| chv_nwd_api::chv_nwd_api::FdbEntry {
+                        mac_address: fdb.mac_address.clone(),
+                        vtep_ip: fdb.vtep_ip.clone(),
+                    })
+                    .collect(),
+                inner.fabric.as_ref().map(fabric_plan_to_nwd),
+                Some(&operation_id),
+            )
+            .await
+            .map_err(|e| Status::internal(format!("update_overlay failed: {}", e)))?;
 
-        if let Some(normalized_mtu) = overlay_mtu_update {
-            self.propagate_overlay_mtu_to_fragments(&inner.network_id, normalized_mtu)
+        if inner.fabric.is_some() {
+            if applied_tenant_mtu == 0 {
+                return Err(Status::internal(
+                    "update_overlay succeeded without reporting an effective tenant MTU",
+                ));
+            }
+            let normalized_applied_mtu = chv_hypervisor_api::normalize_net_mtu(Some(
+                applied_tenant_mtu,
+            ))
+            .map_err(|error| {
+                Status::internal(format!(
+                    "nwd reported invalid effective tenant MTU {applied_tenant_mtu}: {error}"
+                ))
+            })?;
+            if let Some(requested_mtu) = requested_normalized_mtu {
+                if requested_mtu != normalized_applied_mtu {
+                    return Err(Status::internal(format!(
+                        "nwd applied tenant MTU {applied_tenant_mtu}, which does not match the requested plan"
+                    )));
+                }
+            }
+            self.propagate_overlay_mtu_to_fragments(&inner.network_id, normalized_applied_mtu)
                 .await;
         }
 
@@ -23150,9 +23177,30 @@ mod tests {
 
         async fn update_overlay(
             &self,
-            _req: Request<chv_nwd_api::chv_nwd_api::UpdateOverlayRequest>,
+            req: Request<chv_nwd_api::chv_nwd_api::UpdateOverlayRequest>,
         ) -> Result<Response<chv_nwd_api::chv_nwd_api::UpdateOverlayResponse>, Status> {
-            Err(Status::unimplemented(""))
+            let inner = req.into_inner();
+            let effective_tenant_mtu = inner
+                .fabric
+                .as_ref()
+                .map(|plan| {
+                    if plan.tenant_mtu == 0 {
+                        1380
+                    } else {
+                        plan.tenant_mtu
+                    }
+                })
+                .unwrap_or(0);
+            Ok(Response::new(
+                chv_nwd_api::chv_nwd_api::UpdateOverlayResponse {
+                    result: Some(chv_nwd_api::chv_nwd_api::Result {
+                        status: "ok".to_string(),
+                        error_code: "".to_string(),
+                        human_summary: "".to_string(),
+                    }),
+                    effective_tenant_mtu,
+                },
+            ))
         }
 
         async fn update_security_policy(
@@ -23341,8 +23389,9 @@ mod tests {
             "DhcpScope.mtu must carry the effective network MTU, not 0"
         );
 
-        // A fragment without an explicit MTU resolves to the default 1500
-        // for DHCP option 26 (topology keeps the proto 0 unspecified).
+        // A fragment without an explicit MTU leaves both the topology and
+        // DHCP scope unspecified on the wire (0) so nwd resolves the same
+        // effective MTU (default 1500, or the fabric tenant MTU).
         let spec = r#"{
             "cidr":"10.0.0.0/24",
             "dhcp_enabled":true,
@@ -23360,7 +23409,134 @@ mod tests {
         );
         assert_eq!(
             tracker.dhcp_mtus.lock().unwrap().as_slice(),
-            [("net-1".to_string(), 1500)]
+            [("net-1".to_string(), 0)],
+            "unspecified fragment MTU must let nwd resolve the effective MTU"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_overlay_default_tenant_mtu_feeds_legacy_network_dhcp_as_1380() {
+        let dir = tempfile::tempdir().unwrap();
+        let nwd_socket = dir.path().join("nwd.sock");
+        let tracker = NetworkPolicyTracker::default();
+        {
+            let tracker = tracker.clone();
+            let uds = tokio::net::UnixListener::bind(&nwd_socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_nwd_api::chv_nwd_api::network_service_server::NetworkServiceServer::new(
+                            MockNetworkPolicyNwd {
+                                tracker,
+                                firewall_failure: Arc::new(std::sync::Mutex::new(None)),
+                            },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        cache.store_fragment(
+            "network",
+            "net-1",
+            crate::cache::DesiredStateFragment {
+                id: "net-1".to_string(),
+                kind: "network".to_string(),
+                generation: "1".to_string(),
+                spec_json: br#"{"cidr":"10.0.0.0/24","dhcp_enabled":true,"dhcp_scope":{"range_start":"10.0.0.50","range_end":"10.0.0.100","dns_servers":["1.1.1.1"]}}"#.to_vec(),
+                policy_json: Vec::new(),
+                updated_at: String::new(),
+                updated_by: String::new(),
+            },
+        );
+        cache.store_fragment(
+            "vm",
+            "vm-1",
+            crate::cache::DesiredStateFragment {
+                id: "vm-1".to_string(),
+                kind: "vm".to_string(),
+                generation: "1".to_string(),
+                spec_json: br#"{"name":"vm-1","nics":[{"network_id":"net-1","mac_address":"02:00:00:00:00:01","ip_address":"10.0.0.10"}]}"#.to_vec(),
+                policy_json: Vec::new(),
+                updated_at: String::new(),
+                updated_by: String::new(),
+            },
+        );
+        let server = AgentServer::new(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default())),
+            std::path::PathBuf::from("/run/chv/stord/api.sock"),
+            nwd_socket,
+            None,
+            dir.path().to_path_buf(),
+        );
+
+        let resp = proto::lifecycle_service_server::LifecycleService::update_overlay(
+            &server,
+            Request::new(proto::UpdateOverlayRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                network_id: "net-1".to_string(),
+                vni: 42,
+                vtep_endpoints: vec![],
+                fdb_entries: vec![],
+                fabric: Some(proto::FabricPlan {
+                    fabric_domain_id: "fabric-1".to_string(),
+                    local_host_id: "node-1".to_string(),
+                    local_fabric_ip: "100.100.0.1".to_string(),
+                    tenant_mtu: 0,
+                    fabric_mtu: 1440,
+                    binding_generation: 1,
+                    plan_generation: 1,
+                    peers: vec![],
+                }),
+            }),
+        )
+        .await;
+        assert!(resp.is_ok(), "{resp:?}");
+
+        let updated_spec = {
+            let cache = server.cache.lock().await;
+            let fragment = cache.get_fragment("network", "net-1").unwrap();
+            let network: serde_json::Value = serde_json::from_slice(&fragment.spec_json).unwrap();
+            assert_eq!(network["mtu"], serde_json::json!(1380), "{network}");
+            fragment.spec_json.clone()
+        };
+        let apply = proto::reconcile_service_server::ReconcileService::apply_network_desired_state(
+            &server,
+            Request::new(proto::ApplyNetworkDesiredStateRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                network_id: "net-1".to_string(),
+                fragment: Some(proto::DesiredStateFragment {
+                    id: "net-1".to_string(),
+                    kind: "network".to_string(),
+                    generation: "1".to_string(),
+                    spec_json: updated_spec,
+                    policy_json: vec![],
+                    updated_at: "".to_string(),
+                    updated_by: "".to_string(),
+                }),
+            }),
+        )
+        .await;
+        assert!(apply.is_ok(), "{apply:?}");
+        assert_eq!(
+            tracker.topology_mtus.lock().unwrap().as_slice(),
+            [("net-1".to_string(), 1380)],
+            "legacy apply must carry the resolved nwd default, not stale 0/1500"
+        );
+        assert_eq!(
+            tracker.dhcp_mtus.lock().unwrap().as_slice(),
+            [("net-1".to_string(), 1380)],
+            "legacy DHCP scope must advertise the same 1380 MTU as the datapath"
         );
     }
 
@@ -24687,18 +24863,68 @@ mod tests {
             assert!(vm["nics"][0].get("mtu").is_none(), "{vm}");
         }
 
+        // Plan tenant_mtu 0 resolves to nwd's daemon default (1380 in the
+        // mock). The applied value must be propagated to fragments so legacy
+        // reconcile/DHCP does not later send a contradictory 1500.
+        let resp = proto::lifecycle_service_server::LifecycleService::update_overlay(
+            &server,
+            Request::new(overlay_request(3, 0)),
+        )
+        .await;
+        assert!(resp.is_ok());
+        {
+            let cache = server.cache.lock().await;
+            let network = cache.get_fragment("network", "net-1").unwrap();
+            let network: serde_json::Value = serde_json::from_slice(&network.spec_json).unwrap();
+            assert_eq!(network["mtu"], serde_json::json!(1380), "{network}");
+            let vm = cache.get_fragment("vm", "vm-1").unwrap();
+            let vm: serde_json::Value = serde_json::from_slice(&vm.spec_json).unwrap();
+            assert_eq!(vm["nics"][0]["mtu"], serde_json::json!(1380), "{vm}");
+            assert!(
+                vm["nics"][1].get("mtu").is_none(),
+                "an unrelated network NIC must keep its own MTU: {vm}"
+            );
+        }
+
+        // A missing (0), conflicting, or invalid effective MTU reported by
+        // nwd must fail closed rather than propagating an ambiguous value.
+        for (generation, override_mtu) in [(4, 0), (5, 1420), (6, 1000)] {
+            *calls.effective_tenant_mtu_override.lock().unwrap() = Some(override_mtu);
+            let resp = proto::lifecycle_service_server::LifecycleService::update_overlay(
+                &server,
+                Request::new(overlay_request(generation, 1400)),
+            )
+            .await;
+            assert!(
+                matches!(resp, Err(ref status) if status.code() == tonic::Code::Internal),
+                "nwd effective MTU {override_mtu} must fail closed: {resp:?}"
+            );
+            let cache = server.cache.lock().await;
+            let network = cache.get_fragment("network", "net-1").unwrap();
+            let network: serde_json::Value = serde_json::from_slice(&network.spec_json).unwrap();
+            assert_eq!(
+                network["mtu"],
+                serde_json::json!(1380),
+                "failed propagation must leave the cached MTU untouched: {network}"
+            );
+            let vm = cache.get_fragment("vm", "vm-1").unwrap();
+            let vm: serde_json::Value = serde_json::from_slice(&vm.spec_json).unwrap();
+            assert_eq!(vm["nics"][0]["mtu"], serde_json::json!(1380), "{vm}");
+        }
+        *calls.effective_tenant_mtu_override.lock().unwrap() = None;
+
         // An out-of-range tenant MTU fails closed before reaching nwd and
         // leaves the fragments untouched.
         let resp = proto::lifecycle_service_server::LifecycleService::update_overlay(
             &server,
-            Request::new(overlay_request(3, 1000)),
+            Request::new(overlay_request(7, 1000)),
         )
         .await;
         assert!(matches!(resp, Err(ref status) if status.code() == tonic::Code::InvalidArgument));
         assert_eq!(
             calls.overlay_fabrics.lock().unwrap().len(),
-            2,
-            "invalid tenant MTU must not reach nwd"
+            6,
+            "invalid request tenant MTU must not reach nwd"
         );
     }
 

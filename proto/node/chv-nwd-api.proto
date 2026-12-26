@@ -33,7 +33,7 @@ message TopologySpec {
   optional uint32 vlan_id = 12;
   string uplink_iface = 13;
   string l2_segment_id = 14;
-  uint32 mtu = 15;                          // 0 = unspecified (nwd uses 1500)
+  uint32 mtu = 15;                          // 0 = unspecified (fabric tenant MTU or default 1500)
   string dhcp_mode = 16;                    // external | chv | none ("" = chv)
   bool migratable = 17;
   string role = 18;                         // management | migration | storage | tenant
@@ -69,7 +69,7 @@ message DhcpScope {
   string range_start = 3;
   string range_end = 4;
   repeated string dns_servers = 5;
-  uint32 mtu = 6; // DHCP option 26; 0 = unspecified (omit)
+  uint32 mtu = 6; // DHCP option 26; 0 = resolve from network effective MTU; nonzero must match it
 }
 
 message DnsScope {
@@ -302,6 +302,10 @@ message UpdateOverlayRequest {
 
 message UpdateOverlayResponse {
   Result result = 1;
+  // Effective tenant MTU nwd applied and persisted for the fabric plan.
+  // Resolves FabricPlan.tenant_mtu == 0 to the daemon default so callers
+  // can propagate the same value into cached fragments.
+  uint32 effective_tenant_mtu = 2;
 }
 
 // ---------------------------------------------------------------------------
@@ -319,7 +323,7 @@ message FabricPlan {
   string fabric_domain_id = 1;
   string local_host_id = 2;
   string local_fabric_ip = 3;
-  uint32 tenant_mtu = 4;   // 0 = daemon default
+  uint32 tenant_mtu = 4;   // 0 = daemon default (returned as effective_tenant_mtu)
   uint32 fabric_mtu = 5;   // 0 = daemon default
   uint64 binding_generation = 6;
   uint64 plan_generation = 7;
