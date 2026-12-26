@@ -264,6 +264,101 @@ serial-only; graphical VGA/display support requires a separate display/VFIO
 architecture decision and is explicitly out of scope. Do not infer guest
 keyboard Ctrl-Alt-Del from serial bytes.
 
+### Per-disk I/O QoS (#1258)
+
+CHV enforces storage I/O QoS with **Cloud Hypervisor per-disk token buckets**
+(`DiskConfig.rate_limiter_config` emitted in `/vm.create` disk objects and in
+live `/vm.add-disk` bodies), **not** host cgroups or any agent-side limiter.
+The durable intent is stored per volume in CP migration
+`0111_volume_disk_qos.sql` (`volumes.max_bytes_per_sec`, `max_iops`,
+`max_bytes_burst`, `max_iops_burst`) and is carried through CP desired-state
+refresh/dispatch, `volume_spec_json`, agent `DiskSpec`,
+`StorageAttachmentRef`, `vm-config.json`, clone materialization, and
+restore/migration comparison.
+
+Units and mapping:
+
+- All rates are **per second**. `max_bytes_per_sec` is bytes/s and maps to
+  `rate_limiter_config.bandwidth.size`; `max_iops` is I/O operations/s and
+  maps to `rate_limiter_config.ops.size`.
+- Every emitted bucket includes `refill_time: 1000` (milliseconds), so bucket
+  `size` is numerically the declared per-second rate.
+- `max_bytes_burst` / `max_iops_burst` are optional one-time allowances mapped
+  to `bandwidth.one_time_burst` / `ops.one_time_burst`. A burst requires its
+  matching sustained rate and must be positive. `one_time_burst` is omitted
+  when unset.
+- Values must be positive and fit SQLite's signed 64-bit integer.
+- Absent, null, or all-absent QoS means **no QoS configured**; CHV omits the
+  `rate_limiter_config` key entirely so unconfigured disk payloads and
+  persisted `vm-config.json` bytes are unchanged from pre-#1258 behavior.
+
+Exact Cloud Hypervisor shape when both dimensions and one burst are set:
+
+```json
+{
+  "rate_limiter_config": {
+    "bandwidth": {
+      "size": 104857600,
+      "one_time_burst": 2097152,
+      "refill_time": 1000
+    },
+    "ops": {
+      "size": 5000,
+      "refill_time": 1000
+    }
+  }
+}
+```
+
+Backend support and refusal boundaries:
+
+- Qualified here at the configuration/serialization layer for **virtio-blk**
+  disks created by CHV (`/vm.create` and `/vm.add-disk`). The runtime validates
+  QoS when building create payloads, when live-adding a disk, and when
+  persisting/verifying `vm-config.json`; malformed or incoherent QoS fails
+  closed before any VMM mutation.
+- Cloud Hypervisor v53 does not support `rate_limiter_config` on vhost-user
+  disks. Restore/snapshot normalization keeps the presence of an explicit
+  rate-limiter object (even an empty object) observable and rejects
+  `rate_limiter_config` on vhost-user devices; CHV never emits QoS into a
+  vhost-user disk payload.
+- Live replay / restore / migration compare the **normalized** token-bucket
+  JSON (defaults omitted, `one_time_burst` null normalized away). A persisted
+  vs requested QoS mismatch fails closed (`RefuseRateLimiterMismatch` on live
+  replay, `MIGRATION_DISK_SPEC_UNRESOLVED` on migration source validation)
+  rather than silently changing a live/guest-visible device.
+
+Live-change limitation and update behavior:
+
+- QoS changes (BFF `POST /v1/volumes/mutate` action `update_qos`, `chvctl
+  volume update-qos`, and the volume UI) update durable volume desired state
+  only. CHV emits QoS into a disk payload when the disk is created or newly
+  attached; start/respawn replays the existing `vm-config.json` and reboot uses
+  the existing VMM config, so changes for an existing attached disk take effect
+  only after **detach/re-attach** or **VM recreation/new attachment**. CHV does
+  **not** apply QoS changes to a live running disk and does not claim
+  live-change support.
+- `chvctl vm disk add` and `chvctl volume create` accept `--max-bytes-per-sec`,
+  `--max-iops`, `--max-bytes-burst`, and `--max-iops-burst`; QoS is optional.
+  `chvctl volume update-qos <volume_id> ...` replaces the whole configuration
+  (all fields absent clears it; `--clear` is explicit and mutually exclusive
+  with QoS flags) and optionally accepts `--expected-generation`.
+
+Rollback and qualification boundary:
+
+- Migration `0111_volume_disk_qos.sql` is additive (nullable columns only);
+  historical migrations and pinned hashes are untouched. Rolling back to a
+  pre-#1258 build leaves the extra columns harmless and inert; any QoS already
+  written into `vm-config.json` stops being regenerated once disks are
+  recreated by the older build, and durable QoS can be cleared first with
+  `update_qos` (`qos: null`) if desired. No destructive schema rollback is
+  required.
+- **Qualification non-claim:** this change adds unit/contract coverage for
+  validation, persistence, exact token-bucket JSON, create and live
+  `/vm.add-disk`, and restore/migration mismatch refusal. It does **not**
+  claim live guest `fio` ±10% cap qualification; that KVM/guest measurement
+  has not been performed and remains a separate qualification step.
+
 **Serial console:** the shipped default serial mode is **Socket**, not tty —
 the `vm.create` payload carries
 `{"mode": "Socket", "socket": "/var/lib/chv/agent/vms/{vm_id}/serial.sock"}`,

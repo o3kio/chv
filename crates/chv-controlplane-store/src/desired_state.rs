@@ -105,6 +105,10 @@ INSERT INTO volumes (
     image_type,
     migratable,
     export_ref,
+    max_bytes_per_sec,
+    max_iops,
+    max_bytes_burst,
+    max_iops_burst,
     updated_at
 )
 VALUES (
@@ -118,6 +122,10 @@ VALUES (
     COALESCE($9, 'raw'),
     COALESCE($10, 0),
     $11,
+    $12,
+    $13,
+    $14,
+    $15,
     strftime('%Y-%m-%dT%H:%M:%SZ', $8 / 1000.0, 'unixepoch')
 )
 ON CONFLICT (volume_id) DO UPDATE SET
@@ -151,6 +159,25 @@ ON CONFLICT (volume_id) DO UPDATE SET
         WHEN $11 IS NULL THEN volumes.export_ref
         ELSE EXCLUDED.export_ref
     END,
+    -- #1258: disk QoS is likewise preserved when an agent fragment does not
+    -- carry it. The BFF's explicit update_qos action writes the columns
+    -- directly (including clearing them) inside its own audited transaction.
+    max_bytes_per_sec = CASE
+        WHEN $12 IS NULL THEN volumes.max_bytes_per_sec
+        ELSE EXCLUDED.max_bytes_per_sec
+    END,
+    max_iops = CASE
+        WHEN $13 IS NULL THEN volumes.max_iops
+        ELSE EXCLUDED.max_iops
+    END,
+    max_bytes_burst = CASE
+        WHEN $14 IS NULL THEN volumes.max_bytes_burst
+        ELSE EXCLUDED.max_bytes_burst
+    END,
+    max_iops_burst = CASE
+        WHEN $15 IS NULL THEN volumes.max_iops_burst
+        ELSE EXCLUDED.max_iops_burst
+    END,
     updated_at = EXCLUDED.updated_at
 "#;
 
@@ -171,6 +198,10 @@ INSERT INTO volumes (
     image_type,
     migratable,
     export_ref,
+    max_bytes_per_sec,
+    max_iops,
+    max_bytes_burst,
+    max_iops_burst,
     updated_at
 )
 VALUES (
@@ -184,6 +215,10 @@ VALUES (
     $9,
     $10,
     $11,
+    $12,
+    $13,
+    $14,
+    $15,
     strftime('%Y-%m-%dT%H:%M:%SZ', $8 / 1000.0, 'unixepoch')
 )
 ON CONFLICT (volume_id) DO NOTHING
@@ -604,7 +639,8 @@ WHERE volume_desired_state.desired_generation <= EXCLUDED.desired_generation
 /// to materialize the target volume row with the source's shape.
 const GET_VOLUME_SUMMARY_SQL: &str = r#"
 SELECT node_id, display_name, capacity_bytes, volume_kind, storage_class, owner_id,
-       image_type, migratable, export_ref
+       image_type, migratable, export_ref,
+       max_bytes_per_sec, max_iops, max_bytes_burst, max_iops_burst
 FROM volumes
 WHERE volume_id = $1
 "#;
@@ -623,6 +659,12 @@ pub struct VolumeSummaryRow {
     /// E07 portable-export linkage. NULL = legacy per-node mount-path
     /// dispatch; a clone copies this verbatim.
     pub export_ref: Option<String>,
+    /// #1258: durable per-volume disk QoS (migration 0111); NULL means no
+    /// QoS configured. A clone copies these verbatim.
+    pub max_bytes_per_sec: Option<i64>,
+    pub max_iops: Option<i64>,
+    pub max_bytes_burst: Option<i64>,
+    pub max_iops_burst: Option<i64>,
 }
 
 /// What the clone path knows BEFORE the write transaction opens (#384).
@@ -1042,6 +1084,10 @@ impl DesiredStateRepository {
             .bind(input.image_type.as_deref())
             .bind(input.migratable)
             .bind(input.export_ref.as_deref())
+            .bind(input.max_bytes_per_sec)
+            .bind(input.max_iops)
+            .bind(input.max_bytes_burst)
+            .bind(input.max_iops_burst)
             .execute(&mut *tx)
             .await?;
 
@@ -1661,6 +1707,10 @@ impl DesiredStateRepository {
             .bind(&source.image_type)
             .bind(source.migratable)
             .bind(&source.export_ref)
+            .bind(source.max_bytes_per_sec)
+            .bind(source.max_iops)
+            .bind(source.max_bytes_burst)
+            .bind(source.max_iops_burst)
             .execute(&mut *tx)
             .await?;
 
@@ -1694,6 +1744,10 @@ impl DesiredStateRepository {
                         && row.image_type == source.image_type
                         && row.migratable == source.migratable
                         && row.export_ref == source.export_ref
+                        && row.max_bytes_per_sec == source.max_bytes_per_sec
+                        && row.max_iops == source.max_iops
+                        && row.max_bytes_burst == source.max_bytes_burst
+                        && row.max_iops_burst == source.max_iops_burst
                 });
                 if matches {
                     // #979: shape equality is not ownership. Another
@@ -2392,6 +2446,13 @@ pub struct VolumeDesiredStateInput {
     /// E07 portable export id. `None` on conflict preserves the stored
     /// linkage; a NEW row stays NULL (legacy dispatch).
     pub export_ref: Option<String>,
+    /// #1258: durable per-volume disk QoS. `None` on conflict preserves the
+    /// stored values (and a NEW row leaves QoS unconfigured). The BFF's
+    /// explicit update_qos mutation clears or replaces them directly.
+    pub max_bytes_per_sec: Option<i64>,
+    pub max_iops: Option<i64>,
+    pub max_bytes_burst: Option<i64>,
+    pub max_iops_burst: Option<i64>,
     pub desired_generation: Generation,
     pub desired_status: Option<String>,
     pub requested_by: Option<String>,

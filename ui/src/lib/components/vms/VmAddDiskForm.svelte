@@ -2,6 +2,8 @@
 	import FormField from '#lib/components/shared/FormField.svelte';
 	import Input from '#lib/components/primitives/TextInput.svelte';
 	import Select from '#lib/components/primitives/Select.svelte';
+	import DiskQosFields from '#lib/components/shared/DiskQosFields.svelte';
+	import type { DiskQosFormValues } from '#lib/webui/disk-qos.ts';
 	import { STORAGE_CLASSES, type VolumeCreateFieldErrors } from '#lib/webui/volume-create.ts';
 
 	interface Props {
@@ -9,6 +11,7 @@
 		name: string;
 		sizeGib: number;
 		storageClass: string;
+		qosValues: DiskQosFormValues;
 		errors: VolumeCreateFieldErrors;
 		nodeId: string;
 		nodeUnavailable: boolean;
@@ -22,6 +25,7 @@
 		name = $bindable(''),
 		sizeGib = $bindable(10),
 		storageClass = $bindable(''),
+		qosValues = $bindable(),
 		errors,
 		nodeId,
 		nodeUnavailable,
@@ -83,6 +87,7 @@
 			disabled={submitting}
 		/>
 	</FormField>
+	<DiskQosFields {idPrefix} bind:values={qosValues} {errors} disabled={submitting} />
 	{#if formError}
 		<div class="form-error" role="alert" data-testid="add-disk-error">{formError}</div>
 	{/if}

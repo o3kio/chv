@@ -873,6 +873,7 @@ async fn g4_real_vm_collectors_checks_and_plugin_constraints() {
             serial: None,
             image_type: None,
             direct: false,
+            qos: None,
         }],
         nics: vec![chv_hypervisor_api::VmNicConfig {
             id: Some(format!("{VM_ID}-nic0::g4-evidence")),

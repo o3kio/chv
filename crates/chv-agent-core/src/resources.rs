@@ -4665,6 +4665,7 @@ mod tests {
                         migratable: None,
                         direct: None,
                         locator: None,
+                        qos: None,
                     },
                     online: false,
                 },

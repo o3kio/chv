@@ -5624,6 +5624,7 @@ mod tests {
                 migratable: Some(true),
                 direct: Some(true),
                 locator: None,
+                qos: None,
             }],
             networks: vec![NetworkAttachmentRef {
                 attachment_id: "vm-1-net-0".to_string(),

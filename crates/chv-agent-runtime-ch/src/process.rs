@@ -5383,6 +5383,22 @@ fn normalized_persisted_queue_config(
     })
 }
 
+/// Convert optional disk QoS to the exact Cloud Hypervisor token-bucket JSON.
+/// An absent/empty QoS returns `Ok(None)` so callers omit the key entirely.
+fn disk_qos_rate_limiter_config(
+    qos: Option<chv_hypervisor_api::DiskQos>,
+    field: &str,
+) -> Result<Option<serde_json::Value>, ChvError> {
+    let Some(qos) = chv_hypervisor_api::DiskQos::normalize_option(qos) else {
+        return Ok(None);
+    };
+    qos.to_rate_limiter_config()
+        .map_err(|reason| ChvError::InvalidArgument {
+            field: field.to_string(),
+            reason,
+        })
+}
+
 /// Build the `vm.create` REST payload (the exact JSON persisted as
 /// `vm-config.json` and replayed on VMM respawn). Pure so the device
 /// surface is unit-testable end to end.
@@ -5436,6 +5452,12 @@ fn build_vm_create_payload(
         // a VMM respawn replays the same open mode.
         if disk.direct {
             disk_obj.insert("direct".into(), serde_json::Value::from(true));
+        }
+        // #1258: per-disk QoS rides Cloud Hypervisor's token-bucket rate
+        // limiter. Emitted only when configured so historical payloads stay
+        // byte-identical.
+        if let Some(config) = disk_qos_rate_limiter_config(disk.qos, "disks.rate_limiter_config")? {
+            disk_obj.insert("rate_limiter_config".into(), config);
         }
         // #1252a: emit derived multiqueue only when non-default. The seed ISO
         // below is intentionally not a multiqueue data disk.
@@ -5652,6 +5674,9 @@ enum LiveDiskState {
         image_type: Option<LiveDiskImageType>,
         serial: Option<String>,
         queues: DeviceQueueConfig,
+        /// Normalized live `config.rate_limiter_config`; `None` when the disk
+        /// has no rate limiter key. Malformed live values are uninspectable.
+        rate_limiter_config: Option<serde_json::Value>,
     },
     /// The disk matched, but its live `config.direct` is missing or not a
     /// boolean, or a requested `serial` is missing/malformed. Refuse rather
@@ -5686,6 +5711,13 @@ enum DiskReplayDecision {
         live: DeviceQueueConfig,
         expected: DeviceQueueConfig,
     },
+    /// The live device's token-bucket QoS differs from the requested QoS.
+    RefuseRateLimiterMismatch {
+        live: Option<serde_json::Value>,
+        expected: Option<serde_json::Value>,
+    },
+    /// The requested QoS was malformed or unsupported.
+    RefuseQosInvalid { reason: String },
     /// The live device exists but its open mode or requested serial cannot be
     /// read.
     RefuseUninspectable,
@@ -5722,7 +5754,26 @@ fn disk_replay_decision(
             image_type,
             serial,
             queues,
+            rate_limiter_config,
         } => {
+            let expected_rate_limiter =
+                match disk_qos_rate_limiter_config(params.qos, "rate_limiter_config") {
+                    Ok(config) => config,
+                    Err(ChvError::InvalidArgument { reason, .. }) => {
+                        return DiskReplayDecision::RefuseQosInvalid { reason };
+                    }
+                    Err(error) => {
+                        return DiskReplayDecision::RefuseQosInvalid {
+                            reason: error.to_string(),
+                        };
+                    }
+                };
+            if rate_limiter_config != expected_rate_limiter {
+                return DiskReplayDecision::RefuseRateLimiterMismatch {
+                    live: rate_limiter_config,
+                    expected: expected_rate_limiter,
+                };
+            }
             if queues != expected_queues {
                 return DiskReplayDecision::RefuseQueueMismatch {
                     live: queues,
@@ -6042,12 +6093,22 @@ fn live_disk_state_from_info(info: &serde_json::Value, params: &AddDiskParams) -
         Some(queues) => queues,
         None => return LiveDiskState::Uninspectable,
     };
+    let rate_limiter_config = match disk.get("rate_limiter_config") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => {
+            match restore_marker::normalize_rate_limiter_config(value, "rate_limiter_config") {
+                Ok(config) => config,
+                Err(_) => return LiveDiskState::Uninspectable,
+            }
+        }
+    };
     match disk.get("direct").and_then(|v| v.as_bool()) {
         Some(direct) => LiveDiskState::Present {
             direct,
             image_type: live_disk_image_type(disk),
             serial,
             queues,
+            rate_limiter_config,
         },
         // Cloud Hypervisor always serializes `DiskConfig.direct`; a missing or
         // non-boolean field means this config cannot be trusted to prove the
@@ -6165,6 +6226,38 @@ fn disk_queue_mismatch_refusal(
             live.describe(),
             expected.describe()
         ),
+    }
+}
+
+/// Typed refusal when the live device's QoS differs from the requested QoS.
+/// QoS is device-creation state in Cloud Hypervisor, so a live mismatch is
+/// refused rather than reported as a converged replay.
+fn rate_limiter_mismatch_refusal(
+    params: &AddDiskParams,
+    live: &Option<serde_json::Value>,
+    expected: &Option<serde_json::Value>,
+) -> ChvError {
+    let render = |value: &Option<serde_json::Value>| match value {
+        Some(value) => value.to_string(),
+        None => "none".to_string(),
+    };
+    ChvError::AttachDiskLiveSpecUnresolved {
+        attachment_id: disk_identity(params),
+        reason: format!(
+            "the live device rate_limiter_config is {}, but the caller requested {}; \
+             refusing an idempotent replay that would report success while the device keeps \
+             its live QoS; for an existing attached disk, QoS changes require detach/re-attach \
+             or VM recreation/new attachment",
+            render(live),
+            render(expected)
+        ),
+    }
+}
+
+fn invalid_qos_refusal(params: &AddDiskParams, reason: &str) -> ChvError {
+    ChvError::InvalidArgument {
+        field: format!("qos[{}]", disk_identity(params)),
+        reason: reason.to_string(),
     }
 }
 
@@ -6375,7 +6468,8 @@ fn net_not_applied(reason: impl std::fmt::Display) -> ChvError {
 /// stale data from (B2). Cloud Hypervisor's `DiskConfig.direct` is
 /// `#[serde(default)]`, so the key is emitted only when the caller asked for
 /// O_DIRECT — a legacy buffered caller keeps the pre-B2 body bytes.
-fn add_disk_body(params: &AddDiskParams, queues: DeviceQueueConfig) -> String {
+fn add_disk_body(params: &AddDiskParams, queues: DeviceQueueConfig) -> Result<String, ChvError> {
+    let rate_limiter_config = disk_qos_rate_limiter_config(params.qos, "rate_limiter_config")?;
     let mut obj = serde_json::Map::new();
     obj.insert(
         "path".to_string(),
@@ -6409,8 +6503,11 @@ fn add_disk_body(params: &AddDiskParams, queues: DeviceQueueConfig) -> String {
     if params.direct {
         obj.insert("direct".to_string(), serde_json::Value::from(true));
     }
+    if let Some(config) = rate_limiter_config {
+        obj.insert("rate_limiter_config".to_string(), config);
+    }
     insert_non_default_queue_fields(&mut obj, queues, DISK_DEFAULT_QUEUES);
-    serde_json::Value::Object(obj).to_string()
+    Ok(serde_json::Value::Object(obj).to_string())
 }
 
 /// Build the body of a live `vm.add-net` request, emitting derived multiqueue
@@ -6533,6 +6630,35 @@ fn verify_persisted_disk(
         });
     };
     let disk = &disks[index];
+    let expected_rate_limiter = disk_qos_rate_limiter_config(params.qos, "rate_limiter_config")?;
+    let persisted_rate_limiter = match disk.get("rate_limiter_config") {
+        None => None,
+        Some(value) => Some(
+            restore_marker::normalize_rate_limiter_config(value, "disks.rate_limiter_config")
+                .map_err(|reason| ChvError::Internal {
+                    reason: format!(
+                        "cannot persist disk for the next boot: {} entry rate_limiter_config is malformed: {reason}",
+                        config_path.display()
+                    ),
+                })?
+                .ok_or_else(|| ChvError::Internal {
+                    reason: format!(
+                        "cannot persist disk for the next boot: {} entry rate_limiter_config is null",
+                        config_path.display()
+                    ),
+                })?,
+        ),
+    };
+    if persisted_rate_limiter != expected_rate_limiter {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "cannot persist disk for the next boot: {} entry rate_limiter_config {:?} does not match {:?}",
+                config_path.display(),
+                disk.get("rate_limiter_config"),
+                expected_rate_limiter
+            ),
+        });
+    }
     let path = params.path.to_string_lossy();
     let persisted_path = disk.get("path").and_then(|v| v.as_str());
     if persisted_path != Some(path.as_ref()) {
@@ -7663,6 +7789,7 @@ fn persist_disk_for_next_boot_with_writer<W>(
 where
     W: FnMut(&Path, &str) -> Result<(), AtomicWriteError>,
 {
+    let expected_rate_limiter = disk_qos_rate_limiter_config(params.qos, "rate_limiter_config")?;
     let path = vm_config_file(vm_dir);
     let body = std::fs::read_to_string(&path).map_err(|error| ChvError::Internal {
         reason: format!(
@@ -7741,6 +7868,14 @@ where
         } else {
             disk_obj.remove("direct");
         }
+        match &expected_rate_limiter {
+            Some(config) => {
+                disk_obj.insert("rate_limiter_config".into(), config.clone());
+            }
+            None => {
+                disk_obj.remove("rate_limiter_config");
+            }
+        }
         // #1252a: an existing projection is only rewritten when its normalized
         // queueing already matches the effective boot intent. A conflicting
         // live/persisted queue layout must fail closed instead of being
@@ -7781,6 +7916,9 @@ where
         }
         if params.direct {
             disk_obj.insert("direct".into(), serde_json::Value::from(true));
+        }
+        if let Some(config) = &expected_rate_limiter {
+            disk_obj.insert("rate_limiter_config".into(), config.clone());
         }
         insert_non_default_queue_fields(&mut disk_obj, expected_queues, DISK_DEFAULT_QUEUES);
         disks.push(serde_json::Value::Object(disk_obj));
@@ -14783,6 +14921,8 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| api_socket.clone());
         let expected_queues = read_persisted_device_queues(&vm_dir)?.disk;
+        // #1258: validate requested QoS before inspecting or mutating the VMM.
+        let _ = disk_qos_rate_limiter_config(params.qos, "rate_limiter_config")?;
 
         // E07: make the hot-add idempotent across an agent restart. A
         // replayed AttachVolume whose first attempt already hot-plugged the
@@ -14865,6 +15005,19 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 );
                 return Err(disk_queue_mismatch_refusal(params, live, expected));
             }
+            DiskReplayDecision::RefuseRateLimiterMismatch { live, expected } => {
+                warn!(
+                    vm_id = %vm_id,
+                    path = %params.path.display(),
+                    op = operation_id.unwrap_or("-"),
+                    marker = "ATTACH_DISK_QOS_MISMATCH",
+                    "refusing an attach: the live device QoS does not match the requested QoS"
+                );
+                return Err(rate_limiter_mismatch_refusal(params, &live, &expected));
+            }
+            DiskReplayDecision::RefuseQosInvalid { reason } => {
+                return Err(invalid_qos_refusal(params, &reason));
+            }
             DiskReplayDecision::RefuseUninspectable => {
                 warn!(
                     vm_id = %vm_id,
@@ -14879,7 +15032,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
 
         info!(vm_id = %vm_id, path = %params.path.display(), op = operation_id.unwrap_or("-"), "hot-adding disk via ch api");
 
-        let body = add_disk_body(params, expected_queues);
+        let body = add_disk_body(params, expected_queues)?;
 
         let (status, response_body) = match Self::ch_api_request_with_body(
             &api_socket,
@@ -14916,6 +15069,12 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                         DiskReplayDecision::RefuseQueueMismatch { live, expected } => {
                             Err(disk_queue_mismatch_refusal(params, live, expected))
                         }
+                        DiskReplayDecision::RefuseRateLimiterMismatch { live, expected } => {
+                            Err(rate_limiter_mismatch_refusal(params, &live, &expected))
+                        }
+                        DiskReplayDecision::RefuseQosInvalid { reason } => {
+                            Err(invalid_qos_refusal(params, &reason))
+                        }
                         DiskReplayDecision::RefuseUninspectable => {
                             Err(uninspectable_live_disk_refusal(params))
                         }
@@ -14950,6 +15109,12 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                     }
                     DiskReplayDecision::RefuseQueueMismatch { live, expected } => {
                         Err(disk_queue_mismatch_refusal(params, live, expected))
+                    }
+                    DiskReplayDecision::RefuseRateLimiterMismatch { live, expected } => {
+                        Err(rate_limiter_mismatch_refusal(params, &live, &expected))
+                    }
+                    DiskReplayDecision::RefuseQosInvalid { reason } => {
+                        Err(invalid_qos_refusal(params, &reason))
                     }
                     DiskReplayDecision::RefuseUninspectable => {
                         Err(uninspectable_live_disk_refusal(params))
@@ -15008,6 +15173,8 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             | DiskReplayDecision::RefuseImageTypeMismatch { .. }
             | DiskReplayDecision::RefuseSerialMismatch { .. }
             | DiskReplayDecision::RefuseQueueMismatch { .. }
+            | DiskReplayDecision::RefuseRateLimiterMismatch { .. }
+            | DiskReplayDecision::RefuseQosInvalid { .. }
             | DiskReplayDecision::RefuseUninspectable => {
                 chv_hypervisor_api::AddedDiskObservation::Uninspectable
             }
@@ -17922,13 +18089,14 @@ done
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         };
 
         // No declared type: omit the key so Cloud Hypervisor autodetects
         // exactly as before this fix. In particular, never infer from the
         // `.img` extension — that is the qcow2-on-`.img` regression.
         let body: serde_json::Value =
-            serde_json::from_str(&add_disk_body(&base, DISK_DEFAULT_QUEUES)).unwrap();
+            serde_json::from_str(&add_disk_body(&base, DISK_DEFAULT_QUEUES).unwrap()).unwrap();
         assert_eq!(body["path"], "/mnt/chv-shared/vol-live.img");
         assert_eq!(body["id"], "vol-live");
         assert_eq!(body["readonly"], false);
@@ -17948,7 +18116,7 @@ done
             ..base.clone()
         };
         let body: serde_json::Value =
-            serde_json::from_str(&add_disk_body(&buffered, DISK_DEFAULT_QUEUES)).unwrap();
+            serde_json::from_str(&add_disk_body(&buffered, DISK_DEFAULT_QUEUES).unwrap()).unwrap();
         assert!(
             body.get("direct").is_none(),
             "a buffered hot-plug must not invent a direct key: {body}"
@@ -17961,7 +18129,8 @@ done
             ..base.clone()
         };
         let body: serde_json::Value =
-            serde_json::from_str(&add_disk_body(&declared_qcow2, DISK_DEFAULT_QUEUES)).unwrap();
+            serde_json::from_str(&add_disk_body(&declared_qcow2, DISK_DEFAULT_QUEUES).unwrap())
+                .unwrap();
         assert_eq!(body["image_type"], "Qcow2");
 
         // Declared raw wins over a `.qcow2` extension, and the declaration is
@@ -17974,9 +18143,11 @@ done
             serial: None,
             image_type: Some("RAW".to_string()),
             direct: false,
+            qos: None,
         };
         let body: serde_json::Value =
-            serde_json::from_str(&add_disk_body(&declared_raw, DISK_DEFAULT_QUEUES)).unwrap();
+            serde_json::from_str(&add_disk_body(&declared_raw, DISK_DEFAULT_QUEUES).unwrap())
+                .unwrap();
         assert_eq!(body["image_type"], "Raw");
         assert_eq!(body["readonly"], true);
         assert!(body.get("id").is_none(), "{body}");
@@ -17989,7 +18160,7 @@ done
             ..base
         };
         let body: serde_json::Value =
-            serde_json::from_str(&add_disk_body(&unknown, DISK_DEFAULT_QUEUES)).unwrap();
+            serde_json::from_str(&add_disk_body(&unknown, DISK_DEFAULT_QUEUES).unwrap()).unwrap();
         assert!(
             body.get("image_type").is_none(),
             "an unknown declared type must not silently become Raw: {body}"
@@ -18011,10 +18182,11 @@ done
             serial: None,
             image_type: Some("qcow2".to_string()),
             direct: true,
+            qos: None,
         };
 
         let live: serde_json::Value =
-            serde_json::from_str(&add_disk_body(&params, DISK_DEFAULT_QUEUES)).unwrap();
+            serde_json::from_str(&add_disk_body(&params, DISK_DEFAULT_QUEUES).unwrap()).unwrap();
         assert_eq!(live["image_type"], "Qcow2");
 
         // New entry: the persisted payload must carry the live value.
@@ -18053,6 +18225,7 @@ done
                 serial: None,
                 image_type: persisted_disk["image_type"].as_str().map(str::to_string),
                 direct: persisted_disk["direct"].as_bool().unwrap_or(false),
+                qos: None,
             }],
             nics: vec![],
             api_socket_path: vm_dir.join("vm.sock"),
@@ -18108,6 +18281,7 @@ done
             serial: None,
             image_type: None,
             direct: false,
+            qos: None,
         };
         persist_hot_added_disk(&vm_dir, &params).unwrap();
         let persisted: serde_json::Value =
@@ -18155,10 +18329,11 @@ done
             serial: Some(serial.clone()),
             image_type: Some("raw".to_string()),
             direct: true,
+            qos: None,
         };
 
         let live: serde_json::Value =
-            serde_json::from_str(&add_disk_body(&params, DISK_DEFAULT_QUEUES)).unwrap();
+            serde_json::from_str(&add_disk_body(&params, DISK_DEFAULT_QUEUES).unwrap()).unwrap();
         assert_eq!(live["id"], volume_id);
         assert_eq!(live["serial"], serial);
 
@@ -18178,6 +18353,7 @@ done
                     serial: Some(serial.clone()),
                     image_type: Some("raw".to_string()),
                     direct: true,
+                    qos: None,
                 }],
                 nics: vec![],
                 api_socket_path: vm_dir.join("vm.sock"),
@@ -18252,6 +18428,246 @@ done
         assert_eq!(preserved["disks"][0]["serial"], serial);
     }
 
+    /// #1258: configured QoS emits the exact Cloud Hypervisor token-bucket
+    /// JSON on both VM create and live `vm.add-disk`; absent QoS omits the
+    /// key entirely and invalid QoS is refused before any payload is built.
+    #[test]
+    fn disk_qos_emits_exact_token_buckets_on_create_and_live_add() {
+        use chv_hypervisor_api::{AddDiskParams, DiskQos};
+        let qos = DiskQos {
+            max_bytes_per_sec: Some(10_000_000),
+            max_iops: Some(500),
+            max_bytes_burst: Some(2_000_000),
+            max_iops_burst: None,
+        };
+        let expected = serde_json::json!({
+            "bandwidth": {
+                "size": 10_000_000u64,
+                "one_time_burst": 2_000_000u64,
+                "refill_time": 1000u64
+            },
+            "ops": {
+                "size": 500u64,
+                "refill_time": 1000u64
+            }
+        });
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-qos");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let path = "/mnt/chv-shared/vol-qos.img";
+        let params = AddDiskParams {
+            path: PathBuf::from(path),
+            read_only: false,
+            id: Some("vol-qos".to_string()),
+            serial: None,
+            image_type: Some("raw".to_string()),
+            direct: true,
+            qos: Some(qos),
+        };
+
+        let live: serde_json::Value =
+            serde_json::from_str(&add_disk_body(&params, DISK_DEFAULT_QUEUES).unwrap()).unwrap();
+        assert_eq!(live["rate_limiter_config"], expected);
+        assert_eq!(
+            live["rate_limiter_config"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["bandwidth".to_string(), "ops".to_string()]
+        );
+
+        let create_payload = build_vm_create_payload(
+            &VmConfig {
+                vm_id: "vm-qos".to_string(),
+                cpus: 1,
+                memory_bytes: 512 * 1024 * 1024,
+                kernel_path: PathBuf::from("/tmp/kernel"),
+                firmware_path: None,
+                disks: vec![VmDiskConfig {
+                    path: PathBuf::from(path),
+                    read_only: false,
+                    id: Some("vol-qos".to_string()),
+                    serial: None,
+                    image_type: Some("raw".to_string()),
+                    direct: true,
+                    qos: Some(qos),
+                }],
+                nics: vec![],
+                api_socket_path: vm_dir.join("vm.sock"),
+                cloud_init_userdata: None,
+                hypervisor_overrides: None,
+                vsock: None,
+                platform_identity: None,
+            },
+            None,
+            &vm_dir,
+        )
+        .unwrap();
+        assert_eq!(create_payload["disks"][0]["rate_limiter_config"], expected);
+
+        // Absent (and normalized-empty) QoS omits the key so historical
+        // payloads stay byte-shaped exactly as before.
+        let no_qos = AddDiskParams {
+            qos: None,
+            ..params.clone()
+        };
+        let absent_live: serde_json::Value =
+            serde_json::from_str(&add_disk_body(&no_qos, DISK_DEFAULT_QUEUES).unwrap()).unwrap();
+        assert!(absent_live.get("rate_limiter_config").is_none());
+        let empty_qos = AddDiskParams {
+            qos: Some(DiskQos::default()),
+            ..params.clone()
+        };
+        let empty_live: serde_json::Value =
+            serde_json::from_str(&add_disk_body(&empty_qos, DISK_DEFAULT_QUEUES).unwrap()).unwrap();
+        assert!(empty_live.get("rate_limiter_config").is_none());
+
+        // Invalid QoS (burst without its matching rate) is refused by both
+        // builders before any config is produced.
+        let invalid = AddDiskParams {
+            qos: Some(DiskQos {
+                max_iops_burst: Some(10),
+                ..Default::default()
+            }),
+            ..params
+        };
+        let error = add_disk_body(&invalid, DISK_DEFAULT_QUEUES)
+            .expect_err("invalid QoS must be refused by add_disk_body");
+        assert!(
+            matches!(&error, ChvError::InvalidArgument { field, reason }
+                if field == "rate_limiter_config" && reason.contains("max_iops_burst requires max_iops")),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    /// #1258: hot-added QoS is persisted into `vm-config.json`, verified
+    /// against the requested value, updated/cleared on a later boot intent,
+    /// and a divergent persisted QoS or live replay fails closed.
+    #[test]
+    fn hot_added_disk_qos_is_persisted_verified_and_replay_checked() {
+        use chv_hypervisor_api::{AddDiskParams, DiskQos};
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-qos-persist");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config = vm_config_file(&vm_dir);
+        let path = "/mnt/chv-shared/vol-qos-persist.img";
+        let qos = DiskQos {
+            max_bytes_per_sec: Some(1_048_576),
+            max_iops: None,
+            max_bytes_burst: Some(2_097_152),
+            max_iops_burst: None,
+        };
+        let params = AddDiskParams {
+            path: PathBuf::from(path),
+            read_only: false,
+            id: Some("vol-qos-persist".to_string()),
+            serial: None,
+            image_type: Some("raw".to_string()),
+            direct: true,
+            qos: Some(qos),
+        };
+        let expected = serde_json::json!({
+            "bandwidth": {
+                "size": 1_048_576u64,
+                "one_time_burst": 2_097_152u64,
+                "refill_time": 1000u64
+            }
+        });
+        std::fs::write(
+            &config,
+            r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"disks":[]}"#,
+        )
+        .unwrap();
+        persist_hot_added_disk(&vm_dir, &params).unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(persisted["disks"][0]["rate_limiter_config"], expected);
+        verify_persisted_disk(&persisted, &config, &params, DISK_DEFAULT_QUEUES)
+            .expect("matching persisted QoS verifies");
+
+        // A divergent persisted QoS (or malformed persisted config) fails closed.
+        let mut divergent = persisted.clone();
+        divergent["disks"][0]["rate_limiter_config"]["bandwidth"]["size"] =
+            serde_json::json!(999u64);
+        let error = verify_persisted_disk(&divergent, &config, &params, DISK_DEFAULT_QUEUES)
+            .expect_err("divergent persisted QoS must fail closed");
+        assert!(
+            matches!(&error, ChvError::Internal { reason } if reason.contains("rate_limiter_config")),
+            "mismatch must name rate_limiter_config: {error:?}"
+        );
+        let mut malformed = persisted.clone();
+        malformed["disks"][0]["rate_limiter_config"] = serde_json::json!({"bandwidth": {}});
+        assert!(verify_persisted_disk(&malformed, &config, &params, DISK_DEFAULT_QUEUES).is_err());
+
+        // Clearing QoS on a later remove/re-add intent removes the key.
+        let cleared = AddDiskParams {
+            qos: None,
+            ..params.clone()
+        };
+        persist_hot_added_disk(&vm_dir, &cleared).unwrap();
+        let persisted_cleared: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert!(persisted_cleared["disks"][0]
+            .get("rate_limiter_config")
+            .is_none());
+
+        // Live replay compares normalized token-bucket JSON exactly.
+        let live_info = serde_json::json!({
+            "config": {"disks": [{
+                "id": "vol-qos-persist",
+                "path": path,
+                "image_type": "Raw",
+                "direct": true,
+                "rate_limiter_config": expected,
+            }]}
+        });
+        let live_state = live_disk_state_from_info(&live_info, &params);
+        assert_eq!(
+            disk_replay_decision(&params, DISK_DEFAULT_QUEUES, live_state),
+            DiskReplayDecision::Accept
+        );
+        let other_qos = AddDiskParams {
+            qos: Some(DiskQos {
+                max_iops: Some(50),
+                ..Default::default()
+            }),
+            ..params.clone()
+        };
+        let live_again = live_disk_state_from_info(&live_info, &other_qos);
+        assert_eq!(
+            disk_replay_decision(&other_qos, DISK_DEFAULT_QUEUES, live_again),
+            DiskReplayDecision::RefuseRateLimiterMismatch {
+                live: Some(expected.clone()),
+                expected: Some(serde_json::json!({
+                    "ops": { "size": 50u64, "refill_time": 1000u64 }
+                })),
+            }
+        );
+        let invalid = AddDiskParams {
+            qos: Some(DiskQos {
+                max_bytes_burst: Some(1),
+                ..Default::default()
+            }),
+            ..params.clone()
+        };
+        assert!(matches!(
+            disk_replay_decision(
+                &invalid,
+                DISK_DEFAULT_QUEUES,
+                LiveDiskState::Present {
+                    direct: true,
+                    image_type: None,
+                    serial: None,
+                    queues: DISK_DEFAULT_QUEUES,
+                    rate_limiter_config: Some(expected),
+                }
+            ),
+            DiskReplayDecision::RefuseQosInvalid { .. }
+        ));
+    }
+
     #[test]
     fn direct_attach_decision_table_is_fail_closed() {
         use chv_hypervisor_api::AddDiskParams;
@@ -18260,12 +18676,14 @@ done
             image_type: None,
             serial: None,
             queues: DISK_DEFAULT_QUEUES,
+            rate_limiter_config: None,
         };
         let buffered = LiveDiskState::Present {
             direct: false,
             image_type: None,
             serial: None,
             queues: DISK_DEFAULT_QUEUES,
+            rate_limiter_config: None,
         };
         let request = |direct: bool| AddDiskParams {
             path: PathBuf::from("/mnt/chv-shared/vol-live.img"),
@@ -18274,6 +18692,7 @@ done
             serial: None,
             image_type: None,
             direct,
+            qos: None,
         };
 
         assert_eq!(
@@ -18330,12 +18749,14 @@ done
             serial: None,
             image_type: image_type.map(str::to_string),
             direct: false,
+            qos: None,
         };
         let live = |image_type: Option<LiveDiskImageType>| LiveDiskState::Present {
             direct: false,
             image_type,
             serial: None,
             queues: DISK_DEFAULT_QUEUES,
+            rate_limiter_config: None,
         };
 
         // Running Raw + declared Qcow2: refuse, not a false success.
@@ -18399,12 +18820,14 @@ done
             serial: serial.map(str::to_string),
             image_type: None,
             direct: false,
+            qos: None,
         };
         let live = |serial: Option<&str>| LiveDiskState::Present {
             direct: false,
             image_type: None,
             serial: serial.map(str::to_string),
             queues: DISK_DEFAULT_QUEUES,
+            rate_limiter_config: None,
         };
 
         assert_eq!(
@@ -18452,6 +18875,7 @@ done
             serial: None,
             image_type: None,
             direct: false,
+            qos: None,
         };
         let state = |image_type: serde_json::Value| {
             live_disk_state_from_info(
@@ -18473,6 +18897,7 @@ done
                 image_type: Some(LiveDiskImageType::Raw),
                 serial: None,
                 queues: DISK_DEFAULT_QUEUES,
+                rate_limiter_config: None,
             }
         );
         assert_eq!(
@@ -18482,6 +18907,7 @@ done
                 image_type: Some(LiveDiskImageType::Qcow2),
                 serial: None,
                 queues: DISK_DEFAULT_QUEUES,
+                rate_limiter_config: None,
             }
         );
         // Unknown/absent is unresolved, never guessed.
@@ -18493,6 +18919,7 @@ done
                     image_type: None,
                     serial: None,
                     queues: DISK_DEFAULT_QUEUES,
+                    rate_limiter_config: None,
                 },
                 "{unknown}"
             );
@@ -18514,6 +18941,7 @@ done
             serial: Some(requested.clone()),
             image_type: None,
             direct: true,
+            qos: None,
         };
         let state = |params: &AddDiskParams, serial: serde_json::Value| {
             let mut disk = serde_json::json!({
@@ -18534,6 +18962,7 @@ done
                 image_type: None,
                 serial: Some(requested.clone()),
                 queues: DISK_DEFAULT_QUEUES,
+                rate_limiter_config: None,
             }
         );
         assert_eq!(
@@ -18543,6 +18972,7 @@ done
                 image_type: None,
                 serial: Some(other.clone()),
                 queues: DISK_DEFAULT_QUEUES,
+                rate_limiter_config: None,
             }
         );
 
@@ -18575,6 +19005,7 @@ done
                 image_type: None,
                 serial: Some(other),
                 queues: DISK_DEFAULT_QUEUES,
+                rate_limiter_config: None,
             }
         );
         for ignored in [
@@ -18589,6 +19020,7 @@ done
                     image_type: None,
                     serial: None,
                     queues: DISK_DEFAULT_QUEUES,
+                    rate_limiter_config: None,
                 },
                 "{ignored}"
             );
@@ -18605,6 +19037,7 @@ done
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         };
         let info = serde_json::json!({
             "config": {"disks": [{"id": "vol-live", "path": "/mnt/chv-shared/vol-live.img", "direct": false}]}
@@ -18616,6 +19049,7 @@ done
                 image_type: None,
                 serial: None,
                 queues: DISK_DEFAULT_QUEUES,
+                rate_limiter_config: None,
             }
         );
 
@@ -18693,6 +19127,7 @@ done
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         };
         let path = "/mnt/chv-shared/vol-live.img";
 
@@ -18887,6 +19322,7 @@ done
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         }
     }
 
@@ -19971,6 +20407,7 @@ done
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         };
         let error = adapter
             .add_disk(vm_id, &params, Some("op-direct-buffered"))
@@ -20050,6 +20487,7 @@ done
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         };
         let response = adapter
             .add_disk(vm_id, &params, Some("op-direct-replay"))
@@ -20110,6 +20548,7 @@ done
             serial: None,
             image_type: Some("qcow2".to_string()),
             direct: false,
+            qos: None,
         };
         let error = adapter
             .add_disk(vm_id, &params, Some("op-type-mismatch"))
@@ -20189,6 +20628,7 @@ done
             serial: None,
             image_type: Some("qcow2".to_string()),
             direct: false,
+            qos: None,
         };
         let response = adapter
             .add_disk(vm_id, &params, Some("op-type-match"))
@@ -20247,6 +20687,7 @@ done
             serial: None,
             image_type: Some("qcow2".to_string()),
             direct: false,
+            qos: None,
         };
         let error = adapter
             .add_disk(vm_id, &params, Some("op-type-unknown"))
@@ -20307,6 +20748,7 @@ done
             serial: None,
             image_type: None,
             direct: false,
+            qos: None,
         };
         let response = adapter
             .add_disk(vm_id, &params, Some("op-type-wildcard"))
@@ -20342,6 +20784,7 @@ done
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         };
 
         for disk in [
@@ -20409,6 +20852,7 @@ done
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         };
         let error = adapter
             .add_disk(vm_id, &params, Some("op-lost-buffered"))
@@ -20480,6 +20924,7 @@ done
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         };
         adapter
             .add_disk(vm_id, &params, Some("op-lost-direct"))
@@ -20527,6 +20972,7 @@ done
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         };
 
         adapter
@@ -20575,6 +21021,7 @@ done
             serial: Some(serial.clone()),
             image_type: None,
             direct: true,
+            qos: None,
         };
 
         adapter
@@ -20638,6 +21085,7 @@ done
             serial: Some(serial.clone()),
             image_type: Some("raw".to_string()),
             direct: true,
+            qos: None,
         };
 
         let error = adapter
@@ -20713,6 +21161,7 @@ done
             serial: Some(requested.clone()),
             image_type: Some("raw".to_string()),
             direct: true,
+            qos: None,
         };
 
         let error = adapter
@@ -20767,6 +21216,7 @@ done
             serial: Some(requested.clone()),
             image_type: None,
             direct: true,
+            qos: None,
         };
 
         mock.set_vm_info_disks(vec![serde_json::json!({
@@ -20846,6 +21296,7 @@ done
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         };
 
         adapter
@@ -20903,6 +21354,7 @@ done
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         };
 
         adapter
@@ -20943,6 +21395,7 @@ done
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         };
 
         let error = adapter
@@ -20985,6 +21438,7 @@ done
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         };
 
         let error = adapter
@@ -21030,6 +21484,7 @@ done
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         };
 
         let error = adapter
@@ -21397,6 +21852,7 @@ done
             serial: None,
             image_type: Some("raw".to_string()),
             direct: true,
+            qos: None,
         };
         persist_hot_added_disk(&vm_dir, &params).unwrap();
         let persisted: serde_json::Value =
@@ -21456,6 +21912,7 @@ done
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         };
 
         // A stale buffered projection is converged in place, not duplicated.
@@ -21508,6 +21965,7 @@ done
             serial: None,
             image_type: None,
             direct: false,
+            qos: None,
         };
         // Missing config: a live hot-add cannot claim durable success when no
         // respawn source exists, but the failure must not create one either.
@@ -30119,6 +30577,7 @@ done
                 serial: None,
                 image_type: None,
                 direct: false,
+                qos: None,
             }],
             nics: vec![],
             api_socket_path: PathBuf::from("/tmp/chv/vms/vm-1/vm.sock"),
@@ -30165,6 +30624,7 @@ done
                 serial: None,
                 image_type: None,
                 direct: false,
+                qos: None,
             }],
             nics: vec![],
             api_socket_path: vm_dir.join("vm.sock"),
@@ -30279,6 +30739,7 @@ done
                 serial: None,
                 image_type: None,
                 direct: true,
+                qos: None,
             }],
             nics: vec![],
             api_socket_path: vm_dir.join("vm.sock"),
@@ -30376,6 +30837,7 @@ done
             serial: None,
             image_type: image_type.map(str::to_string),
             direct: false,
+            qos: None,
         };
 
         let mut fallback = base.clone();
@@ -30425,6 +30887,7 @@ done
                 serial: Some(serial.clone()),
                 image_type: None,
                 direct: true,
+                qos: None,
             }],
             nics: vec![],
             api_socket_path: vm_dir.join("vm.sock"),
@@ -35401,6 +35864,7 @@ done
                 serial: Some(serial.clone()),
                 image_type: None,
                 direct: true,
+                qos: None,
             }],
             nics: vec![],
             api_socket_path: vm_dir.join("vm.sock"),
@@ -40485,6 +40949,7 @@ while True:
                 serial: None,
                 image_type: None,
                 direct: true,
+                qos: None,
             }],
             nics: vec![VmNicConfig {
                 id: None,
@@ -40585,9 +41050,10 @@ while True:
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         };
         let default_disk: serde_json::Value =
-            serde_json::from_str(&add_disk_body(&disk, DISK_DEFAULT_QUEUES)).unwrap();
+            serde_json::from_str(&add_disk_body(&disk, DISK_DEFAULT_QUEUES).unwrap()).unwrap();
         assert_eq!(
             default_disk,
             serde_json::json!({
@@ -40597,13 +41063,16 @@ while True:
                 "direct": true,
             })
         );
-        let mq_disk: serde_json::Value = serde_json::from_str(&add_disk_body(
-            &disk,
-            DeviceQueueConfig {
-                num_queues: 4,
-                queue_size: 128,
-            },
-        ))
+        let mq_disk: serde_json::Value = serde_json::from_str(
+            &add_disk_body(
+                &disk,
+                DeviceQueueConfig {
+                    num_queues: 4,
+                    queue_size: 128,
+                },
+            )
+            .unwrap(),
+        )
         .unwrap();
         assert_eq!(
             mq_disk,
@@ -40615,13 +41084,16 @@ while True:
                 "num_queues": 4,
             })
         );
-        let both_disk: serde_json::Value = serde_json::from_str(&add_disk_body(
-            &disk,
-            DeviceQueueConfig {
-                num_queues: 2,
-                queue_size: 256,
-            },
-        ))
+        let both_disk: serde_json::Value = serde_json::from_str(
+            &add_disk_body(
+                &disk,
+                DeviceQueueConfig {
+                    num_queues: 2,
+                    queue_size: 256,
+                },
+            )
+            .unwrap(),
+        )
         .unwrap();
         assert_eq!(both_disk["num_queues"], 2);
         assert_eq!(both_disk["queue_size"], 256);
@@ -40849,6 +41321,7 @@ while True:
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         };
 
         adapter
@@ -41022,6 +41495,7 @@ while True:
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         };
         let error = adapter
             .add_disk(vm_id, &disk, Some("op-mq-disk-mismatch"))
@@ -41195,6 +41669,7 @@ while True:
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         };
         assert_eq!(
             adapter
@@ -41242,6 +41717,7 @@ while True:
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         };
         let net = AddNetParams {
             tap_name: "tap-mq-bad".to_string(),
@@ -41452,6 +41928,7 @@ while True:
                 serial: None,
                 image_type: None,
                 direct: true,
+                qos: None,
             }],
             nics: vec![VmNicConfig {
                 id: None,
@@ -43846,6 +44323,7 @@ while True:
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         };
         let adapter = Arc::new(adapter);
         let held = adapter.vm_op_lock(vm_id).lock_owned().await;
@@ -43968,6 +44446,7 @@ while True:
             serial: None,
             image_type: None,
             direct: true,
+            qos: None,
         };
         let held = adapter.vm_op_lock(vm_id).lock_owned().await;
         let persist = tokio::spawn({

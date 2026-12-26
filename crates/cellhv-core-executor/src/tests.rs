@@ -2925,6 +2925,7 @@ fn submit_attach_volume(vm: &str, disk: &str, volume: &str, op: &str) -> SubmitM
                 migratable: None,
                 direct: None,
                 locator: None,
+                qos: None,
             },
             online: false,
         },

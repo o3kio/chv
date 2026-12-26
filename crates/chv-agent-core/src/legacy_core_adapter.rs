@@ -1954,6 +1954,7 @@ fn convert_attach_spec_with_intent(
             reason: "must be a boolean".to_owned(),
         })?,
     };
+    let qos = parse_disk_qos_value(spec.get("qos"), "qos")?;
     let locator = match spec.get("locator") {
         None | Some(serde_json::Value::Null) => None,
         Some(value) => Some(
@@ -2024,12 +2025,12 @@ fn convert_attach_spec_with_intent(
         for key in object.keys() {
             if !matches!(
                 key.as_str(),
-                "backend_class" | "locator" | "image_type" | "read_only"
+                "backend_class" | "locator" | "image_type" | "read_only" | "qos"
             ) {
                 return Err(ChvError::InvalidArgument {
                     field: key.clone(),
                     reason: format!(
-                        "online attach does not accept spec field '{key}' (only backend_class, locator, image_type, read_only)"
+                        "online attach does not accept spec field '{key}' (only backend_class, locator, image_type, read_only, qos)"
                     ),
                 });
             }
@@ -2084,9 +2085,34 @@ fn convert_attach_spec_with_intent(
             })?),
         },
         locator,
+        qos,
     };
     attachment.validate()?;
     Ok(attachment)
+}
+
+/// Parse, validate, and normalize the optional `qos` carrier field.
+fn parse_disk_qos_value(
+    value: Option<&serde_json::Value>,
+    field: &str,
+) -> Result<Option<chv_hypervisor_api::DiskQos>, ChvError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let qos: chv_hypervisor_api::DiskQos =
+        serde_json::from_value(value.clone()).map_err(|error| ChvError::InvalidArgument {
+            field: field.to_owned(),
+            reason: format!("is not a valid disk QoS object: {error}"),
+        })?;
+    chv_hypervisor_api::DiskQos::validated_option(Some(qos)).map_err(|reason| {
+        ChvError::InvalidArgument {
+            field: field.to_owned(),
+            reason,
+        }
+    })
 }
 
 /// Parsed and validated CreateVolume carrier payload for the Core adapter.
@@ -2129,16 +2155,17 @@ fn parse_create_volume_spec(spec_json: &[u8]) -> Result<ParsedCreateVolumeSpec, 
         }
         if !matches!(
             key.as_str(),
-            "size_bytes" | "backend_class" | "image_type" | "migratable"
+            "size_bytes" | "backend_class" | "image_type" | "migratable" | "qos"
         ) {
             return invalid(
                 key,
                 &format!(
-                    "local volume create does not accept spec field '{key}' (only size_bytes, backend_class, image_type, and migratable)"
+                    "local volume create does not accept spec field '{key}' (only size_bytes, backend_class, image_type, migratable, and qos)"
                 ),
             );
         }
     }
+    let _qos = parse_disk_qos_value(object.get("qos"), "qos")?;
     let size_bytes = object
         .get("size_bytes")
         .and_then(serde_json::Value::as_u64)
@@ -2574,6 +2601,12 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
                     } else {
                         None
                     },
+                    qos: chv_hypervisor_api::DiskQos::validated_option(disk.qos).map_err(
+                        |reason| ChvError::InvalidArgument {
+                            field: "qos".to_owned(),
+                            reason,
+                        },
+                    )?,
                 })
             })
             .collect::<Result<Vec<_>, ChvError>>()?,
@@ -2911,6 +2944,7 @@ mod tests {
             direct: Some(true),
             lease_purpose: None,
             attachment_id: None,
+            qos: None,
         });
         // A later, non-`nfs` disk keeps the absent-identity/buffered shape.
         spec.disks.push(DiskSpec {
@@ -2923,6 +2957,7 @@ mod tests {
             direct: None,
             lease_purpose: None,
             attachment_id: None,
+            qos: None,
         });
         let result = adapt_legacy_vm_mutation(
             &create_meta,
@@ -3216,6 +3251,7 @@ mod tests {
             direct: None,
             lease_purpose: None,
             attachment_id: None,
+            qos: None,
         });
         // #379 PR 2 (A7 producer): a class-carrying disk (the shape the
         // CP's AgentDiskSpec emits once a volume has a storage class)
@@ -3230,6 +3266,7 @@ mod tests {
             direct: None,
             lease_purpose: None,
             attachment_id: None,
+            qos: None,
         });
         spec.nics.push(NicSpec {
             network_id: "network-a".into(),
@@ -3330,6 +3367,7 @@ mod tests {
             direct: None,
             lease_purpose: None,
             attachment_id: None,
+            qos: None,
         });
         let result = adapt_legacy_vm_mutation(
             &create_meta,
@@ -4531,6 +4569,7 @@ mod tests {
             direct: None,
             lease_purpose: None,
             attachment_id: None,
+            qos: None,
         });
         spec.nics.push(NicSpec {
             network_id: "network-a".into(),
@@ -4963,6 +5002,7 @@ mod tests {
             direct: None,
             lease_purpose: None,
             attachment_id: None,
+            qos: None,
         });
         let definition = convert_create_spec("vm-a", spec).expect("conversion");
         assert_eq!(
@@ -6419,6 +6459,7 @@ mod tests {
                 migratable: Some(true),
                 direct: Some(true),
                 locator: None,
+                qos: None,
             }],
             networks: vec![],
             requested_power_state: RequestedPowerState::Stopped,

@@ -70,6 +70,49 @@ pub(crate) fn require_export_ref_for_nfs(
     Ok(())
 }
 
+/// #1258: parse a per-volume disk QoS payload object. Absent, JSON null, and
+/// an empty object all mean "no QoS configured" (preserving historical
+/// carrier/runtime bytes). Unknown keys and non-positive/coherent violations
+/// are refused before any journal or database write.
+pub(crate) fn parse_disk_qos(
+    value: Option<&Value>,
+    field: &str,
+) -> Result<Option<chv_common::disk_qos::DiskQos>, BffError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    if !value.is_object() {
+        return Err(BffError::BadRequest(format!(
+            "{field} must be an object with optional max_bytes_per_sec, max_iops, \
+             max_bytes_burst, and max_iops_burst"
+        )));
+    }
+    let qos: chv_common::disk_qos::DiskQos = serde_json::from_value(value.clone())
+        .map_err(|error| BffError::BadRequest(format!("invalid {field}: {error}")))?;
+    chv_common::disk_qos::DiskQos::validated_option(Some(qos))
+        .map_err(|reason| BffError::BadRequest(format!("invalid {field}: {reason}")))
+}
+
+pub(crate) fn disk_qos_json(
+    max_bytes_per_sec: Option<i64>,
+    max_iops: Option<i64>,
+    max_bytes_burst: Option<i64>,
+    max_iops_burst: Option<i64>,
+) -> Value {
+    match chv_common::disk_qos::DiskQos::validated_option(Some(chv_common::disk_qos::DiskQos {
+        max_bytes_per_sec,
+        max_iops,
+        max_bytes_burst,
+        max_iops_burst,
+    })) {
+        Ok(Some(qos)) => serde_json::to_value(qos).unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
+}
+
 /// Map the linked-export resolver's refusal onto the BFF's stable error
 /// envelope. Request-shape refusals (unknown/disabled export) are 400; a
 /// healthy-but-unavailable node keeps the existing NFS 503/403 mapping.
@@ -156,7 +199,11 @@ pub async fn list_volumes(
                  WHERE resource_kind = 'volume' AND resource_id = v.volume_id
                  ORDER BY requested_at DESC LIMIT 1),
                 ''
-            ) AS last_task
+            ) AS last_task,
+            v.max_bytes_per_sec,
+            v.max_iops,
+            v.max_bytes_burst,
+            v.max_iops_burst
         FROM live_volumes v
         LEFT JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
         LEFT JOIN live_vms vms ON vds.attached_vm_id = vms.vm_id
@@ -185,6 +232,12 @@ pub async fn list_volumes(
                 "status": r.status,
                 "desired_generation": r.desired_generation,
                 "last_task": r.last_task,
+                "qos": disk_qos_json(
+                    r.max_bytes_per_sec,
+                    r.max_iops,
+                    r.max_bytes_burst,
+                    r.max_iops_burst,
+                ),
             })
         })
         .collect();
@@ -240,6 +293,10 @@ pub async fn get_volume(
             COALESCE(v.storage_class, '') AS storage_class,
             v.image_type,
             v.migratable,
+            v.max_bytes_per_sec,
+            v.max_iops,
+            v.max_bytes_burst,
+            v.max_iops_burst,
             COALESCE(
                 (SELECT operation_type FROM operations
                  WHERE resource_kind = 'volume' AND resource_id = v.volume_id
@@ -321,6 +378,12 @@ pub async fn get_volume(
                     "image_type": r.image_type,
                     "migratable": r.migratable,
                     "last_task": r.last_task,
+                    "qos": disk_qos_json(
+                        r.max_bytes_per_sec,
+                        r.max_iops,
+                        r.max_bytes_burst,
+                        r.max_iops_burst,
+                    ),
                     "recent_tasks": tasks_json,
                 }
             })))
@@ -552,6 +615,12 @@ pub async fn create_volume(
         ));
     }
 
+    // #1258: optional per-volume disk QoS. Persisted on the volume row and
+    // carried into VM create/attach disk payloads; applied when a disk is
+    // created or newly attached. For an existing attached disk, changes take
+    // effect only after detach/re-attach or VM recreation/new attachment.
+    let qos = parse_disk_qos(payload.get("qos"), "qos")?;
+
     // Both node checks and the authority resolution share one NodeId
     // parse. A malformed node_id cannot name an explicitly qualified node,
     // so it fails closed before any journal write.
@@ -731,8 +800,8 @@ pub async fn create_volume(
     // class (the historical row shape).
     sqlx::query(
         r#"
-        INSERT INTO volumes (volume_id, node_id, display_name, owner_id, capacity_bytes, volume_kind, storage_class, image_type, migratable, export_ref, updated_at)
-        VALUES (?, ?, ?, ?, ?, 'data', ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        INSERT INTO volumes (volume_id, node_id, display_name, owner_id, capacity_bytes, volume_kind, storage_class, image_type, migratable, export_ref, max_bytes_per_sec, max_iops, max_bytes_burst, max_iops_burst, updated_at)
+        VALUES (?, ?, ?, ?, ?, 'data', ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
         "#,
     )
     .bind(&volume_id)
@@ -744,6 +813,10 @@ pub async fn create_volume(
     .bind(&image_type)
     .bind(migratable)
     .bind(&export_ref)
+    .bind(qos.and_then(|qos| qos.max_bytes_per_sec))
+    .bind(qos.and_then(|qos| qos.max_iops))
+    .bind(qos.and_then(|qos| qos.max_bytes_burst))
+    .bind(qos.and_then(|qos| qos.max_iops_burst))
     .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to insert volume: {}", e)))?;
@@ -823,6 +896,9 @@ pub async fn mutate_volume(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing action".into()))?
         .to_string();
+    if action == "update_qos" {
+        return update_volume_qos(&claims, &state, &ticket, &volume_id, &payload).await;
+    }
     let force = payload
         .get("force")
         .and_then(|v| v.as_bool())
@@ -900,6 +976,108 @@ pub async fn mutate_volume(
         "task_id": response.task_id,
         "volume_id": response.volume_id,
         "summary": response.summary,
+    })))
+}
+
+/// #1258: update a volume's durable per-disk QoS. QoS is enforced by Cloud
+/// Hypervisor token buckets when a disk is created or newly attached; existing
+/// attached disks are not rebuilt on start/respawn/reboot, so this mutation
+/// changes durable desired state only. For an existing attached disk the new
+/// values take effect only after detach/re-attach or VM recreation/new
+/// attachment, never live. Audited through the request's outbox ticket in the
+/// same transaction as the row update.
+async fn update_volume_qos(
+    claims: &crate::auth::Claims,
+    state: &AppState,
+    ticket: &AuditTicket,
+    volume_id: &str,
+    payload: &Value,
+) -> Result<Json<Value>, BffError> {
+    let object = payload.as_object().ok_or_else(|| {
+        BffError::BadRequest("volume mutate payload must be a JSON object".into())
+    })?;
+    const ALLOWED: &[&str] = &["volume_id", "action", "qos", "expected_generation"];
+    for key in object.keys() {
+        if !ALLOWED.contains(&key.as_str()) {
+            return Err(BffError::BadRequest(format!(
+                "unknown field '{key}' for volume update_qos action"
+            )));
+        }
+    }
+    let qos = parse_disk_qos(object.get("qos"), "qos")?;
+    let expected_generation = match object.get("expected_generation") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(value.as_u64().filter(|value| *value > 0).ok_or_else(|| {
+            BffError::BadRequest(
+                "expected_generation must be a positive integer for volume update_qos".into(),
+            )
+        })?),
+    };
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {}", e)))?;
+    require_volume_owner(&mut tx, volume_id, &claims.sub, claims.role == "admin").await?;
+    require_volume_not_deleting(&mut tx, volume_id).await?;
+    if let Some(expected) = expected_generation {
+        let current: Option<i64> = sqlx::query_scalar(
+            "SELECT desired_generation FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to read volume generation: {}", e)))?;
+        let current = current.ok_or_else(|| {
+            BffError::NotFound(format!("volume {} has no desired-state row", volume_id))
+        })?;
+        if u64::try_from(current).ok() != Some(expected) {
+            return Err(BffError::Conflict(format!(
+                "expected_generation {expected} does not match volume {volume_id} current generation {current}"
+            )));
+        }
+    }
+    let result = sqlx::query(
+        "UPDATE volumes SET max_bytes_per_sec = ?, max_iops = ?, max_bytes_burst = ?, \
+         max_iops_burst = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
+         WHERE volume_id = ?",
+    )
+    .bind(qos.and_then(|qos| qos.max_bytes_per_sec))
+    .bind(qos.and_then(|qos| qos.max_iops))
+    .bind(qos.and_then(|qos| qos.max_bytes_burst))
+    .bind(qos.and_then(|qos| qos.max_iops_burst))
+    .bind(volume_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to update volume QoS: {}", e)))?;
+    if result.rows_affected() == 0 {
+        return Err(BffError::NotFound(format!(
+            "volume {} not found",
+            volume_id
+        )));
+    }
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
+    state.cache.invalidate("volumes:").await;
+    state.cache.invalidate("overview").await;
+    let summary = match qos {
+        Some(qos) => format!(
+            "Updated QoS for volume '{}': max_bytes_per_sec={:?}, max_iops={:?}, max_bytes_burst={:?}, max_iops_burst={:?} (for an existing attached disk, takes effect only after detach/re-attach or VM recreation/new attachment; never live)",
+            volume_id,
+            qos.max_bytes_per_sec,
+            qos.max_iops,
+            qos.max_bytes_burst,
+            qos.max_iops_burst
+        ),
+        None => format!(
+            "Cleared QoS for volume '{}' (for an existing attached disk, takes effect only after detach/re-attach or VM recreation/new attachment; never live)",
+            volume_id
+        ),
+    };
+    Ok(Json(json!({
+        "accepted": true,
+        "task_id": "",
+        "volume_id": volume_id,
+        "summary": summary,
     })))
 }
 
@@ -2191,6 +2369,10 @@ struct VolumeRow {
     status: String,
     desired_generation: i64,
     last_task: String,
+    max_bytes_per_sec: Option<i64>,
+    max_iops: Option<i64>,
+    max_bytes_burst: Option<i64>,
+    max_iops_burst: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -2212,6 +2394,10 @@ struct VolumeSummaryRow {
     image_type: String,
     migratable: bool,
     last_task: String,
+    max_bytes_per_sec: Option<i64>,
+    max_iops: Option<i64>,
+    max_bytes_burst: Option<i64>,
+    max_iops_burst: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]

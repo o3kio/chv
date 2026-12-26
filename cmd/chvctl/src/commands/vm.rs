@@ -236,6 +236,18 @@ pub enum VmDiskCommands {
         /// Volume display name (default: <vm_id>-disk)
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
+        /// #1258: sustained bandwidth cap in bytes/second
+        #[arg(long, value_name = "BYTES_PER_SEC")]
+        max_bytes_per_sec: Option<i64>,
+        /// #1258: sustained I/O operations cap per second
+        #[arg(long, value_name = "IOPS")]
+        max_iops: Option<i64>,
+        /// #1258: optional one-time bandwidth burst in bytes (requires --max-bytes-per-sec)
+        #[arg(long, value_name = "BYTES")]
+        max_bytes_burst: Option<i64>,
+        /// #1258: optional one-time operations burst (requires --max-iops)
+        #[arg(long, value_name = "IOPS")]
+        max_iops_burst: Option<i64>,
         /// Wait for the create and attach tasks to finish (one shared deadline)
         #[arg(long)]
         wait: bool,
@@ -891,12 +903,22 @@ async fn execute_disk(
             size,
             class,
             name,
+            max_bytes_per_sec,
+            max_iops,
+            max_bytes_burst,
+            max_iops_burst,
             wait,
             timeout,
         } => {
             // Validate every client-side argument and the bounded deadline
             // before any request (including the VM lookup).
             let capacity_bytes = super::parse_size_gib(size, "--size")?;
+            let qos = super::volume::parse_disk_qos_flags(
+                max_bytes_per_sec,
+                max_iops,
+                max_bytes_burst,
+                max_iops_burst,
+            )?;
             let class = match class {
                 Some(class) => {
                     let class = class.trim();
@@ -936,6 +958,9 @@ async fn execute_disk(
             });
             if let Some(class) = class {
                 create_body["storage_class"] = json!(class);
+            }
+            if let Some(qos) = qos {
+                create_body["qos"] = json!(qos);
             }
             let create_resp = client.post("/v1/volumes/create", &create_body).await?;
             if create_resp.get("accepted").and_then(Value::as_bool) != Some(true) {

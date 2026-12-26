@@ -199,10 +199,29 @@ message MutateNodeResponse {
   string summary = 4;
 }
 
+// #1258: per-disk I/O QoS (Cloud Hypervisor per-disk token buckets, not
+// cgroups). Rates are per second; bursts require their matching rate.
+// Absent fields mean the dimension is unconfigured. QoS is applied when a disk
+// is created or newly attached; changes for an existing attached disk take
+// effect only after detach/re-attach or VM recreation/new attachment, never
+// live.
+message DiskQos {
+  optional int64 max_bytes_per_sec = 1;
+  optional int64 max_iops = 2;
+  optional int64 max_bytes_burst = 3;
+  optional int64 max_iops_burst = 4;
+}
+
 message MutateVolumeRequest {
   string volume_id = 1;
+  // Supports attach, detach, resize, and update_qos. update_qos replaces the
+  // durable volume QoS (qos unset/null clears it); for an existing attached
+  // disk, it takes effect only after detach/re-attach or VM recreation/new
+  // attachment, never live.
   string action = 2;
   bool force = 3;
+  DiskQos qos = 4;
+  optional uint64 expected_generation = 5;
 }
 
 message MutateVolumeResponse {
@@ -241,6 +260,8 @@ message VolumeListItem {
   string attached_vm_name = 7;
   string status = 8;
   string last_task = 9;
+  // Null/absent when no disk QoS is configured.
+  DiskQos qos = 10;
 }
 
 message ListVolumesResponse {
@@ -268,6 +289,8 @@ message VolumeSummary {
   string storage_class = 12;
   string last_task = 13;
   repeated RelatedTask recent_tasks = 14;
+  // Null/absent when no disk QoS is configured.
+  DiskQos qos = 15;
 }
 
 message GetVolumeResponse {

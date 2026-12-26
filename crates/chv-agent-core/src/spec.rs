@@ -139,6 +139,10 @@ pub struct DiskSpec {
     /// exact attachment identity. Absent keeps pre-O2a spec bytes identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment_id: Option<String>,
+    /// #1258: validated per-disk I/O QoS (Cloud Hypervisor token buckets).
+    /// Absent/empty keeps pre-#1258 spec bytes identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qos: Option<chv_hypervisor_api::DiskQos>,
 }
 
 /// Validate and normalize the agent-side lease purpose carried by a disk
@@ -408,6 +412,12 @@ where
             if disk.image_type.is_some() {
                 disk.declared_image_type()?;
             }
+            if let Some(qos) = disk.qos {
+                qos.validate().map_err(|reason| ChvError::InvalidArgument {
+                    field: "qos".to_string(),
+                    reason,
+                })?;
+            }
             let options = disk
                 .locator_options()
                 .map_err(|reason| ChvError::InvalidArgument {
@@ -549,6 +559,12 @@ impl VmSpec {
                         disk.volume_id
                     ),
                 });
+            }
+            if let Some(qos) = disk.qos {
+                qos.validate().map_err(|reason| ChvError::InvalidArgument {
+                    field: "qos".to_string(),
+                    reason,
+                })?;
             }
         }
         if let Some(ref hv) = self.hypervisor_overrides {
@@ -751,6 +767,7 @@ mod tests {
                 direct: None,
                 lease_purpose: None,
                 attachment_id: None,
+                qos: None,
             }
         );
 
@@ -768,11 +785,65 @@ mod tests {
                 direct: None,
                 lease_purpose: None,
                 attachment_id: None,
+                qos: None,
             }
         );
         // Re-parsing the same JSON is deterministic (same value back).
         let reparsed: DiskSpec = serde_json::from_str(with).unwrap();
         assert_eq!(reparsed, parsed);
+    }
+
+    #[test]
+    fn disk_spec_qos_is_additive_and_vm_validation_refuses_invalid() {
+        // Absent QoS keeps the pre-#1258 serialized disk shape.
+        let without = r#"{"volume_id":"vol-1","read_only":false}"#;
+        let parsed: DiskSpec = serde_json::from_str(without).unwrap();
+        assert_eq!(parsed.qos, None);
+        assert!(!serde_json::to_string(&parsed).unwrap().contains("qos"));
+
+        // Configured QoS parses, validates, and round-trips additively.
+        let spec_json = r#"{
+            "name": "vm-qos",
+            "cpus": 1,
+            "memory_bytes": 1073741824,
+            "kernel_path": "/var/lib/chv/vmlinux",
+            "disks": [{
+                "volume_id": "vol-qos",
+                "qos": {
+                    "max_bytes_per_sec": 1048576,
+                    "max_iops": 500,
+                    "max_bytes_burst": 2097152,
+                    "max_iops_burst": 100
+                }
+            }],
+            "nics": []
+        }"#;
+        let spec = VmSpec::from_json(spec_json).unwrap();
+        assert_eq!(
+            spec.disks[0].qos,
+            Some(chv_hypervisor_api::DiskQos {
+                max_bytes_per_sec: Some(1_048_576),
+                max_iops: Some(500),
+                max_bytes_burst: Some(2_097_152),
+                max_iops_burst: Some(100),
+            })
+        );
+        spec.validate().unwrap();
+        let serialized = serde_json::to_string(&spec.disks[0]).unwrap();
+        assert_eq!(
+            serde_json::from_str::<DiskSpec>(&serialized).unwrap().qos,
+            spec.disks[0].qos
+        );
+
+        // Incoherent QoS fails at VmSpec::validate before runtime dispatch.
+        let invalid = spec_json.replace(r#""max_bytes_per_sec": 1048576,"#, "");
+        let invalid_spec = VmSpec::from_json(&invalid).unwrap();
+        let error = invalid_spec.validate().unwrap_err();
+        assert!(
+            matches!(&error, ChvError::InvalidArgument { field, reason }
+                if field == "qos" && reason.contains("max_bytes_burst requires max_bytes_per_sec")),
+            "unexpected error: {error:?}"
+        );
     }
 
     #[test]
@@ -864,6 +935,7 @@ mod tests {
             direct: None,
             lease_purpose: None,
             attachment_id: None,
+            qos: None,
         }
     }
 

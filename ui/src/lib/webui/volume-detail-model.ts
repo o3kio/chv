@@ -1,4 +1,4 @@
-import type { RelatedTask } from '#lib/bff/types.ts';
+import type { DiskQos, RelatedTask } from '#lib/bff/types.ts';
 
 export type VolumeDetailModel = {
 	state: 'ready' | 'empty' | 'error';
@@ -20,6 +20,7 @@ export type VolumeDetailModel = {
 		volume_kind?: string;
 		storage_class?: string;
 		last_task?: string;
+		qos?: DiskQos | null;
 	};
 	sections: { id: string; label: string; count?: number }[];
 	recent_tasks: RelatedTask[];

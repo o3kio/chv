@@ -74,6 +74,7 @@ fn create_submission(vm_id: &str, op_id: &str) -> SubmitMutation {
             migratable: None,
             direct: None,
             locator: None,
+            qos: None,
         }],
         networks: vec![],
         requested_power_state: RequestedPowerState::Stopped,

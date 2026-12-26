@@ -408,6 +408,9 @@ pub struct VmDiskConfig {
     /// — the field becomes the `direct` key in the persisted
     /// `vm-config.json` payload.
     pub direct: bool,
+    /// #1258: validated per-disk I/O QoS. `None` emits no
+    /// `rate_limiter_config` key so historical payloads stay byte-identical.
+    pub qos: Option<DiskQos>,
 }
 
 #[derive(Debug, Clone)]
@@ -457,6 +460,9 @@ pub struct AddDiskParams {
     /// replays the same open mode; defaults to buffered for every legacy
     /// caller that does not set it.
     pub direct: bool,
+    /// #1258: validated per-disk I/O QoS. `None` omits `rate_limiter_config`
+    /// from the live `vm.add-disk` body and the persisted config.
+    pub qos: Option<DiskQos>,
 }
 
 /// ADR-053 O2c: post-add observation of the live VMM's network device set.
@@ -1020,9 +1026,9 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
 pub use resources::AlwaysInUse;
 pub use resources::NoObservedAttachments;
 pub use resources::{
-    ensure_vm_runtime_dir, nic_id, vm_api_socket, vm_runtime_dir, HostResourceController,
+    ensure_vm_runtime_dir, nic_id, vm_api_socket, vm_runtime_dir, DiskQos, HostResourceController,
     NetworkL2Spec, NetworkUsageLookup, ObservedAttachmentSource, ObservedVmAttachments,
-    VmNicAttachmentRef, DEFAULT_NIC_CIDR,
+    VmNicAttachmentRef, DEFAULT_NIC_CIDR, DISK_QOS_REFILL_TIME_MS,
 };
 // Relocated to chv-common (#356 N5) so nwd's derived-names teardown fallback
 // shares the definition; re-exported here so existing imports keep working.

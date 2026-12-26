@@ -195,6 +195,27 @@ describe('volume-detail-view', () => {
 		]);
 	});
 
+	it('shows configured disk QoS read-only with the detach/re-attach limitation', () => {
+		const view = buildVolumeDetailView(
+			{
+				...summary,
+				qos: {
+					max_bytes_per_sec: 1_048_576,
+					max_iops: 500,
+					max_bytes_burst: 2_097_152
+				}
+			},
+			[],
+			[]
+		);
+		expect(view.attachmentProps.find((prop) => prop.label === 'Disk QoS')).toEqual({
+			label: 'Disk QoS',
+			value: '1 MiB/s (burst 2 MiB), 500 IOPS',
+			subtext:
+				'Cloud Hypervisor per-disk token buckets; changes for an attached disk apply only after detach/re-attach or VM recreation/new attachment.'
+		});
+	});
+
 	it('keeps a missing read_only flag honest while preserving explicit false', () => {
 		const missing = buildVolumeDetailView(
 			{ ...summary, read_only: undefined },

@@ -2480,6 +2480,13 @@ fn storage_disk_json(storage: &cellhv_core_types::StorageAttachmentRef) -> serde
     if let Some(direct) = storage.direct {
         disk["direct"] = serde_json::Value::Bool(direct);
     }
+    // #1258: preserve per-volume disk QoS across projection/rebuild. Only
+    // emitted when configured so unconfigured payloads stay unchanged.
+    if let Some(qos) = chv_hypervisor_api::DiskQos::normalize_option(storage.qos) {
+        if let Ok(value) = serde_json::to_value(qos) {
+            disk["qos"] = value;
+        }
+    }
     disk
 }
 
@@ -2784,6 +2791,7 @@ mod tests {
                 migratable: None,
                 direct: None,
                 locator: None,
+                qos: None,
             }],
             networks: vec![NetworkAttachmentRef {
                 attachment_id: "nic-0".to_string(),
@@ -2958,6 +2966,7 @@ mod tests {
             migratable: None,
             direct: None,
             locator: None,
+            qos: None,
         }];
         def.networks = vec![cellhv_core_types::NetworkAttachmentRef {
             attachment_id: "vm-a-net-0".to_string(),
@@ -4492,6 +4501,7 @@ mod tests {
             migratable: None,
             direct: None,
             locator: None,
+            qos: None,
         }];
         cache.project_vm_with_generation(
             &original,
@@ -4552,6 +4562,7 @@ mod tests {
             migratable: None,
             direct: None,
             locator: None,
+            qos: None,
         });
         stale
             .networks

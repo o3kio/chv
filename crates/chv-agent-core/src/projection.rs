@@ -833,6 +833,7 @@ mod tests {
             migratable: None,
             direct: None,
             locator: None,
+            qos: None,
         }];
         {
             let mut cache = f.cache.lock().await;
@@ -939,6 +940,7 @@ mod tests {
                         migratable: None,
                         direct: None,
                         locator: None,
+                        qos: None,
                     }];
                     def.networks = vec![cellhv_core_types::NetworkAttachmentRef {
                         attachment_id: "nic-0".to_string(),
@@ -1247,6 +1249,7 @@ mod tests {
             migratable: Some(true),
             direct: Some(true),
             locator: None,
+            qos: None,
         };
         let stub = Arc::new(StubRuntime::new(vec![Ok(None), Ok(None)]));
         let wrapper = Arc::new(ProjectingCoreRuntime::new(

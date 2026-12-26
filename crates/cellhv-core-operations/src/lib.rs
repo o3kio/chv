@@ -4999,6 +4999,7 @@ mod tests {
                     migratable: None,
                     direct: None,
                     locator: None,
+                    qos: None,
                 }]
             }),
         ));
@@ -5917,6 +5918,7 @@ mod tests {
             migratable: None,
             direct: None,
             locator: None,
+            qos: None,
         };
         service
             .submit(submission(
@@ -6060,6 +6062,7 @@ mod tests {
             migratable: None,
             direct: None,
             locator: None,
+            qos: None,
         };
 
         // Accept the attach, then terminally fail it in the executor.
@@ -7788,6 +7791,7 @@ mod tests {
                         migratable: None,
                         direct: None,
                         locator: None,
+                        qos: None,
                     },
                     online: false,
                 },
@@ -10012,6 +10016,7 @@ mod tests {
                         migratable: None,
                         direct: None,
                         locator: None,
+                        qos: None,
                     },
                     online: false,
                 },
@@ -10464,6 +10469,7 @@ mod tests {
             migratable: None,
             direct: None,
             locator: Some(format!("{volume_id}.img")),
+            qos: None,
         }
     }
 
@@ -10492,6 +10498,7 @@ mod tests {
                 migratable: None,
                 direct: None,
                 locator: Some("vol-bytes.img".to_owned()),
+                qos: None,
             },
             online: false,
         };

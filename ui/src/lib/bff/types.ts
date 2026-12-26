@@ -260,6 +260,8 @@ export type AttachedVolume = {
 	image_type?: string;
 	owner_id?: string;
 	export_ref?: string;
+	/** #1258: null/undefined means no disk QoS configured. */
+	qos?: DiskQos | null;
 };
 
 export type AttachedNic = {
@@ -445,13 +447,26 @@ export type GetVmConsoleUrlResponse = {
 	expires_at: string;
 };
 
+// #1258: per-disk I/O QoS (Cloud Hypervisor token buckets). Rates are per
+// second; bursts require their matching rate. Applied when a disk is created
+// or newly attached; changes for an existing attached disk take effect only
+// after detach/re-attach or VM recreation/new attachment, never live.
+export type DiskQos = {
+	max_bytes_per_sec?: number;
+	max_iops?: number;
+	max_bytes_burst?: number;
+	max_iops_burst?: number;
+};
+
 export type MutateVolumeRequest = {
 	volume_id: string;
 	action: string;
-	force: boolean;
+	/** Omitted for update_qos, which rejects unknown fields. */
+	force?: boolean;
 	resize_bytes?: number;
 	expected_generation?: number;
 	vm_id?: string;
+	qos?: DiskQos | null;
 };
 
 export type MutateVolumeResponse = {
@@ -490,6 +505,7 @@ export type CreateVolumeRequest = {
 	node_id: string;
 	capacity_bytes: number;
 	storage_class?: string;
+	qos?: DiskQos;
 };
 
 export type CreateVolumeResponse = {
@@ -510,6 +526,8 @@ export type VolumeListItem = {
 	attached_vm_name: string;
 	status: string;
 	last_task: string;
+	/** #1258: null/undefined means no disk QoS configured. */
+	qos?: DiskQos | null;
 	alerts?: number;
 	policy?: string;
 };
@@ -547,6 +565,8 @@ export type VolumeSummary = {
 	storage_class: string;
 	last_task: string;
 	recent_tasks: RelatedTask[];
+	/** #1258: null/undefined means no disk QoS configured. */
+	qos?: DiskQos | null;
 };
 
 export type GetVolumeResponse = {

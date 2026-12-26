@@ -4879,6 +4879,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                         .map_err(|e| Status::invalid_argument(e.to_string()))?
                         .map(str::to_string),
                     direct: disk.direct_io(),
+                    qos: disk.qos,
                 });
                 {
                     let mut cache = self.cache.lock().await;
@@ -5400,6 +5401,23 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 )))
             }
         };
+        // #1258: validate optional disk QoS carried by the create carrier.
+        // The standalone create only provisions storage here; QoS takes effect
+        // when a VM disk is created/attached from the durable volume row, but
+        // malformed carrier values are still refused at the node boundary.
+        let qos = match spec.get("qos") {
+            None => None,
+            Some(value) if value.is_null() => None,
+            Some(value) => {
+                let qos: chv_hypervisor_api::DiskQos = serde_json::from_value(value.clone())
+                    .map_err(|e| {
+                        Status::invalid_argument(format!("invalid volume spec_json qos: {e}"))
+                    })?;
+                chv_hypervisor_api::DiskQos::validated_option(Some(qos)).map_err(|reason| {
+                    Status::invalid_argument(format!("invalid volume spec_json qos: {reason}"))
+                })?
+            }
+        };
         let disk = crate::spec::DiskSpec {
             volume_id: vol.volume_id.clone(),
             read_only: false,
@@ -5412,6 +5430,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             // A standalone volume create/attach is never a handoff carrier.
             lease_purpose: None,
             attachment_id: None,
+            qos,
         };
         let open_options_from_spec = disk.locator_options().map_err(Status::invalid_argument)?;
         // #379 DP5: class-dependent locator shaping — an LVM-class open
@@ -5809,6 +5828,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             // A destroy carrier is never a handoff carrier.
             lease_purpose: None,
             attachment_id: None,
+            qos: None,
         };
         let destroy_options = disk.locator_options().map_err(Status::invalid_argument)?;
         // #379 DP5 class-dependent locator shaping, byte-identical to
@@ -8533,6 +8553,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             serial: Some(serial),
             image_type,
             direct: false,
+            qos: None,
         };
         self.vm_runtime
             .add_disk(&inner.vm_id, &params, Some(&meta.operation_id))
@@ -17940,6 +17961,7 @@ mod tests {
                             migratable: None,
                             direct: None,
                             locator: None,
+                            qos: None,
                         },
                         online: false,
                     },
@@ -33641,6 +33663,7 @@ mod tests {
                 migratable: Some(true),
                 direct: Some(true),
                 locator: None,
+                qos: None,
             }],
             networks: vec![],
             requested_power_state: cellhv_core_types::RequestedPowerState::Stopped,

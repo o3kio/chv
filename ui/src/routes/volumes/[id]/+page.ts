@@ -4,6 +4,7 @@ import { getVolume } from '#lib/bff/volumes.ts';
 import type { VolumeSummary, RelatedTask } from '#lib/bff/types.ts';
 import { readOnlyPresentation, resolveDetailTab } from '#lib/webui/detail-presentation.ts';
 import { VALID_VOLUME_TABS } from '#lib/webui/volume-detail-view.ts';
+import { formatDiskQos } from '#lib/webui/disk-qos.ts';
 import type { VolumeDetailModel } from '#lib/webui/volume-detail-model.ts';
 
 export type { VolumeDetailModel } from '#lib/webui/volume-detail-model.ts';
@@ -34,6 +35,12 @@ function buildConfiguration(
 		{ label: 'Storage class', value: summary.storage_class },
 		{ label: 'Device', value: summary.device_name },
 		{ label: 'Read only', ...readOnly },
+		{
+			label: 'Disk QoS',
+			value: formatDiskQos(summary.qos),
+			subtext:
+				'Cloud Hypervisor per-disk token buckets; changes for an attached disk apply only after detach/re-attach or VM recreation/new attachment.'
+		},
 		{ label: 'Attached instance', value: summary.attached_vm_name || summary.attached_vm_id || '' }
 	];
 }
@@ -81,7 +88,8 @@ function buildDetailModel(summary: VolumeSummary | null, currentTab: string): Vo
 			read_only: summary.read_only,
 			volume_kind: summary.volume_kind,
 			storage_class: summary.storage_class,
-			last_task: summary.last_task
+			last_task: summary.last_task,
+			qos: summary.qos ?? null
 		},
 		sections: buildSections(summary),
 		recent_tasks: summary.recent_tasks ?? [],

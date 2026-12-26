@@ -593,6 +593,7 @@ async fn g3_real_vm_guest_agent_enrolls_collects_and_revokes() {
             serial: None,
             image_type: None,
             direct: false,
+            qos: None,
         }],
         nics: vec![chv_hypervisor_api::VmNicConfig {
             id: Some(format!("{VM_ID}-nic0::g3-evidence")),

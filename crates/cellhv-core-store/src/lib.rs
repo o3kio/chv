@@ -9389,6 +9389,7 @@ mod tests {
                 migratable: None,
                 direct: None,
                 locator: None,
+                qos: None,
             }],
             networks: vec![NetworkAttachmentRef {
                 attachment_id: "nic-0".to_owned(),
@@ -12347,6 +12348,7 @@ mod tests {
             migratable: None,
             direct: None,
             locator: None,
+            qos: None,
         };
 
         // Attach: the accepted desired state carries the next topology.
@@ -22437,6 +22439,7 @@ mod tests {
             migratable: None,
             direct: None,
             locator: None,
+            qos: None,
         }];
         definition.networks.clear();
         store.create_vm(&definition).unwrap();
@@ -23588,6 +23591,7 @@ mod tests {
             migratable: None,
             direct: None,
             locator: Some(format!("{volume_id}.img")),
+            qos: None,
         }
     }
 
@@ -24517,6 +24521,7 @@ mod tests {
                 migratable: Some(true),
                 direct: Some(true),
                 locator: None,
+                qos: None,
             }],
             networks: vec![],
             requested_power_state: RequestedPowerState::Stopped,

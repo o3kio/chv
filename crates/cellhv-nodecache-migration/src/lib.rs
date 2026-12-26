@@ -281,6 +281,7 @@ fn convert_vm(
             // in stord either way.
             seed_from: if index == 0 { seed_path.clone() } else { None },
             locator: None,
+            qos: None,
         });
     }
     let mut networks = Vec::new();

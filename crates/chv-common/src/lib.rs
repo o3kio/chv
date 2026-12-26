@@ -123,6 +123,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 pub mod build_info;
 pub mod clock;
 pub mod datetime;
+pub mod disk_qos;
 pub mod firewall;
 pub mod hypervisor;
 pub mod migration_auth;

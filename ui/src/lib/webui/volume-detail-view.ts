@@ -5,6 +5,8 @@ import {
 	readOnlyPresentation,
 	taskStatusTone
 } from './detail-presentation.ts';
+import type { DiskQos } from '#lib/bff/types.ts';
+import { formatDiskQos } from './disk-qos.ts';
 
 type VolumeSummaryView = {
 	status: string;
@@ -16,6 +18,7 @@ type VolumeSummaryView = {
 	device_name?: string;
 	read_only?: boolean;
 	storage_class?: string;
+	qos?: DiskQos | null;
 };
 
 type VolumeConfiguration = { label: string; value: string; subtext?: string };
@@ -141,7 +144,17 @@ export function buildVolumeDetailView(
 				...(text(summary.storage_class)
 					? {}
 					: { subtext: 'Storage class was not supplied for this volume.' })
-			}
+			},
+			...(summary.qos !== undefined
+				? [
+						{
+							label: 'Disk QoS',
+							value: formatDiskQos(summary.qos),
+							subtext:
+								'Cloud Hypervisor per-disk token buckets; changes for an attached disk apply only after detach/re-attach or VM recreation/new attachment.'
+						}
+					]
+				: [])
 		],
 		configProps: configuration.map((item) => {
 			const value = text(item.value) ?? 'Not available';

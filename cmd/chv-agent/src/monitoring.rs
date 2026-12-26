@@ -1142,6 +1142,7 @@ mod tests {
                 serial: None,
                 image_type: None,
                 direct: false,
+                qos: None,
             }],
             nics: vec![],
             api_socket_path: dir.path().join("vms/g2-vm/vm.sock"),
