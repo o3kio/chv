@@ -390,6 +390,7 @@ fake_core_preflight_agent_impl!(
     send_gratuitous_arp(proto::SendGratuitousArpRequest),
     resolve_inspect_required_operation(proto::ResolveInspectRequiredOperationRequest),
     migrate_volume(proto::MigrateVolumeRequest),
+    inject_nmi_vm(proto::InjectNmiVmRequest),
 );
 
 #[tonic::async_trait]
