@@ -39,6 +39,16 @@ use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Raw persisted balloon desired-state row:
+/// `(memory_bytes, enabled, size_bytes, deflate_on_oom, free_page_reporting)`.
+type BalloonDesiredStateRow = (
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+);
+
 /// Row 4: structural validator for a Core-managed VM snapshot restore path.
 /// Mirrors `cellhv_core_operations::validate_restore_snapshot_path` and
 /// `require_strict_safe_id` exactly so the control-plane accept boundary and
@@ -1398,6 +1408,31 @@ pub(crate) struct RehomeCoreAdmissionOutcome {
     pub operation_id: OperationId,
     pub migration_id: String,
     pub destination_node_id: String,
+}
+
+/// #1254: validate an optional CP create/reconcile fragment balloon config
+/// strictly against the fragment's declared VM memory. Absent stays absent
+/// (no device); present requires positive RAM and a target strictly below it.
+pub(crate) fn validated_vm_spec_balloon(
+    spec: &VmSpec,
+) -> Result<Option<chv_common::balloon::BalloonConfig>, ControlPlaneServiceError> {
+    let Some(balloon) = spec.balloon else {
+        return Ok(None);
+    };
+    let memory_bytes = match spec.memory_bytes {
+        Some(memory) if memory > 0 => memory as u64,
+        _ => {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "balloon requires positive memory_bytes".to_string(),
+            ))
+        }
+    };
+    balloon
+        .validate_for_memory(memory_bytes)
+        .map_err(|reason| {
+            ControlPlaneServiceError::InvalidArgument(format!("invalid balloon: {reason}"))
+        })?;
+    Ok(Some(balloon))
 }
 
 impl LifecycleServiceImplementation {
@@ -9101,12 +9136,15 @@ impl LifecycleService for LifecycleServiceImplementation {
                 image_ref: None,
                 boot_mode: None,
                 desired_power_state: None,
+                balloon: None,
             }
         } else {
             serde_json::from_slice(&vm.vm_spec_json).map_err(|e| {
                 ControlPlaneServiceError::InvalidArgument(format!("invalid vm_spec_json: {}", e))
             })?
         };
+
+        let balloon = validated_vm_spec_balloon(&spec)?;
 
         // #379 DP4: accept-time capability check — every class the
         // request's disk specs name (a classless disk names `local`) must
@@ -9158,6 +9196,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                         boot_mode: spec.boot_mode,
                         desired_power_state: Some("Created".into()),
                         vsock_enabled: None,
+                        balloon,
                         platform_uuid: Some(chv_common::platform::generate_platform_uuid()),
                         requested_unix_ms: Self::now_ms(),
                         boot: None,
@@ -9522,39 +9561,194 @@ impl LifecycleService for LifecycleServiceImplementation {
         let node_id = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
 
-        self.ensure_vm_stopped_for_compute_resize(&vm_id).await?;
+        let balloon_target = request.desired_balloon_bytes;
+        let compute_change =
+            request.desired_vcpus.is_some() || request.desired_memory_bytes.is_some();
+        if let Some(target) = balloon_target {
+            if compute_change {
+                return Err(ControlPlaneServiceError::InvalidArgument(
+                    "balloon target resize cannot be combined with vCPU/memory resize".into(),
+                ));
+            }
+            let row: Option<BalloonDesiredStateRow> = sqlx::query_as(
+                "SELECT memory_bytes, balloon_enabled, balloon_size_bytes, \
+                        balloon_deflate_on_oom, balloon_free_page_reporting \
+                 FROM vm_desired_state WHERE vm_id = ?",
+            )
+            .bind(vm_id.as_str())
+            .fetch_optional(self.operation_repo.pool())
+            .await
+            .map_err(|e| {
+                ControlPlaneServiceError::Internal(format!(
+                    "failed to read balloon desired state for vm {vm_id}: {e}"
+                ))
+            })?;
+            let Some((
+                memory_bytes,
+                balloon_enabled,
+                balloon_size_bytes,
+                balloon_deflate_on_oom,
+                balloon_free_page_reporting,
+            )) = row
+            else {
+                return Err(ControlPlaneServiceError::NotFound(format!(
+                    "vm {} not found",
+                    vm_id.as_str()
+                )));
+            };
+            if balloon_enabled != Some(1) {
+                return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                    "vm {vm_id} has no configured virtio-balloon device; balloon target resize is refused"
+                )));
+            }
+            let Some(memory_bytes) = memory_bytes.filter(|memory| *memory > 0) else {
+                return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                    "vm {vm_id} has no positive configured memory; balloon target resize is refused"
+                )));
+            };
+            let (Some(current_size), Some(deflate_on_oom), Some(free_page_reporting)) = (
+                balloon_size_bytes,
+                balloon_deflate_on_oom,
+                balloon_free_page_reporting,
+            ) else {
+                return Err(ControlPlaneServiceError::Internal(format!(
+                    "vm {vm_id} has incoherent persisted balloon state: enabled device requires size/features"
+                )));
+            };
+            if current_size < 0 {
+                return Err(ControlPlaneServiceError::Internal(format!(
+                    "vm {vm_id} has incoherent persisted balloon state: negative balloon size"
+                )));
+            }
+            let current = chv_common::balloon::BalloonConfig {
+                enabled: true,
+                size_bytes: current_size as u64,
+                deflate_on_oom: deflate_on_oom != 0,
+                free_page_reporting: free_page_reporting != 0,
+            };
+            current
+                .validate_for_memory(memory_bytes as u64)
+                .map_err(|reason| {
+                    ControlPlaneServiceError::Internal(format!(
+                        "vm {vm_id} has incoherent persisted balloon state: {reason}"
+                    ))
+                })?;
+            let mut next = current;
+            next.size_bytes = target;
+            next.validate_for_memory(memory_bytes as u64)
+                .map_err(|reason| {
+                    ControlPlaneServiceError::InvalidArgument(format!("invalid balloon: {reason}"))
+                })?;
+            // Balloon target updates are live-only; they do not require the
+            // VM to be stopped. Compute resize keeps the stopped gate below.
+        } else {
+            self.ensure_vm_stopped_for_compute_resize(&vm_id).await?;
+        }
 
-        let (operation_id, desired_generation, _operation_created) = self
-            .create_operation_and_emit(
+        // #1254: a caller-supplied operation id is a strict replay key. The
+        // operation discriminator must carry the exact balloon target so the
+        // same operation id cannot silently retarget a different size.
+        let balloon_correlation = balloon_target.map(|target| format!("balloon_bytes={target}"));
+        if let (Some(target), false) = (balloon_target, meta.operation_id.trim().is_empty()) {
+            let caller_key = format!("request:{}", meta.operation_id.trim());
+            let existing: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT operation_type, resource_id, correlation_id FROM operations \
+                 WHERE idempotency_key = ?",
+            )
+            .bind(&caller_key)
+            .fetch_optional(self.operation_repo.pool())
+            .await
+            .map_err(|e| {
+                ControlPlaneServiceError::Internal(format!(
+                    "failed to inspect replayed ResizeVm operation: {e}"
+                ))
+            })?;
+            if let Some((operation_type, resource_id, correlation_id)) = existing {
+                let expected_correlation = format!("balloon_bytes={target}");
+                if operation_type != "ResizeVm"
+                    || resource_id.as_deref() != Some(vm_id.as_str())
+                    || correlation_id.as_deref() != Some(expected_correlation.as_str())
+                {
+                    return Err(ControlPlaneServiceError::Conflict(format!(
+                        "operation id {} was already journaled for {} {} with correlation {:?}, \
+                         not balloon target {target} on vm {}",
+                        meta.operation_id.trim(),
+                        operation_type,
+                        resource_id.as_deref().unwrap_or("<none>"),
+                        correlation_id,
+                        vm_id.as_str()
+                    )));
+                }
+            }
+        }
+        // Preserve the historical compute-resize discriminator byte-for-byte
+        // when balloon is absent; balloon-only requests carry the exact target
+        // in both the auto key discriminator and the recorded correlation id.
+        let idempotency_discriminator = if balloon_target.is_some() {
+            format!(
+                "vcpus={:?},memory_bytes={:?},balloon_bytes={:?}",
+                request.desired_vcpus, request.desired_memory_bytes, request.desired_balloon_bytes
+            )
+        } else {
+            format!(
+                "vcpus={:?},memory_bytes={:?}",
+                request.desired_vcpus, request.desired_memory_bytes
+            )
+        };
+        let (operation_id, desired_generation, operation_created) = self
+            .create_operation_and_emit_with_correlation(
                 "ResizeVm",
                 node_id.clone(),
                 ResourceKind::Vm,
                 Some(vm_id.clone()),
                 &meta,
-                Some(format!(
-                    "vcpus={:?},memory_bytes={:?}",
-                    request.desired_vcpus, request.desired_memory_bytes
-                )),
+                Some(idempotency_discriminator),
+                balloon_correlation,
             )
             .await?;
 
-        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
-            self.desired_state_repo
-                .set_vm_resources(
-                    &VmResourcesPatchInput {
-                        vm_id: vm_id.clone(),
-                        cpu_count: request.desired_vcpus.map(|v| v as i32),
-                        memory_bytes: request.desired_memory_bytes.map(|v| v as i64),
-                        desired_generation,
-                        requested_by: Self::normalize_requested_by(&meta),
-                        target_node_id: Some(node_id.clone()),
-                        requested_unix_ms: Self::now_ms(),
-                    },
-                    audit.map(AdoptedAudit::insert),
-                )
-                .await
-        })
-        .await?;
+        // Exact caller-id replay is a pure idempotent readback: do not
+        // re-apply the target mutation or adopt the request's audit ticket.
+        if balloon_target.is_some() && !operation_created {
+            return Ok(Self::ok_ack(&operation_id, "resize vm accepted"));
+        }
+
+        if let Some(target) = balloon_target {
+            self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
+                self.desired_state_repo
+                    .set_vm_balloon_target(
+                        &chv_controlplane_store::VmBalloonTargetPatchInput {
+                            vm_id: vm_id.clone(),
+                            balloon_size_bytes: target,
+                            desired_generation,
+                            requested_by: Self::normalize_requested_by(&meta),
+                            target_node_id: Some(node_id.clone()),
+                            requested_unix_ms: Self::now_ms(),
+                        },
+                        audit.map(AdoptedAudit::insert),
+                    )
+                    .await
+            })
+            .await?;
+        } else {
+            self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
+                self.desired_state_repo
+                    .set_vm_resources(
+                        &VmResourcesPatchInput {
+                            vm_id: vm_id.clone(),
+                            cpu_count: request.desired_vcpus.map(|v| v as i32),
+                            memory_bytes: request.desired_memory_bytes.map(|v| v as i64),
+                            desired_generation,
+                            requested_by: Self::normalize_requested_by(&meta),
+                            target_node_id: Some(node_id.clone()),
+                            requested_unix_ms: Self::now_ms(),
+                        },
+                        audit.map(AdoptedAudit::insert),
+                    )
+                    .await
+            })
+            .await?;
+        }
 
         Ok(Self::ok_ack(&operation_id, "resize vm accepted"))
     }

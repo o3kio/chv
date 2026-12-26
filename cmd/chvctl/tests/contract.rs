@@ -221,6 +221,9 @@ struct RecordingMutations {
     /// Optional server-side refusal for `mutate_volume` (the B3
     /// stopped-VM-only refusal pass-through test).
     mutate_volume_error: Mutex<Option<String>>,
+    /// #1254: the harness DB pool, used by the balloon target stub to
+    /// persist the accepted target so BFF readback is truthful.
+    pool: Mutex<Option<sqlx::SqlitePool>>,
 }
 
 impl RecordingMutations {
@@ -332,6 +335,38 @@ impl MutationService for RecordingMutations {
         self.record(format!("mutate_vm:{vm_id}:{action}:{force}"));
         Ok(vm_response(&vm_id))
     }
+    async fn set_vm_balloon_target(
+        &self,
+        vm_id: String,
+        balloon_size_bytes: u64,
+        operation_id: Option<String>,
+        _requested_by: String,
+        _audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        self.record(format!(
+            "set_vm_balloon_target:{vm_id}:{balloon_size_bytes}:{}",
+            operation_id.as_deref().unwrap_or("<none>")
+        ));
+        let pool = self.pool.lock().unwrap().clone();
+        if let Some(pool) = pool {
+            sqlx::query(
+                "UPDATE vm_desired_state SET balloon_size_bytes = ?, \
+                 desired_generation = desired_generation + 1 WHERE vm_id = ?",
+            )
+            .bind(balloon_size_bytes as i64)
+            .bind(&vm_id)
+            .execute(&pool)
+            .await
+            .map_err(|e| BffError::Internal(format!("update balloon target: {e}")))?;
+        }
+        Ok(chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse {
+            accepted: true,
+            task_id: operation_id.unwrap_or_else(|| format!("op-balloon-{vm_id}")),
+            vm_id,
+            summary: format!("balloon target accepted at {balloon_size_bytes} bytes"),
+        })
+    }
+
     async fn migrate_vm(
         &self,
         vm_id: String,
@@ -751,6 +786,7 @@ impl Harness {
         .expect("seed test firmware artifact");
 
         let mutations = Arc::new(RecordingMutations::default());
+        *mutations.pool.lock().unwrap() = Some(pool.clone());
         let state = build_state(pool.clone(), mutations.clone(), agent_runtime_dir.clone());
 
         // A default/empty convergence-metrics instance suffices for these
@@ -3459,6 +3495,10 @@ async fn vm_create_row() {
             cloud_init: None,
             boot_mode: None,
             cmdline: None,
+            balloon: false,
+            balloon_size: None,
+            balloon_no_deflate_on_oom: false,
+            balloon_no_free_page_reporting: false,
         },
         &OutputFormat::Json,
     )
@@ -3519,6 +3559,10 @@ async fn vm_create_placement_row() {
             cloud_init: None,
             boot_mode: None,
             cmdline: None,
+            balloon: false,
+            balloon_size: None,
+            balloon_no_deflate_on_oom: false,
+            balloon_no_free_page_reporting: false,
         },
         &OutputFormat::Json,
     )
@@ -3562,6 +3606,10 @@ async fn vm_create_placement_row() {
             cloud_init: None,
             boot_mode: None,
             cmdline: None,
+            balloon: false,
+            balloon_size: None,
+            balloon_no_deflate_on_oom: false,
+            balloon_no_free_page_reporting: false,
         },
         &OutputFormat::Json,
     )
@@ -3614,6 +3662,10 @@ async fn vm_create_storage_class_row() {
             cloud_init: Some("#cloud-config\n".to_string()),
             boot_mode: None,
             cmdline: None,
+            balloon: false,
+            balloon_size: None,
+            balloon_no_deflate_on_oom: false,
+            balloon_no_free_page_reporting: false,
         },
         &OutputFormat::Json,
     )
@@ -3700,6 +3752,10 @@ async fn vm_create_storage_class_rejection_row() {
             cloud_init: None,
             boot_mode: None,
             cmdline: None,
+            balloon: false,
+            balloon_size: None,
+            balloon_no_deflate_on_oom: false,
+            balloon_no_free_page_reporting: false,
         },
         &OutputFormat::Json,
     )
@@ -4158,6 +4214,7 @@ async fn vm_resize_row() {
             vm_id: "vm-1".to_string(),
             cpu: Some(4),
             memory: Some("1G".to_string()),
+            balloon_size: None,
         },
         &OutputFormat::Json,
     )
@@ -4186,6 +4243,7 @@ async fn vm_resize_cpu_only_row() {
             vm_id: "vm-1".to_string(),
             cpu: Some(4),
             memory: None,
+            balloon_size: None,
         },
         &OutputFormat::Json,
     )
@@ -4253,6 +4311,7 @@ async fn vm_resize_memory_only_row() {
             vm_id: "vm-1".to_string(),
             cpu: None,
             memory: Some("1G".to_string()),
+            balloon_size: None,
         },
         &OutputFormat::Json,
     )
@@ -10680,6 +10739,10 @@ async fn vm_create_boot_mode_direct_kernel_row() {
             cloud_init: None,
             boot_mode: Some("direct-kernel".to_string()),
             cmdline: Some("console=hvc0 root=/dev/vda1 rw".to_string()),
+            balloon: false,
+            balloon_size: None,
+            balloon_no_deflate_on_oom: false,
+            balloon_no_free_page_reporting: false,
         },
         &OutputFormat::Json,
     )
@@ -10765,6 +10828,10 @@ async fn vm_create_boot_mode_validation_rows() {
                 cloud_init: None,
                 boot_mode: boot_mode.map(str::to_string),
                 cmdline: cmdline.map(str::to_string),
+                balloon: false,
+                balloon_size: None,
+                balloon_no_deflate_on_oom: false,
+                balloon_no_free_page_reporting: false,
             },
             &OutputFormat::Json,
         )
@@ -10780,4 +10847,506 @@ async fn vm_create_boot_mode_validation_rows() {
         before,
         "client-side boot validation must not send requests"
     );
+}
+
+/// #1254: `chvctl vm create` optional virtio-balloon flags map to the strict
+/// shared `balloon` object (absent = no key/device), and the BFF persists
+/// the exact configured tuple. Feature flags without enabling are refused
+/// client-side before any request.
+#[tokio::test]
+async fn vm_create_balloon_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute(
+        &client,
+        vm::VmCommands::Create {
+            name: "contract-balloon".to_string(),
+            cpu: Some(2),
+            memory: Some("1G".to_string()),
+            image: Some("default".to_string()),
+            network: None,
+            node: None,
+            placement: None,
+            anti_affinity_group: None,
+            storage_class: None,
+            disk_size_gb: None,
+            cloud_init: None,
+            boot_mode: None,
+            cmdline: None,
+            balloon: true,
+            balloon_size: Some("256M".to_string()),
+            balloon_no_deflate_on_oom: true,
+            balloon_no_free_page_reporting: false,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("balloon create accepted");
+
+    let create_req = h
+        .recorded_requests()
+        .into_iter()
+        .rev()
+        .find(|(method, path, _)| method == "POST" && path == "/v1/vms/create")
+        .expect("create request recorded");
+    assert_eq!(
+        create_req.2["balloon"],
+        serde_json::json!({
+            "enabled": true,
+            "size_bytes": 268_435_456u64,
+            "deflate_on_oom": false,
+            "free_page_reporting": true
+        }),
+        "CLI must send the shared balloon object verbatim: {}",
+        create_req.2
+    );
+    let row: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT vds.balloon_enabled, vds.balloon_size_bytes, vds.balloon_deflate_on_oom, \
+                vds.balloon_free_page_reporting \
+         FROM vm_desired_state vds JOIN vms v ON v.vm_id = vds.vm_id \
+         WHERE v.display_name = 'contract-balloon'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .expect("persisted balloon row");
+    assert_eq!(row, (Some(1), Some(268_435_456), Some(0), Some(1)));
+
+    // Explicit --balloon alone sends the all-defaults object and persists it.
+    vm::execute(
+        &client,
+        vm::VmCommands::Create {
+            name: "contract-balloon-defaults".to_string(),
+            cpu: Some(1),
+            memory: Some("512M".to_string()),
+            image: Some("default".to_string()),
+            network: None,
+            node: None,
+            placement: None,
+            anti_affinity_group: None,
+            storage_class: None,
+            disk_size_gb: None,
+            cloud_init: None,
+            boot_mode: None,
+            cmdline: None,
+            balloon: true,
+            balloon_size: None,
+            balloon_no_deflate_on_oom: false,
+            balloon_no_free_page_reporting: false,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("default balloon create accepted");
+    let defaults_req = h
+        .recorded_requests()
+        .into_iter()
+        .rev()
+        .find(|(method, path, _)| method == "POST" && path == "/v1/vms/create")
+        .expect("default balloon create recorded");
+    assert_eq!(
+        defaults_req.2["balloon"],
+        serde_json::json!({
+            "enabled": true,
+            "size_bytes": 0u64,
+            "deflate_on_oom": true,
+            "free_page_reporting": true
+        })
+    );
+    let row: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT vds.balloon_enabled, vds.balloon_size_bytes, vds.balloon_deflate_on_oom, \
+                vds.balloon_free_page_reporting \
+         FROM vm_desired_state vds JOIN vms v ON v.vm_id = vds.vm_id \
+         WHERE v.display_name = 'contract-balloon-defaults'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .expect("persisted default balloon row");
+    assert_eq!(row, (Some(1), Some(0), Some(1), Some(1)));
+
+    // Absent flags preserve the legacy payload (no balloon key) and NULL row.
+    vm::execute(
+        &client,
+        vm::VmCommands::Create {
+            name: "contract-no-balloon".to_string(),
+            cpu: Some(1),
+            memory: Some("512M".to_string()),
+            image: Some("default".to_string()),
+            network: None,
+            node: None,
+            placement: None,
+            anti_affinity_group: None,
+            storage_class: None,
+            disk_size_gb: None,
+            cloud_init: None,
+            boot_mode: None,
+            cmdline: None,
+            balloon: false,
+            balloon_size: None,
+            balloon_no_deflate_on_oom: false,
+            balloon_no_free_page_reporting: false,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("balloon-less create accepted");
+    let bare_req = h
+        .recorded_requests()
+        .into_iter()
+        .rev()
+        .find(|(method, path, _)| method == "POST" && path == "/v1/vms/create")
+        .expect("bare create recorded");
+    assert!(
+        bare_req.2.get("balloon").is_none(),
+        "balloon-less create must omit the key: {}",
+        bare_req.2
+    );
+    let row: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT vds.balloon_enabled, vds.balloon_size_bytes, vds.balloon_deflate_on_oom, \
+                vds.balloon_free_page_reporting \
+         FROM vm_desired_state vds JOIN vms v ON v.vm_id = vds.vm_id \
+         WHERE v.display_name = 'contract-no-balloon'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .expect("persisted absent balloon row");
+    assert_eq!(row, (None, None, None, None));
+
+    // Feature flags without enabling and bad sizes are refused client-side.
+    let before = h.request_count();
+    for (balloon, size, no_deflate, no_reporting) in [
+        (false, None, true, false),
+        (false, None, false, true),
+        (false, Some("-1M".to_string()), false, false),
+        (true, Some("18446744073709551615".to_string()), false, false),
+    ] {
+        let err = vm::execute(
+            &client,
+            vm::VmCommands::Create {
+                name: "contract-balloon-invalid".to_string(),
+                cpu: Some(1),
+                memory: Some("512M".to_string()),
+                image: Some("default".to_string()),
+                network: None,
+                node: None,
+                placement: None,
+                anti_affinity_group: None,
+                storage_class: None,
+                disk_size_gb: None,
+                cloud_init: None,
+                boot_mode: None,
+                cmdline: None,
+                balloon,
+                balloon_size: size,
+                balloon_no_deflate_on_oom: no_deflate,
+                balloon_no_free_page_reporting: no_reporting,
+            },
+            &OutputFormat::Json,
+        )
+        .await
+        .expect_err("invalid balloon flags must fail client-side");
+        assert!(
+            matches!(err, CliError::Parse(_)),
+            "unexpected error: {err:?}"
+        );
+    }
+    assert_eq!(
+        h.request_count(),
+        before,
+        "client-side balloon validation must not send requests"
+    );
+
+    // Clap parses the new create flags into the expected struct variant.
+    let cli = chvctl::cli::Cli::try_parse_from([
+        "chvctl",
+        "vm",
+        "create",
+        "contract-parse",
+        "--balloon-size",
+        "64M",
+        "--balloon-no-deflate-on-oom",
+        "--balloon-no-free-page-reporting",
+    ])
+    .expect("balloon flags parse");
+    match cli.command {
+        chvctl::cli::Commands::Vm { command } => match command {
+            vm::VmCommands::Create {
+                balloon_size,
+                balloon_no_deflate_on_oom,
+                balloon_no_free_page_reporting,
+                ..
+            } => {
+                assert_eq!(balloon_size.as_deref(), Some("64M"));
+                assert!(balloon_no_deflate_on_oom);
+                assert!(balloon_no_free_page_reporting);
+            }
+            _ => panic!("unexpected vm command"),
+        },
+        _ => panic!("unexpected top-level command"),
+    }
+}
+
+/// #1254: `chvctl vm balloon` is an admin-only audited target mutation with
+/// strict size/operation-id validation and truthful readback.
+#[tokio::test]
+async fn vm_balloon_command_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-balloon").await;
+    h.seed_vm_desired_state("vm-balloon").await;
+    sqlx::query(
+        "UPDATE vm_desired_state SET balloon_enabled = 1, balloon_size_bytes = 0, \
+         balloon_deflate_on_oom = 1, balloon_free_page_reporting = 1 \
+         WHERE vm_id = 'vm-balloon'",
+    )
+    .execute(&h.pool)
+    .await
+    .expect("seed balloon columns");
+    let admin = h.seed_jwt_as("admin").await;
+    let client = h.client(Some(admin));
+
+    vm::execute(
+        &client,
+        vm::VmCommands::Balloon {
+            vm_id: "vm-balloon".to_string(),
+            size: "256M".to_string(),
+            operation_id: Some("cli-balloon-op-1".to_string()),
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("busy balloon target accepted");
+    let req = h
+        .recorded_requests()
+        .into_iter()
+        .rev()
+        .find(|(method, path, _)| method == "POST" && path == "/v1/vms/mutate")
+        .expect("balloon mutate request recorded");
+    assert_eq!(
+        req.2,
+        serde_json::json!({
+            "vm_id": "vm-balloon",
+            "action": "balloon",
+            "balloon_size_bytes": 268_435_456u64,
+            "operation_id": "cli-balloon-op-1"
+        })
+    );
+    h.mutations
+        .assert_recorded("set_vm_balloon_target:vm-balloon:268435456:cli-balloon-op-1");
+    let stored: (i64, i64) = sqlx::query_as(
+        "SELECT desired_generation, balloon_size_bytes FROM vm_desired_state \
+         WHERE vm_id = 'vm-balloon'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .expect("persisted balloon target");
+    assert_eq!(stored, (2, 268_435_456));
+
+    // Size 0 releases the target and omits an absent operation_id.
+    vm::execute(
+        &client,
+        vm::VmCommands::Balloon {
+            vm_id: "vm-balloon".to_string(),
+            size: "0".to_string(),
+            operation_id: None,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("release target accepted");
+    let req = h
+        .recorded_requests()
+        .into_iter()
+        .rev()
+        .find(|(method, path, _)| method == "POST" && path == "/v1/vms/mutate")
+        .expect("release request recorded");
+    assert_eq!(
+        req.2,
+        serde_json::json!({
+            "vm_id": "vm-balloon",
+            "action": "balloon",
+            "balloon_size_bytes": 0u64
+        })
+    );
+    h.mutations
+        .assert_recorded("set_vm_balloon_target:vm-balloon:0:<none>");
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT balloon_size_bytes FROM vm_desired_state WHERE vm_id = 'vm-balloon'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .expect("persisted released target");
+    assert_eq!(stored, 0);
+
+    // Invalid size/operation id fail client-side before sending.
+    let before = h.request_count();
+    for (size, operation_id) in [
+        ("-1M", None),
+        ("18446744073709551615", None),
+        ("256M", Some("bad:id".to_string())),
+    ] {
+        let err = vm::execute(
+            &client,
+            vm::VmCommands::Balloon {
+                vm_id: "vm-balloon".to_string(),
+                size: size.to_string(),
+                operation_id,
+            },
+            &OutputFormat::Json,
+        )
+        .await
+        .expect_err("invalid balloon command must fail client-side");
+        assert!(
+            matches!(err, CliError::Parse(_)),
+            "unexpected error: {err:?}"
+        );
+    }
+    assert_eq!(h.request_count(), before);
+
+    // Operator calls are rejected by the admin-only BFF gate and never
+    // reach the mutation adapter.
+    let operator = h.seed_jwt_as("operator").await;
+    let operator_client = h.client(Some(operator));
+    let calls_before = h.mutations.calls();
+    let err = vm::execute(
+        &operator_client,
+        vm::VmCommands::Balloon {
+            vm_id: "vm-balloon".to_string(),
+            size: "64M".to_string(),
+            operation_id: None,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect_err("operator balloon mutation must be forbidden");
+    assert!(
+        matches!(err, CliError::Api { status: 403, .. }),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(h.mutations.calls(), calls_before);
+
+    // Clap parses the dedicated subcommand flags.
+    let cli = chvctl::cli::Cli::try_parse_from([
+        "chvctl",
+        "vm",
+        "balloon",
+        "vm-balloon",
+        "--size",
+        "64M",
+        "--operation-id",
+        "op-1",
+    ])
+    .expect("vm balloon parses");
+    match cli.command {
+        chvctl::cli::Commands::Vm { command } => match command {
+            vm::VmCommands::Balloon {
+                vm_id,
+                size,
+                operation_id,
+            } => {
+                assert_eq!(vm_id, "vm-balloon");
+                assert_eq!(size, "64M");
+                assert_eq!(operation_id.as_deref(), Some("op-1"));
+            }
+            _ => panic!("unexpected vm command"),
+        },
+        _ => panic!("unexpected top-level command"),
+    }
+}
+
+/// #1254: `chvctl vm resize --balloon-size` routes through the balloon
+/// mutation action (never `/v1/vms/resize`), and cannot be combined with
+/// compute resize flags.
+#[tokio::test]
+async fn vm_resize_balloon_size_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    h.seed_vm_desired_state("vm-1").await;
+    sqlx::query(
+        "UPDATE vm_desired_state SET balloon_enabled = 1, balloon_size_bytes = 0, \
+         balloon_deflate_on_oom = 1, balloon_free_page_reporting = 1 \
+         WHERE vm_id = 'vm-1'",
+    )
+    .execute(&h.pool)
+    .await
+    .expect("seed balloon columns");
+    let admin = h.seed_jwt_as("admin").await;
+    let client = h.client(Some(admin));
+
+    vm::execute(
+        &client,
+        vm::VmCommands::Resize {
+            vm_id: "vm-1".to_string(),
+            cpu: None,
+            memory: None,
+            balloon_size: Some("128M".to_string()),
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("balloon resize accepted");
+    let requests = h.recorded_requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|(method, path, _)| method == "POST" && path == "/v1/vms/resize"),
+        "balloon resize must not hit compute resize: {requests:?}"
+    );
+    let req = requests
+        .iter()
+        .rev()
+        .find(|(method, path, _)| method == "POST" && path == "/v1/vms/mutate")
+        .expect("balloon mutate request recorded");
+    assert_eq!(
+        req.2,
+        serde_json::json!({
+            "vm_id": "vm-1",
+            "action": "balloon",
+            "balloon_size_bytes": 134_217_728u64
+        })
+    );
+    h.mutations
+        .assert_recorded("set_vm_balloon_target:vm-1:134217728:<none>");
+    let stored: i64 =
+        sqlx::query_scalar("SELECT balloon_size_bytes FROM vm_desired_state WHERE vm_id = 'vm-1'")
+            .fetch_one(&h.pool)
+            .await
+            .expect("persisted balloon target");
+    assert_eq!(stored, 134_217_728);
+
+    for args in [
+        vec![
+            "chvctl",
+            "vm",
+            "resize",
+            "vm-1",
+            "--balloon-size",
+            "128M",
+            "--cpu",
+            "2",
+        ],
+        vec![
+            "chvctl",
+            "vm",
+            "resize",
+            "vm-1",
+            "--balloon-size",
+            "128M",
+            "--memory",
+            "1G",
+        ],
+    ] {
+        let err = match chvctl::cli::Cli::try_parse_from(&args) {
+            Ok(_) => panic!("balloon resize must conflict with compute flags"),
+            Err(err) => err,
+        };
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("cannot be used with"),
+            "unexpected clap conflict error: {rendered}"
+        );
+    }
 }

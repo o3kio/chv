@@ -2849,10 +2849,15 @@ async fn recover_adopted_vm_records(
             cache.vm_fragments.get(&vm_id).and_then(|fragment| {
                 let raw = std::str::from_utf8(&fragment.spec_json).ok()?;
                 let spec = chv_agent_core::spec::VmSpec::from_json(raw).ok()?;
-                Some((fragment.generation.clone(), spec.cpus, spec.memory_bytes))
+                Some((
+                    fragment.generation.clone(),
+                    spec.cpus,
+                    spec.memory_bytes,
+                    spec.balloon,
+                ))
             })
         };
-        let Some((generation, cpus, memory_bytes)) = recovered else {
+        let Some((generation, cpus, memory_bytes, balloon)) = recovered else {
             warn!(
                 vm_id = %vm_id,
                 "adopted vm has no decodable desired-state fragment; leaving its runtime record unset"
@@ -2861,7 +2866,14 @@ async fn recover_adopted_vm_records(
         };
         let runtime_status = VmRuntime::runtime_status_from_ch_state(&state);
         vm_runtime
-            .record_adopted(&vm_id, generation, cpus, memory_bytes, runtime_status)
+            .record_adopted_with_balloon(
+                &vm_id,
+                generation,
+                cpus,
+                memory_bytes,
+                runtime_status,
+                balloon,
+            )
             .await;
         info!(
             vm_id = %vm_id,
@@ -4957,6 +4969,7 @@ mod tests {
             VmDefinition, VmId,
         };
         VmDefinition {
+            balloon: None,
             id: VmId::new(id).unwrap(),
 
             display_name: None,
@@ -5672,6 +5685,7 @@ mod tests {
         };
         let cache = load_core_native_cache(&config).await;
         let definition = VmDefinition {
+            balloon: None,
             id: VmId::new("vm-1").unwrap(),
 
             display_name: None,

@@ -870,6 +870,7 @@ mod tests {
             },
             command: MutationCommand::CreateVm {
                 definition: VmDefinition {
+                    balloon: None,
                     id: VmId::new(vm).unwrap(),
 
                     display_name: None,
@@ -1295,6 +1296,7 @@ mod tests {
             },
             command: MutationCommand::CreateVm {
                 definition: VmDefinition {
+                    balloon: None,
                     id: VmId::new(vm).unwrap(),
 
                     display_name: None,

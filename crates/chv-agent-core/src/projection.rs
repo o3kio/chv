@@ -469,6 +469,7 @@ mod tests {
 
     fn definition(vm_id: &str) -> VmDefinition {
         VmDefinition {
+            balloon: None,
             id: VmId::new(vm_id).unwrap(),
 
             display_name: None,

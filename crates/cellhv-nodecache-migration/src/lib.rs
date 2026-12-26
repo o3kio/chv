@@ -396,6 +396,7 @@ fn convert_vm(
         }
     };
     let definition = VmDefinition {
+        balloon: None,
         id: VmId::new(id.to_owned()).map_err(|error| malformed(&error.to_string()))?,
 
         display_name: None,

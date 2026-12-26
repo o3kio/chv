@@ -90,6 +90,26 @@ pub async fn get_metrics(
     .await
     .unwrap_or(0);
 
+    // #1254: focused balloon adoption/reclaim read-model counters. Only
+    // explicitly configured rows count; NULL (absent) preserves pre-#1254
+    // balloon-less VMs and is never fabricated as a device.
+    let vm_balloon_configured: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM vm_desired_state vds \
+         JOIN live_vms v ON v.vm_id = vds.vm_id \
+         WHERE vds.balloon_enabled = 1",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or(0);
+    let vm_balloon_targeted: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM vm_desired_state vds \
+         JOIN live_vms v ON v.vm_id = vds.vm_id \
+         WHERE vds.balloon_enabled = 1 AND vds.balloon_size_bytes > 0",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or(0);
+
     let node_total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM nodes WHERE removed_at IS NULL")
         .fetch_one(&state.pool)
         .await
@@ -170,7 +190,9 @@ pub async fn get_metrics(
             "total": vm_total,
             "running": vm_running,
             "stopped": vm_stopped,
-            "error": vm_error
+            "error": vm_error,
+            "balloon_configured": vm_balloon_configured,
+            "balloon_targeted": vm_balloon_targeted
         },
         "nodes": {
             "total": node_total,

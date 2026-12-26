@@ -123,6 +123,7 @@ mod tests {
             metadata: metadata(),
             command: MutationCommand::CreateVm {
                 definition: VmDefinition {
+                    balloon: None,
                     id,
 
                     display_name: None,

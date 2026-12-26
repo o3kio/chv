@@ -82,6 +82,10 @@ pub struct VmSpec {
     /// (UUID + optional OEM strings; the serial is the durable VM id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<cellhv_core_types::PlatformIdentity>,
+    /// #1254: optional virtio-balloon configuration. Additive and strictly
+    /// opt-in: absent attaches no device and preserves historical spec bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balloon: Option<chv_common::balloon::BalloonConfig>,
 }
 
 /// The vsock device opt-in carried in a [`VmSpec`]. Mirrored by the Core
@@ -843,6 +847,14 @@ impl VmSpec {
                 });
             }
         }
+        if let Some(ref balloon) = self.balloon {
+            balloon
+                .validate_for_memory(self.memory_bytes)
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "balloon".to_string(),
+                    reason,
+                })?;
+        }
         if let Some(ref platform) = self.platform {
             platform
                 .validate()
@@ -1539,6 +1551,7 @@ mod tests {
             hypervisor_overrides: None,
             vsock: None,
             platform: None,
+            balloon: None,
         };
         let err = spec.validate().unwrap_err();
         match err {
@@ -1570,6 +1583,7 @@ mod tests {
             hypervisor_overrides: None,
             vsock: None,
             platform: None,
+            balloon: None,
         };
         let err = spec.validate().unwrap_err();
         match err {
@@ -1617,6 +1631,7 @@ mod tests {
             hypervisor_overrides: None,
             vsock: None,
             platform: None,
+            balloon: None,
         };
         let err = spec.validate().unwrap_err();
         match err {
@@ -1830,6 +1845,44 @@ mod tests {
         assert!(matches!(
             firmware_injected.resolve_boot_config(&runtime_dir),
             Err(ChvError::InvalidArgument { ref field, .. }) if field == "boot_mode"
+        ));
+    }
+
+    #[test]
+    fn balloon_validation_and_absent_bytes_contract() {
+        let bare: VmSpec = serde_json::from_value(serde_json::json!({
+            "name": "guest",
+            "cpus": 1,
+            "memory_bytes": 512,
+            "kernel_path": "/kernel",
+            "disks": [],
+            "nics": []
+        }))
+        .unwrap();
+        assert_eq!(bare.balloon, None);
+
+        let mut valid = bare.clone();
+        valid.balloon = Some(chv_common::balloon::BalloonConfig::default());
+        valid.validate().expect("default balloon valid with RAM");
+
+        let mut too_large = bare.clone();
+        too_large.balloon = Some(chv_common::balloon::BalloonConfig {
+            size_bytes: 512,
+            ..Default::default()
+        });
+        assert!(matches!(
+            too_large.validate(),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "balloon"
+        ));
+
+        let mut disabled = bare;
+        disabled.balloon = Some(chv_common::balloon::BalloonConfig {
+            enabled: false,
+            ..Default::default()
+        });
+        assert!(matches!(
+            disabled.validate(),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "balloon"
         ));
     }
 }

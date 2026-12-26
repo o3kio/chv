@@ -1157,6 +1157,10 @@ pub fn adapt_legacy_vm_update(
     if current.platform.is_none() {
         definition.platform = converted.platform.clone();
     }
+    // #1254: only the balloon target size may change after create; device
+    // presence/features were already checked immutable by
+    // `reject_immutable_update_changes`.
+    definition.balloon = converted.balloon;
     // Metadata is tri-state on the legacy wire: omitted fields preserve the
     // stored value, an explicit description `null` clears it, and an explicit
     // labels map (including `{}`) replaces the stored map. Compute and metadata
@@ -1185,12 +1189,14 @@ pub fn adapt_legacy_vm_update(
 
 /// Translate a legacy direct `ResizeVm` RPC into the same Core `UpdateVm`
 /// contract. Absent fields keep the current compute value.
+#[allow(clippy::too_many_arguments)] // mirrors the resize carrier fields
 pub fn adapt_legacy_vm_resize(
     meta: &LegacyRequestMeta,
     node_id: &str,
     vm_id: &str,
     desired_vcpus: Option<u32>,
     desired_memory_bytes: Option<u64>,
+    desired_balloon_bytes: Option<u64>,
     current: &VmDefinition,
     expected_core_version: ResourceVersion,
 ) -> Result<LegacyMutationIntent, ChvError> {
@@ -1205,12 +1211,34 @@ pub fn adapt_legacy_vm_resize(
     if current.id != vm_id {
         return invalid("vm_id", "must match the current Core VM id");
     }
+    if desired_balloon_bytes.is_some()
+        && (desired_vcpus.is_some() || desired_memory_bytes.is_some())
+    {
+        return invalid(
+            "balloon",
+            "balloon target resize cannot be combined with vCPU/memory resize",
+        );
+    }
     let compute = ComputeSpec::new(
         desired_vcpus.unwrap_or(current.compute.vcpus),
         desired_memory_bytes.unwrap_or(current.compute.memory_bytes),
     )?;
     let mut definition = current.clone();
     definition.compute = compute;
+    if let Some(target) = desired_balloon_bytes {
+        let mut balloon = current.balloon.ok_or_else(|| ChvError::InvalidArgument {
+            field: "balloon".to_owned(),
+            reason: "vm has no virtio-balloon device configured".to_owned(),
+        })?;
+        balloon.size_bytes = target;
+        balloon
+            .validate_for_memory(definition.compute.memory_bytes)
+            .map_err(|reason| ChvError::InvalidArgument {
+                field: "balloon".to_owned(),
+                reason,
+            })?;
+        definition.balloon = Some(balloon);
+    }
     definition.resource_version = expected_core_version.next()?;
     definition.validate()?;
     build_vm_intent(
@@ -1265,6 +1293,14 @@ fn reject_immutable_update_changes(
     }
     if converted.vsock != current.vsock {
         return reject("vsock").map(|_| ());
+    }
+    match (&current.balloon, &converted.balloon) {
+        (None, None) => {}
+        (Some(current_balloon), Some(next_balloon))
+            if current_balloon.enabled == next_balloon.enabled
+                && current_balloon.deflate_on_oom == next_balloon.deflate_on_oom
+                && current_balloon.free_page_reporting == next_balloon.free_page_reporting => {}
+        _ => return reject("balloon").map(|_| ()),
     }
     if cellhv_core_types::validate_platform_identity_transition(
         current.platform.as_ref(),
@@ -2516,6 +2552,9 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
     // enabled:false double negative before we get here; the definition
     // validator re-checks it — defense in depth at the Core boundary).
     let vsock = spec.vsock.map(|v| VsockDeviceSpec { enabled: v.enabled });
+    let balloon =
+        chv_common::balloon::BalloonConfig::validated_option(spec.balloon, Some(spec.memory_bytes))
+            .map_err(|reason| invalid_config("balloon", reason))?;
     let platform = spec.platform;
     // An empty (or whitespace) seed path is semantically absent — the
     // executor treats it that way, and normalizing here keeps the durable
@@ -2737,6 +2776,7 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
         hypervisor_tuning,
         vsock,
         platform,
+        balloon,
     };
     definition.validate()?;
     Ok(definition)
@@ -2860,6 +2900,13 @@ pub(crate) fn restore_options_from_proto(
             reason: error.reason,
         })?;
     Ok(options)
+}
+
+fn invalid_config(field: &str, reason: String) -> ChvError {
+    ChvError::InvalidArgument {
+        field: field.to_owned(),
+        reason,
+    }
 }
 
 fn invalid<T>(field: &str, reason: &str) -> Result<T, ChvError> {
@@ -3033,6 +3080,7 @@ mod tests {
             hypervisor_overrides: None,
             vsock: None,
             platform: None,
+            balloon: None,
         }
     }
 
@@ -5235,6 +5283,7 @@ mod tests {
             "vm-a",
             Some(3),
             None,
+            None,
             &current,
             version(1),
         )
@@ -6678,6 +6727,7 @@ mod tests {
 
     fn valid_migration_destination_definition(vm_id: &str) -> VmDefinition {
         VmDefinition {
+            balloon: None,
             id: VmId::new(vm_id).unwrap(),
             display_name: None,
             description: None,
@@ -6952,6 +7002,131 @@ mod tests {
         assert!(matches!(
             convert_create_spec("vm-orphan", orphan),
             Err(ChvError::InvalidArgument { ref field, .. }) if field == "boot_mode"
+        ));
+    }
+
+    #[test]
+    fn balloon_create_parity_validation_and_resize_rules() {
+        // Absent: no device, and the Core definition omits the carrier.
+        let bare = convert_create_spec("vm-bare", minimal_spec()).unwrap();
+        assert_eq!(bare.balloon, None);
+        let encoded = serde_json::to_value(&bare).unwrap();
+        assert!(encoded.get("balloon").is_none());
+
+        // Explicit defaults survive conversion verbatim.
+        let mut with_balloon = minimal_spec();
+        with_balloon.balloon = Some(chv_common::balloon::BalloonConfig::default());
+        let current = convert_create_spec("vm-a", with_balloon.clone()).unwrap();
+        assert_eq!(
+            current.balloon,
+            Some(chv_common::balloon::BalloonConfig::default())
+        );
+
+        // Invalid combinations refused before Core accept.
+        let mut at_ram = with_balloon.clone();
+        at_ram.balloon = Some(chv_common::balloon::BalloonConfig {
+            size_bytes: at_ram.memory_bytes,
+            ..Default::default()
+        });
+        assert!(matches!(
+            convert_create_spec("vm-a", at_ram),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "balloon"
+        ));
+        let mut disabled = with_balloon.clone();
+        disabled.balloon = Some(chv_common::balloon::BalloonConfig {
+            enabled: false,
+            ..Default::default()
+        });
+        assert!(matches!(
+            convert_create_spec("vm-a", disabled),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "balloon"
+        ));
+
+        // Target change is allowed; presence/feature change is immutable.
+        let mut retarget = with_balloon.clone();
+        retarget.balloon = Some(chv_common::balloon::BalloonConfig {
+            size_bytes: 512,
+            ..Default::default()
+        });
+        let updated =
+            adapt_legacy_vm_update(&meta(), "node-a", "vm-a", retarget, &current, version(1))
+                .expect("balloon target update adapts");
+        let MutationCommand::UpdateVm { definition, .. } = updated.submission.command else {
+            panic!("expected update command")
+        };
+        assert_eq!(definition.balloon.unwrap().size_bytes, 512);
+
+        let mut flip = with_balloon.clone();
+        flip.balloon = Some(chv_common::balloon::BalloonConfig {
+            deflate_on_oom: false,
+            ..Default::default()
+        });
+        assert!(
+            adapt_legacy_vm_update(&meta(), "node-a", "vm-a", flip, &current, version(1)).is_err()
+        );
+        let mut detach = with_balloon;
+        detach.balloon = None;
+        assert!(
+            adapt_legacy_vm_update(&meta(), "node-a", "vm-a", detach, &current, version(1))
+                .is_err()
+        );
+
+        // Balloon-only resize keeps compute unchanged; combined/missing/out-of-bounds refused.
+        let resized = adapt_legacy_vm_resize(
+            &meta(),
+            "node-a",
+            "vm-a",
+            None,
+            None,
+            Some(768),
+            &current,
+            version(1),
+        )
+        .expect("balloon-only resize adapts");
+        let MutationCommand::UpdateVm { definition, .. } = resized.submission.command else {
+            panic!("expected update command")
+        };
+        assert_eq!(definition.compute, current.compute);
+        assert_eq!(definition.balloon.unwrap().size_bytes, 768);
+
+        assert!(matches!(
+            adapt_legacy_vm_resize(
+                &meta(),
+                "node-a",
+                "vm-a",
+                Some(3),
+                None,
+                Some(768),
+                &current,
+                version(1),
+            ),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "balloon"
+        ));
+        assert!(matches!(
+            adapt_legacy_vm_resize(
+                &meta(),
+                "node-a",
+                "vm-a",
+                None,
+                None,
+                Some(current.compute.memory_bytes),
+                &current,
+                version(1),
+            ),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "balloon"
+        ));
+        assert!(matches!(
+            adapt_legacy_vm_resize(
+                &meta(),
+                "node-a",
+                "vm-bare",
+                None,
+                None,
+                Some(0),
+                &bare,
+                version(1),
+            ),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "balloon"
         ));
     }
 }

@@ -2590,7 +2590,6 @@ enum ConfigSource {
 
 const UNSUPPORTED_SECTIONS: &[&str] = &[
     "rate_limit_groups",
-    "balloon",
     "generic_vhost_user",
     "fs",
     "pmem",
@@ -3732,6 +3731,114 @@ fn normalize_vsock(
     Ok(Some(serde_json::Value::Object(out)))
 }
 
+/// Strictly normalize the optional virtio-balloon object emitted by the
+/// runtime create payload. Absent/null means no device; a configured balloon
+/// must carry the exact canonical Cloud Hypervisor v53 shape (`size`,
+/// `deflate_on_oom`, `free_page_reporting`) with no unknown keys.
+fn normalize_balloon(
+    value: &serde_json::Value,
+    label: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let path = format!("{label}.balloon");
+    let object = as_object(value, &path)?;
+    reject_unknown_keys(
+        object,
+        &["size", "deflate_on_oom", "free_page_reporting"],
+        &path,
+    )?;
+    let size = object
+        .get("size")
+        .ok_or_else(|| format!("{path}.size is required"))
+        .and_then(|value| expect_u64(value, &format!("{path}.size")))?;
+    if size > i64::MAX as u64 {
+        return Err(format!(
+            "{path}.size ({size}) exceeds the signed 64-bit integer bound"
+        ));
+    }
+    let deflate_on_oom = object
+        .get("deflate_on_oom")
+        .ok_or_else(|| format!("{path}.deflate_on_oom is required"))
+        .and_then(|value| expect_bool(value, &format!("{path}.deflate_on_oom")))?;
+    let free_page_reporting = object
+        .get("free_page_reporting")
+        .ok_or_else(|| format!("{path}.free_page_reporting is required"))
+        .and_then(|value| expect_bool(value, &format!("{path}.free_page_reporting")))?;
+    let mut out = serde_json::Map::new();
+    out.insert("size".to_string(), serde_json::Value::Number(size.into()));
+    out.insert(
+        "deflate_on_oom".to_string(),
+        serde_json::Value::Bool(deflate_on_oom),
+    );
+    out.insert(
+        "free_page_reporting".to_string(),
+        serde_json::Value::Bool(free_page_reporting),
+    );
+    Ok(Some(serde_json::Value::Object(out)))
+}
+
+/// Validate that a persisted authorized `vm-config.json` balloon object
+/// exactly matches the expected optional VM balloon configuration.
+///
+/// Absent/null on both sides is valid and preserves historical balloon-less
+/// VMs. A configured VM must carry the canonical Cloud Hypervisor balloon
+/// object (after strict normalization) with the same size and feature flags;
+/// missing, extra, malformed, out-of-bounds, or differing values fail closed.
+pub fn validate_persisted_balloon_matches_config(
+    persisted_config: &serde_json::Value,
+    expected: Option<&chv_common::balloon::BalloonConfig>,
+) -> Result<(), String> {
+    if !persisted_config.is_object() {
+        return Err("persisted vm config must be a JSON object".to_string());
+    }
+    let null = serde_json::Value::Null;
+    let persisted = normalize_balloon(
+        persisted_config.get("balloon").unwrap_or(&null),
+        "persisted vm config",
+    )?;
+    if let Some(balloon) = persisted.as_ref() {
+        let memory_size = persisted_config
+            .get("memory")
+            .and_then(|memory| memory.get("size"))
+            .and_then(serde_json::Value::as_u64);
+        let Some(memory_size) = memory_size else {
+            return Err(
+                "persisted vm config memory.size is required to validate balloon bounds"
+                    .to_string(),
+            );
+        };
+        let size = balloon
+            .get("size")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| "persisted vm config balloon.size is required".to_string())?;
+        if memory_size == 0 || size >= memory_size {
+            return Err(format!(
+                "persisted vm config balloon.size ({size}) must be strictly less than memory.size ({memory_size})"
+            ));
+        }
+    }
+    match (persisted, expected) {
+        (None, None) => Ok(()),
+        (Some(persisted), Some(expected)) => {
+            let expected = expected.to_ch_json()?;
+            if persisted != expected {
+                return Err(format!(
+                    "persisted vm config balloon does not match the VM definition: persisted={persisted} expected={expected}"
+                ));
+            }
+            Ok(())
+        }
+        (None, Some(expected)) => Err(format!(
+            "persisted vm config has no balloon device but the VM definition requires {expected:?}"
+        )),
+        (Some(persisted), None) => Err(format!(
+            "persisted vm config has a balloon device ({persisted}) but the VM definition has none"
+        )),
+    }
+}
+
 fn normalize_tpm(
     value: &serde_json::Value,
     source: ConfigSource,
@@ -4078,6 +4185,21 @@ fn validate_config_semantics(
     // Cloud Hypervisor v53 `VmConfig::backed_by_shared_memory`: zones are
     // unsupported on this restore path, so only shared/hugepages apply.
     let backed_by_shared_memory = memory_shared || memory_hugepages;
+    if let Some(balloon) = config.get("balloon").and_then(serde_json::Value::as_object) {
+        let memory_size = memory
+            .get("size")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let balloon_size = balloon
+            .get("size")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(u64::MAX);
+        if memory_size == 0 || balloon_size >= memory_size {
+            return Err(format!(
+                "{label}.balloon.size ({balloon_size}) must be strictly less than {label}.memory.size ({memory_size})"
+            ));
+        }
+    }
 
     // Cloud Hypervisor v53 `PayloadConfig::validate`: exactly one of firmware
     // or kernel is required. Firmware boots mutate/clear cmdline and initramfs
@@ -4395,6 +4517,11 @@ fn normalize_config(
             }
             "vsock" => {
                 if let Some(normalized) = normalize_vsock(value, label)? {
+                    out.insert(key.clone(), normalized);
+                }
+            }
+            "balloon" => {
+                if let Some(normalized) = normalize_balloon(value, label)? {
                     out.insert(key.clone(), normalized);
                 }
             }
@@ -6227,7 +6354,6 @@ mod tests {
         let mut snapshot = full_ch_default_config(&vm_dir);
         snapshot["fs"] = json!([]);
         snapshot["pmem"] = serde_json::Value::Null;
-        snapshot["balloon"] = json!({});
         persisted["nvme_absent?"] = json!(null);
         persisted.as_object_mut().unwrap().remove("nvme_absent?");
         assert_eq!(
@@ -6237,7 +6363,6 @@ mod tests {
 
         for section in [
             "rate_limit_groups",
-            "balloon",
             "generic_vhost_user",
             "fs",
             "pmem",
@@ -8632,5 +8757,126 @@ mod tests {
                 "boundary MTU {mtu} must round-trip"
             );
         }
+    }
+
+    #[test]
+    fn balloon_restore_marker_normalizes_and_validates_balloon_strictly() {
+        let dir = real_temp_dir();
+        let vm_dir = dir.path().join("vm");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+
+        // Absent balloon on both sides preserves pre-#1254 configs.
+        let plain = base_persisted(&vm_dir);
+        assert_eq!(
+            normalize_config(&plain, ConfigSource::Persisted, "config").unwrap(),
+            normalize_config(&plain, ConfigSource::Snapshot, "snapshot").unwrap()
+        );
+
+        let mut with_balloon = plain.clone();
+        with_balloon["balloon"] = json!({
+            "size": 256,
+            "deflate_on_oom": true,
+            "free_page_reporting": false
+        });
+        assert_eq!(
+            normalize_config(&with_balloon, ConfigSource::Persisted, "config").unwrap()["balloon"],
+            json!({
+                "size": 256,
+                "deflate_on_oom": true,
+                "free_page_reporting": false
+            })
+        );
+        // Matching snapshot/persisted configs carrying balloon round-trip.
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&with_balloon, &with_balloon, &vm_dir),
+            Ok(())
+        );
+
+        // A snapshot/persisted balloon mismatch (size or feature flag) is refused.
+        for mutate in [
+            |v: &mut serde_json::Value| v["balloon"]["size"] = json!(512),
+            |v: &mut serde_json::Value| v["balloon"]["deflate_on_oom"] = json!(false),
+            |v: &mut serde_json::Value| v["balloon"]["free_page_reporting"] = json!(true),
+        ] {
+            let mut other = with_balloon.clone();
+            mutate(&mut other);
+            let error = validate_snapshot_config_against_persisted(&other, &with_balloon, &vm_dir)
+                .expect_err("balloon mismatch must fail closed");
+            assert!(error.contains("snapshot config does not match"), "{error}");
+            let error = validate_snapshot_config_against_persisted(&with_balloon, &other, &vm_dir)
+                .expect_err("persisted balloon mismatch must fail closed");
+            assert!(error.contains("snapshot config does not match"), "{error}");
+        }
+        // Present vs absent is also a mismatch.
+        assert!(
+            validate_snapshot_config_against_persisted(&with_balloon, &plain, &vm_dir).is_err()
+        );
+        assert!(
+            validate_snapshot_config_against_persisted(&plain, &with_balloon, &vm_dir).is_err()
+        );
+
+        // Malformed shapes: missing keys, unknown keys, wrong types, bound > i64.
+        for bad in [
+            json!({}),
+            json!({"size": 0, "deflate_on_oom": true}),
+            json!({"size": 0, "deflate_on_oom": true, "free_page_reporting": true, "extra": 1}),
+            json!({"size": "0", "deflate_on_oom": true, "free_page_reporting": true}),
+            json!({"size": -1, "deflate_on_oom": true, "free_page_reporting": true}),
+            json!({"size": u64::MAX, "deflate_on_oom": true, "free_page_reporting": true}),
+            json!({"size": 0, "deflate_on_oom": "true", "free_page_reporting": true}),
+        ] {
+            let mut config = plain.clone();
+            config["balloon"] = bad;
+            assert!(
+                normalize_config(&config, ConfigSource::Persisted, "config").is_err(),
+                "malformed balloon must fail closed: {config}"
+            );
+        }
+
+        // Semantic bound: size must be strictly below memory.size and memory > 0.
+        for (size, memory) in [(1024u64, 1024u64), (2048, 1024), (0, 0)] {
+            let mut bad = plain.clone();
+            bad["memory"]["size"] = json!(memory);
+            bad["balloon"] = json!({
+                "size": size,
+                "deflate_on_oom": true,
+                "free_page_reporting": true
+            });
+            assert!(
+                normalize_config(&bad, ConfigSource::Persisted, "config").is_err(),
+                "size {size} with memory {memory} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn persisted_balloon_matches_definition_helper_refuses_drift_and_bounds() {
+        use chv_common::balloon::BalloonConfig;
+        let dir = real_temp_dir();
+        let vm_dir = dir.path().join("vm");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let plain = base_persisted(&vm_dir);
+        let expected = BalloonConfig {
+            enabled: true,
+            size_bytes: 256,
+            deflate_on_oom: false,
+            free_page_reporting: true,
+        };
+        let expected_json = expected.to_ch_json().unwrap();
+        let mut persisted = plain.clone();
+        persisted["balloon"] = expected_json.clone();
+
+        assert!(validate_persisted_balloon_matches_config(&plain, None).is_ok());
+        assert!(validate_persisted_balloon_matches_config(&persisted, Some(&expected)).is_ok());
+        // Drift on either side is refused.
+        assert!(validate_persisted_balloon_matches_config(&plain, Some(&expected)).is_err());
+        assert!(validate_persisted_balloon_matches_config(&persisted, None).is_err());
+        let mut different = expected;
+        different.size_bytes = 512;
+        assert!(validate_persisted_balloon_matches_config(&persisted, Some(&different)).is_err());
+        // Persisted out-of-bounds is refused even when it matches the expected shape.
+        let mut at_ram = persisted.clone();
+        at_ram["balloon"]["size"] = json!(1024);
+        assert!(validate_persisted_balloon_matches_config(&at_ram, Some(&expected)).is_err());
     }
 }

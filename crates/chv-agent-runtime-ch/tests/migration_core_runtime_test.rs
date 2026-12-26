@@ -44,6 +44,7 @@ fn version(value: u64) -> ResourceVersion {
 
 fn migration_definition(vm_id: &str) -> VmDefinition {
     VmDefinition {
+        balloon: None,
         id: VmId::new(vm_id).unwrap(),
 
         display_name: None,
@@ -374,6 +375,10 @@ impl MigrationHarness {
             }));
         }
         let mut payload = serde_json::json!({ "disks": disks });
+        if let Some(balloon) = &definition.balloon {
+            payload["memory"] = serde_json::json!({ "size": definition.compute.memory_bytes });
+            payload["balloon"] = balloon.to_ch_json().expect("valid test balloon");
+        }
         if let Some(identity) = &definition.platform {
             let mut platform = serde_json::Map::new();
             platform.insert(
@@ -7833,5 +7838,99 @@ async fn staged_destination_forward_completion_verifies_and_promotes_exact_stagi
     let observed = h.authority.observe_vm_core_state(vm_id).await.unwrap();
     assert_eq!(observed.status, cellhv_core_store::VmCoreStateStatus::Found);
     assert_eq!(observed.resource_version, Some(version(1)));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn migration_source_preserves_balloon_and_refuses_persisted_mismatch() {
+    let h = MigrationHarness::new().await;
+    let mut definition = migration_definition("vm-src-balloon");
+    definition.balloon = Some(chv_common::balloon::BalloonConfig {
+        enabled: true,
+        size_bytes: 256,
+        deflate_on_oom: false,
+        free_page_reporting: true,
+    });
+    let vm = h.create_running_source_with(definition.clone()).await;
+    *h.adapter.migration_outcome_unknown.lock().unwrap() = true;
+    let entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-balloon",
+            &vm,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(entry).await.unwrap_err(),
+        RuntimeFailure::MigrationCutoverUnknown
+    );
+    let live = h.authority.vm(vm.clone()).await.unwrap();
+    assert_eq!(
+        live.balloon, definition.balloon,
+        "balloon must survive source send"
+    );
+    assert_eq!(h.migration_calls().len(), 1);
+    h.finish().await;
+
+    // A persisted vm-config balloon that disagrees with the definition must
+    // refuse migration before any intent or send.
+    let h = MigrationHarness::new().await;
+    let mut mismatched = migration_definition("vm-src-balloon-mismatch");
+    mismatched.balloon = Some(chv_common::balloon::BalloonConfig::default());
+    let vm_mismatch = h.create_running_source_with(mismatched).await;
+    let vm_dir = h.vm_dir(vm_mismatch.as_str());
+    let path = vm_dir.join("vm-config.json");
+    let mut payload: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    payload["balloon"]["size"] = serde_json::json!(512);
+    std::fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
+    let record = assert_source_refused(
+        &h,
+        "m-src-balloon-mismatch",
+        &vm_mismatch,
+        RuntimeFailure::MigrationPreconditionFailed,
+        "MIGRATION_PRECONDITION_FAILED",
+    )
+    .await;
+    assert!(record.intent_recorded_at.is_none());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn staged_destination_carries_balloon_into_standby_config() {
+    let h = MigrationHarness::new().await;
+    let vm_id = VmId::new("vm-staged-balloon").unwrap();
+    let mut definition = migration_definition("vm-staged-balloon");
+    definition.balloon = Some(chv_common::balloon::BalloonConfig {
+        enabled: true,
+        size_bytes: 128,
+        deflate_on_oom: true,
+        free_page_reporting: false,
+    });
+    let destination_entry = h
+        .submit_and_claim(migrate_submission_with_definition(
+            "m-staged-balloon",
+            &vm_id,
+            definition.clone(),
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    h.controller.activate_migration();
+    assert_eq!(h.runtime.execute(destination_entry).await.unwrap(), None);
+    {
+        let vms = h.adapter.vms.lock().unwrap();
+        let config = vms
+            .get(vm_id.as_str())
+            .expect("staged destination VmConfig");
+        assert_eq!(config.balloon, definition.balloon);
+    }
+    let record = h
+        .record("m-staged-balloon", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Completed);
     h.finish().await;
 }

@@ -413,6 +413,7 @@ impl Reconciler {
                     consecutive_failures: 0,
                     cpus: spec.cpus,
                     memory_bytes: spec.memory_bytes,
+                    balloon: spec.balloon,
                 })
             })
             .collect()
@@ -1716,6 +1717,16 @@ async fn prepare_vm_resources(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // #1254: validate an optional virtio-balloon configuration against this
+    // VM's configured memory before any stord/nwd/filesystem side effect.
+    let balloon = chv_common::balloon::BalloonConfig::validated_option(
+        vm_spec.balloon,
+        Some(vm_spec.memory_bytes),
+    )
+    .map_err(|reason| ChvError::InvalidArgument {
+        field: "balloon".to_string(),
+        reason,
+    })?;
     // #1253: resolve/verify v1 boot identity from the node-local managed
     // artifact store before any stord/nwd/filesystem side effect. Failures
     // are typed and never fall back to the other boot mode.
@@ -2189,6 +2200,7 @@ async fn prepare_vm_resources(
 
     Ok((
         VmConfig {
+            balloon,
             vm_id: vm_id.to_string(),
             cpus: vm_spec.cpus,
             memory_bytes: vm_spec.memory_bytes,
@@ -2810,11 +2822,49 @@ async fn reconcile_one_vm(
             return result;
         }
     };
+    if let Some(balloon) = spec.balloon {
+        if let Err(reason) = balloon.validate_for_memory(spec.memory_bytes) {
+            warn!(vm_id = %vm_id, error = %reason, "invalid balloon configuration in desired spec");
+            record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed").await;
+            vm_runtime
+                .record_failure(
+                    vm_id.clone(),
+                    generation.clone(),
+                    format!("INVALID_ARGUMENT: {reason}"),
+                )
+                .await;
+            return result;
+        }
+    }
     let Some(record) = vm_runtime.get(&vm_id).await else {
         warn!(vm_id = %vm_id, "vm runtime record missing during reconcile");
         record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed").await;
         return result;
     };
+    let balloon_identity_matches = match (record.balloon, spec.balloon) {
+        (None, None) => true,
+        (Some(current), Some(next)) => {
+            current.enabled == next.enabled
+                && current.deflate_on_oom == next.deflate_on_oom
+                && current.free_page_reporting == next.free_page_reporting
+        }
+        _ => false,
+    };
+    if !balloon_identity_matches {
+        warn!(
+            vm_id = %vm_id,
+            "virtio-balloon presence/features are create-time immutable; refusing reconcile"
+        );
+        record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed").await;
+        vm_runtime
+            .record_failure(
+                vm_id.clone(),
+                generation.clone(),
+                "BALLOON_CONFIG_IMMUTABLE: balloon device presence/features cannot change after create".to_string(),
+            )
+            .await;
+        return result;
+    }
 
     // #1249: keep the cache's legacy power evidence in sync with the runtime
     // record before evaluating transitions. This also backfills pre-#1249
@@ -3259,6 +3309,30 @@ async fn reconcile_one_vm(
             .await;
     }
 
+    // #1254: converge a live balloon target change when the configured
+    // device identity already matches. The adapter holds the lifecycle lock,
+    // validates bounds/state, and never restarts the VM.
+    if let (Some(desired), Some(current)) = (spec.balloon, record.balloon) {
+        if current.size_bytes != desired.size_bytes {
+            let op_id = format!("reconcile-vm-balloon-{}", vm_id);
+            if let Err(e) = vm_runtime
+                .update_vm_balloon_target(&vm_id, desired.size_bytes, Some(&op_id))
+                .await
+            {
+                warn!(vm_id = %vm_id, error = %e, "failed to update balloon target");
+                record_power_evidence(&cache, &vm_id, Some(&spec.desired_state), "failed").await;
+                vm_runtime
+                    .record_failure(
+                        vm_id.clone(),
+                        generation.clone(),
+                        e.error_code().to_string(),
+                    )
+                    .await;
+                return result;
+            }
+        }
+    }
+
     result
 }
 
@@ -3541,6 +3615,7 @@ pub fn apply_core_create_states(
             consecutive_failures: 0,
             cpus: 0,
             memory_bytes: 0,
+            balloon: None,
         });
     }
     merged
@@ -7842,6 +7917,7 @@ mod tests {
             std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
         let runtime = VmRuntime::new(mock.clone());
         let config = VmConfig {
+            balloon: None,
             vm_id: "vm-orphan".to_string(),
             cpus: 1,
             memory_bytes: 512,
@@ -7888,6 +7964,7 @@ mod tests {
 
         // Create two VMs in "Running" and "Created" states
         let config1 = VmConfig {
+            balloon: None,
             vm_id: "vm-drain-1".to_string(),
             cpus: 1,
             memory_bytes: 512,
@@ -7913,6 +7990,7 @@ mod tests {
         runtime.start_vm("vm-drain-1", None).await.unwrap();
 
         let config2 = VmConfig {
+            balloon: None,
             vm_id: "vm-drain-2".to_string(),
             cpus: 1,
             memory_bytes: 512,
@@ -8015,6 +8093,7 @@ mod tests {
 
         // Create a running VM
         let config = VmConfig {
+            balloon: None,
             vm_id: "vm-already".to_string(),
             cpus: 1,
             memory_bytes: 512,
@@ -8087,6 +8166,7 @@ mod tests {
             std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
         let runtime = VmRuntime::new(mock.clone());
         let config = VmConfig {
+            balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 1,
             memory_bytes: 1024,
@@ -8142,6 +8222,7 @@ mod tests {
             std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
         let runtime = VmRuntime::new(mock.clone());
         let config = VmConfig {
+            balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 1,
             memory_bytes: 1024,
@@ -8211,6 +8292,7 @@ mod tests {
             );
             let runtime = VmRuntime::new(mock);
             let config = VmConfig {
+                balloon: None,
                 vm_id: "vm-1".to_string(),
                 cpus: 1,
                 memory_bytes: 1024,
@@ -8428,6 +8510,7 @@ mod tests {
             std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
         let runtime = VmRuntime::new(mock);
         let config = VmConfig {
+            balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 1,
             memory_bytes: 1024,
@@ -8950,6 +9033,7 @@ mod tests {
             std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
         let runtime = VmRuntime::new(mock);
         let config = VmConfig {
+            balloon: None,
             vm_id: "vm-flip".to_string(),
             cpus: 1,
             memory_bytes: 512,
@@ -9006,6 +9090,7 @@ mod tests {
         let runtime = VmRuntime::new(mock.clone());
         // Pre-create and start a VM whose cpus/memory match the test_cache spec.
         let config = VmConfig {
+            balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 1,
             memory_bytes: 1024,
@@ -9114,6 +9199,7 @@ mod tests {
         // Pre-create a VM in the runtime so the existing-VM reconcile path is
         // hit (rather than the create path, which uses a different decoder).
         let config = VmConfig {
+            balloon: None,
             vm_id: "vm-bad".to_string(),
             cpus: 1,
             memory_bytes: 512,
@@ -9311,6 +9397,7 @@ mod tests {
             consecutive_failures: 0,
             cpus: 1,
             memory_bytes: 1024,
+            balloon: None,
         }
     }
 

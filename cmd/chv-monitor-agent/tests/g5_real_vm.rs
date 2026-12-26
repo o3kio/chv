@@ -832,6 +832,7 @@ async fn g5_real_vm_vsock_transport_and_lifecycle_matrix() {
     checkpoint(format!("vsock device allocated (cid {cid_1})").as_str());
 
     let config = chv_hypervisor_api::VmConfig {
+        balloon: None,
         vm_id: VM_ID.to_string(),
         cpus: 2,
         memory_bytes: 512 * 1024 * 1024,
@@ -1311,6 +1312,7 @@ async fn g5_real_vm_vsock_transport_and_lifecycle_matrix() {
     assert_ne!(cid_2, cid_1, "the node cursor hands out distinct CIDs");
     assert!(cid_2 > cid_1, "the cursor is monotonic");
     let config_2 = chv_hypervisor_api::VmConfig {
+        balloon: None,
         vm_id: VM_ID_2.to_string(),
         cpus: 1,
         memory_bytes: 256 * 1024 * 1024,

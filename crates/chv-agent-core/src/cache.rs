@@ -2789,6 +2789,7 @@ mod tests {
             ResourceVersion, StorageAttachmentRef, VmDefinition, VmId,
         };
         VmDefinition {
+            balloon: None,
             id: VmId::new(vm_id).unwrap(),
 
             display_name: None,

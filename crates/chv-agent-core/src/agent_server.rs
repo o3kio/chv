@@ -5274,6 +5274,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             None => None,
         };
         let config = VmConfig {
+            balloon: vm_spec.balloon,
             vm_id: vm.vm_id.clone(),
             cpus: vm_spec.cpus,
             memory_bytes: vm_spec.memory_bytes,
@@ -6901,6 +6902,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             let observed_generation = self.cache.lock().await.observed_generation.clone();
             let desired_vcpus = inner.desired_vcpus;
             let desired_memory_bytes = inner.desired_memory_bytes;
+            let desired_balloon_bytes = inner.desired_balloon_bytes;
             let replay_meta = legacy_meta.clone();
             let replay_vm_id = vm_id.clone();
             if let Some(response) = try_replay_core_update_ack(
@@ -6928,6 +6930,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                         replay_vm_id.as_str(),
                         desired_vcpus,
                         desired_memory_bytes,
+                        desired_balloon_bytes,
                         journaled,
                         previous,
                     )?;
@@ -6958,6 +6961,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 vm_id.as_str(),
                 inner.desired_vcpus,
                 inner.desired_memory_bytes,
+                inner.desired_balloon_bytes,
                 &current,
                 current.resource_version,
             )
@@ -6983,16 +6987,29 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         // other per-VM lifecycle transitions; resize does not change power
         // state, so the existing desired/observed evidence is preserved.
         let _lifecycle_guard = self.lock_vm_lifecycle(&inner.vm_id).await;
-        if let Err(error) = self
-            .vm_runtime
-            .resize_vm(
-                &inner.vm_id,
-                inner.desired_vcpus,
-                inner.desired_memory_bytes,
-                Some(&meta.operation_id),
-            )
-            .await
-        {
+        let legacy_resize = if let Some(target) = inner.desired_balloon_bytes {
+            if inner.desired_vcpus.is_some() || inner.desired_memory_bytes.is_some() {
+                Err(ChvError::InvalidArgument {
+                    field: "balloon".to_string(),
+                    reason: "balloon target resize cannot be combined with vCPU/memory resize"
+                        .to_string(),
+                })
+            } else {
+                self.vm_runtime
+                    .update_vm_balloon_target(&inner.vm_id, target, Some(&meta.operation_id))
+                    .await
+            }
+        } else {
+            self.vm_runtime
+                .resize_vm(
+                    &inner.vm_id,
+                    inner.desired_vcpus,
+                    inner.desired_memory_bytes,
+                    Some(&meta.operation_id),
+                )
+                .await
+        };
+        if let Err(error) = legacy_resize {
             // Never flatten a typed failure into an opaque internal status:
             // `OutcomeUnknown` in particular must keep its error code and
             // remain a non-terminal dispatch failure so the control plane can
@@ -15877,6 +15894,7 @@ mod tests {
 
         let runtime = VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default()));
         let config = VmConfig {
+            balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 1,
             memory_bytes: 1024,
@@ -15962,6 +15980,7 @@ mod tests {
         }
 
         let config = VmConfig {
+            balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 1,
             memory_bytes: 1024,
@@ -18413,6 +18432,7 @@ mod tests {
             },
             command: cellhv_core_operations::MutationCommand::CreateVm {
                 definition: cellhv_core_types::VmDefinition {
+                    balloon: None,
                     id: vm_id.clone(),
                     display_name: None,
                     description: None,
@@ -21656,6 +21676,7 @@ mod tests {
     ) -> VmRuntime {
         let runtime = VmRuntime::new(adapter);
         let config = VmConfig {
+            balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 1,
             memory_bytes: 1024,
@@ -25596,6 +25617,7 @@ mod tests {
                 },
                 command: cellhv_core_operations::MutationCommand::CreateVm {
                     definition: cellhv_core_types::VmDefinition {
+                        balloon: None,
                         id: vm_id.clone(),
 
                         display_name: None,
@@ -25789,6 +25811,7 @@ mod tests {
                 },
                 command: cellhv_core_operations::MutationCommand::CreateVm {
                     definition: cellhv_core_types::VmDefinition {
+                        balloon: None,
                         id: vm_id.clone(),
 
                         display_name: None,
@@ -26004,6 +26027,7 @@ mod tests {
                 },
                 command: cellhv_core_operations::MutationCommand::CreateVm {
                     definition: cellhv_core_types::VmDefinition {
+                        balloon: None,
                         id,
 
                         display_name: None,
@@ -27119,6 +27143,7 @@ mod tests {
                 },
                 command: cellhv_core_operations::MutationCommand::CreateVm {
                     definition: cellhv_core_types::VmDefinition {
+                        balloon: None,
                         id: vm_id.clone(),
 
                         display_name: None,
@@ -27532,6 +27557,7 @@ mod tests {
                     .unwrap(),
                     cellhv_core_operations::MutationCommand::UpdateVm {
                         definition: cellhv_core_types::VmDefinition {
+                            balloon: None,
                             id: vm_id,
 
                             display_name: None,
@@ -30820,6 +30846,7 @@ mod tests {
     async fn legacy_expected_core_version_rejects_forged_journal_identity() {
         let (_server, authority, _dir, _join) = shim_server().await;
         let definition = |vm_id: &str| cellhv_core_types::VmDefinition {
+            balloon: None,
             id: cellhv_core_types::VmId::new(vm_id).unwrap(),
 
             display_name: None,
@@ -31228,6 +31255,7 @@ mod tests {
                 consecutive_failures: 0,
                 cpus: 1,
                 memory_bytes: 1024,
+                balloon: None,
             }],
             authority.latest_create_states().await.unwrap(),
         );
@@ -31797,6 +31825,7 @@ mod tests {
             vm_id: vm_id.to_string(),
             desired_vcpus: Some(4),
             desired_memory_bytes: None,
+            desired_balloon_bytes: None,
         };
         let resp = proto::lifecycle_service_server::LifecycleService::resize_vm(
             &server,
@@ -31889,6 +31918,7 @@ mod tests {
                 vm_id: "vm-legacy-resize".to_string(),
                 desired_vcpus: Some(4),
                 desired_memory_bytes: None,
+                desired_balloon_bytes: None,
             }),
         )
         .await
@@ -34897,6 +34927,7 @@ mod tests {
 
     fn staged_destination_definition(vm_id: &str) -> cellhv_core_types::VmDefinition {
         cellhv_core_types::VmDefinition {
+            balloon: None,
             id: cellhv_core_types::VmId::new(vm_id).unwrap(),
             display_name: None,
             description: None,

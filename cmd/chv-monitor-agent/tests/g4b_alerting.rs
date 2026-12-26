@@ -823,6 +823,7 @@ async fn g4b_real_vm_alerting_and_signed_notifications() {
     cleanup.keep_dir(dir);
 
     let config = chv_hypervisor_api::VmConfig {
+        balloon: None,
         vm_id: VM_ID.to_string(),
         cpus: 2,
         memory_bytes: 512 * 1024 * 1024,

@@ -1051,6 +1051,7 @@ mod tests {
 
     fn vm(id: &str) -> VmDefinition {
         VmDefinition {
+            balloon: None,
             id: VmId::new(id).unwrap(),
 
             display_name: None,

@@ -4580,6 +4580,7 @@ async fn call_adopted_lifecycle_rpc(
                         vm_id: "vm-a".into(),
                         desired_vcpus: Some(4),
                         desired_memory_bytes: Some(8 * 1024 * 1024 * 1024),
+                        desired_balloon_bytes: None,
                     },
                     "node-a",
                     operation_id,
@@ -4813,6 +4814,7 @@ async fn call_adopted_lifecycle_rpc_service(
                         vm_id: "vm-a".into(),
                         desired_vcpus: Some(4),
                         desired_memory_bytes: Some(8 * 1024 * 1024 * 1024),
+                        desired_balloon_bytes: None,
                     },
                     audit,
                 )
@@ -5111,6 +5113,7 @@ async fn adopted_resize_vm_refuses_non_stopped_or_unknown_power_state_before_jou
         vm_id: "vm-a".into(),
         desired_vcpus: Some(4),
         desired_memory_bytes: Some(8 * 1024 * 1024 * 1024),
+        desired_balloon_bytes: None,
     };
     let assert_refused = || async {
         let before: (i64, Option<String>, Option<i64>, Option<i64>) = sqlx::query_as(
@@ -6526,4 +6529,140 @@ async fn lifecycle_wire_rejects_reserved_auto_generation_but_in_process_reserves
         generation.unwrap_or(0) > 0,
         "the in-process auto path must reserve a real generation"
     );
+}
+
+#[tokio::test]
+async fn balloon_resize_persists_target_is_live_and_replay_is_fenced() {
+    let db = TestDb::new().await;
+    seed_node(&db, "node-a", None).await;
+    seed_vm(&db.pool, "vm-a", "node-a").await;
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+         (vm_id, desired_generation, desired_power_state, target_node_id, cpu_count, \
+          memory_bytes, balloon_enabled, balloon_size_bytes, balloon_deflate_on_oom, \
+          balloon_free_page_reporting) \
+         VALUES ('vm-a', 1, 'Running', 'node-a', 2, 4096, 1, 0, 0, 1)",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("seed balloon desired state");
+    // No stopped gate for balloon-only resize: observed Running must succeed.
+    sqlx::query(
+        "INSERT INTO vm_observed_state (vm_id, observed_generation, runtime_status) \
+         VALUES ('vm-a', 1, 'Running')",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("seed observed running");
+    let service = lifecycle_impl(&db);
+    let request = |op_id: &str, target: u64| {
+        let mut meta = node_transition_meta("node-a", op_id);
+        meta.desired_state_version = "auto".into();
+        proto::ResizeVmRequest {
+            meta: Some(meta),
+            node_id: "node-a".into(),
+            vm_id: "vm-a".into(),
+            desired_vcpus: None,
+            desired_memory_bytes: None,
+            desired_balloon_bytes: Some(target),
+        }
+    };
+
+    service
+        .resize_vm(request("op-balloon-target-1", 1024), None)
+        .await
+        .expect("balloon-only resize accepted while running");
+    let row: (i64, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT desired_generation, balloon_size_bytes, balloon_deflate_on_oom, \
+                balloon_free_page_reporting FROM vm_desired_state WHERE vm_id = 'vm-a'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("read balloon desired state");
+    assert!(row.0 > 1, "balloon target must advance desired generation");
+    assert_eq!((row.1, row.2, row.3), (Some(1024), Some(0), Some(1)));
+    let (operation_type, correlation): (String, Option<String>) = sqlx::query_as(
+        "SELECT operation_type, correlation_id FROM operations WHERE resource_id = 'vm-a' \
+         AND operation_type = 'ResizeVm' LIMIT 1",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("read resize operation");
+    assert_eq!(operation_type, "ResizeVm");
+    assert_eq!(correlation.as_deref(), Some("balloon_bytes=1024"));
+
+    // Exact replay with the same operation id is idempotent (no second row).
+    service
+        .resize_vm(request("op-balloon-target-1", 1024), None)
+        .await
+        .expect("exact replay accepted");
+    let op_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE resource_id = 'vm-a' AND operation_type = 'ResizeVm'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("count resize operations");
+    assert_eq!(op_count, 1, "replay must not journal a second operation");
+
+    // Same id with a different target is a conflict and leaves state intact.
+    let err = service
+        .resize_vm(request("op-balloon-target-1", 2048), None)
+        .await
+        .expect_err("mismatched replay must conflict");
+    assert!(
+        matches!(err, ControlPlaneServiceError::Conflict(_)),
+        "unexpected replay error: {err:?}"
+    );
+
+    // Combined compute+balloon is refused before journaling.
+    let err = service
+        .resize_vm(
+            {
+                let mut meta = node_transition_meta("node-a", "op-combined");
+                meta.desired_state_version = "auto".into();
+                proto::ResizeVmRequest {
+                    meta: Some(meta),
+                    node_id: "node-a".into(),
+                    vm_id: "vm-a".into(),
+                    desired_vcpus: Some(4),
+                    desired_memory_bytes: None,
+                    desired_balloon_bytes: Some(512),
+                }
+            },
+            None,
+        )
+        .await
+        .expect_err("combined resize must be refused");
+    assert!(matches!(err, ControlPlaneServiceError::InvalidArgument(_)));
+
+    // Out-of-bounds target (>= configured memory) is refused before journaling.
+    let err = service
+        .resize_vm(request("op-balloon-oob", 4096), None)
+        .await
+        .expect_err("target at RAM must be refused");
+    assert!(matches!(err, ControlPlaneServiceError::InvalidArgument(_)));
+    let op_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE resource_id = 'vm-a' AND operation_type = 'ResizeVm'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("count resize operations");
+    assert_eq!(op_count, 1);
+
+    // VM without a balloon device refuses with FailedPrecondition.
+    sqlx::query(
+        "UPDATE vm_desired_state SET balloon_enabled = NULL, balloon_size_bytes = NULL, \
+         balloon_deflate_on_oom = NULL, balloon_free_page_reporting = NULL WHERE vm_id = 'vm-a'",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("clear balloon state");
+    let err = service
+        .resize_vm(request("op-balloon-absent", 512), None)
+        .await
+        .expect_err("lacks-balloon VM must refuse");
+    assert!(matches!(
+        err,
+        ControlPlaneServiceError::FailedPrecondition(_)
+    ));
 }

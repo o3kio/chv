@@ -115,6 +115,7 @@ mod tests {
 
     fn definition(vm_id: &str, networks: &[&str]) -> cellhv_core_types::VmDefinition {
         cellhv_core_types::VmDefinition {
+            balloon: None,
             id: cellhv_core_types::VmId::new(vm_id.to_owned()).unwrap(),
 
             display_name: None,

@@ -1281,6 +1281,10 @@ async fn wait_for_abort(receiver: &mut tokio::sync::watch::Receiver<u64>, mut se
     }
 }
 
+/// #1254: recorded live balloon target resize call tuple
+/// `(vm_id, desired_balloon_bytes, operation_id)`.
+pub type BalloonTargetUpdate = (String, u64, Option<String>);
+
 #[derive(Debug, Clone, Default)]
 pub struct MockCloudHypervisorAdapter {
     pub vms: Arc<Mutex<HashMap<String, VmConfig>>>,
@@ -1551,6 +1555,11 @@ pub struct MockCloudHypervisorAdapter {
     /// test pin that a post-send ambiguous resize keeps its typed outcome
     /// through the legacy RPC surface.
     pub next_resize_error: Arc<Mutex<Option<ChvError>>>,
+    /// #1254: recorded live `update_vm_balloon_target` calls
+    /// `(vm_id, desired_balloon_bytes, operation_id)` in call order.
+    pub balloon_target_updates: Arc<Mutex<Vec<BalloonTargetUpdate>>>,
+    /// A typed one-shot `update_vm_balloon_target` failure.
+    pub next_balloon_target_error: Arc<Mutex<Option<ChvError>>>,
     /// ADR-053 O2a: recorded live device resize calls
     /// `(vm_id, disk_id, desired_size_bytes, operation_id)` in call order.
     pub resize_disk_calls: Arc<Mutex<Vec<ResizeDiskCall>>>,
@@ -1738,6 +1747,11 @@ impl MockCloudHypervisorAdapter {
         *self.next_resize_error.lock().unwrap() = Some(error);
     }
 
+    /// #1254: arm a one-shot typed balloon-target update failure.
+    pub fn fail_next_balloon_target_with(&self, error: ChvError) {
+        *self.next_balloon_target_error.lock().unwrap() = Some(error);
+    }
+
     /// ADR-053 O2a: arm a one-shot typed live `resize_disk` failure. The call
     /// is still recorded in `resize_disk_calls` so tests can prove ordering
     /// and exact disk id/size even when the device outcome is partial or
@@ -1800,6 +1814,7 @@ impl MockCloudHypervisorAdapter {
             .unwrap()
             .entry(vm_id.to_string())
             .or_insert_with(|| VmConfig {
+                balloon: None,
                 vm_id: vm_id.to_string(),
                 cpus: 1,
                 memory_bytes: 1024,
@@ -2120,6 +2135,55 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         if let Some(m) = memory_bytes {
             config.memory_bytes = m;
         }
+        Ok(())
+    }
+
+    async fn update_vm_balloon_target(
+        &self,
+        vm_id: &str,
+        desired_balloon_bytes: u64,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        self.balloon_target_updates.lock().unwrap().push((
+            vm_id.to_string(),
+            desired_balloon_bytes,
+            operation_id.map(str::to_string),
+        ));
+        if let Some(error) = self.next_balloon_target_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        let state = self
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(vm_id)
+            .cloned()
+            .unwrap_or_else(|| "Running".to_string());
+        if !state.eq_ignore_ascii_case("running") {
+            return Err(ChvError::Precondition {
+                code: "BALLOON_UPDATE_NOT_RUNNING".to_string(),
+                reason: format!("vm {vm_id} is in state {state:?}, not Running"),
+            });
+        }
+        let mut map = self.vms.lock().unwrap();
+        let config = map.get_mut(vm_id).ok_or_else(|| ChvError::NotFound {
+            resource: "vm".to_string(),
+            id: vm_id.to_string(),
+        })?;
+        let Some(balloon) = config.balloon.as_mut() else {
+            return Err(ChvError::Precondition {
+                code: "BALLOON_NOT_CONFIGURED".to_string(),
+                reason: format!("vm {vm_id} has no virtio-balloon device configured"),
+            });
+        };
+        balloon.size_bytes = desired_balloon_bytes;
+        balloon
+            .validate_for_memory(config.memory_bytes)
+            .map_err(|reason| ChvError::InvalidArgument {
+                field: "balloon.size_bytes".to_string(),
+                reason,
+            })?;
         Ok(())
     }
 
@@ -2624,6 +2688,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             .unwrap()
             .entry(vm_id.to_string())
             .or_insert_with(|| VmConfig {
+                balloon: None,
                 vm_id: vm_id.to_string(),
                 cpus: 1,
                 memory_bytes: 1024,
@@ -2693,6 +2758,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             })
             .filter(|platform| !platform.is_null());
         Ok(VmInfo {
+            memory_actual_size: 0,
             state,
             cpus: config.cpus,
             memory_bytes: config.memory_bytes,

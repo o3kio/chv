@@ -5182,6 +5182,14 @@ impl ProcessCloudHypervisorAdapter {
                 Some(_) => {}
             }
         }
+        if let Some(ref balloon) = config.balloon {
+            balloon
+                .validate_for_memory(config.memory_bytes)
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "balloon".to_string(),
+                    reason,
+                })?;
+        }
         Ok(())
     }
 }
@@ -5910,6 +5918,25 @@ fn build_vm_create_payload(
             "cid": vsock.cid,
             "socket": vsock.socket_path.to_string_lossy(),
         });
+    }
+    // #1254: optional virtio-balloon. Strictly opt-in: absent when not
+    // configured so historical payloads stay byte-identical. When present,
+    // emit the exact Cloud Hypervisor create payload object. Validate before
+    // returning so a malformed config can never reach the VMM.
+    if let Some(ref balloon) = config.balloon {
+        balloon
+            .validate_for_memory(config.memory_bytes)
+            .map_err(|reason| ChvError::InvalidArgument {
+                field: "balloon".to_string(),
+                reason,
+            })?;
+        vm_config_json["balloon"] =
+            balloon
+                .to_ch_json()
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "balloon".to_string(),
+                    reason,
+                })?;
     }
     Ok(vm_config_json)
 }
@@ -7989,6 +8016,238 @@ where
             verify_readback: &mut verify_readback,
         },
     )
+}
+
+/// Read the persisted balloon configuration `(memory_bytes, BalloonConfig)`
+/// from a `vm.create` payload. `Ok(None)` means the payload has no `balloon`
+/// object (the VM was created without a balloon device); a malformed balloon
+/// object fails closed (exact canonical key set, types, bounds).
+fn persisted_balloon_config_from_payload(
+    payload: &serde_json::Value,
+    path: &Path,
+) -> Result<Option<(u64, chv_common::balloon::BalloonConfig)>, ChvError> {
+    let Some(balloon) = payload.get("balloon") else {
+        return Ok(None);
+    };
+    let object = balloon.as_object().ok_or_else(|| ChvError::Internal {
+        reason: format!(
+            "persisted vm-config {} balloon field is not a JSON object",
+            path.display()
+        ),
+    })?;
+    let canonical = ["size", "deflate_on_oom", "free_page_reporting"];
+    if object.len() != canonical.len() || canonical.iter().any(|key| !object.contains_key(*key)) {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "persisted vm-config {} balloon object must carry exactly {:?}",
+                path.display(),
+                canonical
+            ),
+        });
+    }
+    let size = object
+        .get("size")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| ChvError::Internal {
+            reason: format!(
+                "persisted vm-config {} balloon.size is missing or not an unsigned integer",
+                path.display()
+            ),
+        })?;
+    let deflate_on_oom = object
+        .get("deflate_on_oom")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| ChvError::Internal {
+            reason: format!(
+                "persisted vm-config {} balloon.deflate_on_oom is missing or not a boolean",
+                path.display()
+            ),
+        })?;
+    let free_page_reporting = object
+        .get("free_page_reporting")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| ChvError::Internal {
+            reason: format!(
+                "persisted vm-config {} balloon.free_page_reporting is missing or not a boolean",
+                path.display()
+            ),
+        })?;
+    let memory_bytes = payload
+        .get("memory")
+        .and_then(|memory| memory.get("size"))
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| ChvError::Internal {
+            reason: format!(
+                "persisted vm-config {} memory.size is missing or not an unsigned integer",
+                path.display()
+            ),
+        })?;
+    let config = chv_common::balloon::BalloonConfig {
+        enabled: true,
+        size_bytes: size,
+        deflate_on_oom,
+        free_page_reporting,
+    };
+    config
+        .validate_for_memory(memory_bytes)
+        .map_err(|reason| ChvError::Internal {
+            reason: format!(
+                "persisted vm-config {} balloon is invalid: {reason}",
+                path.display()
+            ),
+        })?;
+    Ok(Some((memory_bytes, config)))
+}
+
+/// Narrow helper used by tests and payload-change proofs: read
+/// `(memory_bytes, balloon.size)` while enforcing the canonical shape.
+fn persisted_balloon_settings_from_payload(
+    payload: &serde_json::Value,
+    path: &Path,
+) -> Result<Option<(u64, u64)>, ChvError> {
+    Ok(persisted_balloon_config_from_payload(payload, path)?
+        .map(|(memory_bytes, config)| (memory_bytes, config.size_bytes)))
+}
+
+/// Atomically converge the persisted `vm-config.json` balloon target for the
+/// next boot/respawn, preserving the device's `deflate_on_oom` and
+/// `free_page_reporting` settings and every unrelated field. Returns whether
+/// the persisted payload changed. Refuses with a typed precondition when the
+/// VM has no persisted balloon device and with `InvalidArgument` when the
+/// target is out of bounds.
+fn update_persisted_balloon_config(
+    vm_dir: &Path,
+    desired_balloon_bytes: u64,
+) -> Result<bool, ChvError> {
+    update_persisted_balloon_config_with_writer(
+        vm_dir,
+        desired_balloon_bytes,
+        write_vm_config_atomically,
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn update_persisted_balloon_config_with_writer<W>(
+    vm_dir: &Path,
+    desired_balloon_bytes: u64,
+    mut write_config: W,
+) -> Result<bool, ChvError>
+where
+    W: FnMut(&Path, &str) -> Result<(), AtomicWriteError>,
+{
+    let path = vm_config_file(vm_dir);
+    let body = std::fs::read_to_string(&path).map_err(|error| ChvError::Internal {
+        reason: format!(
+            "cannot update persisted balloon target: {} is unreadable: {error}",
+            path.display()
+        ),
+    })?;
+    let mut payload: serde_json::Value =
+        serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot update persisted balloon target: {} is unparseable: {error}",
+                path.display()
+            ),
+        })?;
+    let Some((memory_bytes, persisted_balloon)) =
+        persisted_balloon_config_from_payload(&payload, &path)?
+    else {
+        return Err(ChvError::Precondition {
+            code: "BALLOON_NOT_CONFIGURED".to_string(),
+            reason: format!(
+                "vm at {} was created without a virtio-balloon device; balloon target updates are refused",
+                path.display()
+            ),
+        });
+    };
+    let current_size = persisted_balloon.size_bytes;
+    let requested = chv_common::balloon::BalloonConfig {
+        enabled: true,
+        size_bytes: desired_balloon_bytes,
+        deflate_on_oom: true,
+        free_page_reporting: true,
+    };
+    requested
+        .validate_for_memory(memory_bytes)
+        .map_err(|reason| ChvError::InvalidArgument {
+            field: "balloon.size_bytes".to_string(),
+            reason,
+        })?;
+    if current_size == desired_balloon_bytes {
+        return Ok(false);
+    }
+    let balloon = payload
+        .get_mut("balloon")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| ChvError::Internal {
+            reason: format!(
+                "persisted vm-config {} balloon field is not a JSON object",
+                path.display()
+            ),
+        })?;
+    balloon.insert(
+        "size".to_string(),
+        serde_json::Value::from(desired_balloon_bytes),
+    );
+    let serialized = serde_json::to_string(&payload).map_err(|error| ChvError::Internal {
+        reason: format!("cannot serialize updated vm-config payload: {error}"),
+    })?;
+    let intended: serde_json::Value =
+        serde_json::from_str(&serialized).map_err(|error| ChvError::Internal {
+            reason: format!("updated vm-config payload does not reparse: {error}"),
+        })?;
+    if persisted_balloon_settings_from_payload(&intended, &path)?
+        != Some((memory_bytes, desired_balloon_bytes))
+    {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "updated vm-config payload for {} does not carry the target balloon target",
+                path.display()
+            ),
+        });
+    }
+    let mut write_sidecar = |_: &Path,
+                             _: &crate::vm_boot_identity::PersistedVmBootIdentity|
+     -> Result<(), ChvError> { Ok(()) };
+    let mut verify_readback = |readback_path: &Path| -> Result<(), String> {
+        let readback = std::fs::read_to_string(readback_path).map_err(|error| {
+            format!(
+                "updated vm-config {} could not be read back after rename: {error}",
+                readback_path.display()
+            )
+        })?;
+        let readback_payload: serde_json::Value =
+            serde_json::from_str(&readback).map_err(|error| {
+                format!(
+                    "updated vm-config {} could not be reparsed after rename: {error}",
+                    readback_path.display()
+                )
+            })?;
+        match persisted_balloon_settings_from_payload(&readback_payload, readback_path) {
+            Ok(Some((_, size))) if size == desired_balloon_bytes => Ok(()),
+            Ok(_) => Err(format!(
+                "updated vm-config {} readback did not converge to the target balloon size",
+                readback_path.display()
+            )),
+            Err(error) => Err(format!(
+                "updated vm-config {} readback could not verify the target balloon target: {error}",
+                readback_path.display()
+            )),
+        }
+    };
+    persist_config_and_sidecar(
+        vm_dir,
+        &body,
+        &serialized,
+        None,
+        "vm.update-balloon-target",
+        PersistedConfigWriters {
+            write_config: &mut write_config,
+            write_sidecar: &mut write_sidecar,
+            verify_readback: &mut verify_readback,
+        },
+    )?;
+    Ok(true)
 }
 
 /// Return whether the persisted payload already carries exactly the canonical
@@ -15871,6 +16130,185 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         .await
     }
 
+    async fn update_vm_balloon_target(
+        &self,
+        vm_id: &str,
+        desired_balloon_bytes: u64,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        let mut __guard = VmOpGuard::new("update_balloon");
+        if !is_safe_resource_id(vm_id) {
+            return Err(ChvError::NotFound {
+                resource: "vm".to_string(),
+                id: vm_id.to_string(),
+            });
+        }
+        // Hold the per-VM lifecycle lock across inspection, persisted-config
+        // convergence, and the live resize so start/stop/delete cannot
+        // interleave with the balloon target update.
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        let tracked_socket = {
+            let vms = self.vms.read().await;
+            vms.get(vm_id).map(|proc| proc.api_socket.clone())
+        };
+        let Some(api_socket) = tracked_socket else {
+            return Err(ChvError::Precondition {
+                code: "BALLOON_UPDATE_NOT_RUNNING".to_string(),
+                reason: format!(
+                    "vm {vm_id} is not a live tracked VMM; balloon target updates require a configured balloon and a Running VM"
+                ),
+            });
+        };
+        let vm_dir = api_socket
+            .parent()
+            .ok_or_else(|| ChvError::Internal {
+                reason: format!(
+                    "api socket path has no parent directory for vm {vm_id}: {}",
+                    api_socket.display()
+                ),
+            })?
+            .to_path_buf();
+        let config_path = vm_config_file(&vm_dir);
+        let persisted_body =
+            std::fs::read_to_string(&config_path).map_err(|error| ChvError::Internal {
+                reason: format!(
+                    "cannot update balloon target for vm {vm_id}: persisted config {} is unreadable: {error}",
+                    config_path.display()
+                ),
+            })?;
+        let persisted: serde_json::Value =
+            serde_json::from_str(&persisted_body).map_err(|error| ChvError::Internal {
+                reason: format!(
+                    "cannot update balloon target for vm {vm_id}: persisted config {} is unparseable: {error}",
+                    config_path.display()
+                ),
+            })?;
+        let persisted_balloon = persisted_balloon_config_from_payload(&persisted, &config_path)?;
+        let Some((persisted_memory_bytes, persisted_config)) = persisted_balloon else {
+            return Err(ChvError::Precondition {
+                code: "BALLOON_NOT_CONFIGURED".to_string(),
+                reason: format!(
+                    "vm {vm_id} was created without a virtio-balloon device; balloon target updates are refused"
+                ),
+            });
+        };
+
+        let (info_status, info_body) =
+            Self::ch_api_request_with_body(&api_socket, "GET", "/api/v1/vm.info", None).await?;
+        if info_status != 200 {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot update balloon target for vm {vm_id}: vm.info returned unexpected status {info_status}: {info_body}"
+                ),
+            });
+        }
+        let info: serde_json::Value =
+            serde_json::from_str(&info_body).map_err(|error| ChvError::Internal {
+                reason: format!(
+                    "cannot update balloon target for vm {vm_id}: vm.info is unparseable: {error}"
+                ),
+            })?;
+        let state = info
+            .get("state")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        if !state.eq_ignore_ascii_case("running") {
+            return Err(ChvError::Precondition {
+                code: "BALLOON_UPDATE_NOT_RUNNING".to_string(),
+                reason: format!(
+                    "cannot update balloon target for vm {vm_id}: state is {state:?}, expected Running"
+                ),
+            });
+        }
+        let Some(live_balloon) = info.pointer("/config/balloon") else {
+            return Err(ChvError::Precondition {
+                code: "BALLOON_NOT_CONFIGURED".to_string(),
+                reason: format!(
+                    "vm {vm_id} live VM config has no balloon device; balloon target updates are refused"
+                ),
+            });
+        };
+        let live_object = live_balloon.as_object().ok_or_else(|| ChvError::Internal {
+            reason: format!(
+                "cannot update balloon target for vm {vm_id}: live config.balloon is not an object"
+            ),
+        })?;
+        let live_deflate = live_object
+            .get("deflate_on_oom")
+            .and_then(serde_json::Value::as_bool);
+        let live_reporting = live_object
+            .get("free_page_reporting")
+            .and_then(serde_json::Value::as_bool);
+        if live_deflate != Some(persisted_config.deflate_on_oom)
+            || live_reporting != Some(persisted_config.free_page_reporting)
+        {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot update balloon target for vm {vm_id}: live balloon features do not match the persisted balloon configuration"
+                ),
+            });
+        }
+        let live_memory_bytes = info
+            .pointer("/config/memory/size")
+            .and_then(|value| value.as_u64())
+            .ok_or_else(|| ChvError::Internal {
+                reason: format!(
+                    "cannot update balloon target for vm {vm_id}: vm.info does not report config.memory.size"
+                ),
+            })?;
+        let requested = chv_common::balloon::BalloonConfig {
+            enabled: true,
+            size_bytes: desired_balloon_bytes,
+            deflate_on_oom: true,
+            free_page_reporting: true,
+        };
+        requested
+            .validate_for_memory(live_memory_bytes)
+            .map_err(|reason| ChvError::InvalidArgument {
+                field: "balloon.size_bytes".to_string(),
+                reason,
+            })?;
+        if live_memory_bytes != persisted_memory_bytes {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot update balloon target for vm {vm_id}: live memory {live_memory_bytes} differs from persisted memory {persisted_memory_bytes}"
+                ),
+            });
+        }
+
+        // Persist the next-boot target before the live mutation so a lost
+        // reply leaves durable intent that a retry can converge. A pre-rename
+        // failure sends no live request; post-rename failures are reported as
+        // OutcomeUnknown by the persistence helper.
+        update_persisted_balloon_config(&vm_dir, desired_balloon_bytes)?;
+
+        info!(
+            vm_id = %vm_id,
+            desired_balloon_bytes,
+            op = operation_id.unwrap_or("-"),
+            "retargeting balloon via ch api"
+        );
+        let body = serde_json::json!({ "desired_balloon": desired_balloon_bytes }).to_string();
+        let operation = format!("vm.resize (balloon) for vm {vm_id}");
+        let (status, response_body) = Self::ch_api_request_with_body_post_send_unknown(
+            &api_socket,
+            "PUT",
+            "/api/v1/vm.resize",
+            Some(&body),
+            &operation,
+        )
+        .await?;
+        if status != 200 && status != 204 {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "vm.resize returned unexpected status {status} for vm {vm_id}: {response_body}"
+                ),
+            });
+        }
+        __guard.succeeded = true;
+        Ok(())
+    }
+
     async fn update_vm_platform_identity(
         &self,
         vm_id: &str,
@@ -15932,6 +16370,10 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             .pointer("/config/platform")
             .cloned()
             .filter(|platform| !platform.is_null());
+        let memory_actual_size = response_json
+            .get("memory_actual_size")
+            .and_then(|m| m.as_u64())
+            .unwrap_or(0);
 
         Ok(VmInfo {
             state,
@@ -15940,6 +16382,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             max_cpus,
             memory_hotplug_method,
             memory_hotplug_size,
+            memory_actual_size,
             platform,
         })
     }
@@ -19793,6 +20236,7 @@ done
         // retained rather than reverting to extension inference.
         let persisted_disk = &persisted["disks"][0];
         let resumed = VmConfig {
+            balloon: None,
             vm_id: "vm-image-type".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
@@ -19926,6 +20370,7 @@ done
         // same serial (create and hot-add agree).
         let create_payload = build_vm_create_payload(
             &VmConfig {
+                balloon: None,
                 vm_id: "vm-serial-hot".to_string(),
                 cpus: 1,
                 memory_bytes: 512 * 1024 * 1024,
@@ -20070,6 +20515,7 @@ done
 
         let create_payload = build_vm_create_payload(
             &VmConfig {
+                balloon: None,
                 vm_id: "vm-qos".to_string(),
                 cpus: 1,
                 memory_bytes: 512 * 1024 * 1024,
@@ -28934,6 +29380,9 @@ done
         vm_info_omit_device_tree: Arc<std::sync::Mutex<bool>>,
         vm_info_compute: Arc<std::sync::Mutex<VmInfoCompute>>,
         vm_info_platform: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+        vm_info_balloon: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+        vm_info_memory_actual: Arc<std::sync::Mutex<Option<u64>>>,
+        vm_resize: Arc<std::sync::Mutex<(u16, String)>>,
         vm_boot: Arc<std::sync::Mutex<(u16, String)>>,
         vm_nmi: Arc<std::sync::Mutex<(u16, String)>>,
         vm_add_disk: Arc<std::sync::Mutex<(u16, String)>>,
@@ -28975,6 +29424,9 @@ done
                 vm_info_disks: Arc::new(std::sync::Mutex::new(Vec::new())),
                 vm_info_compute: Arc::new(std::sync::Mutex::new((1, 1, 1024, None, 0))),
                 vm_info_platform: Arc::new(std::sync::Mutex::new(None)),
+                vm_info_balloon: Arc::new(std::sync::Mutex::new(None)),
+                vm_info_memory_actual: Arc::new(std::sync::Mutex::new(None)),
+                vm_resize: Arc::new(std::sync::Mutex::new((204, String::new()))),
                 vm_info_device_tree: Arc::new(std::sync::Mutex::new(serde_json::json!({
                     "__ioapic": {"id": "__ioapic", "resources": [], "children": []},
                 }))),
@@ -29013,6 +29465,9 @@ done
             let vm_info_disks = handle.vm_info_disks.clone();
             let vm_info_compute = handle.vm_info_compute.clone();
             let vm_info_platform = handle.vm_info_platform.clone();
+            let vm_info_balloon = handle.vm_info_balloon.clone();
+            let vm_info_memory_actual = handle.vm_info_memory_actual.clone();
+            let vm_resize = handle.vm_resize.clone();
             let vm_info_device_tree = handle.vm_info_device_tree.clone();
             let vm_info_omit_device_tree = handle.vm_info_omit_device_tree.clone();
             let vm_boot = handle.vm_boot.clone();
@@ -29115,6 +29570,12 @@ done
                         if let Some(platform) = vm_info_platform.lock().unwrap().clone() {
                             info["config"]["platform"] = platform;
                         }
+                        if let Some(balloon) = vm_info_balloon.lock().unwrap().clone() {
+                            info["config"]["balloon"] = balloon;
+                        }
+                        if let Some(actual) = *vm_info_memory_actual.lock().unwrap() {
+                            info["memory_actual_size"] = serde_json::json!(actual);
+                        }
                         if !*vm_info_omit_device_tree.lock().unwrap() {
                             info["device_tree"] = vm_info_device_tree.lock().unwrap().clone();
                         }
@@ -29169,11 +29630,29 @@ done
                     } else if request_line.starts_with("PUT /api/v1/vm.resize")
                         || request_line.starts_with("PUT /api/v1/vm.reboot")
                     {
-                        if request_line.starts_with("PUT /api/v1/vm.resize")
-                            && std::mem::take(&mut *drop_resize_response.lock().unwrap())
-                        {
-                            // Model a reply lost after the VMM received the
-                            // resize request.
+                        if request_line.starts_with("PUT /api/v1/vm.resize") {
+                            if std::mem::take(&mut *drop_resize_response.lock().unwrap()) {
+                                // Model a reply lost after the VMM received the
+                                // resize request.
+                                continue;
+                            }
+                            let (status, body) = vm_resize.lock().unwrap().clone();
+                            let reason = match status {
+                                200 => "OK",
+                                204 => "No Content",
+                                400 => "Bad Request",
+                                409 => "Conflict",
+                                500 => "Internal Server Error",
+                                _ => "Response",
+                            };
+                            let _ = conn.write_all(
+                                format!(
+                                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                )
+                                .as_bytes(),
+                            );
                             continue;
                         }
                         let _ =
@@ -29480,6 +29959,18 @@ done
 
         fn set_vm_info_platform(&self, platform: serde_json::Value) {
             *self.vm_info_platform.lock().unwrap() = Some(platform);
+        }
+
+        fn set_vm_info_balloon(&self, balloon: Option<serde_json::Value>) {
+            *self.vm_info_balloon.lock().unwrap() = balloon;
+        }
+
+        fn set_vm_info_memory_actual(&self, actual: u64) {
+            *self.vm_info_memory_actual.lock().unwrap() = Some(actual);
+        }
+
+        fn set_vm_resize_response(&self, status: u16, body: &str) {
+            *self.vm_resize.lock().unwrap() = (status, body.to_string());
         }
 
         fn set_vm_info_device_tree(&self, tree: serde_json::Value) {
@@ -32088,6 +32579,7 @@ done
 
         let adapter = ProcessCloudHypervisorAdapter::new(orphan_exe.clone());
         let cfg = VmConfig {
+            balloon: None,
             vm_id: "vm-live".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
@@ -32136,6 +32628,7 @@ done
             }
         });
         let cfg_anon = VmConfig {
+            balloon: None,
             vm_id: "vm-anon".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
@@ -32174,6 +32667,7 @@ done
         std::fs::write(&chv_bin, b"#!/bin/true").unwrap();
         let adapter = ProcessCloudHypervisorAdapter::new(chv_bin);
         let cfg = VmConfig {
+            balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
@@ -32207,6 +32701,7 @@ done
         std::fs::write(&disk, b"disk").unwrap();
         let adapter = ProcessCloudHypervisorAdapter::new(chv_bin);
         let cfg = VmConfig {
+            balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
@@ -32259,6 +32754,7 @@ done
 
         let vm_dir = dir.path().join("vms").join("vm-no-esp");
         let cfg = VmConfig {
+            balloon: None,
             vm_id: "vm-no-esp".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
@@ -32306,6 +32802,7 @@ done
     fn vm_create_payload_carries_vsock_when_configured() {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let cfg = VmConfig {
+            balloon: None,
             vm_id: "vm-vsock".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
@@ -32354,6 +32851,7 @@ done
         // untouched.
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let cfg = VmConfig {
+            balloon: None,
             vm_id: "vm-plain".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
@@ -32389,6 +32887,7 @@ done
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let vm_dir = dir.path().join("vms/vm-direct");
         let cfg = VmConfig {
+            balloon: None,
             vm_id: "vm-direct".to_string(),
             cpus: 2,
             memory_bytes: 512 * 1024 * 1024,
@@ -32484,6 +32983,7 @@ done
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let vm_dir = dir.path().join("vms/vm-image-type");
         let base = VmConfig {
+            balloon: None,
             vm_id: "vm-image-type".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
@@ -32547,6 +33047,7 @@ done
         let serial = chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-serial")
             .expect("safe volume id");
         let cfg = VmConfig {
+            balloon: None,
             vm_id: "vm-serial".to_string(),
             cpus: 2,
             memory_bytes: 512 * 1024 * 1024,
@@ -32627,6 +33128,7 @@ done
         let vm_dir = dir.path().join("vms/vm-platform");
         let uuid = "550e8400-e29b-41d4-a716-446655440000";
         let base = VmConfig {
+            balloon: None,
             vm_id: "vm-platform".to_string(),
             cpus: 2,
             memory_bytes: 512 * 1024 * 1024,
@@ -37689,6 +38191,7 @@ done
         let mut service =
             OperationService::create_new(&core_dir.join("core.db"), &host).expect("core service");
         let definition = VmDefinition {
+            balloon: None,
             id: VmId::new(vm_id).unwrap(),
             display_name: None,
             description: None,
@@ -38660,6 +39163,7 @@ done
         tokio::fs::create_dir_all(&vm_dir).await.unwrap();
         let serial = chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-respawn").unwrap();
         let cfg = VmConfig {
+            balloon: None,
             vm_id: "vm-respawn".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
@@ -39181,6 +39685,7 @@ done
         std::fs::create_dir_all(&vm_dir).unwrap();
 
         let base = VmConfig {
+            balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
@@ -39250,6 +39755,7 @@ done
     #[test]
     fn nested_cpu_config_includes_complete_topology_for_cloud_hypervisor_v51() {
         let cfg = VmConfig {
+            balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 2,
             memory_bytes: 512 * 1024 * 1024,
@@ -43740,6 +44246,7 @@ while True:
 
         let adapter = ProcessCloudHypervisorAdapter::new(base.join("chv"));
         let linked_cfg = VmConfig {
+            balloon: None,
             vm_id: "vm-real".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
@@ -43777,6 +44284,7 @@ while True:
         let exe = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap();
         let adapter = ProcessCloudHypervisorAdapter::new(exe);
         let cfg = VmConfig {
+            balloon: None,
             api_socket_path: api_socket.clone(),
             ..linked_cfg
         };
@@ -44020,6 +44528,7 @@ while True:
         let vm_dir = dir.path().join("vms/vm-multiqueue-payload");
         let seed_path = vm_dir.join("seed.iso");
         let base = VmConfig {
+            balloon: None,
             vm_id: "vm-multiqueue-payload".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
@@ -45081,6 +45590,7 @@ while True:
 
     fn multiqueue_payload_config(vm_id: &str, cpus: u32, vm_dir: &Path) -> VmConfig {
         VmConfig {
+            balloon: None,
             vm_id: vm_id.to_string(),
             cpus,
             memory_bytes: 512 * 1024 * 1024,
@@ -48927,6 +49437,7 @@ while True:
 
     fn boot_test_config(vm_dir: &Path) -> VmConfig {
         VmConfig {
+            balloon: None,
             vm_id: "vm-boot".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,
@@ -49113,5 +49624,367 @@ while True:
             super::boot_mode_label_from_vm_dir(&vm_dir),
             VmBootModeLabel::Firmware
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // #1254: virtio-balloon create payload, persistence, live retarget
+    // ---------------------------------------------------------------------
+
+    fn balloon_test_vm_config(vm_id: &str, vm_dir: &Path) -> VmConfig {
+        VmConfig {
+            balloon: None,
+            vm_id: vm_id.to_string(),
+            cpus: 2,
+            memory_bytes: 512 * 1024 * 1024,
+            kernel_path: PathBuf::from("/tmp/kernel"),
+            firmware_path: None,
+            disks: vec![],
+            nics: vec![],
+            api_socket_path: vm_dir.join("vm.sock"),
+            cloud_init_userdata: None,
+            hypervisor_overrides: None,
+            vsock: None,
+            platform_identity: None,
+            boot_mode: None,
+            initramfs_path: None,
+            cmdline: None,
+            boot_identity: None,
+        }
+    }
+
+    #[test]
+    fn vm_create_payload_balloon_is_opt_in_and_exact() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_dir = dir.path().join("vms/vm-balloon");
+        let base = balloon_test_vm_config("vm-balloon", &vm_dir);
+
+        // Absent config leaves the historical payload byte-identical: no
+        // `balloon` key at all.
+        let plain = build_vm_create_payload(&base, None, &vm_dir).unwrap();
+        assert!(
+            plain.get("balloon").is_none(),
+            "absent balloon must not emit a key: {plain}"
+        );
+        let mut explicit_none = base.clone();
+        explicit_none.balloon = None;
+        assert_eq!(
+            build_vm_create_payload(&explicit_none, None, &vm_dir).unwrap(),
+            plain
+        );
+
+        // Explicit defaults are meaningful (device present, target 0) and
+        // emit the exact Cloud Hypervisor v53 object.
+        let mut defaults = base.clone();
+        defaults.balloon = Some(chv_common::balloon::BalloonConfig::default());
+        let payload = build_vm_create_payload(&defaults, None, &vm_dir).unwrap();
+        let balloon = payload["balloon"].as_object().unwrap();
+        assert_eq!(balloon.len(), 3, "exact CH balloon key set: {balloon:?}");
+        assert_eq!(
+            payload["balloon"],
+            serde_json::json!({
+                "size": 0,
+                "deflate_on_oom": true,
+                "free_page_reporting": true
+            })
+        );
+        // Removing the balloon key reproduces the absent payload exactly.
+        let mut stripped = payload.clone();
+        stripped.as_object_mut().unwrap().remove("balloon");
+        assert_eq!(stripped, plain);
+
+        let mut tuned = base.clone();
+        tuned.balloon = Some(chv_common::balloon::BalloonConfig {
+            enabled: true,
+            size_bytes: 64 * 1024 * 1024,
+            deflate_on_oom: false,
+            free_page_reporting: false,
+        });
+        let tuned_payload = build_vm_create_payload(&tuned, None, &vm_dir).unwrap();
+        assert_eq!(
+            tuned_payload["balloon"],
+            serde_json::json!({
+                "size": 64 * 1024 * 1024,
+                "deflate_on_oom": false,
+                "free_page_reporting": false
+            })
+        );
+    }
+
+    #[test]
+    fn vm_create_payload_balloon_invalid_is_refused_before_vmm() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_dir = dir.path().join("vms/vm-balloon-invalid");
+        let base = balloon_test_vm_config("vm-balloon-invalid", &vm_dir);
+
+        let mut at_ram = base.clone();
+        at_ram.balloon = Some(chv_common::balloon::BalloonConfig {
+            size_bytes: base.memory_bytes,
+            ..chv_common::balloon::BalloonConfig::default()
+        });
+        let error =
+            build_vm_create_payload(&at_ram, None, &vm_dir).expect_err("size == RAM must fail");
+        assert!(
+            matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "balloon"),
+            "expected InvalidArgument(balloon), got {error:?}"
+        );
+
+        let mut disabled = base.clone();
+        disabled.balloon = Some(chv_common::balloon::BalloonConfig {
+            enabled: false,
+            ..chv_common::balloon::BalloonConfig::default()
+        });
+        let error =
+            build_vm_create_payload(&disabled, None, &vm_dir).expect_err("disabled must fail");
+        assert!(matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "balloon"));
+
+        let mut zero_ram = base;
+        zero_ram.memory_bytes = 0;
+        zero_ram.balloon = Some(chv_common::balloon::BalloonConfig::default());
+        assert!(build_vm_create_payload(&zero_ram, None, &vm_dir).is_err());
+        assert!(
+            !vm_dir.exists(),
+            "payload refusal must not create VM runtime state"
+        );
+    }
+
+    #[test]
+    fn persisted_balloon_update_preserves_shape_and_is_idempotent() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_dir = dir.path().join("vms/vm-persisted-balloon");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+        let initial = serde_json::json!({
+            "cpus": { "boot_vcpus": 2, "max_vcpus": 2 },
+            "memory": { "size": 4096 },
+            "balloon": {
+                "size": 512,
+                "deflate_on_oom": false,
+                "free_page_reporting": true
+            },
+            "net": [],
+        });
+        std::fs::write(&config_path, initial.to_string()).unwrap();
+
+        assert!(super::update_persisted_balloon_config(&vm_dir, 1024).unwrap());
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted["balloon"],
+            serde_json::json!({
+                "size": 1024,
+                "deflate_on_oom": false,
+                "free_page_reporting": true
+            }),
+            "only size changes; feature flags and other fields are preserved"
+        );
+        assert_eq!(persisted["memory"]["size"], serde_json::json!(4096));
+        assert_eq!(
+            super::persisted_balloon_settings_from_payload(&persisted, &config_path).unwrap(),
+            Some((4096, 1024))
+        );
+
+        let before = std::fs::read(&config_path).unwrap();
+        assert!(!super::update_persisted_balloon_config(&vm_dir, 1024).unwrap());
+        assert_eq!(
+            std::fs::read(&config_path).unwrap(),
+            before,
+            "same target is a no-op"
+        );
+
+        // Out of bounds (>= RAM) is typed InvalidArgument and leaves the file
+        // untouched.
+        let error = super::update_persisted_balloon_config(&vm_dir, 4096).expect_err("size >= RAM");
+        assert!(
+            matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "balloon.size_bytes"),
+            "got {error:?}"
+        );
+        assert_eq!(std::fs::read(&config_path).unwrap(), before);
+
+        // Absent persisted balloon is a typed BALLOON_NOT_CONFIGURED refusal.
+        std::fs::write(
+            &config_path,
+            serde_json::json!({
+                "memory": { "size": 4096 },
+                "net": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let error = super::update_persisted_balloon_config(&vm_dir, 1024).expect_err("no device");
+        assert!(
+            matches!(error, ChvError::Precondition { ref code, .. } if code == "BALLOON_NOT_CONFIGURED"),
+            "got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_vm_balloon_target_sends_resize_body_and_persists() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-balloon-target";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        let config_path = vm_config_file(&vm_dir);
+        let fixture = serde_json::json!({
+            "cpus": { "boot_vcpus": 1, "max_vcpus": 1 },
+            "memory": { "size": 4096 },
+            "balloon": { "size": 512, "deflate_on_oom": true, "free_page_reporting": false },
+            "disks": [],
+            "net": [],
+        });
+        std::fs::write(&config_path, fixture.to_string()).unwrap();
+        mock.set_vm_info_state("Running");
+        mock.set_vm_info_compute(1, 1, 4096, None, 0);
+        mock.set_vm_info_balloon(Some(serde_json::json!({
+            "size": 512,
+            "deflate_on_oom": true,
+            "free_page_reporting": false,
+        })));
+
+        adapter
+            .update_vm_balloon_target(vm_id, 2048, Some("op-balloon-target"))
+            .await
+            .expect("balloon target update must succeed");
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+        assert!(requests[1].starts_with("PUT /api/v1/vm.resize"));
+        let payloads = mock.request_payloads();
+        let body: serde_json::Value = serde_json::from_str(payloads[1].trim()).unwrap();
+        assert_eq!(body, serde_json::json!({ "desired_balloon": 2048u64 }));
+        assert!(body.get("desired_vcpus").is_none());
+        assert!(body.get("desired_ram").is_none());
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted["balloon"],
+            serde_json::json!({
+                "size": 2048,
+                "deflate_on_oom": true,
+                "free_page_reporting": false,
+            })
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn update_vm_balloon_target_refuses_invalid_state_bounds_and_missing_device() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-balloon-refuse";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 16).await;
+        let config_path = vm_config_file(&vm_dir);
+        let fixture = serde_json::json!({
+            "cpus": { "boot_vcpus": 1, "max_vcpus": 1 },
+            "memory": { "size": 4096 },
+            "balloon": { "size": 512, "deflate_on_oom": true, "free_page_reporting": true },
+            "disks": [],
+            "net": [],
+        });
+        std::fs::write(&config_path, fixture.to_string()).unwrap();
+        mock.set_vm_info_compute(1, 1, 4096, None, 0);
+        mock.set_vm_info_balloon(Some(serde_json::json!({
+            "size": 512,
+            "deflate_on_oom": true,
+            "free_page_reporting": true,
+        })));
+
+        // Wrong live state: BALLOON_UPDATE_NOT_RUNNING, no resize sent, file intact.
+        mock.set_vm_info_state("Paused");
+        let error = adapter
+            .update_vm_balloon_target(vm_id, 1024, Some("op-balloon-paused"))
+            .await
+            .expect_err("paused VM must refuse");
+        assert!(
+            matches!(error, ChvError::Precondition { ref code, .. } if code == "BALLOON_UPDATE_NOT_RUNNING"),
+            "got {error:?}"
+        );
+        assert_eq!(mock.request_count("PUT /api/v1/vm.resize"), 0);
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            fixture.to_string()
+        );
+
+        // Out of bounds: InvalidArgument(balloon.size_bytes), no resize sent.
+        mock.set_vm_info_state("Running");
+        let error = adapter
+            .update_vm_balloon_target(vm_id, 4096, Some("op-balloon-oob"))
+            .await
+            .expect_err("size == RAM must refuse");
+        assert!(
+            matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "balloon.size_bytes"),
+            "got {error:?}"
+        );
+        assert_eq!(mock.request_count("PUT /api/v1/vm.resize"), 0);
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            fixture.to_string()
+        );
+
+        // Live VMM reports no balloon device: BALLOON_NOT_CONFIGURED, no resize.
+        mock.set_vm_info_balloon(None);
+        let error = adapter
+            .update_vm_balloon_target(vm_id, 1024, Some("op-balloon-live-missing"))
+            .await
+            .expect_err("live missing balloon must refuse");
+        assert!(
+            matches!(error, ChvError::Precondition { ref code, .. } if code == "BALLOON_NOT_CONFIGURED"),
+            "got {error:?}"
+        );
+        assert_eq!(mock.request_count("PUT /api/v1/vm.resize"), 0);
+
+        // Explicit VMM rejection is surfaced (not reported as success).
+        mock.set_vm_info_balloon(Some(serde_json::json!({
+            "size": 512,
+            "deflate_on_oom": true,
+            "free_page_reporting": true,
+        })));
+        mock.set_vm_resize_response(409, r#"["Error from API","balloon rejected"]"#);
+        let error = adapter
+            .update_vm_balloon_target(vm_id, 1024, Some("op-balloon-rejected"))
+            .await
+            .expect_err("VMM rejection must fail");
+        assert!(matches!(error, ChvError::Internal { .. }), "got {error:?}");
+        assert_eq!(mock.request_count("PUT /api/v1/vm.resize"), 1);
+
+        // Persisted config without a balloon is refused before vm.info.
+        let plain = serde_json::json!({
+            "cpus": { "boot_vcpus": 1, "max_vcpus": 1 },
+            "memory": { "size": 4096 },
+            "disks": [],
+            "net": [],
+        });
+        std::fs::write(&config_path, plain.to_string()).unwrap();
+        let before_requests = mock.requests().len();
+        let error = adapter
+            .update_vm_balloon_target(vm_id, 1024, Some("op-balloon-none"))
+            .await
+            .expect_err("missing persisted balloon must refuse");
+        assert!(
+            matches!(error, ChvError::Precondition { ref code, .. } if code == "BALLOON_NOT_CONFIGURED"),
+            "got {error:?}"
+        );
+        assert_eq!(mock.requests().len(), before_requests);
+
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn vm_info_reports_actual_memory_separately_from_configured() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-balloon-actual-memory";
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 4).await;
+        mock.set_vm_info_compute(1, 1, 4096, None, 0);
+        mock.set_vm_info_memory_actual(3072);
+        let info = adapter.vm_info(vm_id).await.expect("vm.info parses");
+        assert_eq!(
+            info.memory_bytes, 4096,
+            "configured memory stays configured"
+        );
+        assert_eq!(
+            info.memory_actual_size, 3072,
+            "actual memory is truthful live size"
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
     }
 }

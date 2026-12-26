@@ -361,6 +361,11 @@ struct VmRow {
     boot_ref_size_bytes: Option<i64>,
     boot_ref_media_type: Option<String>,
     boot_ref_architecture: Option<String>,
+    /// #1254: optional virtio-balloon desired state (migration 0113).
+    balloon_enabled: Option<bool>,
+    balloon_size_bytes: Option<i64>,
+    balloon_deflate_on_oom: Option<bool>,
+    balloon_free_page_reporting: Option<bool>,
     hv_cpu_nested: Option<bool>,
     hv_cpu_amx: Option<bool>,
     hv_cpu_kvm_hyperv: Option<bool>,
@@ -539,6 +544,10 @@ pub(crate) async fn build_core_destination_definition(
             vds.boot_ref_size_bytes,
             vds.boot_ref_media_type,
             vds.boot_ref_architecture,
+            vds.balloon_enabled,
+            vds.balloon_size_bytes,
+            vds.balloon_deflate_on_oom,
+            vds.balloon_free_page_reporting,
             v.hv_cpu_nested,
             v.hv_cpu_amx,
             v.hv_cpu_kvm_hyperv,
@@ -958,17 +967,27 @@ pub(crate) async fn build_core_destination_definition(
     };
     chv_common::platform::validate_platform_serial_number(vm_id)
         .map_err(|reason| invalid("vm_id", reason))?;
+    let compute = ComputeSpec::new(
+        vm.cpu_count.unwrap_or(1) as u32,
+        vm.memory_bytes.unwrap_or(512 * 1024 * 1024) as u64,
+    )?;
+    let balloon = crate::orchestrator::decode_persisted_balloon(
+        vm_id,
+        compute.memory_bytes,
+        vm.balloon_enabled,
+        vm.balloon_size_bytes,
+        vm.balloon_deflate_on_oom,
+        vm.balloon_free_page_reporting,
+    )?;
     let definition = VmDefinition {
+        balloon,
         id: VmId::new(vm_id)?,
         name: display_name.clone(),
         display_name: Some(display_name),
         description: vm.description.clone(),
         labels,
         boot,
-        compute: ComputeSpec::new(
-            vm.cpu_count.unwrap_or(1) as u32,
-            vm.memory_bytes.unwrap_or(512 * 1024 * 1024) as u64,
-        )?,
+        compute,
         storage,
         networks,
         requested_power_state,
@@ -1721,6 +1740,7 @@ pub(crate) mod tests {
 
     pub(crate) fn core_migration_test_definition(vm_id: &str) -> VmDefinition {
         VmDefinition {
+            balloon: None,
             id: VmId::new(vm_id).unwrap(),
             name: vm_id.to_string(),
             display_name: Some(vm_id.to_string()),

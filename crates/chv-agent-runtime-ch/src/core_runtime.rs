@@ -1631,6 +1631,7 @@ impl CloudHypervisorCoreRuntime {
             cloud_init_userdata: definition.cloud_init_userdata.clone(),
             hypervisor_overrides: definition.hypervisor_tuning.as_ref().map(tuning_to_legacy),
             vsock,
+            balloon: definition.balloon,
             platform_identity: definition.platform.clone(),
             boot_mode,
             initramfs_path: boot_initramfs,
@@ -6500,6 +6501,22 @@ impl CloudHypervisorCoreRuntime {
         if journal_vm_id != &definition.id {
             return Err(RuntimeFailure::InvalidRequest);
         }
+        if operation.update_vm_effect
+            == Some(cellhv_core_types::UpdateVmEffect::BalloonTargetChanged)
+        {
+            let balloon = definition.balloon.ok_or(RuntimeFailure::InvalidRequest)?;
+            self.adapter
+                .update_vm_balloon_target(vm_id, balloon.size_bytes, Some(op_id))
+                .await
+                .map_err(Self::map_update_err)?;
+            info!(
+                vm_id,
+                operation_id = op_id,
+                balloon_size_bytes = balloon.size_bytes,
+                "vm balloon target update converged"
+            );
+            return Ok(None);
+        }
         if operation.update_vm_effect == Some(cellhv_core_types::UpdateVmEffect::MetadataOnly) {
             match (operation.update_vm_platform_assigned, &definition.platform) {
                 (Some(true), Some(platform)) => {
@@ -7742,6 +7759,38 @@ impl CloudHypervisorCoreRuntime {
         self.validate_migration_definition(&staged)
             .map_err(DestinationStagingError::Invalid)?;
         Ok(staged)
+    }
+
+    /// Prove the source's persisted authorized `vm-config.json` balloon
+    /// configuration matches the live definition. Absent on both sides is
+    /// preserved; any configured/absent mismatch or feature/size drift is
+    /// refused fail-closed before migration intent.
+    fn validate_source_applied_balloon_spec(
+        &self,
+        vm_id: &str,
+        definition: &VmDefinition,
+    ) -> Result<(), ChvError> {
+        let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
+        let persisted = restore_marker::read_vm_config_json(&vm_dir).map_err(|reason| {
+            Self::migration_precondition(
+                "MIGRATION_PRECONDITION_FAILED",
+                format!(
+                    "source vm {vm_id} persisted vm-config.json could not be resolved for balloon validation ({reason})"
+                ),
+            )
+        })?;
+        restore_marker::validate_persisted_balloon_matches_config(
+            &persisted,
+            definition.balloon.as_ref(),
+        )
+        .map_err(|reason| {
+            Self::migration_precondition(
+                "MIGRATION_PRECONDITION_FAILED",
+                format!(
+                    "source vm {vm_id} persisted balloon configuration does not match the live VM definition: {reason}"
+                ),
+            )
+        })
     }
 
     /// Prove the source's *applied* disk configuration matches the live
@@ -9715,7 +9764,8 @@ impl CloudHypervisorCoreRuntime {
         };
         let mut preflight = live_state
             .and_then(|()| self.validate_migration_definition(&definition))
-            .and_then(|()| self.validate_source_applied_disk_spec(vm_id.as_str(), &definition));
+            .and_then(|()| self.validate_source_applied_disk_spec(vm_id.as_str(), &definition))
+            .and_then(|()| self.validate_source_applied_balloon_spec(vm_id.as_str(), &definition));
         if preflight.is_ok() {
             preflight = match self.adapter.vm_info(vm_id.as_str()).await {
                 Ok(info) => restore_marker::validate_live_platform_matches_identity(
@@ -11259,6 +11309,7 @@ impl CloudHypervisorCoreRuntime {
             .unwrap_or_default();
         overrides.serial_mode = Some("Off".to_string());
         let config = VmConfig {
+            balloon: definition.balloon,
             vm_id: vm_id.as_str().to_string(),
             cpus: definition.compute.vcpus,
             memory_bytes: definition.compute.memory_bytes,
@@ -12171,6 +12222,7 @@ mod tests {
 
     fn migration_preflight_definition(vm_id: &str) -> VmDefinition {
         VmDefinition {
+            balloon: None,
             id: VmId::new(vm_id).unwrap(),
 
             display_name: None,
