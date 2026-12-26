@@ -2305,6 +2305,413 @@ async fn core_abort_pre_send(
     }
 }
 
+/// HIGH 1 dispatch-time revalidation for a re-home-bound Core migration.
+///
+/// Ordinary P7-5 migrations have no bound `node_rehome_plan_entries` row and
+/// return `Ok(())` without evaluating re-home preflight. A bound migration must
+/// still be authorized by its exact Active plan + Migrating entry and the
+/// persisted source/destination/VM/operation/fence binding; then strict
+/// re-home preflight is re-run pinned to the entry's destination. Any refusal
+/// or mismatch fails closed before ticket preparation/send via
+/// `core_abort_pre_send` (which preserves the durable pre-/post-send boundary)
+/// and updates the bound entry from the resulting migration truth.
+async fn core_rehome_dispatch_gate(
+    orchestrator: &Orchestrator,
+    row: &chv_controlplane_store::MigrationRecord,
+    validated: &crate::migration_core::ValidatedCoreMigrationRow,
+    stage: &str,
+) -> Result<(), ChvError> {
+    let pool = orchestrator.store_pool();
+    let repo = chv_controlplane_store::NodeRehomeRepository::new(pool.clone());
+    let binding = match repo.find_bound_entry_for_migration(&row.migration_id).await {
+        Ok(Some(binding)) => binding,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            return core_refuse_rehome_dispatch_lookup_error(
+                orchestrator,
+                row,
+                validated,
+                stage,
+                &error.to_string(),
+            )
+            .await;
+        }
+    };
+    let (plan, entry) = binding;
+    if let Err(error) = authorize_rehome_dispatch(row, validated, &plan, &entry) {
+        return core_refuse_rehome_dispatch(
+            orchestrator,
+            row,
+            validated,
+            &plan,
+            &entry,
+            stage,
+            error,
+        )
+        .await;
+    }
+
+    let expected_destination = entry
+        .destination_node_id
+        .as_deref()
+        .unwrap_or(row.destination_node_id.as_str())
+        .to_string();
+    let preflight = crate::node_rehome_preflight::revalidate_rehome_preflight_excluding_migration(
+        pool,
+        orchestrator.migration_network_cidr(),
+        &crate::node_rehome_preflight::RehomePreflightInput {
+            vm_id: row.vm_id.clone(),
+            source_node_id: row.source_node_id.clone(),
+            explicit_target_node_id: Some(expected_destination.clone()),
+            now_ms: now_ms(),
+        },
+        &expected_destination,
+        Some(&row.migration_id),
+        Some(row.operation_id.as_str()),
+    )
+    .await;
+    let decision = match preflight {
+        Ok(decision) => decision,
+        Err(error) => {
+            return core_refuse_rehome_dispatch(
+                orchestrator,
+                row,
+                validated,
+                &plan,
+                &entry,
+                stage,
+                error,
+            )
+            .await;
+        }
+    };
+    if !decision.eligible {
+        let code = decision
+            .refusal_code
+            .unwrap_or_else(|| "MIGRATION_PRECONDITION_FAILED".to_string());
+        let reason = decision
+            .refusal_message
+            .unwrap_or_else(|| "strict re-home dispatch revalidation refused".to_string());
+        let error = ChvError::Precondition {
+            code,
+            reason: format!(
+                "dispatch-time re-home revalidation {stage} refused migration {} to pinned \
+                 destination {expected_destination}: {reason}",
+                row.migration_id
+            ),
+        };
+        return core_refuse_rehome_dispatch(
+            orchestrator,
+            row,
+            validated,
+            &plan,
+            &entry,
+            stage,
+            error,
+        )
+        .await;
+    }
+    if decision.destination_node_id.as_deref() != Some(expected_destination.as_str()) {
+        let error = ChvError::Precondition {
+            code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+            reason: format!(
+                "dispatch-time re-home revalidation {stage} for migration {} returned destination \
+                 {:?} instead of pinned {expected_destination}",
+                row.migration_id, decision.destination_node_id
+            ),
+        };
+        return core_refuse_rehome_dispatch(
+            orchestrator,
+            row,
+            validated,
+            &plan,
+            &entry,
+            stage,
+            error,
+        )
+        .await;
+    }
+    Ok(())
+}
+
+fn authorize_rehome_dispatch(
+    row: &chv_controlplane_store::MigrationRecord,
+    validated: &crate::migration_core::ValidatedCoreMigrationRow,
+    plan: &chv_controlplane_store::NodeRehomePlanRow,
+    entry: &chv_controlplane_store::NodeRehomePlanEntryRow,
+) -> Result<(), ChvError> {
+    let plan_state = plan.state_enum().map_err(|error| ChvError::Precondition {
+        code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+        reason: format!(
+            "re-home plan {} has an invalid state for migration {}: {error}",
+            plan.plan_id, row.migration_id
+        ),
+    })?;
+    if plan_state != chv_controlplane_store::NodeRehomePlanState::Active
+        || plan.cancel_requested_at.is_some()
+    {
+        return Err(ChvError::Precondition {
+            code: "DRAIN_BLOCKED".to_string(),
+            reason: format!(
+                "re-home plan {} (state {}) no longer authorizes dispatch of migration {}",
+                plan.plan_id, plan.state, row.migration_id
+            ),
+        });
+    }
+    if entry.state != "Migrating" {
+        return Err(ChvError::Precondition {
+            code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+            reason: format!(
+                "re-home entry {}/{} is in state {}, not Migrating, for migration {}",
+                entry.plan_id, entry.vm_id, entry.state, row.migration_id
+            ),
+        });
+    }
+    let mismatch = plan.plan_id != entry.plan_id
+        || plan.node_id != row.source_node_id
+        || plan
+            .target_node_id
+            .as_deref()
+            .is_some_and(|target| target != row.destination_node_id)
+        || entry.vm_id != row.vm_id
+        || entry.migration_id.as_deref() != Some(row.migration_id.as_str())
+        || entry.operation_id.as_deref() != Some(row.operation_id.as_str())
+        || entry.destination_node_id.as_deref() != Some(row.destination_node_id.as_str())
+        || entry.placement_generation != Some(validated.placement_generation as i64)
+        || entry.source_expected_vm_version != Some(validated.source_expected_vm_version as i64)
+        || entry.destination_expected_vm_version
+            != Some(validated.destination_expected_vm_version as i64)
+        || entry.handoff_epoch != Some(validated.handoff_epoch as i64);
+    if mismatch {
+        return Err(ChvError::Precondition {
+            code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+            reason: format!(
+                "re-home plan/entry binding for migration {} does not match the exact persisted \
+                 source/destination/VM/operation/fence identity",
+                row.migration_id
+            ),
+        });
+    }
+    Ok(())
+}
+
+async fn core_refuse_rehome_dispatch(
+    orchestrator: &Orchestrator,
+    row: &chv_controlplane_store::MigrationRecord,
+    validated: &crate::migration_core::ValidatedCoreMigrationRow,
+    plan: &chv_controlplane_store::NodeRehomePlanRow,
+    entry: &chv_controlplane_store::NodeRehomePlanEntryRow,
+    stage: &str,
+    error: ChvError,
+) -> Result<(), ChvError> {
+    let code = match &error {
+        ChvError::Precondition { code, .. } => code.clone(),
+        _ => "MIGRATION_PRECONDITION_FAILED".to_string(),
+    };
+    let reason = error.to_string();
+    warn!(
+        node_id = %plan.node_id,
+        plan_id = %plan.plan_id,
+        operation_id = %row.operation_id,
+        vm_id = %row.vm_id,
+        migration_id = %row.migration_id,
+        destination = %row.destination_node_id,
+        refusal_code = %code,
+        stage,
+        generation = entry.generation,
+        "dispatch-time re-home revalidation refused; failing closed before ticket/send"
+    );
+    let abort_error = core_abort_pre_send(
+        orchestrator,
+        row,
+        validated,
+        reason.clone(),
+        "Failed",
+        false,
+    )
+    .await;
+    let repo = chv_controlplane_store::NodeRehomeRepository::new(orchestrator.store_pool().clone());
+    core_sync_rehome_entry_after_refusal(&repo, &row.migration_id, &code, &reason).await;
+    // Pre-send cleanup reports a generic MIGRATION_FAILED when the reason has
+    // no MIGRATION_* token; preserve the dispatcher's typed authorization
+    // refusal (for example DRAIN_BLOCKED) for callers. Cleanup-pending and
+    // post-send ambiguity codes are never overwritten.
+    match abort_error {
+        ChvError::Precondition {
+            code: abort_code,
+            reason: abort_reason,
+        } if abort_code == "MIGRATION_FAILED" && code != "MIGRATION_FAILED" => {
+            Err(ChvError::Precondition {
+                code,
+                reason: abort_reason,
+            })
+        }
+        other => Err(other),
+    }
+}
+
+async fn core_refuse_rehome_dispatch_lookup_error(
+    orchestrator: &Orchestrator,
+    row: &chv_controlplane_store::MigrationRecord,
+    validated: &crate::migration_core::ValidatedCoreMigrationRow,
+    stage: &str,
+    lookup_error: &str,
+) -> Result<(), ChvError> {
+    let code = "MIGRATION_PRECONDITION_FAILED".to_string();
+    let reason = format!(
+        "dispatch-time re-home binding lookup {stage} refused migration {}: failed to read \
+         re-home binding: {lookup_error}; failing closed before ticket/send",
+        row.migration_id
+    );
+    warn!(
+        operation_id = %row.operation_id,
+        vm_id = %row.vm_id,
+        migration_id = %row.migration_id,
+        destination = %row.destination_node_id,
+        refusal_code = %code,
+        stage,
+        error = %lookup_error,
+        "dispatch-time re-home binding lookup failed; failing closed before ticket/send"
+    );
+    let abort_error = core_abort_pre_send(
+        orchestrator,
+        row,
+        validated,
+        reason.clone(),
+        "Failed",
+        false,
+    )
+    .await;
+    let repo = chv_controlplane_store::NodeRehomeRepository::new(orchestrator.store_pool().clone());
+    core_sync_rehome_entry_after_refusal(&repo, &row.migration_id, &code, &reason).await;
+    match abort_error {
+        ChvError::Precondition {
+            code: abort_code,
+            reason: abort_reason,
+        } if abort_code == "MIGRATION_FAILED" => Err(ChvError::Precondition {
+            code,
+            reason: abort_reason,
+        }),
+        other => Err(other),
+    }
+}
+
+async fn core_sync_rehome_entry_after_refusal(
+    repo: &chv_controlplane_store::NodeRehomeRepository,
+    migration_id: &str,
+    refusal_code: &str,
+    refusal_reason: &str,
+) {
+    for attempt in 1..=3 {
+        let binding = match repo.find_bound_entry_for_migration(migration_id).await {
+            Ok(Some(binding)) => binding,
+            Ok(None) => return,
+            Err(error) => {
+                warn!(
+                    migration_id = %migration_id,
+                    error = %error,
+                    "failed to reload re-home binding after dispatch refusal"
+                );
+                return;
+            }
+        };
+        let (plan, entry) = binding;
+        if !matches!(entry.state.as_str(), "Migrating" | "NeedsAttention") {
+            return;
+        }
+        let audit = crate::node_rehome::rehome_audit(
+            "node_rehome.dispatch_revalidation_refused",
+            &plan.plan_id,
+            entry.operation_id.as_deref(),
+            Some(serde_json::json!({
+                "node_id": plan.node_id,
+                "plan_id": plan.plan_id,
+                "operation_id": entry.operation_id,
+                "vm_id": entry.vm_id,
+                "migration_id": migration_id,
+                "destination_node_id": entry.destination_node_id,
+                "refusal_code": refusal_code,
+                "reason": refusal_reason,
+                "generation": entry.generation,
+            })),
+            chv_controlplane_store::AUDIT_OUTCOME_FAILED,
+        );
+        let outcome = repo
+            .converge_entry_from_migration(
+                &chv_controlplane_store::ConvergeNodeRehomeEntryInput {
+                    plan_id: plan.plan_id.clone(),
+                    vm_id: entry.vm_id.clone(),
+                    expected_entry_generation: entry.generation,
+                    expected_plan_generation: plan.generation,
+                    actor: Some("dispatch_revalidation".to_string()),
+                },
+                Some(&audit),
+            )
+            .await;
+        match outcome {
+            Ok(outcome) => {
+                info!(
+                    plan_id = %plan.plan_id,
+                    vm_id = %entry.vm_id,
+                    migration_id = %migration_id,
+                    entry_state = %outcome.entry.state,
+                    refusal_code = %refusal_code,
+                    generation = outcome.entry.generation,
+                    "re-home entry updated after dispatch-time refusal"
+                );
+                return;
+            }
+            Err(chv_controlplane_store::StoreError::StaleVersion { .. }) if attempt < 3 => {
+                continue;
+            }
+            Err(error) => {
+                // A binding mismatch cannot be converged through the migration
+                // link (the store validates exact fences there). Still fail
+                // closed by moving the in-flight entry and plan to
+                // NeedsAttention so an operator sees the refused binding.
+                warn!(
+                    plan_id = %plan.plan_id,
+                    vm_id = %entry.vm_id,
+                    migration_id = %migration_id,
+                    error = %error,
+                    "failed to converge re-home entry after dispatch-time refusal; marking attention"
+                );
+                match repo
+                    .mark_entry_needs_attention(
+                        &chv_controlplane_store::MarkNodeRehomeEntryNeedsAttentionInput {
+                            plan_id: plan.plan_id.clone(),
+                            vm_id: entry.vm_id.clone(),
+                            expected_entry_generation: entry.generation,
+                            expected_plan_generation: plan.generation,
+                            refusal_code: Some(refusal_code.to_string()),
+                            refusal_reason: refusal_reason.to_string(),
+                            actor: Some("dispatch_revalidation".to_string()),
+                        },
+                        Some(&audit),
+                    )
+                    .await
+                {
+                    Ok(_) => info!(
+                        plan_id = %plan.plan_id,
+                        vm_id = %entry.vm_id,
+                        migration_id = %migration_id,
+                        refusal_code = %refusal_code,
+                        "re-home entry and plan marked NeedsAttention after dispatch-time refusal"
+                    ),
+                    Err(mark_error) => warn!(
+                        plan_id = %plan.plan_id,
+                        vm_id = %entry.vm_id,
+                        migration_id = %migration_id,
+                        error = %mark_error,
+                        "failed to mark re-home entry NeedsAttention after dispatch-time refusal"
+                    ),
+                }
+                return;
+            }
+        }
+    }
+}
+
 /// Validate, prepare, and verify the owner-scoped uniform persisted handoff
 /// epoch for a Core row. Any mismatch releases only this operation's tickets
 /// and fails closed.
@@ -2759,6 +3166,13 @@ pub(crate) async fn execute_core_migration(
                     .await;
                     return Err(error);
                 }
+                core_rehome_dispatch_gate(
+                    orchestrator,
+                    &row,
+                    &validated,
+                    "before handoff ticket preparation",
+                )
+                .await?;
                 let _tickets =
                     match core_prepare_handoff_tickets(orchestrator, &row, &validated).await {
                         Ok(tickets) => tickets,
@@ -2817,6 +3231,13 @@ pub(crate) async fn execute_core_migration(
                         )
                         .await);
                     }
+                    core_rehome_dispatch_gate(
+                        orchestrator,
+                        &row,
+                        &validated,
+                        "before destination ticket preparation",
+                    )
+                    .await?;
                     // Guarantee replay owns the persisted uniform tickets before destination dispatch.
                     if let Err(error) =
                         core_prepare_handoff_tickets(orchestrator, &row, &validated).await
@@ -3156,6 +3577,8 @@ pub(crate) async fn execute_core_migration(
                     )
                     .await);
                 }
+                core_rehome_dispatch_gate(orchestrator, &row, &validated, "before source send")
+                    .await?;
                 // Point of no return: durable send marker before source RPC.
                 match repo.mark_core_send_invoked(&row.migration_id).await {
                     Ok(chv_controlplane_store::SendInvocation::Marked) => {}
@@ -6838,6 +7261,229 @@ mod tests {
         }
     }
 
+    async fn seed_strict_rehome_node_facts(pool: &StorePool, source_desired_state: &str) {
+        for (node_id, desired_state) in
+            [("node-a", source_desired_state), ("node-b", "TenantReady")]
+        {
+            sqlx::query(
+                "UPDATE nodes SET membership_state = 'active', removed_at = NULL \
+                 WHERE node_id = ?",
+            )
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .expect("activate re-home node membership");
+            sqlx::query(
+                "INSERT INTO node_desired_state \
+                 (node_id, desired_generation, desired_state, scheduling_paused) \
+                 VALUES (?, 1, ?, 0) \
+                 ON CONFLICT(node_id) DO UPDATE SET \
+                     desired_generation = excluded.desired_generation, \
+                     desired_state = excluded.desired_state, \
+                     scheduling_paused = 0",
+            )
+            .bind(node_id)
+            .bind(desired_state)
+            .execute(pool)
+            .await
+            .expect("seed re-home desired state");
+            sqlx::query(
+                "UPDATE node_observed_state \
+                    SET observed_state = 'TenantReady', health_status = 'healthy', \
+                        last_seen_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                        observed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
+                  WHERE node_id = ?",
+            )
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .expect("refresh re-home observed state");
+            sqlx::query(
+                "UPDATE node_inventory \
+                    SET storage_classes = '[\"nfs\"]', \
+                        network_capabilities = \
+                            '[\"bridge\",\"vlan-access\",\"vlan-uplink:eno1:mtu=1500\"]', \
+                        labels = '{\"cpu_baseline\":\"x86-64-v2\"}', \
+                        authority_mode = 'core-managed', \
+                        last_reported_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
+                  WHERE node_id = ?",
+            )
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .expect("refresh re-home inventory facts");
+        }
+    }
+
+    async fn new_bound_rehome_core_exec_harness(vm_id: &str, phase: &str) -> CoreExecHarness {
+        use chv_controlplane_store::{
+            AddNodeRehomePlanEntryInput, BindNodeRehomeMigrationInput, CreateNodeRehomePlanInput,
+            NodeRehomeRepository, StartNodeRehomeEntryPreflightInput,
+        };
+
+        let harness = new_core_exec_harness(vm_id, phase).await;
+        seed_strict_rehome_node_facts(&harness.pool, "Draining").await;
+        let repo = NodeRehomeRepository::new(harness.pool.clone());
+        let plan_id = format!("plan-rehome-{vm_id}");
+        repo.create_or_reuse_plan(
+            &CreateNodeRehomePlanInput {
+                plan_id: plan_id.clone(),
+                node_id: "node-a".to_string(),
+                target_node_id: Some("node-b".to_string()),
+                allow_workload_stop: false,
+                requested_by: Some("operator".to_string()),
+                reason: Some("strict re-home dispatch test".to_string()),
+                operation_id: Some(harness.operation_id.clone()),
+            },
+            None,
+        )
+        .await
+        .expect("create re-home plan");
+        repo.add_entry(
+            &AddNodeRehomePlanEntryInput {
+                plan_id: plan_id.clone(),
+                vm_id: vm_id.to_string(),
+                requested_by: Some("operator".to_string()),
+            },
+            None,
+        )
+        .await
+        .expect("add re-home entry");
+        let pending = repo
+            .get_entry(&plan_id, vm_id)
+            .await
+            .expect("read pending entry")
+            .expect("pending entry exists");
+        let preflighting = repo
+            .start_entry_preflight(
+                &StartNodeRehomeEntryPreflightInput {
+                    plan_id: plan_id.clone(),
+                    vm_id: vm_id.to_string(),
+                    expected_generation: pending.generation,
+                    actor: Some("test".to_string()),
+                },
+                None,
+            )
+            .await
+            .expect("start re-home preflight");
+        let bound = repo
+            .bind_entry_migration(
+                &BindNodeRehomeMigrationInput {
+                    plan_id,
+                    vm_id: vm_id.to_string(),
+                    expected_generation: preflighting.generation,
+                    destination_node_id: "node-b".to_string(),
+                    migration_id: harness.migration_id.clone(),
+                    operation_id: harness.operation_id.clone(),
+                    placement_generation: 7,
+                    source_expected_vm_version: 11,
+                    destination_expected_vm_version: 1,
+                    handoff_epoch: 8,
+                    preflight_report_json: None,
+                    actor: Some("test".to_string()),
+                },
+                None,
+            )
+            .await
+            .expect("bind re-home entry to Core migration");
+        assert_eq!(bound.state, "Migrating");
+        harness
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum RehomeDispatchMutation {
+        DestinationCapacity,
+        CpuBaseline,
+        DestinationHealth,
+        AntiAffinity,
+        DestinationConflict,
+    }
+
+    async fn apply_rehome_dispatch_mutation(
+        harness: &CoreExecHarness,
+        mutation: RehomeDispatchMutation,
+    ) {
+        match mutation {
+            RehomeDispatchMutation::DestinationCapacity => {
+                sqlx::query("UPDATE node_inventory SET cpu_count = 0 WHERE node_id = 'node-b'")
+                    .execute(&harness.pool)
+                    .await
+                    .expect("starve destination capacity");
+            }
+            RehomeDispatchMutation::CpuBaseline => {
+                sqlx::query(
+                    "UPDATE node_inventory SET labels = '{\"cpu_baseline\":\"x86-64-v3\"}' \
+                     WHERE node_id = 'node-b'",
+                )
+                .execute(&harness.pool)
+                .await
+                .expect("change destination CPU baseline");
+            }
+            RehomeDispatchMutation::DestinationHealth => {
+                sqlx::query(
+                    "UPDATE node_observed_state SET health_status = 'unhealthy' \
+                     WHERE node_id = 'node-b'",
+                )
+                .execute(&harness.pool)
+                .await
+                .expect("make destination unhealthy");
+            }
+            RehomeDispatchMutation::AntiAffinity => {
+                seed_vm(&harness.pool, "vm-aa-neighbor", "node-b", true, "Running").await;
+                sqlx::query(
+                    "INSERT INTO anti_affinity_groups (group_id, name, enforcement) \
+                     VALUES ('aa-rehome-dispatch', 'rehome dispatch', 'hard')",
+                )
+                .execute(&harness.pool)
+                .await
+                .expect("seed anti-affinity group");
+                sqlx::query(
+                    "INSERT INTO anti_affinity_members (vm_id, group_id) \
+                     VALUES (?, 'aa-rehome-dispatch')",
+                )
+                .bind(&harness.vm_id)
+                .execute(&harness.pool)
+                .await
+                .expect("add migrating VM to anti-affinity group");
+                sqlx::query(
+                    "INSERT INTO anti_affinity_members (vm_id, group_id) \
+                     VALUES ('vm-aa-neighbor', 'aa-rehome-dispatch')",
+                )
+                .execute(&harness.pool)
+                .await
+                .expect("add destination neighbor to anti-affinity group");
+            }
+            RehomeDispatchMutation::DestinationConflict => {
+                sqlx::query("UPDATE vm_observed_state SET node_id = 'node-b' WHERE vm_id = ?")
+                    .bind(&harness.vm_id)
+                    .execute(&harness.pool)
+                    .await
+                    .expect("inject same-VM destination evidence");
+            }
+        }
+    }
+
+    async fn rehome_dispatch_audit_refusal_codes(pool: &StorePool) -> Vec<String> {
+        let payloads: Vec<String> = sqlx::query_scalar("SELECT payload FROM audit_outbox")
+            .fetch_all(pool)
+            .await
+            .expect("read audit outbox payloads");
+        payloads
+            .into_iter()
+            .filter_map(|payload| {
+                let payload: serde_json::Value =
+                    serde_json::from_str(&payload).expect("audit payload JSON");
+                if payload["action"].as_str() != Some("node_rehome.dispatch_revalidation_refused") {
+                    return None;
+                }
+                let metadata_raw = payload["metadata"].as_str()?;
+                let metadata: serde_json::Value =
+                    serde_json::from_str(metadata_raw).expect("audit metadata JSON");
+                metadata["refusal_code"].as_str().map(str::to_string)
+            })
+            .collect()
+    }
+
     fn expect_precondition_code(err: ChvError, expected: &str) {
         match err {
             ChvError::Precondition { code, .. } => assert_eq!(code, expected),
@@ -6977,6 +7623,464 @@ mod tests {
                 && req.generation == 7
                 && req.kind == proto::CoreOperationKind::MigrateVmSource as i32
         }));
+    }
+
+    #[tokio::test]
+    async fn core_dispatch_revalidation_refuses_bound_rehome_on_destination_changes() {
+        let cases = [
+            (
+                RehomeDispatchMutation::DestinationCapacity,
+                "MIGRATION_DEST_CAPACITY",
+                "vm-core-rehome-capacity",
+            ),
+            (
+                RehomeDispatchMutation::CpuBaseline,
+                "MIGRATION_CPU_INCOMPATIBLE",
+                "vm-core-rehome-cpu",
+            ),
+            (
+                RehomeDispatchMutation::DestinationHealth,
+                "MIGRATION_DEST_UNREACHABLE",
+                "vm-core-rehome-health",
+            ),
+            (
+                RehomeDispatchMutation::AntiAffinity,
+                "MIGRATION_ANTI_AFFINITY",
+                "vm-core-rehome-anti-affinity",
+            ),
+            (
+                RehomeDispatchMutation::DestinationConflict,
+                "MIGRATION_DEST_CONFLICT",
+                "vm-core-rehome-conflict",
+            ),
+        ];
+        for (mutation, expected_code, vm_id) in cases {
+            let harness = new_bound_rehome_core_exec_harness(vm_id, "PreflightPassed").await;
+            apply_rehome_dispatch_mutation(&harness, mutation).await;
+            let row = harness.row().await;
+            let err = execute_core_migration(&harness.orchestrator, &row, &harness.config(2))
+                .await
+                .expect_err("strict re-home dispatch revalidation must refuse");
+            expect_precondition_code(err, expected_code);
+
+            let row = harness.row().await;
+            assert_eq!(row.phase, "Failed", "{mutation:?}");
+            assert_eq!(row.send_invoked_at, None, "{mutation:?}");
+            assert_eq!(row.destination_receiver_ready_at, None, "{mutation:?}");
+            assert_eq!(row.core_cleanup_pending, 0, "{mutation:?}");
+            assert_eq!(row.core_cancel_state, "none", "{mutation:?}");
+            assert!(
+                row.error_message
+                    .as_deref()
+                    .is_some_and(|message| message.contains(expected_code)),
+                "{mutation:?}: {:?}",
+                row.error_message
+            );
+            assert!(
+                harness.source_state.migrate_requests().is_empty(),
+                "{mutation:?}: refused dispatch must never send source"
+            );
+            assert!(
+                harness.dest_state.migrate_requests().is_empty(),
+                "{mutation:?}: refused dispatch must never prepare destination"
+            );
+            let lease = harness.lease().await;
+            assert_eq!(lease.state, chv_controlplane_store::LeaseState::Held);
+            assert_eq!(lease.owner_node_id.as_str(), "node-a");
+            assert_eq!(lease.epoch, 7);
+            assert_eq!(lease.handoff_destination_node_id, None);
+            assert_eq!(lease.handoff_released_unix_ms, None);
+
+            let plan_id = format!("plan-rehome-{vm_id}");
+            let repo = chv_controlplane_store::NodeRehomeRepository::new(harness.pool.clone());
+            let entry = repo
+                .get_entry(&plan_id, vm_id)
+                .await
+                .expect("read bound entry")
+                .expect("bound entry exists");
+            assert_eq!(entry.state, "RolledBack", "{mutation:?}: {entry:?}");
+            assert_eq!(
+                entry.migration_id.as_deref(),
+                Some(harness.migration_id.as_str())
+            );
+            assert!(
+                entry
+                    .error_message
+                    .as_deref()
+                    .is_some_and(|message| message.contains(expected_code)),
+                "{mutation:?}: refused entry must retain truthful reason: {:?}",
+                entry.error_message
+            );
+            let plan = repo
+                .get_plan(&plan_id)
+                .await
+                .expect("read plan")
+                .expect("plan exists");
+            assert_eq!(
+                plan.state, "Active",
+                "{mutation:?}: non-terminal refusal keeps plan Active"
+            );
+            assert_eq!(
+                rehome_dispatch_audit_refusal_codes(&harness.pool).await,
+                vec![expected_code.to_string()],
+                "{mutation:?}: dispatch refusal audit must carry typed code"
+            );
+            assert_ne!(
+                operation_outcome(&harness.pool, &harness.operation_id)
+                    .await
+                    .0,
+                "Succeeded",
+                "{mutation:?}: refused migration operation must not be Succeeded"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn core_dispatch_revalidation_refuses_prepared_ticket_and_releases_it() {
+        let harness =
+            new_bound_rehome_core_exec_harness("vm-core-rehome-prepared", "Prepared").await;
+        harness.prepare_ticket().await;
+        assert_eq!(
+            harness.lease().await.state,
+            chv_controlplane_store::LeaseState::HandoffPrepared
+        );
+        apply_rehome_dispatch_mutation(&harness, RehomeDispatchMutation::DestinationCapacity).await;
+        let row = harness.row().await;
+        let err = execute_core_migration(&harness.orchestrator, &row, &harness.config(2))
+            .await
+            .expect_err("prepared re-home migration must revalidate before dispatch");
+        expect_precondition_code(err, "MIGRATION_DEST_CAPACITY");
+        let row = harness.row().await;
+        assert_eq!(row.phase, "Failed");
+        assert_eq!(row.send_invoked_at, None);
+        assert_eq!(row.destination_receiver_ready_at, None);
+        assert_eq!(row.core_cleanup_pending, 0);
+        assert!(harness.source_state.migrate_requests().is_empty());
+        assert!(harness.dest_state.migrate_requests().is_empty());
+        let lease = harness.lease().await;
+        assert_eq!(lease.state, chv_controlplane_store::LeaseState::Held);
+        assert_eq!(lease.owner_node_id.as_str(), "node-a");
+        assert_eq!(lease.epoch, 7);
+        assert_eq!(lease.handoff_destination_node_id, None);
+        assert!(lease.handoff_released_unix_ms.is_some());
+        let repo = chv_controlplane_store::NodeRehomeRepository::new(harness.pool.clone());
+        let entry = repo
+            .get_entry(
+                "plan-rehome-vm-core-rehome-prepared",
+                "vm-core-rehome-prepared",
+            )
+            .await
+            .expect("read entry")
+            .expect("entry exists");
+        assert_eq!(entry.state, "RolledBack");
+        assert_eq!(
+            rehome_dispatch_audit_refusal_codes(&harness.pool).await,
+            vec!["MIGRATION_DEST_CAPACITY".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn core_dispatch_revalidation_before_source_send_fails_closed_without_send() {
+        let harness =
+            new_bound_rehome_core_exec_harness("vm-core-rehome-before-send", "Transferring").await;
+        harness.prepare_ticket().await;
+        harness.mark("receiver_ready").await;
+        apply_rehome_dispatch_mutation(&harness, RehomeDispatchMutation::DestinationConflict).await;
+        let row = harness.row().await;
+        let err = execute_core_migration(&harness.orchestrator, &row, &harness.config(2))
+            .await
+            .expect_err("receiver-ready pre-send revalidation must fail closed");
+        expect_precondition_code(err, "MIGRATION_DEST_CONFLICT");
+        let row = harness.row().await;
+        assert_eq!(row.phase, "NeedsAttention");
+        assert_eq!(row.core_cancel_state, "needs_attention");
+        assert_eq!(
+            row.send_invoked_at, None,
+            "source send marker must stay unset"
+        );
+        assert!(row.destination_receiver_ready_at.is_some());
+        assert_eq!(row.core_cleanup_pending, 0);
+        assert!(
+            harness.source_state.migrate_requests().is_empty(),
+            "refusal before the send transition must never dispatch the source"
+        );
+        assert!(
+            harness.source_state.cancel_requests().is_empty(),
+            "receiver-ready pre-send refusal must not rollback/cancel the source"
+        );
+        assert!(
+            harness.dest_state.cancel_requests().is_empty(),
+            "receiver-ready pre-send refusal must not rollback/cancel the destination"
+        );
+        assert!(harness.source_state.resume_requests().is_empty());
+        assert!(harness.dest_state.resume_requests().is_empty());
+        let lease = harness.lease().await;
+        assert_eq!(
+            lease.state,
+            chv_controlplane_store::LeaseState::HandoffPrepared
+        );
+        assert_eq!(lease.handoff_released_unix_ms, None);
+        let stop_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE operation_type = 'StopVm'")
+                .fetch_one(&harness.pool)
+                .await
+                .expect("count StopVm operations");
+        assert_eq!(stop_rows, 0, "rehome refusal must never stop the VM");
+        let repo = chv_controlplane_store::NodeRehomeRepository::new(harness.pool.clone());
+        let entry = repo
+            .get_entry(
+                "plan-rehome-vm-core-rehome-before-send",
+                "vm-core-rehome-before-send",
+            )
+            .await
+            .expect("read entry")
+            .expect("entry exists");
+        assert_eq!(entry.state, "NeedsAttention");
+        let plan = repo
+            .get_plan("plan-rehome-vm-core-rehome-before-send")
+            .await
+            .expect("read plan")
+            .expect("plan exists");
+        assert_eq!(plan.state, "NeedsAttention");
+        assert_eq!(
+            rehome_dispatch_audit_refusal_codes(&harness.pool).await,
+            vec!["MIGRATION_DEST_CONFLICT".to_string()]
+        );
+
+        // Replaying the terminal NeedsAttention row must not redispatch the
+        // source or convert the ambiguity into rollback/cleanup.
+        let err = execute_core_migration(&harness.orchestrator, &row, &harness.config(2))
+            .await
+            .expect_err("NeedsAttention row is terminal");
+        expect_precondition_code(err, "MIGRATION_DEST_CONFLICT");
+        assert!(harness.source_state.migrate_requests().is_empty());
+        assert!(harness.source_state.cancel_requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn core_rehome_dispatch_gate_requires_exact_active_plan_and_binding() {
+        let harness =
+            new_bound_rehome_core_exec_harness("vm-core-rehome-cancelled", "PreflightPassed").await;
+        let plan_id = "plan-rehome-vm-core-rehome-cancelled";
+        sqlx::query(
+            "UPDATE node_rehome_plans SET cancel_requested_at = \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'), cancel_requested_by = 'operator', \
+                 cancel_reason = 'operator cancelled' \
+             WHERE plan_id = ?",
+        )
+        .bind(plan_id)
+        .execute(&harness.pool)
+        .await
+        .expect("mark plan cancel requested");
+        let row = harness.row().await;
+        let err = execute_core_migration(&harness.orchestrator, &row, &harness.config(2))
+            .await
+            .expect_err("cancelled plan must not authorize migration dispatch");
+        expect_precondition_code(err, "DRAIN_BLOCKED");
+        let row = harness.row().await;
+        assert_eq!(row.phase, "Failed");
+        assert_eq!(row.send_invoked_at, None);
+        assert!(harness.source_state.migrate_requests().is_empty());
+        assert!(harness.dest_state.migrate_requests().is_empty());
+        let lease = harness.lease().await;
+        assert_eq!(lease.state, chv_controlplane_store::LeaseState::Held);
+        assert_eq!(lease.owner_node_id.as_str(), "node-a");
+        let repo = chv_controlplane_store::NodeRehomeRepository::new(harness.pool.clone());
+        let entry = repo
+            .get_entry(plan_id, "vm-core-rehome-cancelled")
+            .await
+            .expect("read entry")
+            .expect("entry exists");
+        assert_eq!(entry.state, "RolledBack");
+        assert_eq!(
+            rehome_dispatch_audit_refusal_codes(&harness.pool).await,
+            vec!["DRAIN_BLOCKED".to_string()]
+        );
+
+        // A corrupted/mismatched entry fence can no longer converge through
+        // the migration link; dispatch still fails closed and marks both the
+        // entry and plan NeedsAttention for an operator.
+        let harness =
+            new_bound_rehome_core_exec_harness("vm-core-rehome-fence", "PreflightPassed").await;
+        let plan_id = "plan-rehome-vm-core-rehome-fence";
+        sqlx::query("DROP TRIGGER trg_node_rehome_plan_entries_binding_immutable")
+            .execute(&harness.pool)
+            .await
+            .expect("drop test binding immutability trigger");
+        sqlx::query(
+            "UPDATE node_rehome_plan_entries SET handoff_epoch = 99 \
+             WHERE plan_id = ? AND vm_id = 'vm-core-rehome-fence'",
+        )
+        .bind(plan_id)
+        .execute(&harness.pool)
+        .await
+        .expect("corrupt bound entry fence");
+        let row = harness.row().await;
+        let err = execute_core_migration(&harness.orchestrator, &row, &harness.config(2))
+            .await
+            .expect_err("mismatched binding must not authorize migration dispatch");
+        expect_precondition_code(err, "MIGRATION_PRECONDITION_FAILED");
+        let row = harness.row().await;
+        assert_eq!(row.phase, "Failed");
+        assert_eq!(row.send_invoked_at, None);
+        assert!(harness.source_state.migrate_requests().is_empty());
+        assert!(harness.dest_state.migrate_requests().is_empty());
+        let lease = harness.lease().await;
+        assert_eq!(lease.state, chv_controlplane_store::LeaseState::Held);
+        assert_eq!(lease.owner_node_id.as_str(), "node-a");
+        let repo = chv_controlplane_store::NodeRehomeRepository::new(harness.pool.clone());
+        let entry = repo
+            .get_entry(plan_id, "vm-core-rehome-fence")
+            .await
+            .expect("read entry")
+            .expect("entry exists");
+        assert_eq!(entry.state, "NeedsAttention");
+        assert_eq!(
+            entry.refusal_code.as_deref(),
+            Some("MIGRATION_PRECONDITION_FAILED")
+        );
+        let plan = repo
+            .get_plan(plan_id)
+            .await
+            .expect("read plan")
+            .expect("plan exists");
+        assert_eq!(plan.state, "NeedsAttention");
+        assert_eq!(
+            rehome_dispatch_audit_refusal_codes(&harness.pool).await,
+            vec!["MIGRATION_PRECONDITION_FAILED".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn bound_rehome_post_send_ambiguity_parks_needs_attention_without_rollback_or_stop() {
+        let harness =
+            new_bound_rehome_core_exec_harness("vm-core-rehome-post-send", "Prepared").await;
+        harness.source_state.set_migrate_grpc_error();
+        let row = harness.row().await;
+        let err = execute_core_migration(&harness.orchestrator, &row, &harness.config(2))
+            .await
+            .expect_err("source send transport error after send marker is ambiguous");
+        expect_precondition_code(err, "MIGRATION_CUTOVER_UNKNOWN");
+        let row = harness.row().await;
+        assert_eq!(row.phase, "NeedsAttention");
+        assert_eq!(row.core_cancel_state, "needs_attention");
+        assert_eq!(row.core_cleanup_pending, 0);
+        assert_eq!(row.core_cleanup_error, None);
+        assert!(row.send_invoked_at.is_some());
+        assert!(row.destination_receiver_ready_at.is_some());
+        assert_eq!(row.cutover_at, None);
+        assert_eq!(harness.source_state.migrate_requests().len(), 1);
+        assert!(harness.source_state.cancel_requests().is_empty());
+        assert!(harness.dest_state.cancel_requests().is_empty());
+        assert!(harness.source_state.resume_requests().is_empty());
+        assert!(harness.dest_state.resume_requests().is_empty());
+        let lease = harness.lease().await;
+        assert_eq!(
+            lease.state,
+            chv_controlplane_store::LeaseState::HandoffPrepared
+        );
+        assert_eq!(
+            lease.handoff_operation_id.as_deref(),
+            Some(harness.operation_id.as_str())
+        );
+        assert_eq!(lease.handoff_released_unix_ms, None);
+        let stop_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE operation_type = 'StopVm'")
+                .fetch_one(&harness.pool)
+                .await
+                .expect("count StopVm operations");
+        assert_eq!(stop_rows, 0);
+
+        let lifecycle = crate::LifecycleServiceImplementation::new(
+            chv_controlplane_store::NodeRepository::new(harness.pool.clone()),
+            chv_controlplane_store::OperationRepository::new(harness.pool.clone()),
+            chv_controlplane_store::EventRepository::new(harness.pool.clone()),
+            chv_controlplane_store::DesiredStateRepository::new(harness.pool.clone()),
+        )
+        .with_migration_network_cidr(Some(cidr()));
+        let report = crate::NodeRehomeService::new(lifecycle)
+            .observe_outcomes(chv_common::now_unix_ms())
+            .await
+            .expect("observe converges post-send ambiguity");
+        assert!(report.converged_entries >= 1, "{report:?}");
+        let repo = chv_controlplane_store::NodeRehomeRepository::new(harness.pool.clone());
+        let entry = repo
+            .get_entry(
+                "plan-rehome-vm-core-rehome-post-send",
+                "vm-core-rehome-post-send",
+            )
+            .await
+            .expect("read entry")
+            .expect("entry exists");
+        assert_eq!(entry.state, "NeedsAttention");
+        assert_eq!(
+            entry.refusal_code.as_deref(),
+            Some("MIGRATION_NEEDS_ATTENTION")
+        );
+        let plan = repo
+            .get_plan("plan-rehome-vm-core-rehome-post-send")
+            .await
+            .expect("read plan")
+            .expect("plan exists");
+        assert_eq!(plan.state, "NeedsAttention");
+        assert!(plan.node_empty_proof_observed_at_ms.is_none());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM operations WHERE operation_type = 'StopVm'",
+            )
+            .fetch_one(&harness.pool)
+            .await
+            .expect("count StopVm operations after observe"),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn ordinary_p7_5_migration_is_not_gated_by_rehome_preflight() {
+        let harness = new_core_exec_harness("vm-core-ordinary-ungated", "PreflightPassed").await;
+        // Make the destination fail strict re-home health/authority semantics;
+        // an ordinary P7-5 migration has no bound re-home entry and must not
+        // evaluate re-home preflight at all.
+        sqlx::query(
+            "UPDATE node_observed_state SET health_status = 'unhealthy' WHERE node_id = 'node-b'",
+        )
+        .execute(&harness.pool)
+        .await
+        .expect("make destination unhealthy");
+        let row = harness.row().await;
+        let promoter = harness.spawn_promoter();
+        let result = execute_core_migration(&harness.orchestrator, &row, &harness.config(5)).await;
+        promoter.abort();
+        result.expect("ordinary P7-5 Core migration remains ungated by re-home preflight");
+        assert_eq!(harness.row().await.phase, "Completed");
+        assert_eq!(harness.source_state.migrate_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn core_dispatch_revalidation_lookup_error_fails_closed_before_ticket_or_send() {
+        let harness =
+            new_bound_rehome_core_exec_harness("vm-core-rehome-lookup-error", "PreflightPassed")
+                .await;
+        sqlx::query("DROP TABLE node_rehome_plan_entries")
+            .execute(&harness.pool)
+            .await
+            .expect("drop rehome entries to force lookup failure");
+        let row = harness.row().await;
+        let err = execute_core_migration(&harness.orchestrator, &row, &harness.config(2))
+            .await
+            .expect_err("binding lookup failure must fail closed");
+        expect_precondition_code(err, "MIGRATION_PRECONDITION_FAILED");
+        let row = harness.row().await;
+        assert_eq!(row.phase, "Failed");
+        assert_eq!(row.send_invoked_at, None);
+        assert_eq!(row.destination_receiver_ready_at, None);
+        assert_eq!(row.core_cleanup_pending, 0);
+        assert!(harness.source_state.migrate_requests().is_empty());
+        assert!(harness.dest_state.migrate_requests().is_empty());
+        let lease = harness.lease().await;
+        assert_eq!(lease.state, chv_controlplane_store::LeaseState::Held);
+        assert_eq!(lease.owner_node_id.as_str(), "node-a");
+        assert_eq!(lease.epoch, 7);
     }
 
     #[tokio::test]

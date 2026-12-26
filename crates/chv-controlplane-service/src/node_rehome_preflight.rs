@@ -1,5 +1,4 @@
 #![allow(dead_code)]
-// P7-6 re-home planner/entry points are wired by the follow-up caller slice; this slice owns and tests the evaluator.
 //! P7-6 strict, read-only re-home preflight.
 //!
 //! This module is the control-plane preflight gate used before a core-managed
@@ -346,6 +345,20 @@ pub(crate) async fn evaluate_rehome_preflight(
     migration_network_cidr: Option<chv_config::Ipv4Cidr>,
     input: &RehomePreflightInput,
 ) -> Result<RehomePreflightDecision, ChvError> {
+    evaluate_rehome_preflight_excluding_migration(pool, migration_network_cidr, input, None, None)
+        .await
+}
+
+/// Dispatch-time evaluation variant that ignores the already-admitted migration
+/// row bound to this exact re-home attempt. Every other non-terminal migration
+/// for the VM still refuses `MIGRATION_IN_PROGRESS`.
+async fn evaluate_rehome_preflight_excluding_migration(
+    pool: &StorePool,
+    migration_network_cidr: Option<chv_config::Ipv4Cidr>,
+    input: &RehomePreflightInput,
+    excluded_migration_id: Option<&str>,
+    handoff_operation_id: Option<&str>,
+) -> Result<RehomePreflightDecision, ChvError> {
     let source_node = parse_node_id("source_node_id", &input.source_node_id)?;
 
     let Some(source_facts) = load_node_gate_facts(pool, &input.source_node_id).await? else {
@@ -392,19 +405,20 @@ pub(crate) async fn evaluate_rehome_preflight(
         (Some(cpu), Some(memory)) if cpu > 0 && memory > 0 => (cpu, memory),
         _ => {
             return Ok(decision_refused(
-                input,
-                PreflightRefusal::new(
-                    "MIGRATION_DEST_CAPACITY",
-                    format!(
-                        "vm {} has missing or non-positive capacity resources (cpu_count={:?}, memory_bytes={:?})",
-                        input.vm_id, vm_facts.cpu_count, vm_facts.memory_bytes
-                    ),
+            input,
+            PreflightRefusal::new(
+                "MIGRATION_DEST_CAPACITY",
+                format!(
+                    "vm {} has missing or non-positive capacity resources (cpu_count={:?}, memory_bytes={:?})",
+                    input.vm_id, vm_facts.cpu_count, vm_facts.memory_bytes
                 ),
-            ));
+            ),
+        ));
         }
     };
 
-    if let Some(refusal) = check_active_migration(pool, &input.vm_id).await? {
+    if let Some(refusal) = check_active_migration(pool, &input.vm_id, excluded_migration_id).await?
+    {
         return Ok(decision_refused(input, refusal));
     }
     if let Some(refusal) = check_volume_migrations(pool, &input.vm_id).await? {
@@ -441,6 +455,7 @@ pub(crate) async fn evaluate_rehome_preflight(
             &network_bindings,
             anti_affinity_group.as_deref(),
             explicit,
+            handoff_operation_id,
         )
         .await?;
         if let Some(refusal) = evaluated.refusal {
@@ -477,6 +492,7 @@ pub(crate) async fn evaluate_rehome_preflight(
                     &network_bindings,
                     anti_affinity_group.as_deref(),
                     &candidate_id,
+                    handoff_operation_id,
                 )
                 .await?,
             );
@@ -534,13 +550,43 @@ pub(crate) async fn revalidate_rehome_preflight(
     input: &RehomePreflightInput,
     expected_destination_node_id: &str,
 ) -> Result<RehomePreflightDecision, ChvError> {
+    revalidate_rehome_preflight_excluding_migration(
+        pool,
+        migration_network_cidr,
+        input,
+        expected_destination_node_id,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Dispatch-time revalidation for a bound re-home migration. The bound
+/// migration row itself is excluded from the active-migration conflict check;
+/// any other non-terminal migration for the VM and every other strict
+/// preflight gate still refuse.
+pub(crate) async fn revalidate_rehome_preflight_excluding_migration(
+    pool: &StorePool,
+    migration_network_cidr: Option<chv_config::Ipv4Cidr>,
+    input: &RehomePreflightInput,
+    expected_destination_node_id: &str,
+    excluded_migration_id: Option<&str>,
+    handoff_operation_id: Option<&str>,
+) -> Result<RehomePreflightDecision, ChvError> {
     let pinned = RehomePreflightInput {
         vm_id: input.vm_id.clone(),
         source_node_id: input.source_node_id.clone(),
         explicit_target_node_id: Some(expected_destination_node_id.to_string()),
         now_ms: input.now_ms,
     };
-    evaluate_rehome_preflight(pool, migration_network_cidr, &pinned).await
+    evaluate_rehome_preflight_excluding_migration(
+        pool,
+        migration_network_cidr,
+        &pinned,
+        excluded_migration_id,
+        handoff_operation_id,
+    )
+    .await
 }
 
 fn parse_node_id(field: &str, value: &str) -> Result<NodeId, ChvError> {
@@ -591,29 +637,29 @@ async fn load_node_gate_facts(
 ) -> Result<Option<NodeGateFacts>, ChvError> {
     sqlx::query_as::<_, NodeGateFacts>(
         r#"
-        SELECT
-            n.node_id,
-            n.removed_at,
-            n.membership_state,
-            COALESCE(NULLIF(nds.desired_state, ''), 'TenantReady') AS desired_state,
-            COALESCE(NULLIF(nos.observed_state, ''), 'Unknown') AS observed_state,
-            nos.health_status,
-            nos.last_seen_at,
-            COALESCE(nds.scheduling_paused, 0) AS scheduling_paused,
-            CASE WHEN ni.node_id IS NULL THEN 0 ELSE 1 END AS has_inventory,
-            ni.last_reported_at AS inventory_last_reported_at,
-            ni.authority_mode,
-            ni.labels,
-            ni.storage_classes,
-            ni.network_capabilities,
-            ni.cpu_count,
-            ni.memory_bytes
-        FROM nodes n
-        LEFT JOIN node_observed_state nos ON nos.node_id = n.node_id
-        LEFT JOIN node_desired_state nds ON nds.node_id = n.node_id
-        LEFT JOIN node_inventory ni ON ni.node_id = n.node_id
-        WHERE n.node_id = ?
-        "#,
+    SELECT
+        n.node_id,
+        n.removed_at,
+        n.membership_state,
+        COALESCE(NULLIF(nds.desired_state, ''), 'TenantReady') AS desired_state,
+        COALESCE(NULLIF(nos.observed_state, ''), 'Unknown') AS observed_state,
+        nos.health_status,
+        nos.last_seen_at,
+        COALESCE(nds.scheduling_paused, 0) AS scheduling_paused,
+        CASE WHEN ni.node_id IS NULL THEN 0 ELSE 1 END AS has_inventory,
+        ni.last_reported_at AS inventory_last_reported_at,
+        ni.authority_mode,
+        ni.labels,
+        ni.storage_classes,
+        ni.network_capabilities,
+        ni.cpu_count,
+        ni.memory_bytes
+    FROM nodes n
+    LEFT JOIN node_observed_state nos ON nos.node_id = n.node_id
+    LEFT JOIN node_desired_state nds ON nds.node_id = n.node_id
+    LEFT JOIN node_inventory ni ON ni.node_id = n.node_id
+    WHERE n.node_id = ?
+    "#,
     )
     .bind(node_id)
     .fetch_optional(pool)
@@ -710,8 +756,8 @@ fn evaluate_node_gate(
             "MIGRATION_AUTHORITY_MODE_MISMATCH",
             format!(
                 "{label} node {} reported authority mode {:?}; re-home requires both source and \
-                 destination to report explicit {AUTHORITY_MODE_CORE_MANAGED} and never falls \
-                 back to the legacy lane",
+             destination to report explicit {AUTHORITY_MODE_CORE_MANAGED} and never falls \
+             back to the legacy lane",
                 facts.node_id,
                 facts.authority_mode.as_deref().unwrap_or("<missing>")
             ),
@@ -796,18 +842,18 @@ fn evaluate_node_gate(
 async fn load_vm_facts(pool: &StorePool, vm_id: &str) -> Result<VmRehomeFacts, ChvError> {
     let facts = sqlx::query_as::<_, VmRehomeFacts>(
         r#"
-        SELECT
-            v.node_id,
-            vds.target_node_id,
-            vds.cpu_count,
-            vds.memory_bytes,
-            vds.desired_power_state,
-            (SELECT vos.node_id FROM vm_observed_state vos WHERE vos.vm_id = v.vm_id)
-                AS observed_node_id
-        FROM vms v
-        JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
-        WHERE v.vm_id = ?
-        "#,
+    SELECT
+        v.node_id,
+        vds.target_node_id,
+        vds.cpu_count,
+        vds.memory_bytes,
+        vds.desired_power_state,
+        (SELECT vos.node_id FROM vm_observed_state vos WHERE vos.vm_id = v.vm_id)
+            AS observed_node_id
+    FROM vms v
+    JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+    WHERE v.vm_id = ?
+    "#,
     )
     .bind(vm_id)
     .fetch_optional(pool)
@@ -833,12 +879,12 @@ async fn load_attached_volumes(
     }
     let rows = sqlx::query_as::<_, Row>(
         r#"
-        SELECT v.volume_id, v.capacity_bytes, v.storage_class
-        FROM volume_desired_state vds
-        JOIN volumes v ON v.volume_id = vds.volume_id
-        WHERE vds.attached_vm_id = ?
-        ORDER BY v.volume_id
-        "#,
+    SELECT v.volume_id, v.capacity_bytes, v.storage_class
+    FROM volume_desired_state vds
+    JOIN volumes v ON v.volume_id = vds.volume_id
+    WHERE vds.attached_vm_id = ?
+    ORDER BY v.volume_id
+    "#,
     )
     .bind(vm_id)
     .fetch_all(pool)
@@ -862,21 +908,21 @@ async fn load_network_bindings(
 ) -> Result<Vec<NetworkBindingFact>, ChvError> {
     sqlx::query_as::<_, NetworkBindingFact>(
         r#"
-        SELECT
-            n.network_id,
-            n.network_class,
-            n.uplink_iface,
-            n.dhcp_mode,
-            n.mtu,
-            n.role,
-            n.migratable,
-            n.l2_segment_id,
-            n.vlan_id
-        FROM vm_nic_desired_state vn
-        JOIN networks n ON n.network_id = vn.network_id
-        WHERE vn.vm_id = ?
-        ORDER BY n.network_id
-        "#,
+    SELECT
+        n.network_id,
+        n.network_class,
+        n.uplink_iface,
+        n.dhcp_mode,
+        n.mtu,
+        n.role,
+        n.migratable,
+        n.l2_segment_id,
+        n.vlan_id
+    FROM vm_nic_desired_state vn
+    JOIN networks n ON n.network_id = vn.network_id
+    WHERE vn.vm_id = ?
+    ORDER BY n.network_id
+    "#,
     )
     .bind(vm_id)
     .fetch_all(pool)
@@ -919,6 +965,7 @@ async fn load_destination_node_ids(
 async fn check_active_migration(
     pool: &StorePool,
     vm_id: &str,
+    excluded_migration_id: Option<&str>,
 ) -> Result<Option<PreflightRefusal>, ChvError> {
     let migrations = MigrationRepository::new(pool.clone())
         .list_non_terminal()
@@ -926,7 +973,10 @@ async fn check_active_migration(
         .map_err(|error| ChvError::Internal {
             reason: format!("failed to read non-terminal migrations for {vm_id}: {error}"),
         })?;
-    if let Some(row) = migrations.into_iter().find(|row| row.vm_id == vm_id) {
+    if let Some(row) = migrations
+        .into_iter()
+        .find(|row| row.vm_id == vm_id && excluded_migration_id != Some(row.migration_id.as_str()))
+    {
         return Ok(Some(PreflightRefusal::new(
             "MIGRATION_IN_PROGRESS",
             format!(
@@ -974,7 +1024,7 @@ async fn check_destination_capacity(
     {
         return Ok(capacity_refusal(format!(
             "destination node {} does not advertise storage class nfs in fresh inventory \
-             (storage_classes={:?})",
+         (storage_classes={:?})",
             destination_facts.node_id, destination_facts.storage_classes
         )));
     }
@@ -994,13 +1044,13 @@ async fn check_destination_capacity(
 
     let (committed_cpu, committed_memory): (i64, i64) = sqlx::query_as(
         r#"
-        SELECT
-            COALESCE(SUM(COALESCE(vds.cpu_count, 0)), 0),
-            COALESCE(SUM(COALESCE(vds.memory_bytes, 0)), 0)
-        FROM live_vms v
-        JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
-        WHERE COALESCE(vds.target_node_id, v.node_id) = ?
-        "#,
+    SELECT
+        COALESCE(SUM(COALESCE(vds.cpu_count, 0)), 0),
+        COALESCE(SUM(COALESCE(vds.memory_bytes, 0)), 0)
+    FROM live_vms v
+    JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+    WHERE COALESCE(vds.target_node_id, v.node_id) = ?
+    "#,
     )
     .bind(destination_facts.node_id.as_str())
     .fetch_one(pool)
@@ -1026,7 +1076,7 @@ async fn check_destination_capacity(
     if required_cpu > total_cpu {
         return Ok(capacity_refusal(format!(
             "destination node {} lacks vCPU headroom: committed {committed_cpu} + requested \
-             {vm_cpu} = {required_cpu} > inventory {total_cpu}",
+         {vm_cpu} = {required_cpu} > inventory {total_cpu}",
             destination_facts.node_id
         )));
     }
@@ -1042,8 +1092,8 @@ async fn check_destination_capacity(
     if required_memory > total_memory {
         return Ok(capacity_refusal(format!(
             "destination node {} lacks memory headroom: committed {committed_memory} + vm \
-             {vm_memory} + migration overhead {REHOME_MIGRATION_MEMORY_OVERHEAD_BYTES} = \
-             {required_memory} > inventory {total_memory}",
+         {vm_memory} + migration overhead {REHOME_MIGRATION_MEMORY_OVERHEAD_BYTES} = \
+         {required_memory} > inventory {total_memory}",
             destination_facts.node_id
         )));
     }
@@ -1090,14 +1140,14 @@ async fn check_destination_capacity(
     if !mount.is_fresh(now_ms, NFS_MOUNT_STALE_AFTER_MS) {
         return Ok(capacity_refusal(format!(
             "destination node {} NFS facts are stale or future-dated (validated_unix_ms={}, \
-             now_ms={now_ms}, max age {NFS_MOUNT_STALE_AFTER_MS} ms)",
+         now_ms={now_ms}, max age {NFS_MOUNT_STALE_AFTER_MS} ms)",
             destination_facts.node_id, mount.validated_unix_ms
         )));
     }
     if !mount.is_eligible() {
         return Ok(capacity_refusal(format!(
             "destination node {} NFS export is not eligible (status={}, writable={}, \
-             sparse_capable={})",
+         sparse_capable={})",
             destination_facts.node_id,
             mount.status.as_str(),
             mount.writable,
@@ -1107,7 +1157,7 @@ async fn check_destination_capacity(
     if mount.available_bytes < 0 || mount.available_bytes < required_storage {
         return Ok(capacity_refusal(format!(
             "destination node {} export has insufficient free space: available {} < required {} \
-             (attached volumes {} + NFS headroom {})",
+         (attached volumes {} + NFS headroom {})",
             destination_facts.node_id,
             mount.available_bytes,
             required_storage,
@@ -1138,8 +1188,8 @@ fn parse_cpu_baseline(labels: Option<&str>) -> Result<String, String> {
     }
     if token.len() > MAX_CPU_BASELINE_TOKEN_LEN {
         return Err(format!(
-            "labels key {REHOME_CPU_BASELINE_LABEL:?} exceeds {MAX_CPU_BASELINE_TOKEN_LEN} characters"
-        ));
+        "labels key {REHOME_CPU_BASELINE_LABEL:?} exceeds {MAX_CPU_BASELINE_TOKEN_LEN} characters"
+    ));
     }
     if !token.bytes().all(|byte| {
         byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-' | b'+')
@@ -1179,7 +1229,7 @@ fn check_cpu_baseline(
             "MIGRATION_CPU_INCOMPATIBLE",
             format!(
                 "source node {} CPU baseline {source:?} differs from destination node {} CPU \
-                 baseline {destination:?}",
+             baseline {destination:?}",
                 source_facts.node_id, destination_facts.node_id
             ),
         ));
@@ -1233,7 +1283,7 @@ fn check_network_bindings(
                 "MIGRATION_UNSUPPORTED_NETWORK",
                 format!(
                     "destination node {} does not offer network class {:?} required by network \
-                     {} (advertised: {})",
+                 {} (advertised: {})",
                     destination_facts.node_id,
                     binding.class(),
                     binding.network_id,
@@ -1246,7 +1296,7 @@ fn check_network_bindings(
                 "MIGRATION_UNSUPPORTED_NETWORK",
                 format!(
                     "destination node {} does not advertise uplink {:?} required by network {} \
-                     (advertised: {})",
+                 (advertised: {})",
                     destination_facts.node_id,
                     binding.uplink(),
                     binding.network_id,
@@ -1306,7 +1356,7 @@ fn map_placement_error(
                 "MIGRATION_ANTI_AFFINITY",
                 format!(
                     "destination node {node_id} violates anti-affinity group {group_id:?} \
-                     for the migrating VM"
+                 for the migrating VM"
                 ),
             ),
             PlacementRefusal::NodeNotFound { node_id } => PreflightRefusal::new(
@@ -1350,14 +1400,14 @@ fn map_placement_error(
                 "MIGRATION_PRECONDITION_FAILED",
                 format!(
                     "explicit destination placement was ambiguous ({schedulable_nodes} \
-                         schedulable nodes)"
+                     schedulable nodes)"
                 ),
             ),
             PlacementRefusal::StaleGeneration { expected, current } => PreflightRefusal::new(
                 "MIGRATION_PRECONDITION_FAILED",
                 format!(
                     "stale placement generation during preflight: expected {expected}, current \
-                     {current}"
+                 {current}"
                 ),
             ),
         }),
@@ -1375,15 +1425,15 @@ async fn check_anti_affinity_conflict(
     };
     let live_conflict: Option<String> = sqlx::query_scalar(
         r#"
-        SELECT m.vm_id
-        FROM anti_affinity_members m
-        JOIN live_vms v ON v.vm_id = m.vm_id
-        LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
-        WHERE m.group_id = ?
-          AND m.vm_id != ?
-          AND COALESCE(vds.target_node_id, v.node_id) = ?
-        LIMIT 1
-        "#,
+    SELECT m.vm_id
+    FROM anti_affinity_members m
+    JOIN live_vms v ON v.vm_id = m.vm_id
+    LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+    WHERE m.group_id = ?
+      AND m.vm_id != ?
+      AND COALESCE(vds.target_node_id, v.node_id) = ?
+    LIMIT 1
+    "#,
     )
     .bind(group_id)
     .bind(vm_id)
@@ -1398,21 +1448,21 @@ async fn check_anti_affinity_conflict(
             "MIGRATION_ANTI_AFFINITY",
             format!(
                 "anti-affinity group {group_id:?} already has live member {other_vm_id} on \
-                 destination node {destination_node_id}"
+             destination node {destination_node_id}"
             ),
         )));
     }
     let migration_conflict: Option<String> = sqlx::query_scalar(
         r#"
-        SELECT m.vm_id
-        FROM anti_affinity_members m
-        JOIN migrations mg ON mg.vm_id = m.vm_id
-        WHERE m.group_id = ?
-          AND m.vm_id != ?
-          AND mg.destination_node_id = ?
-          AND mg.phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
-        LIMIT 1
-        "#,
+    SELECT m.vm_id
+    FROM anti_affinity_members m
+    JOIN migrations mg ON mg.vm_id = m.vm_id
+    WHERE m.group_id = ?
+      AND m.vm_id != ?
+      AND mg.destination_node_id = ?
+      AND mg.phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
+    LIMIT 1
+    "#,
     )
     .bind(group_id)
     .bind(vm_id)
@@ -1427,7 +1477,7 @@ async fn check_anti_affinity_conflict(
             "MIGRATION_ANTI_AFFINITY",
             format!(
                 "anti-affinity group {group_id:?} has member {other_vm_id} with a non-terminal \
-                 migration targeting destination node {destination_node_id}"
+             migration targeting destination node {destination_node_id}"
             ),
         )));
     }
@@ -1450,7 +1500,7 @@ fn check_destination_conflict(
             "MIGRATION_DEST_CONFLICT",
             format!(
                 "vm observed state names destination node {destination_node_id}; refusing a \
-                 destination that already has same-VM evidence"
+             destination that already has same-VM evidence"
             ),
         ));
     }
@@ -1459,7 +1509,7 @@ fn check_destination_conflict(
             "MIGRATION_DEST_CONFLICT",
             format!(
                 "vm desired placement already targets destination node {destination_node_id}; \
-                 refusing a same-VM destination conflict"
+             refusing a same-VM destination conflict"
             ),
         ));
     }
@@ -1480,6 +1530,7 @@ async fn evaluate_destination_candidate(
     network_bindings: &[NetworkBindingFact],
     anti_affinity_group: Option<&str>,
     destination_node_id: &str,
+    handoff_operation_id: Option<&str>,
 ) -> Result<DestinationCandidateEval, ChvError> {
     let Some(destination_facts) = load_node_gate_facts(pool, destination_node_id).await? else {
         return Ok(DestinationCandidateEval::refused(
@@ -1550,8 +1601,14 @@ async fn evaluate_destination_candidate(
         Err(other) => return Err(other),
     }
 
-    if let Some(refusal) =
-        check_volume_leases(pool, volumes, source_node, &destination_node).await?
+    if let Some(refusal) = check_volume_leases(
+        pool,
+        volumes,
+        source_node,
+        &destination_node,
+        handoff_operation_id,
+    )
+    .await?
     {
         return Ok(DestinationCandidateEval::refused(
             destination_node_id,
@@ -1634,6 +1691,7 @@ async fn check_volume_leases(
     volumes: &[AttachedVolumeFact],
     source_node_id: &NodeId,
     destination_node_id: &NodeId,
+    handoff_operation_id: Option<&str>,
 ) -> Result<Option<PreflightRefusal>, ChvError> {
     if volumes.is_empty() {
         return Ok(None);
@@ -1648,7 +1706,12 @@ async fn check_volume_leases(
     }
     let repository = VolumeLeaseRepository::new(pool.clone());
     match repository
-        .preflight_uniform_handoff(&volume_ids, source_node_id, destination_node_id, None)
+        .preflight_uniform_handoff(
+            &volume_ids,
+            source_node_id,
+            destination_node_id,
+            handoff_operation_id,
+        )
         .await
     {
         Ok(_epoch) => Ok(None),
@@ -1656,7 +1719,7 @@ async fn check_volume_leases(
             Err(ChvError::Internal {
                 reason: format!(
                     "failed to read uniform volume handoff lease evidence for destination \
-                     {destination_node_id}: {error}"
+                 {destination_node_id}: {error}"
                 ),
             })
         }
@@ -1664,7 +1727,7 @@ async fn check_volume_leases(
             "MIGRATION_LEASE_CONFLICT",
             format!(
                 "attached volumes cannot establish one uniform positive handoff epoch from \
-                 source {source_node_id} to destination {destination_node_id}: {error}"
+             source {source_node_id} to destination {destination_node_id}: {error}"
             ),
         ))),
     }

@@ -473,6 +473,31 @@ impl NodeRehomeNodeSummary {
     }
 }
 
+/// Stable cursor for bounded actionable convergence candidate pages
+/// ordered by `(entry.updated_at, plan_id, vm_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeRehomeConvergenceCursor {
+    pub entry_updated_at: String,
+    pub plan_id: String,
+    pub vm_id: String,
+}
+
+/// Stable cursor for bounded unresolved plan pages ordered by
+/// `(updated_at, plan_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeRehomePlanListCursor {
+    pub updated_at: String,
+    pub plan_id: String,
+}
+
+/// Stable cursor for bounded per-plan entry pages ordered by
+/// `(created_at, vm_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeRehomePlanEntryCursor {
+    pub created_at: String,
+    pub vm_id: String,
+}
+
 /// Lifecycle/maintenance refusal projection for one node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeRehomeNodeActivity {
@@ -952,6 +977,46 @@ impl NodeRehomeRepository {
         Ok(row)
     }
 
+    /// Additive read-only lookup of the exact plan/entry bound to one Core
+    /// migration id. Returns `None` for ordinary (non-re-home) migrations; an
+    /// inconsistent/ambiguous binding fails closed instead of guessing.
+    pub async fn find_bound_entry_for_migration(
+        &self,
+        migration_id: &str,
+    ) -> Result<Option<(NodeRehomePlanRow, NodeRehomePlanEntryRow)>, StoreError> {
+        let migration_id = migration_id.trim();
+        if migration_id.is_empty() {
+            return Ok(None);
+        }
+        let entry_sql = format!(
+            "SELECT {ENTRY_COLUMNS} FROM node_rehome_plan_entries \
+             WHERE migration_id = ? ORDER BY created_at ASC, plan_id ASC, vm_id ASC"
+        );
+        let mut entries =
+            sqlx::query_as::<_, NodeRehomePlanEntryRow>(sqlx::AssertSqlSafe(entry_sql))
+                .bind(migration_id)
+                .fetch_all(&self.pool)
+                .await?;
+        if entries.len() > 1 {
+            return Err(StoreError::Conflict {
+                entity: "node_rehome_plan_entry",
+                id: migration_id.to_string(),
+                reason: "multiple re-home entries claim the same migration_id".to_string(),
+            });
+        }
+        let Some(entry) = entries.pop() else {
+            return Ok(None);
+        };
+        let plan = self
+            .get_plan(&entry.plan_id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "node_rehome_plan",
+                id: entry.plan_id.clone(),
+            })?;
+        Ok(Some((plan, entry)))
+    }
+
     pub async fn find_unresolved_plan_for_node(
         &self,
         node_id: &str,
@@ -1076,6 +1141,140 @@ impl NodeRehomeRepository {
                 .fetch_one(&self.pool)
                 .await?;
         Ok(count)
+    }
+
+    /// Actionable-only bounded convergence page. `Pending`/`Blocked` entries
+    /// are deliberately excluded so large waiting sets cannot starve
+    /// `Preflighting`, `Migrating`, or `NeedsAttention` convergence work.
+    pub async fn list_actionable_convergence_candidates_page(
+        &self,
+        after: Option<&NodeRehomeConvergenceCursor>,
+        limit: i64,
+    ) -> Result<Vec<NodeRehomeConvergenceCandidate>, StoreError> {
+        if !(1..=1000).contains(&limit) {
+            return Err(invalid("limit must be 1..=1000"));
+        }
+        let select = r#"
+            SELECT p.plan_id, p.node_id, p.state AS plan_state,
+                   p.generation AS plan_generation,
+                   e.vm_id, e.state AS entry_state,
+                   e.generation AS entry_generation,
+                   e.migration_id, e.destination_node_id,
+                   e.updated_at AS entry_updated_at
+            FROM node_rehome_plan_entries e
+            JOIN node_rehome_plans p ON p.plan_id = e.plan_id
+            WHERE e.state IN ('Preflighting', 'Migrating', 'NeedsAttention')
+        "#;
+        let rows = if let Some(cursor) = after {
+            let sql = format!(
+                "{select}
+                 AND (
+                     e.updated_at > ?
+                     OR (e.updated_at = ? AND p.plan_id > ?)
+                     OR (e.updated_at = ? AND p.plan_id = ? AND e.vm_id > ?)
+                 )
+                 ORDER BY e.updated_at ASC, p.plan_id ASC, e.vm_id ASC
+                 LIMIT ?"
+            );
+            sqlx::query_as::<_, NodeRehomeConvergenceCandidate>(sqlx::AssertSqlSafe(sql))
+                .bind(&cursor.entry_updated_at)
+                .bind(&cursor.entry_updated_at)
+                .bind(&cursor.plan_id)
+                .bind(&cursor.entry_updated_at)
+                .bind(&cursor.plan_id)
+                .bind(&cursor.vm_id)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+        } else {
+            let sql = format!(
+                "{select}
+                 ORDER BY e.updated_at ASC, p.plan_id ASC, e.vm_id ASC
+                 LIMIT ?"
+            );
+            sqlx::query_as::<_, NodeRehomeConvergenceCandidate>(sqlx::AssertSqlSafe(sql))
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+        };
+        Ok(rows)
+    }
+
+    /// Bounded unresolved-plan page ordered by `(updated_at, plan_id)`.
+    pub async fn list_unresolved_plans_page(
+        &self,
+        after: Option<&NodeRehomePlanListCursor>,
+        limit: i64,
+    ) -> Result<Vec<NodeRehomePlanRow>, StoreError> {
+        if !(1..=1000).contains(&limit) {
+            return Err(invalid("limit must be 1..=1000"));
+        }
+        let rows = if let Some(cursor) = after {
+            let sql = format!(
+                "SELECT {PLAN_COLUMNS} FROM node_rehome_plans \
+                 WHERE state IN ('Active', 'Blocked', 'NeedsAttention') \
+                   AND (updated_at > ? OR (updated_at = ? AND plan_id > ?)) \
+                 ORDER BY updated_at ASC, plan_id ASC LIMIT ?"
+            );
+            sqlx::query_as::<_, NodeRehomePlanRow>(sqlx::AssertSqlSafe(sql))
+                .bind(&cursor.updated_at)
+                .bind(&cursor.updated_at)
+                .bind(&cursor.plan_id)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+        } else {
+            let sql = format!(
+                "SELECT {PLAN_COLUMNS} FROM node_rehome_plans \
+                 WHERE state IN ('Active', 'Blocked', 'NeedsAttention') \
+                 ORDER BY updated_at ASC, plan_id ASC LIMIT ?"
+            );
+            sqlx::query_as::<_, NodeRehomePlanRow>(sqlx::AssertSqlSafe(sql))
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+        };
+        Ok(rows)
+    }
+
+    /// Bounded per-plan entry page ordered by `(created_at, vm_id)`.
+    pub async fn list_entries_for_plan_page(
+        &self,
+        plan_id: &str,
+        after: Option<&NodeRehomePlanEntryCursor>,
+        limit: i64,
+    ) -> Result<Vec<NodeRehomePlanEntryRow>, StoreError> {
+        let plan_id = required_trimmed("plan_id", plan_id)?;
+        if !(1..=1000).contains(&limit) {
+            return Err(invalid("limit must be 1..=1000"));
+        }
+        let rows = if let Some(cursor) = after {
+            let sql = format!(
+                "SELECT {ENTRY_COLUMNS} FROM node_rehome_plan_entries \
+                 WHERE plan_id = ? \
+                   AND (created_at > ? OR (created_at = ? AND vm_id > ?)) \
+                 ORDER BY created_at ASC, vm_id ASC LIMIT ?"
+            );
+            sqlx::query_as::<_, NodeRehomePlanEntryRow>(sqlx::AssertSqlSafe(sql))
+                .bind(&plan_id)
+                .bind(&cursor.created_at)
+                .bind(&cursor.created_at)
+                .bind(&cursor.vm_id)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+        } else {
+            let sql = format!(
+                "SELECT {ENTRY_COLUMNS} FROM node_rehome_plan_entries \
+                 WHERE plan_id = ? ORDER BY created_at ASC, vm_id ASC LIMIT ?"
+            );
+            sqlx::query_as::<_, NodeRehomePlanEntryRow>(sqlx::AssertSqlSafe(sql))
+                .bind(&plan_id)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+        };
+        Ok(rows)
     }
 
     pub async fn list_entries_for_vm(
@@ -4262,5 +4461,373 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(refused, StoreError::Conflict { .. }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_entry_direct(
+        conn: &mut sqlx::SqliteConnection,
+        plan_id: &str,
+        source_node_id: &str,
+        vm_id: &str,
+        state: &str,
+        updated_at: &str,
+        destination_node_id: Option<&str>,
+        migration_id: Option<&str>,
+    ) {
+        sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?, ?, ?)")
+            .bind(vm_id)
+            .bind(source_node_id)
+            .bind(vm_id)
+            .execute(&mut *conn)
+            .await
+            .expect("seed direct vm");
+        let migrating = state == "Migrating";
+        let operation_id = migration_id.map(|id| format!("op-{id}"));
+        let placement_generation = migrating.then_some(PLACEMENT_GEN);
+        let source_version = migrating.then_some(SRC_VER);
+        let destination_version = migrating.then_some(DST_VER);
+        let handoff_epoch = migrating.then_some(HANDOFF_EPOCH);
+        let refusal_code = (state == "Blocked").then_some("TEST_BLOCKED");
+        let refusal_reason = match state {
+            "Blocked" | "NeedsAttention" => Some("direct test refusal"),
+            _ => None,
+        };
+        let error_message = (state == "NeedsAttention").then_some("direct test attention");
+        sqlx::query(
+            r#"INSERT INTO node_rehome_plan_entries (
+                   plan_id, vm_id, state, destination_node_id, migration_id,
+                   operation_id, placement_generation, source_expected_vm_version,
+                   destination_expected_vm_version, handoff_epoch, refusal_code,
+                   refusal_reason, error_message, created_at, updated_at, generation
+               ) VALUES (
+                   ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1
+               )"#,
+        )
+        .bind(plan_id)
+        .bind(vm_id)
+        .bind(state)
+        .bind(destination_node_id)
+        .bind(migration_id)
+        .bind(operation_id)
+        .bind(placement_generation)
+        .bind(source_version)
+        .bind(destination_version)
+        .bind(handoff_epoch)
+        .bind(refusal_code)
+        .bind(refusal_reason)
+        .bind(error_message)
+        .bind(updated_at)
+        .bind(updated_at)
+        .execute(&mut *conn)
+        .await
+        .expect("seed direct rehome entry");
+    }
+
+    #[tokio::test]
+    async fn actionable_convergence_pages_are_not_starved_by_large_pending_blocked_backlog() {
+        let db = TestDb::new().await;
+        let repo = NodeRehomeRepository::new(db.pool.clone());
+        seed_node(&db.pool, SRC).await;
+        seed_node(&db.pool, DST).await;
+        for node in ["node-preflight", "node-migrating", "node-attention"] {
+            seed_node(&db.pool, node).await;
+        }
+        repo.create_or_reuse_plan(
+            &plan_input("plan-backlog", SRC, Some(DST), "op-backlog"),
+            None,
+        )
+        .await
+        .unwrap();
+        for (plan_id, node_id) in [
+            ("plan-preflight", "node-preflight"),
+            ("plan-migrating", "node-migrating"),
+            ("plan-attention", "node-attention"),
+        ] {
+            repo.create_or_reuse_plan(
+                &plan_input(plan_id, node_id, Some(DST), &format!("op-{plan_id}")),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        let old = "2020-01-01T00:00:00Z";
+        let actionable_at = "2024-01-01T00:00:00Z";
+        let mut tx = db.pool.begin().await.expect("begin seed transaction");
+        for index in 0..501 {
+            insert_entry_direct(
+                &mut tx,
+                "plan-backlog",
+                SRC,
+                &format!("vm-pending-{index:04}"),
+                "Pending",
+                old,
+                None,
+                None,
+            )
+            .await;
+        }
+        for index in 0..501 {
+            insert_entry_direct(
+                &mut tx,
+                "plan-backlog",
+                SRC,
+                &format!("vm-blocked-{index:04}"),
+                "Blocked",
+                old,
+                None,
+                None,
+            )
+            .await;
+        }
+        insert_entry_direct(
+            &mut tx,
+            "plan-preflight",
+            "node-preflight",
+            "vm-preflight",
+            "Preflighting",
+            actionable_at,
+            Some(DST),
+            None,
+        )
+        .await;
+        insert_entry_direct(
+            &mut tx,
+            "plan-migrating",
+            "node-migrating",
+            "vm-migrating",
+            "Migrating",
+            actionable_at,
+            Some(DST),
+            Some("mig-direct-migrating"),
+        )
+        .await;
+        insert_entry_direct(
+            &mut tx,
+            "plan-attention",
+            "node-attention",
+            "vm-attention",
+            "NeedsAttention",
+            actionable_at,
+            Some(DST),
+            None,
+        )
+        .await;
+        tx.commit().await.expect("commit seed transaction");
+
+        // Legacy unbounded projection with a small limit is still dominated by
+        // the oldest waiting backlog.
+        let legacy = repo.list_convergence_candidates(10).await.unwrap();
+        assert_eq!(legacy.len(), 10);
+        assert!(legacy
+            .iter()
+            .all(|row| matches!(row.entry_state.as_str(), "Pending" | "Blocked")));
+
+        // Actionable-only pagination never sees the waiting backlog even with
+        // >500 Pending and >500 Blocked rows sorted ahead of actionable work.
+        let page = repo
+            .list_actionable_convergence_candidates_page(None, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 3, "all actionable states must be reachable");
+        let states: Vec<&str> = page.iter().map(|row| row.entry_state.as_str()).collect();
+        assert_eq!(states, vec!["NeedsAttention", "Migrating", "Preflighting"]);
+        assert!(page.iter().all(|row| row.plan_id != "plan-backlog"));
+
+        // Each actionable row is paginated exactly once using the composite
+        // cursor even when timestamps tie.
+        let mut seen = Vec::new();
+        let mut cursor: Option<NodeRehomeConvergenceCursor> = None;
+        loop {
+            let batch = repo
+                .list_actionable_convergence_candidates_page(cursor.as_ref(), 1)
+                .await
+                .unwrap();
+            let Some(last) = batch.last() else {
+                break;
+            };
+            let next_cursor = NodeRehomeConvergenceCursor {
+                entry_updated_at: last.entry_updated_at.clone(),
+                plan_id: last.plan_id.clone(),
+                vm_id: last.vm_id.clone(),
+            };
+            seen.extend(batch.into_iter().map(|row| row.vm_id));
+            cursor = Some(next_cursor);
+        }
+        assert_eq!(seen, vec!["vm-attention", "vm-migrating", "vm-preflight"]);
+    }
+
+    #[tokio::test]
+    async fn bounded_plan_entry_and_binding_queries_keep_stable_cursors() {
+        let db = TestDb::new().await;
+        let repo = NodeRehomeRepository::new(db.pool.clone());
+        for node in [SRC, DST, "node-b", "node-c"] {
+            seed_node(&db.pool, node).await;
+        }
+        for (plan_id, node_id) in [("plan-1", SRC), ("plan-2", "node-b"), ("plan-3", "node-c")] {
+            repo.create_or_reuse_plan(
+                &plan_input(plan_id, node_id, Some(DST), &format!("op-{plan_id}")),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let timestamp = "2024-02-03T04:05:06Z";
+        let mut tx = db.pool.begin().await.expect("begin seed transaction");
+        for index in 0..5 {
+            insert_entry_direct(
+                &mut tx,
+                "plan-1",
+                SRC,
+                &format!("vm-entry-{index}"),
+                "Pending",
+                timestamp,
+                None,
+                None,
+            )
+            .await;
+        }
+        for (plan_id, node_id, vm_id, state, migration_id) in [
+            ("plan-1", SRC, "vm-attn-1", "NeedsAttention", None),
+            (
+                "plan-2",
+                "node-b",
+                "vm-attn-2",
+                "Migrating",
+                Some("mig-bind-shared"),
+            ),
+            ("plan-3", "node-c", "vm-attn-3", "NeedsAttention", None),
+        ] {
+            insert_entry_direct(
+                &mut tx,
+                plan_id,
+                node_id,
+                vm_id,
+                state,
+                timestamp,
+                Some(DST),
+                migration_id,
+            )
+            .await;
+        }
+        tx.commit().await.expect("commit seed transaction");
+
+        assert!(matches!(
+            repo.list_unresolved_plans_page(None, 0).await,
+            Err(StoreError::InvalidConfiguration { .. })
+        ));
+        assert!(matches!(
+            repo.list_entries_for_plan_page("plan-1", None, 1001).await,
+            Err(StoreError::InvalidConfiguration { .. })
+        ));
+
+        let all_plans: Vec<String> = repo
+            .list_unresolved_plans()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|plan| plan.plan_id)
+            .collect();
+        let mut paged_plans = Vec::new();
+        let mut plan_cursor: Option<NodeRehomePlanListCursor> = None;
+        loop {
+            let page = repo
+                .list_unresolved_plans_page(plan_cursor.as_ref(), 2)
+                .await
+                .unwrap();
+            let Some(last) = page.last() else {
+                break;
+            };
+            let next_cursor = NodeRehomePlanListCursor {
+                updated_at: last.updated_at.clone(),
+                plan_id: last.plan_id.clone(),
+            };
+            paged_plans.extend(page.into_iter().map(|plan| plan.plan_id));
+            plan_cursor = Some(next_cursor);
+        }
+        assert_eq!(paged_plans, all_plans);
+        assert_eq!(paged_plans.len(), 3);
+
+        let all_entries: Vec<String> = repo
+            .list_entries_for_plan("plan-1")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.vm_id)
+            .collect();
+        let mut paged_entries = Vec::new();
+        let mut entry_cursor: Option<NodeRehomePlanEntryCursor> = None;
+        loop {
+            let page = repo
+                .list_entries_for_plan_page("plan-1", entry_cursor.as_ref(), 2)
+                .await
+                .unwrap();
+            let Some(last) = page.last() else {
+                break;
+            };
+            let next_cursor = NodeRehomePlanEntryCursor {
+                created_at: last.created_at.clone(),
+                vm_id: last.vm_id.clone(),
+            };
+            paged_entries.extend(page.into_iter().map(|entry| entry.vm_id));
+            entry_cursor = Some(next_cursor);
+        }
+        assert_eq!(paged_entries, all_entries);
+        assert_eq!(paged_entries.len(), 6);
+
+        let mut actionable = Vec::new();
+        let mut action_cursor: Option<NodeRehomeConvergenceCursor> = None;
+        loop {
+            let page = repo
+                .list_actionable_convergence_candidates_page(action_cursor.as_ref(), 2)
+                .await
+                .unwrap();
+            let Some(last) = page.last() else {
+                break;
+            };
+            let next_cursor = NodeRehomeConvergenceCursor {
+                entry_updated_at: last.entry_updated_at.clone(),
+                plan_id: last.plan_id.clone(),
+                vm_id: last.vm_id.clone(),
+            };
+            actionable.extend(page.into_iter().map(|row| row.plan_id));
+            action_cursor = Some(next_cursor);
+        }
+        assert_eq!(actionable, vec!["plan-1", "plan-2", "plan-3"]);
+
+        assert!(repo
+            .find_bound_entry_for_migration("")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(repo
+            .find_bound_entry_for_migration("mig-ordinary")
+            .await
+            .unwrap()
+            .is_none());
+        let (plan, entry) = repo
+            .find_bound_entry_for_migration("mig-bind-shared")
+            .await
+            .unwrap()
+            .expect("bound entry found");
+        assert_eq!(plan.plan_id, "plan-2");
+        assert_eq!(entry.vm_id, "vm-attn-2");
+
+        // Two entries claiming one migration id fail closed as Conflict.
+        sqlx::query(
+            "UPDATE node_rehome_plan_entries SET migration_id = 'mig-bind-shared', \
+             operation_id = 'op-mig-bind-shared', placement_generation = 3, \
+             source_expected_vm_version = 7, destination_expected_vm_version = 7, \
+             handoff_epoch = 4, destination_node_id = ? \
+             WHERE plan_id = 'plan-3' AND vm_id = 'vm-attn-3'",
+        )
+        .bind(DST)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            repo.find_bound_entry_for_migration("mig-bind-shared").await,
+            Err(StoreError::Conflict { .. })
+        ));
     }
 }

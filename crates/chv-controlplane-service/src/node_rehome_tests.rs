@@ -2,10 +2,11 @@
 
 use chv_controlplane_store::test_util::TestDb;
 use chv_controlplane_store::{
-    CancelNodeRehomePlanInput, DesiredStateRepository, EventRepository, LeasePurpose,
-    MigrationEndpointInput, MigrationEndpointRepository, MigrationRepository, NfsMountInput,
-    NfsMountRepository, NfsMountStatus, NodeRehomePlanEntryRow, NodeRehomePlanRow,
-    NodeRehomePlanState, NodeRehomeRepository, NodeRepository, OperationRepository,
+    AddNodeRehomePlanEntryInput, CancelNodeRehomePlanInput, CreateNodeRehomePlanInput,
+    DesiredStateRepository, EventRepository, LeasePurpose, MigrationEndpointInput,
+    MigrationEndpointRepository, MigrationRepository, NfsMountInput, NfsMountRepository,
+    NfsMountStatus, NodeRehomePlanEntryRow, NodeRehomePlanRow, NodeRehomePlanState,
+    NodeRehomeRepository, NodeRepository, OperationRepository,
     ResolveNodeRehomeEntryAttentionInput, ResolveNodeRehomePlanInput, SendInvocation,
     StartNodeRehomeEntryPreflightInput, StorePool, VolumeLeaseRepository, AUDIT_OUTCOME_SUCCESS,
     DESIRED_GENERATION_AUTO,
@@ -781,6 +782,39 @@ fn rendered_metric_with_labels(text: &str, metric: &str, labels: &[(&str, &str)]
                 .iter()
                 .all(|(key, value)| head.contains(&format!("{key}=\"{value}\"")))
     })
+}
+
+fn rendered_metric_sample(text: &str, metric: &str, labels: &[(&str, &str)]) -> Option<f64> {
+    text.lines().find_map(|line| {
+        let (head, value) = line.rsplit_once(' ')?;
+        if head != metric && !head.starts_with(&format!("{metric}{{")) {
+            return None;
+        }
+        if !labels
+            .iter()
+            .all(|(key, value)| head.contains(&format!("{key}=\"{value}\"")))
+        {
+            return None;
+        }
+        value.parse::<f64>().ok()
+    })
+}
+
+fn local_metrics_runtime<T, Fut>(
+    future: impl FnOnce(metrics_exporter_prometheus::PrometheusHandle) -> Fut,
+) -> (T, String)
+where
+    Fut: std::future::Future<Output = T>,
+{
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build current-thread runtime");
+    let output =
+        metrics::with_local_recorder(&recorder, || runtime.block_on(future(handle.clone())));
+    (output, handle.render())
 }
 
 #[tokio::test]
@@ -2577,6 +2611,34 @@ async fn audit_outbox_is_allowlisted_unique_and_metrics_use_canonical_names() {
         "idempotent no-op enqueued audit"
     );
     assert_rehome_audit_rows_allowlisted_and_unique(&rows_after);
+
+    // Success is recorded only when the plan completes with fresh node-empty
+    // proof, not at DrainNode acceptance or migration admission.
+    let plan_id = plan_requested[0].metadata["plan_id"]
+        .as_str()
+        .expect("plan id")
+        .to_string();
+    let entry = entry_for(&fixture.pool, &plan_id, "vm-a").await;
+    let migration_id = entry.migration_id.expect("migration id");
+    mark_post_send_completed(&fixture.pool, &migration_id).await;
+    sqlx::query("UPDATE vms SET node_id = 'node-b' WHERE vm_id = 'vm-a'")
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE vm_desired_state SET target_node_id = 'node-b' WHERE vm_id = 'vm-a'")
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE vm_observed_state SET node_id = 'node-b' WHERE vm_id = 'vm-a'")
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let completed = rehome
+        .observe_outcomes(chv_common::now_unix_ms())
+        .await
+        .expect("complete plan before metrics assertion");
+    assert_eq!(completed.completed_plans, 1, "{completed:?}");
+    assert_eq!(plan_by_id(&fixture.pool, &plan_id).await.state, "Completed");
     fixture.stop();
 
     // Canonical refusal and drain-result metrics are emitted.
@@ -2623,4 +2685,408 @@ async fn audit_outbox_is_allowlisted_unique_and_metrics_use_canonical_names() {
         !text.contains("chv_drain_blocked_vms"),
         "no invented drain-blocked VM metric in this lane:\n{text}"
     );
+}
+
+#[tokio::test]
+async fn observe_outcomes_propagates_store_errors_instead_of_swallowing_them() {
+    let fixture = RehomeFixture::new().await;
+    let (plan_id, migration_id, _) =
+        drive_bound_migration(&fixture, "op-drain-observe-store-error").await;
+    set_migration_phase(
+        &fixture.pool,
+        &migration_id,
+        "Failed",
+        Some("injected failure"),
+    )
+    .await;
+    sqlx::query(
+        "CREATE TRIGGER inject_observe_error \
+         BEFORE UPDATE ON node_rehome_plan_entries \
+         WHEN OLD.vm_id = 'vm-a' \
+         BEGIN SELECT RAISE(ABORT, 'injected observe update failure'); END",
+    )
+    .execute(&fixture.pool)
+    .await
+    .expect("install failure trigger");
+
+    let rehome = NodeRehomeService::new(fixture.service());
+    let error = rehome
+        .observe_outcomes(chv_common::now_unix_ms())
+        .await
+        .expect_err("store error must propagate out of observe_outcomes");
+    assert!(
+        error
+            .to_string()
+            .contains("injected observe update failure"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        entry_for(&fixture.pool, &plan_id, "vm-a").await.state,
+        "Migrating",
+        "failed convergence must not be reported as successful"
+    );
+
+    sqlx::query("DROP TRIGGER inject_observe_error")
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let recovered = rehome
+        .observe_outcomes(chv_common::now_unix_ms())
+        .await
+        .expect("observe succeeds once store failure is removed");
+    assert_eq!(recovered.converged_entries, 1, "{recovered:?}");
+    let entry = entry_for(&fixture.pool, &plan_id, "vm-a").await;
+    assert_eq!(entry.state, "RolledBack");
+    assert_eq!(entry.refusal_code, None);
+    fixture.stop();
+}
+
+#[tokio::test]
+async fn drive_plans_isolates_per_plan_failure_counts_it_and_continues() {
+    let fixture = RehomeFixture::new().await;
+    let service = fixture.service();
+    let ack = service
+        .drain_node(
+            drain_request_with_target("node-a", "op-drain-ok-plan", "node-b", false),
+            None,
+        )
+        .await
+        .expect("drain node-a accepted");
+    assert_eq!(
+        operation_status(&fixture.pool, &ack.result.unwrap().operation_id).await,
+        ("Succeeded".to_string(), None)
+    );
+    let failed_plan = plans_for_node(&fixture.pool, "node-a").await.remove(0);
+
+    // Add a second Active plan on node-b targeting the now-Draining node-a. Its
+    // preflight will truthfully block, proving the loop still drove it after
+    // the first plan failed.
+    seed_vm(&fixture.pool, "vm-b", "node-b", fixture.now_ms).await;
+    let repo = NodeRehomeRepository::new(fixture.pool.clone());
+    repo.create_or_reuse_plan(
+        &CreateNodeRehomePlanInput {
+            plan_id: "plan-z-isolated-drive".to_string(),
+            node_id: "node-b".to_string(),
+            target_node_id: Some("node-a".to_string()),
+            allow_workload_stop: false,
+            requested_by: Some("operator".to_string()),
+            reason: Some("explicit drain".to_string()),
+            operation_id: Some("op-drain-ok-plan-b".to_string()),
+        },
+        None,
+    )
+    .await
+    .expect("create second plan");
+    repo.add_entry(
+        &AddNodeRehomePlanEntryInput {
+            plan_id: "plan-z-isolated-drive".to_string(),
+            vm_id: "vm-b".to_string(),
+            requested_by: Some("operator".to_string()),
+        },
+        None,
+    )
+    .await
+    .expect("add second entry");
+
+    sqlx::query(
+        "CREATE TRIGGER inject_drive_error \
+         BEFORE UPDATE ON node_rehome_plan_entries \
+         WHEN OLD.vm_id = 'vm-a' \
+         BEGIN SELECT RAISE(ABORT, 'injected drive update failure'); END",
+    )
+    .execute(&fixture.pool)
+    .await
+    .expect("install drive failure trigger");
+
+    let report = NodeRehomeService::new(fixture.service())
+        .drive_plans(chv_common::now_unix_ms())
+        .await
+        .expect("per-plan failure must not fail the tick");
+    assert_eq!(report.errors, 1, "{report:?}");
+    assert!(report.driven_entries >= 1, "{report:?}");
+    assert!(report.blocked_entries >= 1, "{report:?}");
+    assert_eq!(
+        entry_for(&fixture.pool, &failed_plan.plan_id, "vm-a")
+            .await
+            .state,
+        "Pending",
+        "failed plan update must remain truthful and retryable"
+    );
+    let other = entry_for(&fixture.pool, "plan-z-isolated-drive", "vm-b").await;
+    assert_eq!(other.state, "Blocked");
+    assert!(other.refusal_code.is_some());
+    assert_eq!(
+        plan_by_id(&fixture.pool, &failed_plan.plan_id).await.state,
+        "Active"
+    );
+    fixture.stop();
+}
+
+#[test]
+fn drain_success_metric_requires_verified_completion_measures_elapsed_and_is_not_duplicated() {
+    let _ = local_metrics_runtime(|handle| async move {
+        let fixture = RehomeFixture::new().await;
+        let service = fixture.service();
+        let ack = service
+            .drain_node(
+                drain_request_with_target("node-a", "op-metric-timing", "node-b", false),
+                None,
+            )
+            .await
+            .expect("drain accepted");
+        assert_eq!(
+            operation_status(&fixture.pool, &ack.result.unwrap().operation_id).await,
+            ("Succeeded".to_string(), None)
+        );
+        let plans = plans_for_node(&fixture.pool, "node-a").await;
+        assert_eq!(plans.len(), 1);
+        let plan_id = plans[0].plan_id.clone();
+        let after_accept = handle.render();
+        assert!(
+            !rendered_metric_with_labels(
+                &after_accept,
+                "chv_cluster_drain_duration_seconds",
+                &[("result", "success")]
+            ),
+            "DrainNode acceptance with pending work must not record success:\n{after_accept}"
+        );
+
+        let rehome = NodeRehomeService::new(fixture.service());
+        let report = rehome
+            .drive_plans(chv_common::now_unix_ms())
+            .await
+            .expect("drive tick");
+        assert!(report.driven_entries >= 1, "{report:?}");
+        let entry = entry_for(&fixture.pool, &plan_id, "vm-a").await;
+        let migration_id = entry.migration_id.expect("migration id");
+        let after_admission = handle.render();
+        assert!(
+            !rendered_metric_with_labels(
+                &after_admission,
+                "chv_cluster_drain_duration_seconds",
+                &[("result", "success")]
+            ),
+            "migration admission must not record drain success:\n{after_admission}"
+        );
+
+        // Plan.requested_at is persisted at RFC3339 second precision; wait past
+        // one second so the completion sample must be a measured, nonzero
+        // elapsed duration rather than a constant acceptance-time zero.
+        tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+        mark_post_send_completed(&fixture.pool, &migration_id).await;
+        sqlx::query("UPDATE vms SET node_id = 'node-b' WHERE vm_id = 'vm-a'")
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE vm_desired_state SET target_node_id = 'node-b' WHERE vm_id = 'vm-a'")
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE vm_observed_state SET node_id = 'node-b' WHERE vm_id = 'vm-a'")
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+        let completed = rehome
+            .observe_outcomes(chv_common::now_unix_ms())
+            .await
+            .expect("complete plan");
+        assert_eq!(completed.completed_plans, 1, "{completed:?}");
+        assert_eq!(plan_by_id(&fixture.pool, &plan_id).await.state, "Completed");
+
+        let text = handle.render();
+        let count = rendered_metric_sample(
+            &text,
+            "chv_cluster_drain_duration_seconds_count",
+            &[("result", "success")],
+        )
+        .expect("completion success sample");
+        assert_eq!(count, 1.0, "one completion sample:\n{text}");
+        let elapsed = rendered_metric_sample(
+            &text,
+            "chv_cluster_drain_duration_seconds_sum",
+            &[("result", "success")],
+        )
+        .expect("completion elapsed sum");
+        assert!(
+            elapsed >= 1.0,
+            "completion sample must carry measured elapsed duration, got {elapsed} in:\n{text}"
+        );
+        assert!(
+            !rendered_metric_with_labels(
+                &text,
+                "chv_cluster_drain_duration_seconds",
+                &[("result", "blocked")]
+            ),
+            "completed drain must not emit blocked label:\n{text}"
+        );
+
+        rehome
+            .observe_outcomes(chv_common::now_unix_ms())
+            .await
+            .expect("idempotent observe");
+        let replay_text = handle.render();
+        assert_eq!(
+            rendered_metric_sample(
+                &replay_text,
+                "chv_cluster_drain_duration_seconds_count",
+                &[("result", "success")],
+            ),
+            Some(1.0),
+            "idempotent replay must not add a duplicate success sample:\n{replay_text}"
+        );
+        assert_eq!(
+            rendered_metric_sample(
+                &replay_text,
+                "chv_cluster_drain_duration_seconds_sum",
+                &[("result", "success")],
+            ),
+            Some(elapsed),
+            "idempotent replay must not change recorded duration:\n{replay_text}"
+        );
+        fixture.stop();
+    });
+}
+
+#[test]
+fn drain_metrics_are_truthful_for_pending_work_allow_stop_and_blocked_refusal() {
+    let _ = local_metrics_runtime(|handle| async move {
+        let fixture = RehomeFixture::new().await;
+        let ack = fixture
+            .service()
+            .drain_node(
+                drain_request_with_target("node-a", "op-metric-allow-stop-pending", "node-b", true),
+                None,
+            )
+            .await
+            .expect("allow_workload_stop accepted");
+        assert_eq!(
+            operation_status(&fixture.pool, &ack.result.unwrap().operation_id).await,
+            ("Succeeded".to_string(), None)
+        );
+        let plans = plans_for_node(&fixture.pool, "node-a").await;
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].state, "Active");
+        assert_eq!(
+            entry_for(&fixture.pool, &plans[0].plan_id, "vm-a")
+                .await
+                .state,
+            "Pending"
+        );
+        let pending_text = handle.render();
+        assert!(
+            !rendered_metric_with_labels(
+                &pending_text,
+                "chv_cluster_drain_duration_seconds",
+                &[("result", "success")]
+            ),
+            "allow_workload_stop acceptance with pending work must not record success:\n{pending_text}"
+        );
+        fixture.stop();
+
+        let refusal = RehomeFixture::without_lease().await;
+        let refused = refusal
+            .service()
+            .drain_node(
+                drain_request_with_target("node-a", "op-metric-blocked", "node-b", false),
+                None,
+            )
+            .await;
+        match refused {
+            Err(crate::ControlPlaneServiceError::ClusterApi {
+                status: 409, code, ..
+            }) if code == "DRAIN_BLOCKED" => {}
+            other => panic!("expected 409 DRAIN_BLOCKED, got {other:?}"),
+        }
+        let blocked_text = handle.render();
+        assert_eq!(
+            rendered_metric_sample(
+                &blocked_text,
+                "chv_cluster_drain_duration_seconds_count",
+                &[("result", "blocked")],
+            ),
+            Some(1.0),
+            "blocked refusal must emit exactly one blocked sample:\n{blocked_text}"
+        );
+        assert!(
+            !rendered_metric_with_labels(
+                &blocked_text,
+                "chv_cluster_drain_duration_seconds",
+                &[("result", "success")]
+            ),
+            "blocked refusal must never emit success:\n{blocked_text}"
+        );
+        refusal.stop();
+    });
+}
+
+#[test]
+fn no_workload_immediate_completion_records_one_accurate_success_sample() {
+    let _ = local_metrics_runtime(|handle| async move {
+        let db = TestDb::new().await;
+        let pool = db.pool.clone();
+        let now_ms = chv_common::now_unix_ms();
+        seed_node(&pool, "node-a", "10.44.0.11", "192.0.2.11", now_ms).await;
+        let service = LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        )
+        .with_migration_network_cidr(Some(cidr()));
+        let ack = service
+            .drain_node(drain_request("node-a", "op-metric-empty", false), None)
+            .await
+            .expect("empty drain accepted");
+        assert_eq!(
+            operation_status(&pool, &ack.result.unwrap().operation_id).await,
+            ("Succeeded".to_string(), None)
+        );
+        let plans = plans_for_node(&pool, "node-a").await;
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].state, "Completed");
+
+        let text = handle.render();
+        assert_eq!(
+            rendered_metric_sample(
+                &text,
+                "chv_cluster_drain_duration_seconds_count",
+                &[("result", "success")],
+            ),
+            Some(1.0),
+            "immediate empty completion records one success sample:\n{text}"
+        );
+        let elapsed = rendered_metric_sample(
+            &text,
+            "chv_cluster_drain_duration_seconds_sum",
+            &[("result", "success")],
+        )
+        .expect("immediate completion elapsed");
+        assert!(
+            (0.0..60.0).contains(&elapsed),
+            "immediate completion elapsed must be accurate and bounded, got {elapsed}"
+        );
+        assert!(
+            !rendered_metric_with_labels(
+                &text,
+                "chv_cluster_drain_duration_seconds",
+                &[("result", "blocked")]
+            ),
+            "empty completion must not emit blocked:\n{text}"
+        );
+
+        NodeRehomeService::new(service)
+            .observe_outcomes(chv_common::now_unix_ms())
+            .await
+            .expect("idempotent observe");
+        let replay_text = handle.render();
+        assert_eq!(
+            rendered_metric_sample(
+                &replay_text,
+                "chv_cluster_drain_duration_seconds_count",
+                &[("result", "success")],
+            ),
+            Some(1.0),
+            "completed plan must not emit another success sample:\n{replay_text}"
+        );
+    });
 }
