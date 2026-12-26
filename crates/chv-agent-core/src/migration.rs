@@ -1890,6 +1890,8 @@ mod tests {
             vm_id: "vm-1".to_string(),
             cpus: 2,
             memory_bytes: 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/dev/null"),
             firmware_path: None,
             disks: vec![],

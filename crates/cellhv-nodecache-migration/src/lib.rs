@@ -6,10 +6,10 @@
 
 use cellhv_core_operations::{MigrationDisposition, OperationService, OperationServiceError};
 use cellhv_core_types::{
-    BootArtifactRef, BootArtifactSetRef, BootMode, BootSpec, ComputeSpec, HostId, HostIdentity,
-    NetworkAttachmentL2, NetworkAttachmentRef, ObservedPowerState, PlatformIdentity,
-    RequestedPowerState, ResourceVersion, StorageAttachmentRef, VmDefinition, VmId,
-    VsockDeviceSpec,
+    BootArtifactRef, BootArtifactSetRef, BootMode, BootSpec, ComputeSpec, CoreScheduling,
+    CpuTopology, HostId, HostIdentity, NetworkAttachmentL2, NetworkAttachmentRef,
+    ObservedPowerState, PerformanceProfile, PlatformIdentity, RequestedPowerState, ResourceVersion,
+    StorageAttachmentRef, VmDefinition, VmId, VsockDeviceSpec,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -198,6 +198,21 @@ fn convert_vm(
     // migration keeps it; the definition validator re-checks the
     // enabled marker).
     let vsock = spec.vsock;
+    let placement = cellhv_core_types::resolve_cpu_placement(
+        spec.cpus,
+        spec.profile,
+        spec.topology,
+        spec.core_scheduling,
+    )
+    .map_err(|error| match error {
+        cellhv_core_types::ChvError::InvalidArgument { field, reason } => {
+            malformed(&format!("VM {id} {field}: {reason}"))
+        }
+        cellhv_core_types::ChvError::Unimplemented { reason } => {
+            unsupported(&format!("vm_fragments.{id}.spec_json.profile: {reason}"))
+        }
+        other => malformed(&format!("VM {id} cpu placement: {other}")),
+    })?;
     let requested_power_state = match spec.desired_state.as_str() {
         "Running" => RequestedPowerState::Running,
         "Stopped" => RequestedPowerState::Stopped,
@@ -403,8 +418,13 @@ fn convert_vm(
         labels: std::collections::BTreeMap::new(),
         name: spec.name,
         boot,
-        compute: ComputeSpec::new(spec.cpus, spec.memory_bytes)
-            .map_err(|error| malformed(&error.to_string()))?,
+        compute: ComputeSpec::new_with_placement(
+            spec.cpus,
+            spec.memory_bytes,
+            placement.topology,
+            placement.core_scheduling,
+        )
+        .map_err(|error| malformed(&error.to_string()))?,
         storage,
         networks,
         requested_power_state,
@@ -799,6 +819,16 @@ struct LegacyVmSpec {
     /// because `deny_unknown_fields` would otherwise reject post-#1250 caches.
     #[serde(default)]
     platform: Option<PlatformIdentity>,
+    /// ADR-055 slice 1: explicit placement projected by a post-change agent.
+    /// Declared because `deny_unknown_fields` must parse caches carrying the
+    /// new keys on the legacy activation import path.
+    #[serde(default)]
+    topology: Option<CpuTopology>,
+    #[serde(default)]
+    core_scheduling: Option<CoreScheduling>,
+    /// Named profile input; resolved to the explicit fields above.
+    #[serde(default)]
+    profile: Option<PerformanceProfile>,
 }
 fn running() -> String {
     "Running".to_owned()
@@ -1558,5 +1588,50 @@ mod tests {
             .all(|vm| vm.requested_power_state == RequestedPowerState::Running));
         assert_eq!(legacy_storage_attachment_id("vol-a"), "vol-a");
         assert_eq!(legacy_network_attachment_id("vm-a", "net-a"), "vm-a-net-a");
+    }
+    #[test]
+    fn cpu_placement_is_preserved_across_legacy_cache_import() {
+        let mut value: serde_json::Value = serde_json::from_slice(&source("6")).unwrap();
+        let spec = serde_json::to_vec(&json!({
+            "name":"legacy-vm", "cpus":4, "memory_bytes":1073741824_u64,
+            "kernel_path":"/var/lib/chv/vmlinux", "disks":[], "nics":[],
+            "desired_state":"Running",
+            "topology":{
+                "threads_per_core":2,
+                "cores_per_die":2,
+                "dies_per_package":1,
+                "packages":1
+            },
+            "core_scheduling":"Vcpu"
+        }))
+        .unwrap();
+        value["vm_fragments"]["vm-a"]["spec_json"] = json!(spec);
+        let imported = plan(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let compute = &imported.definitions()[0].compute;
+        assert_eq!(
+            compute.topology,
+            Some(CpuTopology {
+                threads_per_core: 2,
+                cores_per_die: 2,
+                dies_per_package: 1,
+                packages: 1,
+            })
+        );
+        assert_eq!(compute.core_scheduling, Some(CoreScheduling::Vcpu));
+
+        // Unsupported named profiles fail closed as unsupported rather than
+        // silently importing an unplaced VM.
+        let profile_spec = serde_json::to_vec(&json!({
+            "name":"legacy-vm", "cpus":2, "memory_bytes":1073741824_u64,
+            "kernel_path":"/var/lib/chv/vmlinux", "disks":[], "nics":[],
+            "profile":"dedicated"
+        }))
+        .unwrap();
+        value["vm_fragments"]["vm-a"]["spec_json"] = json!(profile_spec);
+        let error = plan(&serde_json::to_vec(&value).unwrap()).expect_err("unsupported profile");
+        assert!(
+            error.to_string().contains("not implemented in slice 1"),
+            "unexpected error: {error}"
+        );
     }
 }

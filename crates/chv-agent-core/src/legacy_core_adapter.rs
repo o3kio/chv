@@ -1148,10 +1148,39 @@ pub fn adapt_legacy_vm_update(
     let display_name_present = spec.display_name.is_some();
     let description_present = spec.description.is_some();
     let labels_present = spec.labels.is_some();
+    let profile_present = spec.profile.is_some();
+    let topology_present = spec.topology.is_some();
+    let core_scheduling_present = spec.core_scheduling.is_some();
     let converted = convert_create_spec(vm_id.as_str(), spec)?;
     reject_immutable_update_changes(current, &converted, display_name_present)?;
     let mut definition = current.clone();
-    definition.compute = converted.compute;
+    let (topology, core_scheduling) = if profile_present {
+        // A named profile resolves both knobs together; `standard` resolves
+        // to explicit absence and thus clears any prior placement.
+        (
+            converted.compute.topology,
+            converted.compute.core_scheduling,
+        )
+    } else {
+        (
+            if topology_present {
+                converted.compute.topology
+            } else {
+                current.compute.topology
+            },
+            if core_scheduling_present {
+                converted.compute.core_scheduling
+            } else {
+                current.compute.core_scheduling
+            },
+        )
+    };
+    definition.compute = ComputeSpec::new_with_placement(
+        converted.compute.vcpus,
+        converted.compute.memory_bytes,
+        topology,
+        core_scheduling,
+    )?;
     // #1250: permit the one-time identity assignment (`None -> Some`);
     // reject_immutable_update_changes has already refused removal/drift.
     if current.platform.is_none() {
@@ -1205,9 +1234,11 @@ pub fn adapt_legacy_vm_resize(
     if current.id != vm_id {
         return invalid("vm_id", "must match the current Core VM id");
     }
-    let compute = ComputeSpec::new(
+    let compute = ComputeSpec::new_with_placement(
         desired_vcpus.unwrap_or(current.compute.vcpus),
         desired_memory_bytes.unwrap_or(current.compute.memory_bytes),
+        current.compute.topology,
+        current.compute.core_scheduling,
     )?;
     let mut definition = current.clone();
     definition.compute = compute;
@@ -2494,6 +2525,12 @@ fn parse_delete_volume_spec(
 
 fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvError> {
     spec.validate()?;
+    let placement = cellhv_core_types::resolve_cpu_placement(
+        spec.cpus,
+        spec.profile,
+        spec.topology.flatten(),
+        spec.core_scheduling.flatten(),
+    )?;
     // Legacy fields Core does not model are still rejected explicitly —
     // never silently dropped. Cloud-init userdata, the hypervisor override
     // surface, disk sizing/seed, the `nfs` export identity, O_DIRECT intent,
@@ -2605,7 +2642,12 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
         labels: spec.labels.unwrap_or_default(),
         name: spec.name,
         boot,
-        compute: ComputeSpec::new(spec.cpus, spec.memory_bytes)?,
+        compute: ComputeSpec::new_with_placement(
+            spec.cpus,
+            spec.memory_bytes,
+            placement.topology,
+            placement.core_scheduling,
+        )?,
         storage: spec
             .disks
             .into_iter()
@@ -3019,6 +3061,9 @@ mod tests {
             labels: None,
             cpus: 2,
             memory_bytes: 1024,
+            topology: None,
+            core_scheduling: None,
+            profile: None,
             kernel_path: "/kernel".to_owned(),
             firmware_path: Some("/firmware".to_owned()),
             boot_mode: None,
@@ -6953,5 +6998,262 @@ mod tests {
             convert_create_spec("vm-orphan", orphan),
             Err(ChvError::InvalidArgument { ref field, .. }) if field == "boot_mode"
         ));
+    }
+    fn placement_topology() -> cellhv_core_types::CpuTopology {
+        cellhv_core_types::CpuTopology {
+            threads_per_core: 1,
+            cores_per_die: 2,
+            dies_per_package: 1,
+            packages: 1,
+        }
+    }
+
+    #[test]
+    fn cpu_placement_legacy_create_parity_and_profile_boundary() {
+        let topology = placement_topology();
+        let mut spec = minimal_spec();
+        spec.topology = Some(Some(topology));
+        spec.core_scheduling = Some(Some(cellhv_core_types::CoreScheduling::Vcpu));
+        let definition = convert_create_spec("vm-placement", spec).expect("valid placement");
+        assert_eq!(definition.compute.topology, Some(topology));
+        assert_eq!(
+            definition.compute.core_scheduling,
+            Some(cellhv_core_types::CoreScheduling::Vcpu)
+        );
+        // Core/legacy parity: the resolved compute serializes and reparses
+        // through the Core definition boundary without losing or inventing
+        // placement fields.
+        let core_compute: cellhv_core_types::ComputeSpec = serde_json::from_value(
+            serde_json::to_value(&definition.compute).expect("serialize compute"),
+        )
+        .expect("Core compute parse");
+        assert_eq!(core_compute, definition.compute);
+
+        // JSON API boundary: absent placement stays absent and remains
+        // byte-shaped like pre-change definitions; explicit fields parse
+        // through the tri-state carriers.
+        let legacy_json = r#"{
+            "name":"legacy",
+            "cpus":2,
+            "memory_bytes":1024,
+            "kernel_path":"/kernel",
+            "firmware_path":"/firmware",
+            "disks":[],
+            "nics":[],
+            "topology":{
+                "threads_per_core":1,
+                "cores_per_die":2,
+                "dies_per_package":1,
+                "packages":1
+            },
+            "core_scheduling":"Off"
+        }"#;
+        let parsed: VmSpec = serde_json::from_str(legacy_json).expect("legacy JSON parse");
+        assert_eq!(parsed.topology, Some(Some(topology)));
+        assert_eq!(
+            parsed.core_scheduling,
+            Some(Some(cellhv_core_types::CoreScheduling::Off))
+        );
+        assert!(parsed.validate().is_ok());
+
+        // Partial topology and non-enum scheduling spellings fail at the
+        // JSON boundary rather than reaching journaling or the VMM.
+        let partial = r#"{
+            "name":"legacy","cpus":2,"memory_bytes":1024,"kernel_path":"/kernel",
+            "firmware_path":"/firmware","disks":[],"nics":[],
+            "topology":{"threads_per_core":1,"cores_per_die":2,"dies_per_package":1}
+        }"#;
+        assert!(serde_json::from_str::<VmSpec>(partial).is_err());
+        let bad_schedule = r#"{
+            "name":"legacy","cpus":2,"memory_bytes":1024,"kernel_path":"/kernel",
+            "firmware_path":"/firmware","disks":[],"nics":[],
+            "core_scheduling":"off"
+        }"#;
+        assert!(serde_json::from_str::<VmSpec>(bad_schedule).is_err());
+
+        // `standard` resolves to today's unconfigured placement; the richer
+        // profiles are defined by ADR-055 but refused truthfully in slice 1.
+        let mut standard = minimal_spec();
+        standard.profile = Some(cellhv_core_types::PerformanceProfile::Standard);
+        let standard_definition =
+            convert_create_spec("vm-standard", standard).expect("standard profile");
+        assert_eq!(standard_definition.compute.topology, None);
+        assert_eq!(standard_definition.compute.core_scheduling, None);
+        for profile in [
+            cellhv_core_types::PerformanceProfile::Dedicated,
+            cellhv_core_types::PerformanceProfile::NumaAligned,
+        ] {
+            let mut spec = minimal_spec();
+            spec.profile = Some(profile);
+            assert!(matches!(
+                convert_create_spec("vm-profile-refused", spec),
+                Err(ChvError::Unimplemented { .. })
+            ));
+        }
+        let mut conflict = minimal_spec();
+        conflict.profile = Some(cellhv_core_types::PerformanceProfile::Standard);
+        conflict.core_scheduling = Some(Some(cellhv_core_types::CoreScheduling::Off));
+        assert!(matches!(
+            convert_create_spec("vm-profile-conflict", conflict),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "profile"
+        ));
+
+        // A topology whose product disagrees with vcpus is rejected before
+        // conversion/journaling.
+        let mut mismatch = minimal_spec();
+        mismatch.cpus = 4;
+        mismatch.topology = Some(Some(topology));
+        assert!(matches!(
+            convert_create_spec("vm-topology-mismatch", mismatch),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "compute.topology"
+        ));
+    }
+
+    #[test]
+    fn cpu_placement_update_resize_preserve_replace_clear_and_validate() {
+        let topology = placement_topology();
+        let mut initial = minimal_spec();
+        initial.topology = Some(Some(topology));
+        initial.core_scheduling = Some(Some(cellhv_core_types::CoreScheduling::Off));
+        let current =
+            convert_create_spec("vm-placement-update", initial).expect("initial placement");
+
+        // Omitted placement fields preserve both durable fields.
+        let mut omitted = minimal_spec();
+        omitted.cpus = 2;
+        let intent = adapt_legacy_vm_update(
+            &meta(),
+            "node-a",
+            "vm-placement-update",
+            omitted.clone(),
+            &current,
+            version(1),
+        )
+        .expect("omitted placement update");
+        let MutationCommand::UpdateVm { definition, .. } = intent.submission.command else {
+            panic!("expected update command")
+        };
+        assert_eq!(definition.compute.topology, Some(topology));
+        assert_eq!(
+            definition.compute.core_scheduling,
+            Some(cellhv_core_types::CoreScheduling::Off)
+        );
+
+        // Present topology replaces only topology; core_scheduling remains.
+        let replacement = cellhv_core_types::CpuTopology {
+            threads_per_core: 2,
+            cores_per_die: 1,
+            dies_per_package: 1,
+            packages: 1,
+        };
+        let mut replace_topology = minimal_spec();
+        replace_topology.topology = Some(Some(replacement));
+        let intent = adapt_legacy_vm_update(
+            &meta(),
+            "node-a",
+            "vm-placement-update",
+            replace_topology,
+            &current,
+            version(1),
+        )
+        .expect("topology replacement");
+        let MutationCommand::UpdateVm { definition, .. } = intent.submission.command else {
+            panic!("expected update command")
+        };
+        assert_eq!(definition.compute.topology, Some(replacement));
+        assert_eq!(
+            definition.compute.core_scheduling,
+            Some(cellhv_core_types::CoreScheduling::Off)
+        );
+
+        // Explicit JSON null clears one field while preserving the other.
+        let mut clear_schedule = minimal_spec();
+        clear_schedule.core_scheduling = Some(None);
+        let intent = adapt_legacy_vm_update(
+            &meta(),
+            "node-a",
+            "vm-placement-update",
+            clear_schedule,
+            &current,
+            version(1),
+        )
+        .expect("core_scheduling clear");
+        let MutationCommand::UpdateVm { definition, .. } = intent.submission.command else {
+            panic!("expected update command")
+        };
+        assert_eq!(definition.compute.topology, Some(topology));
+        assert_eq!(definition.compute.core_scheduling, None);
+
+        // `profile: standard` clears both resolved placement knobs.
+        let mut standard = minimal_spec();
+        standard.profile = Some(cellhv_core_types::PerformanceProfile::Standard);
+        let intent = adapt_legacy_vm_update(
+            &meta(),
+            "node-a",
+            "vm-placement-update",
+            standard,
+            &current,
+            version(1),
+        )
+        .expect("standard clears placement");
+        let MutationCommand::UpdateVm { definition, .. } = intent.submission.command else {
+            panic!("expected update command")
+        };
+        assert_eq!(definition.compute.topology, None);
+        assert_eq!(definition.compute.core_scheduling, None);
+
+        // Changing vcpus without updating an explicit topology is refused
+        // before the update command is accepted.
+        let mut changed_vcpus = minimal_spec();
+        changed_vcpus.cpus = 4;
+        let error = adapt_legacy_vm_update(
+            &meta(),
+            "node-a",
+            "vm-placement-update",
+            changed_vcpus,
+            &current,
+            version(1),
+        )
+        .expect_err("topology product mismatch must be refused");
+        assert!(
+            matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "compute.topology"),
+            "unexpected error: {error:?}"
+        );
+
+        // Resize preserves placement when valid and refuses a mismatched
+        // explicit product.
+        let intent = adapt_legacy_vm_resize(
+            &meta(),
+            "node-a",
+            "vm-placement-update",
+            Some(2),
+            Some(2048),
+            &current,
+            version(1),
+        )
+        .expect("memory-only resize preserves placement");
+        let MutationCommand::UpdateVm { definition, .. } = intent.submission.command else {
+            panic!("expected update command")
+        };
+        assert_eq!(definition.compute.memory_bytes, 2048);
+        assert_eq!(definition.compute.topology, Some(topology));
+        assert_eq!(
+            definition.compute.core_scheduling,
+            Some(cellhv_core_types::CoreScheduling::Off)
+        );
+        let error = adapt_legacy_vm_resize(
+            &meta(),
+            "node-a",
+            "vm-placement-update",
+            Some(4),
+            None,
+            &current,
+            version(1),
+        )
+        .expect_err("resize cannot silently redefine explicit topology");
+        assert!(
+            matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "compute.topology"),
+            "unexpected error: {error:?}"
+        );
     }
 }

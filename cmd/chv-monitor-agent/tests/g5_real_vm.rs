@@ -835,6 +835,8 @@ async fn g5_real_vm_vsock_transport_and_lifecycle_matrix() {
         vm_id: VM_ID.to_string(),
         cpus: 2,
         memory_bytes: 512 * 1024 * 1024,
+        topology: None,
+        core_scheduling: None,
         kernel_path: PathBuf::from("/dev/null"),
         firmware_path: Some(PathBuf::from(&firmware)),
         disks: vec![chv_hypervisor_api::VmDiskConfig {
@@ -1314,6 +1316,8 @@ async fn g5_real_vm_vsock_transport_and_lifecycle_matrix() {
         vm_id: VM_ID_2.to_string(),
         cpus: 1,
         memory_bytes: 256 * 1024 * 1024,
+        topology: None,
+        core_scheduling: None,
         kernel_path: PathBuf::from("/dev/null"),
         firmware_path: Some(PathBuf::from(&firmware)),
         disks: vec![chv_hypervisor_api::VmDiskConfig {
