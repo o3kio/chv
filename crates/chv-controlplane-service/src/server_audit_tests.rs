@@ -6776,3 +6776,310 @@ async fn balloon_resize_refuses_non_running_power_states_before_journaling() {
         assert_eq!((generation, target), (1, Some(0)), "{label}: target intact");
     }
 }
+
+/// #1254 review (finding 1): an accepted balloon resize retried with the same
+/// caller operation id remains an idempotent readback after the VM stops or
+/// pauses. The early replay path must not re-run the Running gate, journal a
+/// new operation/event, change the target/generation, or commit the replay
+/// audit ticket. Mismatched id reuse is Conflict and a fresh non-Running
+/// request still refuses with typed 409 and journals nothing.
+#[tokio::test]
+async fn balloon_resize_exact_replay_survives_stop_and_pause_without_journaling() {
+    let db = TestDb::new().await;
+    seed_node(&db, "node-a", None).await;
+    seed_vm(&db.pool, "vm-a", "node-a").await;
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+     (vm_id, desired_generation, desired_power_state, target_node_id, cpu_count, \
+      memory_bytes, balloon_enabled, balloon_size_bytes, balloon_deflate_on_oom, \
+      balloon_free_page_reporting) \
+     VALUES ('vm-a', 1, 'Running', 'node-a', 2, 4096, 1, 0, 0, 1)",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("seed balloon desired state");
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+     (vm_id, observed_generation, runtime_status, observed_power_state) \
+     VALUES ('vm-a', 1, 'Running', 'Running')",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("seed observed running");
+    let service = lifecycle_impl(&db);
+    let request = |op_id: &str, vm_id: &str, target: u64| {
+        let mut meta = node_transition_meta("node-a", op_id);
+        meta.desired_state_version = "auto".into();
+        proto::ResizeVmRequest {
+            meta: Some(meta),
+            node_id: "node-a".into(),
+            vm_id: vm_id.into(),
+            desired_vcpus: None,
+            desired_memory_bytes: None,
+            desired_balloon_bytes: Some(target),
+        }
+    };
+
+    let now = chv_common::now_unix_ms();
+    let first_insert = adopted_lifecycle_audit_insert(
+        "ob-balloon-replay-first",
+        "audit-balloon-replay-first",
+        "ResizeVm",
+        "vm",
+        "vm-a",
+        "ResizeVm-balloon-replay",
+        now,
+    );
+    let first_committed = std::sync::atomic::AtomicBool::new(false);
+    let first_coupling = AdoptedAudit::new(&first_insert, &first_committed);
+    let first_ack = service
+        .resize_vm(
+            request("op-balloon-replay", "vm-a", 1024),
+            Some(&first_coupling),
+        )
+        .await
+        .expect("fresh balloon resize accepted while Running");
+    assert!(
+        first_coupling.was_committed(),
+        "fresh accept commits its audit ticket"
+    );
+    let stored_operation_id = first_ack
+        .result
+        .as_ref()
+        .expect("ack result")
+        .operation_id
+        .clone();
+    assert!(
+        stored_operation_id.starts_with("ResizeVm-"),
+        "CP mints the operation id: {stored_operation_id}"
+    );
+    assert_eq!(
+        outbox_rows(&db.pool).await.len(),
+        1,
+        "fresh accept enqueues one audit outbox row"
+    );
+    let operations_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count operations");
+    let (generation_before, target_before): (i64, Option<i64>) = sqlx::query_as(
+        "SELECT desired_generation, balloon_size_bytes \
+     FROM vm_desired_state WHERE vm_id = 'vm-a'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("read desired state after accept");
+    assert_eq!(operations_before, 1);
+    assert_eq!(target_before, Some(1024));
+
+    // Seed an unrelated operation-type row to prove reuse across operation
+    // types still conflicts before any gate or write.
+    sqlx::query(
+        r#"INSERT INTO operations
+           (operation_id, idempotency_key, resource_kind, resource_id,
+            operation_type, status, correlation_id, requested_at)
+       VALUES ('StopVm-type-conflict', 'request:op-balloon-wrong-type', 'vm', 'vm-a',
+               'StopVm', 'Accepted', NULL,
+               strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+    )
+    .execute(&db.pool)
+    .await
+    .expect("seed unrelated operation for type-conflict check");
+    let operations_before_checks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count operations after unrelated seed");
+    let events_before_checks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count events after unrelated seed");
+
+    for (label, desired, observed) in [
+        ("stopped", "Stopped", "Stopped"),
+        ("paused", "Running", "Paused"),
+    ] {
+        sqlx::query("UPDATE vm_desired_state SET desired_power_state = ? WHERE vm_id = 'vm-a'")
+            .bind(desired)
+            .execute(&db.pool)
+            .await
+            .expect("set desired power state");
+        sqlx::query("DELETE FROM vm_observed_state WHERE vm_id = 'vm-a'")
+            .execute(&db.pool)
+            .await
+            .expect("clear observed state");
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, observed_power_state) \
+         VALUES ('vm-a', 1, 'Running', ?)",
+        )
+        .bind(observed)
+        .execute(&db.pool)
+        .await
+        .expect("seed observed power state");
+
+        let replay_insert = adopted_lifecycle_audit_insert(
+            &format!("ob-balloon-replay-{label}"),
+            &format!("audit-balloon-replay-{label}"),
+            "ResizeVm",
+            "vm",
+            "vm-a",
+            &stored_operation_id,
+            now + 1,
+        );
+        let replay_committed = std::sync::atomic::AtomicBool::new(false);
+        let replay_coupling = AdoptedAudit::new(&replay_insert, &replay_committed);
+        let replay_ack = service
+            .resize_vm(
+                request("op-balloon-replay", "vm-a", 1024),
+                Some(&replay_coupling),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label}: exact replay must succeed, got {e:?}"));
+        assert_eq!(
+            replay_ack.result.as_ref().expect("ack result").operation_id,
+            stored_operation_id,
+            "{label}: replay returns the stored operation id"
+        );
+        assert!(
+            !replay_coupling.was_committed(),
+            "{label}: replay must leave its audit ticket uncommitted"
+        );
+        assert_eq!(
+            outbox_rows(&db.pool).await.len(),
+            1,
+            "{label}: replay must not enqueue an audit row"
+        );
+        let operations_now: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&db.pool)
+            .await
+            .expect("count operations");
+        assert_eq!(
+            operations_now, operations_before_checks,
+            "{label}: replay must not journal an operation"
+        );
+        let events_now: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+            .fetch_one(&db.pool)
+            .await
+            .expect("count events");
+        assert_eq!(
+            events_now, events_before_checks,
+            "{label}: replay must not emit events"
+        );
+        let (generation_now, target_now): (i64, Option<i64>) = sqlx::query_as(
+            "SELECT desired_generation, balloon_size_bytes \
+         FROM vm_desired_state WHERE vm_id = 'vm-a'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .expect("read desired state");
+        assert_eq!(
+            (generation_now, target_now),
+            (generation_before, target_before),
+            "{label}: replay leaves target/generation unchanged"
+        );
+
+        // Mismatched target, VM, and operation type all conflict before gates.
+        for (conflict_label, vm_id, target) in
+            [("target", "vm-a", 2048u64), ("vm", "vm-b", 1024u64)]
+        {
+            let error = service
+                .resize_vm(request("op-balloon-replay", vm_id, target), None)
+                .await
+                .expect_err("mismatched replay must conflict");
+            assert!(
+                matches!(error, ControlPlaneServiceError::Conflict(_)),
+                "{label}/{conflict_label}: expected Conflict, got {error:?}"
+            );
+        }
+        let error = service
+            .resize_vm(request("op-balloon-wrong-type", "vm-a", 1024), None)
+            .await
+            .expect_err("operation-type mismatch must conflict");
+        assert!(
+            matches!(error, ControlPlaneServiceError::Conflict(_)),
+            "{label}/type: expected Conflict, got {error:?}"
+        );
+        assert_eq!(
+            outbox_rows(&db.pool).await.len(),
+            1,
+            "{label}: conflicts must not enqueue audit"
+        );
+        let operations_after_conflicts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&db.pool)
+            .await
+            .expect("count operations after conflicts");
+        assert_eq!(operations_after_conflicts, operations_before_checks);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM events")
+                .fetch_one(&db.pool)
+                .await
+                .expect("count events after conflicts"),
+            events_before_checks
+        );
+    }
+
+    // Fresh non-Running request with a new operation id still hits the typed
+    // gate and journals/commits nothing.
+    sqlx::query("UPDATE vm_desired_state SET desired_power_state = 'Stopped' WHERE vm_id = 'vm-a'")
+        .execute(&db.pool)
+        .await
+        .expect("set stopped desired state");
+    sqlx::query(
+        "UPDATE vm_observed_state SET observed_power_state = 'Stopped' WHERE vm_id = 'vm-a'",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("set stopped observed state");
+    let fresh_insert = adopted_lifecycle_audit_insert(
+        "ob-balloon-fresh-stopped",
+        "audit-balloon-fresh-stopped",
+        "ResizeVm",
+        "vm",
+        "vm-a",
+        "ResizeVm-fresh-stopped",
+        now + 2,
+    );
+    let fresh_committed = std::sync::atomic::AtomicBool::new(false);
+    let fresh_coupling = AdoptedAudit::new(&fresh_insert, &fresh_committed);
+    let error = service
+        .resize_vm(
+            request("op-balloon-fresh-stopped", "vm-a", 1024),
+            Some(&fresh_coupling),
+        )
+        .await
+        .expect_err("fresh stopped request must refuse");
+    match error {
+        ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+            assert_eq!(status, 409);
+            assert_eq!(code, "BALLOON_TARGET_VM_NOT_RUNNING");
+        }
+        other => panic!("expected typed ClusterApi refusal, got {other:?}"),
+    }
+    assert!(!fresh_coupling.was_committed());
+    assert_eq!(outbox_rows(&db.pool).await.len(), 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM operations")
+            .fetch_one(&db.pool)
+            .await
+            .expect("count operations after fresh refusal"),
+        operations_before_checks
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM events")
+            .fetch_one(&db.pool)
+            .await
+            .expect("count events after fresh refusal"),
+        events_before_checks
+    );
+    let (generation_final, target_final): (i64, Option<i64>) = sqlx::query_as(
+        "SELECT desired_generation, balloon_size_bytes \
+     FROM vm_desired_state WHERE vm_id = 'vm-a'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("read final desired state");
+    assert_eq!(
+        (generation_final, target_final),
+        (generation_before, target_before)
+    );
+}

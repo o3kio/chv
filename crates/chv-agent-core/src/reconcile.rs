@@ -414,6 +414,7 @@ impl Reconciler {
                     cpus: spec.cpus,
                     memory_bytes: spec.memory_bytes,
                     balloon: spec.balloon,
+                    balloon_target_verified: false,
                 })
             })
             .collect()
@@ -3329,8 +3330,10 @@ async fn reconcile_one_vm(
     if record.runtime_status == "Running" {
         if let (Some(desired), Some(current)) = (spec.balloon, record.balloon) {
             // Device presence/features already matched at the identity gate
-            // above; only the live balloon target size may differ here.
-            if current.size_bytes != desired.size_bytes {
+            // above; the live balloon target size may differ here, or an
+            // adopted record whose live target could not be observed remains
+            // unverified and must be applied once.
+            if current.size_bytes != desired.size_bytes || !record.balloon_target_verified {
                 let op_id = format!("reconcile-vm-balloon-{}", vm_id);
                 if let Err(e) = vm_runtime
                     .update_vm_balloon_target(&vm_id, desired.size_bytes, Some(&op_id))
@@ -3629,6 +3632,7 @@ pub fn apply_core_create_states(
             cpus: 0,
             memory_bytes: 0,
             balloon: None,
+            balloon_target_verified: false,
         });
     }
     merged
@@ -5539,6 +5543,195 @@ mod tests {
             );
             assert_eq!(rec.vm_runtime.consecutive_failures("vm-balloon").await, 0);
         }
+    }
+
+    /// #1254 review (finding 2): restart adoption seeds the mutable balloon
+    /// target from the live VMM observation while keeping immutable features
+    /// from the fragment. When the fragment target differs from the live VMM
+    /// target, reconcile must notice the mismatch and converge once.
+    #[tokio::test]
+    async fn reconcile_adopted_live_balloon_target_differs_from_fragment_and_converges() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let cache = Arc::new(tokio::sync::Mutex::new(balloon_reconcile_cache(
+            "Running", 512,
+        )));
+        let mock = Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        let mut initial_rec = Reconciler::new_legacy(
+            cache.clone(),
+            VmRuntime::new(mock.clone()),
+            stord_socket.clone(),
+            nwd_socket.clone(),
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+        initial_rec.reconcile_vms().await.unwrap();
+        assert!(mock.balloon_target_updates.lock().unwrap().is_empty());
+
+        // Simulate agent restart: live VMM retained a different target (256)
+        // than the desired fragment (512).
+        {
+            use chv_hypervisor_api::HypervisorAdapter;
+            mock.update_vm_balloon_target("vm-balloon", 256, Some("pre-restart"))
+                .await
+                .expect("seed live VMM target");
+        }
+        mock.balloon_target_updates.lock().unwrap().clear();
+
+        let runtime = VmRuntime::new(mock.clone());
+        runtime
+            .record_adopted_with_live_balloon(
+                "vm-balloon",
+                "1".to_string(),
+                1,
+                1024,
+                "Running",
+                Some(crate::vm_runtime::AdoptedBalloon {
+                    config: chv_common::balloon::BalloonConfig {
+                        enabled: true,
+                        size_bytes: 512,
+                        deflate_on_oom: true,
+                        free_page_reporting: false,
+                    },
+                    live_target_bytes: Some(256),
+                }),
+            )
+            .await;
+        let adopted = runtime.get("vm-balloon").await.expect("adopted record");
+        let balloon = adopted.balloon.expect("balloon");
+        assert_eq!(
+            balloon.size_bytes, 256,
+            "adoption seeds mutable target from live VMM, not fragment"
+        );
+        assert!(balloon.deflate_on_oom);
+        assert!(!balloon.free_page_reporting);
+        assert!(adopted.balloon_target_verified);
+
+        let mut rec = Reconciler::new_legacy(
+            cache.clone(),
+            runtime,
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+        rec.reconcile_vms().await.unwrap();
+        assert_eq!(
+            mock.balloon_target_updates.lock().unwrap().as_slice(),
+            [(
+                "vm-balloon".to_string(),
+                512,
+                Some("reconcile-vm-balloon-vm-balloon".to_string())
+            )],
+            "live target 256 differs from desired 512 and must converge"
+        );
+        let record = rec
+            .vm_runtime
+            .get("vm-balloon")
+            .await
+            .expect("runtime record");
+        assert_eq!(record.balloon.expect("balloon").size_bytes, 512);
+        assert!(record.balloon_target_verified);
+
+        // Second tick is a no-op because target is converged and verified.
+        rec.reconcile_vms().await.unwrap();
+        assert_eq!(mock.balloon_target_updates.lock().unwrap().len(), 1);
+    }
+
+    /// #1254 review (finding 2): when adoption cannot observe a live balloon
+    /// target, the record stays unverified so the next Running reconcile
+    /// applies the desired target once even if it happens to equal the
+    /// fragment target.
+    #[tokio::test]
+    async fn reconcile_adopted_unverified_balloon_target_converges_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let cache = Arc::new(tokio::sync::Mutex::new(balloon_reconcile_cache(
+            "Running", 512,
+        )));
+        let mock = Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        let mut initial_rec = Reconciler::new_legacy(
+            cache.clone(),
+            VmRuntime::new(mock.clone()),
+            stord_socket.clone(),
+            nwd_socket.clone(),
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+        initial_rec.reconcile_vms().await.unwrap();
+        assert!(mock.balloon_target_updates.lock().unwrap().is_empty());
+
+        // Simulate restart adoption where vm.info did not expose a live
+        // balloon target. The fragment target matches the desired 512.
+        let runtime = VmRuntime::new(mock.clone());
+        runtime
+            .record_adopted_with_live_balloon(
+                "vm-balloon",
+                "1".to_string(),
+                1,
+                1024,
+                "Running",
+                Some(crate::vm_runtime::AdoptedBalloon {
+                    config: chv_common::balloon::BalloonConfig {
+                        enabled: true,
+                        size_bytes: 512,
+                        deflate_on_oom: true,
+                        free_page_reporting: false,
+                    },
+                    live_target_bytes: None,
+                }),
+            )
+            .await;
+        let adopted = runtime.get("vm-balloon").await.expect("adopted record");
+        assert_eq!(adopted.balloon.expect("balloon").size_bytes, 512);
+        assert!(
+            !adopted.balloon_target_verified,
+            "missing live observation must leave the adopted target unverified"
+        );
+
+        let mut rec = Reconciler::new_legacy(
+            cache,
+            runtime,
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+        rec.reconcile_vms().await.unwrap();
+        assert_eq!(
+            mock.balloon_target_updates.lock().unwrap().as_slice(),
+            [(
+                "vm-balloon".to_string(),
+                512,
+                Some("reconcile-vm-balloon-vm-balloon".to_string())
+            )],
+            "unverified adopted target must be applied once while Running"
+        );
+        let record = rec
+            .vm_runtime
+            .get("vm-balloon")
+            .await
+            .expect("runtime record");
+        assert!(record.balloon_target_verified);
+
+        rec.reconcile_vms().await.unwrap();
+        assert_eq!(
+            mock.balloon_target_updates.lock().unwrap().len(),
+            1,
+            "verified converged target is a no-op on the next tick"
+        );
     }
 
     /// #1249: legacy reconcile stop records desired+observed Stopped evidence,
@@ -9754,6 +9947,7 @@ mod tests {
             cpus: 1,
             memory_bytes: 1024,
             balloon: None,
+            balloon_target_verified: false,
         }
     }
 

@@ -31384,6 +31384,7 @@ mod tests {
                 cpus: 1,
                 memory_bytes: 1024,
                 balloon: None,
+                balloon_target_verified: false,
             }],
             authority.latest_create_states().await.unwrap(),
         );

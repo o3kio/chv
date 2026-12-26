@@ -22,6 +22,19 @@ pub struct VmRecord {
     /// Configured virtio-balloon settings for this VM, including the current
     /// desired target. `None` means the VM was created without a balloon.
     pub balloon: Option<chv_common::balloon::BalloonConfig>,
+    /// Whether the mutable `balloon.size_bytes` target is backed by a live
+    /// observation/apply for this VMM generation. Adopted VMs whose live
+    /// target could not be read stay unverified so the next Running reconcile
+    /// applies the desired target once (#1254 review).
+    pub balloon_target_verified: bool,
+}
+
+/// Balloon evidence supplied by startup adoption: immutable device features
+/// come from the desired-state fragment, while the mutable target is seeded
+/// from the live VMM observation when available (#1254 review).
+pub struct AdoptedBalloon {
+    pub config: chv_common::balloon::BalloonConfig,
+    pub live_target_bytes: Option<u64>,
 }
 
 pub struct VmRuntime {
@@ -93,6 +106,7 @@ impl VmRuntime {
                 cpus: config.cpus,
                 memory_bytes: config.memory_bytes,
                 balloon: config.balloon,
+                balloon_target_verified: config.balloon.is_some(),
             },
         );
         Ok(())
@@ -224,6 +238,8 @@ impl VmRuntime {
 
     /// Adoption variant carrying the fragment's configured balloon so runtime
     /// target reconciliation has the authoritative configured-device state.
+    /// Without a live VMM observation the mutable target stays unverified, so
+    /// the next Running reconcile applies the desired target once.
     pub async fn record_adopted_with_balloon(
         &self,
         vm_id: &str,
@@ -233,6 +249,49 @@ impl VmRuntime {
         runtime_status: &str,
         balloon: Option<chv_common::balloon::BalloonConfig>,
     ) {
+        let balloon = balloon.map(|config| AdoptedBalloon {
+            config,
+            live_target_bytes: None,
+        });
+        self.record_adopted_with_live_balloon(
+            vm_id,
+            generation,
+            cpus,
+            memory_bytes,
+            runtime_status,
+            balloon,
+        )
+        .await;
+    }
+
+    /// Adoption variant that seeds the mutable balloon target from the live
+    /// VMM observation while taking immutable device identity/features from
+    /// the desired-state fragment. A missing live target (`None`) leaves the
+    /// target unverified so the next Running reconcile applies the fragment's
+    /// desired target once instead of masking the mismatch (#1254 review).
+    pub async fn record_adopted_with_live_balloon(
+        &self,
+        vm_id: &str,
+        generation: String,
+        cpus: u32,
+        memory_bytes: u64,
+        runtime_status: &str,
+        balloon: Option<AdoptedBalloon>,
+    ) {
+        let (balloon, balloon_target_verified) = match balloon {
+            Some(AdoptedBalloon {
+                mut config,
+                live_target_bytes: Some(live_target),
+            }) => {
+                config.size_bytes = live_target;
+                (Some(config), true)
+            }
+            Some(AdoptedBalloon {
+                config,
+                live_target_bytes: None,
+            }) => (Some(config), false),
+            None => (None, false),
+        };
         let mut map = self.vms.write().await;
         if map.contains_key(vm_id) {
             return;
@@ -249,6 +308,7 @@ impl VmRuntime {
                 cpus,
                 memory_bytes,
                 balloon,
+                balloon_target_verified,
             },
         );
     }
@@ -650,6 +710,7 @@ impl VmRuntime {
             if let Some(balloon) = record.balloon.as_mut() {
                 balloon.size_bytes = desired_balloon_bytes;
             }
+            record.balloon_target_verified = record.balloon.is_some();
         }
         Ok(())
     }

@@ -3304,74 +3304,121 @@ pub async fn mutate_vm(
     // pool (tests) would otherwise self-block.
     drop(conn);
 
+    // #1254 review: recognize an exact caller-keyed balloon replay before
+    // the duplicated device/bounds/power-state gates. A previously accepted
+    // retarget remains an idempotent readback even after the VM stops or
+    // pauses; a mismatched reuse of the operation id is a Conflict, and a
+    // fresh non-Running request still hits the gates below.
+    let exact_balloon_replay = match (balloon_target, operation_id.as_deref()) {
+        (Some(target), Some(caller)) => {
+            let caller_key = format!("request:{caller}");
+            let existing: Option<(String, String, Option<String>, Option<String>)> =
+                sqlx::query_as(
+                    "SELECT operation_id, operation_type, resource_id, correlation_id \
+                     FROM operations WHERE idempotency_key = ?",
+                )
+                .bind(&caller_key)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(|e| {
+                    BffError::Internal(format!(
+                        "failed to inspect replayed ResizeVm operation: {e}"
+                    ))
+                })?;
+            match existing {
+                None => false,
+                Some((_stored_operation_id, operation_type, resource_id, correlation_id)) => {
+                    let expected_correlation = format!("balloon_bytes={target}");
+                    if operation_type != "ResizeVm"
+                        || resource_id.as_deref() != Some(vm_id.as_str())
+                        || correlation_id.as_deref() != Some(expected_correlation.as_str())
+                    {
+                        return Err(BffError::Conflict(format!(
+                            "operation id {caller} was already journaled for {operation_type} {} \
+                             with correlation {correlation_id:?}, not balloon target {target} on \
+                             vm {vm_id}",
+                            resource_id.as_deref().unwrap_or("<none>"),
+                        )));
+                    }
+                    true
+                }
+            }
+        }
+        _ => false,
+    };
+
     if let Some(target) = balloon_target {
-        let row: Option<BalloonDesiredStateRow> = sqlx::query_as(
-            "SELECT memory_bytes, balloon_enabled, balloon_size_bytes, \
+        if !exact_balloon_replay {
+            let row: Option<BalloonDesiredStateRow> = sqlx::query_as(
+                "SELECT memory_bytes, balloon_enabled, balloon_size_bytes, \
                     balloon_deflate_on_oom, balloon_free_page_reporting \
              FROM vm_desired_state WHERE vm_id = ?",
-        )
-        .bind(&vm_id)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to read balloon desired state: {e}")))?;
-        let Some((memory_bytes, enabled, current_size, deflate, reporting)) = row else {
-            return Err(BffError::NotFound(format!("vm {vm_id} not found")));
-        };
-        if enabled != Some(1) {
-            return Err(BffError::Conflict(format!(
+            )
+            .bind(&vm_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|e| {
+                BffError::Internal(format!("failed to read balloon desired state: {e}"))
+            })?;
+            let Some((memory_bytes, enabled, current_size, deflate, reporting)) = row else {
+                return Err(BffError::NotFound(format!("vm {vm_id} not found")));
+            };
+            if enabled != Some(1) {
+                return Err(BffError::Conflict(format!(
                 "vm {vm_id} has no configured virtio-balloon device; balloon target mutation is refused"
             )));
-        }
-        let Some(memory_bytes) = memory_bytes.filter(|memory| *memory > 0) else {
-            return Err(BffError::Conflict(format!(
+            }
+            let Some(memory_bytes) = memory_bytes.filter(|memory| *memory > 0) else {
+                return Err(BffError::Conflict(format!(
                 "vm {vm_id} has no positive configured memory; balloon target mutation is refused"
             )));
-        };
-        let (Some(current_size), Some(deflate), Some(reporting)) =
-            (current_size, deflate, reporting)
-        else {
-            return Err(BffError::Internal(format!(
-                "vm {vm_id} has incoherent persisted balloon state"
-            )));
-        };
-        let current_size = u64::try_from(current_size).map_err(|_| {
-            BffError::Internal(format!(
-                "vm {vm_id} has incoherent persisted balloon state: negative balloon size"
-            ))
-        })?;
-        let current = chv_common::balloon::BalloonConfig {
-            enabled: true,
-            size_bytes: current_size,
-            deflate_on_oom: deflate != 0,
-            free_page_reporting: reporting != 0,
-        };
-        current
-            .validate_for_memory(memory_bytes as u64)
-            .map_err(|reason| {
+            };
+            let (Some(current_size), Some(deflate), Some(reporting)) =
+                (current_size, deflate, reporting)
+            else {
+                return Err(BffError::Internal(format!(
+                    "vm {vm_id} has incoherent persisted balloon state"
+                )));
+            };
+            let current_size = u64::try_from(current_size).map_err(|_| {
                 BffError::Internal(format!(
-                    "vm {vm_id} has incoherent persisted balloon state: {reason}"
+                    "vm {vm_id} has incoherent persisted balloon state: negative balloon size"
                 ))
             })?;
-        let mut next = current;
-        next.size_bytes = target;
-        next.validate_for_memory(memory_bytes as u64)
-            .map_err(|reason| BffError::BadRequest(format!("invalid balloon: {reason}")))?;
-        let power_state: Option<(Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT vds.desired_power_state, vos.observed_power_state \
+            let current = chv_common::balloon::BalloonConfig {
+                enabled: true,
+                size_bytes: current_size,
+                deflate_on_oom: deflate != 0,
+                free_page_reporting: reporting != 0,
+            };
+            current
+                .validate_for_memory(memory_bytes as u64)
+                .map_err(|reason| {
+                    BffError::Internal(format!(
+                        "vm {vm_id} has incoherent persisted balloon state: {reason}"
+                    ))
+                })?;
+            let mut next = current;
+            next.size_bytes = target;
+            next.validate_for_memory(memory_bytes as u64)
+                .map_err(|reason| BffError::BadRequest(format!("invalid balloon: {reason}")))?;
+            let power_state: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT vds.desired_power_state, vos.observed_power_state \
              FROM vm_desired_state vds \
              LEFT JOIN vm_observed_state vos ON vos.vm_id = vds.vm_id \
              WHERE vds.vm_id = ?",
-        )
-        .bind(&vm_id)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to read balloon power state: {e}")))?;
-        let (desired_power_state, observed_power_state) = power_state.unwrap_or((None, None));
-        check_balloon_target_power_state(
-            &vm_id,
-            desired_power_state.as_deref(),
-            observed_power_state.as_deref(),
-        )?;
+            )
+            .bind(&vm_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|e| BffError::Internal(format!("failed to read balloon power state: {e}")))?;
+            let (desired_power_state, observed_power_state) = power_state.unwrap_or((None, None));
+            check_balloon_target_power_state(
+                &vm_id,
+                desired_power_state.as_deref(),
+                observed_power_state.as_deref(),
+            )?;
+        }
     }
 
     crate::audit::log_mutation(&claims.sub, &action, "vm", &vm_id);

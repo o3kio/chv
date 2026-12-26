@@ -2837,7 +2837,9 @@ async fn recover_adopted_vm_records(
     cache: &Arc<tokio::sync::Mutex<NodeCache>>,
 ) {
     for vm_id in adapter.tracked_vm_ids().await {
-        let Some(state) = adapter.observed_vm_state(&vm_id).await else {
+        let Some((state, live_balloon_target)) =
+            adapter.observed_vm_state_and_balloon(&vm_id).await
+        else {
             warn!(
                 vm_id = %vm_id,
                 "adopted vm did not answer vm.info; leaving its runtime record unset"
@@ -2865,8 +2867,12 @@ async fn recover_adopted_vm_records(
             continue;
         };
         let runtime_status = VmRuntime::runtime_status_from_ch_state(&state);
+        let balloon = balloon.map(|config| chv_agent_core::vm_runtime::AdoptedBalloon {
+            config,
+            live_target_bytes: live_balloon_target,
+        });
         vm_runtime
-            .record_adopted_with_balloon(
+            .record_adopted_with_live_balloon(
                 &vm_id,
                 generation,
                 cpus,

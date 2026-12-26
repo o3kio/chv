@@ -32,6 +32,11 @@ pub struct VmInfo {
     /// advertises one. `None` when absent or null.
     #[serde(default)]
     pub platform: Option<serde_json::Value>,
+    /// Live virtio-balloon target size in bytes from `vm.info`'s
+    /// `config.balloon.size` (#1254). `None` when the VMM reports no balloon
+    /// device or no parseable target; never fabricated from desired state.
+    #[serde(default)]
+    pub balloon_size_bytes: Option<u64>,
 }
 
 /// Result of a compute-only VM definition update at the adapter seam.

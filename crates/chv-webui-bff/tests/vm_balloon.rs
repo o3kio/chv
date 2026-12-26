@@ -1033,3 +1033,193 @@ async fn metrics_expose_balloon_configured_and_targeted_counts() {
     assert_eq!(body["vms"]["balloon_configured"], 2);
     assert_eq!(body["vms"]["balloon_targeted"], 1);
 }
+
+#[tokio::test]
+async fn routed_balloon_mutation_exact_replay_survives_stop_and_pause() {
+    let test = build_state().await;
+    let state = &test.state;
+    seed_node(state).await;
+    seed_vm(state, "vm-a", 4096, Some((0, 1, 1))).await;
+    seed_vm(state, "vm-other", 4096, Some((0, 1, 1))).await;
+    let admin = token(state, "u-admin", "admin");
+    let payload = serde_json::json!({
+        "vm_id": "vm-a",
+        "action": "balloon",
+        "balloon_size_bytes": 1024,
+        "operation_id": "balloon-op-replay"
+    });
+
+    let (status, first) = post(state, "/v1/vms/mutate", Some(&admin), payload.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["task_id"], "balloon-op-replay");
+    // Seed the durable CP journal row for the accepted caller operation.
+    sqlx::query(
+        r#"INSERT INTO operations
+           (operation_id, idempotency_key, resource_kind, resource_id,
+            operation_type, status, correlation_id, requested_at)
+       VALUES ('ResizeVm-balloon-op-replay', 'request:balloon-op-replay', 'vm', 'vm-a',
+               'ResizeVm', 'Accepted', 'balloon_bytes=1024',
+               strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed durable resize operation");
+    sqlx::query(
+        r#"INSERT INTO operations
+           (operation_id, idempotency_key, resource_kind, resource_id,
+            operation_type, status, correlation_id, requested_at)
+       VALUES ('StopVm-balloon-wrong-type', 'request:balloon-op-wrong-type', 'vm', 'vm-a',
+               'StopVm', 'Accepted', NULL,
+               strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed unrelated operation for type-conflict check");
+    let (generation_before, target_before): (i64, Option<i64>) = sqlx::query_as(
+        "SELECT desired_generation, balloon_size_bytes \
+     FROM vm_desired_state WHERE vm_id = 'vm-a'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(target_before, Some(1024));
+    let operations_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(operations_before, 2);
+
+    for (label, desired, observed) in [
+        ("stopped", "Stopped", "Stopped"),
+        ("paused", "Running", "Paused"),
+    ] {
+        sqlx::query("UPDATE vm_desired_state SET desired_power_state = ? WHERE vm_id = 'vm-a'")
+            .bind(desired)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE vm_observed_state SET observed_power_state = ? WHERE vm_id = 'vm-a'")
+            .bind(observed)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let calls_before = test.mutations.calls().len();
+        let (status, replay) = post(state, "/v1/vms/mutate", Some(&admin), payload.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{label}: {replay}");
+        assert_eq!(replay["task_id"], "balloon-op-replay", "{label}");
+        assert_eq!(
+            test.mutations.calls().len(),
+            calls_before + 1,
+            "{label}: exact replay reaches the adapter (gate bypassed)"
+        );
+        let (generation_now, target_now): (i64, Option<i64>) = sqlx::query_as(
+            "SELECT desired_generation, balloon_size_bytes \
+         FROM vm_desired_state WHERE vm_id = 'vm-a'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (generation_now, target_now),
+            (generation_before, target_before),
+            "{label}: replay leaves target/generation unchanged"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM operations")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap(),
+            operations_before,
+            "{label}: replay must not journal operations"
+        );
+
+        // Mismatched target, VM, and operation type conflict before adapter.
+        let calls_before_conflicts = test.mutations.calls().len();
+        for (conflict_label, body) in [
+            (
+                "target",
+                serde_json::json!({
+                    "vm_id": "vm-a",
+                    "action": "balloon",
+                    "balloon_size_bytes": 2048,
+                    "operation_id": "balloon-op-replay"
+                }),
+            ),
+            (
+                "vm",
+                serde_json::json!({
+                    "vm_id": "vm-other",
+                    "action": "balloon",
+                    "balloon_size_bytes": 1024,
+                    "operation_id": "balloon-op-replay"
+                }),
+            ),
+            (
+                "type",
+                serde_json::json!({
+                    "vm_id": "vm-a",
+                    "action": "balloon",
+                    "balloon_size_bytes": 1024,
+                    "operation_id": "balloon-op-wrong-type"
+                }),
+            ),
+        ] {
+            let (status, response) = post(state, "/v1/vms/mutate", Some(&admin), body).await;
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "{label}/{conflict_label}: {response}"
+            );
+        }
+        assert_eq!(
+            test.mutations.calls().len(),
+            calls_before_conflicts,
+            "{label}: conflicts must not reach the adapter"
+        );
+
+        // Fresh stopped/paused operation id still refuses typed before adapter.
+        let (status, refusal) = post(
+            state,
+            "/v1/vms/mutate",
+            Some(&admin),
+            serde_json::json!({
+                "vm_id": "vm-a",
+                "action": "balloon",
+                "balloon_size_bytes": 1024,
+                "operation_id": "balloon-op-fresh-non-running"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{label}: {refusal}");
+        assert_eq!(
+            refusal["code"], "BALLOON_TARGET_VM_NOT_RUNNING",
+            "{label}: {refusal}"
+        );
+        assert_eq!(
+            test.mutations.calls().len(),
+            calls_before_conflicts,
+            "{label}: fresh non-running refusal must not reach adapter"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM operations")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap(),
+            operations_before,
+            "{label}: refusal must not journal operations"
+        );
+        let (generation_after, target_after): (i64, Option<i64>) = sqlx::query_as(
+            "SELECT desired_generation, balloon_size_bytes \
+         FROM vm_desired_state WHERE vm_id = 'vm-a'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (generation_after, target_after),
+            (generation_before, target_before),
+            "{label}: refusal leaves target/generation intact"
+        );
+    }
+}

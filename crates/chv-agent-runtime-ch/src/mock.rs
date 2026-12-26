@@ -2847,6 +2847,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             memory_hotplug_method: None,
             memory_hotplug_size: 0,
             platform,
+            balloon_size_bytes: config.balloon.map(|balloon| balloon.size_bytes),
         })
     }
 

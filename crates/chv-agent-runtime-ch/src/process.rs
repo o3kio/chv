@@ -4512,9 +4512,9 @@ impl ProcessCloudHypervisorAdapter {
     /// is the evidence used to restore the runtime bookkeeping after an agent
     /// restart instead of guessing from the desired state.
     pub async fn observed_vm_state(&self, vm_id: &str) -> Option<String> {
-        self.observed_vm_state_and_memory(vm_id)
+        self.observed_vm_state_snapshot(vm_id)
             .await
-            .map(|(state, _)| state)
+            .map(|(state, _, _)| state)
     }
 
     /// Cloud Hypervisor's own view of a tracked VM's state together with the
@@ -4522,6 +4522,33 @@ impl ProcessCloudHypervisorAdapter {
     /// (#1254). A single probe supplies both so telemetry never issues a
     /// second request or fabricates actual memory from configured memory.
     pub async fn observed_vm_state_and_memory(&self, vm_id: &str) -> Option<(String, Option<u64>)> {
+        self.observed_vm_state_snapshot(vm_id)
+            .await
+            .map(|(state, memory_actual, _)| (state, memory_actual))
+    }
+
+    /// Cloud Hypervisor's own view of a tracked VM's state together with its
+    /// live virtio-balloon target (`config.balloon.size`) from the same
+    /// `vm.info` response (#1254). Startup adoption seeds the mutable runtime
+    /// target from this observation instead of the desired-state fragment, and
+    /// uses `None` to mark the adopted target unverified so reconcile applies
+    /// the desired target once.
+    pub async fn observed_vm_state_and_balloon(
+        &self,
+        vm_id: &str,
+    ) -> Option<(String, Option<u64>)> {
+        self.observed_vm_state_snapshot(vm_id)
+            .await
+            .map(|(state, _, balloon_size_bytes)| (state, balloon_size_bytes))
+    }
+
+    /// One `vm.info` probe yielding state, additive actual memory, and live
+    /// balloon target. Any missing or malformed field stays `None` rather than
+    /// being fabricated; only a missing state fails the observation.
+    async fn observed_vm_state_snapshot(
+        &self,
+        vm_id: &str,
+    ) -> Option<(String, Option<u64>, Option<u64>)> {
         let api_socket = self.get_vm_socket(vm_id).await.ok()?;
         let (status, body) =
             Self::ch_api_request_with_body(&api_socket, "GET", "/api/v1/vm.info", None)
@@ -4535,7 +4562,10 @@ impl ProcessCloudHypervisorAdapter {
         let memory_actual = info
             .get("memory_actual_size")
             .and_then(serde_json::Value::as_u64);
-        Some((state, memory_actual))
+        let balloon_size_bytes = info
+            .pointer("/config/balloon/size")
+            .and_then(serde_json::Value::as_u64);
+        Some((state, memory_actual, balloon_size_bytes))
     }
 
     fn expect_status(status: u16, endpoint: &str) -> Result<(), ChvError> {
@@ -16543,201 +16573,13 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         desired_balloon_bytes: u64,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
-        let mut __guard = VmOpGuard::new("update_balloon");
-        if !is_safe_resource_id(vm_id) {
-            return Err(ChvError::NotFound {
-                resource: "vm".to_string(),
-                id: vm_id.to_string(),
-            });
-        }
-        // Hold the per-VM lifecycle lock across inspection, persisted-config
-        // convergence, and the live resize so start/stop/delete cannot
-        // interleave with the balloon target update.
-        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
-        let tracked_socket = {
-            let vms = self.vms.read().await;
-            vms.get(vm_id).map(|proc| proc.api_socket.clone())
-        };
-        let Some(api_socket) = tracked_socket else {
-            return Err(ChvError::Precondition {
-                code: "BALLOON_UPDATE_NOT_RUNNING".to_string(),
-                reason: format!(
-                    "vm {vm_id} is not a live tracked VMM; balloon target updates require a configured balloon and a Running VM"
-                ),
-            });
-        };
-        let vm_dir = api_socket
-            .parent()
-            .ok_or_else(|| ChvError::Internal {
-                reason: format!(
-                    "api socket path has no parent directory for vm {vm_id}: {}",
-                    api_socket.display()
-                ),
-            })?
-            .to_path_buf();
-        let config_path = vm_config_file(&vm_dir);
-        let persisted_body =
-            std::fs::read_to_string(&config_path).map_err(|error| ChvError::Internal {
-                reason: format!(
-                    "cannot update balloon target for vm {vm_id}: persisted config {} is unreadable: {error}",
-                    config_path.display()
-                ),
-            })?;
-        let persisted: serde_json::Value =
-            serde_json::from_str(&persisted_body).map_err(|error| ChvError::Internal {
-                reason: format!(
-                    "cannot update balloon target for vm {vm_id}: persisted config {} is unparseable: {error}",
-                    config_path.display()
-                ),
-            })?;
-        let persisted_balloon = persisted_balloon_config_from_payload(&persisted, &config_path)?;
-        let Some((persisted_memory_bytes, persisted_config)) = persisted_balloon else {
-            return Err(ChvError::Precondition {
-                code: "BALLOON_NOT_CONFIGURED".to_string(),
-                reason: format!(
-                    "vm {vm_id} was created without a virtio-balloon device; balloon target updates are refused"
-                ),
-            });
-        };
-
-        let (info_status, info_body) =
-            Self::ch_api_request_with_body(&api_socket, "GET", "/api/v1/vm.info", None).await?;
-        if info_status != 200 {
-            return Err(ChvError::Internal {
-                reason: format!(
-                    "cannot update balloon target for vm {vm_id}: vm.info returned unexpected status {info_status}: {info_body}"
-                ),
-            });
-        }
-        let info: serde_json::Value =
-            serde_json::from_str(&info_body).map_err(|error| ChvError::Internal {
-                reason: format!(
-                    "cannot update balloon target for vm {vm_id}: vm.info is unparseable: {error}"
-                ),
-            })?;
-        let state = info
-            .get("state")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        if !state.eq_ignore_ascii_case("running") {
-            return Err(ChvError::Precondition {
-                code: "BALLOON_UPDATE_NOT_RUNNING".to_string(),
-                reason: format!(
-                    "cannot update balloon target for vm {vm_id}: state is {state:?}, expected Running"
-                ),
-            });
-        }
-        let Some(live_balloon) = info.pointer("/config/balloon") else {
-            return Err(ChvError::Precondition {
-                code: "BALLOON_NOT_CONFIGURED".to_string(),
-                reason: format!(
-                    "vm {vm_id} live VM config has no balloon device; balloon target updates are refused"
-                ),
-            });
-        };
-        let live_object = live_balloon.as_object().ok_or_else(|| ChvError::Internal {
-            reason: format!(
-                "cannot update balloon target for vm {vm_id}: live config.balloon is not an object"
-            ),
-        })?;
-        let live_deflate = live_object
-            .get("deflate_on_oom")
-            .and_then(serde_json::Value::as_bool);
-        let live_reporting = live_object
-            .get("free_page_reporting")
-            .and_then(serde_json::Value::as_bool);
-        if live_deflate != Some(persisted_config.deflate_on_oom)
-            || live_reporting != Some(persisted_config.free_page_reporting)
-        {
-            return Err(ChvError::Internal {
-                reason: format!(
-                    "cannot update balloon target for vm {vm_id}: live balloon features do not match the persisted balloon configuration"
-                ),
-            });
-        }
-        let live_memory_bytes = info
-            .pointer("/config/memory/size")
-            .and_then(|value| value.as_u64())
-            .ok_or_else(|| ChvError::Internal {
-                reason: format!(
-                    "cannot update balloon target for vm {vm_id}: vm.info does not report config.memory.size"
-                ),
-            })?;
-        // #1254 review: validate the persisted/live feature set with only the
-        // target size overridden; never substitute hardcoded defaults.
-        let mut requested = persisted_config;
-        requested.size_bytes = desired_balloon_bytes;
-        requested
-            .validate_for_memory(live_memory_bytes)
-            .map_err(|reason| ChvError::InvalidArgument {
-                field: "balloon.size_bytes".to_string(),
-                reason,
-            })?;
-        if live_memory_bytes != persisted_memory_bytes {
-            return Err(ChvError::Internal {
-                reason: format!(
-                    "cannot update balloon target for vm {vm_id}: live memory {live_memory_bytes} differs from persisted memory {persisted_memory_bytes}"
-                ),
-            });
-        }
-
-        info!(
-            vm_id = %vm_id,
+        self.update_vm_balloon_target_with_persist(
+            vm_id,
             desired_balloon_bytes,
-            op = operation_id.unwrap_or("-"),
-            "retargeting balloon via ch api"
-        );
-        let body = serde_json::json!({ "desired_balloon": desired_balloon_bytes }).to_string();
-        let operation = format!("vm.resize (balloon) for vm {vm_id}");
-        let response = Self::ch_api_request_with_body_post_send_unknown(
-            &api_socket,
-            "PUT",
-            "/api/v1/vm.resize",
-            Some(&body),
-            &operation,
+            operation_id,
+            update_persisted_balloon_config,
         )
-        .await;
-        match response {
-            Ok((status, _)) if status == 200 || status == 204 => {
-                // #1254 review: commit the persisted next-boot target only
-                // after the live resize definitively succeeded.
-                update_persisted_balloon_config(&vm_dir, desired_balloon_bytes)?;
-                __guard.succeeded = true;
-                Ok(())
-            }
-            Ok((status, response_body)) => {
-                // Definitive non-2xx VMM rejection: leave the previous
-                // persisted target untouched so next boot cannot diverge from
-                // the proven-not-applied live target.
-                Err(ChvError::Internal {
-                    reason: format!(
-                        "vm.resize returned unexpected status {status} for vm {vm_id}: {response_body}"
-                    ),
-                })
-            }
-            Err(error @ ChvError::OutcomeUnknown { .. }) => {
-                // Genuine post-send ambiguity: the VMM may have applied the
-                // resize, so persist the new-target intent for retry
-                // convergence, then surface the original ambiguous outcome.
-                if let Err(persist_error) =
-                    update_persisted_balloon_config(&vm_dir, desired_balloon_bytes)
-                {
-                    return Err(ChvError::OutcomeUnknown {
-                        operation,
-                        reason: format!(
-                            "{error}; additionally failed to persist intended balloon target: {persist_error}"
-                        ),
-                    });
-                }
-                Err(error)
-            }
-            Err(error) => {
-                // Pre-send transport failure (e.g. connect refused): the live
-                // request was never delivered, so leave the previous persisted
-                // target untouched.
-                Err(error)
-            }
-        }
+        .await
     }
 
     async fn update_vm_platform_identity(
@@ -16804,6 +16646,9 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         let memory_actual_size = response_json
             .get("memory_actual_size")
             .and_then(serde_json::Value::as_u64);
+        let balloon_size_bytes = response_json
+            .pointer("/config/balloon/size")
+            .and_then(serde_json::Value::as_u64);
 
         Ok(VmInfo {
             state,
@@ -16814,6 +16659,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             memory_hotplug_size,
             memory_actual_size,
             platform,
+            balloon_size_bytes,
         })
     }
 
@@ -19046,6 +18892,225 @@ impl ProcessCloudHypervisorAdapter {
                 } else {
                     Err(net_tap_rollback_error(error, &rollback_failures))
                 }
+            }
+        }
+    }
+
+    async fn update_vm_balloon_target_with_persist<F>(
+        &self,
+        vm_id: &str,
+        desired_balloon_bytes: u64,
+        operation_id: Option<&str>,
+        mut persist_persisted_balloon_config: F,
+    ) -> Result<(), ChvError>
+    where
+        F: FnMut(&Path, u64) -> Result<bool, ChvError>,
+    {
+        let mut __guard = VmOpGuard::new("update_balloon");
+        if !is_safe_resource_id(vm_id) {
+            return Err(ChvError::NotFound {
+                resource: "vm".to_string(),
+                id: vm_id.to_string(),
+            });
+        }
+        // Hold the per-VM lifecycle lock across inspection, persisted-config
+        // convergence, and the live resize so start/stop/delete cannot
+        // interleave with the balloon target update.
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        let tracked_socket = {
+            let vms = self.vms.read().await;
+            vms.get(vm_id).map(|proc| proc.api_socket.clone())
+        };
+        let Some(api_socket) = tracked_socket else {
+            return Err(ChvError::Precondition {
+                code: "BALLOON_UPDATE_NOT_RUNNING".to_string(),
+                reason: format!(
+                    "vm {vm_id} is not a live tracked VMM; balloon target updates require a configured balloon and a Running VM"
+                ),
+            });
+        };
+        let vm_dir = api_socket
+            .parent()
+            .ok_or_else(|| ChvError::Internal {
+                reason: format!(
+                    "api socket path has no parent directory for vm {vm_id}: {}",
+                    api_socket.display()
+                ),
+            })?
+            .to_path_buf();
+        let config_path = vm_config_file(&vm_dir);
+        let persisted_body =
+            std::fs::read_to_string(&config_path).map_err(|error| ChvError::Internal {
+                reason: format!(
+                    "cannot update balloon target for vm {vm_id}: persisted config {} is unreadable: {error}",
+                    config_path.display()
+                ),
+            })?;
+        let persisted: serde_json::Value =
+            serde_json::from_str(&persisted_body).map_err(|error| ChvError::Internal {
+                reason: format!(
+                    "cannot update balloon target for vm {vm_id}: persisted config {} is unparseable: {error}",
+                    config_path.display()
+                ),
+            })?;
+        let persisted_balloon = persisted_balloon_config_from_payload(&persisted, &config_path)?;
+        let Some((persisted_memory_bytes, persisted_config)) = persisted_balloon else {
+            return Err(ChvError::Precondition {
+                code: "BALLOON_NOT_CONFIGURED".to_string(),
+                reason: format!(
+                    "vm {vm_id} was created without a virtio-balloon device; balloon target updates are refused"
+                ),
+            });
+        };
+
+        let (info_status, info_body) =
+            Self::ch_api_request_with_body(&api_socket, "GET", "/api/v1/vm.info", None).await?;
+        if info_status != 200 {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot update balloon target for vm {vm_id}: vm.info returned unexpected status {info_status}: {info_body}"
+                ),
+            });
+        }
+        let info: serde_json::Value =
+            serde_json::from_str(&info_body).map_err(|error| ChvError::Internal {
+                reason: format!(
+                    "cannot update balloon target for vm {vm_id}: vm.info is unparseable: {error}"
+                ),
+            })?;
+        let state = info
+            .get("state")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        if !state.eq_ignore_ascii_case("running") {
+            return Err(ChvError::Precondition {
+                code: "BALLOON_UPDATE_NOT_RUNNING".to_string(),
+                reason: format!(
+                    "cannot update balloon target for vm {vm_id}: state is {state:?}, expected Running"
+                ),
+            });
+        }
+        let Some(live_balloon) = info.pointer("/config/balloon") else {
+            return Err(ChvError::Precondition {
+                code: "BALLOON_NOT_CONFIGURED".to_string(),
+                reason: format!(
+                    "vm {vm_id} live VM config has no balloon device; balloon target updates are refused"
+                ),
+            });
+        };
+        let live_object = live_balloon.as_object().ok_or_else(|| ChvError::Internal {
+            reason: format!(
+                "cannot update balloon target for vm {vm_id}: live config.balloon is not an object"
+            ),
+        })?;
+        let live_deflate = live_object
+            .get("deflate_on_oom")
+            .and_then(serde_json::Value::as_bool);
+        let live_reporting = live_object
+            .get("free_page_reporting")
+            .and_then(serde_json::Value::as_bool);
+        if live_deflate != Some(persisted_config.deflate_on_oom)
+            || live_reporting != Some(persisted_config.free_page_reporting)
+        {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot update balloon target for vm {vm_id}: live balloon features do not match the persisted balloon configuration"
+                ),
+            });
+        }
+        let live_memory_bytes = info
+            .pointer("/config/memory/size")
+            .and_then(|value| value.as_u64())
+            .ok_or_else(|| ChvError::Internal {
+                reason: format!(
+                    "cannot update balloon target for vm {vm_id}: vm.info does not report config.memory.size"
+                ),
+            })?;
+        // #1254 review: validate the persisted/live feature set with only the
+        // target size overridden; never substitute hardcoded defaults.
+        let mut requested = persisted_config;
+        requested.size_bytes = desired_balloon_bytes;
+        requested
+            .validate_for_memory(live_memory_bytes)
+            .map_err(|reason| ChvError::InvalidArgument {
+                field: "balloon.size_bytes".to_string(),
+                reason,
+            })?;
+        if live_memory_bytes != persisted_memory_bytes {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot update balloon target for vm {vm_id}: live memory {live_memory_bytes} differs from persisted memory {persisted_memory_bytes}"
+                ),
+            });
+        }
+
+        info!(
+            vm_id = %vm_id,
+            desired_balloon_bytes,
+            op = operation_id.unwrap_or("-"),
+            "retargeting balloon via ch api"
+        );
+        let body = serde_json::json!({ "desired_balloon": desired_balloon_bytes }).to_string();
+        let operation = format!("vm.resize (balloon) for vm {vm_id}");
+        let response = Self::ch_api_request_with_body_post_send_unknown(
+            &api_socket,
+            "PUT",
+            "/api/v1/vm.resize",
+            Some(&body),
+            &operation,
+        )
+        .await;
+        match response {
+            Ok((status, _)) if status == 200 || status == 204 => {
+                // #1254 review: the live resize has definitively succeeded, so
+                // a persisted next-boot config convergence failure is a
+                // post-side-effect ambiguous outcome (never a terminal
+                // failure that would let Core record Failed and retry the
+                // live resize/audit path as if nothing happened).
+                if let Err(persist_error) =
+                    persist_persisted_balloon_config(&vm_dir, desired_balloon_bytes)
+                {
+                    return Err(ChvError::OutcomeUnknown {
+                        operation,
+                        reason: format!(
+                            "live balloon resize for vm {vm_id} succeeded (status {status}), but persisted next-boot config convergence failed: {persist_error}"
+                        ),
+                    });
+                }
+                __guard.succeeded = true;
+                Ok(())
+            }
+            Ok((status, response_body)) => {
+                // Definitive non-2xx VMM rejection: leave the previous
+                // persisted target untouched so next boot cannot diverge from
+                // the proven-not-applied live target.
+                Err(ChvError::Internal {
+                    reason: format!(
+                        "vm.resize returned unexpected status {status} for vm {vm_id}: {response_body}"
+                    ),
+                })
+            }
+            Err(error @ ChvError::OutcomeUnknown { .. }) => {
+                // Genuine post-send ambiguity: the VMM may have applied the
+                // resize, so persist the new-target intent for retry
+                // convergence, then surface the original ambiguous outcome.
+                if let Err(persist_error) =
+                    persist_persisted_balloon_config(&vm_dir, desired_balloon_bytes)
+                {
+                    return Err(ChvError::OutcomeUnknown {
+                        operation,
+                        reason: format!(
+                            "{error}; additionally failed to persist intended balloon target: {persist_error}"
+                        ),
+                    });
+                }
+                Err(error)
+            }
+            Err(error) => {
+                // Pre-send transport failure (e.g. connect refused): the live
+                // request was never delivered, so leave the previous persisted
+                // target untouched.
+                Err(error)
             }
         }
     }
@@ -51289,5 +51354,142 @@ while True:
         );
         teardown_watchdog_vm(&adapter, vm_id).await;
         teardown_watchdog_vm(&adapter_missing, vm_id_missing).await;
+    }
+
+    /// #1254 review (finding 2): startup adoption reads the live balloon
+    /// target from the same `vm.info` probe as state. Absent balloon fields
+    /// stay `None` and serialize as null, never fabricated from desired state.
+    #[tokio::test]
+    async fn observed_vm_state_and_balloon_reports_live_target_truthfully() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-balloon-adopt-observed";
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 4).await;
+        mock.set_vm_info_state("Running");
+        mock.set_vm_info_compute(1, 1, 4096, None, 0);
+        mock.set_vm_info_balloon(Some(serde_json::json!({
+            "size": 256,
+            "deflate_on_oom": true,
+            "free_page_reporting": false,
+        })));
+        let (state, live_target) = adapter
+            .observed_vm_state_and_balloon(vm_id)
+            .await
+            .expect("same-probe adoption observation");
+        assert_eq!(state, "Running");
+        assert_eq!(live_target, Some(256));
+        let info = adapter.vm_info(vm_id).await.expect("vm.info parses");
+        assert_eq!(info.balloon_size_bytes, Some(256));
+        assert_eq!(
+            serde_json::to_value(&info).unwrap()["balloon_size_bytes"],
+            serde_json::json!(256)
+        );
+
+        mock.set_vm_info_balloon(None);
+        let (_, absent) = adapter
+            .observed_vm_state_and_balloon(vm_id)
+            .await
+            .expect("state still observable without balloon");
+        assert_eq!(
+            absent, None,
+            "missing live balloon target is never fabricated"
+        );
+        let info_absent = adapter.vm_info(vm_id).await.expect("vm.info parses");
+        assert_eq!(info_absent.balloon_size_bytes, None);
+        assert_eq!(
+            serde_json::to_value(&info_absent).unwrap()["balloon_size_bytes"],
+            serde_json::Value::Null
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// #1254 review: after the live balloon resize definitively succeeds
+    /// (200/204), a persisted next-boot config write or readback failure is a
+    /// post-side-effect ambiguous outcome, not a terminal Internal failure
+    /// that Core would record as Failed.
+    #[tokio::test]
+    async fn update_vm_balloon_target_persisted_config_failure_after_live_success_is_outcome_unknown(
+    ) {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-balloon-persist-failure";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        let config_path = vm_config_file(&vm_dir);
+        let fixture = serde_json::json!({
+            "cpus": { "boot_vcpus": 1, "max_vcpus": 1 },
+            "memory": { "size": 4096 },
+            "balloon": { "size": 512, "deflate_on_oom": false, "free_page_reporting": false },
+            "disks": [],
+            "net": [],
+        });
+        let fixture_body = fixture.to_string();
+        std::fs::write(&config_path, &fixture_body).unwrap();
+        mock.set_vm_info_state("Running");
+        mock.set_vm_info_compute(1, 1, 4096, None, 0);
+        mock.set_vm_info_balloon(Some(serde_json::json!({
+            "size": 512,
+            "deflate_on_oom": false,
+            "free_page_reporting": false,
+        })));
+
+        // Case 1: persisted write fails after the live PUT succeeded.
+        let error = adapter
+            .update_vm_balloon_target_with_persist(
+                vm_id,
+                2048,
+                Some("op-balloon-persist-write"),
+                |_, _| {
+                    Err(ChvError::Internal {
+                        reason: "injected persisted write failure".to_string(),
+                    })
+                },
+            )
+            .await
+            .expect_err("persisted failure after live success must not report success");
+        match error {
+            ChvError::OutcomeUnknown { ref reason, .. } => {
+                assert!(reason.contains("live balloon resize"), "{reason}");
+                assert!(
+                    reason.contains("injected persisted write failure"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected OutcomeUnknown, got {other:?}"),
+        }
+        assert_eq!(mock.request_count("PUT /api/v1/vm.resize"), 1);
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), fixture_body);
+
+        // Case 2: persisted readback fails after the live PUT succeeded.
+        let readback_body = fixture_body.clone();
+        let error = adapter
+            .update_vm_balloon_target_with_persist(
+                vm_id,
+                2048,
+                Some("op-balloon-persist-readback"),
+                move |dir, target| {
+                    let stale_body = readback_body.clone();
+                    super::update_persisted_balloon_config_with_writer(
+                        dir,
+                        target,
+                        move |path, _intended| super::write_vm_config_atomically(path, &stale_body),
+                    )
+                },
+            )
+            .await
+            .expect_err("persisted readback failure after live success must be ambiguous");
+        match error {
+            ChvError::OutcomeUnknown { ref reason, .. } => {
+                assert!(reason.contains("live balloon resize"), "{reason}");
+                assert!(reason.contains("readback"), "{reason}");
+            }
+            other => panic!("expected OutcomeUnknown, got {other:?}"),
+        }
+        assert_eq!(mock.request_count("PUT /api/v1/vm.resize"), 2);
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            fixture_body,
+            "readback failure rolls back the persisted payload to its previous target"
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
     }
 }

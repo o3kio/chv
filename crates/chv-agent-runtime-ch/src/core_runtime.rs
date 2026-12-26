@@ -13325,4 +13325,25 @@ mod tests {
             );
         }
     }
+
+    /// #1254 review: a persisted-config failure after the live balloon resize
+    /// already succeeded is `OutcomeUnknown` and must map to `Ambiguous`
+    /// (never a terminal Failed that would drop the live retarget from the
+    /// durable operation state).
+    #[test]
+    fn balloon_persisted_config_failure_after_live_resize_maps_to_ambiguous() {
+        let error = ChvError::OutcomeUnknown {
+            operation: "vm.resize (balloon) for vm vm-1".to_string(),
+            reason: "live balloon resize for vm vm-1 succeeded (status 200), but persisted \
+                     next-boot config convergence failed: injected readback failure"
+                .to_string(),
+        };
+        assert!(
+            matches!(
+                CloudHypervisorCoreRuntime::map_update_err(error),
+                RuntimeFailure::Ambiguous
+            ),
+            "post-live persisted failure must stay Ambiguous, never terminal Failed"
+        );
+    }
 }

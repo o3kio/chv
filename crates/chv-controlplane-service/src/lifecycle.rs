@@ -51,6 +51,53 @@ type BalloonDesiredStateRow = (
     Option<String>,
 );
 
+/// #1254 review: inspect a caller-keyed balloon resize replay before any
+/// power-state/device/bounds gate. Returns the stored operation id for an
+/// exact `ResizeVm` replay of the same VM and target, `None` when the caller
+/// key was never journaled, and `Conflict` when the key belongs to another
+/// operation, resource, or balloon target.
+async fn inspect_balloon_resize_replay(
+    pool: &chv_controlplane_store::StorePool,
+    caller_operation_id: &str,
+    vm_id: &str,
+    target: u64,
+) -> Result<Option<OperationId>, ControlPlaneServiceError> {
+    let caller_key = format!("request:{caller_operation_id}");
+    let existing: Option<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT operation_id, operation_type, resource_id, correlation_id FROM operations \
+         WHERE idempotency_key = ?",
+    )
+    .bind(&caller_key)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| {
+        ControlPlaneServiceError::Internal(format!(
+            "failed to inspect replayed ResizeVm operation: {e}"
+        ))
+    })?;
+    let Some((stored_operation_id, operation_type, resource_id, correlation_id)) = existing else {
+        return Ok(None);
+    };
+    let expected_correlation = format!("balloon_bytes={target}");
+    if operation_type != "ResizeVm"
+        || resource_id.as_deref() != Some(vm_id)
+        || correlation_id.as_deref() != Some(expected_correlation.as_str())
+    {
+        return Err(ControlPlaneServiceError::Conflict(format!(
+            "operation id {caller_operation_id} was already journaled for {operation_type} {} \
+             with correlation {correlation_id:?}, not balloon target {target} on vm {vm_id}",
+            resource_id.as_deref().unwrap_or("<none>"),
+        )));
+    }
+    OperationId::new(stored_operation_id)
+        .map(Some)
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "stored operation id for replayed ResizeVm is invalid: {e}"
+            ))
+        })
+}
+
 /// Row 4: structural validator for a Core-managed VM snapshot restore path.
 /// Mirrors `cellhv_core_operations::validate_restore_snapshot_path` and
 /// `require_strict_safe_id` exactly so the control-plane accept boundary and
@@ -9651,6 +9698,24 @@ impl LifecycleService for LifecycleServiceImplementation {
                     "balloon target resize cannot be combined with vCPU/memory resize".into(),
                 ));
             }
+            // #1254 review: exact caller-id replay must be recognized before
+            // the power-state/device/bounds gates. A previously accepted
+            // balloon retarget remains an idempotent readback even after the
+            // VM stops or pauses; a mismatched reuse of the id is a Conflict,
+            // and a fresh non-Running request still hits the gates below.
+            let caller_operation_id = meta.operation_id.trim();
+            if !caller_operation_id.is_empty() {
+                if let Some(stored) = inspect_balloon_resize_replay(
+                    self.operation_repo.pool(),
+                    caller_operation_id,
+                    vm_id.as_str(),
+                    target,
+                )
+                .await?
+                {
+                    return Ok(Self::ok_ack(&stored, "resize vm accepted"));
+                }
+            }
             let row: Option<BalloonDesiredStateRow> = sqlx::query_as(
                 "SELECT vds.memory_bytes, vds.balloon_enabled, vds.balloon_size_bytes, \
                         vds.balloon_deflate_on_oom, vds.balloon_free_page_reporting, \
@@ -9742,38 +9807,6 @@ impl LifecycleService for LifecycleServiceImplementation {
         // operation discriminator must carry the exact balloon target so the
         // same operation id cannot silently retarget a different size.
         let balloon_correlation = balloon_target.map(|target| format!("balloon_bytes={target}"));
-        if let (Some(target), false) = (balloon_target, meta.operation_id.trim().is_empty()) {
-            let caller_key = format!("request:{}", meta.operation_id.trim());
-            let existing: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
-                "SELECT operation_type, resource_id, correlation_id FROM operations \
-                 WHERE idempotency_key = ?",
-            )
-            .bind(&caller_key)
-            .fetch_optional(self.operation_repo.pool())
-            .await
-            .map_err(|e| {
-                ControlPlaneServiceError::Internal(format!(
-                    "failed to inspect replayed ResizeVm operation: {e}"
-                ))
-            })?;
-            if let Some((operation_type, resource_id, correlation_id)) = existing {
-                let expected_correlation = format!("balloon_bytes={target}");
-                if operation_type != "ResizeVm"
-                    || resource_id.as_deref() != Some(vm_id.as_str())
-                    || correlation_id.as_deref() != Some(expected_correlation.as_str())
-                {
-                    return Err(ControlPlaneServiceError::Conflict(format!(
-                        "operation id {} was already journaled for {} {} with correlation {:?}, \
-                         not balloon target {target} on vm {}",
-                        meta.operation_id.trim(),
-                        operation_type,
-                        resource_id.as_deref().unwrap_or("<none>"),
-                        correlation_id,
-                        vm_id.as_str()
-                    )));
-                }
-            }
-        }
         // Preserve the historical compute-resize discriminator byte-for-byte
         // when balloon is absent; balloon-only requests carry the exact target
         // in both the auto key discriminator and the recorded correlation id.
@@ -9802,8 +9835,28 @@ impl LifecycleService for LifecycleServiceImplementation {
 
         // Exact caller-id replay is a pure idempotent readback: do not
         // re-apply the target mutation or adopt the request's audit ticket.
-        if balloon_target.is_some() && !operation_created {
-            return Ok(Self::ok_ack(&operation_id, "resize vm accepted"));
+        // A concurrent request may have created the row after the pre-gate
+        // inspection, so re-verify the balloon discriminator here too.
+        if let Some(target) = balloon_target {
+            if !operation_created {
+                let caller_operation_id = meta.operation_id.trim();
+                if !caller_operation_id.is_empty() {
+                    let stored = inspect_balloon_resize_replay(
+                        self.operation_repo.pool(),
+                        caller_operation_id,
+                        vm_id.as_str(),
+                        target,
+                    )
+                    .await?
+                    .ok_or_else(|| {
+                        ControlPlaneServiceError::Internal(
+                            "replayed ResizeVm operation could not be verified".into(),
+                        )
+                    })?;
+                    return Ok(Self::ok_ack(&stored, "resize vm accepted"));
+                }
+                return Ok(Self::ok_ack(&operation_id, "resize vm accepted"));
+            }
         }
 
         if let Some(target) = balloon_target {
