@@ -341,6 +341,65 @@ fn fstatat_nofollow(dir_fd: RawFd, name: &str) -> io::Result<Option<libc::stat>>
     }
 }
 
+/// Enumerate direct entry names of a directory fd, failing closed on a
+/// `readdir` error instead of treating a partial/failed scan as an empty
+/// directory.
+fn read_confined_dir_names_fd(dir_fd: RawFd) -> Result<Vec<String>, String> {
+    // SAFETY: `dir_fd` is a live directory fd; `dup` returns a fresh fd
+    // that `fdopendir` takes ownership of on success.
+    let dup_fd = unsafe { libc::dup(dir_fd) };
+    if dup_fd < 0 {
+        return Err(format!(
+            "cannot duplicate directory fd: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `dup_fd` is a fresh owned descriptor; `fdopendir` either
+    // consumes it on success or leaves it owned by us on failure.
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        let error = io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed without taking ownership.
+        unsafe {
+            libc::close(dup_fd);
+        }
+        return Err(format!("cannot enumerate directory: {error}"));
+    }
+    let mut names = Vec::new();
+    let mut read_error = None;
+    loop {
+        nix::errno::Errno::clear();
+        // SAFETY: `dirp` is a valid open directory stream; `readdir`
+        // returns either NULL at end/error or a valid entry pointer until
+        // the next call.
+        let entry = unsafe { libc::readdir(dirp) };
+        if entry.is_null() {
+            let errno = nix::errno::Errno::last();
+            if errno != nix::errno::Errno::UnknownErrno {
+                read_error = Some(format!("cannot enumerate directory: {errno}"));
+            }
+            break;
+        }
+        // SAFETY: `entry` is non-null and points at the `d_name` field.
+        let raw = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let Ok(name) = raw.to_str() else {
+            continue;
+        };
+        if name == "." || name == ".." {
+            continue;
+        }
+        names.push(name.to_string());
+    }
+    // SAFETY: `dirp` is the live directory stream returned by `fdopendir`.
+    unsafe {
+        libc::closedir(dirp);
+    }
+    if let Some(error) = read_error {
+        return Err(error);
+    }
+    Ok(names)
+}
+
 fn stat_is_type(stat: &libc::stat, file_type: libc::mode_t) -> bool {
     (stat.st_mode & libc::S_IFMT) == file_type
 }
@@ -1306,26 +1365,20 @@ fn ensure_absolute_dir_chain_no_follow(
     Ok(current)
 }
 
-/// Validate and prepare a new VM snapshot destination confined to
-/// `{runtime_dir}/vms/{vm_id}/snapshots`.
-///
-/// The requested value has the same shape the Core runtime has always
-/// accepted: a single safe relative name, or an absolute path directly under
-/// this VM's snapshot root. Structural validation happens BEFORE any
-/// directory is created, all directory traversal is no-follow, and an
-/// existing destination leaf (file, directory, or symlink) is refused at
-/// check time.
-///
-/// Residual same-host TOCTOU: this returns a pathname that Cloud Hypervisor
-/// later opens by name. The check refuses a pre-planted leaf at admission
-/// time, but it is not an atomic no-replace reservation; a writer capable of
-/// mutating the snapshot root between this check and the hypervisor's create
-/// can still race it.
-pub fn resolve_new_snapshot_destination(
+struct ParsedSnapshotDestination {
+    canonical_root: PathBuf,
+    leaf_name: String,
+}
+
+/// Validate an operator-supplied snapshot destination shape before any
+/// filesystem access. The requested value has the same shape the Core runtime
+/// has always accepted: a single safe relative name, or an absolute path
+/// directly under this VM's snapshot root.
+fn parse_snapshot_destination(
     runtime_dir: &Path,
     vm_id: &str,
     requested: &str,
-) -> Result<PathBuf, SnapshotDestinationError> {
+) -> Result<ParsedSnapshotDestination, SnapshotDestinationError> {
     if !is_safe_vm_id(vm_id) {
         return Err(SnapshotDestinationError::Invalid(
             "unsafe vm_id for vm snapshot".to_string(),
@@ -1372,6 +1425,49 @@ pub fn resolve_new_snapshot_destination(
             "snapshot destination leaf name is unsafe".to_string(),
         ));
     }
+    Ok(ParsedSnapshotDestination {
+        canonical_root,
+        leaf_name,
+    })
+}
+
+/// Outcome of the fail-closed empty snapshot-leaf cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotDestinationCleanup {
+    /// The provably empty destination leaf was removed.
+    Removed,
+    /// The destination leaf was already absent.
+    Missing,
+    /// The leaf was preserved: non-empty (partial artifacts), a symlink or
+    /// other non-directory, or it changed while being inspected.
+    Preserved,
+}
+
+/// Validate and atomically create a new VM snapshot destination confined to
+/// `{runtime_dir}/vms/{vm_id}/snapshots`.
+///
+/// The requested value has the same shape the Core runtime has always
+/// accepted: a single safe relative name, or an absolute path directly under
+/// this VM's snapshot root. Structural validation happens BEFORE any
+/// directory is created, all directory traversal is no-follow, and the
+/// destination leaf is created atomically with `mkdirat` against the pinned
+/// no-follow snapshot-root fd. A pre-existing leaf (file, directory, or
+/// symlink), including one created concurrently, is refused via `EEXIST` and
+/// never reused. The created leaf is reopened with `O_DIRECTORY|O_NOFOLLOW`
+/// to reject a symlink/non-directory swapped in during the create/open
+/// window. This removes the earlier check-then-create TOCTOU: Cloud
+/// Hypervisor no longer creates the leaf itself, and a same-host writer
+/// cannot redirect the hypervisor's snapshot destination by pre-planting a
+/// leaf.
+pub fn resolve_new_snapshot_destination(
+    runtime_dir: &Path,
+    vm_id: &str,
+    requested: &str,
+) -> Result<PathBuf, SnapshotDestinationError> {
+    let parsed = parse_snapshot_destination(runtime_dir, vm_id, requested)?;
+    let canonical_runtime = absolute_clean_path(runtime_dir, "runtime dir")
+        .map_err(SnapshotDestinationError::Invalid)?;
+    let leaf_name = parsed.leaf_name;
 
     // Only structurally valid requests may create missing runtime/snapshot
     // directories. Every step is no-follow, so a symlinked ancestor cannot
@@ -1381,20 +1477,174 @@ pub fn resolve_new_snapshot_destination(
     let vm_dir_fd = ensure_child_dir_no_follow(vms_fd.as_raw_fd(), vm_id, "vm runtime dir")?;
     let snapshots_fd =
         ensure_child_dir_no_follow(vm_dir_fd.as_raw_fd(), "snapshots", "snapshot root")?;
-    match fstatat_nofollow(snapshots_fd.as_raw_fd(), &leaf_name) {
-        Ok(Some(_)) => {
-            return Err(SnapshotDestinationError::Invalid(format!(
+    let cname = cstring_name(&leaf_name)
+        .map_err(|error| SnapshotDestinationError::Invalid(format!("leaf name: {error}")))?;
+    // SAFETY: `snapshots_fd` is a live directory fd and `cname` is a
+    // NUL-terminated single entry name valid for the call. `mkdirat` creates
+    // the leaf atomically without following a symlink and fails with EEXIST
+    // if any entry (including a concurrent creator's) already occupies it.
+    let rc = unsafe { libc::mkdirat(snapshots_fd.as_raw_fd(), cname.as_ptr(), 0o755) };
+    if rc != 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::EEXIST) => Err(SnapshotDestinationError::Invalid(format!(
                 "snapshot destination {leaf_name:?} already exists"
-            )));
+            ))),
+            Some(libc::ELOOP) | Some(libc::ENOTDIR) => Err(snapshot_destination_dir_error(
+                error,
+                &format!("snapshot destination {leaf_name:?}"),
+            )),
+            _ => Err(SnapshotDestinationError::Io(format!(
+                "cannot create snapshot destination {leaf_name:?}: {error}"
+            ))),
+        };
+    }
+    // Reopen the freshly created leaf through the pinned snapshot-root fd with
+    // O_DIRECTORY|O_NOFOLLOW so a writer racing the mkdirat/openat window
+    // cannot substitute a symlink or non-directory.
+    drop(
+        openat_dir_child_raw(snapshots_fd.as_raw_fd(), &leaf_name).map_err(|error| {
+            snapshot_destination_dir_error(error, &format!("snapshot destination {leaf_name:?}"))
+        })?,
+    );
+    let _ = snapshots_fd.sync_all();
+    Ok(parsed.canonical_root.join(leaf_name))
+}
+
+fn open_existing_child_dir_for_cleanup(
+    parent: &File,
+    name: &str,
+    label: &str,
+) -> Result<Option<File>, SnapshotDestinationError> {
+    match openat_dir_child_raw(parent.as_raw_fd(), name) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => Ok(None),
+        Err(error) => Err(snapshot_destination_dir_error(error, label)),
+    }
+}
+
+/// Fail-closed cleanup of a snapshot destination leaf after a definite
+/// pre-snapshot or Cloud Hypervisor failure.
+///
+/// Reopens the confined runtime chain WITHOUT creating any directory, opens
+/// the leaf as a real directory with `O_DIRECTORY|O_NOFOLLOW`, and removes it
+/// with `unlinkat(AT_REMOVEDIR)` only when directory enumeration PROVES the
+/// leaf is empty. A missing chain/leaf is `Missing`. Partial artifacts,
+/// symlinks, files, unreadable directories, or a leaf whose identity changed
+/// during inspection are preserved (`Preserved`) or reported as an error and
+/// never recursively deleted. Callers must not invoke this for an ambiguous
+/// transport outcome where the snapshot may still have committed.
+pub fn cleanup_empty_snapshot_destination(
+    runtime_dir: &Path,
+    vm_id: &str,
+    requested: &str,
+) -> Result<SnapshotDestinationCleanup, SnapshotDestinationError> {
+    let parsed = parse_snapshot_destination(runtime_dir, vm_id, requested)?;
+    let canonical_runtime = absolute_clean_path(runtime_dir, "runtime dir")
+        .map_err(SnapshotDestinationError::Invalid)?;
+    let runtime_fd = match open_dir_chain_detailed(&canonical_runtime) {
+        Ok(fd) => fd,
+        Err(DirOpenError::NotFound) => return Ok(SnapshotDestinationCleanup::Missing),
+        Err(DirOpenError::Invalid(reason)) => {
+            return Err(SnapshotDestinationError::Invalid(format!(
+                "runtime dir: {reason}"
+            )))
         }
-        Ok(None) => {}
+        Err(DirOpenError::Io(error)) => {
+            return Err(SnapshotDestinationError::Io(format!(
+                "runtime dir is unavailable: {error}"
+            )))
+        }
+    };
+    let Some(vms_fd) = open_existing_child_dir_for_cleanup(&runtime_fd, "vms", "vms root")? else {
+        return Ok(SnapshotDestinationCleanup::Missing);
+    };
+    let Some(vm_dir_fd) = open_existing_child_dir_for_cleanup(&vms_fd, vm_id, "vm runtime dir")?
+    else {
+        return Ok(SnapshotDestinationCleanup::Missing);
+    };
+    let Some(snapshots_fd) =
+        open_existing_child_dir_for_cleanup(&vm_dir_fd, "snapshots", "snapshot root")?
+    else {
+        return Ok(SnapshotDestinationCleanup::Missing);
+    };
+    let leaf_name = parsed.leaf_name;
+    let leaf_stat =
+        match fstatat_nofollow(snapshots_fd.as_raw_fd(), &leaf_name).map_err(|error| {
+            SnapshotDestinationError::Io(format!(
+                "cannot inspect snapshot destination {leaf_name:?}: {error}"
+            ))
+        })? {
+            Some(stat) => stat,
+            None => return Ok(SnapshotDestinationCleanup::Missing),
+        };
+    if !stat_is_type(&leaf_stat, libc::S_IFDIR) {
+        return Ok(SnapshotDestinationCleanup::Preserved);
+    }
+    let leaf_fd = match openat_dir_child_raw(snapshots_fd.as_raw_fd(), &leaf_name) {
+        Ok(fd) => fd,
+        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {
+            return Ok(SnapshotDestinationCleanup::Missing)
+        }
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ELOOP) | Some(libc::ENOTDIR)
+            ) =>
+        {
+            return Ok(SnapshotDestinationCleanup::Preserved)
+        }
         Err(error) => {
             return Err(SnapshotDestinationError::Io(format!(
-                "cannot inspect snapshot destination {leaf_name:?}: {error}"
-            )));
+                "cannot open snapshot destination {leaf_name:?}: {error}"
+            )))
+        }
+    };
+    let entries = read_confined_dir_names_fd(leaf_fd.as_raw_fd()).map_err(|reason| {
+        SnapshotDestinationError::Io(format!(
+            "cannot enumerate snapshot destination {leaf_name:?}: {reason}"
+        ))
+    })?;
+    if !entries.is_empty() {
+        return Ok(SnapshotDestinationCleanup::Preserved);
+    }
+    // Re-check the name still resolves to the same real directory before
+    // unlinking. A raced replacement is preserved rather than removed.
+    match fstatat_nofollow(snapshots_fd.as_raw_fd(), &leaf_name) {
+        Ok(Some(current))
+            if stat_is_type(&current, libc::S_IFDIR)
+                && current.st_dev == leaf_stat.st_dev
+                && current.st_ino == leaf_stat.st_ino => {}
+        Ok(Some(_)) | Ok(None) => return Ok(SnapshotDestinationCleanup::Preserved),
+        Err(error) => {
+            return Err(SnapshotDestinationError::Io(format!(
+                "cannot re-inspect snapshot destination {leaf_name:?}: {error}"
+            )))
         }
     }
-    Ok(canonical_root.join(leaf_name))
+    drop(leaf_fd);
+    let cname = cstring_name(&leaf_name)
+        .map_err(|error| SnapshotDestinationError::Invalid(format!("leaf name: {error}")))?;
+    // SAFETY: `snapshots_fd` is a live directory fd, `cname` is a
+    // NUL-terminated single entry name, and `AT_REMOVEDIR` removes only an
+    // empty directory entry without following any symlink. The kernel
+    // refuses a non-empty or replaced-non-directory leaf.
+    let rc =
+        unsafe { libc::unlinkat(snapshots_fd.as_raw_fd(), cname.as_ptr(), libc::AT_REMOVEDIR) };
+    if rc == 0 {
+        let _ = snapshots_fd.sync_all();
+        return Ok(SnapshotDestinationCleanup::Removed);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ENOENT) => Ok(SnapshotDestinationCleanup::Missing),
+        Some(libc::ENOTEMPTY) | Some(libc::EEXIST) | Some(libc::ENOTDIR) => {
+            Ok(SnapshotDestinationCleanup::Preserved)
+        }
+        _ => Err(SnapshotDestinationError::Io(format!(
+            "cannot remove empty snapshot destination {leaf_name:?}: {error}"
+        ))),
+    }
 }
 
 struct PinnedSnapshot {
@@ -1967,50 +2217,7 @@ impl ConfinedVmDir {
     }
 
     fn read_confined_dir_names(&self, dir_fd: RawFd) -> Result<Vec<String>, String> {
-        // SAFETY: `dir_fd` is a live directory fd; `dup` returns a fresh fd
-        // that `fdopendir` takes ownership of on success.
-        let dup_fd = unsafe { libc::dup(dir_fd) };
-        if dup_fd < 0 {
-            return Err(format!(
-                "cannot duplicate directory fd: {}",
-                io::Error::last_os_error()
-            ));
-        }
-        // SAFETY: `dup_fd` is a fresh owned descriptor; `fdopendir` either
-        // consumes it on success or leaves it owned by us on failure.
-        let dirp = unsafe { libc::fdopendir(dup_fd) };
-        if dirp.is_null() {
-            let error = io::Error::last_os_error();
-            // SAFETY: `fdopendir` failed without taking ownership.
-            unsafe {
-                libc::close(dup_fd);
-            }
-            return Err(format!("cannot enumerate directory: {error}"));
-        }
-        let mut names = Vec::new();
-        loop {
-            // SAFETY: `dirp` is a valid open directory stream; `readdir`
-            // returns either NULL at end/error or a valid entry pointer until
-            // the next call.
-            let entry = unsafe { libc::readdir(dirp) };
-            if entry.is_null() {
-                break;
-            }
-            // SAFETY: `entry` is non-null and points at the `d_name` field.
-            let raw = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
-            let Ok(name) = raw.to_str() else {
-                continue;
-            };
-            if name == "." || name == ".." {
-                continue;
-            }
-            names.push(name.to_string());
-        }
-        // SAFETY: `dirp` is the live directory stream returned by `fdopendir`.
-        unsafe {
-            libc::closedir(dirp);
-        }
-        Ok(names)
+        read_confined_dir_names_fd(dir_fd)
     }
 
     /// Remove one staging directory only when every entry inside it is one of
@@ -5692,11 +5899,11 @@ mod tests {
     }
 
     #[test]
-    fn resolve_new_snapshot_destination_accepts_relative_and_absolute_and_creates_root() {
+    fn resolve_new_snapshot_destination_accepts_relative_and_absolute_and_creates_leaf() {
         let dir = temp_vm_dir();
         let runtime = dir.path().join("runtime");
-        // Relative bare name creates missing runtime/vms/vm/snapshots but not
-        // the destination leaf itself.
+        // Relative bare name creates missing runtime/vms/vm/snapshots and the
+        // destination leaf atomically with mkdirat.
         let relative = resolve_new_snapshot_destination(&runtime, "vm-1", "snap-1").unwrap();
         assert_eq!(
             relative,
@@ -5708,15 +5915,154 @@ mod tests {
         );
         assert!(relative.parent().unwrap().is_dir());
         assert!(
-            !relative.exists(),
-            "the destination leaf is created by the hypervisor, not us"
+            relative.is_dir(),
+            "the destination leaf must be atomically pre-created for the hypervisor"
         );
 
-        // The absolute shape directly under the same root resolves to the
-        // same path and is still accepted while the leaf does not exist.
+        // Re-resolving the same leaf (including absolute shape) is refused as
+        // pre-existing, never reused or coalesced.
         let absolute_text = relative.to_string_lossy().into_owned();
-        let absolute = resolve_new_snapshot_destination(&runtime, "vm-1", &absolute_text).unwrap();
-        assert_eq!(absolute, relative);
+        assert!(matches!(
+            resolve_new_snapshot_destination(&runtime, "vm-1", &absolute_text),
+            Err(SnapshotDestinationError::Invalid(_))
+        ));
+        assert!(matches!(
+            resolve_new_snapshot_destination(&runtime, "vm-1", "snap-1"),
+            Err(SnapshotDestinationError::Invalid(_))
+        ));
+
+        // The absolute shape for a fresh leaf under the same root is accepted
+        // and creates that leaf.
+        let absolute_fresh = runtime
+            .join("vms")
+            .join("vm-1")
+            .join("snapshots")
+            .join("snap-2");
+        let absolute =
+            resolve_new_snapshot_destination(&runtime, "vm-1", &absolute_fresh.to_string_lossy())
+                .unwrap();
+        assert_eq!(absolute, absolute_fresh);
+        assert!(absolute.is_dir());
+    }
+
+    #[test]
+    fn resolve_new_snapshot_destination_concurrent_creator_has_exactly_one_winner() {
+        let dir = temp_vm_dir();
+        let runtime = dir.path().join("runtime");
+        // Pre-create the root chain so the race is on the leaf mkdirat.
+        let snapshots = runtime.join("vms").join("vm-1").join("snapshots");
+        fs::create_dir_all(&snapshots).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let runtime = &runtime;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        resolve_new_snapshot_destination(runtime, "vm-1", "snap-race")
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            results.iter().filter(|r| r.is_ok()).count(),
+            1,
+            "mkdirat must let exactly one concurrent creator claim the leaf: {results:?}"
+        );
+        assert!(
+            results
+                .iter()
+                .filter_map(|r| r.as_ref().err())
+                .all(|error| matches!(error, SnapshotDestinationError::Invalid(_))),
+            "the loser must be refused as pre-existing: {results:?}"
+        );
+        assert!(snapshots.join("snap-race").is_dir());
+    }
+
+    #[test]
+    fn cleanup_empty_snapshot_destination_removes_only_provably_empty_leaf() {
+        let ctx = snapshot_ctx("vm-1");
+        // Missing runtime tree is never created by cleanup.
+        let missing_runtime = ctx.runtime.parent().unwrap().join("missing-runtime");
+        assert_eq!(
+            cleanup_empty_snapshot_destination(&missing_runtime, "vm-1", "snap-1").unwrap(),
+            SnapshotDestinationCleanup::Missing
+        );
+        assert!(!missing_runtime.exists());
+
+        // Empty leaf created by resolution is removed and stays missing on a
+        // repeated cleanup.
+        let leaf = resolve_new_snapshot_destination(&ctx.runtime, "vm-1", "snap-empty").unwrap();
+        assert!(leaf.is_dir());
+        assert_eq!(
+            cleanup_empty_snapshot_destination(&ctx.runtime, "vm-1", "snap-empty").unwrap(),
+            SnapshotDestinationCleanup::Removed
+        );
+        assert!(!leaf.exists());
+        assert_eq!(
+            cleanup_empty_snapshot_destination(&ctx.runtime, "vm-1", "snap-empty").unwrap(),
+            SnapshotDestinationCleanup::Missing
+        );
+
+        // A leaf with any partial artifact is preserved untouched.
+        let partial =
+            resolve_new_snapshot_destination(&ctx.runtime, "vm-1", "snap-partial").unwrap();
+        fs::write(partial.join("memory-ranges"), b"partial").unwrap();
+        assert_eq!(
+            cleanup_empty_snapshot_destination(&ctx.runtime, "vm-1", "snap-partial").unwrap(),
+            SnapshotDestinationCleanup::Preserved
+        );
+        assert_eq!(fs::read(partial.join("memory-ranges")).unwrap(), b"partial");
+
+        // A regular-file leaf is preserved.
+        let file_leaf = ctx.vm_dir.join("snapshots").join("snap-file");
+        fs::write(&file_leaf, b"occupied").unwrap();
+        assert_eq!(
+            cleanup_empty_snapshot_destination(&ctx.runtime, "vm-1", "snap-file").unwrap(),
+            SnapshotDestinationCleanup::Preserved
+        );
+        assert_eq!(fs::read(&file_leaf).unwrap(), b"occupied");
+
+        // A symlink leaf is never followed or removed, even when its target is
+        // an empty directory.
+        let outside = ctx.vm_dir.join("outside-empty");
+        fs::create_dir(&outside).unwrap();
+        let link_leaf = ctx.vm_dir.join("snapshots").join("snap-link");
+        symlink(&outside, &link_leaf).unwrap();
+        assert_eq!(
+            cleanup_empty_snapshot_destination(&ctx.runtime, "vm-1", "snap-link").unwrap(),
+            SnapshotDestinationCleanup::Preserved
+        );
+        assert!(link_leaf.symlink_metadata().is_ok());
+        assert!(outside.is_dir());
+
+        // A symlinked ancestor fails closed and never touches the target.
+        let linked_runtime = ctx.runtime.parent().unwrap().join("runtime-link");
+        let target_runtime = ctx.runtime.parent().unwrap().join("target-runtime");
+        fs::create_dir_all(
+            target_runtime
+                .join("vms")
+                .join("vm-1")
+                .join("snapshots")
+                .join("snap-target"),
+        )
+        .unwrap();
+        symlink(&target_runtime, &linked_runtime).unwrap();
+        assert!(matches!(
+            cleanup_empty_snapshot_destination(&linked_runtime, "vm-1", "snap-target"),
+            Err(SnapshotDestinationError::Invalid(_))
+        ));
+        assert!(target_runtime
+            .join("vms")
+            .join("vm-1")
+            .join("snapshots")
+            .join("snap-target")
+            .is_dir());
     }
 
     #[test]

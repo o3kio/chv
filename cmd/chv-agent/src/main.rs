@@ -23,7 +23,9 @@ use chv_agent_core::{
     tls::all_certificate_ders_from_pem,
     vm_runtime::VmRuntime,
 };
-use chv_agent_runtime_ch::process::ProcessCloudHypervisorAdapter;
+use chv_agent_runtime_ch::process::{
+    ObservedVmPower, ProcessCloudHypervisorAdapter, VmPowerLifecycle,
+};
 use chv_config::{AgentGrpcConfig, DeploymentTopology};
 use chv_errors::ChvError;
 use chv_observability::init_logger;
@@ -232,6 +234,48 @@ fn observed_power_state_from_ch_state(
         ("Stopped", cellhv_core_types::ObservedPowerState::Stopped)
     } else {
         ("Created", cellhv_core_types::ObservedPowerState::Created)
+    }
+}
+
+/// Whether the reported VM lifecycle is a clean stopped/created state that
+/// can be paired with a proven-absent VMM to report explicit `Stopped`
+/// (#1253). Authority/failed, unhealthy, running/paused, and transient or
+/// unknown lifecycle states fail closed.
+fn vm_lifecycle_allows_proven_stopped(
+    runtime_status: &str,
+    health_status: &str,
+    last_error: Option<&str>,
+) -> bool {
+    let status_is_clean = runtime_status.eq_ignore_ascii_case("Stopped")
+        || runtime_status.eq_ignore_ascii_case("Created");
+    status_is_clean && !health_status.eq_ignore_ascii_case("Unhealthy") && last_error.is_none()
+}
+
+/// Translate the adapter's truthful power observation into the telemetry wire
+/// value, the Core observation to persist (`None` means clear to `Unknown`),
+/// and the same-probe live actual-memory measurement.
+fn map_observed_vm_power(
+    observation: ObservedVmPower,
+) -> (
+    String,
+    Option<cellhv_core_types::ObservedPowerState>,
+    Option<u64>,
+) {
+    use cellhv_core_types::ObservedPowerState;
+    match observation {
+        ObservedVmPower::Live {
+            state,
+            memory_actual_bytes,
+        } => {
+            let (wire, observed) = observed_power_state_from_ch_state(&state);
+            (wire.to_string(), Some(observed), memory_actual_bytes)
+        }
+        ObservedVmPower::ProvenStopped => (
+            observed_power_state_wire(ObservedPowerState::Stopped).to_string(),
+            Some(ObservedPowerState::Stopped),
+            None,
+        ),
+        ObservedVmPower::Unknown => (String::new(), None, None),
     }
 }
 
@@ -4702,29 +4746,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // whose Core create authority is not Failed/Pending. This applies
             // to legacy VMs too, so their telemetry carries the adapter's
             // explicit observed power state instead of relying on the desired
-            // projection. An absent/failed probe reports no explicit
-            // observation so the control plane clears any prior observation
-            // (fail closed); never guess from desired state. Core-authority
-            // VMs (failed/in-flight create) skip the probe and report Core's
+            // projection. A live `vm.info` answer keeps its existing mapping;
+            // when no live probe is possible, a proven clean stop (no tracked
+            // VMM, persisted config, completed `/proc` socket scan, clean
+            // stopped/created lifecycle) reports explicit `Stopped` (#1253).
+            // Any ambiguous/unknown state reports no explicit observation so
+            // the control plane clears any prior observation (fail closed);
+            // never guess from desired state. Producer-side convergence is
+            // telemetry-tick based: `StopVm` removes the VMM but does not
+            // itself write observed power, so the next 5 s telemetry loop
+            // tick proves absence and persists/emits `Stopped`. Until that
+            // bounded tick completes, a stale observation (or `Unknown`)
+            // remains and the BFF restore gate fails closed rather than
+            // inferring `Stopped` from desired state. Core-authority VMs
+            // (failed/in-flight create) skip the probe and report Core's
             // persisted observation—or empty when Unknown/missing—so the
             // control plane never keeps a stale Running. On Core-managed
-            // nodes a probe also refreshes Core's persisted observed state
-            // when it changed (including clearing it to Unknown on failure),
-            // so migration acceptance and post-restart adoption see real
-            // state.
+            // nodes an observation also refreshes Core's persisted observed
+            // state when it changed (including clearing it to Unknown on
+            // genuine ambiguity), so migration acceptance and post-restart
+            // adoption see real state.
             let mut memory_actual_bytes = None;
             let observed_power_state = if !core_authority_vms.contains(&vm.vm_id) {
-                match process_adapter
-                    .observed_vm_state_and_memory(&vm.vm_id)
-                    .await
-                {
-                    Some((ch_state, memory_actual)) => {
-                        memory_actual_bytes = memory_actual;
-                        let (wire, observed) = observed_power_state_from_ch_state(&ch_state);
-                        if core_owner.is_some()
-                            && core_observed_states.get(&vm.vm_id).copied() != Some(observed)
-                        {
-                            if let Some(owner) = &core_owner {
+                let lifecycle = if vm_lifecycle_allows_proven_stopped(
+                    &vm.runtime_status,
+                    &vm.health_status,
+                    vm.last_error.as_deref(),
+                ) {
+                    VmPowerLifecycle::CleanStoppedOrCreated
+                } else {
+                    VmPowerLifecycle::Other
+                };
+                let observation = process_adapter
+                    .observed_vm_power(&vm.vm_id, lifecycle)
+                    .await;
+                let (wire, observed_to_persist, memory_actual) = map_observed_vm_power(observation);
+                memory_actual_bytes = memory_actual;
+                if let Some(owner) = &core_owner {
+                    match observed_to_persist {
+                        Some(observed) => {
+                            if core_observed_states.get(&vm.vm_id).copied() != Some(observed) {
                                 match cellhv_core_types::VmId::new(&vm.vm_id) {
                                     Ok(vm_id) => {
                                         if let Err(error) = owner
@@ -4751,48 +4812,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                         }
-                        wire.to_string()
-                    }
-                    None => {
-                        if let (Some(owner), Some(current)) =
-                            (&core_owner, core_observed_states.get(&vm.vm_id).copied())
-                        {
-                            if current != cellhv_core_types::ObservedPowerState::Unknown {
-                                match cellhv_core_types::VmId::new(&vm.vm_id) {
-                                    Ok(vm_id) => {
-                                        if let Err(error) = owner
-                                            .authority()
-                                            .persist_observed_vm_state(
-                                                vm_id,
-                                                cellhv_core_types::ObservedPowerState::Unknown,
-                                            )
-                                            .await
-                                        {
+                        None => {
+                            if let Some(current) = core_observed_states.get(&vm.vm_id).copied() {
+                                if current != cellhv_core_types::ObservedPowerState::Unknown {
+                                    match cellhv_core_types::VmId::new(&vm.vm_id) {
+                                        Ok(vm_id) => {
+                                            if let Err(error) = owner
+                                                .authority()
+                                                .persist_observed_vm_state(
+                                                    vm_id,
+                                                    cellhv_core_types::ObservedPowerState::Unknown,
+                                                )
+                                                .await
+                                            {
+                                                warn!(
+                                                    vm_id = %vm.vm_id,
+                                                    %error,
+                                                    "failed to clear Core observed VM power state after failed adapter probe; continuing"
+                                                );
+                                            } else {
+                                                core_observed_states.insert(
+                                                    vm.vm_id.clone(),
+                                                    cellhv_core_types::ObservedPowerState::Unknown,
+                                                );
+                                            }
+                                        }
+                                        Err(error) => {
                                             warn!(
                                                 vm_id = %vm.vm_id,
                                                 %error,
-                                                "failed to clear Core observed VM power state after failed adapter probe; continuing"
-                                            );
-                                        } else {
-                                            core_observed_states.insert(
-                                                vm.vm_id.clone(),
-                                                cellhv_core_types::ObservedPowerState::Unknown,
+                                                "cannot clear Core observed VM power state for invalid vm id; continuing"
                                             );
                                         }
-                                    }
-                                    Err(error) => {
-                                        warn!(
-                                            vm_id = %vm.vm_id,
-                                            %error,
-                                            "cannot clear Core observed VM power state for invalid vm id; continuing"
-                                        );
                                     }
                                 }
                             }
                         }
-                        String::new()
                     }
                 }
+                wire
             } else {
                 core_observed_states
                     .get(&vm.vm_id)
@@ -5171,6 +5229,76 @@ mod tests {
             "",
             "unknown Core observation must clear control-plane state (fail closed)"
         );
+    }
+
+    #[test]
+    fn map_observed_vm_power_reports_explicit_stopped_only_for_proven_stop() {
+        use cellhv_core_types::ObservedPowerState;
+        let (wire, observed, memory) = map_observed_vm_power(ObservedVmPower::ProvenStopped);
+        assert_eq!(wire, "Stopped");
+        assert_eq!(observed, Some(ObservedPowerState::Stopped));
+        assert_eq!(
+            memory, None,
+            "proven absence must not fabricate live memory"
+        );
+
+        let (wire, observed, memory) = map_observed_vm_power(ObservedVmPower::Unknown);
+        assert_eq!(wire, "");
+        assert_eq!(observed, None, "unknown must clear Core observed state");
+        assert_eq!(memory, None);
+
+        let (wire, observed, memory) = map_observed_vm_power(ObservedVmPower::Live {
+            state: "Running".to_string(),
+            memory_actual_bytes: Some(3072),
+        });
+        assert_eq!(wire, "Running");
+        assert_eq!(observed, Some(ObservedPowerState::Running));
+        assert_eq!(memory, Some(3072));
+
+        // Stale Running followed by a proven clean stop transitions
+        // truthfully to explicit Stopped (the loop persists the change).
+        let (wire, observed, _) = map_observed_vm_power(ObservedVmPower::Live {
+            state: "Running".to_string(),
+            memory_actual_bytes: None,
+        });
+        assert_eq!(
+            (wire.as_str(), observed),
+            ("Running", Some(ObservedPowerState::Running))
+        );
+        let (wire, observed, _) = map_observed_vm_power(ObservedVmPower::ProvenStopped);
+        assert_eq!(
+            (wire.as_str(), observed),
+            ("Stopped", Some(ObservedPowerState::Stopped))
+        );
+    }
+
+    #[test]
+    fn vm_lifecycle_allows_proven_stopped_only_for_clean_stopped_or_created() {
+        assert!(vm_lifecycle_allows_proven_stopped(
+            "Stopped", "Unknown", None
+        ));
+        assert!(vm_lifecycle_allows_proven_stopped(
+            "Created", "Healthy", None
+        ));
+        assert!(vm_lifecycle_allows_proven_stopped(
+            "stopped", "unknown", None
+        ));
+        for (runtime, health, error) in [
+            ("Running", "Healthy", None),
+            ("Paused", "Healthy", None),
+            ("Failed", "Unknown", Some("CREATE_FAILED")),
+            ("Pending", "Unknown", None),
+            ("Starting", "Unknown", None),
+            ("Stopping", "Unknown", None),
+            ("Unknown", "Unknown", None),
+            ("Stopped", "Unhealthy", None),
+            ("Created", "Unknown", Some("BOOT_DID_NOT_EXECUTE")),
+        ] {
+            assert!(
+                !vm_lifecycle_allows_proven_stopped(runtime, health, error),
+                "{runtime}/{health}/{error:?} must fail closed"
+            );
+        }
     }
 
     #[test]

@@ -23928,13 +23928,13 @@ async fn migration_0105_clean_populated_upgrade_preserves_rows_and_enforces_uniq
 
     crate::run_migrations(&pool, None)
         .await
-        .expect("clean populated pre-0105 database must upgrade through 0114");
+        .expect("clean populated pre-0105 database must upgrade through 0115");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        114
+        115
     );
     let indexes: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master \
@@ -24045,6 +24045,205 @@ async fn migration_0105_post_preflight_duplicate_insert_reports_conflict_and_sta
         rows, 2,
         "conflicting rows must be preserved for operator resolution"
     );
+}
+
+/// Stage a file-backed database through migration 0114 (the schema before
+/// `0115_vm_snapshot_lifecycle`) for additive-upgrade regression tests.
+async fn pre_0115_database(db_name: &str) -> (tempfile::TempDir, StorePool) {
+    use crate::ControlPlaneStoreConfig;
+    use std::str::FromStr;
+
+    fn migration_version(entry: &std::fs::DirEntry) -> Option<u64> {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .split('_')
+            .next()
+            .and_then(|prefix| prefix.parse().ok())
+    }
+
+    let source_dir = crate::migrations_path(None).into_owned();
+    let staging = tempfile::tempdir().expect("staging dir");
+    for entry in std::fs::read_dir(&source_dir).expect("read migrations") {
+        let entry = entry.expect("migration entry");
+        let Some(version) = migration_version(&entry) else {
+            continue;
+        };
+        if version > 114 {
+            continue;
+        }
+        std::fs::copy(entry.path(), staging.path().join(entry.file_name()))
+            .expect("copy migration");
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("sqlite://{}", dir.path().join(db_name).display());
+    let options = sqlx::sqlite::SqliteConnectOptions::from_str(&url)
+        .expect("sqlite options")
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+        .pragma("foreign_keys", "ON")
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(8)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with(options)
+        .await
+        .expect("pool");
+    let old_config = ControlPlaneStoreConfig {
+        database_url: url,
+        migrations_dir: staging.path().to_path_buf(),
+        max_connections: 8,
+        acquire_timeout_secs: 5,
+    };
+    crate::migrator(Some(&old_config))
+        .await
+        .expect("pre-0115 migrator")
+        .run(&pool)
+        .await
+        .expect("apply migrations through 0114");
+    let applied: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .expect("max applied version");
+    assert_eq!(applied, 114, "fixture must stop at pre-0115 schema");
+    (dir, pool)
+}
+
+/// `0115_vm_snapshot_lifecycle` is additive: an existing legacy snapshot row
+/// survives untouched with NULL operation/correlation/error metadata, the
+/// operation-link index exists, and the metadata CHECK bounds reject invalid
+/// values.
+#[tokio::test]
+async fn migration_0115_is_additive_and_preserves_legacy_snapshot_rows() {
+    let (_dir, pool) = pre_0115_database("snapshots-0115.db").await;
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ('vm-legacy', 'legacy')")
+        .execute(&pool)
+        .await
+        .expect("seed vm");
+    sqlx::query(
+        "INSERT INTO vm_snapshots \
+             (snapshot_id, vm_id, name, description, size_bytes, includes_memory, \
+              snapshot_path, status, created_at) \
+         VALUES ('snap-legacy', 'vm-legacy', 'legacy', 'before 0115', 4096, 1, \
+                 '/var/lib/chv/vms/vm-legacy/snapshots/snap-legacy', 'creating', \
+                 '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed legacy snapshot row");
+
+    crate::run_migrations(&pool, None)
+        .await
+        .expect("pre-0115 database must upgrade through 0115");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        115
+    );
+    type LegacySnapshotRow = (
+        String,
+        String,
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let row: LegacySnapshotRow = sqlx::query_as(
+        "SELECT name, description, size_bytes, status, operation_id, \
+                dispatch_correlation_id, error_code, error_message \
+             FROM vm_snapshots WHERE snapshot_id = 'snap-legacy'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("legacy snapshot row must survive");
+    assert_eq!(
+        row,
+        (
+            "legacy".to_string(),
+            "before 0115".to_string(),
+            4096,
+            "creating".to_string(),
+            None,
+            None,
+            None,
+            None,
+        ),
+        "0115 must not rewrite historical snapshot rows"
+    );
+    let index: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master \
+         WHERE type = 'index' AND name = 'idx_vm_snapshots_operation'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(index, 1, "0115 operation-link index must exist");
+
+    for invalid in [String::new(), "c".repeat(4097)] {
+        let result = sqlx::query(
+            "UPDATE vm_snapshots SET dispatch_correlation_id = ? \
+             WHERE snapshot_id = 'snap-legacy'",
+        )
+        .bind(&invalid)
+        .execute(&pool)
+        .await;
+        assert!(
+            result.is_err(),
+            "dispatch_correlation_id length {} must be rejected by the 0115 CHECK constraint",
+            invalid.len()
+        );
+    }
+    let valid_correlation = "p".repeat(4096);
+    sqlx::query(
+        "UPDATE vm_snapshots SET dispatch_correlation_id = ? \
+         WHERE snapshot_id = 'snap-legacy'",
+    )
+    .bind(&valid_correlation)
+    .execute(&pool)
+    .await
+    .expect("maximum correlation length must be accepted");
+    for invalid in [String::new(), "x".repeat(129)] {
+        let result =
+            sqlx::query("UPDATE vm_snapshots SET error_code = ? WHERE snapshot_id = 'snap-legacy'")
+                .bind(&invalid)
+                .execute(&pool)
+                .await;
+        assert!(
+            result.is_err(),
+            "error_code length {} must be rejected by the 0115 CHECK constraint",
+            invalid.len()
+        );
+    }
+    for invalid in [String::new(), "y".repeat(1025)] {
+        let result = sqlx::query(
+            "UPDATE vm_snapshots SET error_message = ? WHERE snapshot_id = 'snap-legacy'",
+        )
+        .bind(&invalid)
+        .execute(&pool)
+        .await;
+        assert!(
+            result.is_err(),
+            "error_message length {} must be rejected by the 0115 CHECK constraint",
+            invalid.len()
+        );
+    }
+    let valid_code = "C".repeat(128);
+    let valid_message = "m".repeat(1024);
+    sqlx::query(
+        "UPDATE vm_snapshots SET operation_id = 'op-linked', error_code = ?, error_message = ? \
+         WHERE snapshot_id = 'snap-legacy'",
+    )
+    .bind(&valid_code)
+    .bind(&valid_message)
+    .execute(&pool)
+    .await
+    .expect("maximum bounded metadata must be accepted");
 }
 
 fn platform_desired_state_input(vm_id: &str, platform_uuid: Option<&str>) -> VmDesiredStateInput {
