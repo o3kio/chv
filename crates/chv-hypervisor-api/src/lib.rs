@@ -124,6 +124,12 @@ pub struct VmConfig {
     pub vm_id: String,
     pub cpus: u32,
     pub memory_bytes: u64,
+    /// ADR-055 slice 1 explicit `cpus.topology`; `None` preserves historical
+    /// payload bytes (unless the nested-CPU override synthesizes one).
+    pub topology: Option<chv_common::hypervisor::CpuTopology>,
+    /// ADR-055 slice 1 explicit `cpus.core_scheduling`; `None` preserves
+    /// historical payload bytes.
+    pub core_scheduling: Option<chv_common::hypervisor::CoreScheduling>,
     pub kernel_path: PathBuf,
     pub firmware_path: Option<PathBuf>,
     /// Explicit v1 boot mode. `None` preserves the legacy path-based behavior
@@ -758,6 +764,33 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
         Err(ChvError::Unimplemented {
             reason: "compute update is unsupported by this hypervisor adapter".to_string(),
         })
+    }
+
+    /// Apply a full desired-definition compute update, including ADR-055
+    /// slice-1 `topology`/`core_scheduling` replacement (explicit `None`
+    /// clears the previously persisted opt-in). Adapters that have not
+    /// implemented placement-aware updates delegate only legacy no-placement
+    /// computes and refuse requests carrying explicit placement.
+    async fn update_vm_compute_spec(
+        &self,
+        vm_id: &str,
+        compute: &cellhv_core_types::ComputeSpec,
+        platform: Option<&chv_common::platform::PlatformIdentity>,
+        operation_id: Option<&str>,
+    ) -> Result<ComputeUpdateOutcome, ChvError> {
+        if compute.topology.is_some() || compute.core_scheduling.is_some() {
+            return Err(ChvError::Unimplemented {
+                reason: "topology/core_scheduling compute updates are unsupported by this hypervisor adapter".to_string(),
+            });
+        }
+        self.update_vm_compute(
+            vm_id,
+            compute.vcpus,
+            compute.memory_bytes,
+            platform,
+            operation_id,
+        )
+        .await
     }
 
     /// Converge the persisted next-boot platform identity without mutating a

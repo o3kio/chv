@@ -863,6 +863,17 @@ fn projected_vm_spec(def: &cellhv_core_types::VmDefinition) -> serde_json::Value
         "cloud_init_userdata": def.cloud_init_userdata.clone(),
         "hypervisor_overrides": hypervisor_overrides,
     });
+    // ADR-055 slice 1: preserve resolved explicit CPU placement across
+    // projection and legacy-cache import; absent stays absent so historical
+    // cache bytes remain unchanged.
+    if let Some(topology) = &def.compute.topology {
+        if let Ok(value) = serde_json::to_value(topology) {
+            projected["topology"] = value;
+        }
+    }
+    if let Some(core_scheduling) = def.compute.core_scheduling {
+        projected["core_scheduling"] = serde_json::json!(core_scheduling);
+    }
     // #1250: preserve the resolved platform identity across projection and
     // legacy-cache import; absent stays absent for old no-identity configs.
     if let Some(platform) = &def.platform {
@@ -3000,6 +3011,19 @@ mod tests {
             l2: None,
         }];
         def.cloud_init_userdata = Some("#cloud-config".to_string());
+        let placement_topology = cellhv_core_types::CpuTopology {
+            threads_per_core: 1,
+            cores_per_die: 2,
+            dies_per_package: 1,
+            packages: 1,
+        };
+        def.compute = cellhv_core_types::ComputeSpec::new_with_placement(
+            2,
+            1_073_741_824,
+            Some(placement_topology),
+            Some(cellhv_core_types::CoreScheduling::Off),
+        )
+        .unwrap();
         def.hypervisor_tuning = Some(cellhv_core_types::HypervisorTuning {
             cpu_nested: Some(true),
             rng_src: Some("/dev/hwrng".to_string()),
@@ -3032,6 +3056,11 @@ mod tests {
         assert_eq!(spec.nics[0].cidr, "10.200.0.0/24");
         assert_eq!(spec.nics[0].gateway, "10.200.0.1");
         assert_eq!(spec.cloud_init_userdata.as_deref(), Some("#cloud-config"));
+        assert_eq!(spec.topology, Some(Some(placement_topology)));
+        assert_eq!(
+            spec.core_scheduling,
+            Some(Some(cellhv_core_types::CoreScheduling::Off))
+        );
         let overrides = spec.hypervisor_overrides.as_ref().unwrap();
         assert_eq!(overrides.cpu_nested, Some(true));
         assert_eq!(overrides.rng_src.as_deref(), Some("/dev/hwrng"));
@@ -3065,6 +3094,11 @@ mod tests {
             definition.cloud_init_userdata.as_deref(),
             Some("#cloud-config")
         );
+        assert_eq!(definition.compute.topology, Some(placement_topology));
+        assert_eq!(
+            definition.compute.core_scheduling,
+            Some(cellhv_core_types::CoreScheduling::Off)
+        );
         let tuning = definition.hypervisor_tuning.as_ref().unwrap();
         assert_eq!(tuning.cpu_nested, Some(true));
         assert_eq!(tuning.rng_src.as_deref(), Some("/dev/hwrng"));
@@ -3088,6 +3122,12 @@ mod tests {
         cache.project_vm(&def, "core-rebuild".to_string(), "core".to_string());
 
         let frag = cache.get_fragment("vm", "vm-stop").unwrap();
+        let projected: serde_json::Value =
+            serde_json::from_slice(&frag.spec_json).expect("projection JSON");
+        assert!(
+            projected.get("topology").is_none() && projected.get("core_scheduling").is_none(),
+            "absent placement must stay omitted from projected legacy specs"
+        );
         let spec =
             crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
         assert_eq!(spec.desired_state, "Stopped");

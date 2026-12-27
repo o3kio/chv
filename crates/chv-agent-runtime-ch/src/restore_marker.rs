@@ -3047,11 +3047,9 @@ fn insert_u8_with_default(
 }
 
 // Cloud Hypervisor v53 `vmm/src/config.rs` caps vCPUs at 8192 with the KVM
-// feature on x86_64 Linux, and at 255 on all other supported targets.
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-const MAX_SUPPORTED_CPUS: u32 = 8192;
-#[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
-const MAX_SUPPORTED_CPUS: u32 = 255;
+// feature on x86_64 Linux, and at 255 on all other supported targets. Use the
+// shared ADR-055 constant so model, payload, and restore bounds cannot drift.
+const MAX_SUPPORTED_CPUS: u32 = chv_common::hypervisor::MAX_SUPPORTED_VCPUS;
 
 fn normalize_cpus(value: &serde_json::Value, label: &str) -> Result<serde_json::Value, String> {
     let path = format!("{label}.cpus");
@@ -8632,5 +8630,116 @@ mod tests {
                 "boundary MTU {mtu} must round-trip"
             );
         }
+    }
+    #[test]
+    fn restore_config_validation_refuses_cpu_topology_and_core_scheduling_mismatch() {
+        let (_dir, vm_dir) = config_vm_fixture();
+        let mut persisted = base_persisted(&vm_dir);
+        persisted["cpus"]["max_vcpus"] = json!(2);
+        persisted["cpus"]["topology"] = json!({
+            "threads_per_core": 1,
+            "cores_per_die": 2,
+            "dies_per_package": 1,
+            "packages": 1
+        });
+        persisted["cpus"]["core_scheduling"] = json!("Off");
+        let mut snapshot = full_ch_default_config(&vm_dir);
+        snapshot["cpus"]["max_vcpus"] = json!(2);
+        snapshot["cpus"]["topology"] = json!({
+            "threads_per_core": 1,
+            "cores_per_die": 2,
+            "dies_per_package": 1,
+            "packages": 1
+        });
+        snapshot["cpus"]["core_scheduling"] = json!("Off");
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&snapshot, &persisted, &vm_dir),
+            Ok(()),
+            "matching explicit topology/core_scheduling must normalize equal"
+        );
+
+        let mut topology_mismatch = snapshot.clone();
+        topology_mismatch["cpus"]["topology"] = json!({
+            "threads_per_core": 2,
+            "cores_per_die": 1,
+            "dies_per_package": 1,
+            "packages": 1
+        });
+        assert!(
+            validate_snapshot_config_against_persisted(&topology_mismatch, &persisted, &vm_dir)
+                .is_err(),
+            "different valid topology must be refused as a mismatch"
+        );
+
+        let mut schedule_mismatch = snapshot.clone();
+        schedule_mismatch["cpus"]["core_scheduling"] = json!("Vcpu");
+        assert!(
+            validate_snapshot_config_against_persisted(&schedule_mismatch, &persisted, &vm_dir)
+                .is_err(),
+            "different core_scheduling must be refused as a mismatch"
+        );
+
+        let mut default_schedule = snapshot.clone();
+        default_schedule["cpus"]["core_scheduling"] = json!("Vm");
+        assert!(
+            validate_snapshot_config_against_persisted(&default_schedule, &persisted, &vm_dir)
+                .is_err(),
+            "Cloud Hypervisor default Vm must not silently match explicit Off"
+        );
+
+        let mut persisted_default = base_persisted(&vm_dir);
+        persisted_default["cpus"]["max_vcpus"] = json!(2);
+
+        let mut snapshot_explicit_topology = full_ch_default_config(&vm_dir);
+        snapshot_explicit_topology["cpus"]["max_vcpus"] = json!(2);
+        snapshot_explicit_topology["cpus"]["topology"] = json!({
+            "threads_per_core": 2,
+            "cores_per_die": 1,
+            "dies_per_package": 1,
+            "packages": 1
+        });
+        assert!(
+            validate_snapshot_config_against_persisted(
+                &snapshot_explicit_topology,
+                &persisted_default,
+                &vm_dir
+            )
+            .is_err(),
+            "explicit non-default live topology must not match absent persisted opt-in"
+        );
+
+        let mut snapshot_explicit_schedule = full_ch_default_config(&vm_dir);
+        snapshot_explicit_schedule["cpus"]["max_vcpus"] = json!(2);
+        snapshot_explicit_schedule["cpus"]["core_scheduling"] = json!("Off");
+        assert!(
+            validate_snapshot_config_against_persisted(
+                &snapshot_explicit_schedule,
+                &persisted_default,
+                &vm_dir
+            )
+            .is_err(),
+            "explicit live core_scheduling must not match absent persisted opt-in"
+        );
+
+        // Cloud Hypervisor's derived-default topology (1,max_vcpus,1,1) and
+        // default core_scheduling Vm normalize to absence by design, so they
+        // are equivalent to an absent persisted opt-in.
+        let mut snapshot_ch_defaults = full_ch_default_config(&vm_dir);
+        snapshot_ch_defaults["cpus"]["max_vcpus"] = json!(2);
+        snapshot_ch_defaults["cpus"]["topology"] = json!({
+            "threads_per_core": 1,
+            "cores_per_die": 2,
+            "dies_per_package": 1,
+            "packages": 1
+        });
+        assert_eq!(
+            validate_snapshot_config_against_persisted(
+                &snapshot_ch_defaults,
+                &persisted_default,
+                &vm_dir
+            ),
+            Ok(()),
+            "Cloud Hypervisor derived-default topology/default Vm normalize equivalent to absence"
+        );
     }
 }

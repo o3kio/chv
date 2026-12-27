@@ -909,6 +909,8 @@ mod tests {
             vm_id: "vm-1".to_string(),
             cpus: 1,
             memory_bytes: 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: std::path::PathBuf::from("/dev/null"),
             firmware_path: None,
             disks: vec![],
@@ -1138,6 +1140,8 @@ mod tests {
             vm_id: "g2-vm".to_string(),
             cpus: 2,
             memory_bytes: 512 * 1024 * 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: std::path::PathBuf::from("/dev/null"),
             firmware_path: Some(std::path::PathBuf::from(&firmware)),
             disks: vec![chv_hypervisor_api::VmDiskConfig {

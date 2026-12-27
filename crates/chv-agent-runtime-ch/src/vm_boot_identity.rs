@@ -808,6 +808,8 @@ mod tests {
             vm_id: vm_id.to_string(),
             cpus: 1,
             memory_bytes: 1024,
+            topology: None,
+            core_scheduling: None,
             kernel_path: PathBuf::from("/kernel"),
             firmware_path: None,
             boot_mode: None,

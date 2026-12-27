@@ -1623,6 +1623,8 @@ impl CloudHypervisorCoreRuntime {
             vm_id: vm_id.to_string(),
             cpus: definition.compute.vcpus,
             memory_bytes: definition.compute.memory_bytes,
+            topology: definition.compute.topology,
+            core_scheduling: definition.compute.core_scheduling,
             kernel_path: boot_kernel,
             firmware_path: boot_firmware,
             disks,
@@ -6548,10 +6550,9 @@ impl CloudHypervisorCoreRuntime {
         }
         let outcome = self
             .adapter
-            .update_vm_compute(
+            .update_vm_compute_spec(
                 vm_id,
-                definition.compute.vcpus,
-                definition.compute.memory_bytes,
+                &definition.compute,
                 definition.platform.as_ref(),
                 Some(op_id),
             )
@@ -11262,6 +11263,8 @@ impl CloudHypervisorCoreRuntime {
             vm_id: vm_id.as_str().to_string(),
             cpus: definition.compute.vcpus,
             memory_bytes: definition.compute.memory_bytes,
+            topology: definition.compute.topology,
+            core_scheduling: definition.compute.core_scheduling,
             kernel_path: boot_kernel,
             firmware_path: boot_firmware,
             disks,
@@ -12248,6 +12251,39 @@ mod tests {
         );
         let valid = migration_preflight_definition("vm-valid");
         assert!(runtime.validate_migration_definition(&valid).is_ok());
+
+        let mut with_topology = valid.clone();
+        with_topology.compute = ComputeSpec::new_with_placement(
+            2,
+            1024,
+            Some(cellhv_core_types::CpuTopology {
+                threads_per_core: 1,
+                cores_per_die: 2,
+                dies_per_package: 1,
+                packages: 1,
+            }),
+            None,
+        )
+        .unwrap();
+        assert_migration_preflight_code(
+            &runtime,
+            &with_topology,
+            "MIGRATION_UNSUPPORTED_CPU_PLACEMENT",
+        );
+
+        let mut with_core_scheduling = valid.clone();
+        with_core_scheduling.compute = ComputeSpec::new_with_placement(
+            2,
+            1024,
+            None,
+            Some(cellhv_core_types::CoreScheduling::Off),
+        )
+        .unwrap();
+        assert_migration_preflight_code(
+            &runtime,
+            &with_core_scheduling,
+            "MIGRATION_UNSUPPORTED_CPU_PLACEMENT",
+        );
 
         let mut read_only = valid.clone();
         read_only.storage[0].read_only = true;

@@ -27,7 +27,42 @@ pub use boot::{
     validate_sha256_digest, BootArtifactMediaType, BootArtifactRef, BootArtifactSetManifest,
     BootArtifactSetRef, BootSpec, VmBootSpecV1, MAX_BOOT_CMDLINE_BYTES, MAX_KERNEL_RELEASE_BYTES,
 };
+pub use chv_common::hypervisor::{
+    CoreScheduling, CpuTopology, PerformanceProfile, ResolvedCpuPlacement, MAX_SUPPORTED_VCPUS,
+};
 pub use chv_common::BootMode;
+
+/// Map the shared placement-resolution error into the structured Core error
+/// taxonomy. Invalid combinations/values are `InvalidArgument`; named profiles
+/// whose slice-2+ capabilities are not implemented are `Unimplemented`.
+pub fn resolve_cpu_placement(
+    vcpus: u32,
+    profile: Option<PerformanceProfile>,
+    topology: Option<CpuTopology>,
+    core_scheduling: Option<CoreScheduling>,
+) -> Result<ResolvedCpuPlacement, ChvError> {
+    chv_common::hypervisor::resolve_cpu_placement(vcpus, profile, topology, core_scheduling)
+        .map_err(|error| match error {
+            chv_common::hypervisor::CpuPlacementError::Invalid { field, reason } => {
+                ChvError::InvalidArgument {
+                    field: field.to_string(),
+                    reason,
+                }
+            }
+            chv_common::hypervisor::CpuPlacementError::Unsupported { reason, .. } => {
+                ChvError::Unimplemented { reason }
+            }
+        })
+}
+
+/// Validate the vCPU count bound against the shared pinned Cloud Hypervisor
+/// limit, returning a Core `InvalidArgument` error on failure.
+pub fn validate_vcpu_count(vcpus: u32) -> Result<(), ChvError> {
+    chv_common::hypervisor::validate_vcpu_count(vcpus).map_err(|reason| ChvError::InvalidArgument {
+        field: "compute.vcpus".to_string(),
+        reason,
+    })
+}
 
 /// Deterministically normalizes a JSON value for durable request identity.
 pub fn canonical_json(value: &serde_json::Value) -> Result<String, serde_json::Error> {
@@ -524,6 +559,20 @@ pub fn validate_migration_definition(
             field: "vm_id".to_string(),
             reason: "unsafe VM id".to_string(),
         });
+    }
+    // ADR-055 slice 1: the control plane has no durable column/carrier for
+    // `compute.topology` or `compute.core_scheduling`, and no database
+    // migration is part of this slice. Refuse migration explicitly instead
+    // of letting the destination rebuild a definition that silently drops
+    // the requested placement.
+    if definition.compute.topology.is_some() || definition.compute.core_scheduling.is_some() {
+        return Err(precondition(
+            "MIGRATION_UNSUPPORTED_CPU_PLACEMENT",
+            format!(
+                "vm {} carries compute.topology/compute.core_scheduling, which has no durable control-plane carrier for live migration in slice 1; create or update without explicit CPU placement to migrate",
+                definition.id.as_str()
+            ),
+        ));
     }
     for storage in &definition.storage {
         if !chv_common::is_safe_id(storage.storage_ref.as_str()) {
@@ -1059,13 +1108,33 @@ pub struct HostCapabilities {
 pub struct ComputeSpec {
     pub vcpus: u32,
     pub memory_bytes: u64,
+    /// ADR-055 slice 1 explicit guest CPU topology. `None` preserves the
+    /// historical payload bytes (no `cpus.topology` key unless the legacy
+    /// nested-CPU override synthesizes one at runtime).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology: Option<CpuTopology>,
+    /// ADR-055 slice 1 explicit `cpus.core_scheduling` policy. `None`
+    /// preserves the historical payload bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_scheduling: Option<CoreScheduling>,
 }
 
 impl ComputeSpec {
     pub fn new(vcpus: u32, memory_bytes: u64) -> Result<Self, ChvError> {
+        Self::new_with_placement(vcpus, memory_bytes, None, None)
+    }
+
+    pub fn new_with_placement(
+        vcpus: u32,
+        memory_bytes: u64,
+        topology: Option<CpuTopology>,
+        core_scheduling: Option<CoreScheduling>,
+    ) -> Result<Self, ChvError> {
         let value = Self {
             vcpus,
             memory_bytes,
+            topology,
+            core_scheduling,
         };
         value.validate()?;
         Ok(value)
@@ -1078,11 +1147,20 @@ impl ComputeSpec {
                 reason: "must be greater than zero".to_string(),
             });
         }
+        validate_vcpu_count(self.vcpus)?;
         if self.memory_bytes == 0 {
             return Err(ChvError::InvalidArgument {
                 field: "compute.memory_bytes".to_string(),
                 reason: "must be greater than zero".to_string(),
             });
+        }
+        if let Some(topology) = &self.topology {
+            chv_common::hypervisor::validate_cpu_topology(topology, self.vcpus).map_err(
+                |reason| ChvError::InvalidArgument {
+                    field: "compute.topology".to_string(),
+                    reason,
+                },
+            )?;
         }
         Ok(())
     }
@@ -1093,13 +1171,35 @@ impl ComputeSpec {
 struct RawComputeSpec {
     vcpus: u32,
     memory_bytes: u64,
+    #[serde(default)]
+    topology: Option<CpuTopology>,
+    #[serde(default)]
+    core_scheduling: Option<CoreScheduling>,
+    /// Named-profile input resolved at the boundary. Never serialized into the
+    /// durable definition; only the resolved explicit fields are stored.
+    #[serde(default)]
+    profile: Option<PerformanceProfile>,
 }
 
 impl TryFrom<RawComputeSpec> for ComputeSpec {
     type Error = ChvError;
 
     fn try_from(raw: RawComputeSpec) -> Result<Self, Self::Error> {
-        Self::new(raw.vcpus, raw.memory_bytes)
+        if raw.profile.is_some() && (raw.topology.is_some() || raw.core_scheduling.is_some()) {
+            return Err(ChvError::InvalidArgument {
+                field: "compute.profile".to_string(),
+                reason: "profile cannot be combined with explicit topology or core_scheduling"
+                    .to_string(),
+            });
+        }
+        let placement =
+            resolve_cpu_placement(raw.vcpus, raw.profile, raw.topology, raw.core_scheduling)?;
+        Self::new_with_placement(
+            raw.vcpus,
+            raw.memory_bytes,
+            placement.topology,
+            placement.core_scheduling,
+        )
     }
 }
 
@@ -4346,6 +4446,231 @@ mod tests {
             assert!(
                 result.is_err(),
                 "{label} must be rejected at the Core definition boundary"
+            );
+        }
+    }
+    #[test]
+    fn compute_spec_cpu_placement_is_additive_and_round_trips() {
+        let base = ComputeSpec::new(4, 1024).unwrap();
+        let encoded = serde_json::to_value(&base).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({"vcpus": 4, "memory_bytes": 1024}),
+            "absent placement must not add durable keys"
+        );
+        let decoded: ComputeSpec = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, base);
+        assert_eq!(decoded.topology, None);
+        assert_eq!(decoded.core_scheduling, None);
+
+        let topology = CpuTopology {
+            threads_per_core: 2,
+            cores_per_die: 2,
+            dies_per_package: 1,
+            packages: 1,
+        };
+        let placed =
+            ComputeSpec::new_with_placement(4, 1024, Some(topology), Some(CoreScheduling::Off))
+                .unwrap();
+        let encoded = serde_json::to_value(&placed).unwrap();
+        assert_eq!(
+            encoded["topology"],
+            serde_json::json!({
+                "threads_per_core": 2,
+                "cores_per_die": 2,
+                "dies_per_package": 1,
+                "packages": 1
+            })
+        );
+        assert_eq!(encoded["core_scheduling"], serde_json::json!("Off"));
+        assert_eq!(
+            serde_json::from_value::<ComputeSpec>(encoded).unwrap(),
+            placed
+        );
+
+        for (value, wire) in [
+            (CoreScheduling::Vm, "Vm"),
+            (CoreScheduling::Vcpu, "Vcpu"),
+            (CoreScheduling::Off, "Off"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(value).unwrap(),
+                serde_json::json!(wire)
+            );
+        }
+    }
+
+    #[test]
+    fn compute_spec_rejects_invalid_partial_and_unsupported_cpu_placement() {
+        let mismatch = CpuTopology {
+            threads_per_core: 1,
+            cores_per_die: 3,
+            dies_per_package: 1,
+            packages: 1,
+        };
+        let error = ComputeSpec::new_with_placement(4, 1024, Some(mismatch), None).unwrap_err();
+        assert!(
+            matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "compute.topology"),
+            "product mismatch must be InvalidArgument: {error:?}"
+        );
+
+        let partial = r#"{
+            "vcpus": 4,
+            "memory_bytes": 1024,
+            "topology": {"threads_per_core": 1, "cores_per_die": 4, "dies_per_package": 1}
+        }"#;
+        assert!(serde_json::from_str::<ComputeSpec>(partial).is_err());
+        let unknown = r#"{
+            "vcpus": 4,
+            "memory_bytes": 1024,
+            "topology": {
+                "threads_per_core": 1,
+                "cores_per_die": 4,
+                "dies_per_package": 1,
+                "packages": 1,
+                "extra": 1
+            }
+        }"#;
+        assert!(serde_json::from_str::<ComputeSpec>(unknown).is_err());
+        for bad_schedule in ["vm", "vcpu", "off", "Bogus"] {
+            let json = serde_json::json!({
+                "vcpus": 4,
+                "memory_bytes": 1024,
+                "core_scheduling": bad_schedule
+            });
+            assert!(
+                serde_json::from_value::<ComputeSpec>(json).is_err(),
+                "invalid core_scheduling {bad_schedule:?} must be rejected"
+            );
+        }
+        let too_many = serde_json::json!({
+            "vcpus": MAX_SUPPORTED_VCPUS + 1,
+            "memory_bytes": 1024
+        });
+        assert!(serde_json::from_value::<ComputeSpec>(too_many).is_err());
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let smt4 = CpuTopology {
+                threads_per_core: 4,
+                cores_per_die: 1,
+                dies_per_package: 1,
+                packages: 1,
+            };
+            assert!(ComputeSpec::new_with_placement(4, 1024, Some(smt4), None).is_err());
+        }
+
+        // Named profile input resolves at the boundary and never survives in
+        // the durable form. `standard` stores no extra fields; unsupported
+        // profiles fail closed with typed Unimplemented.
+        let standard: ComputeSpec = serde_json::from_value(serde_json::json!({
+            "vcpus": 2,
+            "memory_bytes": 1024,
+            "profile": "standard"
+        }))
+        .unwrap();
+        assert_eq!(standard, ComputeSpec::new(2, 1024).unwrap());
+        assert!(!serde_json::to_string(&standard)
+            .unwrap()
+            .contains("profile"));
+        for profile in ["dedicated", "numa-aligned"] {
+            let error = serde_json::from_value::<ComputeSpec>(serde_json::json!({
+                "vcpus": 2,
+                "memory_bytes": 1024,
+                "profile": profile
+            }))
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("not implemented in slice 1"),
+                "{profile} must fail with truthful slice-1 refusal: {error}"
+            );
+        }
+        let error = serde_json::from_value::<ComputeSpec>(serde_json::json!({
+            "vcpus": 2,
+            "memory_bytes": 1024,
+            "profile": "standard",
+            "core_scheduling": "Off"
+        }))
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("cannot be combined"),
+            "profile plus explicit knobs must be rejected: {error}"
+        );
+
+        let standard =
+            resolve_cpu_placement(2, Some(PerformanceProfile::Standard), None, None).unwrap();
+        assert_eq!(standard, ResolvedCpuPlacement::default());
+        for profile in [
+            PerformanceProfile::Dedicated,
+            PerformanceProfile::NumaAligned,
+        ] {
+            let error = resolve_cpu_placement(2, Some(profile), None, None).unwrap_err();
+            assert!(
+                matches!(error, ChvError::Unimplemented { .. }),
+                "{profile:?} must be Unimplemented, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn migration_definition_refuses_explicit_cpu_placement_without_control_plane_carrier() {
+        let base = VmDefinition {
+            id: VmId::new("vm-placement-migration").unwrap(),
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
+            name: "placement-migration".to_string(),
+            boot: BootSpec::new("kernel-ref").unwrap(),
+            compute: ComputeSpec::new(2, 1024).unwrap(),
+            storage: vec![],
+            networks: vec![],
+            requested_power_state: RequestedPowerState::Stopped,
+            observed_power_state: ObservedPowerState::Unknown,
+            resource_version: ResourceVersion::ONE,
+            cloud_init_userdata: None,
+            hypervisor_tuning: None,
+            vsock: None,
+            platform: Some(PlatformIdentity::new(
+                "550e8400-e29b-41d4-a716-446655440000",
+            )),
+        };
+        let topology = CpuTopology {
+            threads_per_core: 1,
+            cores_per_die: 2,
+            dies_per_package: 1,
+            packages: 1,
+        };
+        for (label, compute) in [
+            (
+                "topology",
+                ComputeSpec::new_with_placement(2, 1024, Some(topology), None).unwrap(),
+            ),
+            (
+                "core_scheduling",
+                ComputeSpec::new_with_placement(2, 1024, None, Some(CoreScheduling::Off)).unwrap(),
+            ),
+            (
+                "both",
+                ComputeSpec::new_with_placement(
+                    2,
+                    1024,
+                    Some(topology),
+                    Some(CoreScheduling::Vcpu),
+                )
+                .unwrap(),
+            ),
+        ] {
+            let mut definition = base.clone();
+            definition.compute = compute;
+            let error = validate_migration_definition(&definition, "local").unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    ChvError::Precondition { code, reason }
+                        if code == "MIGRATION_UNSUPPORTED_CPU_PLACEMENT"
+                            && reason.contains("no durable control-plane carrier")
+                ),
+                "{label} must be refused before destination rebuild: {error:?}"
             );
         }
     }

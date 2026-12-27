@@ -1803,6 +1803,8 @@ impl MockCloudHypervisorAdapter {
                 vm_id: vm_id.to_string(),
                 cpus: 1,
                 memory_bytes: 1024,
+                topology: None,
+                core_scheduling: None,
                 kernel_path: std::path::PathBuf::from("/dev/null"),
                 firmware_path: None,
                 disks: Vec::new(),
@@ -2235,6 +2237,83 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         Ok(())
     }
 
+    async fn update_vm_compute_spec(
+        &self,
+        vm_id: &str,
+        compute: &cellhv_core_types::ComputeSpec,
+        platform: Option<&chv_common::platform::PlatformIdentity>,
+        _operation_id: Option<&str>,
+    ) -> Result<ComputeUpdateOutcome, ChvError> {
+        compute.validate()?;
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        if let Some(identity) = platform {
+            identity
+                .validate_with_vm_id(vm_id)
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "platform_identity".to_string(),
+                    reason,
+                })?;
+        }
+        self.update_calls.lock().unwrap().push((
+            vm_id.to_string(),
+            compute.vcpus,
+            compute.memory_bytes,
+        ));
+        if let Some(error) = self.next_update_compute_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        let mut map = self.vms.lock().unwrap();
+        let config = map.get_mut(vm_id).ok_or_else(|| ChvError::NotFound {
+            resource: "vm".to_string(),
+            id: vm_id.to_string(),
+        })?;
+        let state = self
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(vm_id)
+            .cloned()
+            .unwrap_or_else(|| "Running".to_string());
+        match state.as_str() {
+            "Running" | "Paused" | "BreakPoint" => {
+                if config.cpus == compute.vcpus && config.memory_bytes == compute.memory_bytes {
+                    if config.topology != compute.topology
+                        || config.core_scheduling != compute.core_scheduling
+                    {
+                        return Err(ChvError::Unimplemented {
+                            reason: format!(
+                                "live cpu topology/core_scheduling update for running vm {vm_id} is unsupported by the mock adapter; stop the VM and retry for next-boot application"
+                            ),
+                        });
+                    }
+                    if let Some(identity) = platform {
+                        config.platform_identity = Some(identity.clone());
+                    }
+                    Ok(ComputeUpdateOutcome::AlreadyConverged)
+                } else {
+                    Err(ChvError::Unimplemented {
+                        reason: format!(
+                            "live compute update for running vm {vm_id} is unsupported by the mock adapter"
+                        ),
+                    })
+                }
+            }
+            "Stopped" | "Created" | "Shutdown" => {
+                config.cpus = compute.vcpus;
+                config.memory_bytes = compute.memory_bytes;
+                config.topology = compute.topology;
+                config.core_scheduling = compute.core_scheduling;
+                if let Some(identity) = platform {
+                    config.platform_identity = Some(identity.clone());
+                }
+                Ok(ComputeUpdateOutcome::PersistedForNextBoot)
+            }
+            other => Err(ChvError::Internal {
+                reason: format!("cannot update vm {vm_id} in unknown state {other}"),
+            }),
+        }
+    }
+
     async fn update_vm_compute(
         &self,
         vm_id: &str,
@@ -2627,6 +2706,8 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
                 vm_id: vm_id.to_string(),
                 cpus: 1,
                 memory_bytes: 1024,
+                topology: None,
+                core_scheduling: None,
                 kernel_path: std::path::PathBuf::from("/dev/null"),
                 firmware_path: None,
                 disks: Vec::new(),
