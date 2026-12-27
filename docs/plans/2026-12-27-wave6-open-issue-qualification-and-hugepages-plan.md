@@ -10,11 +10,11 @@ are Core `0019_inject_nmi_operation.sql` and CP
 
 **Predecessor analysis:** the full 30-issue audit and the Wave 5 increment are
 recorded in
-[`2026-12-27-wave5-open-issue-triage-and-1253-identity-evidence.md`](2026-12-27-wave5-open-issue-triage-and-1253-identity-evidence.md).
-That Wave 5 work is committed on `evidence/1253-boot-identity-reuse`
-(`ae264b85`) and proposed in PR #1291; it must be preserved. Wave 6 execution
-branches start from `origin/main` after Wave 5 lands (or from a rebase on its
-merged commit), not by rewriting Wave 5.
+`docs/plans/2026-12-27-wave5-open-issue-triage-and-1253-identity-evidence.md`
+on `evidence/1253-boot-identity-reuse` (`ae264b85`), proposed in
+[PR #1291](https://github.com/o3kio/chv/pull/1291); it must be preserved. Wave
+6 execution branches start from `origin/main` after Wave 5 lands (or from a
+rebase on its merged commit), not by rewriting Wave 5.
 
 ## 1. Open-issue inventory (30 issues at baseline)
 
