@@ -127,7 +127,9 @@ and listed below, but passing tests alone are **not** qualification.
   persistence/cancellation failure parks `NeedsAttention` with the source fence
   closed and is replay-safe. The destination never claims source-running
   proof: config-validation TLS failures map to typed material invalidity
-  before receive start; a classified destination runtime handshake failure is
+  before receive start (the destination worker reports its early failure to
+  the runtime so readiness does not wait for the timeout when the listener
+  never binds); a classified destination runtime handshake failure is
   internal `ChvError::MigrationTlsHandshakeFailed`, parks
   `NeedsAttention`/`MIGRATION_CUTOVER_UNKNOWN` retaining standby and prepared
   tickets, and removes only the destination snapshot after its in-flight
@@ -165,7 +167,9 @@ Executed against the implementation worktree:
     shared/local-precopy admission ordering, and mandatory dispatch TLS
     injection;
   - runtime dispatch-side refusal matrices on both roles, dispatch rechecks
-    before intent/standby, multi-connection snapshot isolation across new
+    before intent/standby, destination pre-readiness config-validation refusal
+    surfaced as typed `MIGRATION_TLS_MATERIAL_INVALID` without waiting out the
+    receiver-ready timeout, multi-connection snapshot isolation across new
     generation, expired-material-after-preflight refusal without resume/retry,
     source handshake durable rollback and persistence-failure fence semantics,
     and destination handshake cleanup-after-worker/park semantics;

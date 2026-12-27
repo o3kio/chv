@@ -1228,6 +1228,40 @@ impl CloudHypervisorCoreRuntime {
         }
     }
 
+    /// Map a destination receive failure observed before receiver readiness to
+    /// a typed pre-send refusal. Only known refusal codes are preserved; the
+    /// destination never records the source-proof
+    /// `MIGRATION_TLS_HANDSHAKE_FAILED` code even if a misbehaving adapter
+    /// returned it before readiness.
+    fn destination_receive_early_failure_refusal(
+        failure: DestinationReceiveEarlyFailure,
+    ) -> (RuntimeFailure, String) {
+        match failure {
+            DestinationReceiveEarlyFailure::Precondition { code, reason }
+                if code != chv_common::migration_tls::MIGRATION_TLS_HANDSHAKE_FAILED =>
+            {
+                let mapped = Self::migration_failure_for_code(&code)
+                    .unwrap_or(RuntimeFailure::MigrationPreconditionFailed);
+                (
+                    mapped,
+                    format!(
+                        "destination receive refused before receiver readiness ({code}): {reason}"
+                    ),
+                )
+            }
+            DestinationReceiveEarlyFailure::Precondition { code, reason } => (
+                RuntimeFailure::MigrationPreconditionFailed,
+                format!(
+                    "destination receive failed before receiver readiness (destination cannot report source-proof {code}): {reason}"
+                ),
+            ),
+            DestinationReceiveEarlyFailure::Other { reason } => (
+                RuntimeFailure::MigrationPreconditionFailed,
+                format!("destination receive failed before receiver readiness: {reason}"),
+            ),
+        }
+    }
+
     /// Runtime-side canonical migration receiver URL validation. The adapter
     /// hands the endpoint to `SocketAddr::parse`, which accepts Rust integer
     /// spellings such as `+49152`/`049152`, and IPv4 broadcast is syntactically
@@ -7551,6 +7585,23 @@ enum DestinationTlsCleanupPolicy {
     Retain,
 }
 
+/// Error summary reported by the destination receive worker as soon as the CH
+/// call returns so pre-readiness failures do not wait out the receiver-ready
+/// timeout. The worker still owns the original result and TLS snapshot cleanup
+/// policy decision.
+#[derive(Debug)]
+enum DestinationReceiveEarlyFailure {
+    Precondition { code: String, reason: String },
+    Other { reason: String },
+}
+
+/// Outcome of waiting for the destination receiver to become ready before any
+/// durable `receiver_ready_at`/`receive_started_at` marker exists.
+enum DestinationReadyOutcome {
+    Ready(Result<(), ChvError>),
+    EarlyFailure(DestinationReceiveEarlyFailure),
+}
+
 /// Durable pre-send destination transition that must be committed before any
 /// destructive cleanup or cancellation consumption.
 enum DestinationPreSendTransition<'a> {
@@ -11873,6 +11924,8 @@ impl CloudHypervisorCoreRuntime {
         let receive_materializer = self.migration_tls_materializer.clone();
         let (tls_cleanup_tx, mut tls_cleanup_rx) =
             tokio::sync::watch::channel(DestinationTlsCleanupPolicy::Undecided);
+        let (early_failure_tx, mut early_failure_rx) =
+            tokio::sync::oneshot::channel::<DestinationReceiveEarlyFailure>();
         let mut receive_handle = tokio::spawn(async move {
             let result = adapter
                 .receive_migration(
@@ -11883,6 +11936,22 @@ impl CloudHypervisorCoreRuntime {
                     Some(&receive_migration_id),
                 )
                 .await;
+            match &result {
+                Err(ChvError::Precondition { code, reason }) => {
+                    let _ = early_failure_tx.send(DestinationReceiveEarlyFailure::Precondition {
+                        code: code.clone(),
+                        reason: reason.clone(),
+                    });
+                }
+                Err(other) => {
+                    let _ = early_failure_tx.send(DestinationReceiveEarlyFailure::Other {
+                        reason: format!("{other:?}"),
+                    });
+                }
+                Ok(()) => {
+                    drop(early_failure_tx);
+                }
+            }
             let policy = loop {
                 let current = *tls_cleanup_rx.borrow_and_update();
                 if current != DestinationTlsCleanupPolicy::Undecided {
@@ -11929,9 +11998,21 @@ impl CloudHypervisorCoreRuntime {
             .adapter
             .receive_migration_ready(&receiver_url, self.migration_receiver_ready_timeout);
         tokio::pin!(ready_future);
-        let ready_result = loop {
+        let mut early_failure_open = true;
+        let ready_outcome = loop {
             tokio::select! {
-                result = &mut ready_future => break result,
+                biased;
+                failure = &mut early_failure_rx, if early_failure_open => {
+                    match failure {
+                        Ok(failure) => break DestinationReadyOutcome::EarlyFailure(failure),
+                        Err(_) => {
+                            // The worker returned `Ok(())` and dropped its
+                            // sender; stop polling the early-failure channel.
+                            early_failure_open = false;
+                        }
+                    }
+                }
+                result = &mut ready_future => break DestinationReadyOutcome::Ready(result),
                 _ = cancel_poll.tick() => {
                     match authority
                         .pending_migration_cancellation(operation_id.clone())
@@ -11991,21 +12072,31 @@ impl CloudHypervisorCoreRuntime {
                 }
             }
         };
-        if let Err(error) = ready_result {
-            // The receiver never bound: this is still pre-transfer/pre-send.
-            // Commit the durable refusal before cleanup; deleting the standby
-            // VMM interrupts the background receive task without force-dropping
-            // it (the CH request may already be in flight). The receive worker
-            // owns TLS snapshot cleanup after that in-flight call returns.
+        let refusal = match ready_outcome {
+            DestinationReadyOutcome::Ready(Ok(())) => None,
+            DestinationReadyOutcome::Ready(Err(error)) => Some((
+                RuntimeFailure::MigrationPreconditionFailed,
+                format!("destination receiver failed to become ready: {error}"),
+            )),
+            DestinationReadyOutcome::EarlyFailure(failure) => {
+                Some(Self::destination_receive_early_failure_refusal(failure))
+            }
+        };
+        if let Some((mapped, reason)) = refusal {
+            // The receiver never bound (or its worker returned a pre-readiness
+            // refusal): this is still pre-transfer/pre-send. Commit the durable
+            // refusal before cleanup; deleting the standby VMM interrupts the
+            // background receive task without force-dropping it (the CH
+            // request may already be in flight). The receive worker owns TLS
+            // snapshot cleanup after that in-flight call returns.
             let _ = tls_cleanup_tx.send(DestinationTlsCleanupPolicy::CleanOnReturn);
-            let mapped = RuntimeFailure::MigrationPreconditionFailed;
-            let reason = format!("destination receiver failed to become ready: {error}");
             warn!(
                 vm_id = vm_id.as_str(),
                 migration_id = migration_id.as_str(),
                 operation_id = op_id,
+                code = mapped.code(),
                 reason = %reason,
-                "destination migration receiver readiness refused"
+                "destination migration receive refused before receiver readiness"
             );
             let cleanup = DestinationCleanupTarget {
                 vm_id: vm_id.as_str(),

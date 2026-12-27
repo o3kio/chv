@@ -636,6 +636,8 @@ qualification):
    (`source_dispatch_tls_refusal_matrix_is_typed_and_effect_free`,
    `destination_dispatch_tls_refusal_matrix_is_typed_and_effect_free`,
    `migration_without_tls_materializer_fails_closed_on_both_roles`),
+   destination pre-readiness config-validation refusal
+   (`destination_tls_config_validation_failure_refuses_typed_before_receiver_ready`),
    store global-serial uniqueness/rollback tests, and migration `0114`
    preflight/duplicate-race tests.
 4. Dispatch recheck: material changed/removed after inventory; source agent

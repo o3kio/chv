@@ -8966,6 +8966,96 @@ async fn source_tls_handshake_persistence_failure_keeps_fence_and_is_replay_safe
     h.finish().await;
 }
 
+/// ADR-056 §5/§6: a destination CH config-validation TLS failure before
+/// receiver readiness must surface the typed material-invalid refusal promptly
+/// (not wait out the receiver-ready timeout), clean standby and only let the
+/// returned receive worker clean the destination snapshot, and never record
+/// receiver-ready/receive-start markers or the source-proof handshake code.
+#[tokio::test]
+async fn destination_tls_config_validation_failure_refuses_typed_before_receiver_ready() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_destination_vm("vm-dst-tls-config-invalid").await;
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    *h.adapter
+        .migration_destination_tls_material_invalid
+        .lock()
+        .unwrap() = true;
+    // Model the real adapter waiting on a listener that never binds because
+    // config validation failed; the runtime must observe the worker's typed
+    // failure instead of parking until receiver-ready timeout/cancel.
+    h.adapter.park_next_migration_receive_ready();
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-dst-tls-config-invalid",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        h.runtime.execute(destination_entry.clone()),
+    )
+    .await
+    .expect("typed pre-readiness TLS refusal must not wait for receiver-ready timeout");
+    assert_eq!(
+        result.unwrap_err(),
+        RuntimeFailure::MigrationTlsMaterialInvalid
+    );
+
+    let record = h
+        .record("m-dst-tls-config-invalid", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Refused);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_TLS_MATERIAL_INVALID")
+    );
+    assert_ne!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_TLS_HANDSHAKE_FAILED"),
+        "destination must never record the source-proof handshake code"
+    );
+    assert!(record.receiver_ready_at.is_none());
+    assert!(record.receive_started_at.is_none());
+    assert!(record.receive_completed_at.is_none());
+    assert!(!record.active);
+    assert!(record.terminal_at.is_some());
+    assert!(
+        !h.adapter.vms.lock().unwrap().contains_key(vm_id.as_str()),
+        "pre-readiness refusal must unwind the standby VMM"
+    );
+    let destination_tls =
+        h.tls_snapshot_dir(vm_id.as_str(), "m-dst-tls-config-invalid", "destination");
+    h.wait_for_tls_snapshot_removed(&destination_tls).await;
+    assert!(h.materializer.cleanup_count() >= 1);
+    let receive_calls = h
+        .migration_calls()
+        .iter()
+        .filter(|line| line.starts_with("receive:"))
+        .count();
+    assert_eq!(receive_calls, 1);
+
+    // Replaying a terminal typed refusal performs no second receive or
+    // materialization and reproduces the same code.
+    let calls_before_replay = h.migration_calls().len();
+    assert_eq!(
+        h.runtime.execute(destination_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationTlsMaterialInvalid
+    );
+    assert_eq!(h.migration_calls().len(), calls_before_replay);
+    let record = h
+        .record("m-dst-tls-config-invalid", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Refused);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_TLS_MATERIAL_INVALID")
+    );
+    h.finish().await;
+}
+
 /// ADR-056 §6/§11 item 6: a destination-classified TLS handshake failure
 /// cleans only the destination snapshot after the in-flight worker returns,
 /// keeps the record parked in NeedsAttention/CutoverUnknown, preserves the

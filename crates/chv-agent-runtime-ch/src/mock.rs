@@ -1396,6 +1396,10 @@ pub struct MockCloudHypervisorAdapter {
     /// `ChvError::MigrationTlsHandshakeFailed` classification (not the
     /// source-proof precondition) without starting/altering the standby VM.
     pub migration_destination_handshake_failure: Arc<Mutex<bool>>,
+    /// When true, `receive_migration` returns the typed ADR-056
+    /// config-validation `MIGRATION_TLS_MATERIAL_INVALID` precondition before
+    /// binding/starting the receiver listener.
+    pub migration_destination_tls_material_invalid: Arc<Mutex<bool>>,
     /// Migration TLS `tls_dir` arguments in call order:
     /// `send:<vm>:<tls_dir-or->`, `receive:<vm>:<tls_dir-or->`.
     pub migration_tls_dirs: Arc<Mutex<Vec<String>>>,
@@ -3002,6 +3006,18 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             .lock()
             .unwrap()
             .push(format!("receive:{vm_id}:{}", tls_dir.unwrap_or("-")));
+        if *self
+            .migration_destination_tls_material_invalid
+            .lock()
+            .unwrap()
+        {
+            return Err(ChvError::Precondition {
+                code: chv_common::migration_tls::MIGRATION_TLS_MATERIAL_INVALID.to_string(),
+                reason: format!(
+                    "vm.receive-migration rejected tls_dir at config-validation stage (malformed_material): mock destination {vm_id}"
+                ),
+            });
+        }
         let mut abort = self.migration_receive_aborted.subscribe();
         let abort_seen = *abort.borrow();
         if std::mem::take(&mut *self.migration_receive_park.lock().unwrap()) {
