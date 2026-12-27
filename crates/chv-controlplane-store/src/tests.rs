@@ -24112,8 +24112,9 @@ async fn pre_0115_database(db_name: &str) -> (tempfile::TempDir, StorePool) {
 }
 
 /// `0115_vm_snapshot_lifecycle` is additive: an existing legacy snapshot row
-/// survives untouched with NULL operation/error metadata, the operation-link
-/// index exists, and the metadata CHECK bounds reject invalid values.
+/// survives untouched with NULL operation/correlation/error metadata, the
+/// operation-link index exists, and the metadata CHECK bounds reject invalid
+/// values.
 #[tokio::test]
 async fn migration_0115_is_additive_and_preserves_legacy_snapshot_rows() {
     let (_dir, pool) = pre_0115_database("snapshots-0115.db").await;
@@ -24143,7 +24144,7 @@ async fn migration_0115_is_additive_and_preserves_legacy_snapshot_rows() {
             .unwrap(),
         115
     );
-    let row: (
+    type LegacySnapshotRow = (
         String,
         String,
         i64,
@@ -24151,8 +24152,11 @@ async fn migration_0115_is_additive_and_preserves_legacy_snapshot_rows() {
         Option<String>,
         Option<String>,
         Option<String>,
-    ) = sqlx::query_as(
-        "SELECT name, description, size_bytes, status, operation_id, error_code, error_message \
+        Option<String>,
+    );
+    let row: LegacySnapshotRow = sqlx::query_as(
+        "SELECT name, description, size_bytes, status, operation_id, \
+                dispatch_correlation_id, error_code, error_message \
              FROM vm_snapshots WHERE snapshot_id = 'snap-legacy'",
     )
     .fetch_one(&pool)
@@ -24168,6 +24172,7 @@ async fn migration_0115_is_additive_and_preserves_legacy_snapshot_rows() {
             None,
             None,
             None,
+            None,
         ),
         "0115 must not rewrite historical snapshot rows"
     );
@@ -24180,6 +24185,29 @@ async fn migration_0115_is_additive_and_preserves_legacy_snapshot_rows() {
     .unwrap();
     assert_eq!(index, 1, "0115 operation-link index must exist");
 
+    for invalid in [String::new(), "c".repeat(4097)] {
+        let result = sqlx::query(
+            "UPDATE vm_snapshots SET dispatch_correlation_id = ? \
+             WHERE snapshot_id = 'snap-legacy'",
+        )
+        .bind(&invalid)
+        .execute(&pool)
+        .await;
+        assert!(
+            result.is_err(),
+            "dispatch_correlation_id length {} must be rejected by the 0115 CHECK constraint",
+            invalid.len()
+        );
+    }
+    let valid_correlation = "p".repeat(4096);
+    sqlx::query(
+        "UPDATE vm_snapshots SET dispatch_correlation_id = ? \
+         WHERE snapshot_id = 'snap-legacy'",
+    )
+    .bind(&valid_correlation)
+    .execute(&pool)
+    .await
+    .expect("maximum correlation length must be accepted");
     for invalid in [String::new(), "x".repeat(129)] {
         let result =
             sqlx::query("UPDATE vm_snapshots SET error_code = ? WHERE snapshot_id = 'snap-legacy'")

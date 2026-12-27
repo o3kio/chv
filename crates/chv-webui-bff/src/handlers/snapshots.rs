@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
+
 use axum::{extract::State, response::Json};
 use serde_json::{json, Value};
 
@@ -15,6 +18,52 @@ const SNAPSHOT_ERROR_MESSAGE_MAX_BYTES: usize = 1024;
 const SNAPSHOT_AMBIGUOUS_DISPATCH_CODE: &str = "DISPATCH_AMBIGUOUS";
 const SNAPSHOT_AMBIGUOUS_DISPATCH_MESSAGE: &str =
     "snapshot dispatch outcome is ambiguous; the operation may have been accepted and artifact may exist";
+const SNAPSHOT_DISPATCH_UNLINKED_CODE: &str = "DISPATCH_UNLINKED";
+const SNAPSHOT_DISPATCH_UNLINKED_MESSAGE: &str =
+    "snapshot dispatch has no matching SnapshotVm operation; artifact status is unproven and the row is retained as failed for cleanup";
+
+/// Snapshot creates that are actively dispatching inside this process.
+///
+/// A `creating` row with `dispatch_correlation_id` is written before the
+/// control-plane call, so there is a short window where no `SnapshotVm`
+/// operation exists yet. Reads in the same process must not mistake that
+/// in-flight row for an orphaned/rejected dispatch. CHV control-plane/BFF is
+/// a single-writer process (no automatic HA/failover), so after a crash the
+/// set is empty and the next read reconciles the durable row immediately.
+static ACTIVE_SNAPSHOT_DISPATCHES: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+struct SnapshotDispatchGuard {
+    snapshot_id: String,
+}
+
+impl SnapshotDispatchGuard {
+    fn acquire(snapshot_id: &str) -> Self {
+        let mut active = ACTIVE_SNAPSHOT_DISPATCHES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        active.insert(snapshot_id.to_string());
+        Self {
+            snapshot_id: snapshot_id.to_string(),
+        }
+    }
+}
+
+impl Drop for SnapshotDispatchGuard {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_SNAPSHOT_DISPATCHES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        active.remove(&self.snapshot_id);
+    }
+}
+
+fn snapshot_dispatch_is_active(snapshot_id: &str) -> bool {
+    ACTIVE_SNAPSHOT_DISPATCHES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(snapshot_id)
+}
 
 #[derive(sqlx::FromRow)]
 struct SnapshotRow {
@@ -28,12 +77,14 @@ struct SnapshotRow {
     status: String,
     created_at: String,
     operation_id: Option<String>,
+    dispatch_correlation_id: Option<String>,
     error_code: Option<String>,
     error_message: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
 struct SnapshotOperationRow {
+    operation_id: String,
     status: String,
     operation_type: String,
     resource_kind: String,
@@ -84,7 +135,7 @@ async fn fetch_snapshot_row(
         r#"
         SELECT snapshot_id, vm_id, name, description, size_bytes,
                includes_memory, snapshot_path, status, created_at,
-               operation_id, error_code, error_message
+               operation_id, dispatch_correlation_id, error_code, error_message
         FROM vm_snapshots
         WHERE snapshot_id = ?
         "#,
@@ -102,7 +153,7 @@ async fn fetch_snapshot_rows_for_vm(
         r#"
         SELECT snapshot_id, vm_id, name, description, size_bytes,
                includes_memory, snapshot_path, status, created_at,
-               operation_id, error_code, error_message
+               operation_id, dispatch_correlation_id, error_code, error_message
         FROM vm_snapshots
         WHERE vm_id = ?
         ORDER BY created_at DESC
@@ -131,7 +182,7 @@ async fn snapshot_operation_transition(
     };
     let Some(operation) = sqlx::query_as::<_, SnapshotOperationRow>(
         r#"
-        SELECT status, operation_type, resource_kind, resource_id,
+        SELECT operation_id, status, operation_type, resource_kind, resource_id,
                error_code, error_message
         FROM operations
         WHERE operation_id = ?
@@ -143,20 +194,30 @@ async fn snapshot_operation_transition(
     else {
         return Ok(SnapshotLifecycleTransition::Unchanged);
     };
+    Ok(snapshot_transition_for_operation(
+        &operation,
+        &snapshot.vm_id,
+    ))
+}
+
+fn snapshot_transition_for_operation(
+    operation: &SnapshotOperationRow,
+    vm_id: &str,
+) -> SnapshotLifecycleTransition {
     if operation.operation_type != "SnapshotVm"
         || operation.resource_kind != "vm"
-        || operation.resource_id.as_deref() != Some(snapshot.vm_id.as_str())
+        || operation.resource_id.as_deref() != Some(vm_id)
     {
-        return Ok(SnapshotLifecycleTransition::Unchanged);
+        return SnapshotLifecycleTransition::Unchanged;
     }
     let Ok(status) = operation.status.parse::<OperationStatus>() else {
-        return Ok(SnapshotLifecycleTransition::Unchanged);
+        return SnapshotLifecycleTransition::Unchanged;
     };
     if status == OperationStatus::Succeeded {
-        return Ok(SnapshotLifecycleTransition::Ready);
+        return SnapshotLifecycleTransition::Ready;
     }
     if !status.is_terminal() {
-        return Ok(SnapshotLifecycleTransition::Unchanged);
+        return SnapshotLifecycleTransition::Unchanged;
     }
     let error_code = sanitize_snapshot_error(
         operation.error_code.as_deref(),
@@ -168,21 +229,18 @@ async fn snapshot_operation_transition(
         SNAPSHOT_ERROR_MESSAGE_MAX_BYTES,
     )
     .unwrap_or_else(|| format!("snapshot operation ended with status {}", status.as_str()));
-    Ok(SnapshotLifecycleTransition::Failed {
+    SnapshotLifecycleTransition::Failed {
         error_code,
         error_message,
-    })
+    }
 }
 
-/// Apply a lifecycle transition to one snapshot row, guarded by the exact
-/// row id, exact operation link, and `status = 'creating'`. Concurrent or
-/// repeated reconciliation therefore converges idempotently and can never
-/// regress a terminal `ready`/`failed` row.
-async fn reconcile_snapshot_lifecycle(
+async fn apply_snapshot_lifecycle_transition(
     pool: &sqlx::SqlitePool,
-    snapshot: &SnapshotRow,
+    snapshot_id: &str,
+    operation_id: &str,
+    transition: &SnapshotLifecycleTransition,
 ) -> Result<(), sqlx::Error> {
-    let transition = snapshot_operation_transition(pool, snapshot).await?;
     match transition {
         SnapshotLifecycleTransition::Unchanged => {}
         SnapshotLifecycleTransition::Ready => {
@@ -193,8 +251,8 @@ async fn reconcile_snapshot_lifecycle(
                 WHERE snapshot_id = ? AND status = 'creating' AND operation_id = ?
                 "#,
             )
-            .bind(&snapshot.snapshot_id)
-            .bind(snapshot.operation_id.as_deref())
+            .bind(snapshot_id)
+            .bind(operation_id)
             .execute(pool)
             .await?;
         }
@@ -209,12 +267,171 @@ async fn reconcile_snapshot_lifecycle(
                 WHERE snapshot_id = ? AND status = 'creating' AND operation_id = ?
                 "#,
             )
-            .bind(&error_code)
-            .bind(&error_message)
-            .bind(&snapshot.snapshot_id)
-            .bind(snapshot.operation_id.as_deref())
+            .bind(error_code)
+            .bind(error_message)
+            .bind(snapshot_id)
+            .bind(operation_id)
             .execute(pool)
             .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn mark_unlinked_snapshot_dispatch_failed(
+    pool: &sqlx::SqlitePool,
+    snapshot: &SnapshotRow,
+    correlation_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        UPDATE vm_snapshots
+        SET status = 'failed', error_code = ?, error_message = ?
+        WHERE snapshot_id = ? AND status = 'creating' AND operation_id IS NULL
+          AND dispatch_correlation_id = ?
+        "#,
+    )
+    .bind(SNAPSHOT_DISPATCH_UNLINKED_CODE)
+    .bind(SNAPSHOT_DISPATCH_UNLINKED_MESSAGE)
+    .bind(&snapshot.snapshot_id)
+    .bind(correlation_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Apply a lifecycle transition to one snapshot row, guarded by the exact
+/// row id, exact operation link, and `status = 'creating'`. Concurrent or
+/// repeated reconciliation therefore converges idempotently and can never
+/// regress a terminal `ready`/`failed` row.
+///
+/// New rows persist `dispatch_correlation_id = snapshot_path` atomically with
+/// the initial `creating` insert. While that dispatch is still active in this
+/// process reads leave the unlinked row to the request handler. The control
+/// plane writes the same unique destination into `operations.correlation_id`
+/// atomically with `SnapshotVm` operation creation, so an unlinked row left by
+/// a crash after acceptance recovers its exact operation without guessing from
+/// vm/type. A row whose durable correlation has no matching operation after its
+/// in-process dispatch guard is gone (for example a crash after a control-plane
+/// rejection before rollback) is failed with bounded metadata and remains
+/// deletable, never ready. Duplicate/malformed/mismatched candidate operations
+/// and legacy rows without a correlation stay fail-closed as `creating`.
+async fn reconcile_snapshot_lifecycle(
+    pool: &sqlx::SqlitePool,
+    snapshot: &SnapshotRow,
+) -> Result<(), sqlx::Error> {
+    if snapshot.status != "creating" {
+        return Ok(());
+    }
+    if let Some(linked_operation_id) = snapshot.operation_id.as_deref() {
+        if linked_operation_id.trim().is_empty() {
+            return Ok(());
+        }
+        let transition = snapshot_operation_transition(pool, snapshot).await?;
+        apply_snapshot_lifecycle_transition(
+            pool,
+            &snapshot.snapshot_id,
+            linked_operation_id,
+            &transition,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    if snapshot_dispatch_is_active(&snapshot.snapshot_id) {
+        // The request handler owns linkage/rollback while in flight. This
+        // prevents a concurrent read in the same process from racing the
+        // handler's post-dispatch UPDATE or misclassifying the pre-accept
+        // window as an orphaned rejection.
+        return Ok(());
+    }
+
+    let Some(correlation_id) = snapshot.dispatch_correlation_id.as_deref() else {
+        // Legacy NULL-link row without a durable dispatch correlation: leave
+        // historical rows untouched and fail closed.
+        return Ok(());
+    };
+    if correlation_id != snapshot.snapshot_path {
+        // A corrupt/mismatched marker cannot prove which operation it owns.
+        return Ok(());
+    }
+    let mut candidates = sqlx::query_as::<_, SnapshotOperationRow>(
+        r#"
+        SELECT operation_id, status, operation_type, resource_kind, resource_id,
+               error_code, error_message
+        FROM operations
+        WHERE operation_type = 'SnapshotVm' AND resource_kind = 'vm'
+          AND resource_id = ? AND correlation_id = ?
+        ORDER BY operation_id
+        LIMIT 2
+        "#,
+    )
+    .bind(&snapshot.vm_id)
+    .bind(correlation_id)
+    .fetch_all(pool)
+    .await?;
+    match candidates.len() {
+        0 => {
+            // The marker is present but no operation proves this exact
+            // SnapshotVm identity. If any operation row has the same
+            // correlation, the mismatch is corruption/ambiguity rather than
+            // proof that the control plane rejected the dispatch: leave the
+            // row creating and never ready.
+            let correlation_owner = sqlx::query_scalar::<_, i64>(
+                "SELECT 1 FROM operations WHERE correlation_id = ? LIMIT 1",
+            )
+            .bind(correlation_id)
+            .fetch_optional(pool)
+            .await?;
+            if correlation_owner.is_some() {
+                tracing::warn!(
+                    snapshot_id = %snapshot.snapshot_id,
+                    vm_id = %snapshot.vm_id,
+                    "operation with matching correlation does not match the snapshot identity; leaving row creating"
+                );
+                return Ok(());
+            }
+            mark_unlinked_snapshot_dispatch_failed(pool, snapshot, correlation_id).await?;
+        }
+        1 => {
+            let operation = candidates.remove(0);
+            sqlx::query(
+                r#"
+                UPDATE vm_snapshots
+                SET operation_id = ?
+                WHERE snapshot_id = ? AND status = 'creating' AND operation_id IS NULL
+                  AND dispatch_correlation_id = ?
+                "#,
+            )
+            .bind(&operation.operation_id)
+            .bind(&snapshot.snapshot_id)
+            .bind(correlation_id)
+            .execute(pool)
+            .await?;
+            let current = fetch_snapshot_row(pool, &snapshot.snapshot_id).await?;
+            let Some(current) = current else {
+                return Ok(());
+            };
+            if current.status != "creating"
+                || current.operation_id.as_deref() != Some(operation.operation_id.as_str())
+            {
+                return Ok(());
+            }
+            let transition = snapshot_transition_for_operation(&operation, &snapshot.vm_id);
+            apply_snapshot_lifecycle_transition(
+                pool,
+                &snapshot.snapshot_id,
+                &operation.operation_id,
+                &transition,
+            )
+            .await?;
+        }
+        _ => {
+            tracing::warn!(
+                snapshot_id = %snapshot.snapshot_id,
+                vm_id = %snapshot.vm_id,
+                "multiple SnapshotVm operations match one snapshot correlation; leaving row creating"
+            );
         }
     }
     Ok(())
@@ -395,12 +612,17 @@ pub async fn list_vm_snapshots(
         .await
         .map_err(|e| BffError::Internal(format!("failed to list snapshots: {}", e)))?;
 
-    // Read-time convergence: a linked `creating` row whose operation is now
-    // terminal becomes truthful before the response is built. Missing,
-    // malformed, mismatched, or non-terminal operations remain `creating`.
+    // Read-time convergence: a creating row with an exact operation link (or
+    // a durable dispatch correlation whose accepted operation can be
+    // recovered after a crash before the link UPDATE) becomes truthful before
+    // the response is built. Missing, malformed, mismatched, or non-terminal
+    // operations remain `creating`; an orphaned correlated dispatch becomes
+    // `failed` with bounded metadata.
     let mut reconciled = false;
     for row in &rows {
-        if row.status == "creating" && row.operation_id.is_some() {
+        if row.status == "creating"
+            && (row.operation_id.is_some() || row.dispatch_correlation_id.is_some())
+        {
             reconcile_snapshot_lifecycle(&state.pool, row)
                 .await
                 .map_err(|e| {
@@ -513,12 +735,21 @@ pub async fn create_snapshot(
         .join(&snapshot_id);
     let snapshot_path = snapshot_path.to_string_lossy().to_string();
 
+    // Mark this snapshot as an in-process dispatch before its creating row
+    // becomes visible so a concurrent read never confuses the short
+    // pre-accept window with an orphaned/rejected dispatch. The guard is
+    // memory-only and therefore disappears after a crash, allowing the next
+    // read to reconcile the durable correlation immediately.
+    let _active_dispatch = SnapshotDispatchGuard::acquire(&snapshot_id);
+
     // The BFF's tracking row and this request's audit evidence commit in
-    // one transaction before dispatch (#1056). The control-plane operation
-    // acceptance is dispatched without the ticket: the evidence row is
-    // already durable, so a crash at any point after this commit cannot lose
-    // the audit trail, and a definite rejection below deletes the row while
-    // the middleware patches the committed pending row to failed/500.
+    // one transaction before dispatch (#1056). The durable
+    // dispatch_correlation_id equals the unique snapshot_path and matches the
+    // control plane's SnapshotVm operations.correlation_id exactly, so a
+    // crash after CP accept but before the post-response link UPDATE still
+    // recovers the exact operation on the next read. A definite rejection
+    // below deletes the row while the middleware patches the committed
+    // pending row to failed/500.
     let mut tx = state
         .pool
         .begin_with("BEGIN IMMEDIATE;")
@@ -527,8 +758,9 @@ pub async fn create_snapshot(
     sqlx::query(
         r#"
         INSERT INTO vm_snapshots
-            (snapshot_id, vm_id, name, description, includes_memory, snapshot_path, status)
-        VALUES (?, ?, ?, ?, ?, ?, 'creating')
+            (snapshot_id, vm_id, name, description, includes_memory, snapshot_path,
+             status, dispatch_correlation_id)
+        VALUES (?, ?, ?, ?, ?, ?, 'creating', ?)
         "#,
     )
     .bind(&snapshot_id)
@@ -536,6 +768,7 @@ pub async fn create_snapshot(
     .bind(&name)
     .bind(&description)
     .bind(includes_memory as i64)
+    .bind(&snapshot_path)
     .bind(&snapshot_path)
     .execute(&mut *tx)
     .await
@@ -581,10 +814,12 @@ pub async fn create_snapshot(
     };
 
     // Durable exact-operation linkage. The snapshot row already exists from
-    // before dispatch; link it to the accepted operation id now with a single
-    // guarded update (still-creating, unlinked row) so terminal reconciliation
-    // never guesses from vm_id/type when concurrent snapshots exist. A missing
-    // operation id or failed link write must not leave a silently
+    // before dispatch with its unique dispatch_correlation_id; link it to the
+    // accepted operation id now with a single guarded update so future
+    // reconciliations need no lookup. A concurrent read may already have
+    // recovered and linked the exact same correlation after the control plane
+    // committed the operation, which is success rather than a link failure.
+    // A missing operation id or failed link write must not leave a silently
     // unreconcilable `creating` row: move it to `failed` with bounded static
     // metadata (the accepted artifact may still exist) and surface an error.
     let operation_id = response.task_id.trim();
@@ -618,31 +853,52 @@ pub async fn create_snapshot(
     match linked {
         Ok(result) if result.rows_affected() == 1 => {}
         Ok(result) => {
-            tracing::warn!(
-                snapshot_id = %snapshot_id,
-                task_id = %operation_id,
-                rows_affected = result.rows_affected(),
-                "snapshot row was not linked to the accepted operation"
-            );
-            if let Err(cleanup) = mark_ambiguous_snapshot_row(
-                &state.pool,
-                &snapshot_id,
-                "OPERATION_LINK_FAILED",
-                "snapshot operation was accepted but the snapshot row could not be linked; artifact may exist",
-            )
-            .await
-            {
+            let already_linked_to_same = match fetch_snapshot_row(&state.pool, &snapshot_id).await {
+                Ok(Some(row)) => row.operation_id.as_deref() == Some(operation_id),
+                Ok(None) => false,
+                Err(error) => {
+                    tracing::warn!(
+                        snapshot_id = %snapshot_id,
+                        task_id = %operation_id,
+                        error = %error,
+                        "failed to inspect snapshot linkage after guarded update"
+                    );
+                    false
+                }
+            };
+            if already_linked_to_same {
+                tracing::info!(
+                    snapshot_id = %snapshot_id,
+                    task_id = %operation_id,
+                    "snapshot row was already linked to the accepted operation by reconciliation"
+                );
+            } else {
                 tracing::warn!(
                     snapshot_id = %snapshot_id,
                     task_id = %operation_id,
-                    error = %cleanup,
-                    "failed to mark unlinked snapshot row after linkage mismatch"
+                    rows_affected = result.rows_affected(),
+                    "snapshot row was not linked to the accepted operation"
                 );
+                if let Err(cleanup) = mark_ambiguous_snapshot_row(
+                    &state.pool,
+                    &snapshot_id,
+                    "OPERATION_LINK_FAILED",
+                    "snapshot operation was accepted but the snapshot row could not be linked; artifact may exist",
+                )
+                .await
+                {
+                    tracing::warn!(
+                        snapshot_id = %snapshot_id,
+                        task_id = %operation_id,
+                        error = %cleanup,
+                        "failed to mark unlinked snapshot row after linkage mismatch"
+                    );
+                }
+                return Err(BffError::Internal(format!(
+                    "failed to link snapshot {} to operation {}",
+                    snapshot_id, operation_id
+                )));
             }
-            return Err(BffError::Internal(format!(
-                "failed to link snapshot {} to operation {}",
-                snapshot_id, operation_id
-            )));
         }
         Err(error) => {
             tracing::warn!(
@@ -1369,7 +1625,9 @@ mod tests {
         parse_expected_generation, reconcile_failed_snapshot_dispatch,
         reconcile_snapshot_lifecycle, remove_snapshot_artifact_path, sanitize_snapshot_error,
         snapshot_artifact_path, snapshot_artifact_path_for_restore, snapshot_includes_memory,
-        SnapshotDispatchFailure, SNAPSHOT_ERROR_CODE_MAX_BYTES, SNAPSHOT_ERROR_MESSAGE_MAX_BYTES,
+        SnapshotDispatchFailure, SnapshotDispatchGuard, SNAPSHOT_DISPATCH_UNLINKED_CODE,
+        SNAPSHOT_DISPATCH_UNLINKED_MESSAGE, SNAPSHOT_ERROR_CODE_MAX_BYTES,
+        SNAPSHOT_ERROR_MESSAGE_MAX_BYTES,
     };
     use crate::BffError;
     use serde_json::json;
@@ -1979,6 +2237,40 @@ mod tests {
         .unwrap();
     }
 
+    async fn seed_correlated_snapshot_row(
+        pool: &sqlx::SqlitePool,
+        snapshot_id: &str,
+        vm_id: &str,
+        dispatch_correlation_id: Option<&str>,
+    ) {
+        sqlx::query(
+            "INSERT INTO vm_snapshots \
+                 (snapshot_id, vm_id, name, includes_memory, snapshot_path, status, \
+                  dispatch_correlation_id) \
+             VALUES (?, ?, 'snap', 0, ?, 'creating', ?)",
+        )
+        .bind(snapshot_id)
+        .bind(vm_id)
+        .bind(format!("/var/lib/chv/vms/{vm_id}/snapshots/{snapshot_id}"))
+        .bind(dispatch_correlation_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn correlate_operation(
+        pool: &sqlx::SqlitePool,
+        operation_id: &str,
+        correlation_id: &str,
+    ) {
+        sqlx::query("UPDATE operations SET correlation_id = ? WHERE operation_id = ?")
+            .bind(correlation_id)
+            .bind(operation_id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn seed_operation(
         pool: &sqlx::SqlitePool,
@@ -2377,6 +2669,360 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn crash_after_accept_before_link_recovers_exact_operation_without_fabricating_size() {
+        let (_dir, pool) = migrated_file_pool("accept-before-link-0115.db").await;
+        let pool = &pool;
+        seed_vm(pool, "vm-1").await;
+        let snapshot_id = "snap-crash-accept-before-link";
+        let path = format!("/var/lib/chv/vms/vm-1/snapshots/{snapshot_id}");
+        seed_correlated_snapshot_row(pool, snapshot_id, "vm-1", Some(&path)).await;
+        seed_operation(
+            pool,
+            "op-accepted-before-link",
+            "SnapshotVm",
+            "vm",
+            Some("vm-1"),
+            "Running",
+            None,
+            None,
+        )
+        .await;
+        correlate_operation(pool, "op-accepted-before-link", &path).await;
+        // An unrelated operation for the same VM must never be selected.
+        seed_operation(
+            pool,
+            "op-unrelated-same-vm",
+            "SnapshotVm",
+            "vm",
+            Some("vm-1"),
+            "Succeeded",
+            None,
+            None,
+        )
+        .await;
+        correlate_operation(
+            pool,
+            "op-unrelated-same-vm",
+            "/var/lib/chv/vms/vm-1/snapshots/unrelated",
+        )
+        .await;
+
+        // Simulate a process that committed the creating row and whose control
+        // plane accepted the operation, then crashed before the link UPDATE.
+        let row = fetch_snapshot_row(pool, snapshot_id)
+            .await
+            .unwrap()
+            .unwrap();
+        reconcile_snapshot_lifecycle(pool, &row).await.unwrap();
+        let linked: (String, Option<String>, Option<String>, Option<String>, i64) = sqlx::query_as(
+            "SELECT status, operation_id, error_code, error_message, size_bytes \
+                 FROM vm_snapshots WHERE snapshot_id = ?",
+        )
+        .bind(snapshot_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(linked.0, "creating");
+        assert_eq!(linked.1.as_deref(), Some("op-accepted-before-link"));
+        assert!(linked.2.is_none());
+        assert!(linked.3.is_none());
+        assert_eq!(linked.4, 0, "recovery must not fabricate artifact size");
+
+        sqlx::query(
+            "UPDATE operations SET status = 'Succeeded' \
+             WHERE operation_id = 'op-accepted-before-link'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let row = fetch_snapshot_row(pool, snapshot_id)
+            .await
+            .unwrap()
+            .unwrap();
+        reconcile_snapshot_lifecycle(pool, &row).await.unwrap();
+        let ready: (String, Option<String>, i64) = sqlx::query_as(
+            "SELECT status, operation_id, size_bytes FROM vm_snapshots WHERE snapshot_id = ?",
+        )
+        .bind(snapshot_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(ready.0, "ready");
+        assert_eq!(ready.1.as_deref(), Some("op-accepted-before-link"));
+        assert_eq!(ready.2, 0);
+    }
+
+    #[tokio::test]
+    async fn crash_after_rejection_before_rollback_fails_closed_to_deletable_failed_row() {
+        let pool = migrated_pool().await;
+        seed_vm(&pool, "vm-1").await;
+        let snapshot_id = "snap-crash-rejected-before-rollback";
+        let path = format!("/var/lib/chv/vms/vm-1/snapshots/{snapshot_id}");
+        seed_correlated_snapshot_row(&pool, snapshot_id, "vm-1", Some(&path)).await;
+        let row = fetch_snapshot_row(&pool, snapshot_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // While the dispatch is still in flight in this process, a read must
+        // not mistake the pre-accept window for an orphaned rejection.
+        let guard = SnapshotDispatchGuard::acquire(snapshot_id);
+        reconcile_snapshot_lifecycle(&pool, &row).await.unwrap();
+        assert_eq!(snapshot_status(&pool, snapshot_id).await.0, "creating");
+        drop(guard);
+
+        // After a crash no guard remains; the durable correlated row has no
+        // operation (for example the control plane rejected it before rollback)
+        // and must become bounded, deletable cleanup metadata, never ready.
+        reconcile_snapshot_lifecycle(&pool, &row).await.unwrap();
+        let (status, operation_id, code, message, size_bytes): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT status, operation_id, error_code, error_message, size_bytes \
+             FROM vm_snapshots WHERE snapshot_id = ?",
+        )
+        .bind(snapshot_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "failed");
+        assert!(operation_id.is_none());
+        assert_eq!(code.as_deref(), Some(SNAPSHOT_DISPATCH_UNLINKED_CODE));
+        assert_eq!(message.as_deref(), Some(SNAPSHOT_DISPATCH_UNLINKED_MESSAGE));
+        assert!(message.as_ref().unwrap().len() <= SNAPSHOT_ERROR_MESSAGE_MAX_BYTES);
+        assert_eq!(size_bytes, 0);
+
+        let failed = fetch_snapshot_row(&pool, snapshot_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ensure_snapshot_restore_ready(&failed).is_err());
+        ensure_snapshot_deletable(&failed).expect("failed unlinked row is the cleanup path");
+
+        // Repeated reconciliation never rewrites the terminal outcome.
+        reconcile_snapshot_lifecycle(&pool, &failed).await.unwrap();
+        assert_eq!(
+            snapshot_status(&pool, snapshot_id).await,
+            (status, Some(code.unwrap()), Some(message.unwrap()))
+        );
+    }
+
+    #[tokio::test]
+    async fn unlinked_recovery_fails_closed_for_ambiguous_or_corrupt_operations() {
+        let pool = migrated_pool().await;
+        seed_vm(&pool, "vm-1").await;
+
+        // Two exact SnapshotVm candidates for one correlation are ambiguous:
+        // link nothing and never become ready.
+        let dup_id = "snap-ambiguous-duplicate-correlation";
+        let dup_path = format!("/var/lib/chv/vms/vm-1/snapshots/{dup_id}");
+        seed_correlated_snapshot_row(&pool, dup_id, "vm-1", Some(&dup_path)).await;
+        for op_id in ["op-dup-a", "op-dup-b"] {
+            seed_operation(
+                &pool,
+                op_id,
+                "SnapshotVm",
+                "vm",
+                Some("vm-1"),
+                "Succeeded",
+                None,
+                None,
+            )
+            .await;
+            correlate_operation(&pool, op_id, &dup_path).await;
+        }
+
+        // A marker that does not equal this row's stored snapshot path is
+        // corrupt and cannot recover anything.
+        let marker_id = "snap-corrupt-marker";
+        seed_correlated_snapshot_row(
+            &pool,
+            marker_id,
+            "vm-1",
+            Some("/var/lib/chv/vms/vm-1/snapshots/other-path"),
+        )
+        .await;
+
+        // An operation with the same correlation but the wrong identity is
+        // corruption/ambiguity, not proof of rejection.
+        let corrupt_id = "snap-corrupt-operation-identity";
+        let corrupt_path = format!("/var/lib/chv/vms/vm-1/snapshots/{corrupt_id}");
+        seed_correlated_snapshot_row(&pool, corrupt_id, "vm-1", Some(&corrupt_path)).await;
+        seed_operation(
+            &pool,
+            "op-wrong-type",
+            "RestoreSnapshot",
+            "vm",
+            Some("vm-1"),
+            "Succeeded",
+            None,
+            None,
+        )
+        .await;
+        correlate_operation(&pool, "op-wrong-type", &corrupt_path).await;
+
+        for snapshot_id in [dup_id, marker_id, corrupt_id] {
+            let row = fetch_snapshot_row(&pool, snapshot_id)
+                .await
+                .unwrap()
+                .unwrap();
+            reconcile_snapshot_lifecycle(&pool, &row).await.unwrap();
+            let (status, operation_id): (String, Option<String>) = sqlx::query_as(
+                "SELECT status, operation_id FROM vm_snapshots WHERE snapshot_id = ?",
+            )
+            .bind(snapshot_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(status, "creating", "{snapshot_id} must fail closed");
+            assert!(
+                operation_id.is_none(),
+                "{snapshot_id} must not link an ambiguous/corrupt operation"
+            );
+        }
+
+        // A single exact candidate with a malformed status may be linked so it
+        // can converge later, but it must never become ready while malformed.
+        let malformed_id = "snap-malformed-status-correlation";
+        let malformed_path = format!("/var/lib/chv/vms/vm-1/snapshots/{malformed_id}");
+        seed_correlated_snapshot_row(&pool, malformed_id, "vm-1", Some(&malformed_path)).await;
+        seed_operation(
+            &pool,
+            "op-malformed-status",
+            "SnapshotVm",
+            "vm",
+            Some("vm-1"),
+            "Bogus",
+            None,
+            None,
+        )
+        .await;
+        correlate_operation(&pool, "op-malformed-status", &malformed_path).await;
+        let row = fetch_snapshot_row(&pool, malformed_id)
+            .await
+            .unwrap()
+            .unwrap();
+        reconcile_snapshot_lifecycle(&pool, &row).await.unwrap();
+        let (status, operation_id): (String, Option<String>) =
+            sqlx::query_as("SELECT status, operation_id FROM vm_snapshots WHERE snapshot_id = ?")
+                .bind(malformed_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "creating");
+        assert_eq!(operation_id.as_deref(), Some("op-malformed-status"));
+        let row = fetch_snapshot_row(&pool, malformed_id)
+            .await
+            .unwrap()
+            .unwrap();
+        reconcile_snapshot_lifecycle(&pool, &row).await.unwrap();
+        assert_eq!(snapshot_status(&pool, malformed_id).await.0, "creating");
+    }
+
+    #[tokio::test]
+    async fn concurrent_unlinked_snapshots_same_vm_resolve_exact_operation_links() {
+        let (_dir, pool) = migrated_file_pool("concurrent-unlinked-0115.db").await;
+        let pool = &pool;
+        seed_vm(pool, "vm-1").await;
+        let path_a = "/var/lib/chv/vms/vm-1/snapshots/snap-unlinked-a";
+        let path_b = "/var/lib/chv/vms/vm-1/snapshots/snap-unlinked-b";
+        seed_correlated_snapshot_row(pool, "snap-unlinked-a", "vm-1", Some(path_a)).await;
+        seed_correlated_snapshot_row(pool, "snap-unlinked-b", "vm-1", Some(path_b)).await;
+        seed_operation(
+            pool,
+            "op-unlinked-a",
+            "SnapshotVm",
+            "vm",
+            Some("vm-1"),
+            "Succeeded",
+            None,
+            None,
+        )
+        .await;
+        correlate_operation(pool, "op-unlinked-a", path_a).await;
+        seed_operation(
+            pool,
+            "op-unlinked-b",
+            "SnapshotVm",
+            "vm",
+            Some("vm-1"),
+            "Failed",
+            Some("SNAPSHOT_FAILED"),
+            Some("snapshot destination failed"),
+        )
+        .await;
+        correlate_operation(pool, "op-unlinked-b", path_b).await;
+        // A third same-VM operation with a different correlation must not be
+        // linked to either snapshot.
+        seed_operation(
+            pool,
+            "op-unlinked-other",
+            "SnapshotVm",
+            "vm",
+            Some("vm-1"),
+            "Succeeded",
+            None,
+            None,
+        )
+        .await;
+        correlate_operation(
+            pool,
+            "op-unlinked-other",
+            "/var/lib/chv/vms/vm-1/snapshots/unrelated",
+        )
+        .await;
+
+        let row_a = fetch_snapshot_row(pool, "snap-unlinked-a")
+            .await
+            .unwrap()
+            .unwrap();
+        let row_b = fetch_snapshot_row(pool, "snap-unlinked-b")
+            .await
+            .unwrap()
+            .unwrap();
+        let (a1, a2, b1, b2) = tokio::join!(
+            reconcile_snapshot_lifecycle(pool, &row_a),
+            reconcile_snapshot_lifecycle(pool, &row_a),
+            reconcile_snapshot_lifecycle(pool, &row_b),
+            reconcile_snapshot_lifecycle(pool, &row_b),
+        );
+        a1.unwrap();
+        a2.unwrap();
+        b1.unwrap();
+        b2.unwrap();
+
+        let a: (String, Option<String>, Option<String>, Option<String>, i64) = sqlx::query_as(
+            "SELECT status, operation_id, error_code, error_message, size_bytes \
+             FROM vm_snapshots WHERE snapshot_id = 'snap-unlinked-a'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(a.0, "ready");
+        assert_eq!(a.1.as_deref(), Some("op-unlinked-a"));
+        assert!(a.2.is_none());
+        assert!(a.3.is_none());
+        assert_eq!(a.4, 0, "recovery must not fabricate artifact size");
+
+        let b: (String, Option<String>, Option<String>, Option<String>, i64) = sqlx::query_as(
+            "SELECT status, operation_id, error_code, error_message, size_bytes \
+             FROM vm_snapshots WHERE snapshot_id = 'snap-unlinked-b'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(b.0, "failed");
+        assert_eq!(b.1.as_deref(), Some("op-unlinked-b"));
+        assert_eq!(b.2.as_deref(), Some("SNAPSHOT_FAILED"));
+        assert_eq!(b.3.as_deref(), Some("snapshot destination failed"));
+        assert_eq!(b.4, 0, "recovery must not fabricate artifact size");
+    }
+
+    #[tokio::test]
     async fn restore_and_delete_gates_fail_closed_by_status() {
         let pool = migrated_pool().await;
         seed_vm(&pool, "vm-1").await;
@@ -2457,7 +3103,12 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        for column in ["operation_id", "error_code", "error_message"] {
+        for column in [
+            "operation_id",
+            "dispatch_correlation_id",
+            "error_code",
+            "error_message",
+        ] {
             assert!(
                 columns.iter().any(|name| name == column),
                 "missing {column}"
@@ -2487,6 +3138,7 @@ mod tests {
             .unwrap();
         assert_eq!(row.status, "creating");
         assert!(row.operation_id.is_none());
+        assert!(row.dispatch_correlation_id.is_none());
         assert!(row.error_code.is_none());
         assert!(row.error_message.is_none());
         // Legacy NULL-link rows are never rewritten by reconciliation.

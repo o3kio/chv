@@ -571,13 +571,16 @@ async fn vm_snapshot_create_derives_memory_metadata_from_vm_state() {
         let snapshot_id = response["snapshot_id"]
             .as_str()
             .expect("snapshot create returns minted snapshot_id");
-        let (description, includes_memory, row_status, operation_id): (
-            String,
-            i64,
-            String,
-            Option<String>,
-        ) = sqlx::query_as(
-            "SELECT description, includes_memory, status, operation_id \
+        let (
+            description,
+            includes_memory,
+            row_status,
+            operation_id,
+            snapshot_path,
+            dispatch_correlation_id,
+        ): (String, i64, String, Option<String>, String, Option<String>) = sqlx::query_as(
+            "SELECT description, includes_memory, status, operation_id, snapshot_path, \
+                    dispatch_correlation_id \
              FROM vm_snapshots WHERE snapshot_id = ?",
         )
         .bind(snapshot_id)
@@ -594,6 +597,16 @@ async fn vm_snapshot_create_derives_memory_metadata_from_vm_state() {
             operation_id.as_deref(),
             Some(response["task_id"].as_str().unwrap_or_default()),
             "{runtime_status}/{health_status:?}/{observed_power:?}: accepted dispatch must durably link the row to its task"
+        );
+        assert_eq!(
+            dispatch_correlation_id.as_deref(),
+            Some(snapshot_path.as_str()),
+            "{runtime_status}/{health_status:?}/{observed_power:?}: creating row must durably carry its dispatch correlation"
+        );
+        assert_eq!(
+            snapshot_path,
+            format!("/var/lib/chv/agent/vms/abc123/snapshots/{snapshot_id}"),
+            "dispatch correlation must equal the unique snapshot destination sent to the control plane"
         );
         assert_eq!(
             mutations.calls().len(),
@@ -1426,6 +1439,55 @@ async fn insert_snapshot_row(
     .expect("seed snapshot row");
 }
 
+async fn insert_unlinked_correlated_snapshot_row(
+    state: &AppState,
+    snapshot_id: &str,
+    vm_id: &str,
+    snapshot_path: &str,
+) {
+    sqlx::query(
+        "INSERT INTO vm_snapshots \
+             (snapshot_id, vm_id, name, description, snapshot_path, status, \
+              dispatch_correlation_id) \
+         VALUES (?, ?, ?, 'test snapshot', ?, 'creating', ?)",
+    )
+    .bind(snapshot_id)
+    .bind(vm_id)
+    .bind(snapshot_id)
+    .bind(snapshot_path)
+    .bind(snapshot_path)
+    .execute(&state.pool)
+    .await
+    .expect("seed unlinked correlated snapshot row");
+}
+
+async fn seed_snapshot_operation_with_correlation(
+    state: &AppState,
+    operation_id: &str,
+    status: &str,
+    resource_id: Option<&str>,
+    error_code: Option<&str>,
+    error_message: Option<&str>,
+    correlation_id: &str,
+) {
+    sqlx::query(
+        "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+              status, error_code, error_message, correlation_id) \
+         VALUES (?, ?, 'vm', ?, 'SnapshotVm', ?, ?, ?, ?)",
+    )
+    .bind(operation_id)
+    .bind(format!("idem-{operation_id}"))
+    .bind(resource_id)
+    .bind(status)
+    .bind(error_code)
+    .bind(error_message)
+    .bind(correlation_id)
+    .execute(&state.pool)
+    .await
+    .expect("seed correlated snapshot operation");
+}
+
 async fn snapshot_row(
     state: &AppState,
     snapshot_id: &str,
@@ -1545,6 +1607,131 @@ async fn vm_snapshot_list_reconciles_terminal_operations_and_fails_closed() {
     assert_eq!(snapshot_row(&state, "snap-1").await.0, "ready");
     assert_eq!(snapshot_row(&state, "snap-fail").await.0, "failed");
     assert_eq!(snapshot_row(&state, "snap-legacy").await.0, "creating");
+}
+
+#[tokio::test]
+async fn vm_snapshot_list_recovers_accepted_crash_and_fails_rejected_crash_only_after_dispatch() {
+    let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+    let state = build_state(mutations.clone()).await;
+    let token = seed_snapshot(&state).await;
+    let accepted_path = "/var/lib/chv/agent/vms/vm-snap-1/snapshots/snap-unlinked-accept";
+    let rejected_path = "/var/lib/chv/agent/vms/vm-snap-1/snapshots/snap-unlinked-reject";
+    let ambiguous_path = "/var/lib/chv/agent/vms/vm-snap-1/snapshots/snap-unlinked-ambiguous";
+
+    // Crash after control-plane accept but before the BFF link UPDATE: the
+    // durable correlation recovers the exact Succeeded operation.
+    insert_unlinked_correlated_snapshot_row(
+        &state,
+        "snap-unlinked-accept",
+        "vm-snap-1",
+        accepted_path,
+    )
+    .await;
+    seed_snapshot_operation_with_correlation(
+        &state,
+        "op-unlinked-accept",
+        "Succeeded",
+        Some("vm-snap-1"),
+        None,
+        None,
+        accepted_path,
+    )
+    .await;
+
+    // Crash after control-plane rejection (or before acceptance) with no
+    // operation row and no active in-process dispatch: fail-secure cleanup.
+    insert_unlinked_correlated_snapshot_row(
+        &state,
+        "snap-unlinked-reject",
+        "vm-snap-1",
+        rejected_path,
+    )
+    .await;
+
+    // Ambiguous duplicate operations sharing one correlation stay creating.
+    insert_unlinked_correlated_snapshot_row(
+        &state,
+        "snap-unlinked-ambiguous",
+        "vm-snap-1",
+        ambiguous_path,
+    )
+    .await;
+    for operation_id in ["op-ambiguous-a", "op-ambiguous-b"] {
+        seed_snapshot_operation_with_correlation(
+            &state,
+            operation_id,
+            "Succeeded",
+            Some("vm-snap-1"),
+            None,
+            None,
+            ambiguous_path,
+        )
+        .await;
+    }
+
+    for pass in 0..2 {
+        let (status, response) = post_json(
+            state.clone(),
+            "/v1/vms/snapshots",
+            &token,
+            serde_json::json!({ "vm_id": "vm-snap-1" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "pass {pass}: {response}");
+        let items = response["items"].as_array().expect("items");
+        let by_id = |id: &str| {
+            items
+                .iter()
+                .find(|item| item["snapshot_id"] == serde_json::json!(id))
+                .unwrap_or_else(|| panic!("pass {pass}: missing {id}: {response}"))
+        };
+
+        let accepted = by_id("snap-unlinked-accept");
+        assert_eq!(accepted["status"], "ready", "pass {pass}: {accepted}");
+        assert_eq!(
+            accepted["operation_id"],
+            serde_json::json!("op-unlinked-accept"),
+            "pass {pass}: {accepted}"
+        );
+        assert_eq!(accepted["size_bytes"], serde_json::json!(0));
+
+        let rejected = by_id("snap-unlinked-reject");
+        assert_eq!(rejected["status"], "failed", "pass {pass}: {rejected}");
+        assert_eq!(
+            rejected["error_code"],
+            serde_json::json!("DISPATCH_UNLINKED"),
+            "pass {pass}: {rejected}"
+        );
+        assert!(rejected["operation_id"].is_null());
+        assert_eq!(rejected["size_bytes"], serde_json::json!(0));
+
+        let ambiguous = by_id("snap-unlinked-ambiguous");
+        assert_eq!(ambiguous["status"], "creating", "pass {pass}: {ambiguous}");
+        assert!(ambiguous["operation_id"].is_null());
+    }
+
+    // The recovered accepted row restores; the failed rejected row refuses
+    // restore and never dispatches.
+    let (status, response) = post_restore(
+        state.clone(),
+        &token,
+        serde_json::json!({"snapshot_id": "snap-unlinked-accept"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(mutations.calls().len(), 1);
+    let (status, response) = post_restore(
+        state.clone(),
+        &token,
+        serde_json::json!({"snapshot_id": "snap-unlinked-reject"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert_eq!(
+        mutations.calls().len(),
+        1,
+        "failed rejected row must not dispatch restore"
+    );
 }
 
 #[tokio::test]
