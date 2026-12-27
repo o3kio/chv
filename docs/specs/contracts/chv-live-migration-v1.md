@@ -403,6 +403,18 @@ does not qualify or authorize an encrypted-migration support claim.
 | `MIGRATION_ANTI_AFFINITY` | Placing the VM on the destination violates its anti-affinity group. |
 | `MIGRATION_DEST_CONFLICT` | A stale tap or VM definition with the same id already exists on the destination. |
 
+Planned ADR-055 slice-2 hugepage refusal codes (design gate, **not yet
+implemented**; contract table entries take effect with the implementation and
+must then be added to `crates/chv-controlplane-service/src/migration.rs`
+`TERMINAL_MIGRATION_REFUSALS` and its §5.1 terminal-classification test):
+
+| Code | Condition (planned) |
+|---|---|
+| `MIGRATION_HUGE_PAGE_UNSUPPORTED` | Source or destination node lacks the `hugepage-accounting` capability token, the requested hugepage size or host default hstate is unsupported, or the CP/agent otherwise lacks slice-2 hugepage support. |
+| `MIGRATION_HUGE_PAGE_INVENTORY_UNAVAILABLE` | Source or destination persisted hugepage inventory is absent, stale, withdrawn, or non-OK/PARTIAL/UNAVAILABLE, or node admission reports `HUGE_PAGE_INVENTORY_UNAVAILABLE`. |
+| `MIGRATION_HUGE_PAGE_CAPACITY_EXHAUSTED` | CP inventory-based fast-fail capacity check or destination node Core admission fails (`HUGE_PAGE_CAPACITY_EXHAUSTED`); durable capacity is enforced authoritatively only at node Core admission. |
+| `MIGRATION_HUGE_PAGE_POLICY_MISMATCH` | Source desired/runtime persisted hugepage policy (boolean + explicit size) differs from the destination definition or required policy. |
+
 ### 5.2 Runtime errors
 
 | Contract code | Condition | `ChvError` | Retry |

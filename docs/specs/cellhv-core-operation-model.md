@@ -124,6 +124,23 @@ operation, idempotency mapping, and `operation.accepted` event.
   commands). Acceptance journals `metadata_only` for every compute-unchanged
   update (metadata changed or complete no-op) and `compute_changed` only when
   compute differs, outside `operation.request`.
+  - **Planned slice-2 hugepage tuning update contract (design gate, not
+    implemented).** The 2026-12-27 ADR-055 slice-2 design gate records a
+    future contract change to this immutability rule: accepted `UpdateVm` may
+    change only the coherent hugepage pair
+    (`hypervisor_tuning.memory_hugepages` and
+    `hypervisor_tuning.memory_hugepage_size_bytes`) and only for a non-live VM
+    whose observed state is `Created`, `Stopped`, or `Failed` with no live VMM
+    ownership and no in-flight lifecycle, migration, restore, or snapshot
+    operation. Every live-VMM state, including `Running` and `Paused`, plus
+    `Unknown`/transient `Starting`/`Restarting`/`Reconcile`, is refused typed
+    `HUGE_PAGE_UPDATE_REQUIRES_STOPPED` before persistence or VMM mutation;
+    all other hypervisor tuning fields remain immutable. Acceptance must write
+    the definition and hugepage reservation delta in the same `BEGIN
+    IMMEDIATE` transaction. Implementation must update this document, the
+    legacy adapter immutability check/tests, `cellhv-core-journal-executor.md`,
+    `chv-cluster-api-v1.md`, and ADR-052 tuning wording atomically with the
+    reservation accounting change; until then the current rejection stands.
 - Start, stop, pause, and resume change only requested power state (start and
   resume set `running`, stop sets `stopped`, pause sets `paused`) and advance
   the resource version. Reboot sets requested state to running while reserving
