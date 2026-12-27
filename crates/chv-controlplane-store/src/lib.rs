@@ -132,10 +132,10 @@ pub use db::{
 };
 pub use desired_state::{
     CloneTargetMaterialization, CloneTargetSpec, DesiredStateRepository, NetworkDesiredStateInput,
-    NetworkL2Input, NetworkStatusPatchInput, VmBootDesiredState, VmBootDesiredStateMode,
-    VmDesiredStateInput, VmMetadataPatchInput, VmNicDesiredStateRow, VmPowerStatePatchInput,
-    VmResourcesPatchInput, VolumeAttachmentPatchInput, VolumeDesiredStateInput,
-    VolumeResizePatchInput, VolumeSnapshotPatchInput, VolumeSummaryRow,
+    NetworkL2Input, NetworkStatusPatchInput, VmBalloonTargetPatchInput, VmBootDesiredState,
+    VmBootDesiredStateMode, VmDesiredStateInput, VmMetadataPatchInput, VmNicDesiredStateRow,
+    VmPowerStatePatchInput, VmResourcesPatchInput, VolumeAttachmentPatchInput,
+    VolumeDesiredStateInput, VolumeResizePatchInput, VolumeSnapshotPatchInput, VolumeSummaryRow,
 };
 pub use enrollment::{
     commit_enrollment, EnrollmentCommit, EnrollmentCommitOutcome, FabricIdentityCommit,

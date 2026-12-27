@@ -71,6 +71,7 @@ EXPECTED_CANONICAL_FILES = """
 051-active-passive-control-plane-replication.md
 052-live-vm-cpu-memory-hotplug-reservations.md
 053-online-volume-and-network-attachment.md
+054-virtio-balloon-and-memory-reclaim.md
 055-vm-performance-profiles.md
 056-migration-memory-stream-tls.md
 """.split()
@@ -1441,7 +1442,7 @@ class AdrIdentifierTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(
-            "check-adr-identifiers: OK (55 canonical ADRs, 12 redirects)",
+            "check-adr-identifiers: OK (56 canonical ADRs, 12 redirects)",
             result.stdout,
         )
 
@@ -1485,7 +1486,7 @@ class AdrIdentifierTests(unittest.TestCase):
             int(filename[:3]): filename for filename in EXPECTED_CANONICAL_FILES
         }
         self.assertEqual(canonical, expected_canonical)
-        self.assertEqual(len(canonical), 55)
+        self.assertEqual(len(canonical), 56)
 
         expected_redirects = {
             legacy_id: (target_id, (filename,))

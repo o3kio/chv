@@ -56,7 +56,11 @@ INSERT INTO vm_desired_state (
     boot_kernel_release,
     boot_ref_size_bytes,
     boot_ref_media_type,
-    boot_ref_architecture
+    boot_ref_architecture,
+    balloon_enabled,
+    balloon_size_bytes,
+    balloon_deflate_on_oom,
+    balloon_free_page_reporting
 )
 VALUES (
     $1,
@@ -81,7 +85,11 @@ VALUES (
     $19,
     $20,
     $21,
-    $22
+    $22,
+    $23,
+    $24,
+    $25,
+    $26
 )
 ON CONFLICT (vm_id) DO UPDATE SET
     desired_generation = EXCLUDED.desired_generation,
@@ -134,6 +142,27 @@ ON CONFLICT (vm_id) DO UPDATE SET
     boot_ref_architecture = CASE
         WHEN EXCLUDED.boot_contract_version IS NULL THEN vm_desired_state.boot_ref_architecture
         ELSE EXCLUDED.boot_ref_architecture
+    END,
+    -- #1254: optional virtio-balloon desired state. An upsert that omits the
+    -- balloon (`$23 IS NULL`) preserves the existing row; an explicit
+    -- configuration writes the whole coherent tuple atomically. Presence and
+    -- features are create-time immutable (enforced by the service/Core), so
+    -- ordinary fragments can carry the tuple without clearing it.
+    balloon_enabled = CASE
+        WHEN $23 IS NULL THEN vm_desired_state.balloon_enabled
+        ELSE EXCLUDED.balloon_enabled
+    END,
+    balloon_size_bytes = CASE
+        WHEN $23 IS NULL THEN vm_desired_state.balloon_size_bytes
+        ELSE EXCLUDED.balloon_size_bytes
+    END,
+    balloon_deflate_on_oom = CASE
+        WHEN $23 IS NULL THEN vm_desired_state.balloon_deflate_on_oom
+        ELSE EXCLUDED.balloon_deflate_on_oom
+    END,
+    balloon_free_page_reporting = CASE
+        WHEN $23 IS NULL THEN vm_desired_state.balloon_free_page_reporting
+        ELSE EXCLUDED.balloon_free_page_reporting
     END
 WHERE vm_desired_state.desired_generation <= EXCLUDED.desired_generation
 "#;
@@ -487,6 +516,31 @@ UPDATE vm_desired_state SET
     target_node_id = COALESCE($6, target_node_id),
     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch')
 WHERE vm_id = $1 AND desired_generation <= $4
+  -- #1254 / ADR-054: atomic last-line guard so no store caller can create an
+  -- enabled balloon tuple whose target is >= the new memory. Memory omitted
+  -- ($3 NULL) or absent/disabled balloon state keeps historical behavior.
+  AND (
+      $3 IS NULL
+      OR balloon_enabled IS NULL
+      OR balloon_enabled = 0
+      OR (
+          balloon_size_bytes IS NOT NULL
+          AND balloon_size_bytes >= 0
+          AND $3 > balloon_size_bytes
+      )
+  )
+"#;
+
+const PATCH_VM_BALLOON_TARGET_SQL: &str = r#"
+UPDATE vm_desired_state SET
+    balloon_size_bytes = $2,
+    desired_generation = $3,
+    requested_by = $4,
+    target_node_id = COALESCE($5, target_node_id),
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $6 / 1000.0, 'unixepoch')
+WHERE vm_id = $1
+  AND desired_generation <= $3
+  AND balloon_enabled = 1
 "#;
 
 const PATCH_VM_METADATA_SQL: &str = r#"
@@ -790,6 +844,24 @@ impl DesiredStateRepository {
                 }
             })?;
         }
+        if let Some(balloon) = input.balloon {
+            // #1254 review: the upsert writes `memory_bytes` verbatim, so a
+            // balloon configuration without positive memory_bytes in the same
+            // input has no valid effective memory to validate against. Refuse
+            // before any transaction/write rather than persisting an unchecked
+            // or incoherent device tuple.
+            let Some(memory_bytes) = input.memory_bytes.filter(|memory| *memory > 0) else {
+                return Err(StoreError::InvalidConfiguration {
+                    reason: "invalid balloon: balloon requires positive VM memory_bytes"
+                        .to_string(),
+                });
+            };
+            balloon
+                .validate_for_memory(memory_bytes as u64)
+                .map_err(|reason| StoreError::InvalidConfiguration {
+                    reason: format!("invalid balloon: {reason}"),
+                })?;
+        }
         let mut tx = self.pool.begin().await?;
         let generation = generation_to_i64(input.desired_generation)?;
 
@@ -847,6 +919,10 @@ impl DesiredStateRepository {
                     .as_ref()
                     .and_then(|boot| boot.ref_architecture.as_deref()),
             )
+            .bind(input.balloon.map(|balloon| balloon.enabled))
+            .bind(input.balloon.map(|balloon| balloon.size_bytes as i64))
+            .bind(input.balloon.map(|balloon| balloon.deflate_on_oom))
+            .bind(input.balloon.map(|balloon| balloon.free_page_reporting))
             .execute(&mut *tx)
             .await?;
 
@@ -1001,13 +1077,28 @@ impl DesiredStateRepository {
                 _ => StoreError::from(e),
             })?;
         if rows.rows_affected() == 0 {
-            let exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM vm_desired_state WHERE vm_id = $1)",
+            let row: Option<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
+                "SELECT desired_generation, balloon_enabled, balloon_size_bytes \
+                 FROM vm_desired_state WHERE vm_id = $1",
             )
             .bind(input.vm_id.as_str())
-            .fetch_one(&mut *conn)
+            .fetch_optional(&mut *conn)
             .await?;
-            if exists {
+            if let Some((current_generation, balloon_enabled, balloon_size_bytes)) = row {
+                if current_generation <= generation
+                    && balloon_enabled == Some(1)
+                    && input.memory_bytes.is_some()
+                {
+                    let reason = match balloon_size_bytes {
+                        Some(size) if size >= 0 => format!(
+                            "invalid balloon: balloon.size_bytes ({size}) must be less than VM memory_bytes ({})",
+                            input.memory_bytes.unwrap_or_default()
+                        ),
+                        _ => "invalid balloon: enabled balloon is missing a valid balloon_size_bytes"
+                            .to_string(),
+                    };
+                    return Err(StoreError::InvalidConfiguration { reason });
+                }
                 return Err(StoreError::StaleGeneration {
                     entity: "vm",
                     id: input.vm_id.to_string(),
@@ -1018,6 +1109,87 @@ impl DesiredStateRepository {
                 entity: "vm",
                 id: input.vm_id.to_string(),
             });
+        }
+        Ok(())
+    }
+
+    /// Persist a live virtio-balloon target change on a VM that already has a
+    /// configured balloon device. The presence/feature columns are never
+    /// rewritten here; only `balloon_size_bytes` and the generation move.
+    ///
+    /// `audit` is the request's pre-minted audit-outbox row (#706); when
+    /// present the target patch and outbox enqueue share one transaction.
+    pub async fn set_vm_balloon_target(
+        &self,
+        input: &VmBalloonTargetPatchInput,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<(), StoreError> {
+        if let Some(audit) = audit {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+            Self::set_vm_balloon_target_on(&mut tx, input).await?;
+            enqueue_adopted_row(&mut tx, audit).await?;
+            tx.commit().await?;
+            return Ok(());
+        }
+        let mut conn = self.pool.acquire().await?;
+        Self::set_vm_balloon_target_on(&mut conn, input).await
+    }
+
+    async fn set_vm_balloon_target_on(
+        conn: &mut sqlx::SqliteConnection,
+        input: &VmBalloonTargetPatchInput,
+    ) -> Result<(), StoreError> {
+        let generation = generation_to_i64(input.desired_generation)?;
+        let size_bytes = i64::try_from(input.balloon_size_bytes).map_err(|_| {
+            StoreError::InvalidConfiguration {
+                reason: format!(
+                    "balloon target {} exceeds the signed 64-bit integer bound",
+                    input.balloon_size_bytes
+                ),
+            }
+        })?;
+        let rows = sqlx::query(PATCH_VM_BALLOON_TARGET_SQL)
+            .bind(input.vm_id.as_str())
+            .bind(size_bytes)
+            .bind(generation)
+            .bind(&input.requested_by)
+            .bind(input.target_node_id.as_ref().map(NodeId::as_str))
+            .bind(input.requested_unix_ms)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| match &e {
+                sqlx::Error::Database(db_err) if db_err.is_foreign_key_violation() => {
+                    StoreError::NotFound {
+                        entity: "vm",
+                        id: input.vm_id.to_string(),
+                    }
+                }
+                _ => StoreError::from(e),
+            })?;
+        if rows.rows_affected() == 0 {
+            let row: Option<(Option<i64>, i64)> = sqlx::query_as(
+                "SELECT balloon_enabled, desired_generation FROM vm_desired_state WHERE vm_id = $1",
+            )
+            .bind(input.vm_id.as_str())
+            .fetch_optional(&mut *conn)
+            .await?;
+            return match row {
+                Some((Some(1), _)) => Err(StoreError::StaleGeneration {
+                    entity: "vm",
+                    id: input.vm_id.to_string(),
+                    incoming: generation,
+                }),
+                Some(_) => Err(StoreError::InvalidConfiguration {
+                    reason: format!(
+                        "vm {} has no configured virtio-balloon device; balloon target updates are refused",
+                        input.vm_id
+                    ),
+                }),
+                None => Err(StoreError::NotFound {
+                    entity: "vm",
+                    id: input.vm_id.to_string(),
+                }),
+            };
         }
         Ok(())
     }
@@ -2462,6 +2634,10 @@ pub struct VmDesiredStateInput {
     /// value (the COALESCE in the upsert) so callers that do not carry
     /// the field cannot silently strip a VM's device intent.
     pub vsock_enabled: Option<bool>,
+    /// #1254: opt-in virtio-balloon configuration. `None` preserves an
+    /// existing row (and leaves a fresh row completely NULL = no device);
+    /// `Some` writes the coherent enabled/size/feature tuple.
+    pub balloon: Option<chv_common::balloon::BalloonConfig>,
     /// #1250: server-assigned stable SMBIOS platform UUID. `None` preserves
     /// an existing persisted value and leaves a new row NULL for
     /// [`DesiredStateRepository::ensure_vm_platform_uuid`] to fill at dispatch.
@@ -2536,6 +2712,16 @@ pub struct VmResourcesPatchInput {
     pub vm_id: ResourceId,
     pub cpu_count: Option<i32>,
     pub memory_bytes: Option<i64>,
+    pub desired_generation: Generation,
+    pub requested_by: Option<String>,
+    pub target_node_id: Option<NodeId>,
+    pub requested_unix_ms: i64,
+}
+
+#[derive(Clone)]
+pub struct VmBalloonTargetPatchInput {
+    pub vm_id: ResourceId,
+    pub balloon_size_bytes: u64,
     pub desired_generation: Generation,
     pub requested_by: Option<String>,
     pub target_node_id: Option<NodeId>,

@@ -19,6 +19,22 @@ pub struct VmRecord {
     pub consecutive_failures: u32,
     pub cpus: u32,
     pub memory_bytes: u64,
+    /// Configured virtio-balloon settings for this VM, including the current
+    /// desired target. `None` means the VM was created without a balloon.
+    pub balloon: Option<chv_common::balloon::BalloonConfig>,
+    /// Whether the mutable `balloon.size_bytes` target is backed by a live
+    /// observation/apply for this VMM generation. Adopted VMs whose live
+    /// target could not be read stay unverified so the next Running reconcile
+    /// applies the desired target once (#1254 review).
+    pub balloon_target_verified: bool,
+}
+
+/// Balloon evidence supplied by startup adoption: immutable device features
+/// come from the desired-state fragment, while the mutable target is seeded
+/// from the live VMM observation when available (#1254 review).
+pub struct AdoptedBalloon {
+    pub config: chv_common::balloon::BalloonConfig,
+    pub live_target_bytes: Option<u64>,
 }
 
 pub struct VmRuntime {
@@ -89,6 +105,8 @@ impl VmRuntime {
                 consecutive_failures: prior_failures,
                 cpus: config.cpus,
                 memory_bytes: config.memory_bytes,
+                balloon: config.balloon,
+                balloon_target_verified: config.balloon.is_some(),
             },
         );
         Ok(())
@@ -207,6 +225,73 @@ impl VmRuntime {
         memory_bytes: u64,
         runtime_status: &str,
     ) {
+        self.record_adopted_with_balloon(
+            vm_id,
+            generation,
+            cpus,
+            memory_bytes,
+            runtime_status,
+            None,
+        )
+        .await;
+    }
+
+    /// Adoption variant carrying the fragment's configured balloon so runtime
+    /// target reconciliation has the authoritative configured-device state.
+    /// Without a live VMM observation the mutable target stays unverified, so
+    /// the next Running reconcile applies the desired target once.
+    pub async fn record_adopted_with_balloon(
+        &self,
+        vm_id: &str,
+        generation: String,
+        cpus: u32,
+        memory_bytes: u64,
+        runtime_status: &str,
+        balloon: Option<chv_common::balloon::BalloonConfig>,
+    ) {
+        let balloon = balloon.map(|config| AdoptedBalloon {
+            config,
+            live_target_bytes: None,
+        });
+        self.record_adopted_with_live_balloon(
+            vm_id,
+            generation,
+            cpus,
+            memory_bytes,
+            runtime_status,
+            balloon,
+        )
+        .await;
+    }
+
+    /// Adoption variant that seeds the mutable balloon target from the live
+    /// VMM observation while taking immutable device identity/features from
+    /// the desired-state fragment. A missing live target (`None`) leaves the
+    /// target unverified so the next Running reconcile applies the fragment's
+    /// desired target once instead of masking the mismatch (#1254 review).
+    pub async fn record_adopted_with_live_balloon(
+        &self,
+        vm_id: &str,
+        generation: String,
+        cpus: u32,
+        memory_bytes: u64,
+        runtime_status: &str,
+        balloon: Option<AdoptedBalloon>,
+    ) {
+        let (balloon, balloon_target_verified) = match balloon {
+            Some(AdoptedBalloon {
+                mut config,
+                live_target_bytes: Some(live_target),
+            }) => {
+                config.size_bytes = live_target;
+                (Some(config), true)
+            }
+            Some(AdoptedBalloon {
+                config,
+                live_target_bytes: None,
+            }) => (Some(config), false),
+            None => (None, false),
+        };
         let mut map = self.vms.write().await;
         if map.contains_key(vm_id) {
             return;
@@ -222,6 +307,8 @@ impl VmRuntime {
                 consecutive_failures: 0,
                 cpus,
                 memory_bytes,
+                balloon,
+                balloon_target_verified,
             },
         );
     }
@@ -584,6 +671,50 @@ impl VmRuntime {
         self.failure_counts.write().await.remove(vm_id);
     }
 
+    /// Converge a live balloon target under the adapter's lifecycle lock.
+    /// Requires the VM to already have a configured balloon and validates the
+    /// target against the VM's configured memory before any VMM side effect.
+    pub async fn update_vm_balloon_target(
+        &self,
+        vm_id: &str,
+        desired_balloon_bytes: u64,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        {
+            let map = self.vms.read().await;
+            let record = map.get(vm_id).ok_or_else(|| ChvError::NotFound {
+                resource: "vm".to_string(),
+                id: vm_id.to_string(),
+            })?;
+            let Some(mut balloon) = record.balloon else {
+                return Err(ChvError::Precondition {
+                    code: "BALLOON_NOT_CONFIGURED".to_string(),
+                    reason: format!(
+                        "vm {vm_id} has no virtio-balloon device configured; balloon target updates are refused"
+                    ),
+                });
+            };
+            balloon.size_bytes = desired_balloon_bytes;
+            balloon
+                .validate_for_memory(record.memory_bytes)
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "balloon.size_bytes".to_string(),
+                    reason,
+                })?;
+        }
+        self.adapter
+            .update_vm_balloon_target(vm_id, desired_balloon_bytes, operation_id)
+            .await?;
+        let mut map = self.vms.write().await;
+        if let Some(record) = map.get_mut(vm_id) {
+            if let Some(balloon) = record.balloon.as_mut() {
+                balloon.size_bytes = desired_balloon_bytes;
+            }
+            record.balloon_target_verified = record.balloon.is_some();
+        }
+        Ok(())
+    }
+
     pub async fn update_vm_config(&self, vm_id: &str, cpus: u32, memory_bytes: u64) -> bool {
         let mut map = self.vms.write().await;
         if let Some(rec) = map.get_mut(vm_id) {
@@ -611,6 +742,7 @@ mod tests {
     async fn vm_runtime_create_and_get() {
         let (rt, mock) = test_runtime();
         let config = VmConfig {
+            balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 2,
             memory_bytes: 1024,
@@ -645,6 +777,7 @@ mod tests {
     async fn vm_runtime_start_and_stop() {
         let (rt, _mock) = test_runtime();
         let config = VmConfig {
+            balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 2,
             memory_bytes: 1024,
@@ -681,6 +814,7 @@ mod tests {
     async fn vm_runtime_boot_liveness_timeout_reports_running_unhealthy_and_code() {
         let (rt, mock) = test_runtime();
         let config = VmConfig {
+            balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 2,
             memory_bytes: 1024,
@@ -730,6 +864,7 @@ mod tests {
 
     fn test_config(vm_id: &str) -> VmConfig {
         VmConfig {
+            balloon: None,
             vm_id: vm_id.to_string(),
             cpus: 2,
             memory_bytes: 1024,
@@ -882,6 +1017,7 @@ mod tests {
     async fn vm_runtime_delete() {
         let (rt, _mock) = test_runtime();
         let config = VmConfig {
+            balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 2,
             memory_bytes: 1024,
@@ -913,6 +1049,7 @@ mod tests {
     async fn vm_runtime_record_failure_upserts_failed_state() {
         let (rt, _mock) = test_runtime();
         let config = VmConfig {
+            balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 2,
             memory_bytes: 1024,
@@ -1139,5 +1276,49 @@ mod tests {
             VmRuntime::runtime_status_from_ch_state("Created"),
             "Created"
         );
+    }
+
+    #[tokio::test]
+    async fn vm_runtime_update_balloon_target_validates_tracks_and_refuses() {
+        let (rt, mock) = test_runtime();
+        let mut config = test_config("vm-1");
+        config.balloon = Some(chv_common::balloon::BalloonConfig::default());
+        rt.create_vm("vm-1", "5", &config, Some("op-1"))
+            .await
+            .unwrap();
+        rt.update_vm_balloon_target("vm-1", 512, Some("op-balloon"))
+            .await
+            .expect("valid target converges");
+        assert_eq!(
+            rt.get("vm-1").await.unwrap().balloon.unwrap().size_bytes,
+            512
+        );
+        assert_eq!(
+            mock.balloon_target_updates.lock().unwrap().as_slice(),
+            &[("vm-1".to_string(), 512, Some("op-balloon".to_string()))]
+        );
+
+        // Out of bounds fails before adapter dispatch.
+        assert!(matches!(
+            rt.update_vm_balloon_target("vm-1", 1024, Some("op-bad"))
+                .await,
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "balloon.size_bytes"
+        ));
+        assert_eq!(
+            mock.balloon_target_updates.lock().unwrap().len(),
+            1,
+            "bounds refusal must not reach the adapter"
+        );
+
+        // VM without device refuses typed.
+        let mut plain = test_config("vm-plain");
+        plain.balloon = None;
+        rt.create_vm("vm-plain", "5", &plain, Some("op-2"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            rt.update_vm_balloon_target("vm-plain", 0, None).await,
+            Err(ChvError::Precondition { ref code, .. }) if code == "BALLOON_NOT_CONFIGURED"
+        ));
     }
 }

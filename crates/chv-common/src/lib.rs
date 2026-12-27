@@ -120,6 +120,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+pub mod balloon;
 pub mod boot;
 pub mod build_info;
 pub mod clock;

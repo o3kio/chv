@@ -108,6 +108,7 @@ fn definition(vm_id: &str, nvols: usize, nnics: usize) -> VmDefinition {
         })
         .collect();
     VmDefinition {
+        balloon: None,
         id: VmId::new(vm_id).expect("vm id"),
 
         display_name: None,

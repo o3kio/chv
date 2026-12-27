@@ -23,10 +23,20 @@ pub struct VmInfo {
     /// Configured memory hotplug capacity in bytes, when present.
     #[serde(default)]
     pub memory_hotplug_size: u64,
+    /// Truthful live memory size in bytes from `vm.info`'s top-level
+    /// `memory_actual_size` (#1254). `None` (serialized as JSON `null`) when
+    /// the VMM does not report it; never fabricated as zero.
+    #[serde(default)]
+    pub memory_actual_size: Option<u64>,
     /// Live `config.platform` object reported by `vm.info`, when the VMM
     /// advertises one. `None` when absent or null.
     #[serde(default)]
     pub platform: Option<serde_json::Value>,
+    /// Live virtio-balloon target size in bytes from `vm.info`'s
+    /// `config.balloon.size` (#1254). `None` when the VMM reports no balloon
+    /// device or no parseable target; never fabricated from desired state.
+    #[serde(default)]
+    pub balloon_size_bytes: Option<u64>,
 }
 
 /// Result of a compute-only VM definition update at the adapter seam.
@@ -156,6 +166,10 @@ pub struct VmConfig {
     /// the VMM proxies guest connections to, owned by the node agent —
     /// never a VMM API or control socket.
     pub vsock: Option<VmVsockConfig>,
+    /// #1254: optional virtio-balloon device. Strictly opt-in: `None` — the
+    /// default — attaches no device and leaves the historical create payload
+    /// byte-identical.
+    pub balloon: Option<chv_common::balloon::BalloonConfig>,
     /// #1250: stable CHV-owned SMBIOS platform identity emitted into
     /// `vm-config.json` and the CH `platform` create payload. `None` preserves
     /// the pre-change payload shape (optional `kvm_hyperv` only).
@@ -819,6 +833,25 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
         })
     }
 
+    /// Retarget a VM's configured virtio-balloon live under the adapter's
+    /// per-VM lifecycle lock (#1254).
+    ///
+    /// Implementations MUST require a configured balloon and a live Running
+    /// VMM, MUST validate the target against live configured memory bounds,
+    /// MUST issue the live Cloud Hypervisor resize without restarting the VM,
+    /// and MUST converge the persisted next-boot `vm-config.json` balloon
+    /// target. The default fails closed as `Unimplemented`.
+    async fn update_vm_balloon_target(
+        &self,
+        _vm_id: &str,
+        _desired_balloon_bytes: u64,
+        _operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        Err(ChvError::Unimplemented {
+            reason: "balloon target update is unsupported by this hypervisor adapter".to_string(),
+        })
+    }
+
     /// Run a stopped-VM network attachment mutation under the adapter's
     /// per-VM lifecycle lock and stopped-state proof.
     ///
@@ -1167,9 +1200,9 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
 pub use resources::AlwaysInUse;
 pub use resources::NoObservedAttachments;
 pub use resources::{
-    ensure_vm_runtime_dir, nic_id, vm_api_socket, vm_runtime_dir, DiskQos, HostResourceController,
-    NetworkL2Spec, NetworkUsageLookup, ObservedAttachmentSource, ObservedVmAttachments,
-    VmNicAttachmentRef, DEFAULT_NIC_CIDR, DISK_QOS_REFILL_TIME_MS,
+    ensure_vm_runtime_dir, nic_id, vm_api_socket, vm_runtime_dir, BalloonConfig, DiskQos,
+    HostResourceController, NetworkL2Spec, NetworkUsageLookup, ObservedAttachmentSource,
+    ObservedVmAttachments, VmNicAttachmentRef, DEFAULT_NIC_CIDR, DISK_QOS_REFILL_TIME_MS,
 };
 // Relocated to chv-common (#356 N5) so nwd's derived-names teardown fallback
 // shares the definition; re-exported here so existing imports keep working.

@@ -90,6 +90,26 @@ pub async fn get_metrics(
     .await
     .unwrap_or(0);
 
+    // #1254: focused balloon adoption/reclaim read-model counters. Only
+    // explicitly configured rows count; NULL (absent) preserves pre-#1254
+    // balloon-less VMs and is never fabricated as a device.
+    let vm_balloon_configured: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM vm_desired_state vds \
+         JOIN live_vms v ON v.vm_id = vds.vm_id \
+         WHERE vds.balloon_enabled = 1",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or(0);
+    let vm_balloon_targeted: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM vm_desired_state vds \
+         JOIN live_vms v ON v.vm_id = vds.vm_id \
+         WHERE vds.balloon_enabled = 1 AND vds.balloon_size_bytes > 0",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or(0);
+
     let node_total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM nodes WHERE removed_at IS NULL")
         .fetch_one(&state.pool)
         .await
@@ -111,6 +131,7 @@ pub async fn get_metrics(
             m.cpu_percent,
             m.memory_bytes_used,
             m.memory_bytes_total,
+            m.memory_actual_bytes,
             m.disk_bytes_read,
             m.disk_bytes_written,
             m.net_bytes_rx,
@@ -158,6 +179,12 @@ pub async fn get_metrics(
             "cpu_percent": row.try_get::<f64, _>("cpu_percent").unwrap_or(0.0),
             "memory_bytes_used": row.try_get::<i64, _>("memory_bytes_used").unwrap_or(0),
             "memory_bytes_total": row.try_get::<i64, _>("memory_bytes_total").unwrap_or(0),
+            // #1254: live actual memory when reported; absent stays null.
+            "memory_actual_bytes": row
+                .try_get::<Option<i64>, _>("memory_actual_bytes")
+                .ok()
+                .flatten()
+                .map_or(Value::Null, |bytes| json!(bytes)),
             "disk_bytes_read": row.try_get::<i64, _>("disk_bytes_read").unwrap_or(0),
             "disk_bytes_written": row.try_get::<i64, _>("disk_bytes_written").unwrap_or(0),
             "net_bytes_rx": row.try_get::<i64, _>("net_bytes_rx").unwrap_or(0),
@@ -170,7 +197,9 @@ pub async fn get_metrics(
             "total": vm_total,
             "running": vm_running,
             "stopped": vm_stopped,
-            "error": vm_error
+            "error": vm_error,
+            "balloon_configured": vm_balloon_configured,
+            "balloon_targeted": vm_balloon_targeted
         },
         "nodes": {
             "total": node_total,

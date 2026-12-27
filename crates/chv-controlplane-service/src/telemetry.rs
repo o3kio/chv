@@ -213,6 +213,9 @@ impl TelemetryService for TelemetryServiceImplementation {
         self.ensure_reporting_node(&node_id, observed_unix_ms)
             .await?;
 
+        let memory_actual_bytes = request
+            .memory_actual_bytes
+            .and_then(|bytes| i64::try_from(bytes).ok());
         self.observed_state_repo
             .upsert_vm(&VmObservedStateInput {
                 node_id: Some(node_id),
@@ -221,6 +224,9 @@ impl TelemetryService for TelemetryServiceImplementation {
                 runtime_status: request.runtime_status,
                 health_status: Some(request.health_status),
                 observed_power_state: normalize_observed_power_state(&request.observed_power_state),
+                // #1254: carry live actual memory only when the runtime
+                // reported it; absent stays NULL (readback null, never 0).
+                memory_actual_bytes,
                 cloud_hypervisor_pid: None,
                 api_socket_path: None,
                 last_error: if request.last_error.is_empty() {
@@ -233,8 +239,9 @@ impl TelemetryService for TelemetryServiceImplementation {
             })
             .await?;
 
-        // Store runtime counters if any are present (non-zero).
+        // Store runtime counters if any are present (non-zero/reported).
         if request.memory_bytes_total > 0
+            || memory_actual_bytes.is_some()
             || request.disk_bytes_read > 0
             || request.disk_bytes_written > 0
             || request.net_bytes_rx > 0
@@ -248,6 +255,7 @@ impl TelemetryService for TelemetryServiceImplementation {
                     cpu_percent: request.cpu_percent,
                     memory_bytes_used: request.memory_bytes_used,
                     memory_bytes_total: request.memory_bytes_total,
+                    memory_actual_bytes,
                     disk_bytes_read: request.disk_bytes_read,
                     disk_bytes_written: request.disk_bytes_written,
                     net_bytes_rx: request.net_bytes_rx,

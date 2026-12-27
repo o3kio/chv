@@ -1876,6 +1876,26 @@ impl OperationService {
                         "update definitions cannot change vsock configuration".to_owned(),
                     ));
                 }
+                // #1254: balloon presence and device features are create-time
+                // immutable; only the balloon target size may be retargeted.
+                match (&current.balloon, &definition.balloon) {
+                    (None, None) => {}
+                    (Some(current_balloon), Some(next_balloon))
+                        if current_balloon.enabled == next_balloon.enabled
+                            && current_balloon.deflate_on_oom == next_balloon.deflate_on_oom
+                            && current_balloon.free_page_reporting
+                                == next_balloon.free_page_reporting => {}
+                    _ => {
+                        return Err(OperationServiceError::Invalid(
+                            "update definitions cannot attach, detach, or change the features of virtio-balloon; only the balloon target size is mutable".to_owned(),
+                        ));
+                    }
+                }
+                if definition.compute != current.compute && definition.balloon != current.balloon {
+                    return Err(OperationServiceError::Invalid(
+                        "update definitions cannot change compute and balloon target in one operation".to_owned(),
+                    ));
+                }
                 // #1250: a pre-identity VM may receive its stable platform
                 // identity exactly once (`None -> Some`). Any later change or
                 // removal is refused; Core classifies this as metadata-only.
@@ -3638,6 +3658,7 @@ mod tests {
 
     fn vm(id: &str) -> VmDefinition {
         VmDefinition {
+            balloon: None,
             id: VmId::new(id).unwrap(),
 
             display_name: None,
@@ -11149,6 +11170,107 @@ mod tests {
         assert!(
             matches!(duplicate_id, OperationServiceError::Invalid(ref message) if message.contains("is already attached")),
             "unexpected duplicate refusal: {duplicate_id:?}"
+        );
+    }
+
+    #[test]
+    fn update_vm_balloon_target_is_distinct_and_features_are_immutable() {
+        let (_dir, _path, mut service) = service();
+        let mut initial = vm("a");
+        initial.balloon = Some(cellhv_core_types::BalloonConfig::default());
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: initial,
+                },
+                "create-balloon",
+                "create-balloon",
+                1,
+            ))
+            .unwrap();
+        let current = service.vm(&VmId::new("a").unwrap()).unwrap();
+        let mut retarget = current.clone();
+        retarget.resource_version = version(2);
+        retarget.balloon.as_mut().unwrap().size_bytes = 512;
+        let accepted = service
+            .submit(submission(
+                MutationCommand::UpdateVm {
+                    definition: retarget.clone(),
+                },
+                "retarget-balloon",
+                "retarget-balloon",
+                1,
+            ))
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(
+            service
+                .operation(&OperationId::new("retarget-balloon").unwrap())
+                .unwrap()
+                .update_vm_effect,
+            Some(cellhv_core_types::UpdateVmEffect::BalloonTargetChanged)
+        );
+        assert_eq!(
+            service
+                .vm(&VmId::new("a").unwrap())
+                .unwrap()
+                .balloon
+                .unwrap()
+                .size_bytes,
+            512
+        );
+
+        let mut detach = retarget.clone();
+        detach.resource_version = version(3);
+        detach.balloon = None;
+        let error = service
+            .submit(submission(
+                MutationCommand::UpdateVm { definition: detach },
+                "detach-balloon",
+                "detach-balloon",
+                2,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(error, OperationServiceError::Invalid(ref m) if m.contains("virtio-balloon")),
+            "unexpected detach error: {error:?}"
+        );
+
+        let mut flip_feature = retarget.clone();
+        flip_feature.resource_version = version(3);
+        flip_feature.balloon.as_mut().unwrap().deflate_on_oom = false;
+        let error = service
+            .submit(submission(
+                MutationCommand::UpdateVm {
+                    definition: flip_feature,
+                },
+                "feature-balloon",
+                "feature-balloon",
+                2,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(error, OperationServiceError::Invalid(ref m) if m.contains("virtio-balloon")),
+            "unexpected feature error: {error:?}"
+        );
+
+        let mut combined = retarget;
+        combined.resource_version = version(3);
+        combined.compute = ComputeSpec::new(4, 2048).unwrap();
+        combined.balloon.as_mut().unwrap().size_bytes = 1024;
+        let error = service
+            .submit(submission(
+                MutationCommand::UpdateVm {
+                    definition: combined,
+                },
+                "combined-balloon",
+                "combined-balloon",
+                2,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(error, OperationServiceError::Invalid(ref m) if m.contains("compute and balloon")),
+            "unexpected combined error: {error:?}"
         );
     }
 }

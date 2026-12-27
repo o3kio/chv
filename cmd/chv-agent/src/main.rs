@@ -2837,7 +2837,9 @@ async fn recover_adopted_vm_records(
     cache: &Arc<tokio::sync::Mutex<NodeCache>>,
 ) {
     for vm_id in adapter.tracked_vm_ids().await {
-        let Some(state) = adapter.observed_vm_state(&vm_id).await else {
+        let Some((state, live_balloon_target)) =
+            adapter.observed_vm_state_and_balloon(&vm_id).await
+        else {
             warn!(
                 vm_id = %vm_id,
                 "adopted vm did not answer vm.info; leaving its runtime record unset"
@@ -2849,10 +2851,15 @@ async fn recover_adopted_vm_records(
             cache.vm_fragments.get(&vm_id).and_then(|fragment| {
                 let raw = std::str::from_utf8(&fragment.spec_json).ok()?;
                 let spec = chv_agent_core::spec::VmSpec::from_json(raw).ok()?;
-                Some((fragment.generation.clone(), spec.cpus, spec.memory_bytes))
+                Some((
+                    fragment.generation.clone(),
+                    spec.cpus,
+                    spec.memory_bytes,
+                    spec.balloon,
+                ))
             })
         };
-        let Some((generation, cpus, memory_bytes)) = recovered else {
+        let Some((generation, cpus, memory_bytes, balloon)) = recovered else {
             warn!(
                 vm_id = %vm_id,
                 "adopted vm has no decodable desired-state fragment; leaving its runtime record unset"
@@ -2860,8 +2867,19 @@ async fn recover_adopted_vm_records(
             continue;
         };
         let runtime_status = VmRuntime::runtime_status_from_ch_state(&state);
+        let balloon = balloon.map(|config| chv_agent_core::vm_runtime::AdoptedBalloon {
+            config,
+            live_target_bytes: live_balloon_target,
+        });
         vm_runtime
-            .record_adopted(&vm_id, generation, cpus, memory_bytes, runtime_status)
+            .record_adopted_with_live_balloon(
+                &vm_id,
+                generation,
+                cpus,
+                memory_bytes,
+                runtime_status,
+                balloon,
+            )
             .await;
         info!(
             vm_id = %vm_id,
@@ -4106,9 +4124,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // when it changed (including clearing it to Unknown on failure),
             // so migration acceptance and post-restart adoption see real
             // state.
+            let mut memory_actual_bytes = None;
             let observed_power_state = if !core_authority_vms.contains(&vm.vm_id) {
-                match process_adapter.observed_vm_state(&vm.vm_id).await {
-                    Some(ch_state) => {
+                match process_adapter
+                    .observed_vm_state_and_memory(&vm.vm_id)
+                    .await
+                {
+                    Some((ch_state, memory_actual)) => {
+                        memory_actual_bytes = memory_actual;
                         let (wire, observed) = observed_power_state_from_ch_state(&ch_state);
                         if core_owner.is_some()
                             && core_observed_states.get(&vm.vm_id).copied() != Some(observed)
@@ -4223,6 +4246,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 net_bytes_rx: 0,
                 net_bytes_tx: 0,
                 observed_power_state,
+                // #1254: same-probe live `vm.info.memory_actual_size`; None
+                // when the runtime did not report it (never fabricated).
+                memory_actual_bytes,
             };
 
             if vm.runtime_status == "Running" {
@@ -4957,6 +4983,7 @@ mod tests {
             VmDefinition, VmId,
         };
         VmDefinition {
+            balloon: None,
             id: VmId::new(id).unwrap(),
 
             display_name: None,
@@ -5672,6 +5699,7 @@ mod tests {
         };
         let cache = load_core_native_cache(&config).await;
         let definition = VmDefinition {
+            balloon: None,
             id: VmId::new("vm-1").unwrap(),
 
             display_name: None,

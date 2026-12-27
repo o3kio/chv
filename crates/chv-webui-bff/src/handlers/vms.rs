@@ -31,6 +31,74 @@ const MAX_MEMORY_BYTES: i64 = 1024 * 1024 * 1024 * 1024;
 const MAX_VOLUME_SIZE_GB: i64 =
     chv_hypervisor_api::resources::MAX_VOLUME_BYTES / 1024 / 1024 / 1024;
 
+/// Raw persisted balloon desired-state row:
+/// `(memory_bytes, enabled, size_bytes, deflate_on_oom, free_page_reporting)`.
+type BalloonDesiredStateRow = (
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+);
+
+/// Desired balloon target columns plus the live observed actual-memory column:
+/// `(memory_bytes, enabled, size_bytes, deflate_on_oom, free_page_reporting,
+/// memory_actual_bytes)`.
+type BalloonReadbackRow = (
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+);
+
+/// #1254: balloon target updates are live-only and require explicit desired
+/// and observed `Running` evidence. Missing or `unknown` evidence is a typed
+/// unobserved refusal; any fully-observed non-Running state is a typed
+/// not-running refusal. Both are 409 with stable contract codes so a stopped,
+/// paused, or unknown VM never reaches the mutation adapter or journals a
+/// target.
+fn check_balloon_target_power_state(
+    vm_id: &str,
+    desired_power_state: Option<&str>,
+    observed_power_state: Option<&str>,
+) -> Result<(), BffError> {
+    let normalize = |value: Option<&str>| {
+        value
+            .map(|state| state.trim().to_ascii_lowercase())
+            .filter(|state| !state.is_empty())
+    };
+    let desired = normalize(desired_power_state);
+    let observed = normalize(observed_power_state);
+    if desired.is_none()
+        || observed.is_none()
+        || desired.as_deref() == Some("unknown")
+        || observed.as_deref() == Some("unknown")
+    {
+        return Err(BffError::ClusterApi {
+            status: 409,
+            code: "BALLOON_TARGET_VM_STATE_UNOBSERVED".into(),
+            message: format!(
+                "vm {vm_id} is unobserved; balloon target updates require explicit desired and \
+                 observed power state Running"
+            ),
+        });
+    }
+    if desired.as_deref() != Some("running") || observed.as_deref() != Some("running") {
+        return Err(BffError::ClusterApi {
+            status: 409,
+            code: "BALLOON_TARGET_VM_NOT_RUNNING".into(),
+            message: format!(
+                "vm {vm_id} must be Running in both desired and observed state for balloon target \
+                 updates (desired_power_state={desired_power_state:?}, \
+                 observed_power_state={observed_power_state:?})"
+            ),
+        });
+    }
+    Ok(())
+}
+
 pub async fn list_vms(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
@@ -274,6 +342,12 @@ pub async fn list_vms(
                  WHEN vds.memory_bytes >= 1048576 THEN printf('%.1f MiB', CAST(vds.memory_bytes AS REAL)/1048576.0)
                  WHEN vds.memory_bytes >= 1024 THEN printf('%.1f KiB', CAST(vds.memory_bytes AS REAL)/1024.0)
                  ELSE printf('%d B', vds.memory_bytes) END AS memory,
+            vds.memory_bytes AS configured_memory_bytes,
+            vos.memory_actual_bytes AS memory_actual_bytes,
+            vds.balloon_enabled AS balloon_enabled,
+            vds.balloon_size_bytes AS balloon_size_bytes,
+            vds.balloon_deflate_on_oom AS balloon_deflate_on_oom,
+            vds.balloon_free_page_reporting AS balloon_free_page_reporting,
             COALESCE(volume_counts.volume_count, 0) AS volume_count,
             COALESCE(nic_counts.nic_count, 0) AS nic_count,
             COALESCE(
@@ -367,6 +441,17 @@ pub async fn list_vms(
                 "firmware_digest": firmware_digest,
                 "kernel_release": kernel_release,
                 "cmdline": cmdline,
+                "configured_memory_bytes": r.configured_memory_bytes,
+                "balloon": balloon_readback_json(
+                    r.balloon_enabled,
+                    r.balloon_size_bytes,
+                    r.balloon_deflate_on_oom,
+                    r.balloon_free_page_reporting,
+                    r.memory_actual_bytes,
+                ),
+                "memory_actual_bytes": r
+                    .memory_actual_bytes
+                    .map_or(Value::Null, |bytes| json!(bytes)),
             }))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -517,6 +602,12 @@ pub async fn get_vm(
                  WHEN vds.memory_bytes >= 1048576 THEN printf('%.1f MiB', CAST(vds.memory_bytes AS REAL)/1048576.0)
                  WHEN vds.memory_bytes >= 1024 THEN printf('%.1f KiB', CAST(vds.memory_bytes AS REAL)/1024.0)
                  ELSE printf('%d B', vds.memory_bytes) END AS memory,
+            vds.memory_bytes AS configured_memory_bytes,
+            vos.memory_actual_bytes AS memory_actual_bytes,
+            vds.balloon_enabled AS balloon_enabled,
+            vds.balloon_size_bytes AS balloon_size_bytes,
+            vds.balloon_deflate_on_oom AS balloon_deflate_on_oom,
+            vds.balloon_free_page_reporting AS balloon_free_page_reporting,
             vds.platform_uuid AS platform_uuid,
             vds.boot_contract_version AS boot_contract_version,
             vds.boot_v1_mode AS boot_v1_mode,
@@ -756,6 +847,19 @@ pub async fn get_vm(
                     "firmware_digest": firmware_digest,
                     "kernel_release": kernel_release,
                     "cmdline": cmdline,
+                    "configured_memory_bytes": r.configured_memory_bytes,
+                    "balloon": balloon_readback_json(
+                        r.balloon_enabled,
+                        r.balloon_size_bytes,
+                        r.balloon_deflate_on_oom,
+                        r.balloon_free_page_reporting,
+                        r.memory_actual_bytes,
+                    ),
+                    // #1254: live actual memory from the runtime observation;
+                    // absent stays truthful JSON null, never fabricated 0.
+                    "memory_actual_bytes": r
+                        .memory_actual_bytes
+                        .map_or(Value::Null, |bytes| json!(bytes)),
                 }
             })))
         }
@@ -1232,6 +1336,29 @@ pub async fn create_vm(
             "memory must be between 1 byte and 1 TiB".into(),
         ));
     }
+
+    // #1254: optional virtio-balloon device. Absent/null preserves the
+    // historical balloon-less create byte-for-byte; a present object is
+    // strictly parsed (no unknown fields), validated, and bounded against the
+    // VM's configured memory before any transaction or journal write.
+    let balloon = match payload.get("balloon") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let parsed: chv_common::balloon::BalloonConfig = serde_json::from_value(value.clone())
+                .map_err(|e| BffError::BadRequest(format!("invalid balloon configuration: {e}")))?;
+            Some(parsed)
+        }
+    };
+    let balloon =
+        chv_common::balloon::BalloonConfig::validated_option(balloon, Some(memory_bytes as u64))
+            .map_err(|reason| {
+                BffError::BadRequest(format!("invalid balloon configuration: {reason}"))
+            })?;
+    let balloon_enabled = balloon.map(|b| if b.enabled { 1i64 } else { 0i64 });
+    let balloon_size_bytes = balloon.map(|b| b.size_bytes as i64);
+    let balloon_deflate_on_oom = balloon.map(|b| if b.deflate_on_oom { 1i64 } else { 0i64 });
+    let balloon_free_page_reporting =
+        balloon.map(|b| if b.free_page_reporting { 1i64 } else { 0i64 });
 
     let mut image_ref = payload
         .get("image_ref")
@@ -1758,7 +1885,9 @@ pub async fn create_vm(
             cloud_init_userdata, vsock_enabled, platform_uuid,
             boot_contract_version, boot_v1_mode, boot_ref_digest, boot_cmdline,
             boot_kernel_release, boot_ref_size_bytes, boot_ref_media_type,
-            boot_ref_architecture, requested_at, updated_at
+            boot_ref_architecture, balloon_enabled, balloon_size_bytes,
+            balloon_deflate_on_oom, balloon_free_page_reporting,
+            requested_at, updated_at
         )
         VALUES (
             ?, 1, 'Pending', 'Running',
@@ -1766,7 +1895,8 @@ pub async fn create_vm(
             ?, ?, ?,
             ?, ?, ?, ?,
             ?, ?, ?,
-            ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now')
+            ?, ?, ?, ?, ?,
+            strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now')
         )
         "#,
     )
@@ -1787,6 +1917,10 @@ pub async fn create_vm(
     .bind(boot_ref_size_bytes)
     .bind(boot_ref_media_type)
     .bind(boot_ref_architecture)
+    .bind(balloon_enabled)
+    .bind(balloon_size_bytes)
+    .bind(balloon_deflate_on_oom)
+    .bind(balloon_free_page_reporting)
     .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to insert vm_desired_state: {}", e)))?;
@@ -2532,16 +2666,18 @@ pub async fn resize_vm(
     // read also resolves an omitted dimension (#1001): the request's `None`
     // becomes the row's current value, so the key, the quota delta and the
     // summary can all be derived from the same resolved pair.
-    let current: (Option<i64>, Option<i64>) =
-        sqlx::query_as("SELECT cpu_count, memory_bytes FROM vm_desired_state WHERE vm_id = ?")
-            .bind(&vm_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| {
-                BffError::Internal(format!("failed to read current vm resources: {}", e))
-            })?;
+    let current: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT cpu_count, memory_bytes, balloon_enabled, balloon_size_bytes \
+         FROM vm_desired_state WHERE vm_id = ?",
+    )
+    .bind(&vm_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to read current vm resources: {}", e)))?;
     let old_cpu = current.0.unwrap_or(0);
     let old_memory = current.1.unwrap_or(0);
+    let balloon_enabled = current.2;
+    let balloon_size_bytes = current.3;
     let cpu_count = cpu_count.unwrap_or(old_cpu);
     let memory_bytes = memory_bytes.unwrap_or(old_memory);
 
@@ -2577,6 +2713,24 @@ pub async fn resize_vm(
             "summary": summary,
             "next_refresh_path": format!("/api/v1/tasks/{}", recorded.operation_id),
         })));
+    }
+
+    // #1254 / ADR-054: a configured virtio-balloon target must remain strictly
+    // below the VM's memory_bytes. The replay gate above intentionally returns
+    // before this invariant re-check so same-args retries keep replaying their
+    // recorded outcome, even if the VM was later reconfigured; every fresh
+    // resize is rejected before quota/operation/desired-state mutation.
+    if balloon_enabled == Some(1) {
+        let Some(balloon_size_bytes) = balloon_size_bytes.filter(|size| *size >= 0) else {
+            return Err(BffError::Internal(format!(
+                "vm {vm_id} has incoherent persisted balloon state: enabled balloon requires a non-negative size"
+            )));
+        };
+        if memory_bytes <= balloon_size_bytes {
+            return Err(BffError::BadRequest(format!(
+                "memory_bytes ({memory_bytes}) must be greater than the configured balloon target ({balloon_size_bytes})"
+            )));
+        }
     }
 
     // Row 7: compute resize is only safe while the VM is not running. The
@@ -3101,7 +3255,9 @@ pub async fn mutate_vm(
     // #1249: NMI injection is a guest-crashing diagnostic. Require admin
     // before ownership/audit/dispatch so operators and viewers get a 403
     // with no operation journaled and no hypervisor call.
-    if action == "nmi" {
+    // #1254: balloon target mutation changes guest memory reclaim and is
+    // likewise admin-only with the same pre-ownership refusal ordering.
+    if action == "nmi" || action == "balloon" {
         crate::auth::require_admin(&claims)?;
     }
 
@@ -3111,9 +3267,9 @@ pub async fn mutate_vm(
             let raw = value
                 .as_str()
                 .ok_or_else(|| BffError::BadRequest("operation_id must be a string".into()))?;
-            if action != "nmi" {
+            if action != "nmi" && action != "balloon" {
                 return Err(BffError::BadRequest(
-                    "operation_id is only supported for the nmi action".into(),
+                    "operation_id is only supported for the nmi and balloon actions".into(),
                 ));
             }
             chv_common::validate_safe_id(raw).map_err(|reason| {
@@ -3121,6 +3277,31 @@ pub async fn mutate_vm(
             })?;
             Some(raw.to_string())
         }
+    };
+
+    // #1254: strictly validate the balloon target shape and durable device
+    // presence before ownership/logging/dispatch so an invalid or
+    // lacks-balloon request journals nothing.
+    let balloon_target = if action == "balloon" {
+        let raw = payload
+            .get("balloon_size_bytes")
+            .ok_or_else(|| BffError::BadRequest("missing balloon_size_bytes".into()))?;
+        let target = raw.as_u64().ok_or_else(|| {
+            BffError::BadRequest("balloon_size_bytes must be a non-negative integer".into())
+        })?;
+        if target > i64::MAX as u64 {
+            return Err(BffError::BadRequest(
+                "balloon_size_bytes exceeds the signed 64-bit integer bound".into(),
+            ));
+        }
+        Some(target)
+    } else {
+        if payload.get("balloon_size_bytes").is_some() {
+            return Err(BffError::BadRequest(
+                "balloon_size_bytes is only supported for the balloon action".into(),
+            ));
+        }
+        None
     };
 
     let force = payload
@@ -3142,6 +3323,123 @@ pub async fn mutate_vm(
     // two of them — the shipped configs allow four, and a single-connection
     // pool (tests) would otherwise self-block.
     drop(conn);
+
+    // #1254 review: recognize an exact caller-keyed balloon replay before
+    // the duplicated device/bounds/power-state gates. A previously accepted
+    // retarget remains an idempotent readback even after the VM stops or
+    // pauses; a mismatched reuse of the operation id is a Conflict, and a
+    // fresh non-Running request still hits the gates below.
+    let exact_balloon_replay = match (balloon_target, operation_id.as_deref()) {
+        (Some(target), Some(caller)) => {
+            let caller_key = format!("request:{caller}");
+            let existing: Option<(String, String, Option<String>, Option<String>)> =
+                sqlx::query_as(
+                    "SELECT operation_id, operation_type, resource_id, correlation_id \
+                     FROM operations WHERE idempotency_key = ?",
+                )
+                .bind(&caller_key)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(|e| {
+                    BffError::Internal(format!(
+                        "failed to inspect replayed ResizeVm operation: {e}"
+                    ))
+                })?;
+            match existing {
+                None => false,
+                Some((_stored_operation_id, operation_type, resource_id, correlation_id)) => {
+                    let expected_correlation = format!("balloon_bytes={target}");
+                    if operation_type != "ResizeVm"
+                        || resource_id.as_deref() != Some(vm_id.as_str())
+                        || correlation_id.as_deref() != Some(expected_correlation.as_str())
+                    {
+                        return Err(BffError::Conflict(format!(
+                            "operation id {caller} was already journaled for {operation_type} {} \
+                             with correlation {correlation_id:?}, not balloon target {target} on \
+                             vm {vm_id}",
+                            resource_id.as_deref().unwrap_or("<none>"),
+                        )));
+                    }
+                    true
+                }
+            }
+        }
+        _ => false,
+    };
+
+    if let Some(target) = balloon_target {
+        if !exact_balloon_replay {
+            let row: Option<BalloonDesiredStateRow> = sqlx::query_as(
+                "SELECT memory_bytes, balloon_enabled, balloon_size_bytes, \
+                    balloon_deflate_on_oom, balloon_free_page_reporting \
+             FROM vm_desired_state WHERE vm_id = ?",
+            )
+            .bind(&vm_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|e| {
+                BffError::Internal(format!("failed to read balloon desired state: {e}"))
+            })?;
+            let Some((memory_bytes, enabled, current_size, deflate, reporting)) = row else {
+                return Err(BffError::NotFound(format!("vm {vm_id} not found")));
+            };
+            if enabled != Some(1) {
+                return Err(BffError::Conflict(format!(
+                "vm {vm_id} has no configured virtio-balloon device; balloon target mutation is refused"
+            )));
+            }
+            let Some(memory_bytes) = memory_bytes.filter(|memory| *memory > 0) else {
+                return Err(BffError::Conflict(format!(
+                "vm {vm_id} has no positive configured memory; balloon target mutation is refused"
+            )));
+            };
+            let (Some(current_size), Some(deflate), Some(reporting)) =
+                (current_size, deflate, reporting)
+            else {
+                return Err(BffError::Internal(format!(
+                    "vm {vm_id} has incoherent persisted balloon state"
+                )));
+            };
+            let current_size = u64::try_from(current_size).map_err(|_| {
+                BffError::Internal(format!(
+                    "vm {vm_id} has incoherent persisted balloon state: negative balloon size"
+                ))
+            })?;
+            let current = chv_common::balloon::BalloonConfig {
+                enabled: true,
+                size_bytes: current_size,
+                deflate_on_oom: deflate != 0,
+                free_page_reporting: reporting != 0,
+            };
+            current
+                .validate_for_memory(memory_bytes as u64)
+                .map_err(|reason| {
+                    BffError::Internal(format!(
+                        "vm {vm_id} has incoherent persisted balloon state: {reason}"
+                    ))
+                })?;
+            let mut next = current;
+            next.size_bytes = target;
+            next.validate_for_memory(memory_bytes as u64)
+                .map_err(|reason| BffError::BadRequest(format!("invalid balloon: {reason}")))?;
+            let power_state: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT vds.desired_power_state, vos.observed_power_state \
+             FROM vm_desired_state vds \
+             LEFT JOIN vm_observed_state vos ON vos.vm_id = vds.vm_id \
+             WHERE vds.vm_id = ?",
+            )
+            .bind(&vm_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|e| BffError::Internal(format!("failed to read balloon power state: {e}")))?;
+            let (desired_power_state, observed_power_state) = power_state.unwrap_or((None, None));
+            check_balloon_target_power_state(
+                &vm_id,
+                desired_power_state.as_deref(),
+                observed_power_state.as_deref(),
+            )?;
+        }
+    }
 
     crate::audit::log_mutation(&claims.sub, &action, "vm", &vm_id);
 
@@ -3253,6 +3551,17 @@ pub async fn mutate_vm(
                 ticket.as_ref(),
             )
             .await?
+    } else if let Some(target) = balloon_target {
+        state
+            .mutations
+            .set_vm_balloon_target(
+                vm_id.clone(),
+                target,
+                operation_id,
+                claims.sub,
+                ticket.as_ref(),
+            )
+            .await?
     } else {
         state
             .mutations
@@ -3269,12 +3578,25 @@ pub async fn mutate_vm(
 
     state.cache.invalidate("vms:").await;
     state.cache.invalidate("overview").await;
-    Ok(Json(json!({
+    let balloon_readback = if balloon_target.is_some() {
+        Some(read_vm_balloon_readback(&state.pool, &response.vm_id).await?)
+    } else {
+        None
+    };
+    let mut body = json!({
         "accepted": response.accepted,
         "task_id": response.task_id,
         "vm_id": response.vm_id,
         "summary": response.summary,
-    })))
+    });
+    if let Some(readback) = balloon_readback {
+        body["memory_actual_bytes"] = readback
+            .get("actual_memory_bytes")
+            .cloned()
+            .unwrap_or(Value::Null);
+        body["balloon"] = readback;
+    }
+    Ok(Json(body))
 }
 
 pub async fn get_vm_console(
@@ -3650,6 +3972,57 @@ fn project_boot_mode(fields: BootV1Projection<'_>) -> Result<String, BffError> {
     }
 }
 
+/// #1254: truthful readback of a VM's configured virtio-balloon target.
+/// Absent SQL columns mean no device was configured (never fabricate a
+/// disabled device). Actual memory is the live runtime-reported observation;
+/// `None` is surfaced as JSON `null`, never fabricated from configured memory.
+fn balloon_readback_json(
+    enabled: Option<i64>,
+    size_bytes: Option<i64>,
+    deflate_on_oom: Option<i64>,
+    free_page_reporting: Option<i64>,
+    actual_memory_bytes: Option<i64>,
+) -> Value {
+    if enabled != Some(1) {
+        return Value::Null;
+    }
+    json!({
+        "enabled": true,
+        "size_bytes": size_bytes,
+        "target_size_bytes": size_bytes,
+        "deflate_on_oom": deflate_on_oom.map(|v| v != 0),
+        "free_page_reporting": free_page_reporting.map(|v| v != 0),
+        "target_source": "desired",
+        "actual_memory_bytes": actual_memory_bytes.map_or(Value::Null, |bytes| json!(bytes)),
+    })
+}
+
+async fn read_vm_balloon_readback(pool: &sqlx::SqlitePool, vm_id: &str) -> Result<Value, BffError> {
+    let row: Option<BalloonReadbackRow> = sqlx::query_as(
+        "SELECT vds.memory_bytes, vds.balloon_enabled, vds.balloon_size_bytes, \
+                vds.balloon_deflate_on_oom, vds.balloon_free_page_reporting, \
+                vos.memory_actual_bytes \
+         FROM vm_desired_state vds \
+         LEFT JOIN vm_observed_state vos ON vos.vm_id = vds.vm_id \
+         WHERE vds.vm_id = ?",
+    )
+    .bind(vm_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to read balloon readback: {e}")))?;
+    let Some((configured_memory, enabled, size, deflate, reporting, actual_memory)) = row else {
+        return Ok(Value::Null);
+    };
+    let mut value = balloon_readback_json(enabled, size, deflate, reporting, actual_memory);
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "configured_memory_bytes".to_string(),
+            configured_memory.map_or(Value::Null, |v| json!(v)),
+        );
+    }
+    Ok(value)
+}
+
 #[derive(sqlx::FromRow)]
 struct VmRow {
     vm_id: String,
@@ -3668,6 +4041,12 @@ struct VmRow {
     health: String,
     cpu: String,
     memory: String,
+    configured_memory_bytes: Option<i64>,
+    memory_actual_bytes: Option<i64>,
+    balloon_enabled: Option<i64>,
+    balloon_size_bytes: Option<i64>,
+    balloon_deflate_on_oom: Option<i64>,
+    balloon_free_page_reporting: Option<i64>,
     volume_count: i32,
     nic_count: i32,
     last_task: String,
@@ -3699,6 +4078,12 @@ struct VmSummaryRow {
     health: String,
     cpu: String,
     memory: String,
+    configured_memory_bytes: Option<i64>,
+    memory_actual_bytes: Option<i64>,
+    balloon_enabled: Option<i64>,
+    balloon_size_bytes: Option<i64>,
+    balloon_deflate_on_oom: Option<i64>,
+    balloon_free_page_reporting: Option<i64>,
     platform_uuid: Option<String>,
     boot_contract_version: Option<i64>,
     boot_v1_mode: Option<String>,

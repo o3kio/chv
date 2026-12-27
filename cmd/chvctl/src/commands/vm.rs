@@ -81,6 +81,18 @@ pub enum VmCommands {
         /// accepted by the API.
         #[arg(long, value_name = "CMDLINE")]
         cmdline: Option<String>,
+        /// Enable the opt-in virtio-balloon device (target size defaults to 0)
+        #[arg(long)]
+        balloon: bool,
+        /// Enable virtio-balloon with this initial target size, e.g. "256M"
+        #[arg(long, value_name = "SIZE")]
+        balloon_size: Option<String>,
+        /// Disable balloon deflation on guest OOM (default: enabled)
+        #[arg(long)]
+        balloon_no_deflate_on_oom: bool,
+        /// Disable balloon free-page reporting (default: enabled)
+        #[arg(long)]
+        balloon_no_free_page_reporting: bool,
     },
     /// Start a virtual machine
     Start {
@@ -110,6 +122,21 @@ pub enum VmCommands {
     Nmi {
         /// VM identifier
         vm_id: String,
+    },
+    /// Retarget a running VM's configured virtio-balloon device
+    ///
+    /// Admin-only and audited. The VM must already have been created with a
+    /// balloon device; the target must stay below configured VM memory.
+    Balloon {
+        /// VM identifier
+        vm_id: String,
+        /// New balloon target size, e.g. "256M" (0 releases the target)
+        #[arg(long, value_name = "SIZE")]
+        size: String,
+        /// Optional caller-supplied idempotency key; reuse it to replay an
+        /// exact retry safely
+        #[arg(long, value_name = "ID")]
+        operation_id: Option<String>,
     },
     /// Migrate a VM to another node
     Migrate {
@@ -179,6 +206,11 @@ pub enum VmCommands {
         /// New memory size, e.g. "4G" (omitted: left unchanged)
         #[arg(long)]
         memory: Option<String>,
+        /// New virtio-balloon target size, e.g. "256M". Requires a VM created
+        /// with a balloon; cannot be combined with --cpu/--memory. Admin-only
+        /// audited live mutation; routes through the balloon mutation action.
+        #[arg(long, value_name = "SIZE", conflicts_with_all = ["cpu", "memory"])]
+        balloon_size: Option<String>,
     },
     /// Manage a VM's attached disks/volumes
     Disk {
@@ -645,6 +677,10 @@ pub async fn execute_with_confirmation(
             cloud_init,
             boot_mode,
             cmdline,
+            balloon,
+            balloon_size,
+            balloon_no_deflate_on_oom,
+            balloon_no_free_page_reporting,
         } => {
             // Field names follow the BFF create_vm contract: cpu_count,
             // memory_bytes, image_ref, network_id (the legacy "cpu"/"memory"/
@@ -771,6 +807,43 @@ pub async fn execute_with_confirmation(
                     "--boot-mode direct-kernel requires --cmdline".into(),
                 ));
             }
+            if balloon
+                || balloon_size.is_some()
+                || balloon_no_deflate_on_oom
+                || balloon_no_free_page_reporting
+            {
+                if (balloon_no_deflate_on_oom || balloon_no_free_page_reporting)
+                    && !balloon
+                    && balloon_size.is_none()
+                {
+                    return Err(CliError::Parse(
+                        "balloon feature flags require --balloon or --balloon-size".into(),
+                    ));
+                }
+                let size_bytes = match balloon_size.as_deref() {
+                    Some(raw) => {
+                        let bytes = parse_size_bytes(raw)?;
+                        if bytes < 0 {
+                            return Err(CliError::Parse(format!(
+                                "invalid --balloon-size {raw:?}: must be non-negative"
+                            )));
+                        }
+                        bytes as u64
+                    }
+                    None => 0,
+                };
+                let config = chv_common::balloon::BalloonConfig {
+                    enabled: true,
+                    size_bytes,
+                    deflate_on_oom: !balloon_no_deflate_on_oom,
+                    free_page_reporting: !balloon_no_free_page_reporting,
+                };
+                config
+                    .validate()
+                    .map_err(|reason| CliError::Parse(format!("invalid balloon: {reason}")))?;
+                body["balloon"] = serde_json::to_value(config)
+                    .map_err(|e| CliError::Parse(format!("failed to encode balloon: {e}")))?;
+            }
             let resp = client.post("/v1/vms/create", &body).await?;
             output::print_status(format, create_acceptance_line(&name, &resp)?);
             output::print_value(&resp, format)?;
@@ -806,6 +879,17 @@ pub async fn execute_with_confirmation(
             let body = build_nmi_body(&vm_id, &operation_id);
             let resp = client.post("/v1/vms/mutate", &body).await?;
             output::print_status(format, nmi_acceptance_line(&vm_id, &operation_id, &resp)?);
+            output::print_value(&resp, format)?;
+        }
+        VmCommands::Balloon {
+            vm_id,
+            size,
+            operation_id,
+        } => {
+            let target = parse_balloon_size_arg(&size)?;
+            let body = build_balloon_body(&vm_id, target, operation_id.as_deref())?;
+            let resp = client.post("/v1/vms/mutate", &body).await?;
+            output::print_status(format, balloon_acceptance_line(&vm_id, &resp)?);
             output::print_value(&resp, format)?;
         }
         VmCommands::Migrate {
@@ -864,21 +948,34 @@ pub async fn execute_with_confirmation(
             output::print_status(format, format!("VM {vm_id} metadata update accepted."));
             super::task::finish_task_command(client, resp, wait, timeout, deadline, format).await?;
         }
-        VmCommands::Resize { vm_id, cpu, memory } => {
-            // Same field names as create: cpu_count / memory_bytes.
-            // #1001: a partial resize is a first-class request — only the
-            // flags the operator supplied are sent, and the BFF resolves an
-            // omitted dimension from the VM's current desired state inside
-            // its transaction (no client-side read-modify-write).
-            let mut body = json!({ "vm_id": vm_id });
-            if let Some(c) = cpu {
-                body["cpu_count"] = json!(c);
+        VmCommands::Resize {
+            vm_id,
+            cpu,
+            memory,
+            balloon_size,
+        } => {
+            if let Some(size) = balloon_size {
+                let target = parse_balloon_size_arg(&size)?;
+                let body = build_balloon_body(&vm_id, target, None)?;
+                let resp = client.post("/v1/vms/mutate", &body).await?;
+                output::print_status(format, balloon_acceptance_line(&vm_id, &resp)?);
+                output::print_value(&resp, format)?;
+            } else {
+                // Same field names as create: cpu_count / memory_bytes.
+                // #1001: a partial resize is a first-class request — only the
+                // flags the operator supplied are sent, and the BFF resolves an
+                // omitted dimension from the VM's current desired state inside
+                // its transaction (no client-side read-modify-write).
+                let mut body = json!({ "vm_id": vm_id });
+                if let Some(c) = cpu {
+                    body["cpu_count"] = json!(c);
+                }
+                if let Some(m) = memory {
+                    body["memory_bytes"] = json!(parse_size_bytes(&m)?);
+                }
+                client.post("/v1/vms/resize", &body).await?;
+                output::print_status(format, format!("VM {vm_id} resized."));
             }
-            if let Some(m) = memory {
-                body["memory_bytes"] = json!(parse_size_bytes(&m)?);
-            }
-            client.post("/v1/vms/resize", &body).await?;
-            output::print_status(format, format!("VM {vm_id} resized."));
         }
         VmCommands::Disk { command } => {
             execute_disk(client, command, format, confirmation).await?;
@@ -2136,6 +2233,69 @@ pub const NMI_CRASH_WARNING: &str =
 /// #1249: fresh per-invocation idempotency key for the journal-only NMI
 /// action. NMI does not advance the desired generation, so each operator
 /// invocation must carry a distinct safe id.
+fn parse_balloon_size_arg(raw: &str) -> Result<u64, CliError> {
+    let bytes = parse_size_bytes(raw)?;
+    if bytes < 0 {
+        return Err(CliError::Parse(format!(
+            "invalid balloon size {raw:?}: must be non-negative"
+        )));
+    }
+    if bytes as u64 > i64::MAX as u64 {
+        return Err(CliError::Parse(format!(
+            "invalid balloon size {raw:?}: exceeds signed 64-bit bound"
+        )));
+    }
+    Ok(bytes as u64)
+}
+
+pub(crate) fn build_balloon_body(
+    vm_id: &str,
+    balloon_size_bytes: u64,
+    operation_id: Option<&str>,
+) -> Result<Value, CliError> {
+    let mut body = json!({
+        "vm_id": vm_id,
+        "action": "balloon",
+        "balloon_size_bytes": balloon_size_bytes,
+    });
+    if let Some(operation_id) = operation_id {
+        chv_common::validate_safe_id(operation_id)
+            .map_err(|reason| CliError::Parse(format!("invalid --operation-id: {reason}")))?;
+        body["operation_id"] = json!(operation_id);
+    }
+    Ok(body)
+}
+
+pub(crate) fn balloon_acceptance_line(vm_id: &str, resp: &Value) -> Result<String, CliError> {
+    if resp.get("accepted").and_then(Value::as_bool) != Some(true) {
+        return Err(CliError::Task(format!(
+            "balloon target mutation for VM '{vm_id}' was not accepted: {resp}"
+        )));
+    }
+    let target = resp
+        .get("balloon")
+        .and_then(|b| b.get("target_size_bytes"))
+        .and_then(Value::as_u64);
+    let actual = resp
+        .get("memory_actual_bytes")
+        .cloned()
+        .unwrap_or(Value::Null);
+    Ok(match (target, resp.get("task_id").and_then(Value::as_str)) {
+        (Some(target), Some(task_id)) => format!(
+            "Balloon target for VM {vm_id} accepted at {target} bytes (actual memory: {actual}; task {task_id})."
+        ),
+        (Some(target), None) => {
+            format!("Balloon target for VM {vm_id} accepted at {target} bytes (actual memory: {actual}).")
+        }
+        (None, Some(task_id)) => format!(
+            "Balloon target for VM {vm_id} accepted (actual memory: {actual}; task {task_id})."
+        ),
+        (None, None) => {
+            format!("Balloon target for VM {vm_id} accepted (actual memory: {actual}).")
+        }
+    })
+}
+
 fn generate_nmi_operation_id() -> String {
     format!("nmi-{}", chv_common::gen_resource_id())
 }

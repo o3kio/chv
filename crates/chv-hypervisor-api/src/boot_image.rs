@@ -868,6 +868,7 @@ mod tests {
 
     fn vm_config(firmware_path: Option<PathBuf>, disks: Vec<VmDiskConfig>) -> VmConfig {
         VmConfig {
+            balloon: None,
             vm_id: "vm-boot-preflight".to_string(),
             cpus: 1,
             memory_bytes: 512 * 1024 * 1024,

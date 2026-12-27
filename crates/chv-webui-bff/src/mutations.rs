@@ -90,6 +90,23 @@ pub trait MutationService: Send + Sync {
             .await
     }
 
+    /// #1254: live virtio-balloon target mutation for a VM that already has
+    /// a configured balloon device. Defaults to a typed refusal so test
+    /// doubles and alternate adapters can never silently drop the target.
+    /// `operation_id` is reused only for an exact caller retry.
+    async fn set_vm_balloon_target(
+        &self,
+        _vm_id: String,
+        _balloon_size_bytes: u64,
+        _operation_id: Option<String>,
+        _requested_by: String,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        Err(BffError::BadRequest(
+            "balloon target mutation is not supported by this mutation adapter".into(),
+        ))
+    }
+
     async fn migrate_vm(
         &self,
         vm_id: String,
