@@ -6,7 +6,9 @@
 [issue #1256](https://github.com/o3kio/chv/issues/1256) (Wave 4 lane L2).
 
 **Slice 1 is implemented; slices 2–4 remain follow-ups and #1256 stays
-open.** Slice 1 adds only the explicit Cloud Hypervisor v53 knobs
+open.** A docs-only **Slice 2 design gate amendment (2026-12-27)** is appended
+below; it pins the slice-2 design but implements and qualifies nothing.
+Slice 1 adds only the explicit Cloud Hypervisor v53 knobs
 `cpus.topology` (threads/cores/dies/packages) and `cpus.core_scheduling`
 (`Vm`/`Vcpu`/`Off`) as additive optional VM compute fields. It defines the
 named profiles below and resolves profile input at the domain/API boundary,
@@ -320,3 +322,200 @@ and unadvertised.
 - Any future slice that changes allocation, hugepages, NUMA, host affinity, or
   migration placement triggers the high-risk disclosure and qualification
   evidence requirements for CPU isolation and memory accounting.
+
+## Slice 2 design gate amendment (2026-12-27)
+
+**Status: docs-only design gate. Slice 2 remains unimplemented and
+unqualified; ADR status stays Proposed and #1256 stays open.** This amendment
+pins the concrete contract for §6 before implementation. The bounded execution
+scope, file list, carrier confirmation, evidence matrix, and open maintainer
+decisions are recorded in
+[`docs/plans/2026-12-27-1256-hugepages-slice2-design.md`](../../plans/2026-12-27-1256-hugepages-slice2-design.md).
+No Rust, proto, generated code, database migration, lockfile, release status,
+or capability enablement changes in this amendment.
+
+### A. Model contract
+
+- **Canonical field and carriers.** The explicit size is
+  `memory_hugepage_size_bytes: Option<u64>` on
+  `chv_common::hypervisor::HypervisorOverrides` and
+  `cellhv_core_types::HypervisorTuning`. It uses `#[serde(default,
+  skip_serializing_if = "Option::is_none")]`, is listed in
+  `HypervisorTuning::KNOWN_FIELDS`, and is mapped 1:1 by
+  `tuning_to_legacy`/`tuning_from_legacy`. The control plane column is
+  `vms.hv_memory_hugepage_size_bytes`. `chv-hypervisor-api::VmConfig` carries
+  it through its existing `hypervisor_overrides` field; no duplicate
+  `VmConfig` field is added.
+- **Wire and payload naming.** Legacy/agent JSON is
+  `hypervisor_overrides.memory_hugepage_size_bytes`; Core JSON is
+  `hypervisor_tuning.memory_hugepage_size_bytes`; the Cloud Hypervisor v53
+  payload key is `memory.hugepage_size` (singular, unsigned bytes), matching
+  the existing restore normalizer. No string size syntax, plural key, or CHV
+  size suffix is accepted in the model.
+- **Supported values and bounds.** Slice 2 accepts exactly `2_097_152`
+  (2 MiB) and `1_073_741_824` (1 GiB), as shared `chv-common::hypervisor`
+  constants. Both are positive powers of two. `memory_bytes` must be a
+  positive exact multiple of the size (`pages = memory_bytes / size`). Any
+  other value, a non-power-of-two, an unsupported architecture/hstate, or an
+  unaligned memory size is `InvalidArgument` on the input field, refused
+  before persistence or VMM side effects. Other kernel hugepage hstates and
+  architectures are out of slice-2 scope.
+- **Coherence with `memory_hugepages`.** An explicit size requires effective
+  `memory_hugepages=true`. At the CP boundary, effective value resolves
+  per-VM `vms.hv_memory_hugepages`, else global
+  `hypervisor_settings.memory_hugepages`, else the existing default `false`.
+  When true, the durable per-VM value is recorded as explicit `true` alongside
+  the size. A size with effective `false` is `InvalidArgument`. Clearing
+  hugepages to false must clear the size in the same update; Core validation
+  requires `memory_hugepages == Some(true)` whenever the size is present.
+- **Absent-field compatibility.** Absent size preserves existing serialization
+  and payload bytes exactly. `memory_hugepages=true` with size absent keeps
+  the historical payload (`memory.hugepages=true`, no `hugepage_size` key),
+  but admission accounts it at the host default hugepage size from the fresh
+  host probe (Cloud Hypervisor v53 uses `MFD_HUGETLB` without a size flag,
+  i.e. the kernel default hugepage size). If that default is unavailable or
+  unsupported, admission refuses typed `HUGE_PAGE_SIZE_UNSUPPORTED`.
+  `memory_hugepages=false`/absent with size absent is unchanged and reserves
+  nothing. No global default hugepage size is added to `hypervisor_settings` or
+  profiles.
+- **Profiles and live updates.** Profiles never supply, infer, or clear the
+  size. `standard` is unchanged and `dedicated`/`numa-aligned` stay refused in
+  slice 2. Running VMs never change hugepage policy or size in place; a
+  stopped/next-boot update may change them coherently, and a running-VM change
+  is refused typed unsupported before persistence or VMM mutation.
+- **Mutation semantics.** CP/BFF create/update treats an omitted size as
+  preserve, an integer as replace, and explicit JSON `null` as clear;
+  validation runs before desired-state mutation.
+
+### B. Host inventory
+
+- **Probe.** The agent enumerates
+  `/sys/kernel/mm/hugepages/hugepages-<N>kB/`, treating directory presence as
+  kernel support even when `nr_hugepages=0`, and strictly parses
+  `nr_hugepages`, `free_hugepages`, `resv_hugepages`, and
+  `surplus_hugepages`. The default size is `Hugepagesize` from
+  `/proc/meminfo`, cross-checked against reported pools; unknown is `0`.
+  Missing, unreadable, or malformed facts report a non-OK status and never
+  fabricate pools.
+- **Additive proto contract.** `proto/controlplane/control-plane-node.proto`
+  gains `NodeInventory.hugepage_inventory` at additive field **21** (after
+  existing `migration_tls = 20`), containing repeated pools (page size bytes
+  and total/free/reserved/surplus page counts), `default_page_size_bytes`,
+  `probed_unix_ms`, a status enum (`UNSPECIFIED`/`OK`/`PARTIAL`/`UNAVAILABLE`),
+  and detail. `ServiceVersions.feature_capabilities` gains exact token
+  `hugepage-accounting`, advertised only by slice-2 agents. The CP requires
+  that exact token for explicit-size admission and every hugepage migration
+  preflight; absence is a typed fail-closed refusal so an older agent cannot
+  silently ignore the new key. Generated Rust arrives with the later workspace
+  build and is never hand-edited.
+- **CP persistence and consumption.** CP migration
+  `cmd/chv-controlplane/migrations/0114_vm_hugepages.sql` is confirmed for the
+  follow-up: additive nullable `vms.hv_memory_hugepage_size_bytes` with a
+  positive-value CHECK, plus per-node hugepage inventory and pool tables
+  mirroring the `node_nfs_mounts` discipline. Accepted OK reports replace facts
+  atomically; absent/non-OK reports and node tombstone withdraw/delete them so
+  stale facts cannot look eligible. Freshness uses the existing 45 s
+  `INVENTORY_STALE_AFTER_SECONDS` bound with future-skew handling; stale,
+  withdrawn, absent, or unavailable facts refuse typed
+  `HUGE_PAGE_INVENTORY_UNAVAILABLE` at admission/preflight. The CP consumes
+  only persisted fresh facts for scheduling, preflight, and operator
+  visibility; the node's live probe remains the authoritative atomic gate.
+
+### C. Durable reservation accounting
+
+- **No Core migration.** Reservation accounting is projected from existing
+  durable Core state; no Core SQLite migration is added or assumed. Every
+  non-deleted `vms` row definition with effective hugepage policy owns its
+  pages in every power state (`Stopped`, `Created`, `Starting`, `Running`,
+  `Paused`, `Failed`, restart/reconcile). Every
+  `migration_destination_staging` row in `state='staged'` on the destination
+  owns a standby reservation for its staged definition, counted once per
+  VM/owner and never alongside a duplicate canonical owner row. Accepted
+  create/update operations change the projection inside the same `CoreStore`
+  `BEGIN IMMEDIATE` acceptance transaction that writes the definition and
+  operation; rejected operations write nothing.
+- **State transitions.** Stopped VMs keep their reservation so they can
+  restart. Starting/restarting/reconcile do not add a second reservation.
+  Delete releases only after ownership proof shows the VMM and its pages are
+  gone. Snapshot capture adds none; same-VM restore reuses its reservation,
+  while a new/different restore target acquires its own. Migration source
+  keeps its reservation; destination staging reserves before standby VMM
+  creation; at cutover the staging reservation promotes to the same canonical
+  owner without double-counting, and source releases only after terminal
+  cleanup proves the source VMM is gone. A same-node transfer has two physical
+  owners during transfer and collapses to one at cutover.
+- **Atomic revalidation.** Start/restore/standby/materialization revalidates
+  inside a node-local serialized critical section with a fresh host probe and
+  Core `BEGIN IMMEDIATE`: `sum(reserved_pages(size)) <= total_pages(size)`,
+  and before materializing a VMM whose pages are not already held by its live
+  VMM, `free_pages(size) >= pages_for_this_vm`. Parallel
+  create/start/restore/standby attempts are serialized so only one can consume
+  remaining capacity. CP preflight never substitutes for this node-side
+  recheck. A legacy direct path that cannot consult Core reservation state
+  refuses hugepages typed unsupported rather than bypassing accounting.
+- **Typed refusals.** Model size/alignment/coherence violations are
+  `InvalidArgument` on the field. Node admission/start/restore/standby uses
+  `ChvError::Precondition { code, reason }` with
+  `HUGE_PAGE_INVENTORY_UNAVAILABLE`, `HUGE_PAGE_SIZE_UNSUPPORTED`, and
+  `HUGE_PAGE_CAPACITY_EXHAUSTED`. CP shared-migration preflight adds
+  `MIGRATION_HUGE_PAGE_UNSUPPORTED`,
+  `MIGRATION_HUGE_PAGE_CAPACITY_EXHAUSTED`, and
+  `MIGRATION_HUGE_PAGE_POLICY_MISMATCH`; a destination node's corresponding
+  `HUGE_PAGE_*` refusal maps to the `MIGRATION_HUGE_PAGE_*` operation code.
+
+### D. Runtime, restore, migration, and unwind
+
+- **Payload and persistence.** `process.rs` emits `memory.hugepage_size` only
+  when explicitly configured; absent fields keep historical payloads
+  byte-identical. Validation runs before HTTP/Cloud Hypervisor calls.
+  `vm-config.json` persists the exact configured fields; next-boot updates
+  rewrite, read back, and verify atomically, clearing removes the key, and
+  stop/start/respawn reuse persisted values only after fresh admission.
+- **Restore normalization and mismatch.** The restore normalizer keeps bytes,
+  singular key, power-of-two, and `hugepages=true` consistency rules, adds the
+  slice-2 supported-size and alignment checks, and compares normalized config
+  strictly so absent vs explicit or a different size fails closed. No
+  restore-marker schema change is needed; reservation/admission revalidation
+  occurs before the restore-marker write or VMM call, and failures unwind
+  through existing marker phases.
+- **Migration interaction and preflight.** The existing
+  `memory_shared || memory_hugepages` acceptance rule is preserved unchanged
+  for slice 2 (see `chv-live-migration-v1` open question 1). Hugepage policy
+  including explicit size must match between source desired/runtime persisted
+  config and destination definition, otherwise
+  `MIGRATION_HUGE_PAGE_POLICY_MISMATCH`. Destination preflight requires the
+  feature token, fresh inventory, supported size, and free durable capacity
+  before journaling or standby VMM mutation; refusal cleans staging and leaves
+  the source running and reserved.
+- **Failure and unwind.** Model/CP refusals occur before desired-state
+  mutation; Core admission refuses before journaling or VMM calls; post-accept
+  pre-mutation failures clean staging/tombstone so reservations release. There
+  is no implicit normal-page fallback, no overcommit, and no agent/CP pool
+  resizing. Operator inspection uses additive node inventory facts, VM
+  readback, and refusal reasons carrying node, size,
+  required/reserved/total/free pages, and the stable typed code.
+- **Non-claims.** Slice 2 does not claim live memory hotplug or balloon
+  reclaim, NUMA binding or `memory.zones`/guest `numa[]`, CPU
+  pinning/affinity/SMT/dedicated allocation, `numa-aligned` profile mapping,
+  slices 3/4, or any release/qualification status.
+
+### E. Evidence plan
+
+Automated tests cover model coherence and absent-field bytes; Core/legacy/CP/
+BFF parity; exact Cloud Hypervisor payload JSON; restore normalization and
+mismatch; sysfs and `/proc/meminfo` parsing with malformed, missing,
+withdrawal, and freshness cases; reservation projection across all VM states,
+parallel starts, delete/cleanup, snapshot/restore, migration cutover dedupe,
+and rollback; typed refusals before journaling/VMM effects; stop/start
+persistence; shared memory migration interaction and capability gating; and CP
+`0114` repository tests.
+
+Live nested-KVM qualification, when a host with provisioned 2 MiB/1 GiB
+hugepage pools is available, records evidence in
+`docs/evidence/performance-profile-slice2-1256.md` for both sizes, insufficient
+capacity, parallel-start serialization, stop/start/delete semantics,
+snapshot/restore preservation and mismatch refusal, same/cross-host migration
+preservation and destination refusal, and hugepages-only
+(`memory_shared=false`) migration evidence for the open contract question. If
+no suitable host is available, the evidence file records explicit non-claims
+and #1256 stays open; a partial run is never recorded as qualified.
