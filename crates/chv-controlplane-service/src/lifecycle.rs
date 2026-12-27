@@ -51,6 +51,16 @@ type BalloonDesiredStateRow = (
     Option<String>,
 );
 
+/// Raw persisted compute-resize balloon guard row:
+/// `(memory_bytes, enabled, size_bytes, deflate_on_oom, free_page_reporting)`.
+type ComputeResizeBalloonRow = (
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+);
+
 /// #1254 review: inspect a caller-keyed balloon resize replay before any
 /// power-state/device/bounds gate. Returns the stored operation id for an
 /// exact `ResizeVm` replay of the same VM and target, `None` when the caller
@@ -7009,6 +7019,76 @@ impl LifecycleServiceImplementation {
         Ok(())
     }
 
+    /// #1254 / ADR-054: validate the persisted virtio-balloon target against a
+    /// requested compute-resize memory size. Absent/disabled balloon state is
+    /// allowed; an enabled device must be coherent against current memory and
+    /// its target strictly below the requested memory.
+    async fn ensure_compute_resize_balloon_bounds(
+        &self,
+        vm_id: &ResourceId,
+        desired_memory_bytes: u64,
+    ) -> Result<(), ControlPlaneServiceError> {
+        let row: Option<ComputeResizeBalloonRow> = sqlx::query_as(
+            "SELECT memory_bytes, balloon_enabled, balloon_size_bytes, \
+                    balloon_deflate_on_oom, balloon_free_page_reporting \
+             FROM vm_desired_state WHERE vm_id = ?",
+        )
+        .bind(vm_id.as_str())
+        .fetch_optional(self.operation_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to read balloon desired state for vm {vm_id}: {e}"
+            ))
+        })?;
+        let Some((current_memory, balloon_enabled, balloon_size_bytes, deflate, free)) = row else {
+            return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                "vm {vm_id} has no desired state and cannot be resized"
+            )));
+        };
+        if balloon_enabled != Some(1) {
+            return Ok(());
+        }
+        let Some(current_memory) = current_memory.filter(|memory| *memory > 0) else {
+            return Err(ControlPlaneServiceError::Internal(format!(
+                "vm {vm_id} has incoherent persisted balloon state: enabled balloon requires positive memory"
+            )));
+        };
+        let (Some(current_size), Some(deflate_on_oom), Some(free_page_reporting)) =
+            (balloon_size_bytes, deflate, free)
+        else {
+            return Err(ControlPlaneServiceError::Internal(format!(
+                "vm {vm_id} has incoherent persisted balloon state: enabled device requires size/features"
+            )));
+        };
+        if current_size < 0 {
+            return Err(ControlPlaneServiceError::Internal(format!(
+                "vm {vm_id} has incoherent persisted balloon state: negative balloon size"
+            )));
+        }
+        let current = chv_common::balloon::BalloonConfig {
+            enabled: true,
+            size_bytes: current_size as u64,
+            deflate_on_oom: deflate_on_oom != 0,
+            free_page_reporting: free_page_reporting != 0,
+        };
+        current
+            .validate_for_memory(current_memory as u64)
+            .map_err(|reason| {
+                ControlPlaneServiceError::Internal(format!(
+                    "vm {vm_id} has incoherent persisted balloon state: {reason}"
+                ))
+            })?;
+        current
+            .validate_for_memory(desired_memory_bytes)
+            .map_err(|reason| {
+                ControlPlaneServiceError::InvalidArgument(format!(
+                    "cannot resize memory for vm {vm_id}: {reason}"
+                ))
+            })?;
+        Ok(())
+    }
+
     /// Resolve the durable authority for a volume resize. The request's node
     /// is advisory; dispatch and provenance are driven by the volume row and
     /// its owning node's authority. Missing/NULL authority fails OPEN as
@@ -9800,6 +9880,15 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .map_err(|refusal| refusal.into_error(vm_id.as_str()))?;
         } else {
+            // #1254 / ADR-054: a compute resize that sets memory must keep the
+            // persisted virtio-balloon target strictly below the new memory.
+            // Validate before the power-state gate and before journaling the
+            // operation; a vCPU-only resize leaves memory untouched and skips
+            // this check.
+            if let Some(desired_memory_bytes) = request.desired_memory_bytes {
+                self.ensure_compute_resize_balloon_bounds(&vm_id, desired_memory_bytes)
+                    .await?;
+            }
             self.ensure_vm_stopped_for_compute_resize(&vm_id).await?;
         }
 

@@ -7496,6 +7496,11 @@ fn rewrite_persisted_compute_payload(
     memory_bytes: u64,
     placement: PersistedPlacementUpdate,
 ) -> Result<(), ChvError> {
+    // #1254 / ADR-054: validate any persisted balloon object (canonical shape,
+    // coherence against its current memory, and target < new memory) before
+    // mutating or renaming vm-config.json.
+    let config_path = vm_config_file(vm_dir);
+    validate_persisted_balloon_for_memory(payload, &config_path, memory_bytes)?;
     let object = payload.as_object_mut().ok_or_else(|| ChvError::Internal {
         reason: "persisted vm-config payload is not a JSON object".to_string(),
     })?;
@@ -8255,6 +8260,10 @@ where
     // read-only: valid memory-only updates keep device fields untouched and
     // skip the queue rewrite below.
     persisted_vm_has_data_disk_or_nic(&payload, vm_dir)?;
+    // #1254 / ADR-054: validate the persisted balloon against both its current
+    // memory and the requested target memory before any no-op return or
+    // rewrite/rename of vm-config.json.
+    validate_persisted_balloon_for_memory(&payload, &path, memory_bytes)?;
     let compute_matches = existing == (cpus, memory_bytes);
     let reconcile_device_queues = existing_boot_vcpus != cpus;
     let placement_matches = {
@@ -8504,6 +8513,31 @@ fn persisted_balloon_config_from_payload(
             ),
         })?;
     Ok(Some((memory_bytes, config)))
+}
+
+/// Validate any persisted `balloon` object against `target_memory_bytes`.
+/// Reuses [`persisted_balloon_config_from_payload`] so the canonical shape and
+/// coherence against the currently persisted memory fail closed first, then
+/// enforces ADR-054's strict `balloon.size_bytes < memory_bytes` invariant for
+/// the target memory.
+fn validate_persisted_balloon_for_memory(
+    payload: &serde_json::Value,
+    path: &Path,
+    target_memory_bytes: u64,
+) -> Result<(), ChvError> {
+    let Some((_, config)) = persisted_balloon_config_from_payload(payload, path)? else {
+        return Ok(());
+    };
+    config
+        .validate_for_memory(target_memory_bytes)
+        .map_err(|reason| ChvError::InvalidArgument {
+            field: "balloon.size_bytes".to_string(),
+            reason: format!(
+                "persisted vm-config {} balloon is incompatible with target memory: {reason}",
+                path.display()
+            ),
+        })?;
+    Ok(())
 }
 
 /// Narrow helper used by tests and payload-change proofs: read
@@ -18516,6 +18550,10 @@ impl ProcessCloudHypervisorAdapter {
         // count is unchanged (memory-only/no-op update), so malformed devices
         // still fail closed before persistence or any no-op success.
         persisted_vm_has_data_disk_or_nic(&payload, vm_dir)?;
+        // #1254 / ADR-054: fail closed before any TAP reconciliation side
+        // effect or early no-op when the persisted balloon is incompatible with
+        // the requested target memory.
+        validate_persisted_balloon_for_memory(&payload, &config_path, memory_bytes)?;
         if existing_boot_vcpus == cpus {
             // Even without a vCPU change, a placement-only update must fail
             // closed before persist if the persisted topology is malformed or
@@ -50811,6 +50849,94 @@ while True:
             matches!(error, ChvError::Precondition { ref code, .. } if code == "BALLOON_NOT_CONFIGURED"),
             "got {error:?}"
         );
+    }
+
+    /// #1254 / ADR-054: persisted compute update must refuse memory at or below
+    /// a persisted balloon target without touching vm-config.json, while growth
+    /// above the target (and shrinking with no balloon) succeeds.
+    #[test]
+    fn persisted_compute_update_refuses_memory_at_or_below_balloon_and_allows_growth() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_dir = dir.path().join("vms/vm-compute-balloon-bounds");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+        let mut fixture = compute_update_payload(2, 4096);
+        fixture["balloon"] = serde_json::json!({
+            "size": 1024,
+            "deflate_on_oom": false,
+            "free_page_reporting": true,
+        });
+        std::fs::write(&config_path, fixture.to_string()).unwrap();
+        let before = std::fs::read(&config_path).unwrap();
+
+        for (label, target) in [("equal", 1024u64), ("below", 512u64)] {
+            let error = super::update_persisted_compute_config(&vm_dir, 2, target, None)
+                .expect_err("memory at/below persisted balloon must be refused");
+            assert!(
+                matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "balloon.size_bytes"),
+                "{label}: got {error:?}"
+            );
+            assert_eq!(
+                std::fs::read(&config_path).unwrap(),
+                before,
+                "{label}: refusal must leave persisted config unchanged"
+            );
+        }
+
+        super::update_persisted_compute_config(&vm_dir, 2, 8192, None)
+            .expect("growing memory above balloon target must succeed");
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(persisted["memory"]["size"], serde_json::json!(8192));
+        assert_eq!(persisted["balloon"]["size"], serde_json::json!(1024));
+
+        // No balloon object preserves historical shrink behavior.
+        std::fs::write(&config_path, compute_update_payload(2, 4096).to_string()).unwrap();
+        super::update_persisted_compute_config(&vm_dir, 2, 1024, None)
+            .expect("shrink without balloon device must succeed");
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(persisted["memory"]["size"], serde_json::json!(1024));
+        assert!(persisted.get("balloon").is_none());
+    }
+
+    /// #1254 / ADR-054: an already-invalid persisted balloon tuple (target >=
+    /// current memory) or malformed balloon object fails closed before rewrite,
+    /// even when the requested memory would otherwise heal it.
+    #[test]
+    fn persisted_compute_update_refuses_already_invalid_balloon_tuple() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_dir = dir.path().join("vms/vm-compute-balloon-invalid");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+
+        let mut invalid = compute_update_payload(2, 1024);
+        invalid["balloon"] = serde_json::json!({
+            "size": 1024,
+            "deflate_on_oom": true,
+            "free_page_reporting": true,
+        });
+        std::fs::write(&config_path, invalid.to_string()).unwrap();
+        let before = std::fs::read(&config_path).unwrap();
+        let error = super::update_persisted_compute_config(&vm_dir, 2, 2048, None)
+            .expect_err("already-invalid persisted balloon must fail closed");
+        assert!(
+            matches!(error, ChvError::Internal { ref reason } if reason.contains("balloon is invalid")),
+            "got {error:?}"
+        );
+        assert_eq!(std::fs::read(&config_path).unwrap(), before);
+
+        let mut malformed = compute_update_payload(2, 4096);
+        malformed["balloon"] = serde_json::json!({ "size": 512 });
+        std::fs::write(&config_path, malformed.to_string()).unwrap();
+        let before = std::fs::read(&config_path).unwrap();
+        let error = super::update_persisted_compute_config(&vm_dir, 2, 8192, None)
+            .expect_err("malformed persisted balloon must fail closed");
+        assert!(
+            matches!(error, ChvError::Internal { ref reason } if reason.contains("balloon object must carry exactly")),
+            "got {error:?}"
+        );
+        assert_eq!(std::fs::read(&config_path).unwrap(), before);
     }
 
     #[tokio::test]

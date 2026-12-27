@@ -7083,3 +7083,168 @@ async fn balloon_resize_exact_replay_survives_stop_and_pause_without_journaling(
         (generation_before, target_before)
     );
 }
+
+/// #1254 / ADR-054: compute resize setting memory must keep an enabled balloon
+/// target strictly below the requested memory and reject at/below before
+/// journaling; growth above the target succeeds, and a vCPU-only resize (memory
+/// omitted) or an absent/disabled balloon is unaffected.
+#[tokio::test]
+async fn compute_resize_enforces_persisted_balloon_below_memory_boundary() {
+    let db = TestDb::new().await;
+    seed_node(&db, "node-a", None).await;
+    seed_vm(&db.pool, "vm-balloon-compute", "node-a").await;
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+         (vm_id, desired_generation, desired_power_state, target_node_id, cpu_count, \
+          memory_bytes, balloon_enabled, balloon_size_bytes, balloon_deflate_on_oom, \
+          balloon_free_page_reporting) \
+         VALUES ('vm-balloon-compute', 1, 'Stopped', 'node-a', 2, 4096, 1, 1024, 1, 1)",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("seed balloon desired state");
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, observed_power_state) \
+         VALUES ('vm-balloon-compute', 1, 'Stopped', 'Stopped')",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("seed observed stopped");
+    let service = lifecycle_impl(&db);
+    let request = |op_id: &str, vcpus: Option<u32>, memory: Option<u64>| {
+        let mut meta = node_transition_meta("node-a", op_id);
+        meta.desired_state_version = "auto".into();
+        proto::ResizeVmRequest {
+            meta: Some(meta),
+            node_id: "node-a".into(),
+            vm_id: "vm-balloon-compute".into(),
+            desired_vcpus: vcpus,
+            desired_memory_bytes: memory,
+            desired_balloon_bytes: None,
+        }
+    };
+
+    for (label, memory) in [("equal", 1024u64), ("below", 512u64)] {
+        let err = service
+            .resize_vm(
+                request(&format!("op-compute-balloon-{label}"), None, Some(memory)),
+                None,
+            )
+            .await
+            .expect_err("memory at/below balloon target must be refused");
+        assert!(
+            matches!(err, ControlPlaneServiceError::InvalidArgument(_)),
+            "{label}: expected InvalidArgument, got {err:?}"
+        );
+    }
+    let (generation, memory, size): (i64, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT desired_generation, memory_bytes, balloon_size_bytes \
+         FROM vm_desired_state WHERE vm_id = 'vm-balloon-compute'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("read desired state after refusals");
+    assert_eq!((generation, memory, size), (1, Some(4096), Some(1024)));
+    let op_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE resource_id = 'vm-balloon-compute'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("count operations after refusals");
+    assert_eq!(op_count, 0, "refusals must journal nothing");
+
+    // Growth above the balloon target is accepted.
+    service
+        .resize_vm(request("op-compute-balloon-grow", None, Some(8192)), None)
+        .await
+        .expect("memory above balloon target must be accepted");
+    let (memory, size): (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT memory_bytes, balloon_size_bytes \
+         FROM vm_desired_state WHERE vm_id = 'vm-balloon-compute'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("read desired state after growth");
+    assert_eq!((memory, size), (Some(8192), Some(1024)));
+    let op_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE resource_id = 'vm-balloon-compute'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("count operations after growth");
+    assert_eq!(op_count, 1);
+
+    // Exact replay of the accepted compute resize remains idempotent.
+    service
+        .resize_vm(request("op-compute-balloon-grow", None, Some(8192)), None)
+        .await
+        .expect("exact compute resize replay must be accepted");
+    let op_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE resource_id = 'vm-balloon-compute'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("count operations after replay");
+    assert_eq!(
+        op_count, 1,
+        "compute replay must not journal a second operation"
+    );
+
+    // vCPU-only resize omits memory and leaves memory/balloon untouched.
+    service
+        .resize_vm(request("op-compute-balloon-vcpu", Some(4), None), None)
+        .await
+        .expect("vCPU-only resize must not be blocked by balloon bound");
+    let (cpu, memory, size): (Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT cpu_count, memory_bytes, balloon_size_bytes \
+         FROM vm_desired_state WHERE vm_id = 'vm-balloon-compute'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("read desired state after vCPU resize");
+    assert_eq!((cpu, memory, size), (Some(4), Some(8192), Some(1024)));
+
+    // Absent/disabled balloon state allows shrinking memory.
+    for (vm_id, balloon_enabled, balloon_size) in [
+        ("vm-no-balloon", None, None),
+        ("vm-disabled-balloon", Some(0i64), Some(2048i64)),
+    ] {
+        seed_vm(&db.pool, vm_id, "node-a").await;
+        sqlx::query(
+            "INSERT INTO vm_desired_state \
+             (vm_id, desired_generation, desired_power_state, target_node_id, cpu_count, \
+              memory_bytes, balloon_enabled, balloon_size_bytes) \
+             VALUES (?, 1, 'Stopped', 'node-a', 2, 4096, ?, ?)",
+        )
+        .bind(vm_id)
+        .bind(balloon_enabled)
+        .bind(balloon_size)
+        .execute(&db.pool)
+        .await
+        .expect("seed no/disabled balloon desired state");
+        let mut meta = node_transition_meta("node-a", &format!("op-{vm_id}-shrink"));
+        meta.desired_state_version = "auto".into();
+        service
+            .resize_vm(
+                proto::ResizeVmRequest {
+                    meta: Some(meta),
+                    node_id: "node-a".into(),
+                    vm_id: vm_id.into(),
+                    desired_vcpus: None,
+                    desired_memory_bytes: Some(512),
+                    desired_balloon_bytes: None,
+                },
+                None,
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{vm_id}: shrink must be allowed: {err:?}"));
+        let stored_memory: Option<i64> =
+            sqlx::query_scalar("SELECT memory_bytes FROM vm_desired_state WHERE vm_id = ?")
+                .bind(vm_id)
+                .fetch_one(&db.pool)
+                .await
+                .expect("read memory after shrink");
+        assert_eq!(stored_memory, Some(512), "{vm_id}");
+    }
+}

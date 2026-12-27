@@ -351,6 +351,22 @@ async fn seed_vm(
     .expect("seed vm observed state");
 }
 
+async fn mark_vm_stopped(state: &AppState, vm_id: &str) {
+    sqlx::query("UPDATE vm_desired_state SET desired_power_state = 'Stopped' WHERE vm_id = ?")
+        .bind(vm_id)
+        .execute(&state.pool)
+        .await
+        .expect("mark vm desired power state stopped");
+    sqlx::query(
+        "UPDATE vm_observed_state SET runtime_status = 'Stopped', observed_power_state = 'Stopped' \
+         WHERE vm_id = ?",
+    )
+    .bind(vm_id)
+    .execute(&state.pool)
+    .await
+    .expect("mark vm observed power state stopped");
+}
+
 async fn post(
     state: &AppState,
     path: &str,
@@ -1221,5 +1237,155 @@ async fn routed_balloon_mutation_exact_replay_survives_stop_and_pause() {
             (generation_before, target_before),
             "{label}: refusal leaves target/generation intact"
         );
+    }
+}
+
+/// #1254 / ADR-054: compute resize must reject a memory target at or below the
+/// persisted balloon target before any quota/operation/desired-state mutation,
+/// while a growth above the balloon target is accepted.
+#[tokio::test]
+async fn routed_resize_vm_refuses_memory_at_or_below_balloon_before_mutation() {
+    let test = build_state().await;
+    let state = &test.state;
+    seed_node(state).await;
+    let mib = 1024 * 1024i64;
+    let vm_id = "vm-balloon-resize";
+    seed_vm(state, vm_id, 1024 * mib, Some((512 * mib, 1, 1))).await;
+    mark_vm_stopped(state, vm_id).await;
+    let admin = token(state, "u-admin", "admin");
+
+    let before: (i64, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT desired_generation, memory_bytes, balloon_enabled, balloon_size_bytes \
+         FROM vm_desired_state WHERE vm_id = ?",
+    )
+    .bind(vm_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("read desired state before refusals");
+
+    for (label, memory_mb) in [("equal", 512i64), ("below", 256i64)] {
+        let (status, body) = post(
+            state,
+            "/v1/vms/resize",
+            Some(&admin),
+            serde_json::json!({ "vm_id": vm_id, "memory_mb": memory_mb }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {body}");
+        assert_eq!(body["code"], "BAD_REQUEST", "{label}: {body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("balloon")),
+            "{label}: refusal must name the balloon bound: {body}"
+        );
+    }
+
+    let after_refusals: (i64, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT desired_generation, memory_bytes, balloon_enabled, balloon_size_bytes \
+         FROM vm_desired_state WHERE vm_id = ?",
+    )
+    .bind(vm_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("read desired state after refusals");
+    assert_eq!(
+        after_refusals, before,
+        "refused resize must not mutate desired state"
+    );
+    let opts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE resource_id = ?")
+        .bind(vm_id)
+        .fetch_one(&state.pool)
+        .await
+        .expect("count resize operations");
+    assert_eq!(opts, 0, "refused resize must journal no operation");
+
+    // Growth strictly above the balloon target is allowed and preserves the
+    // configured balloon target.
+    let (status, body) = post(
+        state,
+        "/v1/vms/resize",
+        Some(&admin),
+        serde_json::json!({ "vm_id": vm_id, "memory_mb": 2048 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "growth above balloon: {body}");
+    let task_id = body["task_id"].as_str().expect("task_id").to_string();
+    let after_growth: (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT memory_bytes, balloon_size_bytes FROM vm_desired_state WHERE vm_id = ?",
+    )
+    .bind(vm_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("read desired state after growth");
+    assert_eq!(after_growth, (Some(2048 * mib), Some(512 * mib)));
+
+    // #406 replay semantics: a same-args retry still replays the recorded
+    // outcome even if the persisted balloon was later changed above the
+    // requested memory; the invariant guard runs after the replay gate.
+    sqlx::query("UPDATE vm_desired_state SET balloon_size_bytes = ? WHERE vm_id = ?")
+        .bind(4096 * mib)
+        .bind(vm_id)
+        .execute(&state.pool)
+        .await
+        .expect("simulate later balloon reconfiguration");
+    let (status, replay) = post(
+        state,
+        "/v1/vms/resize",
+        Some(&admin),
+        serde_json::json!({ "vm_id": vm_id, "memory_mb": 2048 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "same-args replay: {replay}");
+    assert_eq!(replay["task_id"].as_str(), Some(task_id.as_str()));
+}
+
+/// #1254 / ADR-054: shrinking memory is allowed when the VM has no balloon
+/// device (NULL/absent) or the persisted balloon is disabled.
+#[tokio::test]
+async fn routed_resize_vm_allows_shrink_without_enabled_balloon() {
+    let test = build_state().await;
+    let state = &test.state;
+    seed_node(state).await;
+    let mib = 1024 * 1024i64;
+    seed_vm(state, "vm-bare-shrink", 1024 * mib, None).await;
+    seed_vm(
+        state,
+        "vm-disabled-balloon-shrink",
+        1024 * mib,
+        Some((512 * mib, 1, 1)),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE vm_desired_state SET balloon_enabled = 0 \
+         WHERE vm_id = 'vm-disabled-balloon-shrink'",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("disable persisted balloon");
+    mark_vm_stopped(state, "vm-bare-shrink").await;
+    mark_vm_stopped(state, "vm-disabled-balloon-shrink").await;
+    let admin = token(state, "u-admin", "admin");
+
+    for (vm_id, expected_enabled) in [
+        ("vm-bare-shrink", None),
+        ("vm-disabled-balloon-shrink", Some(0i64)),
+    ] {
+        let (status, body) = post(
+            state,
+            "/v1/vms/resize",
+            Some(&admin),
+            serde_json::json!({ "vm_id": vm_id, "memory_mb": 256 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{vm_id}: {body}");
+        let stored: (Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT memory_bytes, balloon_enabled FROM vm_desired_state WHERE vm_id = ?",
+        )
+        .bind(vm_id)
+        .fetch_one(&state.pool)
+        .await
+        .expect("read desired state after shrink");
+        assert_eq!(stored, (Some(256 * mib), expected_enabled), "{vm_id}");
     }
 }

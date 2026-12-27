@@ -24357,6 +24357,18 @@ async fn test_vm_balloon_upsert_refuses_missing_or_nonpositive_memory() {
         .unwrap();
     assert_eq!(count, 0, "nonpositive memory refusal must write nothing");
 
+    // Balloon target at/above memory is refused before any write.
+    input.memory_bytes = Some(512);
+    assert!(matches!(
+        repo.upsert_vm(&input, None).await,
+        Err(StoreError::InvalidConfiguration { .. })
+    ));
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vm_desired_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "balloon at memory refusal must write nothing");
+
     // With positive memory in the same input the tuple is validated and written.
     input.memory_bytes = Some(4096);
     repo.upsert_vm(&input, None).await.unwrap();
@@ -24480,4 +24492,147 @@ async fn test_vm_balloon_upsert_preserves_shape_and_target_patch_is_fenced() {
         repo.set_vm_balloon_target(&plain_patch, None).await,
         Err(StoreError::InvalidConfiguration { .. })
     ));
+}
+
+/// #1254 / ADR-054: set_vm_resources is an atomic last-line store guard: a
+/// memory patch cannot move below an enabled balloon target, while memory
+/// omitted, disabled/NULL balloon, and growth strictly above the target keep
+/// working.
+#[tokio::test]
+async fn test_set_vm_resources_enforces_balloon_below_memory_boundary() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    let balloon = chv_common::balloon::BalloonConfig {
+        enabled: true,
+        size_bytes: 1024,
+        deflate_on_oom: true,
+        free_page_reporting: true,
+    };
+    let base_input = |vm_id: &str, generation: u64, balloon| VmDesiredStateInput {
+        vm_id: ResourceId::new(vm_id).unwrap(),
+        node_id: None,
+        display_name: vm_id.to_string(),
+        tenant_id: None,
+        placement_policy: None,
+        desired_generation: Generation::new(generation),
+        desired_status: Some("Active".into()),
+        requested_by: Some("tester".into()),
+        updated_by: Some("tester".into()),
+        target_node_id: None,
+        cpu_count: Some(2),
+        memory_bytes: Some(4096),
+        image_ref: Some("img".into()),
+        boot_mode: None,
+        desired_power_state: Some("Stopped".into()),
+        vsock_enabled: None,
+        balloon,
+        platform_uuid: None,
+        requested_unix_ms: 1_000,
+        boot: None,
+    };
+    let vm_id = ResourceId::new("vm-res-balloon").unwrap();
+    repo.upsert_vm(&base_input("vm-res-balloon", 5, Some(balloon)), None)
+        .await
+        .unwrap();
+    let patch = |vm_id: ResourceId, generation: u64, cpu: Option<i32>, memory: Option<i64>| {
+        VmResourcesPatchInput {
+            vm_id,
+            cpu_count: cpu,
+            memory_bytes: memory,
+            desired_generation: Generation::new(generation),
+            requested_by: Some("tester".into()),
+            target_node_id: None,
+            requested_unix_ms: 2_000 + generation as i64,
+        }
+    };
+
+    // Equal and below target are refused with a typed invalid-configuration
+    // error and leave the row untouched.
+    for (label, target) in [("equal", 1024i64), ("below", 512i64)] {
+        let err = repo
+            .set_vm_resources(&patch(vm_id.clone(), 6, Some(2), Some(target)), None)
+            .await
+            .expect_err("memory at/below balloon must be refused");
+        assert!(
+            matches!(err, StoreError::InvalidConfiguration { ref reason } if reason.contains("balloon")),
+            "{label}: expected InvalidConfiguration, got {err:?}"
+        );
+    }
+    let stored: (i64, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT desired_generation, memory_bytes, balloon_size_bytes \
+         FROM vm_desired_state WHERE vm_id = ?",
+    )
+    .bind(vm_id.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, (5, Some(4096), Some(1024)));
+
+    // Memory omitted (vCPU-only patch) preserves historical behavior.
+    repo.set_vm_resources(&patch(vm_id.clone(), 6, Some(4), None), None)
+        .await
+        .unwrap();
+    let stored: (i64, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT desired_generation, cpu_count, memory_bytes, balloon_size_bytes \
+         FROM vm_desired_state WHERE vm_id = ?",
+    )
+    .bind(vm_id.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, (6, Some(4), Some(4096), Some(1024)));
+
+    // Growth strictly above the target and the minimal legal decrement
+    // (target + 1) are allowed.
+    repo.set_vm_resources(&patch(vm_id.clone(), 7, Some(4), Some(8192)), None)
+        .await
+        .unwrap();
+    repo.set_vm_resources(&patch(vm_id.clone(), 8, Some(4), Some(1025)), None)
+        .await
+        .unwrap();
+    let stored: (i64, Option<i64>) = sqlx::query_as(
+        "SELECT desired_generation, memory_bytes FROM vm_desired_state WHERE vm_id = ?",
+    )
+    .bind(vm_id.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, (8, Some(1025)));
+
+    // NULL/absent balloon and disabled balloon rows may shrink freely.
+    let plain_id = ResourceId::new("vm-res-plain").unwrap();
+    repo.upsert_vm(&base_input("vm-res-plain", 1, None), None)
+        .await
+        .unwrap();
+    repo.set_vm_resources(&patch(plain_id, 2, Some(2), Some(512)), None)
+        .await
+        .unwrap();
+    let plain_memory: Option<i64> =
+        sqlx::query_scalar("SELECT memory_bytes FROM vm_desired_state WHERE vm_id = ?")
+            .bind("vm-res-plain")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(plain_memory, Some(512));
+
+    let disabled_id = ResourceId::new("vm-res-disabled").unwrap();
+    repo.upsert_vm(&base_input("vm-res-disabled", 1, Some(balloon)), None)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE vm_desired_state SET balloon_enabled = 0 WHERE vm_id = ?")
+        .bind(disabled_id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    repo.set_vm_resources(&patch(disabled_id, 2, Some(2), Some(512)), None)
+        .await
+        .unwrap();
+    let disabled_memory: Option<i64> =
+        sqlx::query_scalar("SELECT memory_bytes FROM vm_desired_state WHERE vm_id = ?")
+            .bind("vm-res-disabled")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(disabled_memory, Some(512));
 }

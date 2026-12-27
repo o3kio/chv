@@ -516,6 +516,19 @@ UPDATE vm_desired_state SET
     target_node_id = COALESCE($6, target_node_id),
     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch')
 WHERE vm_id = $1 AND desired_generation <= $4
+  -- #1254 / ADR-054: atomic last-line guard so no store caller can create an
+  -- enabled balloon tuple whose target is >= the new memory. Memory omitted
+  -- ($3 NULL) or absent/disabled balloon state keeps historical behavior.
+  AND (
+      $3 IS NULL
+      OR balloon_enabled IS NULL
+      OR balloon_enabled = 0
+      OR (
+          balloon_size_bytes IS NOT NULL
+          AND balloon_size_bytes >= 0
+          AND $3 > balloon_size_bytes
+      )
+  )
 "#;
 
 const PATCH_VM_BALLOON_TARGET_SQL: &str = r#"
@@ -1064,13 +1077,28 @@ impl DesiredStateRepository {
                 _ => StoreError::from(e),
             })?;
         if rows.rows_affected() == 0 {
-            let exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM vm_desired_state WHERE vm_id = $1)",
+            let row: Option<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
+                "SELECT desired_generation, balloon_enabled, balloon_size_bytes \
+                 FROM vm_desired_state WHERE vm_id = $1",
             )
             .bind(input.vm_id.as_str())
-            .fetch_one(&mut *conn)
+            .fetch_optional(&mut *conn)
             .await?;
-            if exists {
+            if let Some((current_generation, balloon_enabled, balloon_size_bytes)) = row {
+                if current_generation <= generation
+                    && balloon_enabled == Some(1)
+                    && input.memory_bytes.is_some()
+                {
+                    let reason = match balloon_size_bytes {
+                        Some(size) if size >= 0 => format!(
+                            "invalid balloon: balloon.size_bytes ({size}) must be less than VM memory_bytes ({})",
+                            input.memory_bytes.unwrap_or_default()
+                        ),
+                        _ => "invalid balloon: enabled balloon is missing a valid balloon_size_bytes"
+                            .to_string(),
+                    };
+                    return Err(StoreError::InvalidConfiguration { reason });
+                }
                 return Err(StoreError::StaleGeneration {
                     entity: "vm",
                     id: input.vm_id.to_string(),

@@ -2666,16 +2666,18 @@ pub async fn resize_vm(
     // read also resolves an omitted dimension (#1001): the request's `None`
     // becomes the row's current value, so the key, the quota delta and the
     // summary can all be derived from the same resolved pair.
-    let current: (Option<i64>, Option<i64>) =
-        sqlx::query_as("SELECT cpu_count, memory_bytes FROM vm_desired_state WHERE vm_id = ?")
-            .bind(&vm_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| {
-                BffError::Internal(format!("failed to read current vm resources: {}", e))
-            })?;
+    let current: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT cpu_count, memory_bytes, balloon_enabled, balloon_size_bytes \
+         FROM vm_desired_state WHERE vm_id = ?",
+    )
+    .bind(&vm_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to read current vm resources: {}", e)))?;
     let old_cpu = current.0.unwrap_or(0);
     let old_memory = current.1.unwrap_or(0);
+    let balloon_enabled = current.2;
+    let balloon_size_bytes = current.3;
     let cpu_count = cpu_count.unwrap_or(old_cpu);
     let memory_bytes = memory_bytes.unwrap_or(old_memory);
 
@@ -2711,6 +2713,24 @@ pub async fn resize_vm(
             "summary": summary,
             "next_refresh_path": format!("/api/v1/tasks/{}", recorded.operation_id),
         })));
+    }
+
+    // #1254 / ADR-054: a configured virtio-balloon target must remain strictly
+    // below the VM's memory_bytes. The replay gate above intentionally returns
+    // before this invariant re-check so same-args retries keep replaying their
+    // recorded outcome, even if the VM was later reconfigured; every fresh
+    // resize is rejected before quota/operation/desired-state mutation.
+    if balloon_enabled == Some(1) {
+        let Some(balloon_size_bytes) = balloon_size_bytes.filter(|size| *size >= 0) else {
+            return Err(BffError::Internal(format!(
+                "vm {vm_id} has incoherent persisted balloon state: enabled balloon requires a non-negative size"
+            )));
+        };
+        if memory_bytes <= balloon_size_bytes {
+            return Err(BffError::BadRequest(format!(
+                "memory_bytes ({memory_bytes}) must be greater than the configured balloon target ({balloon_size_bytes})"
+            )));
+        }
     }
 
     // Row 7: compute resize is only safe while the VM is not running. The
