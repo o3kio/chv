@@ -1751,6 +1751,7 @@ fn vmm_serial_manager_thread_alive(pid: u32) -> Option<bool> {
 }
 
 /// Outcome of a `/proc` scan for a live VMM owning an api socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum UntrackedVmmScan {
     /// The scan completed: no live VMM owns the socket.
     None,
@@ -2954,6 +2955,38 @@ fn net_tap_rollback_error(original: ChvError, rollback_failures: &[String]) -> C
     }
 }
 
+/// Lifecycle context for the truthful power observation (#1253). Only a
+/// clean stopped/created lifecycle may pair with a proven-absent VMM to report
+/// an explicit `Stopped`; every other lifecycle (running/paused, transient,
+/// failed/unhealthy, authority-pending) stays unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmPowerLifecycle {
+    CleanStoppedOrCreated,
+    Other,
+}
+
+/// Truthful runtime power observation (#1253).
+///
+/// Distinguishes a live VMM answering `vm.info`, a proven clean stop (no
+/// tracked VMM entry and a complete `/proc` scan proves no live VMM owns the
+/// VM socket), and an unprovable/ambiguous state that callers must keep
+/// unknown and fail closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObservedVmPower {
+    /// The tracked VMM answered `vm.info` with a live state and optional
+    /// same-probe actual memory.
+    Live {
+        state: String,
+        memory_actual_bytes: Option<u64>,
+    },
+    /// No tracked VMM entry, a safe persisted runtime layout with
+    /// `vm-config.json`, a complete `/proc` socket scan proving no live VMM,
+    /// and a clean stopped/created lifecycle.
+    ProvenStopped,
+    /// Absence or state could not be proven; callers must clear/fail closed.
+    Unknown,
+}
+
 pub struct ProcessCloudHypervisorAdapter {
     chv_binary: std::path::PathBuf,
     vms: Arc<tokio::sync::RwLock<HashMap<String, VmProcess>>>,
@@ -3055,6 +3088,10 @@ pub struct ProcessCloudHypervisorAdapter {
     /// crash in that exact window.
     #[cfg(test)]
     crash_after_restore_staging: bool,
+    /// Issue #1253 test seam: inject a deterministic liveness-scan outcome
+    /// for proven-clean-stop tests without requiring a restricted `/proc`.
+    #[cfg(test)]
+    observation_scan_override: Option<UntrackedVmmScan>,
 }
 
 /// Node configuration for the guest-liveness (boot) watchdog. Mirrors
@@ -3321,6 +3358,8 @@ impl ProcessCloudHypervisorAdapter {
             migration_completion_timeout_override: None,
             #[cfg(test)]
             crash_after_restore_staging: false,
+            #[cfg(test)]
+            observation_scan_override: None,
         }
     }
 
@@ -4749,6 +4788,140 @@ impl ProcessCloudHypervisorAdapter {
             .map(|(state, memory_actual, _)| (state, memory_actual))
     }
 
+    /// Truthful runtime power observation for telemetry (#1253).
+    ///
+    /// A live `vm.info` probe is the primary truth and keeps its existing
+    /// state/memory semantics. When no live probe is possible, explicit
+    /// `Stopped` is reported only if the caller supplied a clean
+    /// stopped/created lifecycle AND this adapter can prove the VMM is gone:
+    /// no tracked entry (including crashed/dead handles), a safe persisted
+    /// runtime directory/config, a complete `/proc` scan proving no live VMM
+    /// owns the VM socket, and no concurrent lifecycle operation in flight.
+    /// Any ambiguity stays [`ObservedVmPower::Unknown`] so callers fail closed.
+    pub async fn observed_vm_power(
+        &self,
+        vm_id: &str,
+        lifecycle: VmPowerLifecycle,
+    ) -> ObservedVmPower {
+        if let Some((state, memory_actual_bytes, _)) = self.observed_vm_state_snapshot(vm_id).await
+        {
+            return ObservedVmPower::Live {
+                state,
+                memory_actual_bytes,
+            };
+        }
+        if lifecycle != VmPowerLifecycle::CleanStoppedOrCreated {
+            return ObservedVmPower::Unknown;
+        }
+        if self.prove_clean_stopped_vm(vm_id).await {
+            ObservedVmPower::ProvenStopped
+        } else {
+            ObservedVmPower::Unknown
+        }
+    }
+
+    /// Prove the VM was cleanly stopped and its VMM is absent, using the same
+    /// on-disk + `/proc` liveness evidence as `stop_already_removed_vm`:
+    /// safe id, no tracked process entry, a real runtime directory with a
+    /// persisted regular `vm-config.json`, and a completed scan that found no
+    /// live VMM owning the vm socket. Holds the per-VM lifecycle lock (or
+    /// fails closed if an operation is in flight) so start/stop/adoption races
+    /// cannot turn a transient state into `Stopped`.
+    async fn prove_clean_stopped_vm(&self, vm_id: &str) -> bool {
+        if !is_safe_resource_id(vm_id) {
+            return false;
+        }
+        let Ok(_lifecycle) = self.vm_op_lock(vm_id).try_lock_owned() else {
+            debug!(
+                vm_id = %vm_id,
+                "power observation: VM lifecycle operation in progress; keeping state unknown"
+            );
+            return false;
+        };
+        if self.vms.read().await.contains_key(vm_id) {
+            debug!(
+                vm_id = %vm_id,
+                "power observation: tracked VMM entry exists; not a proven clean stop"
+            );
+            return false;
+        }
+        let Some(vms_root) = self
+            .vms_root
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        else {
+            return false;
+        };
+        let vm_dir = vm_runtime_dir(&vms_root, vm_id);
+        let Ok(vm_dir_meta) = std::fs::symlink_metadata(&vm_dir) else {
+            return false;
+        };
+        if vm_dir_meta.file_type().is_symlink() || !vm_dir_meta.file_type().is_dir() {
+            debug!(
+                vm_id = %vm_id,
+                path = %vm_dir.display(),
+                "power observation: runtime dir is missing, a symlink, or not a directory"
+            );
+            return false;
+        }
+        let config_path = vm_config_file(&vm_dir);
+        let Ok(config_meta) = std::fs::symlink_metadata(&config_path) else {
+            return false;
+        };
+        if config_meta.file_type().is_symlink() || !config_meta.file_type().is_file() {
+            debug!(
+                vm_id = %vm_id,
+                path = %config_path.display(),
+                "power observation: persisted vm-config.json is missing, a symlink, or not a regular file"
+            );
+            return false;
+        }
+        let api_socket = vm_dir.join("vm.sock");
+        let scan = {
+            #[cfg(test)]
+            {
+                self.observation_scan_override
+                    .clone()
+                    .unwrap_or_else(|| scan_live_vmm_on_socket(&api_socket))
+            }
+            #[cfg(not(test))]
+            {
+                scan_live_vmm_on_socket(&api_socket)
+            }
+        };
+        match scan {
+            UntrackedVmmScan::None => {}
+            UntrackedVmmScan::Found(pid) => {
+                warn!(
+                    vm_id = %vm_id,
+                    pid,
+                    "power observation: live untracked VMM owns the runtime dir; refusing proven stop"
+                );
+                return false;
+            }
+            UntrackedVmmScan::Unreadable(reason) => {
+                warn!(
+                    vm_id = %vm_id,
+                    %reason,
+                    "power observation: cannot prove VMM absence; failing closed as unknown"
+                );
+                return false;
+            }
+        }
+        // Re-check after the scan: startup adoption inserts into `vms` without
+        // the per-VM lifecycle lock, so an entry appearing during the scan
+        // invalidates the absence proof.
+        if self.vms.read().await.contains_key(vm_id) {
+            debug!(
+                vm_id = %vm_id,
+                "power observation: VMM became tracked during the scan; keeping state unknown"
+            );
+            return false;
+        }
+        true
+    }
+
     /// Cloud Hypervisor's own view of a tracked VM's state together with its
     /// live virtio-balloon target (`config.balloon.size`) from the same
     /// `vm.info` response (#1254). Startup adoption seeds the mutable runtime
@@ -5127,7 +5300,13 @@ impl ProcessCloudHypervisorAdapter {
 
         let body =
             serde_json::json!({"destination_url": format!("file://{}", destination)}).to_string();
-        let status = Self::ch_api_mutating_request(
+        // Preserve the post-send ambiguity contract: a pre-connect failure
+        // stays `Io`, while a lost/hung/malformed reply after delivery is
+        // `OutcomeUnknown`. A definitive non-2xx reply is an attributable
+        // `Internal` error carrying the status and a bounded/sanitized copy of
+        // the Cloud Hypervisor error body so the operator can diagnose why the
+        // VMM refused the snapshot.
+        let (status, response_body) = Self::ch_api_request_with_body_post_send_unknown(
             &api_socket,
             "PUT",
             "/api/v1/vm.snapshot",
@@ -5135,7 +5314,14 @@ impl ProcessCloudHypervisorAdapter {
             "vm.snapshot",
         )
         .await?;
-        Self::expect_status(status, "vm.snapshot")?;
+        if status != 200 && status != 204 {
+            let diagnostic = bounded_ch_api_response_body(&response_body);
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "vm.snapshot returned unexpected status {status} for vm {vm_id} destination {destination}: {diagnostic}"
+                ),
+            });
+        }
         Ok(())
     }
 
@@ -21692,9 +21878,12 @@ mod tests {
     use super::LiveDiskState;
     use super::LiveNetState;
     use super::MigrationTlsStage;
+    use super::ObservedVmPower;
     use super::ProcessCloudHypervisorAdapter;
     use super::ProducerTestGate;
     use super::SerialTransport;
+    use super::UntrackedVmmScan;
+    use super::VmPowerLifecycle;
     use super::VmProcess;
     use super::VmmChild;
     use super::BROADCASTER_START_TIMEOUT;
@@ -31053,6 +31242,8 @@ done
         vm_resize: Arc<std::sync::Mutex<(u16, String)>>,
         vm_boot: Arc<std::sync::Mutex<(u16, String)>>,
         vm_nmi: Arc<std::sync::Mutex<(u16, String)>>,
+        vm_snapshot: Arc<std::sync::Mutex<(u16, String)>>,
+        vm_snapshot_create_artifacts: Arc<std::sync::Mutex<bool>>,
         vm_add_disk: Arc<std::sync::Mutex<(u16, String)>>,
         vm_add_disk_applies: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
         vm_add_disk_drop: Arc<std::sync::Mutex<bool>>,
@@ -31101,6 +31292,8 @@ done
                 vm_info_omit_device_tree: Arc::new(std::sync::Mutex::new(false)),
                 vm_boot: Arc::new(std::sync::Mutex::new((204, String::new()))),
                 vm_nmi: Arc::new(std::sync::Mutex::new((204, String::new()))),
+                vm_snapshot: Arc::new(std::sync::Mutex::new((204, String::new()))),
+                vm_snapshot_create_artifacts: Arc::new(std::sync::Mutex::new(false)),
                 vm_add_disk: Arc::new(std::sync::Mutex::new((204, String::new()))),
                 vm_add_disk_applies: Arc::new(std::sync::Mutex::new(None)),
                 vm_add_disk_drop: Arc::new(std::sync::Mutex::new(false)),
@@ -31140,6 +31333,8 @@ done
             let vm_info_omit_device_tree = handle.vm_info_omit_device_tree.clone();
             let vm_boot = handle.vm_boot.clone();
             let vm_nmi = handle.vm_nmi.clone();
+            let vm_snapshot = handle.vm_snapshot.clone();
+            let vm_snapshot_create_artifacts = handle.vm_snapshot_create_artifacts.clone();
             let vm_add_disk = handle.vm_add_disk.clone();
             let vm_add_disk_applies = handle.vm_add_disk_applies.clone();
             let vm_add_disk_drop = handle.vm_add_disk_drop.clone();
@@ -31562,9 +31757,61 @@ done
                                 continue;
                             }
                             _ => {
-                                let _ = conn.write_all(
-                                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
-                                );
+                                if endpoint == "vm.snapshot" {
+                                    let (status, body) = vm_snapshot.lock().unwrap().clone();
+                                    if (200..300).contains(&status)
+                                        && *vm_snapshot_create_artifacts.lock().unwrap()
+                                    {
+                                        let request_body = request
+                                            .split_once("\r\n\r\n")
+                                            .map(|(_, body)| body)
+                                            .unwrap_or("");
+                                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(
+                                            request_body.trim(),
+                                        ) {
+                                            if let Some(destination) = parsed
+                                                .get("destination_url")
+                                                .and_then(|value| value.as_str())
+                                                .and_then(|url| url.strip_prefix("file://"))
+                                            {
+                                                let destination = std::path::Path::new(destination);
+                                                let _ = std::fs::create_dir_all(destination);
+                                                let _ = std::fs::write(
+                                                    destination.join("config.json"),
+                                                    b"{}",
+                                                );
+                                                let _ = std::fs::write(
+                                                    destination.join("memory-ranges"),
+                                                    b"snapshot-memory",
+                                                );
+                                                let _ = std::fs::write(
+                                                    destination.join("state.json"),
+                                                    b"{}",
+                                                );
+                                            }
+                                        }
+                                    }
+                                    let reason = match status {
+                                        200 => "OK",
+                                        204 => "No Content",
+                                        400 => "Bad Request",
+                                        409 => "Conflict",
+                                        500 => "Internal Server Error",
+                                        _ => "Response",
+                                    };
+                                    let _ = conn.write_all(
+                                        format!(
+                                            "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\n\r\n{}",
+                                            body.len(),
+                                            body
+                                        )
+                                        .as_bytes(),
+                                    );
+                                } else {
+                                    let _ = conn.write_all(
+                                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+                                    );
+                                }
                             }
                         }
                     } else {
@@ -31717,6 +31964,17 @@ done
 
         fn set_vm_nmi_response(&self, status: u16, body: &str) {
             *self.vm_nmi.lock().unwrap() = (status, body.to_string());
+        }
+
+        fn set_vm_snapshot_response(&self, status: u16, body: &str) {
+            *self.vm_snapshot.lock().unwrap() = (status, body.to_string());
+        }
+
+        /// Model Cloud Hypervisor v53 creating `config.json`,
+        /// `memory-ranges`, and `state.json` inside the pre-created
+        /// destination leaf on successful `vm.snapshot`.
+        fn create_snapshot_artifacts_on_success(&self) {
+            *self.vm_snapshot_create_artifacts.lock().unwrap() = true;
         }
 
         fn request_payloads(&self) -> Vec<String> {
@@ -41046,6 +41304,105 @@ done
         assert!(mock.request_count("PUT /api/v1/vm.pause") >= 1);
         assert!(mock.request_count("PUT /api/v1/vm.snapshot") >= 1);
         assert!(mock.request_count("PUT /api/v1/vm.resume") >= 1);
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// A definitive non-2xx `vm.snapshot` response is an attributable
+    /// `Internal` error carrying the status and a bounded/sanitized copy of
+    /// the Cloud Hypervisor error body; 200 is accepted alongside 204, and a
+    /// post-send lost reply remains `OutcomeUnknown`.
+    #[tokio::test]
+    async fn snapshot_vm_non_2xx_surfaces_bounded_ch_error_body() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-snapshot-error-body";
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+
+        let oversized = format!(
+            "{{\"error\":\"snapshot rejected\"}}\n\t{}",
+            "x".repeat(2000)
+        );
+        mock.set_vm_snapshot_response(409, &oversized);
+        let destination = "/var/lib/chv/snapshots/snap-rejected";
+        let error = adapter
+            .snapshot_vm(vm_id, destination, Some("op-snap-rejected"))
+            .await
+            .expect_err("non-2xx snapshot response must fail");
+        let ChvError::Internal { reason } = &error else {
+            panic!("expected deterministic Internal error, got {error:?}");
+        };
+        assert!(
+            reason.contains("vm.snapshot returned unexpected status 409"),
+            "error must carry endpoint/status: {reason}"
+        );
+        assert!(
+            reason.contains(vm_id) && reason.contains(destination),
+            "error must attribute the rejected vm/destination: {reason}"
+        );
+        assert!(
+            reason.contains("snapshot rejected"),
+            "error must surface the Cloud Hypervisor response body: {reason}"
+        );
+        assert!(
+            reason.contains("...<truncated>"),
+            "oversized CH body must be bounded/truncated: {reason}"
+        );
+        assert!(
+            !reason.contains('\n') && !reason.contains('\t'),
+            "CH body must be sanitized of control characters: {reason:?}"
+        );
+        assert!(
+            reason.len() < 1024,
+            "CH error diagnostic must stay bounded: {} bytes",
+            reason.len()
+        );
+        assert_eq!(mock.request_count("PUT /api/v1/vm.snapshot"), 1);
+
+        mock.set_vm_snapshot_response(200, "");
+        adapter
+            .snapshot_vm(vm_id, destination, Some("op-snap-ok"))
+            .await
+            .expect("200 snapshot response must be accepted");
+        assert_eq!(mock.request_count("PUT /api/v1/vm.snapshot"), 2);
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// Successful `vm.snapshot` sends the file destination URL and leaves
+    /// the Cloud Hypervisor-created artifacts (`config.json`, `memory-ranges`,
+    /// `state.json`) inside the pre-created destination leaf.
+    #[tokio::test]
+    async fn snapshot_vm_success_leaves_ch_artifacts_in_the_precreated_leaf() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-snapshot-artifacts";
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        mock.create_snapshot_artifacts_on_success();
+
+        let destination = crate::restore_marker::resolve_new_snapshot_destination(
+            dir.path(),
+            vm_id,
+            "snap-artifacts",
+        )
+        .expect("destination leaf must be pre-created");
+        let destination_text = destination.to_string_lossy().into_owned();
+        adapter
+            .snapshot_vm(vm_id, &destination_text, Some("op-snap-artifacts"))
+            .await
+            .expect("snapshot must succeed");
+
+        assert!(destination.join("config.json").is_file());
+        assert_eq!(
+            std::fs::read(destination.join("memory-ranges")).unwrap(),
+            b"snapshot-memory"
+        );
+        assert!(destination.join("state.json").is_file());
+        let payloads = mock.request_payloads();
+        assert!(
+            payloads
+                .iter()
+                .any(|body| body.contains(&format!("file://{destination_text}"))),
+            "vm.snapshot body must contain the confined file destination: {payloads:?}"
+        );
         teardown_watchdog_vm(&adapter, vm_id).await;
     }
 
@@ -54187,6 +54544,247 @@ while True:
         );
         teardown_watchdog_vm(&adapter, vm_id).await;
         teardown_watchdog_vm(&adapter_missing, vm_id_missing).await;
+    }
+
+    fn write_observed_power_config(vm_dir: &Path) {
+        std::fs::create_dir_all(vm_dir).unwrap();
+        std::fs::write(
+            vm_config_file(vm_dir),
+            serde_json::json!({
+                "cpus": { "boot_vcpus": 1, "max_vcpus": 1 },
+                "disks": [],
+                "net": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn observed_vm_power_reports_live_vm_info_unchanged() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-power-live";
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 4).await;
+        mock.set_vm_info_state("Running");
+        mock.set_vm_info_compute(1, 1, 4096, None, 0);
+        mock.set_vm_info_memory_actual(3072);
+
+        assert_eq!(
+            adapter
+                .observed_vm_power(vm_id, VmPowerLifecycle::Other)
+                .await,
+            ObservedVmPower::Live {
+                state: "Running".to_string(),
+                memory_actual_bytes: Some(3072),
+            },
+            "live vm.info state and actual memory stay unchanged"
+        );
+
+        // A live answer wins even when the lifecycle hint would allow a
+        // proven stop: the hypervisor's live state is primary truth.
+        mock.set_vm_info_state("Paused");
+        assert_eq!(
+            adapter
+                .observed_vm_power(vm_id, VmPowerLifecycle::CleanStoppedOrCreated)
+                .await,
+            ObservedVmPower::Live {
+                state: "Paused".to_string(),
+                memory_actual_bytes: Some(3072),
+            }
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn observed_vm_power_proves_clean_stop_without_tracked_vmm() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime_root = dir.path().join("runtime");
+        let vm_id = "vm-power-stopped";
+        write_observed_power_config(&runtime_root.join("vms").join(vm_id));
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+
+        assert_eq!(
+            adapter
+                .observed_vm_power(vm_id, VmPowerLifecycle::CleanStoppedOrCreated)
+                .await,
+            ObservedVmPower::ProvenStopped,
+            "persisted config + no tracked/live VMM + clean lifecycle proves stop"
+        );
+        assert_eq!(
+            adapter
+                .observed_vm_power(vm_id, VmPowerLifecycle::Other)
+                .await,
+            ObservedVmPower::Unknown,
+            "absence without a clean stopped/created lifecycle stays unknown"
+        );
+    }
+
+    #[tokio::test]
+    async fn observed_vm_power_fails_closed_on_untracked_live_vmm() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime_root = dir.path().join("runtime");
+        let vm_id = "vm-power-untracked-live";
+        let vm_dir = runtime_root.join("vms").join(vm_id);
+        write_observed_power_config(&vm_dir);
+        let api_socket = vm_dir.join("vm.sock");
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+
+        let mut standin = spawn_shell_standin("sleep 30; true", &api_socket);
+        let pid = standin.id().expect("stand-in pid");
+        wait_for_cmdline_containing(pid, &api_socket.to_string_lossy()).await;
+        assert_eq!(
+            adapter
+                .observed_vm_power(vm_id, VmPowerLifecycle::CleanStoppedOrCreated)
+                .await,
+            ObservedVmPower::Unknown,
+            "a live untracked VMM owning the socket must never report Stopped"
+        );
+        reap_shell_standin(&mut standin, pid).await;
+    }
+
+    #[tokio::test]
+    async fn observed_vm_power_fails_closed_on_tracked_dead_vmm() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime_root = dir.path().join("runtime");
+        let vm_id = "vm-power-tracked-dead";
+        let vm_dir = runtime_root.join("vms").join(vm_id);
+        write_observed_power_config(&vm_dir);
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+        insert_entry(&adapter, vm_id, &vm_dir, false).await;
+
+        assert_eq!(
+            adapter
+                .observed_vm_power(vm_id, VmPowerLifecycle::CleanStoppedOrCreated)
+                .await,
+            ObservedVmPower::Unknown,
+            "a tracked crashed/dead VMM handle is not a proven clean stop"
+        );
+        adapter.vms.write().await.remove(vm_id);
+    }
+
+    #[tokio::test]
+    async fn observed_vm_power_fails_closed_on_unreadable_or_found_scan() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime_root = dir.path().join("runtime");
+        let vm_id = "vm-power-scan";
+        write_observed_power_config(&runtime_root.join("vms").join(vm_id));
+        let mut adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+
+        for scan in [
+            UntrackedVmmScan::Unreadable("cannot read /proc: hidepid".to_string()),
+            UntrackedVmmScan::Found(4242),
+        ] {
+            adapter.observation_scan_override = Some(scan);
+            assert_eq!(
+                adapter
+                    .observed_vm_power(vm_id, VmPowerLifecycle::CleanStoppedOrCreated)
+                    .await,
+                ObservedVmPower::Unknown,
+                "unreadable or live-found scans must fail closed"
+            );
+        }
+        adapter.observation_scan_override = Some(UntrackedVmmScan::None);
+        assert_eq!(
+            adapter
+                .observed_vm_power(vm_id, VmPowerLifecycle::CleanStoppedOrCreated)
+                .await,
+            ObservedVmPower::ProvenStopped
+        );
+    }
+
+    #[tokio::test]
+    async fn observed_vm_power_fails_closed_on_missing_or_unsafe_layout() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime_root = dir.path().join("runtime");
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+
+        // Missing persisted config.
+        let missing_config = runtime_root.join("vms").join("vm-no-config");
+        std::fs::create_dir_all(&missing_config).unwrap();
+        assert_eq!(
+            adapter
+                .observed_vm_power("vm-no-config", VmPowerLifecycle::CleanStoppedOrCreated)
+                .await,
+            ObservedVmPower::Unknown
+        );
+
+        // Symlinked config must be rejected (no-follow).
+        let symlink_config_dir = runtime_root.join("vms").join("vm-symlink-config");
+        std::fs::create_dir_all(&symlink_config_dir).unwrap();
+        let external_config = dir.path().join("external-config.json");
+        std::fs::write(&external_config, b"{}").unwrap();
+        std::os::unix::fs::symlink(&external_config, vm_config_file(&symlink_config_dir)).unwrap();
+        assert_eq!(
+            adapter
+                .observed_vm_power("vm-symlink-config", VmPowerLifecycle::CleanStoppedOrCreated)
+                .await,
+            ObservedVmPower::Unknown
+        );
+
+        // Symlinked runtime dir must be rejected (no-follow).
+        let external_vm_dir = dir.path().join("external-vm-dir");
+        write_observed_power_config(&external_vm_dir);
+        std::os::unix::fs::symlink(
+            &external_vm_dir,
+            runtime_root.join("vms").join("vm-symlink-dir"),
+        )
+        .unwrap();
+        assert_eq!(
+            adapter
+                .observed_vm_power("vm-symlink-dir", VmPowerLifecycle::CleanStoppedOrCreated)
+                .await,
+            ObservedVmPower::Unknown
+        );
+
+        // Unsafe identifier never resolves a path.
+        assert_eq!(
+            adapter
+                .observed_vm_power("../vm-escape", VmPowerLifecycle::CleanStoppedOrCreated)
+                .await,
+            ObservedVmPower::Unknown
+        );
+
+        // Adapter without an adopted runtime root cannot prove absence.
+        let unadopted = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        assert_eq!(
+            unadopted
+                .observed_vm_power("vm-no-config", VmPowerLifecycle::CleanStoppedOrCreated)
+                .await,
+            ObservedVmPower::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn observed_vm_power_fails_closed_while_lifecycle_op_is_in_flight() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime_root = dir.path().join("runtime");
+        let vm_id = "vm-power-lifecycle";
+        write_observed_power_config(&runtime_root.join("vms").join(vm_id));
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+
+        let lock = adapter.vm_op_lock(vm_id);
+        let guard = lock.lock_owned().await;
+        assert_eq!(
+            adapter
+                .observed_vm_power(vm_id, VmPowerLifecycle::CleanStoppedOrCreated)
+                .await,
+            ObservedVmPower::Unknown,
+            "a lifecycle operation in flight makes absence transient/unknown"
+        );
+        drop(guard);
+        assert_eq!(
+            adapter
+                .observed_vm_power(vm_id, VmPowerLifecycle::CleanStoppedOrCreated)
+                .await,
+            ObservedVmPower::ProvenStopped
+        );
     }
 
     /// #1254 review (finding 2): startup adoption reads the live balloon

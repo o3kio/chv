@@ -40,7 +40,8 @@ use crate::adapter::{
     VmConfig, VmDiskConfig, VmNicConfig,
 };
 use crate::restore_marker::{
-    self, MarkerReadError, RestoreMarker, RestorePhase, SnapshotDestinationError,
+    self, MarkerReadError, RestoreMarker, RestorePhase, SnapshotDestinationCleanup,
+    SnapshotDestinationError,
 };
 use cellhv_core_executor::{CoreVmRuntime, RuntimeFailure};
 use cellhv_core_operations::{
@@ -1607,6 +1608,43 @@ impl CloudHypervisorCoreRuntime {
             RuntimeFailure::Ambiguous
         } else {
             Self::map_err(error)
+        }
+    }
+
+    /// Best-effort fail-closed cleanup of the pre-created destination leaf
+    /// after a DEFINITE pre-snapshot or Cloud Hypervisor failure. Only a
+    /// provably empty real directory is removed; partial artifacts, symlinks,
+    /// and ambiguous/raced leaves are preserved and logged. Cleanup failures
+    /// never mask the primary snapshot failure.
+    fn cleanup_empty_snapshot_destination_after_failure(
+        &self,
+        vm_id: &str,
+        operation_id: &str,
+        snapshot_name: &str,
+    ) {
+        match restore_marker::cleanup_empty_snapshot_destination(
+            &self.runtime_dir,
+            vm_id,
+            snapshot_name,
+        ) {
+            Ok(SnapshotDestinationCleanup::Removed | SnapshotDestinationCleanup::Missing) => {}
+            Ok(SnapshotDestinationCleanup::Preserved) => {
+                warn!(
+                    vm_id = %vm_id,
+                    operation_id = %operation_id,
+                    snapshot_name = %snapshot_name,
+                    "preserving non-empty or ambiguous snapshot destination left by failed snapshot"
+                );
+            }
+            Err(error) => {
+                warn!(
+                    vm_id = %vm_id,
+                    operation_id = %operation_id,
+                    snapshot_name = %snapshot_name,
+                    error = %error,
+                    "failed to clean up empty snapshot destination; preserving it for inspection"
+                );
+            }
         }
     }
 
@@ -7278,11 +7316,10 @@ impl CloudHypervisorCoreRuntime {
         // accepted a path straight into `file://{destination}`. Confine it to
         // this VM's snapshot root before any hypervisor effect: structural
         // validation runs before directory creation, traversal is no-follow,
-        // and an existing destination leaf (including a symlink) is refused
-        // at check time. Residual same-host TOCTOU: the hypervisor later
-        // reopens the returned pathname, so a writer able to race the
-        // snapshot root between this check and Cloud Hypervisor's create is
-        // not atomically excluded.
+        // and the destination leaf is created atomically with mkdirat and
+        // reopened O_DIRECTORY|O_NOFOLLOW, so a pre-existing or concurrently
+        // planted leaf (including a symlink) is refused rather than reused.
+        // Cloud Hypervisor then writes into the already-created confined leaf.
         let destination = restore_marker::resolve_new_snapshot_destination(
             &self.runtime_dir,
             vm_id.as_str(),
@@ -7318,14 +7355,35 @@ impl CloudHypervisorCoreRuntime {
             }
             Err(SnapshotVmFailure::Inspect(error)) => {
                 self.refresh_observed_power_state(vm_id.as_str()).await;
+                if !Self::snapshot_error_is_ambiguous(&error) {
+                    self.cleanup_empty_snapshot_destination_after_failure(
+                        vm_id.as_str(),
+                        op_id,
+                        &snapshot_name,
+                    );
+                }
                 Err(Self::map_err(error))
             }
             Err(SnapshotVmFailure::Pause(error)) => {
                 self.refresh_observed_power_state(vm_id.as_str()).await;
+                if !Self::snapshot_error_is_ambiguous(&error) {
+                    self.cleanup_empty_snapshot_destination_after_failure(
+                        vm_id.as_str(),
+                        op_id,
+                        &snapshot_name,
+                    );
+                }
                 Err(Self::map_snapshot_lifecycle_err(error))
             }
             Err(SnapshotVmFailure::Snapshot(error)) => {
                 self.refresh_observed_power_state(vm_id.as_str()).await;
+                if !Self::snapshot_error_is_ambiguous(&error) {
+                    self.cleanup_empty_snapshot_destination_after_failure(
+                        vm_id.as_str(),
+                        op_id,
+                        &snapshot_name,
+                    );
+                }
                 Err(Self::map_snapshot_lifecycle_err(error))
             }
             Err(SnapshotVmFailure::Resume(error)) => {
@@ -7376,6 +7434,17 @@ impl CloudHypervisorCoreRuntime {
                     );
                     Err(RuntimeFailure::Ambiguous)
                 } else {
+                    if snapshot_error.is_some() {
+                        // The snapshot itself was a definite failure before
+                        // the fence refused resume; only an empty leaf may be
+                        // reclaimed. A successful snapshot (None) keeps its
+                        // artifacts.
+                        self.cleanup_empty_snapshot_destination_after_failure(
+                            vm_id.as_str(),
+                            op_id,
+                            &snapshot_name,
+                        );
+                    }
                     warn!(
                         vm_id = vm_id.as_str(),
                         operation_id = op_id,

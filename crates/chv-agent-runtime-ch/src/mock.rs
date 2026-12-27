@@ -1469,6 +1469,12 @@ pub struct MockCloudHypervisorAdapter {
     /// Typed one-shot `snapshot_vm` failure. Consumed on use, without
     /// recording the snapshot call/artifact.
     pub next_snapshot_error: Arc<Mutex<Option<ChvError>>>,
+    /// When true, the next `snapshot_vm` failure first writes a partial
+    /// `memory-ranges` artifact into the destination leaf, modelling a
+    /// Cloud Hypervisor failure after starting the snapshot write. Core must
+    /// preserve that non-empty leaf rather than cleaning it up. Consumed on
+    /// use.
+    pub snapshot_partial_artifact_on_failure: Arc<Mutex<bool>>,
     /// VM ids passed to `pause_vm`, in call order.
     pub pause_calls: Arc<Mutex<Vec<String>>>,
     /// VM ids passed to `inject_nmi`, in call order. NMI never changes VM
@@ -1760,6 +1766,13 @@ impl MockCloudHypervisorAdapter {
     /// Arm a one-shot typed `snapshot_vm` failure.
     pub fn fail_next_snapshot_with(&self, error: ChvError) {
         *self.next_snapshot_error.lock().unwrap() = Some(error);
+    }
+
+    /// Arm a one-shot `snapshot_vm` failure that first writes a partial
+    /// `memory-ranges` artifact into the destination leaf.
+    pub fn fail_next_snapshot_leaving_partial_artifact(&self, error: ChvError) {
+        *self.next_snapshot_error.lock().unwrap() = Some(error);
+        *self.snapshot_partial_artifact_on_failure.lock().unwrap() = true;
     }
 
     /// Arm a one-shot typed `update_vm_compute` failure.
@@ -2679,10 +2692,19 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         _operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
         let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
-        if let Some(error) = self.next_snapshot_error.lock().unwrap().take() {
+        let partial =
+            std::mem::take(&mut *self.snapshot_partial_artifact_on_failure.lock().unwrap());
+        let next_error = self.next_snapshot_error.lock().unwrap().take();
+        let forced_failure = std::mem::take(&mut *self.fail_snapshot.lock().unwrap());
+        if partial && (next_error.is_some() || forced_failure) {
+            let destination = std::path::Path::new(destination);
+            let _ = std::fs::create_dir_all(destination);
+            let _ = std::fs::write(destination.join("memory-ranges"), b"partial-snapshot");
+        }
+        if let Some(error) = next_error {
             return Err(error);
         }
-        if std::mem::take(&mut *self.fail_snapshot.lock().unwrap()) {
+        if forced_failure {
             return Err(ChvError::Internal {
                 reason: "forced snapshot failure (fail_snapshot knob)".to_string(),
             });

@@ -7249,6 +7249,10 @@ async fn snapshot_vm_accepts_an_absolute_destination_inside_the_snapshot_root() 
     )
     .expect("canonical snapshot root");
     let expected = canonical_root.join("snap-abs");
+    assert!(
+        expected.is_dir(),
+        "the confined destination leaf must be pre-created before the hypervisor call"
+    );
     assert_eq!(
         h.adapter.lifecycle_calls.lock().unwrap().clone(),
         vec![format!(
@@ -7341,6 +7345,10 @@ async fn snapshot_vm_pauses_snapshots_and_resumes_a_running_guest() {
         Some("Running"),
         "the guest must be running after the snapshot"
     );
+    assert!(
+        std::path::Path::new(&dest).is_dir(),
+        "a successful snapshot keeps its destination leaf for the artifacts"
+    );
 }
 
 #[tokio::test]
@@ -7383,6 +7391,7 @@ async fn failed_running_vm_snapshot_still_resumes_the_guest() {
         vm_id: VmId::new("vm-e04-fail").expect("vm id"),
         snapshot_name: "vm-e04-fail".to_string(),
     };
+    let dest = snapshot_destination(&h, "vm-e04-fail", "vm-e04-fail");
     let result = h
         .runtime
         .execute(entry(
@@ -7412,6 +7421,67 @@ async fn failed_running_vm_snapshot_still_resumes_the_guest() {
             .get("vm-e04-fail")
             .map(String::as_str),
         Some("Running")
+    );
+    assert!(
+        h.adapter.snapshot_calls.lock().unwrap().is_empty(),
+        "a failed snapshot must not be recorded as a successful snapshot call"
+    );
+    assert!(
+        !std::path::Path::new(&dest).exists(),
+        "a definite CH failure with no artifacts must remove the empty pre-created leaf"
+    );
+}
+
+/// Defect A: a definite CH snapshot failure that left a partial artifact in
+/// the destination leaf preserves that leaf fail-closed (never deletes guest
+/// data) and leaves the host/runtime bookkeeping unchanged.
+#[tokio::test]
+async fn snapshot_vm_definite_failure_preserves_partial_artifacts() {
+    let h = harness(None);
+    h.adapter.seed_vm("vm-e04-partial", "Stopped");
+    h.adapter
+        .fail_next_snapshot_leaving_partial_artifact(ChvError::Internal {
+            reason: "vm.snapshot returned unexpected status 500: partial".to_string(),
+        });
+    let command = MutationCommand::SnapshotVm {
+        vm_id: VmId::new("vm-e04-partial").expect("vm id"),
+        snapshot_name: "vm-e04-partial".to_string(),
+    };
+    let dest = snapshot_destination(&h, "vm-e04-partial", "vm-e04-partial");
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::SnapshotVm,
+            "vm-e04-partial",
+            "op-vm-snap-partial",
+            envelope(command),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Internal)),
+        "a definite CH failure must surface Internal, got {result:?}"
+    );
+    let dest = std::path::Path::new(&dest);
+    assert!(
+        dest.join("memory-ranges").is_file(),
+        "partial artifacts must be preserved, not recursively deleted"
+    );
+    assert_eq!(
+        std::fs::read(dest.join("memory-ranges")).unwrap(),
+        b"partial-snapshot"
+    );
+    assert!(h.adapter.snapshot_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.pause_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get("vm-e04-partial")
+            .map(String::as_str),
+        Some("Stopped"),
+        "the guest state must remain unchanged"
     );
 }
 
@@ -7637,6 +7707,11 @@ async fn snapshot_vm_pause_refusal_is_typed_and_skips_snapshot_and_resume() {
             .map(String::as_str),
         Some("Running"),
         "the guest state is unchanged by the refused pause"
+    );
+    let dest = snapshot_destination(&h, "vm-e04-pause-refused", "vm-e04-pause-refused");
+    assert!(
+        !std::path::Path::new(&dest).exists(),
+        "a definite pre-snapshot failure removes the empty pre-created leaf"
     );
 }
 
@@ -7975,6 +8050,7 @@ async fn snapshot_vm_typed_ambiguous_snapshot_failure_still_resumes_the_guest() 
         vm_id: VmId::new("vm-e04-snap-unknown").expect("vm id"),
         snapshot_name: "snap-unknown".to_string(),
     };
+    let dest = snapshot_destination(&h, "vm-e04-snap-unknown", "snap-unknown");
     let result = h
         .runtime
         .execute(entry(
@@ -8005,6 +8081,10 @@ async fn snapshot_vm_typed_ambiguous_snapshot_failure_still_resumes_the_guest() 
             .map(String::as_str),
         Some("Running"),
         "the guest is resumed even though the snapshot outcome is ambiguous"
+    );
+    assert!(
+        std::path::Path::new(&dest).is_dir(),
+        "an ambiguous snapshot outcome must preserve the destination leaf for inspection"
     );
 }
 

@@ -571,8 +571,17 @@ async fn vm_snapshot_create_derives_memory_metadata_from_vm_state() {
         let snapshot_id = response["snapshot_id"]
             .as_str()
             .expect("snapshot create returns minted snapshot_id");
-        let (description, includes_memory): (String, i64) = sqlx::query_as(
-            "SELECT description, includes_memory FROM vm_snapshots WHERE snapshot_id = ?",
+        let (
+            description,
+            includes_memory,
+            row_status,
+            operation_id,
+            snapshot_path,
+            dispatch_correlation_id,
+        ): (String, i64, String, Option<String>, String, Option<String>) = sqlx::query_as(
+            "SELECT description, includes_memory, status, operation_id, snapshot_path, \
+                    dispatch_correlation_id \
+             FROM vm_snapshots WHERE snapshot_id = ?",
         )
         .bind(snapshot_id)
         .fetch_one(&state.pool)
@@ -582,6 +591,22 @@ async fn vm_snapshot_create_derives_memory_metadata_from_vm_state() {
         assert_eq!(
             includes_memory, expected_includes_memory,
             "{runtime_status}/{health_status:?}/{observed_power:?}: includes_memory must come from VM state, not the client payload"
+        );
+        assert_eq!(row_status, "creating");
+        assert_eq!(
+            operation_id.as_deref(),
+            Some(response["task_id"].as_str().unwrap_or_default()),
+            "{runtime_status}/{health_status:?}/{observed_power:?}: accepted dispatch must durably link the row to its task"
+        );
+        assert_eq!(
+            dispatch_correlation_id.as_deref(),
+            Some(snapshot_path.as_str()),
+            "{runtime_status}/{health_status:?}/{observed_power:?}: creating row must durably carry its dispatch correlation"
+        );
+        assert_eq!(
+            snapshot_path,
+            format!("/var/lib/chv/agent/vms/abc123/snapshots/{snapshot_id}"),
+            "dispatch correlation must equal the unique snapshot destination sent to the control plane"
         );
         assert_eq!(
             mutations.calls().len(),
@@ -647,6 +672,67 @@ async fn vm_snapshot_restore_forwards_optional_expected_generation() {
             "{suffix}: mutation service must receive the parsed generation"
         );
     }
+}
+
+#[tokio::test]
+async fn vm_snapshot_restore_accepts_explicit_observed_stopped_after_clean_stop() {
+    let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+    let state = build_state(mutations.clone()).await;
+    let token = seed_snapshot(&state).await;
+    // Core-managed shape after a producer-side proven clean stop: health is
+    // Unknown (not measured) but the explicit observed power is Stopped.
+    sqlx::query(
+        "UPDATE vm_observed_state SET runtime_status = 'Stopped', \
+         health_status = 'Unknown', observed_power_state = 'Stopped' \
+         WHERE vm_id = 'vm-snap-1'",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed explicit observed Stopped");
+
+    let (status, response) =
+        post_restore(state, &token, serde_json::json!({"snapshot_id": "snap-1"})).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["accepted"], serde_json::json!(true));
+    assert_eq!(
+        mutations.calls().len(),
+        1,
+        "explicit observed Stopped must pass the power gate and dispatch restore"
+    );
+}
+
+#[tokio::test]
+async fn vm_snapshot_restore_still_refuses_unknown_observed_power() {
+    let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+    let state = build_state(mutations.clone()).await;
+    let token = seed_snapshot(&state).await;
+    // Desired/runtime Stopped with no explicit observation and unknown
+    // health must remain fail-closed: desired state is never proof. This is
+    // also the immediate post-`StopVm` window before the next telemetry tick
+    // persists the producer-side proven `Stopped` observation.
+    sqlx::query(
+        "UPDATE vm_observed_state SET runtime_status = 'Stopped', \
+         health_status = 'Unknown', observed_power_state = NULL \
+         WHERE vm_id = 'vm-snap-1'",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed unknown observed power");
+
+    let (status, response) =
+        post_restore(state, &token, serde_json::json!({"snapshot_id": "snap-1"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert!(
+        response["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unknown (core-managed)"),
+        "{response}"
+    );
+    assert!(
+        mutations.calls().is_empty(),
+        "unknown observed power must never dispatch restore"
+    );
 }
 
 #[tokio::test]
@@ -1292,6 +1378,547 @@ async fn vm_snapshot_delete_without_matching_pin_is_unchanged() {
     let other_path = runtime_dir.join("vms/vm-snap-1/snapshots/snap-2");
     let pin = valid_restore_pin(&other_path);
     write_restore_pin(&runtime_dir, "vm-snap-1", &pin);
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/snapshots/delete",
+        &token,
+        serde_json::json!({"snapshot_id": "snap-1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(snapshot_row_count(&state, "snap-1").await, 0);
+    assert!(!snapshot_path.exists());
+}
+
+async fn seed_snapshot_operation(
+    state: &AppState,
+    operation_id: &str,
+    status: &str,
+    resource_id: Option<&str>,
+    error_code: Option<&str>,
+    error_message: Option<&str>,
+) {
+    sqlx::query(
+        "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+              status, error_code, error_message) \
+         VALUES (?, ?, 'vm', ?, 'SnapshotVm', ?, ?, ?)",
+    )
+    .bind(operation_id)
+    .bind(format!("idem-{operation_id}"))
+    .bind(resource_id)
+    .bind(status)
+    .bind(error_code)
+    .bind(error_message)
+    .execute(&state.pool)
+    .await
+    .expect("seed snapshot operation");
+}
+
+async fn insert_snapshot_row(
+    state: &AppState,
+    snapshot_id: &str,
+    vm_id: &str,
+    status: &str,
+    operation_id: Option<&str>,
+    snapshot_path: &str,
+) {
+    sqlx::query(
+        "INSERT INTO vm_snapshots \
+             (snapshot_id, vm_id, name, description, snapshot_path, status, operation_id) \
+         VALUES (?, ?, ?, 'test snapshot', ?, ?, ?)",
+    )
+    .bind(snapshot_id)
+    .bind(vm_id)
+    .bind(snapshot_id)
+    .bind(snapshot_path)
+    .bind(status)
+    .bind(operation_id)
+    .execute(&state.pool)
+    .await
+    .expect("seed snapshot row");
+}
+
+async fn insert_unlinked_correlated_snapshot_row(
+    state: &AppState,
+    snapshot_id: &str,
+    vm_id: &str,
+    snapshot_path: &str,
+) {
+    sqlx::query(
+        "INSERT INTO vm_snapshots \
+             (snapshot_id, vm_id, name, description, snapshot_path, status, \
+              dispatch_correlation_id) \
+         VALUES (?, ?, ?, 'test snapshot', ?, 'creating', ?)",
+    )
+    .bind(snapshot_id)
+    .bind(vm_id)
+    .bind(snapshot_id)
+    .bind(snapshot_path)
+    .bind(snapshot_path)
+    .execute(&state.pool)
+    .await
+    .expect("seed unlinked correlated snapshot row");
+}
+
+async fn seed_snapshot_operation_with_correlation(
+    state: &AppState,
+    operation_id: &str,
+    status: &str,
+    resource_id: Option<&str>,
+    error_code: Option<&str>,
+    error_message: Option<&str>,
+    correlation_id: &str,
+) {
+    sqlx::query(
+        "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+              status, error_code, error_message, correlation_id) \
+         VALUES (?, ?, 'vm', ?, 'SnapshotVm', ?, ?, ?, ?)",
+    )
+    .bind(operation_id)
+    .bind(format!("idem-{operation_id}"))
+    .bind(resource_id)
+    .bind(status)
+    .bind(error_code)
+    .bind(error_message)
+    .bind(correlation_id)
+    .execute(&state.pool)
+    .await
+    .expect("seed correlated snapshot operation");
+}
+
+async fn snapshot_row(
+    state: &AppState,
+    snapshot_id: &str,
+) -> (String, Option<String>, Option<String>) {
+    sqlx::query_as(
+        "SELECT status, error_code, error_message FROM vm_snapshots WHERE snapshot_id = ?",
+    )
+    .bind(snapshot_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("snapshot row status")
+}
+
+#[tokio::test]
+async fn vm_snapshot_list_reconciles_terminal_operations_and_fails_closed() {
+    let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+    let state = build_state(mutations).await;
+    let token = seed_snapshot(&state).await;
+
+    // Turn the seeded ready row back into a linked creating row whose
+    // SnapshotVm operation is terminal Succeeded.
+    sqlx::query(
+        "UPDATE vm_snapshots SET status = 'creating', operation_id = 'op-succeed' \
+         WHERE snapshot_id = 'snap-1'",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    seed_snapshot_operation(
+        &state,
+        "op-succeed",
+        "Succeeded",
+        Some("vm-snap-1"),
+        None,
+        None,
+    )
+    .await;
+    seed_snapshot_operation(
+        &state,
+        "op-fail",
+        "Failed",
+        Some("vm-snap-1"),
+        Some("CH_SNAPSHOT_FAILED"),
+        Some("Cloud Hypervisor destination is not a directory"),
+    )
+    .await;
+    seed_snapshot_operation(
+        &state,
+        "op-running",
+        "Running",
+        Some("vm-snap-1"),
+        None,
+        None,
+    )
+    .await;
+    seed_snapshot_operation(
+        &state,
+        "op-wrong-vm",
+        "Succeeded",
+        Some("vm-other"),
+        None,
+        None,
+    )
+    .await;
+    for (id, status, operation) in [
+        ("snap-fail", "creating", Some("op-fail")),
+        ("snap-running", "creating", Some("op-running")),
+        ("snap-missing", "creating", Some("op-missing")),
+        ("snap-wrong-vm", "creating", Some("op-wrong-vm")),
+        ("snap-legacy", "creating", None),
+    ] {
+        let path = format!("/var/lib/chv/vms/vm-snap-1/snapshots/{id}");
+        insert_snapshot_row(&state, id, "vm-snap-1", status, operation, &path).await;
+    }
+
+    for pass in 0..2 {
+        let (status, response) = post_json(
+            state.clone(),
+            "/v1/vms/snapshots",
+            &token,
+            serde_json::json!({ "vm_id": "vm-snap-1" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "pass {pass}: {response}");
+        let items = response["items"].as_array().expect("items");
+        let by_id = |id: &str| {
+            items
+                .iter()
+                .find(|item| item["snapshot_id"] == serde_json::json!(id))
+                .unwrap_or_else(|| panic!("pass {pass}: missing {id}: {response}"))
+        };
+        assert_eq!(by_id("snap-1")["status"], "ready", "pass {pass}");
+        assert_eq!(by_id("snap-fail")["status"], "failed", "pass {pass}");
+        assert_eq!(
+            by_id("snap-fail")["error_code"],
+            serde_json::json!("CH_SNAPSHOT_FAILED"),
+            "pass {pass}"
+        );
+        assert_eq!(
+            by_id("snap-fail")["error_message"],
+            serde_json::json!("Cloud Hypervisor destination is not a directory"),
+            "pass {pass}"
+        );
+        for id in [
+            "snap-running",
+            "snap-missing",
+            "snap-wrong-vm",
+            "snap-legacy",
+        ] {
+            assert_eq!(
+                by_id(id)["status"],
+                "creating",
+                "pass {pass}: {id} must fail closed as creating"
+            );
+        }
+    }
+    assert_eq!(snapshot_row(&state, "snap-1").await.0, "ready");
+    assert_eq!(snapshot_row(&state, "snap-fail").await.0, "failed");
+    assert_eq!(snapshot_row(&state, "snap-legacy").await.0, "creating");
+}
+
+#[tokio::test]
+async fn vm_snapshot_list_recovers_accepted_crash_and_fails_rejected_crash_only_after_dispatch() {
+    let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+    let state = build_state(mutations.clone()).await;
+    let token = seed_snapshot(&state).await;
+    let accepted_path = "/var/lib/chv/agent/vms/vm-snap-1/snapshots/snap-unlinked-accept";
+    let rejected_path = "/var/lib/chv/agent/vms/vm-snap-1/snapshots/snap-unlinked-reject";
+    let ambiguous_path = "/var/lib/chv/agent/vms/vm-snap-1/snapshots/snap-unlinked-ambiguous";
+
+    // Crash after control-plane accept but before the BFF link UPDATE: the
+    // durable correlation recovers the exact Succeeded operation.
+    insert_unlinked_correlated_snapshot_row(
+        &state,
+        "snap-unlinked-accept",
+        "vm-snap-1",
+        accepted_path,
+    )
+    .await;
+    seed_snapshot_operation_with_correlation(
+        &state,
+        "op-unlinked-accept",
+        "Succeeded",
+        Some("vm-snap-1"),
+        None,
+        None,
+        accepted_path,
+    )
+    .await;
+
+    // Crash after control-plane rejection (or before acceptance) with no
+    // operation row and no active in-process dispatch: fail-secure cleanup.
+    insert_unlinked_correlated_snapshot_row(
+        &state,
+        "snap-unlinked-reject",
+        "vm-snap-1",
+        rejected_path,
+    )
+    .await;
+
+    // Ambiguous duplicate operations sharing one correlation stay creating.
+    insert_unlinked_correlated_snapshot_row(
+        &state,
+        "snap-unlinked-ambiguous",
+        "vm-snap-1",
+        ambiguous_path,
+    )
+    .await;
+    for operation_id in ["op-ambiguous-a", "op-ambiguous-b"] {
+        seed_snapshot_operation_with_correlation(
+            &state,
+            operation_id,
+            "Succeeded",
+            Some("vm-snap-1"),
+            None,
+            None,
+            ambiguous_path,
+        )
+        .await;
+    }
+
+    for pass in 0..2 {
+        let (status, response) = post_json(
+            state.clone(),
+            "/v1/vms/snapshots",
+            &token,
+            serde_json::json!({ "vm_id": "vm-snap-1" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "pass {pass}: {response}");
+        let items = response["items"].as_array().expect("items");
+        let by_id = |id: &str| {
+            items
+                .iter()
+                .find(|item| item["snapshot_id"] == serde_json::json!(id))
+                .unwrap_or_else(|| panic!("pass {pass}: missing {id}: {response}"))
+        };
+
+        let accepted = by_id("snap-unlinked-accept");
+        assert_eq!(accepted["status"], "ready", "pass {pass}: {accepted}");
+        assert_eq!(
+            accepted["operation_id"],
+            serde_json::json!("op-unlinked-accept"),
+            "pass {pass}: {accepted}"
+        );
+        assert_eq!(accepted["size_bytes"], serde_json::json!(0));
+
+        let rejected = by_id("snap-unlinked-reject");
+        assert_eq!(rejected["status"], "failed", "pass {pass}: {rejected}");
+        assert_eq!(
+            rejected["error_code"],
+            serde_json::json!("DISPATCH_UNLINKED"),
+            "pass {pass}: {rejected}"
+        );
+        assert!(rejected["operation_id"].is_null());
+        assert_eq!(rejected["size_bytes"], serde_json::json!(0));
+
+        let ambiguous = by_id("snap-unlinked-ambiguous");
+        assert_eq!(ambiguous["status"], "creating", "pass {pass}: {ambiguous}");
+        assert!(ambiguous["operation_id"].is_null());
+    }
+
+    // The recovered accepted row restores; the failed rejected row refuses
+    // restore and never dispatches.
+    let (status, response) = post_restore(
+        state.clone(),
+        &token,
+        serde_json::json!({"snapshot_id": "snap-unlinked-accept"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(mutations.calls().len(), 1);
+    let (status, response) = post_restore(
+        state.clone(),
+        &token,
+        serde_json::json!({"snapshot_id": "snap-unlinked-reject"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert_eq!(
+        mutations.calls().len(),
+        1,
+        "failed rejected row must not dispatch restore"
+    );
+}
+
+#[tokio::test]
+async fn vm_snapshot_restore_reconciles_and_refuses_non_ready_rows() {
+    let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+    let state = build_state(mutations.clone()).await;
+    let token = seed_snapshot(&state).await;
+
+    // Legacy unlinked creating row fails closed.
+    sqlx::query("UPDATE vm_snapshots SET status = 'creating', operation_id = NULL WHERE snapshot_id = 'snap-1'")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let (status, response) = post_restore(
+        state.clone(),
+        &token,
+        serde_json::json!({"snapshot_id": "snap-1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert!(
+        response["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("creating"),
+        "{response}"
+    );
+    assert!(mutations.calls().is_empty());
+
+    // Linked terminal failure converges to failed and refuses restore with
+    // the bounded error detail, never dispatching.
+    sqlx::query("UPDATE vm_snapshots SET operation_id = 'op-fail' WHERE snapshot_id = 'snap-1'")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    seed_snapshot_operation(
+        &state,
+        "op-fail",
+        "Failed",
+        Some("vm-snap-1"),
+        Some("CH_SNAPSHOT_FAILED"),
+        Some("destination failed"),
+    )
+    .await;
+    let (status, response) = post_restore(
+        state.clone(),
+        &token,
+        serde_json::json!({"snapshot_id": "snap-1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    let message = response["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("failed") && message.contains("CH_SNAPSHOT_FAILED"),
+        "{response}"
+    );
+    assert!(mutations.calls().is_empty());
+    assert_eq!(snapshot_row(&state, "snap-1").await.0, "failed");
+
+    // Linked Succeeded converges to ready and then restores normally.
+    sqlx::query(
+        "UPDATE vm_snapshots SET status = 'creating', error_code = NULL, error_message = NULL, \
+         operation_id = 'op-succeed' WHERE snapshot_id = 'snap-1'",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    seed_snapshot_operation(
+        &state,
+        "op-succeed",
+        "Succeeded",
+        Some("vm-snap-1"),
+        None,
+        None,
+    )
+    .await;
+    let (status, response) = post_restore(
+        state.clone(),
+        &token,
+        serde_json::json!({"snapshot_id": "snap-1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(mutations.calls().len(), 1);
+    assert_eq!(snapshot_row(&state, "snap-1").await.0, "ready");
+}
+
+#[tokio::test]
+async fn vm_snapshot_delete_refuses_creating_and_cleans_failed_rows() {
+    let temp = tempfile::tempdir().expect("runtime tempdir");
+    let runtime_dir = temp.path().to_path_buf();
+    let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+    let state = build_state_with_runtime_dir(mutations.clone(), runtime_dir.clone()).await;
+    let snapshot_path = runtime_dir.join("vms/vm-snap-1/snapshots/snap-1");
+    let token = seed_snapshot_with_path(&state, &snapshot_path).await;
+    seed_snapshot_artifact(&snapshot_path);
+
+    // Creating (in-flight or legacy) refuses delete and keeps row/artifact.
+    for operation_id in [None, Some("op-running")] {
+        sqlx::query("UPDATE vm_snapshots SET status = 'creating', operation_id = ? WHERE snapshot_id = 'snap-1'")
+            .bind(operation_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let (status, response) = post_json(
+            state.clone(),
+            "/v1/vms/snapshots/delete",
+            &token,
+            serde_json::json!({"snapshot_id": "snap-1"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{operation_id:?}: {response}");
+        assert_eq!(snapshot_row_count(&state, "snap-1").await, 1);
+        assert!(snapshot_path.join("state.json").exists());
+    }
+    seed_snapshot_operation(
+        &state,
+        "op-running",
+        "Running",
+        Some("vm-snap-1"),
+        None,
+        None,
+    )
+    .await;
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/snapshots/delete",
+        &token,
+        serde_json::json!({"snapshot_id": "snap-1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert_eq!(snapshot_row_count(&state, "snap-1").await, 1);
+    assert!(snapshot_path.join("state.json").exists());
+
+    // Unrecognized status also fails closed.
+    sqlx::query("UPDATE vm_snapshots SET status = 'bogus', operation_id = NULL WHERE snapshot_id = 'snap-1'")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/snapshots/delete",
+        &token,
+        serde_json::json!({"snapshot_id": "snap-1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert_eq!(snapshot_row_count(&state, "snap-1").await, 1);
+
+    // Failed rows are the cleanup path: delete removes row and artifact.
+    sqlx::query("UPDATE vm_snapshots SET status = 'failed' WHERE snapshot_id = 'snap-1'")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/snapshots/delete",
+        &token,
+        serde_json::json!({"snapshot_id": "snap-1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(snapshot_row_count(&state, "snap-1").await, 0);
+    assert!(!snapshot_path.exists());
+    assert!(mutations.calls().is_empty());
+
+    // A linked Succeeded creating row converges to ready and then deletes.
+    insert_snapshot_row(
+        &state,
+        "snap-1",
+        "vm-snap-1",
+        "creating",
+        Some("op-succeed"),
+        &snapshot_path.to_string_lossy(),
+    )
+    .await;
+    seed_snapshot_artifact(&snapshot_path);
+    seed_snapshot_operation(
+        &state,
+        "op-succeed",
+        "Succeeded",
+        Some("vm-snap-1"),
+        None,
+        None,
+    )
+    .await;
     let (status, response) = post_json(
         state.clone(),
         "/v1/vms/snapshots/delete",
