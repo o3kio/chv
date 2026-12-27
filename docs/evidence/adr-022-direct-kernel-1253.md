@@ -436,7 +436,7 @@ UI, or capability-token behavior was changed.
 | Wrapper run interval (UTC) | `2026-12-27T14:00:26Z` to `2026-12-27T14:07:16Z`; scenario export finished `14:07:09Z` |
 | Run log | `/tmp/opencode/qual-1253-fullstack/live-run.log`, sha256 `9a9946e473e8d5fd365c6daf329011d2366069d0b6604115d67b5e5fe583f9f2` |
 | Evidence export | `/tmp/opencode/qual-1253-fullstack/artifacts/run-20261227T140109Z/` (consoles, markers, persisted state/config/store snapshots, VM dirs, DB backups, logs) |
-| Scenario result | `scenario_rc=0`, `qual_errors=0`, `qual_warnings=0`, 260 `[QUAL][PASS]` lines before teardown |
+| Scenario result | `scenario_rc=0`, `qual_errors=0`, `qual_warnings=0`, 255 `[QUAL][PASS]` lines before teardown (260 total in `live-run.log`, including 5 teardown PASS lines) |
 | Lab workdir | `/tmp/opencode/qual-1253-fullstack` (external harness/logs/artifacts; no committed dependency) |
 
 Candidate release binary sha256 values:
@@ -544,9 +544,12 @@ un-synced guest writes and made no product change.
   `d0ba87df3f28b7a906d7d687a1d1dbe4` (`qual-fw-ubuntu-1253`) booted through
   firmware with fresh markers on initial boot
   (`b6bb4637-ee38-4711-afa6-84bcbf46be95`), guest reboot on the same CH PID
-  `2983191` (`deb6fafd-c4c4-4783-b156-f01562893bdb`), graceful stop, and
-  second start on fresh CH PID `2986449`
-  (`663d80bf-08b2-4b18-b336-b8c0aaa4dd39`). Persisted `vm-config.json` sha256
+  `2983191` (`deb6fafd-c4c4-4783-b156-f01562893bdb`), and second start on
+  fresh CH PID `2986449` (`663d80bf-08b2-4b18-b336-b8c0aaa4dd39`). Graceful
+  stop reaped the CH process and retained the post-reboot manifest/marker
+  (boot_id `deb6fafd-c4c4-4783-b156-f01562893bdb`) for stopped-stage
+  verification, while stop/start preserved persisted identity. Persisted
+  `vm-config.json` sha256
   `4c7a09b272dfb33007a994ca855e5c0722f782502dbe59f684c65142234f3112` and
   `vm-boot-identity.json` sha256
   `dacf31c5e662bd61c5e69b81e4ba4387b9173877cb60bdf1d1c691474b64c2ac`
@@ -568,9 +571,12 @@ un-synced guest writes and made no product change.
   with fresh markers on initial boot
   (`4886f38a-1bb4-4377-af08-f942c65ac63f`, kernel
   `6.1.0-59-cloud-amd64`, root `/dev/vda1`), guest reboot on the same CH PID
-  `2987952` (`6e99f823-ce28-4b38-9d49-cf5dc9ef0ead`), graceful stop, and
-  second start on fresh CH PID `2992147`
-  (`679929c1-bc70-4eb6-9b98-90ad609045e1`). Persisted `vm-config.json` sha256
+  `2987952` (`6e99f823-ce28-4b38-9d49-cf5dc9ef0ead`), and second start on
+  fresh CH PID `2992147` (`679929c1-bc70-4eb6-9b98-90ad609045e1`). Graceful
+  stop reaped the CH process and retained the post-reboot manifest/marker
+  (boot_id `6e99f823-ce28-4b38-9d49-cf5dc9ef0ead`) for stopped-stage
+  verification, while stop/start preserved persisted identity. Persisted
+  `vm-config.json` sha256
   `575d8575749a86b4d50bc3422d87adcd68209156ca5c8a255bc3217489e7bc84` and
   `vm-boot-identity.json` sha256
   `067e84fef6ed3b5ff4534fcde0fdab57c48f936c5289524ddf6939e8b96b670c`
