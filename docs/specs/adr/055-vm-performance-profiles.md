@@ -446,7 +446,11 @@ Implementation non-claims are recorded in
   before desired-state mutation; shared-migration preflight token absence on
   either source or destination refuses `MIGRATION_HUGE_PAGE_UNSUPPORTED`
   before journaling; the CP never sends explicit hugepage-size fields to a
-  non-advertising agent. The token is advertised only by slice-2
+  non-advertising agent. Desired-state dispatch resolves the persisted
+  hugepage columns from the raw `vms` row (including a succeeded-delete
+  tombstone and deleted-id reuse that retains hugepage columns), matching
+  spec construction rather than the tombstone-filtering `live_vms` view. The
+  token is advertised only by slice-2
   Core-managed/core-native agents; explicit legacy authority advertises no
   token. Generated Rust is produced by the workspace build and is never
   hand-edited.
@@ -512,14 +516,20 @@ Implementation non-claims are recorded in
 - **Atomic revalidation.** Start/restore/standby/materialization revalidates
   inside a node-local serialized critical section with a fresh host probe and
   Core `BEGIN IMMEDIATE`: `sum(reserved_pages(size)) <= total_pages(size)`,
-  and before materializing a VMM whose pages are not already held by its live
-  VMM, `free_pages(size) >= pages_for_this_vm`. Parallel
-  create/start/restore/standby attempts are serialized so only one can consume
-  remaining capacity; each VMM materialization path revalidates in that
-  node-local serialized critical section with a fresh host probe and Core
-  `BEGIN IMMEDIATE` and refuses `HUGE_PAGE_CAPACITY_EXHAUSTED` before any VMM
-  materialization. CP shared-migration preflight is limited to read-only
-  inventory-based fast-fail from persisted fresh inventory facts (pool exists,
+  and before materializing a new VMM whose pages are not already held by a
+  runtime-proven live VMM, `free_pages(size) >= pages_for_this_vm`. Durable
+  `observed_power_state` alone is never proof of a live VMM owner: stale
+  `Running`/`Paused` after VMM death still requires fresh free pages.
+  Start/reboot/resume reuse the existing reservation only when actual
+  adapter/socket-owner liveness proves that VMM is still live; create,
+  migration destination, fresh restore, and dead-retry restore always require
+  fresh free pages. Parallel create/start/restore/standby attempts are
+  serialized so only one can consume remaining capacity; each VMM
+  materialization path revalidates in that node-local serialized critical
+  section with a fresh host probe and Core `BEGIN IMMEDIATE` and refuses
+  `HUGE_PAGE_CAPACITY_EXHAUSTED` before any VMM materialization. CP
+  shared-migration preflight is limited to read-only inventory-based fast-fail
+  from persisted fresh inventory facts (pool exists,
   supported size, policy match, conservative host total/free check) because
   persisted `NodeInventory` carries host pool facts but no Core durable
   reservation projection; CP preflight never claims or substitutes for durable

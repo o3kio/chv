@@ -34,22 +34,52 @@ impl VmHugepagePolicy {
 }
 
 /// Resolve the persisted hugepage columns for a VM without mutation.
+///
+/// Reads through `live_vms`, so a succeeded `DeleteVm` tombstone is reported
+/// as `NotFound`. Callers that gate raw-row desired-state dispatch must use
+/// [`load_vm_hugepage_policy_including_tombstones`] instead.
 pub(crate) async fn load_vm_hugepage_policy(
     pool: &StorePool,
     vm_id: &str,
 ) -> Result<VmHugepagePolicy, ChvError> {
-    let row: Option<(Option<bool>, Option<i64>, Option<i64>)> = sqlx::query_as(
+    load_vm_hugepage_policy_with_scope(pool, vm_id, false).await
+}
+
+/// Resolve the persisted hugepage columns from the raw `vms` row, including a
+/// succeeded-delete tombstone. `build_agent_vm_spec_inner` reads raw `vms` +
+/// `vm_desired_state`, so capability gating must inspect the same row rather
+/// than letting a tombstone (or deleted-id reuse that preserves the retained
+/// hugepage columns) bypass the node capability check.
+pub(crate) async fn load_vm_hugepage_policy_including_tombstones(
+    pool: &StorePool,
+    vm_id: &str,
+) -> Result<VmHugepagePolicy, ChvError> {
+    load_vm_hugepage_policy_with_scope(pool, vm_id, true).await
+}
+
+async fn load_vm_hugepage_policy_with_scope(
+    pool: &StorePool,
+    vm_id: &str,
+    include_tombstones: bool,
+) -> Result<VmHugepagePolicy, ChvError> {
+    let sql = if include_tombstones {
+        r#"SELECT v.hv_memory_hugepages, v.hv_memory_hugepage_size_bytes, vds.memory_bytes
+           FROM vms v
+           LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+           WHERE v.vm_id = ?"#
+    } else {
         r#"SELECT v.hv_memory_hugepages, v.hv_memory_hugepage_size_bytes, vds.memory_bytes
            FROM live_vms v
            LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
-           WHERE v.vm_id = ?"#,
-    )
-    .bind(vm_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| ChvError::Internal {
-        reason: format!("failed to read VM hugepage policy for {vm_id}: {e}"),
-    })?;
+           WHERE v.vm_id = ?"#
+    };
+    let row: Option<(Option<bool>, Option<i64>, Option<i64>)> = sqlx::query_as(sql)
+        .bind(vm_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("failed to read VM hugepage policy for {vm_id}: {e}"),
+        })?;
     let Some((memory_hugepages, size_bytes, memory_bytes)) = row else {
         return Err(ChvError::NotFound {
             resource: "vm".to_string(),

@@ -671,6 +671,24 @@ pub(crate) fn enforce_migration_admission(
     check_admission(conn, &owners, snapshot, requested, require_free)
 }
 
+/// #1256 slice 2: runtime-supplied evidence for materialization-time
+/// admission revalidation. Durable `observed_power_state` alone is never
+/// trusted for free-page admission: stale `Running`/`Paused` after VMM death
+/// must still require fresh free pages before any new VMM is materialized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HugePageMaterializationEvidence {
+    /// No live VMM is proven to own the VM's hugepage allocation. The
+    /// materialization path must have `free_pages >= requested_pages` before
+    /// creating/respawning/restoring a VMM.
+    RequiresFreePages,
+    /// The runtime proved a live VMM already owns this VM's hugepage
+    /// allocation (adapter `vm_info` or the `/proc` socket-owner probe), and
+    /// this operation only mutates that existing VMM. Start/reboot/resume may
+    /// reuse the reservation without fresh free pages; create/migrate/restore
+    /// materialization still always requires free pages.
+    ProvenLiveVmmOwner,
+}
+
 /// #1256 slice 2: materialization-time admission revalidation. The runtime
 /// holds its node-local materialization lock around this check and the actual
 /// VMM materialization call, so parallel create/start/restore/standby attempts
@@ -680,6 +698,7 @@ pub(crate) fn enforce_materialization_admission(
     conn: &Connection,
     vm_id: &str,
     operation_kind: OperationKind,
+    evidence: HugePageMaterializationEvidence,
     snapshot: Option<&HugePageHostSnapshot>,
 ) -> Result<()> {
     let owners = collect_owner_definitions(conn)?;
@@ -690,23 +709,11 @@ pub(crate) fn enforce_materialization_admission(
     if effective_hugepage_policy(definition).is_none() {
         return Ok(());
     }
-    let observed: Option<ObservedPowerState> = conn
-        .query_row(
-            "SELECT observed_power_state FROM vms WHERE vm_id=?1",
-            [definition.id.as_str()],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .and_then(|raw| super::parse_observed_power_state(&raw).ok());
     let require_free = match operation_kind {
-        OperationKind::CreateVm | OperationKind::MigrateVm => true,
-        OperationKind::StartVm
-        | OperationKind::RebootVm
-        | OperationKind::ResumeVm
-        | OperationKind::RestoreSnapshot => !matches!(
-            observed,
-            Some(ObservedPowerState::Running | ObservedPowerState::Paused)
-        ),
+        OperationKind::CreateVm | OperationKind::MigrateVm | OperationKind::RestoreSnapshot => true,
+        OperationKind::StartVm | OperationKind::RebootVm | OperationKind::ResumeVm => {
+            evidence != HugePageMaterializationEvidence::ProvenLiveVmmOwner
+        }
         _ => return Ok(()),
     };
     let Some(snapshot) = snapshot else {

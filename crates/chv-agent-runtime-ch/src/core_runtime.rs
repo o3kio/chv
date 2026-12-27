@@ -45,8 +45,8 @@ use crate::restore_marker::{
 use cellhv_core_executor::{CoreVmRuntime, RuntimeFailure};
 use cellhv_core_operations::{
     AuthorityActorError, AuthorityHandle, CanonicalRequest, ErrorClass,
-    MigrationCancellationOutcome, MigrationRecord, MutationCommand, OperationJournalEntry,
-    OperationServiceError,
+    HugePageMaterializationEvidence, MigrationCancellationOutcome, MigrationRecord,
+    MutationCommand, OperationJournalEntry, OperationServiceError,
 };
 use cellhv_core_types::{
     canonical_request_fingerprint, migration_cancel_operation_id, migration_operation_id,
@@ -963,10 +963,15 @@ impl CloudHypervisorCoreRuntime {
     /// admission (fresh host probe + Core `BEGIN IMMEDIATE`) before the adapter
     /// materializes a VMM. The returned guard must be held until the adapter
     /// materialization call completes so concurrent attempts serialize.
+    ///
+    /// `evidence` is runtime-derived evidence of whether a live VMM already
+    /// owns the VM's hugepage allocation; durable `observed_power_state`
+    /// alone is never treated as live-owner proof.
     async fn begin_hugepage_materialization(
         &self,
         vm_id: &str,
         operation_kind: OperationKind,
+        evidence: HugePageMaterializationEvidence,
     ) -> std::result::Result<tokio::sync::MutexGuard<'_, ()>, MaterializationRevalidationError>
     {
         let guard = self.materialization_lock.lock().await;
@@ -976,13 +981,92 @@ impl CloudHypervisorCoreRuntime {
             // authority before the executor claims any operation.
             return Ok(guard);
         };
+        self.revalidate_hugepage_materialization_under_guard(
+            &guard,
+            authority,
+            vm_id,
+            operation_kind,
+            evidence,
+        )
+        .await?;
+        Ok(guard)
+    }
+
+    /// Acquire the materialization lock and revalidate start/reboot/resume
+    /// admission. Most operations are decided by the conservative
+    /// `RequiresFreePages` check first (which also short-circuits VMs without
+    /// effective hugepage policy without an extra adapter probe). Only when
+    /// that check refuses capacity exhaustion do we probe actual VMM liveness
+    /// (adapter `vm_info` corroborated by the runtime-dir `/proc` socket-owner
+    /// scan) and retry with `ProvenLiveVmmOwner`. A dead, missing, or unknown
+    /// VMM keeps the capacity refusal; durable `observed_power_state` is never
+    /// consulted as live-owner proof.
+    async fn begin_hugepage_materialization_with_live_probe(
+        &self,
+        vm_id: &str,
+        operation_kind: OperationKind,
+    ) -> std::result::Result<tokio::sync::MutexGuard<'_, ()>, MaterializationRevalidationError>
+    {
+        let guard = self.materialization_lock.lock().await;
+        let Some(authority) = self.bound_migration_authority() else {
+            return Ok(guard);
+        };
+        let refusal = match self
+            .revalidate_hugepage_materialization_under_guard(
+                &guard,
+                authority.clone(),
+                vm_id,
+                operation_kind,
+                HugePageMaterializationEvidence::RequiresFreePages,
+            )
+            .await
+        {
+            Ok(()) => return Ok(guard),
+            Err(error) => error,
+        };
+        let capacity_refusal = matches!(
+            &refusal,
+            MaterializationRevalidationError::Refused { code, .. }
+                if code == "HUGE_PAGE_CAPACITY_EXHAUSTED"
+        );
+        if !capacity_refusal {
+            return Err(refusal);
+        }
+        let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
+        let evidence = match self.probe_marker_vm_liveness(vm_id, &vm_dir).await {
+            CoreMarkerVmProbe::Live { .. } | CoreMarkerVmProbe::LiveWithoutInfo { .. } => {
+                HugePageMaterializationEvidence::ProvenLiveVmmOwner
+            }
+            CoreMarkerVmProbe::ProvenDead | CoreMarkerVmProbe::Unknown { .. } => {
+                return Err(refusal);
+            }
+        };
+        self.revalidate_hugepage_materialization_under_guard(
+            &guard,
+            authority,
+            vm_id,
+            operation_kind,
+            evidence,
+        )
+        .await?;
+        Ok(guard)
+    }
+
+    async fn revalidate_hugepage_materialization_under_guard(
+        &self,
+        _guard: &tokio::sync::MutexGuard<'_, ()>,
+        authority: AuthorityHandle,
+        vm_id: &str,
+        operation_kind: OperationKind,
+        evidence: HugePageMaterializationEvidence,
+    ) -> std::result::Result<(), MaterializationRevalidationError> {
         let parsed = VmId::new(vm_id)
             .map_err(|_| MaterializationRevalidationError::Other(RuntimeFailure::InvalidRequest))?;
         match authority
-            .revalidate_hugepage_materialization(parsed, operation_kind)
+            .revalidate_hugepage_materialization(parsed, operation_kind, evidence)
             .await
         {
-            Ok(()) => Ok(guard),
+            Ok(()) => Ok(()),
             Err(error) => Err(Self::map_materialization_revalidation_error(error)),
         }
     }
@@ -1688,7 +1772,11 @@ impl CloudHypervisorCoreRuntime {
         // serialized materialization critical section before any VMM/runtime
         // side effect, and hold it through VMM materialization.
         let _hugepage_materialization_guard = self
-            .begin_hugepage_materialization(vm_id, OperationKind::CreateVm)
+            .begin_hugepage_materialization(
+                vm_id,
+                OperationKind::CreateVm,
+                HugePageMaterializationEvidence::RequiresFreePages,
+            )
             .await
             .map_err(MaterializationRevalidationError::into_failure)?;
         let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
@@ -5556,7 +5644,7 @@ impl CloudHypervisorCoreRuntime {
             .as_str();
         self.consult_resume_fence(vm_id, op_id).await?;
         let _hugepage_materialization_guard = self
-            .begin_hugepage_materialization(vm_id, OperationKind::ResumeVm)
+            .begin_hugepage_materialization_with_live_probe(vm_id, OperationKind::ResumeVm)
             .await
             .map_err(MaterializationRevalidationError::into_failure)?;
         if let Err(error) = self.adapter.resume_vm(vm_id, Some(op_id)).await {
@@ -5581,7 +5669,7 @@ impl CloudHypervisorCoreRuntime {
         self.consult_start_fence(vm_id, op_id).await?;
         let _hugepage_materialization_guard = if revalidate_materialization {
             Some(
-                self.begin_hugepage_materialization(vm_id, OperationKind::StartVm)
+                self.begin_hugepage_materialization_with_live_probe(vm_id, OperationKind::StartVm)
                     .await
                     .map_err(MaterializationRevalidationError::into_failure)?,
             )
@@ -5629,7 +5717,7 @@ impl CloudHypervisorCoreRuntime {
             OperationKind::RebootVm => {
                 self.consult_start_fence(vm_id, op_id).await?;
                 let _hugepage_materialization_guard = self
-                    .begin_hugepage_materialization(vm_id, OperationKind::RebootVm)
+                    .begin_hugepage_materialization_with_live_probe(vm_id, OperationKind::RebootVm)
                     .await
                     .map_err(MaterializationRevalidationError::into_failure)?;
                 if let Err(error) = self.adapter.reboot_vm(vm_id, Some(op_id)).await {
@@ -7530,8 +7618,16 @@ impl CloudHypervisorCoreRuntime {
         })?;
         match marker {
             None => {
+                // A marker-less restore always materializes a fresh VMM (the
+                // adapter refuses if a live VMM already exists), so it must
+                // require fresh free pages regardless of a durable observed
+                // Running/Paused row.
                 let _hugepage_materialization_guard = self
-                    .begin_hugepage_materialization(vm_id.as_str(), OperationKind::RestoreSnapshot)
+                    .begin_hugepage_materialization(
+                        vm_id.as_str(),
+                        OperationKind::RestoreSnapshot,
+                        HugePageMaterializationEvidence::RequiresFreePages,
+                    )
                     .await
                     .map_err(MaterializationRevalidationError::into_failure)?;
                 Self::write_restore_marker_file(
@@ -7604,6 +7700,7 @@ impl CloudHypervisorCoreRuntime {
                             .begin_hugepage_materialization(
                                 vm_id.as_str(),
                                 OperationKind::RestoreSnapshot,
+                                HugePageMaterializationEvidence::RequiresFreePages,
                             )
                             .await
                             .map_err(MaterializationRevalidationError::into_failure)?;
@@ -7662,6 +7759,7 @@ impl CloudHypervisorCoreRuntime {
                                     .begin_hugepage_materialization(
                                         vm_id.as_str(),
                                         OperationKind::RestoreSnapshot,
+                                        HugePageMaterializationEvidence::RequiresFreePages,
                                     )
                                     .await
                                     .map_err(MaterializationRevalidationError::into_failure)?;
@@ -11974,7 +12072,11 @@ impl CloudHypervisorCoreRuntime {
         // pre-send cleanup path (adapter_created=false), and releases the
         // staging reservation only under proven cleanup.
         let _hugepage_materialization_guard = match self
-            .begin_hugepage_materialization(vm_id.as_str(), OperationKind::MigrateVm)
+            .begin_hugepage_materialization(
+                vm_id.as_str(),
+                OperationKind::MigrateVm,
+                HugePageMaterializationEvidence::RequiresFreePages,
+            )
             .await
         {
             Ok(guard) => guard,

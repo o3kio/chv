@@ -84,7 +84,14 @@ migration destination standby), the runtime enters its node-local serialized
 materialization critical section, takes a fresh host hugepage probe, and
 revalidates durable reservation and free-page admission in Core `BEGIN
 IMMEDIATE`; refusal is typed `HUGE_PAGE_CAPACITY_EXHAUSTED` before the VMM
-materialization call. Other tuning changes remain refused before journaling.
+materialization call. The free-page requirement is based on actual live-VMM
+probe/ownership evidence rather than durable `observed_power_state` alone, so
+stale `Running`/`Paused` rows with dead or missing VMMs still require fresh
+free pages for start respawn, fresh restore, and dead restore retries; only a
+runtime-proven live VMM may reuse its reservation for start/reboot/resume.
+`CreateVm`, migration destination standby, fresh restore, and dead restore
+retries always require fresh free pages. Other tuning changes remain refused
+before journaling.
 Stopped/non-running
 compute updates atomically persist verified next-boot compute config; running
 VMs already at target converge without a VMM side effect; running VMs needing

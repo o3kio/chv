@@ -12,12 +12,12 @@ pub use authority_actor::{
 use cellhv_core_store::{AcceptOperation, CoreStore, RecoveryAssessmentRecord};
 pub use cellhv_core_store::{
     Acceptance, AcceptedOperation, AssessmentDisposition, HostRecord, HugePageHostSnapshot,
-    HugePagePoolSnapshot, HugePageProbeStatus, HugePageReservationOwner,
-    HugePageReservationProjection, LatestCreateState, MigrationCancellation,
-    MigrationCancellationOutcome, MigrationDestinationStaging, MigrationDisposition,
-    MigrationRecord, MigrationStartFence, OperationJournalEntry, RecoveryClassification,
-    RecoveryDisposition, HUGEPAGE_INVENTORY_FUTURE_SKEW_MS, HUGEPAGE_INVENTORY_STALE_AFTER_MS,
-    HUGEPAGE_INVENTORY_STALE_AFTER_SECONDS,
+    HugePageMaterializationEvidence, HugePagePoolSnapshot, HugePageProbeStatus,
+    HugePageReservationOwner, HugePageReservationProjection, LatestCreateState,
+    MigrationCancellation, MigrationCancellationOutcome, MigrationDestinationStaging,
+    MigrationDisposition, MigrationRecord, MigrationStartFence, OperationJournalEntry,
+    RecoveryClassification, RecoveryDisposition, HUGEPAGE_INVENTORY_FUTURE_SKEW_MS,
+    HUGEPAGE_INVENTORY_STALE_AFTER_MS, HUGEPAGE_INVENTORY_STALE_AFTER_SECONDS,
 };
 pub type HugePageProbeProvider = std::sync::Arc<dyn Fn() -> HugePageHostSnapshot + Send + Sync>;
 use cellhv_core_types::{
@@ -1119,10 +1119,11 @@ impl OperationService {
         &mut self,
         vm_id: &VmId,
         operation_kind: OperationKind,
+        evidence: HugePageMaterializationEvidence,
     ) -> Result<()> {
         let snapshot = self.hugepage_probe.as_ref().map(|provider| provider());
         self.store
-            .revalidate_hugepage_materialization(vm_id, operation_kind, snapshot.as_ref())
+            .revalidate_hugepage_materialization(vm_id, operation_kind, evidence, snapshot.as_ref())
             .map_err(map_migration_store_error)
     }
 
@@ -11857,10 +11858,18 @@ mod tests {
                 .expect("unexpected extra materialization probe")
         }));
         service
-            .revalidate_hugepage_materialization(&vm_a.id, OperationKind::StartVm)
+            .revalidate_hugepage_materialization(
+                &vm_a.id,
+                OperationKind::StartVm,
+                HugePageMaterializationEvidence::RequiresFreePages,
+            )
             .unwrap();
         let error = service
-            .revalidate_hugepage_materialization(&vm_b.id, OperationKind::StartVm)
+            .revalidate_hugepage_materialization(
+                &vm_b.id,
+                OperationKind::StartVm,
+                HugePageMaterializationEvidence::RequiresFreePages,
+            )
             .unwrap_err();
         assert!(
             matches!(error, OperationServiceError::Refused { ref code, .. } if code == "HUGE_PAGE_CAPACITY_EXHAUSTED"),
@@ -11875,11 +11884,89 @@ mod tests {
         let mut no_probe = service;
         no_probe.hugepage_probe = None;
         let error = no_probe
-            .revalidate_hugepage_materialization(&vm_a.id, OperationKind::StartVm)
+            .revalidate_hugepage_materialization(
+                &vm_a.id,
+                OperationKind::StartVm,
+                HugePageMaterializationEvidence::RequiresFreePages,
+            )
             .unwrap_err();
         assert!(
             matches!(error, OperationServiceError::Refused { ref code, .. } if code == "HUGE_PAGE_INVENTORY_UNAVAILABLE"),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn hugepage_materialization_revalidation_uses_live_owner_evidence_not_stale_observed_state() {
+        let (_dir, _path, mut service) = service();
+        let total_ok = hugepage_test_snapshot(2_097_152, vec![(2_097_152, 16, 12)]);
+        service.set_hugepage_probe_provider(Arc::new({
+            let snapshot = total_ok.clone();
+            move || snapshot.clone()
+        }));
+        let vm = hugepage_vm("vm-hp-mat-stale", 16 * 1024 * 1024);
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm.clone(),
+                },
+                "op-hp-mat-stale-create",
+                "key-hp-mat-stale-create",
+                1,
+            ))
+            .unwrap();
+        let consumed = hugepage_test_snapshot(2_097_152, vec![(2_097_152, 16, 4)]);
+        service.set_hugepage_probe_provider(Arc::new({
+            let snapshot = consumed;
+            move || snapshot.clone()
+        }));
+
+        for (observed, operation_kind) in [
+            (ObservedPowerState::Running, OperationKind::StartVm),
+            (ObservedPowerState::Paused, OperationKind::ResumeVm),
+            (ObservedPowerState::Running, OperationKind::RebootVm),
+        ] {
+            service.persist_observed_vm_state(&vm.id, observed).unwrap();
+            let error = service
+                .revalidate_hugepage_materialization(
+                    &vm.id,
+                    operation_kind,
+                    HugePageMaterializationEvidence::RequiresFreePages,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(error, OperationServiceError::Refused { ref code, .. } if code == "HUGE_PAGE_CAPACITY_EXHAUSTED"),
+                "{observed:?}/{operation_kind:?}: {error:?}"
+            );
+            service
+                .revalidate_hugepage_materialization(
+                    &vm.id,
+                    operation_kind,
+                    HugePageMaterializationEvidence::ProvenLiveVmmOwner,
+                )
+                .unwrap_or_else(|error| {
+                    panic!("{observed:?}/{operation_kind:?} live owner: {error:?}")
+                });
+        }
+        service
+            .persist_observed_vm_state(&vm.id, ObservedPowerState::Paused)
+            .unwrap();
+        for operation_kind in [
+            OperationKind::CreateVm,
+            OperationKind::RestoreSnapshot,
+            OperationKind::MigrateVm,
+        ] {
+            let error = service
+                .revalidate_hugepage_materialization(
+                    &vm.id,
+                    operation_kind,
+                    HugePageMaterializationEvidence::ProvenLiveVmmOwner,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(error, OperationServiceError::Refused { ref code, .. } if code == "HUGE_PAGE_CAPACITY_EXHAUSTED"),
+                "{operation_kind:?}: {error:?}"
+            );
+        }
     }
 }

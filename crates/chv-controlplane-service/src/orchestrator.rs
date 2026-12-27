@@ -5494,19 +5494,27 @@ impl Orchestrator {
     /// capability for desired-state create/update dispatch. A VM inherits the
     /// global default when its persisted override is absent; an explicit
     /// hugepage size also requires capability so no explicit hugepage fields
-    /// reach a non-advertising agent. A missing VM row is left to the existing
-    /// desired-state build/error path.
+    /// reach a non-advertising agent. Resolve the persisted columns from the
+    /// raw `vms` row (including a succeeded-delete tombstone), matching
+    /// `build_agent_vm_spec_inner`; otherwise a tombstoned row or deleted-id
+    /// reuse that retains hugepage columns could dispatch them to a node that
+    /// does not advertise `hugepage-accounting`. A truly absent VM row is left
+    /// to the existing desired-state build/error path.
     async fn enforce_desired_state_hugepage_capability(
         &self,
         row: &AcceptedOperationRow,
         node_id: &str,
     ) -> Result<bool, ChvError> {
-        let policy =
-            match crate::hugepage::load_vm_hugepage_policy(&self.pool, &row.resource_id).await {
-                Ok(policy) => policy,
-                Err(ChvError::NotFound { .. }) => return Ok(true),
-                Err(error) => return Err(error),
-            };
+        let policy = match crate::hugepage::load_vm_hugepage_policy_including_tombstones(
+            &self.pool,
+            &row.resource_id,
+        )
+        .await
+        {
+            Ok(policy) => policy,
+            Err(ChvError::NotFound { .. }) => return Ok(true),
+            Err(error) => return Err(error),
+        };
         let global = crate::hugepage::load_global_memory_hugepages(&self.pool).await?;
         let requires_accounting =
             policy.effective_hugepages(global) || policy.memory_hugepage_size_bytes.is_some();
@@ -15396,6 +15404,161 @@ mod tests {
                 1
             };
             seed_lifecycle_op(&pool, op, operation_type, vm, generation, "Accepted").await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = MockReconcileAgent::default();
+            spawn_hugepage_reconcile_agent(&pattern, node, agent.clone()).await;
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            orchestrator.tick().await.expect("dispatch tick");
+
+            assert_eq!(
+                agent.vm_applies.lock().unwrap().len(),
+                0,
+                "{label}: non-advertising agent must receive no ApplyVmDesiredState"
+            );
+            let (state, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op).await;
+            assert_eq!(state, "Failed", "{label}");
+            assert_eq!(
+                error_code.as_deref(),
+                Some("FEATURE_UNAVAILABLE"),
+                "{label}"
+            );
+            assert!(
+                error_message
+                    .as_deref()
+                    .is_some_and(|message| message.contains("hugepage-accounting")),
+                "{label}: refusal must name capability: {error_message:?}"
+            );
+            assert_eq!(retry_count, 0, "{label}: FEATURE_UNAVAILABLE is terminal");
+            assert_eq!(next_retry_at, None, "{label}");
+            assert!(completed_at.is_some(), "{label}");
+            assert_eq!(
+                dispatch_attempts(&pool, op).await,
+                0,
+                "{label}: refusal must precede dispatch-attempt accounting"
+            );
+            orchestrator
+                .require_node_schedulable(node)
+                .await
+                .expect("capability refusal must leave the node schedulable");
+        }
+    }
+
+    /// #1256 slice 2 finding 1 follow-up: capability gating must read the
+    /// same raw `vms` row that desired-state spec construction reads. A
+    /// succeeded `DeleteVm` tombstone hides the row from `live_vms` but keeps
+    /// its hugepage columns, and deleted-id reuse (`CreateVm` upsert) also
+    /// preserves them when the global hugepage default is off. Pending
+    /// desired-state operations (`CreateVm`, `ResizeVm`, `UpdateVmMetadata`)
+    /// must therefore still refuse `FEATURE_UNAVAILABLE` on a non-advertising
+    /// node before endpoint resolution, dispatch-attempt accounting, or any
+    /// agent RPC, while leaving the node schedulable for other work.
+    #[tokio::test]
+    async fn desired_state_dispatch_refuses_tombstoned_or_reused_hugepages_without_capability_token(
+    ) {
+        struct TombstoneCase {
+            label: &'static str,
+            operation_type: &'static str,
+            global_hugepages: bool,
+            vm_hugepages: Option<bool>,
+            vm_size: Option<i64>,
+        }
+        let cases = [
+            TombstoneCase {
+                label: "tombstone-pending-resize",
+                operation_type: "ResizeVm",
+                global_hugepages: false,
+                vm_hugepages: Some(true),
+                vm_size: Some(2_097_152),
+            },
+            TombstoneCase {
+                label: "tombstone-pending-metadata",
+                operation_type: "UpdateVmMetadata",
+                global_hugepages: false,
+                vm_hugepages: Some(true),
+                vm_size: Some(2_097_152),
+            },
+            TombstoneCase {
+                label: "deleted-id-reuse-create",
+                operation_type: "CreateVm",
+                global_hugepages: false,
+                vm_hugepages: Some(true),
+                vm_size: Some(2_097_152),
+            },
+            TombstoneCase {
+                label: "deleted-id-reuse-inherits-global",
+                operation_type: "CreateVm",
+                global_hugepages: true,
+                vm_hugepages: None,
+                vm_size: None,
+            },
+        ];
+        for TombstoneCase {
+            label,
+            operation_type,
+            global_hugepages,
+            vm_hugepages,
+            vm_size,
+        } in cases
+        {
+            let pool = create_test_pool().await;
+            let node = "node-hp-tombstone";
+            let vm = "vm-hp-tombstone";
+            let op = "op-hp-tombstone";
+            seed_node(&pool, node).await;
+            seed_node_tenant_ready(&pool, node).await;
+            seed_vm(&pool, vm, node).await;
+            if global_hugepages {
+                sqlx::query("UPDATE hypervisor_settings SET memory_hugepages = 1 WHERE id = 1")
+                    .execute(&pool)
+                    .await
+                    .expect("enable global hugepages");
+            }
+            if vm_hugepages.is_some() || vm_size.is_some() {
+                sqlx::query(
+                    "UPDATE vms SET hv_memory_hugepages = ?, \
+                     hv_memory_hugepage_size_bytes = ? WHERE vm_id = ?",
+                )
+                .bind(vm_hugepages)
+                .bind(vm_size)
+                .bind(vm)
+                .execute(&pool)
+                .await
+                .expect("seed retained VM hugepage columns");
+            }
+            // A succeeded DeleteVm tombstone hides the raw row from live_vms
+            // while retaining its hugepage columns.
+            seed_lifecycle_op(
+                &pool,
+                "op-hp-delete-succeeded",
+                "DeleteVm",
+                vm,
+                1,
+                "Succeeded",
+            )
+            .await;
+            let live: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM live_vms WHERE vm_id = ?")
+                .bind(vm)
+                .fetch_one(&pool)
+                .await
+                .expect("count live vms");
+            assert_eq!(
+                live, 0,
+                "{label}: tombstone must hide the row from live_vms"
+            );
+            sqlx::query("UPDATE vm_desired_state SET desired_generation = 2 WHERE vm_id = ?")
+                .bind(vm)
+                .execute(&pool)
+                .await
+                .expect("advance desired generation for reuse/pending op");
+            seed_lifecycle_op(&pool, op, operation_type, vm, 2, "Accepted").await;
 
             let dir = tempfile::tempdir().unwrap();
             let pattern = dir

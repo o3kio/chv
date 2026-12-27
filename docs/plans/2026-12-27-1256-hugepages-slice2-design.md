@@ -222,9 +222,14 @@ qualification.
 - Admission invariants, revalidated atomically in a node-local serialized
   critical section (fresh host probe plus Core `BEGIN IMMEDIATE`):
   - `sum(reserved_pages(size)) <= total_pages(size)`;
-  - before materializing a VMM whose pages are not already held by a live
-    VMM, `free_pages(size) >= pages_for_this_vm`.
-  Parallel starts/creates/restores/standby-creates are serialized so only one
+  - before materializing a new VMM whose pages are not already held by a
+    runtime-proven live VMM, `free_pages(size) >= pages_for_this_vm`.
+  Durable `observed_power_state` alone is never treated as proof of a live
+  VMM owner: stale `Running`/`Paused` rows with dead/missing VMMs still
+  require fresh free pages, while start/reboot/resume of a runtime-proven live
+  VMM may reuse its existing allocation; create, migration destination, fresh
+  restore, and dead-retry restore always require fresh free pages. Parallel
+  starts/creates/restores/standby-creates are serialized so only one
   can consume remaining capacity; materialization paths revalidate with a
   fresh host probe and Core `BEGIN IMMEDIATE` inside that serialized node-local
   critical section and refuse `HUGE_PAGE_CAPACITY_EXHAUSTED` before VMM
@@ -309,11 +314,14 @@ qualification.
 
 The slice-2 implementation adds the carriers and behavior listed below, plus
 the review-hardening boundaries: CP create/desired-state-dispatch capability
-enforcement, shared BFF/CP metadata-route tri-state validation and capability
-withdrawal handling, shared terminal operation-status/migration-phase
-classification for in-flight update blocking (including `Rejected`,
-`Conflict`, and `NeedsAttention`), typed legacy direct hugepage refusal, and
-node-local serialized materialization-time admission revalidation.
+enforcement (dispatch resolves raw `vms` rows including succeeded-delete
+tombstones and deleted-id reuse), shared BFF/CP metadata-route tri-state
+validation and capability withdrawal handling, shared terminal
+operation-status/migration-phase classification for in-flight update blocking
+(including `Rejected`, `Conflict`, and `NeedsAttention`), typed legacy direct
+hugepage refusal, and node-local serialized materialization-time admission
+revalidation using actual live-VMM ownership evidence rather than durable
+observed state.
 
 | Area | Files |
 |---|---|

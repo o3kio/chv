@@ -6,12 +6,12 @@
 //! deliberately transport-neutral and has no VMM or provider execution hooks.
 
 use crate::{
-    AcceptedOperation, AttemptToken, ClaimResult, CompletionResult, HostRecord, LatestCreateState,
-    MigrationCancellation, MigrationCancellationOutcome, MigrationDestinationStaging,
-    MigrationInspection, MigrationPhase, MigrationRecord, MigrationRestartClass,
-    MigrationStartFence, MigrationStatus, OperationJournalEntry, OperationService,
-    OperationServiceError, RequeueCreateSubmission, RestartOperation, SubmitMutation,
-    TerminalOutcome,
+    AcceptedOperation, AttemptToken, ClaimResult, CompletionResult, HostRecord,
+    HugePageMaterializationEvidence, LatestCreateState, MigrationCancellation,
+    MigrationCancellationOutcome, MigrationDestinationStaging, MigrationInspection, MigrationPhase,
+    MigrationRecord, MigrationRestartClass, MigrationStartFence, MigrationStatus,
+    OperationJournalEntry, OperationService, OperationServiceError, RequeueCreateSubmission,
+    RestartOperation, SubmitMutation, TerminalOutcome,
 };
 use async_channel::Sender;
 use cellhv_core_types::{
@@ -65,7 +65,12 @@ enum Request {
     LatestCreateStates(Reply<Vec<(VmId, Option<LatestCreateState>)>>),
     RestartOperations(Reply<Vec<RestartOperation>>),
     PersistObservedVmState(VmId, cellhv_core_types::ObservedPowerState, Reply<()>),
-    RevalidateHugePageMaterialization(VmId, OperationKind, Reply<()>),
+    RevalidateHugePageMaterialization(
+        VmId,
+        OperationKind,
+        HugePageMaterializationEvidence,
+        Reply<()>,
+    ),
     ClaimAttempt(OperationId, AttemptToken, Reply<ClaimResult>),
     Finish(
         OperationId,
@@ -402,11 +407,12 @@ impl AuthorityHandle {
         &self,
         vm_id: VmId,
         operation_kind: OperationKind,
+        evidence: HugePageMaterializationEvidence,
     ) -> Result<()> {
         let (reply, receive) = oneshot::channel();
         Self::send(
             &self.sender,
-            Request::RevalidateHugePageMaterialization(vm_id, operation_kind, reply),
+            Request::RevalidateHugePageMaterialization(vm_id, operation_kind, evidence, reply),
             receive,
         )
         .await
@@ -1253,9 +1259,15 @@ impl AuthorityActor {
                         Request::PersistObservedVmState(vm_id, observed, reply) => {
                             let _ = reply.send(service.persist_observed_vm_state(&vm_id, observed));
                         }
-                        Request::RevalidateHugePageMaterialization(vm_id, kind, reply) => {
-                            let _ = reply
-                                .send(service.revalidate_hugepage_materialization(&vm_id, kind));
+                        Request::RevalidateHugePageMaterialization(
+                            vm_id,
+                            kind,
+                            evidence,
+                            reply,
+                        ) => {
+                            let _ = reply.send(
+                                service.revalidate_hugepage_materialization(&vm_id, kind, evidence),
+                            );
                         }
 
                         Request::RestartOperations(reply) => {

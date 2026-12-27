@@ -150,7 +150,13 @@ operation, idempotency mapping, and `operation.accepted` event.
     revalidates hugepage admission in the node-local serialized materialization
     critical section with a fresh host probe and Core `BEGIN IMMEDIATE`, refusing
     `HUGE_PAGE_CAPACITY_EXHAUSTED` before any VMM materialization even when
-    concurrent stopped VMs passed acceptance earlier. The legacy adapter
+    concurrent stopped VMs passed acceptance earlier. Free-page admission is
+    derived from runtime live-VMM ownership evidence, never from durable
+    `observed_power_state` alone: stale `Running`/`Paused` rows with a
+    dead/missing VMM (including start respawn, fresh restore, and
+    `restored_paused`/`restore_intent` dead retries) must still prove fresh
+    free pages, while a runtime-proven live VMM may reuse its start/reboot/
+    resume allocation. The legacy adapter
     enforces the same observed-state and immutability boundary; direct legacy
     apply/create paths outside the Core admission authority refuse hugepage
     policy typed `FEATURE_UNAVAILABLE` before persistence or VMM effects.

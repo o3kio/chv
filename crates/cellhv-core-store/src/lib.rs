@@ -25,9 +25,10 @@ use thiserror::Error;
 
 mod hugepage;
 pub use hugepage::{
-    HugePageHostSnapshot, HugePagePoolSnapshot, HugePageProbeStatus, HugePageReservationOwner,
-    HugePageReservationProjection, HUGEPAGE_INVENTORY_FUTURE_SKEW_MS,
-    HUGEPAGE_INVENTORY_STALE_AFTER_MS, HUGEPAGE_INVENTORY_STALE_AFTER_SECONDS,
+    HugePageHostSnapshot, HugePageMaterializationEvidence, HugePagePoolSnapshot,
+    HugePageProbeStatus, HugePageReservationOwner, HugePageReservationProjection,
+    HUGEPAGE_INVENTORY_FUTURE_SKEW_MS, HUGEPAGE_INVENTORY_STALE_AFTER_MS,
+    HUGEPAGE_INVENTORY_STALE_AFTER_SECONDS,
 };
 
 const APPLICATION_ID: i32 = 0x4348_5643; // CHVC
@@ -1276,12 +1277,19 @@ impl CoreStore {
         &mut self,
         vm_id: &VmId,
         operation_kind: OperationKind,
+        evidence: HugePageMaterializationEvidence,
         snapshot: Option<&HugePageHostSnapshot>,
     ) -> Result<()> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        hugepage::enforce_materialization_admission(&tx, vm_id.as_str(), operation_kind, snapshot)?;
+        hugepage::enforce_materialization_admission(
+            &tx,
+            vm_id.as_str(),
+            operation_kind,
+            evidence,
+            snapshot,
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -27109,6 +27117,7 @@ mod tests {
             .revalidate_hugepage_materialization(
                 &vm_a.id,
                 cellhv_core_types::OperationKind::StartVm,
+                HugePageMaterializationEvidence::RequiresFreePages,
                 Some(&total),
             )
             .unwrap();
@@ -27119,6 +27128,7 @@ mod tests {
             .revalidate_hugepage_materialization(
                 &vm_b.id,
                 cellhv_core_types::OperationKind::StartVm,
+                HugePageMaterializationEvidence::RequiresFreePages,
                 Some(&consumed),
             )
             .unwrap_err();
@@ -27131,6 +27141,7 @@ mod tests {
             .revalidate_hugepage_materialization(
                 &vm_a.id,
                 cellhv_core_types::OperationKind::StartVm,
+                HugePageMaterializationEvidence::RequiresFreePages,
                 None,
             )
             .unwrap_err();
@@ -27138,23 +27149,16 @@ mod tests {
             matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with("HUGE_PAGE_INVENTORY_UNAVAILABLE")),
             "{error:?}"
         );
-        // An already-Running VM does not need fresh free pages.
+        // A durable observed Running row is NOT proof of a live VMM: without
+        // explicit proven-live-VMM evidence it must still require free pages.
         store
             .persist_observed_vm_state(&vm_b.id, ObservedPowerState::Running)
             .unwrap();
-        store
-            .revalidate_hugepage_materialization(
-                &vm_b.id,
-                cellhv_core_types::OperationKind::StartVm,
-                Some(&consumed),
-            )
-            .unwrap();
-        // Creation always requires free pages, even if the row was observed
-        // Running (e.g. re-create of a former instance).
         let error = store
             .revalidate_hugepage_materialization(
                 &vm_b.id,
-                cellhv_core_types::OperationKind::CreateVm,
+                cellhv_core_types::OperationKind::StartVm,
+                HugePageMaterializationEvidence::RequiresFreePages,
                 Some(&consumed),
             )
             .unwrap_err();
@@ -27162,5 +27166,108 @@ mod tests {
             matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with("HUGE_PAGE_CAPACITY_EXHAUSTED")),
             "{error:?}"
         );
+        // Only explicit live-VMM-owner evidence lets a mutating operation on
+        // the existing VMM skip fresh free pages.
+        store
+            .revalidate_hugepage_materialization(
+                &vm_b.id,
+                cellhv_core_types::OperationKind::StartVm,
+                HugePageMaterializationEvidence::ProvenLiveVmmOwner,
+                Some(&consumed),
+            )
+            .unwrap();
+        // Creation always requires free pages, even with live-owner evidence
+        // or a stale observed Running row (re-create of a former instance).
+        let error = store
+            .revalidate_hugepage_materialization(
+                &vm_b.id,
+                cellhv_core_types::OperationKind::CreateVm,
+                HugePageMaterializationEvidence::ProvenLiveVmmOwner,
+                Some(&consumed),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with("HUGE_PAGE_CAPACITY_EXHAUSTED")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn hugepage_materialization_revalidation_rejects_stale_observed_running_or_paused() {
+        let (_directory, _path, mut store) = new_store();
+        let accepted = hugepage_snapshot(2_097_152, vec![huge_pool(2_097_152, 16, 12)]);
+        let consumed = hugepage_snapshot(2_097_152, vec![huge_pool(2_097_152, 16, 4)]);
+        let vm = huge_vm("vm-mat-stale", 1, 16 * 1024 * 1024, Some(2_097_152), true);
+        accept_create_vm_with_snapshot(
+            &mut store,
+            &vm,
+            "op-stale-create",
+            "key-stale-create",
+            Some(&accepted),
+        )
+        .unwrap();
+
+        for (observed, operation_kind) in [
+            (
+                ObservedPowerState::Running,
+                cellhv_core_types::OperationKind::StartVm,
+            ),
+            (
+                ObservedPowerState::Paused,
+                cellhv_core_types::OperationKind::ResumeVm,
+            ),
+            (
+                ObservedPowerState::Running,
+                cellhv_core_types::OperationKind::RebootVm,
+            ),
+        ] {
+            store.persist_observed_vm_state(&vm.id, observed).unwrap();
+            let error = store
+                .revalidate_hugepage_materialization(
+                    &vm.id,
+                    operation_kind,
+                    HugePageMaterializationEvidence::RequiresFreePages,
+                    Some(&consumed),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with("HUGE_PAGE_CAPACITY_EXHAUSTED")),
+                "{observed:?}/{operation_kind:?}: {error:?}"
+            );
+            store
+                .revalidate_hugepage_materialization(
+                    &vm.id,
+                    operation_kind,
+                    HugePageMaterializationEvidence::ProvenLiveVmmOwner,
+                    Some(&consumed),
+                )
+                .unwrap_or_else(|error| {
+                    panic!("{observed:?}/{operation_kind:?} live owner: {error:?}")
+                });
+        }
+        // Create, restore, and migration destination materialization always
+        // require fresh free pages even when the evidence claims an existing
+        // live owner or the durable observed row says Running/Paused.
+        store
+            .persist_observed_vm_state(&vm.id, ObservedPowerState::Paused)
+            .unwrap();
+        for operation_kind in [
+            cellhv_core_types::OperationKind::CreateVm,
+            cellhv_core_types::OperationKind::RestoreSnapshot,
+            cellhv_core_types::OperationKind::MigrateVm,
+        ] {
+            let error = store
+                .revalidate_hugepage_materialization(
+                    &vm.id,
+                    operation_kind,
+                    HugePageMaterializationEvidence::ProvenLiveVmmOwner,
+                    Some(&consumed),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with("HUGE_PAGE_CAPACITY_EXHAUSTED")),
+                "{operation_kind:?}: {error:?}"
+            );
+        }
     }
 }

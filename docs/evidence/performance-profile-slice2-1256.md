@@ -59,7 +59,12 @@ classification for in-flight update blocking (including `Rejected`,
 refusal before persistence/VMM effects, node-local serialized
 materialization-time revalidation with fresh host probe and Core
 `BEGIN IMMEDIATE` (concurrent start capacity refusal before VMM
-materialization), CP shared-migration inventory fast-fail and refusal mapping,
+materialization; stale observed `Running`/`Paused` with dead/missing VMM
+refuses start/resume/reboot, fresh restore, and dead restore retries before
+adapter materialization while a runtime-proven live VMM may reuse its
+resume allocation), CP desired-state capability refusal on raw tombstoned or
+deleted-id-reused hugepage rows for pending create/update operations,
+CP shared-migration inventory fast-fail and refusal mapping,
 and terminal classification of all four `MIGRATION_HUGE_PAGE_*` codes.
 
 These tests do not substitute for the nested-KVM qualification required by
