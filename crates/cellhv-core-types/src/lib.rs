@@ -28,8 +28,11 @@ pub use boot::{
     BootArtifactSetRef, BootSpec, VmBootSpecV1, MAX_BOOT_CMDLINE_BYTES, MAX_KERNEL_RELEASE_BYTES,
 };
 pub use chv_common::balloon::BalloonConfig;
+pub use chv_common::hypervisor::{validate_hugepage_policy, validate_hugepage_size_bytes};
 pub use chv_common::hypervisor::{
-    CoreScheduling, CpuTopology, PerformanceProfile, ResolvedCpuPlacement, MAX_SUPPORTED_VCPUS,
+    CoreScheduling, CpuTopology, PerformanceProfile, ResolvedCpuPlacement,
+    HUGEPAGE_SIZE_1GIB_BYTES, HUGEPAGE_SIZE_2MIB_BYTES, MAX_SUPPORTED_VCPUS,
+    SUPPORTED_HUGEPAGE_SIZES_BYTES,
 };
 pub use chv_common::BootMode;
 
@@ -1655,6 +1658,12 @@ pub enum UpdateVmEffect {
     /// (`size_bytes`) changed. The runtime executes the live balloon resize
     /// seam, never the compute update path.
     BalloonTargetChanged,
+    /// #1256 slice 2: compute, balloon, metadata are unchanged and only the
+    /// coherent hugepage policy pair (`memory_hugepages`,
+    /// `memory_hugepage_size_bytes`) changed. The runtime converges the
+    /// persisted next-boot hypervisor memory policy without touching a live
+    /// VMM.
+    HugepagePolicyChanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1729,6 +1738,8 @@ pub struct HypervisorTuning {
     pub cpu_kvm_hyperv: Option<bool>,
     pub memory_mergeable: Option<bool>,
     pub memory_hugepages: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_hugepage_size_bytes: Option<u64>,
     pub memory_shared: Option<bool>,
     pub memory_prefault: Option<bool>,
     pub iommu: Option<bool>,
@@ -1755,6 +1766,7 @@ impl HypervisorTuning {
         "cpu_kvm_hyperv",
         "memory_mergeable",
         "memory_hugepages",
+        "memory_hugepage_size_bytes",
         "memory_shared",
         "memory_prefault",
         "iommu",
@@ -1824,7 +1836,33 @@ impl HypervisorTuning {
                 reason: "tpm_socket_path cannot be set without tpm_type".to_string(),
             });
         }
+        chv_common::hypervisor::validate_hugepage_policy(
+            self.memory_hugepages,
+            self.memory_hugepage_size_bytes,
+            None,
+        )
+        .map_err(|reason| ChvError::InvalidArgument {
+            field: "hypervisor_tuning.memory_hugepage_size_bytes".to_string(),
+            reason,
+        })?;
         Ok(())
+    }
+
+    /// Validate the hugepage memory alignment against a concrete memory size.
+    /// The model-level [`Self::validate`] checks only fixed supported size
+    /// constants and coherence; this extends the same rule with
+    /// `memory_bytes` divisibility at the definition boundary.
+    pub fn validate_for_memory(&self, memory_bytes: u64) -> Result<(), ChvError> {
+        self.validate()?;
+        chv_common::hypervisor::validate_hugepage_policy(
+            self.memory_hugepages,
+            self.memory_hugepage_size_bytes,
+            Some(memory_bytes),
+        )
+        .map_err(|reason| ChvError::InvalidArgument {
+            field: "hypervisor_tuning.memory_hugepage_size_bytes".to_string(),
+            reason,
+        })
     }
 }
 
@@ -1950,7 +1988,7 @@ impl VmDefinition {
             }
         }
         if let Some(tuning) = &self.hypervisor_tuning {
-            tuning.validate()?;
+            tuning.validate_for_memory(self.compute.memory_bytes)?;
         }
         if let Some(vsock) = &self.vsock {
             if !vsock.enabled {
@@ -3097,6 +3135,7 @@ mod tests {
             cpu_kvm_hyperv: Some(true),
             memory_mergeable: Some(false),
             memory_hugepages: Some(true),
+            memory_hugepage_size_bytes: Some(2_097_152),
             memory_shared: Some(false),
             memory_prefault: Some(true),
             iommu: Some(false),
@@ -4749,5 +4788,92 @@ mod tests {
             disabled.validate().is_err(),
             "enabled:false must be refused"
         );
+    }
+
+    #[test]
+    fn hugepage_tuning_is_additive_and_validates_coherence_and_alignment() {
+        assert!(HypervisorTuning::KNOWN_FIELDS.contains(&"memory_hugepage_size_bytes"));
+        let tuning: HypervisorTuning =
+            serde_json::from_str(r#"{"memory_hugepages":true}"#).unwrap();
+        assert_eq!(tuning.memory_hugepages, Some(true));
+        assert_eq!(tuning.memory_hugepage_size_bytes, None);
+        let encoded = serde_json::to_value(&tuning).unwrap();
+        assert!(
+            encoded.get("memory_hugepage_size_bytes").is_none(),
+            "absent size must omit key: {encoded}"
+        );
+        let sized = HypervisorTuning {
+            memory_hugepages: Some(true),
+            memory_hugepage_size_bytes: Some(2_097_152),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&sized).unwrap();
+        assert_eq!(
+            encoded.get("memory_hugepage_size_bytes"),
+            Some(&serde_json::json!(2_097_152))
+        );
+        assert_eq!(
+            serde_json::from_value::<HypervisorTuning>(encoded).unwrap(),
+            sized
+        );
+        assert!(sized.validate().is_ok());
+        assert!(sized.validate_for_memory(4_194_304).is_ok());
+        let alignment = sized.validate_for_memory(4_194_305).unwrap_err();
+        assert!(
+            matches!(alignment, ChvError::InvalidArgument { ref field, .. } if field == "hypervisor_tuning.memory_hugepage_size_bytes"),
+            "{alignment:?}"
+        );
+
+        let incoherent = HypervisorTuning {
+            memory_hugepages: Some(false),
+            memory_hugepage_size_bytes: Some(2_097_152),
+            ..Default::default()
+        };
+        assert!(incoherent.validate().is_err());
+        let missing_bool = HypervisorTuning {
+            memory_hugepages: None,
+            memory_hugepage_size_bytes: Some(2_097_152),
+            ..Default::default()
+        };
+        assert!(missing_bool.validate().is_err());
+        let unsupported = HypervisorTuning {
+            memory_hugepages: Some(true),
+            memory_hugepage_size_bytes: Some(4_194_304),
+            ..Default::default()
+        };
+        assert!(unsupported.validate().is_err());
+        let one_gib = HypervisorTuning {
+            memory_hugepages: Some(true),
+            memory_hugepage_size_bytes: Some(1_073_741_824),
+            ..Default::default()
+        };
+        assert!(one_gib.validate_for_memory(2_147_483_648).is_ok());
+        assert!(one_gib.validate_for_memory(2_097_152).is_err());
+
+        let mut definition = VmDefinition {
+            balloon: None,
+            id: VmId::new("vm-huge").unwrap(),
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
+            name: "test".to_string(),
+            boot: BootSpec::new("kernel-ref").unwrap(),
+            compute: ComputeSpec::new(2, 4_194_305).unwrap(),
+            storage: vec![],
+            networks: vec![],
+            requested_power_state: RequestedPowerState::Stopped,
+            observed_power_state: ObservedPowerState::Unknown,
+            resource_version: ResourceVersion::ONE,
+            cloud_init_userdata: None,
+            hypervisor_tuning: Some(sized.clone()),
+            vsock: None,
+            platform: None,
+        };
+        assert!(
+            definition.validate().is_err(),
+            "misaligned memory must fail definition validation"
+        );
+        definition.compute = ComputeSpec::new(2, 4_194_304).unwrap();
+        assert!(definition.validate().is_ok());
     }
 }

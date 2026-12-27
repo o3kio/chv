@@ -193,6 +193,25 @@ pub enum RuntimeFailure {
     /// runtime, so the executor records a terminal `Failed` operation with this
     /// typed code instead of `OutcomeUnknown`/NeedsAttention.
     MigrationTimeoutCanceled,
+    /// #1256 slice 2: host hugepage inventory unavailable/stale/non-OK.
+    HugePageInventoryUnavailable(String),
+    /// #1256 slice 2: requested size or host default hstate unsupported.
+    HugePageSizeUnsupported(String),
+    /// #1256 slice 2: durable reservation sum or free-page admission exhausted.
+    HugePageCapacityExhausted(String),
+    /// #1256 slice 2: hugepage tuning transition refused on a live/unsafe VM.
+    HugePageUpdateRequiresStopped(String),
+    /// #1256 slice 2: shared-migration hugepage policy unsupported (including
+    /// missing capability token or same-node transfer).
+    MigrationHugePageUnsupported(String),
+    /// #1256 slice 2: shared-migration source/destination hugepage inventory
+    /// absent, stale, withdrawn, or non-OK.
+    MigrationHugePageInventoryUnavailable(String),
+    /// #1256 slice 2: shared-migration inventory fast-fail or destination Core
+    /// durable admission exhausted.
+    MigrationHugePageCapacityExhausted(String),
+    /// #1256 slice 2: source/destination hugepage policy or size divergence.
+    MigrationHugePagePolicyMismatch(String),
     /// Contract §5.1 refusals added so the runtime never collapses an
     /// explicit preflight/guard failure into a generic precondition code.
     MigrationDiskSpecUnresolved,
@@ -309,6 +328,16 @@ impl RuntimeFailure {
             Self::MigrationActivationFailed => "MIGRATION_ACTIVATION_FAILED",
             Self::MigrationSourceResumed => "MIGRATION_SOURCE_RESUMED",
             Self::MigrationTimeoutCanceled => "MIGRATION_TIMEOUT_CANCELED",
+            Self::HugePageInventoryUnavailable(_) => "HUGE_PAGE_INVENTORY_UNAVAILABLE",
+            Self::HugePageSizeUnsupported(_) => "HUGE_PAGE_SIZE_UNSUPPORTED",
+            Self::HugePageCapacityExhausted(_) => "HUGE_PAGE_CAPACITY_EXHAUSTED",
+            Self::HugePageUpdateRequiresStopped(_) => "HUGE_PAGE_UPDATE_REQUIRES_STOPPED",
+            Self::MigrationHugePageUnsupported(_) => "MIGRATION_HUGE_PAGE_UNSUPPORTED",
+            Self::MigrationHugePageInventoryUnavailable(_) => {
+                "MIGRATION_HUGE_PAGE_INVENTORY_UNAVAILABLE"
+            }
+            Self::MigrationHugePageCapacityExhausted(_) => "MIGRATION_HUGE_PAGE_CAPACITY_EXHAUSTED",
+            Self::MigrationHugePagePolicyMismatch(_) => "MIGRATION_HUGE_PAGE_POLICY_MISMATCH",
             Self::MigrationDiskSpecUnresolved => "MIGRATION_DISK_SPEC_UNRESOLVED",
             Self::MigrationUnsupportedNat => "MIGRATION_UNSUPPORTED_NAT",
             Self::MigrationCpuIncompatible => "MIGRATION_CPU_INCOMPATIBLE",
@@ -335,6 +364,33 @@ impl RuntimeFailure {
 
     fn into_json(self) -> serde_json::Value {
         match self {
+            Self::HugePageInventoryUnavailable(reason) => {
+                serde_json::json!({"code": "HUGE_PAGE_INVENTORY_UNAVAILABLE", "reason": reason})
+            }
+            Self::HugePageSizeUnsupported(reason) => {
+                serde_json::json!({"code": "HUGE_PAGE_SIZE_UNSUPPORTED", "reason": reason})
+            }
+            Self::HugePageCapacityExhausted(reason) => {
+                serde_json::json!({"code": "HUGE_PAGE_CAPACITY_EXHAUSTED", "reason": reason})
+            }
+            Self::HugePageUpdateRequiresStopped(reason) => {
+                serde_json::json!({"code": "HUGE_PAGE_UPDATE_REQUIRES_STOPPED", "reason": reason})
+            }
+            Self::MigrationHugePageUnsupported(reason) => {
+                serde_json::json!({"code": "MIGRATION_HUGE_PAGE_UNSUPPORTED", "reason": reason})
+            }
+            Self::MigrationHugePageInventoryUnavailable(reason) => serde_json::json!({
+                "code": "MIGRATION_HUGE_PAGE_INVENTORY_UNAVAILABLE",
+                "reason": reason
+            }),
+            Self::MigrationHugePageCapacityExhausted(reason) => serde_json::json!({
+                "code": "MIGRATION_HUGE_PAGE_CAPACITY_EXHAUSTED",
+                "reason": reason
+            }),
+            Self::MigrationHugePagePolicyMismatch(reason) => serde_json::json!({
+                "code": "MIGRATION_HUGE_PAGE_POLICY_MISMATCH",
+                "reason": reason
+            }),
             Self::NetworkAttachmentRequiresStoppedVm => serde_json::json!({
                 "code": self.code(),
                 "reason": "stop the VM or wait for live NIC hot-plug",

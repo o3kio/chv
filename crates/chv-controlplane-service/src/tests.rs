@@ -3899,6 +3899,7 @@ async fn test_enrollment_extended_inventory_persistence() {
             nfs_mount: None,
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
+            hugepage_inventory: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-new-1".into(),
@@ -4161,6 +4162,7 @@ async fn test_enrollment_registers_fabric_identity() {
             nfs_mount: None,
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
+            hugepage_inventory: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-1".into(),
@@ -4246,6 +4248,7 @@ async fn test_enrollment_registers_fabric_identity() {
                 nfs_mount: None,
                 migration_advertise_addr: String::new(),
                 legacy_copy_replay_v1: false,
+                hugepage_inventory: None,
             }),
         },
         // The transport-level peer address observed by tonic: the periodic
@@ -4321,6 +4324,7 @@ async fn test_enrollment_with_peer_addr_derives_underlay_endpoint() {
             nfs_mount: None,
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
+            hugepage_inventory: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-ep".into(),
@@ -4425,6 +4429,7 @@ async fn test_enrollment_with_ipv6_peer_addr_stores_bracketed_endpoint() {
             nfs_mount: None,
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
+            hugepage_inventory: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-v6".into(),
@@ -4501,6 +4506,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
             nfs_mount: None,
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
+            hugepage_inventory: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-pin".into(),
@@ -4559,6 +4565,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
                 nfs_mount: None,
                 migration_advertise_addr: String::new(),
                 legacy_copy_replay_v1: false,
+                hugepage_inventory: None,
             }),
         },
         Some("203.0.113.77:9999".parse().unwrap()),
@@ -6892,6 +6899,7 @@ async fn test_enrollment_rejects_invalid_bootstrap_token() {
             nfs_mount: None,
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
+            hugepage_inventory: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-invalid".into(),
@@ -18970,6 +18978,7 @@ async fn report_node_inventory_persists_authority_mode() {
             nfs_mount: None,
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
+            hugepage_inventory: None,
         }),
     };
 
@@ -19181,6 +19190,7 @@ fn nfs_inventory_report(
             nfs_mount,
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
+            hugepage_inventory: None,
         }),
     }
 }
@@ -25720,6 +25730,7 @@ fn endpoint_inventory_report(
             nfs_mount: None,
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
+            hugepage_inventory: None,
         }),
     }
 }
@@ -25903,6 +25914,7 @@ async fn enrollment_persists_tcp_advertisement_through_upsert_node() {
             nfs_mount: None,
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
+            hugepage_inventory: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-advert-enroll".into(),

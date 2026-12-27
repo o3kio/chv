@@ -2,6 +2,7 @@ use crate::error::ControlPlaneServiceError;
 use async_trait::async_trait;
 use chv_config::DeploymentTopology;
 use chv_controlplane_store::{
+    HugepageInventoryInput, HugepageInventoryRepository, HugepagePoolInput, HugepageProbeStatus,
     MigrationEndpointInput, MigrationEndpointRepository, MigrationTlsMetadataRepository,
     NfsMountInput, NfsMountRepository, NfsMountStatus, NodeInventoryInput, NodeRepository,
     NodeVersionInput, VtepRepository, NFS_MOUNT_FUTURE_SKEW_MS,
@@ -39,6 +40,7 @@ pub struct InventoryServiceImplementation {
     nfs_mount_repo: NfsMountRepository,
     migration_endpoint_repo: MigrationEndpointRepository,
     migration_tls_metadata_repo: MigrationTlsMetadataRepository,
+    hugepage_inventory_repo: HugepageInventoryRepository,
     deployment_topology: DeploymentTopology,
 }
 
@@ -51,12 +53,14 @@ impl InventoryServiceImplementation {
         let migration_endpoint_repo = MigrationEndpointRepository::new(node_repo.pool().clone());
         let migration_tls_metadata_repo =
             MigrationTlsMetadataRepository::new(node_repo.pool().clone());
+        let hugepage_inventory_repo = HugepageInventoryRepository::new(node_repo.pool().clone());
         Self {
             node_repo,
             vtep_repo,
             nfs_mount_repo,
             migration_endpoint_repo,
             migration_tls_metadata_repo,
+            hugepage_inventory_repo,
             deployment_topology: DeploymentTopology::SingleHost,
         }
     }
@@ -118,6 +122,15 @@ pub(crate) fn nfs_mount_status(mode: i32) -> NfsMountStatus {
         Ok(proto::NfsMountStatus::ProbeHung) => NfsMountStatus::ProbeHung,
         Ok(proto::NfsMountStatus::ProbeIo) => NfsMountStatus::ProbeIo,
         Ok(proto::NfsMountStatus::Unspecified) | Err(_) => NfsMountStatus::Unspecified,
+    }
+}
+
+pub(crate) fn hugepage_probe_status(mode: i32) -> HugepageProbeStatus {
+    match proto::HugepageProbeStatus::try_from(mode) {
+        Ok(proto::HugepageProbeStatus::Ok) => HugepageProbeStatus::Ok,
+        Ok(proto::HugepageProbeStatus::Partial) => HugepageProbeStatus::Partial,
+        Ok(proto::HugepageProbeStatus::Unavailable) => HugepageProbeStatus::Unavailable,
+        Ok(proto::HugepageProbeStatus::Unspecified) | Err(_) => HugepageProbeStatus::Unspecified,
     }
 }
 
@@ -379,6 +392,34 @@ impl InventoryService for InventoryServiceImplementation {
             // Withdrawal is a delete: stale facts must never outlive the
             // report that stopped carrying them.
             None => self.nfs_mount_repo.delete(&node_id).await?,
+        }
+
+        // Hugepage inventory facts are ordered after the inventory row too.
+        // Only an accepted OK probe persists rows; absent/non-OK withdraws.
+        match inventory.hugepage_inventory.as_ref() {
+            Some(reported) if hugepage_probe_status(reported.status) == HugepageProbeStatus::Ok => {
+                self.hugepage_inventory_repo
+                    .replace(&HugepageInventoryInput {
+                        node_id: node_id.clone(),
+                        default_page_size_bytes: u64_to_i64(reported.default_page_size_bytes),
+                        probed_unix_ms: clamp_validated_unix_ms(reported.probed_unix_ms, now),
+                        status: HugepageProbeStatus::Ok,
+                        detail: non_empty(&reported.detail),
+                        pools: reported
+                            .pools
+                            .iter()
+                            .map(|pool| HugepagePoolInput {
+                                page_size_bytes: u64_to_i64(pool.page_size_bytes),
+                                total_pages: u64_to_i64(pool.total_pages),
+                                free_pages: u64_to_i64(pool.free_pages),
+                                reserved_pages: u64_to_i64(pool.reserved_pages),
+                                surplus_pages: u64_to_i64(pool.surplus_pages),
+                            })
+                            .collect(),
+                    })
+                    .await?;
+            }
+            _ => self.hugepage_inventory_repo.delete(&node_id).await?,
         }
 
         // E09 §5.7: the migration-network proof input. Written only after the

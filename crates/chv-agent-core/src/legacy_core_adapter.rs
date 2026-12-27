@@ -1214,6 +1214,23 @@ pub fn adapt_legacy_vm_update(
     // presence/features were already checked immutable by
     // `reject_immutable_update_changes`.
     definition.balloon = converted.balloon;
+    // #1256 slice 2: the coherent hugepage policy pair is mutable on a
+    // non-live VM; every other tuning field was already rejected above.
+    if converted.hypervisor_tuning != current.hypervisor_tuning {
+        if !matches!(
+            current.observed_power_state,
+            ObservedPowerState::Created | ObservedPowerState::Stopped | ObservedPowerState::Failed
+        ) {
+            return Err(ChvError::Precondition {
+                code: "HUGE_PAGE_UPDATE_REQUIRES_STOPPED".to_owned(),
+                reason: format!(
+                    "hugepage policy update requires a non-live VM (observed state {:?})",
+                    current.observed_power_state
+                ),
+            });
+        }
+        definition.hypervisor_tuning = converted.hypervisor_tuning.clone();
+    }
     // Metadata is tri-state on the legacy wire: omitted fields preserve the
     // stored value, an explicit description `null` clears it, and an explicit
     // labels map (including `{}`) replaces the stored map. Compute and metadata
@@ -1344,7 +1361,24 @@ fn reject_immutable_update_changes(
         return reject("cloud_init_userdata").map(|_| ());
     }
     if converted.hypervisor_tuning != current.hypervisor_tuning {
-        return reject("hypervisor_tuning").map(|_| ());
+        let pair = |tuning: Option<&cellhv_core_types::HypervisorTuning>| {
+            tuning.map(|tuning| (tuning.memory_hugepages, tuning.memory_hugepage_size_bytes))
+        };
+        let normalize = |tuning: Option<&cellhv_core_types::HypervisorTuning>| {
+            let mut normalized = tuning.cloned().unwrap_or_default();
+            normalized.memory_hugepages = None;
+            normalized.memory_hugepage_size_bytes = None;
+            normalized
+        };
+        if pair(converted.hypervisor_tuning.as_ref()) != pair(current.hypervisor_tuning.as_ref())
+            && normalize(converted.hypervisor_tuning.as_ref())
+                == normalize(current.hypervisor_tuning.as_ref())
+        {
+            // Coherent hugepage policy pair change; Core acceptance enforces
+            // the non-live/in-flight contract.
+        } else {
+            return reject("hypervisor_tuning").map(|_| ());
+        }
     }
     if converted.vsock != current.vsock {
         return reject("vsock").map(|_| ());
@@ -1954,6 +1988,7 @@ fn tuning_from_legacy(overrides: chv_common::hypervisor::HypervisorOverrides) ->
         cpu_kvm_hyperv: overrides.cpu_kvm_hyperv,
         memory_mergeable: overrides.memory_mergeable,
         memory_hugepages: overrides.memory_hugepages,
+        memory_hugepage_size_bytes: overrides.memory_hugepage_size_bytes,
         memory_shared: overrides.memory_shared,
         memory_prefault: overrides.memory_prefault,
         iommu: overrides.iommu,
@@ -3633,6 +3668,7 @@ mod tests {
             cpu_kvm_hyperv: Some(true),
             memory_mergeable: Some(false),
             memory_hugepages: Some(true),
+            memory_hugepage_size_bytes: Some(2_097_152),
             memory_shared: Some(false),
             memory_prefault: Some(true),
             iommu: Some(false),
@@ -7466,6 +7502,155 @@ mod tests {
                 version(1),
             ),
             Err(ChvError::InvalidArgument { ref field, .. }) if field == "balloon"
+        ));
+    }
+
+    #[test]
+    fn hugepage_policy_parity_create_validation_and_non_live_update_contract() {
+        use chv_common::hypervisor::HypervisorOverrides;
+
+        // Create carries the explicit size 1:1 into Core tuning and preserves
+        // the legacy byte-compatible boolean-only form.
+        let mut spec = minimal_spec();
+        spec.memory_bytes = 16 * 1024 * 1024;
+        spec.hypervisor_overrides = Some(HypervisorOverrides {
+            memory_hugepages: Some(true),
+            memory_hugepage_size_bytes: Some(2_097_152),
+            ..Default::default()
+        });
+        spec.validate().expect("aligned explicit hugepage policy");
+        let current = convert_create_spec("vm-huge", spec.clone()).expect("create conversion");
+        let tuning = current.hypervisor_tuning.as_ref().expect("tuning carried");
+        assert_eq!(tuning.memory_hugepages, Some(true));
+        assert_eq!(tuning.memory_hugepage_size_bytes, Some(2_097_152));
+
+        let mut legacy_spec = minimal_spec();
+        legacy_spec.memory_bytes = 16 * 1024 * 1024;
+        legacy_spec.hypervisor_overrides = Some(HypervisorOverrides {
+            memory_hugepages: Some(true),
+            memory_hugepage_size_bytes: None,
+            ..Default::default()
+        });
+        legacy_spec
+            .validate()
+            .expect("legacy boolean-only remains valid");
+        let legacy = convert_create_spec("vm-legacy", legacy_spec).expect("legacy conversion");
+        assert_eq!(
+            legacy
+                .hypervisor_tuning
+                .as_ref()
+                .and_then(|t| t.memory_hugepage_size_bytes),
+            None
+        );
+
+        // Boundary validation rejects unsupported size, coherence violation,
+        // and misalignment typed on the model field before conversion.
+        for (overrides, memory_bytes) in [
+            (
+                HypervisorOverrides {
+                    memory_hugepages: Some(true),
+                    memory_hugepage_size_bytes: Some(4_194_304),
+                    ..Default::default()
+                },
+                16 * 1024 * 1024,
+            ),
+            (
+                HypervisorOverrides {
+                    memory_hugepages: Some(false),
+                    memory_hugepage_size_bytes: Some(2_097_152),
+                    ..Default::default()
+                },
+                16 * 1024 * 1024,
+            ),
+            (
+                HypervisorOverrides {
+                    memory_hugepages: Some(true),
+                    memory_hugepage_size_bytes: Some(2_097_152),
+                    ..Default::default()
+                },
+                3 * 1024 * 1024,
+            ),
+        ] {
+            let mut invalid = minimal_spec();
+            invalid.memory_bytes = memory_bytes;
+            invalid.hypervisor_overrides = Some(overrides);
+            assert!(matches!(
+                invalid.validate(),
+                Err(ChvError::InvalidArgument { ref field, .. })
+                    if field == "memory_hugepage_size_bytes"
+            ));
+        }
+
+        // Created/Stopped/Failed accept the coherent pair update on a
+        // non-live VM.
+        for state in [
+            ObservedPowerState::Created,
+            ObservedPowerState::Stopped,
+            ObservedPowerState::Failed,
+        ] {
+            let mut base = current.clone();
+            base.observed_power_state = state;
+            let mut next = minimal_spec();
+            next.memory_bytes = 16 * 1024 * 1024;
+            next.hypervisor_overrides = Some(HypervisorOverrides {
+                memory_hugepages: Some(false),
+                memory_hugepage_size_bytes: None,
+                ..Default::default()
+            });
+            let intent =
+                adapt_legacy_vm_update(&meta(), "node-a", "vm-huge", next, &base, version(1))
+                    .expect("non-live coherent pair update");
+            let MutationCommand::UpdateVm { definition } = intent.submission.command else {
+                panic!("expected update command")
+            };
+            let tuning = definition.hypervisor_tuning.expect("tuning retained");
+            assert_eq!(tuning.memory_hugepages, Some(false));
+            assert_eq!(tuning.memory_hugepage_size_bytes, None);
+            assert_eq!(definition.observed_power_state, state);
+        }
+
+        // Live/unknown observed states refuse typed before producing an
+        // update command.
+        for state in [
+            ObservedPowerState::Running,
+            ObservedPowerState::Paused,
+            ObservedPowerState::Unknown,
+        ] {
+            let mut base = current.clone();
+            base.observed_power_state = state;
+            let mut next = minimal_spec();
+            next.memory_bytes = 16 * 1024 * 1024;
+            next.hypervisor_overrides = Some(HypervisorOverrides {
+                memory_hugepages: Some(false),
+                memory_hugepage_size_bytes: None,
+                ..Default::default()
+            });
+            let error =
+                adapt_legacy_vm_update(&meta(), "node-a", "vm-huge", next, &base, version(1))
+                    .expect_err("live hugepage tuning update refused");
+            match error {
+                ChvError::Precondition { code, .. } => {
+                    assert_eq!(code, "HUGE_PAGE_UPDATE_REQUIRES_STOPPED")
+                }
+                other => panic!("expected precondition, got {other:?}"),
+            }
+        }
+
+        // All other tuning fields remain immutable, including when combined
+        // with a hugepage pair change.
+        let mut base = current.clone();
+        base.observed_power_state = ObservedPowerState::Stopped;
+        let mut retune = minimal_spec();
+        retune.memory_bytes = 16 * 1024 * 1024;
+        retune.hypervisor_overrides = Some(HypervisorOverrides {
+            memory_hugepages: Some(true),
+            memory_hugepage_size_bytes: Some(2_097_152),
+            cpu_nested: Some(false),
+            ..Default::default()
+        });
+        assert!(matches!(
+            adapt_legacy_vm_update(&meta(), "node-a", "vm-huge", retune, &base, version(1)),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "hypervisor_tuning"
         ));
     }
 }

@@ -371,6 +371,7 @@ struct VmRow {
     hv_cpu_kvm_hyperv: Option<bool>,
     hv_memory_mergeable: Option<bool>,
     hv_memory_hugepages: Option<bool>,
+    hv_memory_hugepage_size_bytes: Option<i64>,
     hv_memory_shared: Option<bool>,
     hv_memory_prefault: Option<bool>,
     hv_iommu: Option<bool>,
@@ -553,6 +554,7 @@ pub(crate) async fn build_core_destination_definition(
             v.hv_cpu_kvm_hyperv,
             v.hv_memory_mergeable,
             v.hv_memory_hugepages,
+            v.hv_memory_hugepage_size_bytes,
             v.hv_memory_shared,
             v.hv_memory_prefault,
             v.hv_iommu,
@@ -901,12 +903,37 @@ pub(crate) async fn build_core_destination_definition(
         }
     };
 
+    let memory_hugepages_effective = vm.hv_memory_hugepages.unwrap_or(global.memory_hugepages);
+    let memory_hugepage_size_bytes = match vm.hv_memory_hugepage_size_bytes {
+        Some(size) if size > 0 => Some(size as u64),
+        Some(size) => {
+            return Err(invalid(
+                "memory_hugepage_size_bytes",
+                format!("persisted hugepage size {size} must be positive"),
+            ))
+        }
+        None => None,
+    };
+    if memory_hugepage_size_bytes.is_some() && !memory_hugepages_effective {
+        return Err(invalid(
+            "memory_hugepage_size_bytes",
+            "memory_hugepage_size_bytes requires effective memory_hugepages=true".to_string(),
+        ));
+    }
+    let memory_bytes = vm.memory_bytes.unwrap_or(0).max(0) as u64;
+    crate::hugepage::validate_vm_hugepage_policy_fields(
+        Some(memory_hugepages_effective),
+        memory_hugepage_size_bytes,
+        memory_bytes,
+        "",
+    )?;
     let tuning = HypervisorTuning {
         cpu_nested: Some(vm.hv_cpu_nested.unwrap_or(global.cpu_nested)),
         cpu_amx: Some(vm.hv_cpu_amx.unwrap_or(global.cpu_amx)),
         cpu_kvm_hyperv: Some(vm.hv_cpu_kvm_hyperv.unwrap_or(global.cpu_kvm_hyperv)),
         memory_mergeable: Some(vm.hv_memory_mergeable.unwrap_or(global.memory_mergeable)),
-        memory_hugepages: Some(vm.hv_memory_hugepages.unwrap_or(global.memory_hugepages)),
+        memory_hugepages: Some(memory_hugepages_effective),
+        memory_hugepage_size_bytes,
         memory_shared: Some(vm.hv_memory_shared.unwrap_or(global.memory_shared)),
         memory_prefault: Some(vm.hv_memory_prefault.unwrap_or(global.memory_prefault)),
         iommu: Some(vm.hv_iommu.unwrap_or(global.iommu)),

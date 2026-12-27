@@ -5861,6 +5861,7 @@ impl Orchestrator {
             config.stream_security = proto_config.stream_security;
             config.migration_tls_ca_sha256 = proto_config.migration_tls_ca_sha256;
         } else {
+            crate::hugepage::refuse_local_precopy_hugepages(&self.pool, &row.resource_id).await?;
             let mut proto_config = config.to_proto();
             if chv_common::migration_tls::is_unix_migration_url(&config.receiver_url) {
                 self.migration_tls_policy
@@ -5877,6 +5878,7 @@ impl Orchestrator {
                     &self.pool,
                     Some(cidr),
                     &self.migration_tls_policy,
+                    &row.resource_id,
                     &source_node_id,
                     &dest_node_id,
                     deadline_unix_ms,
@@ -11884,6 +11886,7 @@ impl Orchestrator {
                 v.hv_cpu_kvm_hyperv,
                 v.hv_memory_mergeable,
                 v.hv_memory_hugepages,
+                v.hv_memory_hugepage_size_bytes,
                 v.hv_memory_shared,
                 v.hv_memory_prefault,
                 v.hv_iommu,
@@ -12366,6 +12369,27 @@ impl Orchestrator {
             .desired_power_state
             .unwrap_or_else(|| "Running".to_string());
 
+        let memory_hugepages_effective = vm_row
+            .hv_memory_hugepages
+            .unwrap_or(global.memory_hugepages);
+        let memory_hugepage_size_bytes = match vm_row.hv_memory_hugepage_size_bytes {
+            Some(size) if size > 0 => Some(size as u64),
+            Some(size) => {
+                return Err(ChvError::InvalidArgument {
+                    field: "memory_hugepage_size_bytes".to_string(),
+                    reason: format!("persisted hugepage size {size} must be positive"),
+                })
+            }
+            None => None,
+        };
+        if memory_hugepage_size_bytes.is_some() && !memory_hugepages_effective {
+            return Err(ChvError::InvalidArgument {
+                field: "memory_hugepage_size_bytes".to_string(),
+                reason: "memory_hugepage_size_bytes requires effective memory_hugepages=true"
+                    .to_string(),
+            });
+        }
+        let vm_memory_bytes = vm_row.memory_bytes.unwrap_or(0).max(0) as u64;
         let overrides = HypervisorOverrides {
             cpu_nested: Some(vm_row.hv_cpu_nested.unwrap_or(global.cpu_nested)),
             cpu_amx: Some(vm_row.hv_cpu_amx.unwrap_or(global.cpu_amx)),
@@ -12375,11 +12399,8 @@ impl Orchestrator {
                     .hv_memory_mergeable
                     .unwrap_or(global.memory_mergeable),
             ),
-            memory_hugepages: Some(
-                vm_row
-                    .hv_memory_hugepages
-                    .unwrap_or(global.memory_hugepages),
-            ),
+            memory_hugepages: Some(memory_hugepages_effective),
+            memory_hugepage_size_bytes,
             memory_shared: Some(vm_row.hv_memory_shared.unwrap_or(global.memory_shared)),
             memory_prefault: Some(vm_row.hv_memory_prefault.unwrap_or(global.memory_prefault)),
             iommu: Some(vm_row.hv_iommu.unwrap_or(global.iommu)),
@@ -12421,7 +12442,7 @@ impl Orchestrator {
                 .or_else(|| chv_common::hypervisor::DEFAULT_TPM_SOCKET_PATH.map(|s| s.to_string())),
         };
 
-        if let Err(e) = validate_merged_overrides(&overrides) {
+        if let Err(e) = validate_merged_overrides(&overrides, vm_memory_bytes) {
             return Err(ChvError::InvalidArgument {
                 field: "hypervisor_overrides".to_string(),
                 reason: e,
@@ -12627,10 +12648,19 @@ impl Orchestrator {
     }
 }
 
-fn validate_merged_overrides(overrides: &HypervisorOverrides) -> Result<(), String> {
+fn validate_merged_overrides(
+    overrides: &HypervisorOverrides,
+    memory_bytes: u64,
+) -> Result<(), String> {
     if overrides.iommu == Some(true) && overrides.memory_shared != Some(true) {
         return Err("iommu=true requires memory_shared=true".to_string());
     }
+    chv_common::hypervisor::validate_hugepage_policy(
+        overrides.memory_hugepages,
+        overrides.memory_hugepage_size_bytes,
+        (memory_bytes > 0).then_some(memory_bytes),
+    )
+    .map_err(|reason| format!("memory_hugepage_size_bytes: {reason}"))?;
     Ok(())
 }
 
@@ -12876,6 +12906,7 @@ struct VmDesiredStateRow {
     hv_cpu_kvm_hyperv: Option<bool>,
     hv_memory_mergeable: Option<bool>,
     hv_memory_hugepages: Option<bool>,
+    hv_memory_hugepage_size_bytes: Option<i64>,
     hv_memory_shared: Option<bool>,
     hv_memory_prefault: Option<bool>,
     hv_iommu: Option<bool>,

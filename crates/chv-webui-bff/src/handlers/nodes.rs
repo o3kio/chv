@@ -13,7 +13,7 @@ use crate::router::AppState;
 use crate::BffError;
 use chv_controlplane_store::{
     normalize_chv_certificate_serial, CertificateRevocationRepository, EventAppendInput,
-    RevokeCertificateInput,
+    HugepageInventoryRecord, HugepageInventoryRepository, RevokeCertificateInput,
 };
 use chv_controlplane_types::domain::{
     ActorId, EventSeverity, EventType, NodeId, ResourceId, ResourceKind,
@@ -230,6 +230,21 @@ pub async fn list_nodes(
         .await
         .map_err(|e| BffError::Internal(format!("failed to list nodes: {}", e)))?;
 
+    let now_ms = chv_common::now_unix_ms();
+    let hugepages_by_node: BTreeMap<String, Value> =
+        HugepageInventoryRepository::new(state.pool.clone())
+            .list_all()
+            .await
+            .map_err(|e| {
+                BffError::Internal(format!("failed to list node hugepage inventory: {e}"))
+            })?
+            .into_iter()
+            .map(|record| {
+                let value = hugepage_inventory_json(&record, now_ms);
+                (record.node_id, value)
+            })
+            .collect();
+
     let items: Vec<serde_json::Value> = rows
         .into_iter()
         .map(|r| {
@@ -239,6 +254,10 @@ pub async fn list_nodes(
                 .get("schedulable")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
+            let hugepage_inventory = hugepages_by_node
+                .get(&r.node_id)
+                .cloned()
+                .unwrap_or(Value::Null);
             json!({
                 "node_id": r.node_id,
                 "name": r.name,
@@ -254,6 +273,7 @@ pub async fn list_nodes(
                 "active_tasks": r.active_tasks,
                 "alerts": r.alerts,
                 "hypervisor_capabilities": parse_caps(&r.hypervisor_capabilities),
+                "hugepage_inventory": hugepage_inventory,
                 "schedulable": schedulable,
                 "identity_revoked": identity_revoked,
                 "placement": placement,
@@ -453,6 +473,17 @@ pub async fn get_node(
 
     match row {
         Some(r) => {
+            let now_ms = chv_common::now_unix_ms();
+            let hugepage_inventory = HugepageInventoryRepository::new(state.pool.clone())
+                .list_all()
+                .await
+                .map_err(|e| {
+                    BffError::Internal(format!("failed to get node hugepage inventory: {e}"))
+                })?
+                .into_iter()
+                .find(|record| record.node_id == node_id)
+                .map(|record| hugepage_inventory_json(&record, now_ms))
+                .unwrap_or(Value::Null);
             let hosted_vms = sqlx::query_as::<_, HostedVmRow>(
                 r#"
                 SELECT
@@ -618,6 +649,7 @@ pub async fn get_node(
                     "maintenance": r.maintenance,
                     "scheduling": !r.scheduling_paused,
                     "hypervisor_capabilities": parse_caps(&r.hypervisor_capabilities),
+                    "hugepage_inventory": hugepage_inventory,
                     "schedulable": schedulable,
                     "identity_revoked": r.identity_revoked != 0,
                     "placement": placement,
@@ -1118,6 +1150,34 @@ fn parse_caps(raw: &str) -> Vec<String> {
         return Vec::new();
     }
     serde_json::from_str(raw).unwrap_or_else(|_| vec![raw.to_string()])
+}
+
+/// Additive operator readback of the persisted node hugepage inventory. The
+/// stored facts are rendered verbatim (including non-OK detail); freshness is
+/// derived, and an absent/withdrawn report is JSON null rather than fabricated.
+fn hugepage_inventory_json(record: &HugepageInventoryRecord, now_ms: i64) -> Value {
+    let pools: Vec<Value> = record
+        .pools
+        .iter()
+        .map(|pool| {
+            json!({
+                "page_size_bytes": pool.page_size_bytes,
+                "total_pages": pool.total_pages,
+                "free_pages": pool.free_pages,
+                "reserved_pages": pool.reserved_pages,
+                "surplus_pages": pool.surplus_pages,
+            })
+        })
+        .collect();
+    json!({
+        "status": record.status.as_str(),
+        "default_page_size_bytes": record.default_page_size_bytes,
+        "probed_unix_ms": record.probed_unix_ms,
+        "updated_at": record.updated_at,
+        "fresh": record.is_fresh(now_ms, chv_controlplane_store::HUGEPAGE_INVENTORY_STALE_AFTER_MS),
+        "detail": record.detail,
+        "pools": pools,
+    })
 }
 
 /// One node's derived health on the CP receipt clock (D-CL3).

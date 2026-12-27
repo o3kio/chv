@@ -406,8 +406,13 @@ where
         "" => None,
         node_id => Some(node_id.to_owned()),
     };
-    let activated =
+    let mut activated =
         cellhv_core_startup::StartupTransaction::begin(&paths)?.activate(configured_seed, None)?;
+    activated
+        .service_mut()
+        .set_hugepage_probe_provider(std::sync::Arc::new(
+            chv_agent_core::inventory::probe_core_hugepage_snapshot,
+        ));
     // Refuse ineligible authorities BEFORE any pre-start work mutates
     // on-disk state: the startup rebuild below persists a rebuilt cache,
     // and it must not clobber the live cache of an authority the runtime
@@ -664,8 +669,13 @@ async fn start_core_native(
         "" => None,
         node_id => Some(node_id.to_owned()),
     };
-    let activated = cellhv_core_startup::StartupTransaction::begin(&paths)?
+    let mut activated = cellhv_core_startup::StartupTransaction::begin(&paths)?
         .activate_native_only(configured_seed)?;
+    activated
+        .service_mut()
+        .set_hugepage_probe_provider(std::sync::Arc::new(
+            chv_agent_core::inventory::probe_core_hugepage_snapshot,
+        ));
     let _ = register_configured_firmware(config);
     let process_adapter =
         chv_agent_runtime_ch::process::ProcessCloudHypervisorAdapter::new(&config.chv_binary_path)

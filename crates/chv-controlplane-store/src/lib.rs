@@ -65,6 +65,7 @@ mod desired_state;
 mod enrollment;
 mod events;
 mod generation;
+mod hugepage_inventory;
 mod hypervisor_settings;
 mod images;
 mod migration_endpoints;
@@ -143,6 +144,11 @@ pub use enrollment::{
 };
 pub use events::{EventAppendInput, EventRepository};
 pub use generation::{allocate_generation, DESIRED_GENERATION_AUTO};
+pub use hugepage_inventory::{
+    HugepageInventoryInput, HugepageInventoryRecord, HugepageInventoryRepository,
+    HugepagePoolInput, HugepagePoolRecord, HugepageProbeStatus, HUGEPAGE_INVENTORY_FUTURE_SKEW_MS,
+    HUGEPAGE_INVENTORY_STALE_AFTER_MS,
+};
 pub use hypervisor_settings::{HypervisorSettingsRepository, HypervisorSettingsRow};
 pub use images::{ImageRepository, ImageRow};
 pub use migration_endpoints::{

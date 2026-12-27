@@ -890,6 +890,15 @@ impl VmSpec {
                     reason: "tpm_socket_path cannot be set without tpm_type".to_string(),
                 });
             }
+            hypervisor::validate_hugepage_policy(
+                hv.memory_hugepages,
+                hv.memory_hugepage_size_bytes,
+                Some(self.memory_bytes),
+            )
+            .map_err(|reason| ChvError::InvalidArgument {
+                field: "memory_hugepage_size_bytes".to_string(),
+                reason,
+            })?;
         }
         if let Some(ref vsock) = self.vsock {
             if !vsock.enabled {

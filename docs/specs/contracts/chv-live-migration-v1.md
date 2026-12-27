@@ -403,12 +403,12 @@ does not qualify or authorize an encrypted-migration support claim.
 | `MIGRATION_ANTI_AFFINITY` | Placing the VM on the destination violates its anti-affinity group. |
 | `MIGRATION_DEST_CONFLICT` | A stale tap or VM definition with the same id already exists on the destination. |
 
-Planned ADR-055 slice-2 hugepage refusal codes (design gate, **not yet
-implemented**; contract table entries take effect with the implementation and
-must then be added to `crates/chv-controlplane-service/src/migration.rs`
-`TERMINAL_MIGRATION_REFUSALS` and its §5.1 terminal-classification test):
+ADR-055 slice-2 hugepage refusal codes (implemented; carried in
+`crates/chv-controlplane-service/src/migration.rs`
+`TERMINAL_MIGRATION_REFUSALS` and covered by the §5.1 terminal-classification
+test so none spends retry budget):
 
-| Code | Condition (planned) |
+| Code | Condition |
 |---|---|
 | `MIGRATION_HUGE_PAGE_UNSUPPORTED` | Source or destination node lacks the `hugepage-accounting` capability token, the requested hugepage size or host default hstate is unsupported, or the CP/agent otherwise lacks slice-2 hugepage support. |
 | `MIGRATION_HUGE_PAGE_INVENTORY_UNAVAILABLE` | Source or destination persisted hugepage inventory is absent, stale, withdrawn, or non-OK/PARTIAL/UNAVAILABLE, or node admission reports `HUGE_PAGE_INVENTORY_UNAVAILABLE`. |
@@ -427,6 +427,18 @@ must then be added to `crates/chv-controlplane-service/src/migration.rs`
 | `MIGRATION_CUTOVER_UNKNOWN` | Cutover/send/completion outcome ambiguous (including an unproven timeout) | `Conflict` (in-doubt) | No until inspected |
 | `MIGRATION_TIMEOUT_CANCELED` | Worker timeout under `Cancel` with observed source-resumed proof and the explicit CH v53 worker-timeout diagnostic for the exact `timeout_s` appended to the stderr log after the pre-send watermark | `MigrationTimeoutCanceled` (operation `Failed`; source remains `Running`) | No; inspect/retry explicitly |
 | `MIGRATION_DID_NOT_CONVERGE` | Pre-copy exceeded `max_precopy_rounds`/`max_precopy_seconds` and forcing stop-and-copy was not permitted | `DeadlineExceeded` | No; operator may retry with a higher cap |
+
+All four `MIGRATION_HUGE_PAGE_*` codes are terminal preflight refusals:
+`MIGRATION_HUGE_PAGE_UNSUPPORTED` (token absence, unsupported size/default
+hstate, same-node hugepage transfer, or legacy `local_precopy`/`unix:`
+same-node migration of an effective hugepage VM),
+`MIGRATION_HUGE_PAGE_INVENTORY_UNAVAILABLE` (missing/stale/non-OK persisted
+inventory), `MIGRATION_HUGE_PAGE_CAPACITY_EXHAUSTED` (inventory fast-fail or
+authoritative destination Core admission), and
+`MIGRATION_HUGE_PAGE_POLICY_MISMATCH` (source/destination policy or persisted
+runtime config divergence). CP preflight fast-fail is inventory-based;
+destination node Core admission remains authoritative for durable page
+reservation.
 
 Rules: a preflight refusal maps to `FAILED_PRECONDITION` (HTTP 409) and is
 never retried by the reaper. The implementation carries every §5.1 refusal as
@@ -523,7 +535,11 @@ automatic source resume without observed proof.
    unisolated network with `MIGRATION_NETWORK_UNISOLATED` before journaling and
    missing/invalid/expired/mismatched TLS material with the §5.1
    `MIGRATION_TLS_*` codes before journaling/`migration_intent`. `unix:`
-   same-node migration and the stord disk channel are unchanged.
+   same-node migration and the stord disk channel are unchanged for
+   non-hugepage VMs; an effective hugepage VM is refused
+   `MIGRATION_HUGE_PAGE_UNSUPPORTED` for same-node `unix:`/`local_precopy`
+   migration because same-node hugepage transfer is out of slice-2 scope and
+   must fail closed rather than duplicating pages unaccounted.
 3. The migration port pool (`49152–49200`) MUST be reachable only from the
    destination host on the migration network, never from tenants or the internet.
 4. Both agents MUST pin the peer identity to the expected `node_id` per

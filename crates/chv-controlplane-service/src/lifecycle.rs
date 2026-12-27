@@ -14165,12 +14165,17 @@ impl LifecycleService for LifecycleServiceImplementation {
                 )
                 .await
             } else if unix_local {
-                Ok(())
+                crate::hugepage::refuse_local_precopy_hugepages(
+                    self.operation_repo.pool(),
+                    vm_id.as_str(),
+                )
+                .await
             } else {
                 crate::migration_shared::preflight_local_precopy_request(
                     self.operation_repo.pool(),
                     self.migration_network_cidr,
                     &self.migration_tls_policy,
+                    vm_id.as_str(),
                     &request.source_node_id,
                     &request.destination_node_id,
                     deadline_unix_ms,

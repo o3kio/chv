@@ -60,17 +60,26 @@ create. Start/reboot consult the durable lease fence before booting/rebooting,
 stop/delete go straight to the adapter, `PauseVm` pauses through the adapter,
 and `ResumeVm` consults the durable fence, admits only the matching
 operation-scoped resume authorization, calls adapter resume, and clears only
-that authorization while retaining the fence. `UpdateVm` covers compute and
-optional operator metadata (`display_name`, `description`, `labels`). Core
-acceptance derives the authoritative effect from the stored definition and
-journals `MetadataOnly`/`ComputeChanged` in an operation-scoped `events` row
-outside `operation.request` (legacy rows without classification fall back to
-the compute path; malformed/inconsistent rows fail closed). Every
-compute-unchanged update — metadata changed or a complete no-op — is
-`MetadataOnly` (only an actual compute change is `ComputeChanged`);
-compute-unchanged updates converge without calling `update_vm_compute`,
-reading `vm.info`, writing/removing `vm-config.json`, or tearing down a VMM.
-Stopped/non-running
+that authorization while retaining the fence. `UpdateVm` covers compute,
+optional operator metadata (`display_name`, `description`, `labels`), and the
+non-live coherent hugepage policy pair. Core acceptance derives the
+authoritative effect from the stored definition and journals
+`MetadataOnly`/`ComputeChanged`/`HugepagePolicyChanged` in an operation-scoped
+`events` row outside `operation.request` (legacy rows without classification
+fall back to the compute path; malformed/inconsistent rows fail closed).
+Every compute-unchanged update — metadata changed or a complete no-op — is
+`MetadataOnly`; a change limited to
+`memory_hugepages`/`memory_hugepage_size_bytes` is `HugepagePolicyChanged`;
+only an actual compute change is `ComputeChanged`. Compute-unchanged metadata
+updates converge without calling `update_vm_compute`, reading `vm.info`,
+writing/removing `vm-config.json`, or tearing down a VMM.
+`HugepagePolicyChanged` is accepted only for a non-live VM in
+`Created`/`Stopped`/`Failed` with no live VMM and no in-flight
+lifecycle/migration/restore/snapshot operation; live/`Paused`/`Unknown`/
+transient states refuse `HUGE_PAGE_UPDATE_REQUIRES_STOPPED` before adapter
+dispatch, while the adapter revalidates under the per-VM lifecycle lock and
+atomically rewrites/reads back the persisted config without starting a VMM.
+Other tuning changes remain refused before journaling. Stopped/non-running
 compute updates atomically persist verified next-boot compute config; running
 VMs already at target converge without a VMM side effect; running VMs needing
 a live compute change fail typed `Unsupported` before any config write or VMM
@@ -187,9 +196,10 @@ derived from Core execution** — never an independent authority.
   onto the VM axis;
   `RestoreSnapshot` is a journal-only VM no-op (it saves no cache fragment,
   handle, or generation);
-  `UpdateVm` projects compute and operator metadata into the existing VmSpec
-  fragment and generation while preserving per-disk attachment generations and
-  never regressing the observed generation; network attach/detach remain
+  `UpdateVm` projects compute, operator metadata, and the coherent hugepage
+  policy pair into the existing VmSpec fragment and generation while
+  preserving per-disk attachment generations and never regressing the observed
+  generation; network attach/detach remain
   no-ops because the executor fails them closed as `Unsupported`. Projection is **best-effort**:
   any request-parse, projection, or cache-save failure warns and skips; it never
   changes the `Result` the executor sees. The cache is persisted only when a

@@ -599,3 +599,189 @@ async fn metadata_update_terminal_failure_retires_key_and_mints_fresh_operation(
         assert_eq!(operation_count(&state).await, 2);
     }
 }
+
+async fn set_observed_stopped(state: &AppState, vm_id: &str) {
+    sqlx::query(
+        "INSERT OR REPLACE INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, observed_power_state) \
+         VALUES (?, 1, 'Stopped', 'Stopped')",
+    )
+    .bind(vm_id)
+    .execute(&state.pool)
+    .await
+    .expect("seed observed stopped state");
+}
+
+async fn finish_metadata_operations(state: &AppState, vm_id: &str) {
+    sqlx::query(
+        "UPDATE operations SET status = 'Succeeded' \
+         WHERE resource_kind = 'vm' AND resource_id = ?",
+    )
+    .bind(vm_id)
+    .execute(&state.pool)
+    .await
+    .expect("finish metadata operations");
+}
+
+async fn grant_hugepage_capability(state: &AppState) {
+    sqlx::query(
+        "INSERT OR REPLACE INTO node_feature_capabilities (node_id, capabilities_json) \
+         VALUES ('n-1', '[\"hugepage-accounting\"]')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("grant hugepage capability");
+}
+
+#[tokio::test]
+async fn metadata_update_hugepage_tristate_and_live_state_token_refusals() {
+    let state = build_state().await;
+    seed_vm(&state, "a10010", "u-operator").await;
+    set_observed_stopped(&state, "a10010").await;
+    let token = token_for(&state, "u-operator", "operator");
+
+    // Validation and token absence refuse before any desired-state mutation.
+    for payload in [
+        json!({"vm_id": "a10010", "hypervisor_overrides": {"memory_hugepages": true, "memory_hugepage_size_bytes": 4194304u64}}),
+        json!({"vm_id": "a10010", "hypervisor_overrides": {"memory_hugepages": false, "memory_hugepage_size_bytes": 2097152u64}}),
+        json!({"vm_id": "a10010", "hypervisor_overrides": {"memory_hugepages": true, "memory_hugepage_size_bytes": 3145728u64}}),
+        json!({"vm_id": "a10010", "hypervisor_overrides": {"cpu_nested": true}}),
+    ] {
+        let (status, body) = post(&state, "/v1/vms/metadata", Some(&token), payload).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert_eq!(
+            body["code"]
+                .as_str()
+                .or_else(|| body["error"]["code"].as_str()),
+            Some("INVALID_ARGUMENT"),
+            "body: {body}"
+        );
+        assert_eq!(operation_count(&state).await, 0);
+    }
+
+    let (status, body) = post(
+        &state,
+        "/v1/vms/metadata",
+        Some(&token),
+        json!({"vm_id": "a10010", "hypervisor_overrides": {"memory_hugepages": true, "memory_hugepage_size_bytes": 2097152u64}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "body: {body}");
+    assert_eq!(
+        body["code"]
+            .as_str()
+            .or_else(|| body["error"]["code"].as_str()),
+        Some("FEATURE_UNAVAILABLE"),
+        "body: {body}"
+    );
+    let preserved: (Option<bool>, Option<i64>) = sqlx::query_as(
+        "SELECT hv_memory_hugepages, hv_memory_hugepage_size_bytes FROM vms WHERE vm_id = 'a10010'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(preserved, (None, None));
+    assert_eq!(operation_count(&state).await, 0);
+
+    grant_hugepage_capability(&state).await;
+
+    // Explicit true + integer records the coherent pair.
+    let (status, body) = post(
+        &state,
+        "/v1/vms/metadata",
+        Some(&token),
+        json!({"vm_id": "a10010", "hypervisor_overrides": {"memory_hugepages": true, "memory_hugepage_size_bytes": 2097152u64}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let read = |expected: (Option<bool>, Option<i64>)| {
+        let pool = state.pool.clone();
+        async move {
+            let row: (Option<bool>, Option<i64>) = sqlx::query_as(
+                "SELECT hv_memory_hugepages, hv_memory_hugepage_size_bytes FROM vms WHERE vm_id = 'a10010'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(row, expected);
+        }
+    };
+    read((Some(true), Some(2_097_152))).await;
+    finish_metadata_operations(&state, "a10010").await;
+
+    // Omitted size preserves the persisted integer while bool stays explicit.
+    let (status, body) = post(
+        &state,
+        "/v1/vms/metadata",
+        Some(&token),
+        json!({"vm_id": "a10010", "hypervisor_overrides": {"memory_hugepages": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    read((Some(true), Some(2_097_152))).await;
+    finish_metadata_operations(&state, "a10010").await;
+
+    // Explicit null clears only the size.
+    let (status, body) = post(
+        &state,
+        "/v1/vms/metadata",
+        Some(&token),
+        json!({"vm_id": "a10010", "hypervisor_overrides": {"memory_hugepage_size_bytes": null}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    read((Some(true), None)).await;
+    finish_metadata_operations(&state, "a10010").await;
+
+    // Setting false clears any size byte-exactly.
+    let (status, body) = post(
+        &state,
+        "/v1/vms/metadata",
+        Some(&token),
+        json!({"vm_id": "a10010", "hypervisor_overrides": {"memory_hugepages": false}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    read((Some(false), None)).await;
+    finish_metadata_operations(&state, "a10010").await;
+
+    // A live running VM refuses typed before persistence or journaling.
+    sqlx::query(
+        "UPDATE vm_observed_state SET runtime_status = 'Running', observed_power_state = 'Running' \
+         WHERE vm_id = 'a10010'",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let operations_before = operation_count(&state).await;
+    let generation_before: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM vm_desired_state WHERE vm_id = 'a10010'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    let (status, body) = post(
+        &state,
+        "/v1/vms/metadata",
+        Some(&token),
+        json!({"vm_id": "a10010", "hypervisor_overrides": {"memory_hugepages": true, "memory_hugepage_size_bytes": 1073741824u64}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+    assert_eq!(
+        body["code"]
+            .as_str()
+            .or_else(|| body["error"]["code"].as_str()),
+        Some("HUGE_PAGE_UPDATE_REQUIRES_STOPPED"),
+        "body: {body}"
+    );
+    read((Some(false), None)).await;
+    assert_eq!(operation_count(&state).await, operations_before);
+    let generation_after: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM vm_desired_state WHERE vm_id = 'a10010'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(generation_after, generation_before);
+}

@@ -3384,6 +3384,14 @@ fn normalize_memory(value: &serde_json::Value, label: &str) -> Result<serde_json
         if !hugepage_size.is_power_of_two() {
             return Err(format!("{path}.hugepage_size must be a power of two"));
         }
+        if let Err(reason) = chv_common::hypervisor::validate_hugepage_size_bytes(hugepage_size) {
+            return Err(format!("{path}.hugepage_size {reason}"));
+        }
+        if size == 0 || size % hugepage_size != 0 {
+            return Err(format!(
+                "{path}.hugepage_size must exactly divide positive {path}.size ({size})"
+            ));
+        }
     }
     if normalized_bool(&out, "shared", false) && normalized_bool(&out, "mergeable", false) {
         return Err(format!(
@@ -3933,6 +3941,54 @@ pub fn validate_persisted_balloon_matches_config(
             "persisted vm config has a balloon device ({persisted}) but the VM definition has none"
         )),
     }
+}
+
+/// Prove the source's persisted authorized `vm-config.json` memory hugepage
+/// policy (boolean + optional explicit singular size) matches the live Core
+/// definition. Explicit vs absent and size divergence fail closed.
+pub fn validate_persisted_hugepage_policy_matches_config(
+    persisted_config: &serde_json::Value,
+    memory_hugepages: Option<bool>,
+    memory_hugepage_size_bytes: Option<u64>,
+) -> Result<(), String> {
+    let Some(root) = persisted_config.as_object() else {
+        return Err("persisted vm config must be a JSON object".to_string());
+    };
+    let memory = match root.get("memory") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Object(memory)) => Some(memory),
+        Some(_) => {
+            return Err("persisted vm config memory must be an object".to_string());
+        }
+    };
+    let Some(memory) = memory else {
+        let desired_hugepages = memory_hugepages.unwrap_or(false);
+        if desired_hugepages || memory_hugepage_size_bytes.is_some() {
+            return Err(format!(
+                "persisted vm config has no memory object, but desired hugepage policy is hugepages={desired_hugepages}, hugepage_size={memory_hugepage_size_bytes:?}"
+            ));
+        }
+        return Ok(());
+    };
+    let persisted_hugepages = match memory.get("hugepages") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| "persisted memory.hugepages must be a boolean".to_string())?,
+    };
+    let persisted_size = match memory.get("hugepage_size") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(value.as_u64().ok_or_else(|| {
+            "persisted memory.hugepage_size must be an unsigned integer".to_string()
+        })?),
+    };
+    let desired_hugepages = memory_hugepages.unwrap_or(false);
+    if persisted_hugepages != desired_hugepages || persisted_size != memory_hugepage_size_bytes {
+        return Err(format!(
+            "persisted hugepage policy (hugepages={persisted_hugepages}, hugepage_size={persisted_size:?}) does not match desired policy (hugepages={desired_hugepages}, hugepage_size={memory_hugepage_size_bytes:?})"
+        ));
+    }
+    Ok(())
 }
 
 fn normalize_tpm(
@@ -7737,8 +7793,28 @@ mod tests {
             v["memory"]["hugepage_size"] = json!(3_145_728);
         });
         check("memory hugepages with valid hugepage_size", true, &|v| {
+            v["memory"]["size"] = json!(4_194_304);
             v["memory"]["hugepages"] = json!(true);
             v["memory"]["hugepage_size"] = json!(2_097_152);
+        });
+        check(
+            "memory hugepages with valid 1GiB hugepage_size",
+            true,
+            &|v| {
+                v["memory"]["size"] = json!(4_294_967_296u64);
+                v["memory"]["hugepages"] = json!(true);
+                v["memory"]["hugepage_size"] = json!(1_073_741_824u64);
+            },
+        );
+        check("memory hugepages misaligned memory size", false, &|v| {
+            v["memory"]["size"] = json!(3_145_728);
+            v["memory"]["hugepages"] = json!(true);
+            v["memory"]["hugepage_size"] = json!(2_097_152);
+        });
+        check("memory hugepages unsupported hugepage_size", false, &|v| {
+            v["memory"]["size"] = json!(33_554_432);
+            v["memory"]["hugepages"] = json!(true);
+            v["memory"]["hugepage_size"] = json!(4_194_304);
         });
         check("memory shared and mergeable", false, &|v| {
             v["memory"]["shared"] = json!(true);
@@ -9333,5 +9409,57 @@ mod tests {
         let mut at_ram = persisted.clone();
         at_ram["balloon"]["size"] = json!(1024);
         assert!(validate_persisted_balloon_matches_config(&at_ram, Some(&expected)).is_err());
+    }
+
+    #[test]
+    fn persisted_hugepage_policy_matches_definition_and_refuses_divergence() {
+        let dir = real_temp_dir();
+        let vm_dir = dir.path().join("vm");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let mut config = base_persisted(&vm_dir);
+        // base_persisted uses a 4 MiB memory size; keep hugepage tests aligned.
+        config["memory"]["size"] = json!(4_194_304);
+
+        assert!(validate_persisted_hugepage_policy_matches_config(&config, None, None).is_ok());
+        assert!(
+            validate_persisted_hugepage_policy_matches_config(&config, Some(false), None).is_ok()
+        );
+        assert!(
+            validate_persisted_hugepage_policy_matches_config(&config, Some(true), None).is_err()
+        );
+
+        config["memory"]["hugepages"] = json!(true);
+        assert!(
+            validate_persisted_hugepage_policy_matches_config(&config, Some(true), None).is_ok()
+        );
+        assert!(validate_persisted_hugepage_policy_matches_config(
+            &config,
+            Some(true),
+            Some(2_097_152)
+        )
+        .is_err());
+        config["memory"]["hugepage_size"] = json!(2_097_152);
+        assert!(validate_persisted_hugepage_policy_matches_config(
+            &config,
+            Some(true),
+            Some(2_097_152)
+        )
+        .is_ok());
+        assert!(validate_persisted_hugepage_policy_matches_config(
+            &config,
+            Some(true),
+            Some(1_073_741_824)
+        )
+        .is_err());
+        assert!(
+            validate_persisted_hugepage_policy_matches_config(&config, Some(true), None).is_err()
+        );
+        let mut no_memory = config.clone();
+        no_memory.as_object_mut().unwrap().remove("memory");
+        assert!(validate_persisted_hugepage_policy_matches_config(&no_memory, None, None).is_ok());
+        assert!(
+            validate_persisted_hugepage_policy_matches_config(&no_memory, Some(true), None)
+                .is_err()
+        );
     }
 }

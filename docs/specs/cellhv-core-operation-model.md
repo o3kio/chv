@@ -118,29 +118,36 @@ operation, idempotency mapping, and `operation.accepted` event.
   observed power state.
 - Update requires definition version `expected + 1`, preserves observed power
   state, cannot change requested power state, and mutates only `compute` plus
-  optional operator metadata (`display_name`, `description`, `labels`; identity,
-  boot, attachment topology, cloud-init, hypervisor tuning, and vsock changes
-  are refused; attachment topology changes use the dedicated attach/detach
-  commands). Acceptance journals `metadata_only` for every compute-unchanged
-  update (metadata changed or complete no-op) and `compute_changed` only when
-  compute differs, outside `operation.request`.
-  - **Planned slice-2 hugepage tuning update contract (design gate, not
-    implemented).** The 2026-12-27 ADR-055 slice-2 design gate records a
-    future contract change to this immutability rule: accepted `UpdateVm` may
-    change only the coherent hugepage pair
+  optional operator metadata (`display_name`, `description`, `labels`).
+  Hypervisor tuning is immutable except for the coherent hugepage policy pair
+  described below; identity, boot, attachment topology, cloud-init, vsock, and
+  all other tuning fields remain refused, and attachment topology changes use
+  the dedicated attach/detach commands. Acceptance journals `metadata_only`
+  for every compute-unchanged update (metadata changed or complete no-op) and
+  `compute_changed` only when compute differs, outside `operation.request`.
+  - **Hugepage tuning update contract (ADR-055 slice 2, implemented).**
+    Accepted `UpdateVm` may change only the coherent hugepage pair
     (`hypervisor_tuning.memory_hugepages` and
     `hypervisor_tuning.memory_hugepage_size_bytes`) and only for a non-live VM
     whose observed state is `Created`, `Stopped`, or `Failed` with no live VMM
     ownership and no in-flight lifecycle, migration, restore, or snapshot
     operation. Every live-VMM state, including `Running` and `Paused`, plus
     `Unknown`/transient `Starting`/`Restarting`/`Reconcile`, is refused typed
-    `HUGE_PAGE_UPDATE_REQUIRES_STOPPED` before persistence or VMM mutation;
-    all other hypervisor tuning fields remain immutable. Acceptance must write
-    the definition and hugepage reservation delta in the same `BEGIN
-    IMMEDIATE` transaction. Implementation must update this document, the
-    legacy adapter immutability check/tests, `cellhv-core-journal-executor.md`,
-    `chv-cluster-api-v1.md`, and ADR-052 tuning wording atomically with the
-    reservation accounting change; until then the current rejection stands.
+    `HUGE_PAGE_UPDATE_REQUIRES_STOPPED` (`ChvError::Precondition`) before
+    persistence or VMM mutation; all other hypervisor tuning fields remain
+    immutable. Core acceptance validates the definition and transition, then
+    writes the updated definition and the hugepage reservation delta in the
+    same `BEGIN IMMEDIATE` transaction under the node-local serialized
+    admission lock with a fresh host probe. Enabling or changing an effective
+    hugepage policy requires fresh OK inventory, a supported size/default
+    hstate, alignment (`memory_bytes` a positive exact multiple of the size),
+    and free capacity; disabling/clearing to false clears the size and needs no
+    probe. Missing/stale/non-OK inventory, unsupported size/default, and
+    capacity exhaustion refuse before any desired-state or journal write with
+    `HUGE_PAGE_INVENTORY_UNAVAILABLE`, `HUGE_PAGE_SIZE_UNSUPPORTED`, and
+    `HUGE_PAGE_CAPACITY_EXHAUSTED` respectively. The legacy adapter enforces
+    the same observed-state and immutability boundary. Acceptance classification
+    journals `HugepagePolicyChanged` when only the hugepage pair changed.
 - Start, stop, pause, and resume change only requested power state (start and
   resume set `running`, stop sets `stopped`, pause sets `paused`) and advance
   the resource version. Reboot sets requested state to running while reserving

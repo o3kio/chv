@@ -299,6 +299,7 @@ fn tuning_to_legacy(
         cpu_kvm_hyperv: tuning.cpu_kvm_hyperv,
         memory_mergeable: tuning.memory_mergeable,
         memory_hugepages: tuning.memory_hugepages,
+        memory_hugepage_size_bytes: tuning.memory_hugepage_size_bytes,
         memory_shared: tuning.memory_shared,
         memory_prefault: tuning.memory_prefault,
         iommu: tuning.iommu,
@@ -1028,10 +1029,13 @@ impl CloudHypervisorCoreRuntime {
             ChvError::SnapshotUnsupportedBackend { .. }
             | ChvError::Unimplemented { .. }
             | ChvError::FeatureDisabled { .. } => RuntimeFailure::Unsupported,
-            ChvError::Precondition { code, .. } => Self::migration_failure_for_code(&code)
-                .or_else(|| Self::inject_nmi_failure_for_code(&code))
-                .or_else(|| Self::boot_artifact_failure_for_code(&code))
-                .unwrap_or(RuntimeFailure::Conflict),
+            ChvError::Precondition { code, reason } => {
+                Self::hugepage_failure_for_code(&code, reason.clone())
+                    .or_else(|| Self::migration_failure_for_code(&code))
+                    .or_else(|| Self::inject_nmi_failure_for_code(&code))
+                    .or_else(|| Self::boot_artifact_failure_for_code(&code))
+                    .unwrap_or(RuntimeFailure::Conflict)
+            }
             ChvError::MigrationSourceResumed { .. } => RuntimeFailure::MigrationSourceResumed,
             ChvError::MigrationTimeoutCanceled { .. } => RuntimeFailure::MigrationTimeoutCanceled,
             ChvError::SnapshotInUse { .. } => RuntimeFailure::SnapshotInUse,
@@ -1113,6 +1117,18 @@ impl CloudHypervisorCoreRuntime {
             "MIGRATION_SOURCE_UNREACHABLE" => Some(RuntimeFailure::MigrationSourceUnreachable),
             "MIGRATION_DEST_UNREACHABLE" => Some(RuntimeFailure::MigrationDestUnreachable),
             "MIGRATION_DID_NOT_CONVERGE" => Some(RuntimeFailure::MigrationDidNotConverge),
+            "MIGRATION_HUGE_PAGE_UNSUPPORTED" => {
+                Some(RuntimeFailure::MigrationHugePageUnsupported(String::new()))
+            }
+            "MIGRATION_HUGE_PAGE_INVENTORY_UNAVAILABLE" => Some(
+                RuntimeFailure::MigrationHugePageInventoryUnavailable(String::new()),
+            ),
+            "MIGRATION_HUGE_PAGE_CAPACITY_EXHAUSTED" => Some(
+                RuntimeFailure::MigrationHugePageCapacityExhausted(String::new()),
+            ),
+            "MIGRATION_HUGE_PAGE_POLICY_MISMATCH" => Some(
+                RuntimeFailure::MigrationHugePagePolicyMismatch(String::new()),
+            ),
             "AMBIGUOUS" => Some(RuntimeFailure::Ambiguous),
             _ => None,
         }
@@ -1130,6 +1146,36 @@ impl CloudHypervisorCoreRuntime {
             "BOOT_IDENTITY_MISMATCH" => Some(RuntimeFailure::BootIdentityMismatch),
             "BOOT_PAYLOAD_MISMATCH" => Some(RuntimeFailure::BootPayloadMismatch),
             "BOOT_SNAPSHOT_MISMATCH" => Some(RuntimeFailure::BootSnapshotMismatch),
+            _ => None,
+        }
+    }
+
+    /// Map #1256 slice 2 hugepage admission/update refusal codes to their
+    /// additive typed failures, preserving the operator-facing reason.
+    fn hugepage_failure_for_code(code: &str, reason: String) -> Option<RuntimeFailure> {
+        match code {
+            "HUGE_PAGE_INVENTORY_UNAVAILABLE" => {
+                Some(RuntimeFailure::HugePageInventoryUnavailable(reason))
+            }
+            "HUGE_PAGE_SIZE_UNSUPPORTED" => Some(RuntimeFailure::HugePageSizeUnsupported(reason)),
+            "HUGE_PAGE_CAPACITY_EXHAUSTED" => {
+                Some(RuntimeFailure::HugePageCapacityExhausted(reason))
+            }
+            "HUGE_PAGE_UPDATE_REQUIRES_STOPPED" => {
+                Some(RuntimeFailure::HugePageUpdateRequiresStopped(reason))
+            }
+            "MIGRATION_HUGE_PAGE_UNSUPPORTED" => {
+                Some(RuntimeFailure::MigrationHugePageUnsupported(reason))
+            }
+            "MIGRATION_HUGE_PAGE_INVENTORY_UNAVAILABLE" => Some(
+                RuntimeFailure::MigrationHugePageInventoryUnavailable(reason),
+            ),
+            "MIGRATION_HUGE_PAGE_CAPACITY_EXHAUSTED" => {
+                Some(RuntimeFailure::MigrationHugePageCapacityExhausted(reason))
+            }
+            "MIGRATION_HUGE_PAGE_POLICY_MISMATCH" => {
+                Some(RuntimeFailure::MigrationHugePagePolicyMismatch(reason))
+            }
             _ => None,
         }
     }
@@ -1206,7 +1252,8 @@ impl CloudHypervisorCoreRuntime {
                     kind,
                     "Core authority refused migration transition"
                 );
-                Self::migration_failure_for_code(&code)
+                Self::hugepage_failure_for_code(&code, reason)
+                    .or_else(|| Self::migration_failure_for_code(&code))
                     .unwrap_or(RuntimeFailure::MigrationPreconditionFailed)
             }
             other => {
@@ -1240,7 +1287,8 @@ impl CloudHypervisorCoreRuntime {
             DestinationReceiveEarlyFailure::Precondition { code, reason }
                 if code != chv_common::migration_tls::MIGRATION_TLS_HANDSHAKE_FAILED =>
             {
-                let mapped = Self::migration_failure_for_code(&code)
+                let mapped = Self::hugepage_failure_for_code(&code, reason.clone())
+                    .or_else(|| Self::migration_failure_for_code(&code))
                     .unwrap_or(RuntimeFailure::MigrationPreconditionFailed);
                 (
                     mapped,
@@ -6573,6 +6621,32 @@ impl CloudHypervisorCoreRuntime {
             );
             return Ok(None);
         }
+        if operation.update_vm_effect
+            == Some(cellhv_core_types::UpdateVmEffect::HugepagePolicyChanged)
+        {
+            let (memory_hugepages, memory_hugepage_size_bytes) = definition
+                .hypervisor_tuning
+                .as_ref()
+                .map(|tuning| (tuning.memory_hugepages, tuning.memory_hugepage_size_bytes))
+                .unwrap_or((None, None));
+            self.adapter
+                .update_vm_hugepage_policy(
+                    vm_id,
+                    memory_hugepages,
+                    memory_hugepage_size_bytes,
+                    Some(op_id),
+                )
+                .await
+                .map_err(Self::map_update_err)?;
+            info!(
+                vm_id,
+                operation_id = op_id,
+                memory_hugepages = ?memory_hugepages,
+                memory_hugepage_size_bytes = ?memory_hugepage_size_bytes,
+                "vm hugepage policy update converged for next boot"
+            );
+            return Ok(None);
+        }
         if operation.update_vm_effect == Some(cellhv_core_types::UpdateVmEffect::MetadataOnly) {
             match (operation.update_vm_platform_assigned, &definition.platform) {
                 (Some(true), Some(platform)) => {
@@ -7684,17 +7758,18 @@ impl CloudHypervisorCoreRuntime {
                 );
                 RuntimeFailure::MigrationDestConflict
             }
-            ChvError::Precondition { code, .. } => {
-                Self::migration_failure_for_code(&code)
-                    .or_else(|| Self::boot_artifact_failure_for_code(&code))
-                    .unwrap_or_else(|| {
-                        warn!(
-                            code = %code,
-                            "unknown migration precondition code; refusing as MIGRATION_PRECONDITION_FAILED"
-                        );
-                        RuntimeFailure::MigrationPreconditionFailed
-                    })
-            }
+            ChvError::Precondition { code, reason } => Self::hugepage_failure_for_code(
+                &code, reason,
+            )
+            .or_else(|| Self::migration_failure_for_code(&code))
+            .or_else(|| Self::boot_artifact_failure_for_code(&code))
+            .unwrap_or_else(|| {
+                warn!(
+                    code = %code,
+                    "unknown migration precondition code; refusing as MIGRATION_PRECONDITION_FAILED"
+                );
+                RuntimeFailure::MigrationPreconditionFailed
+            }),
             other => Self::map_err(other),
         }
     }
@@ -7896,6 +7971,43 @@ impl CloudHypervisorCoreRuntime {
                 "MIGRATION_PRECONDITION_FAILED",
                 format!(
                     "source vm {vm_id} persisted balloon configuration does not match the live VM definition: {reason}"
+                ),
+            )
+        })
+    }
+
+    /// Prove the source's persisted authorized `vm-config.json` hugepage
+    /// policy (boolean + explicit singular size) matches the live definition.
+    /// Divergence fails closed with `MIGRATION_HUGE_PAGE_POLICY_MISMATCH`.
+    fn validate_source_applied_hugepage_spec(
+        &self,
+        vm_id: &str,
+        definition: &VmDefinition,
+    ) -> Result<(), ChvError> {
+        let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
+        let persisted = restore_marker::read_vm_config_json(&vm_dir).map_err(|reason| {
+            Self::migration_precondition(
+                "MIGRATION_HUGE_PAGE_POLICY_MISMATCH",
+                format!(
+                    "source vm {vm_id} persisted vm-config.json could not be resolved for hugepage policy validation ({reason})"
+                ),
+            )
+        })?;
+        let (memory_hugepages, memory_hugepage_size_bytes) = definition
+            .hypervisor_tuning
+            .as_ref()
+            .map(|tuning| (tuning.memory_hugepages, tuning.memory_hugepage_size_bytes))
+            .unwrap_or((None, None));
+        restore_marker::validate_persisted_hugepage_policy_matches_config(
+            &persisted,
+            memory_hugepages,
+            memory_hugepage_size_bytes,
+        )
+        .map_err(|reason| {
+            Self::migration_precondition(
+                "MIGRATION_HUGE_PAGE_POLICY_MISMATCH",
+                format!(
+                    "source vm {vm_id} persisted hugepage policy does not match the live VM definition: {reason}"
                 ),
             )
         })
@@ -9976,7 +10088,8 @@ impl CloudHypervisorCoreRuntime {
         let mut preflight = live_state
             .and_then(|()| self.validate_migration_definition(&definition))
             .and_then(|()| self.validate_source_applied_disk_spec(vm_id.as_str(), &definition))
-            .and_then(|()| self.validate_source_applied_balloon_spec(vm_id.as_str(), &definition));
+            .and_then(|()| self.validate_source_applied_balloon_spec(vm_id.as_str(), &definition))
+            .and_then(|()| self.validate_source_applied_hugepage_spec(vm_id.as_str(), &definition));
         if preflight.is_ok() {
             preflight = match self.adapter.vm_info(vm_id.as_str()).await {
                 Ok(info) => restore_marker::validate_live_platform_matches_identity(
@@ -13388,6 +13501,7 @@ mod tests {
             cpu_kvm_hyperv: Some(true),
             memory_mergeable: Some(false),
             memory_hugepages: Some(true),
+            memory_hugepage_size_bytes: Some(2_097_152),
             memory_shared: Some(false),
             memory_prefault: Some(true),
             iommu: Some(false),
@@ -13975,6 +14089,47 @@ mod tests {
                 RuntimeFailure::Ambiguous
             ),
             "post-live persisted failure must stay Ambiguous, never terminal Failed"
+        );
+    }
+
+    #[test]
+    fn hugepage_and_migration_hugepage_refusals_map_to_typed_failures() {
+        for (code, check) in [
+            (
+                "HUGE_PAGE_INVENTORY_UNAVAILABLE",
+                (|f: RuntimeFailure| matches!(f, RuntimeFailure::HugePageInventoryUnavailable(_)))
+                    as fn(RuntimeFailure) -> bool,
+            ),
+            ("HUGE_PAGE_SIZE_UNSUPPORTED", |f| {
+                matches!(f, RuntimeFailure::HugePageSizeUnsupported(_))
+            }),
+            ("HUGE_PAGE_CAPACITY_EXHAUSTED", |f| {
+                matches!(f, RuntimeFailure::HugePageCapacityExhausted(_))
+            }),
+            ("HUGE_PAGE_UPDATE_REQUIRES_STOPPED", |f| {
+                matches!(f, RuntimeFailure::HugePageUpdateRequiresStopped(_))
+            }),
+            ("MIGRATION_HUGE_PAGE_UNSUPPORTED", |f| {
+                matches!(f, RuntimeFailure::MigrationHugePageUnsupported(_))
+            }),
+            ("MIGRATION_HUGE_PAGE_INVENTORY_UNAVAILABLE", |f| {
+                matches!(f, RuntimeFailure::MigrationHugePageInventoryUnavailable(_))
+            }),
+            ("MIGRATION_HUGE_PAGE_CAPACITY_EXHAUSTED", |f| {
+                matches!(f, RuntimeFailure::MigrationHugePageCapacityExhausted(_))
+            }),
+            ("MIGRATION_HUGE_PAGE_POLICY_MISMATCH", |f| {
+                matches!(f, RuntimeFailure::MigrationHugePagePolicyMismatch(_))
+            }),
+        ] {
+            let failure =
+                CloudHypervisorCoreRuntime::hugepage_failure_for_code(code, "reason".to_string())
+                    .unwrap_or_else(|| panic!("expected typed mapping for {code}"));
+            assert!(check(failure), "wrong mapping for {code}");
+        }
+        assert!(
+            CloudHypervisorCoreRuntime::hugepage_failure_for_code("NOT_HUGEPAGE", "r".into())
+                .is_none()
         );
     }
 }

@@ -1601,6 +1601,29 @@ impl NodeRepository {
             .any(|advertised| advertised == capability))
     }
 
+    /// Transaction-bound exact-token membership check over the durable
+    /// capability report (BFF create/update preflight inside the same
+    /// `BEGIN IMMEDIATE` transaction). Missing/malformed rows fail closed.
+    pub async fn has_feature_capability_on(
+        conn: &mut sqlx::SqliteConnection,
+        node_id: &NodeId,
+        capability: &str,
+    ) -> Result<bool, StoreError> {
+        let blob = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT capabilities_json FROM node_feature_capabilities WHERE node_id = ?",
+        )
+        .bind(node_id.as_str())
+        .fetch_optional(&mut *conn)
+        .await?;
+        let capabilities = blob
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default();
+        Ok(capabilities
+            .iter()
+            .any(|advertised| advertised == capability))
+    }
+
     /// The node's last reported storage classes (#379 DP4): parsed from
     /// the `node_inventory.storage_classes` JSON column (the enrollment
     /// and inventory paths serialize the proto's repeated string as a
@@ -2754,6 +2777,17 @@ impl NodeRepository {
         // ON DELETE CASCADE does not fire. Delete explicitly in the same
         // transaction so facts can never outlive removal.
         sqlx::query("DELETE FROM node_nfs_mounts WHERE node_id = ?")
+            .bind(input.node_id.as_str())
+            .execute(&mut *tx)
+            .await?;
+
+        // Removal also withdraws hugepage inventory facts in the same
+        // transaction so stale pools can never be trusted after removal.
+        sqlx::query("DELETE FROM node_hugepage_pools WHERE node_id = ?")
+            .bind(input.node_id.as_str())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM node_hugepage_inventory WHERE node_id = ?")
             .bind(input.node_id.as_str())
             .execute(&mut *tx)
             .await?;

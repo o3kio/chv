@@ -11,11 +11,15 @@ pub use authority_actor::{
 
 use cellhv_core_store::{AcceptOperation, CoreStore, RecoveryAssessmentRecord};
 pub use cellhv_core_store::{
-    Acceptance, AcceptedOperation, AssessmentDisposition, HostRecord, LatestCreateState,
-    MigrationCancellation, MigrationCancellationOutcome, MigrationDestinationStaging,
-    MigrationDisposition, MigrationRecord, MigrationStartFence, OperationJournalEntry,
-    RecoveryClassification, RecoveryDisposition,
+    Acceptance, AcceptedOperation, AssessmentDisposition, HostRecord, HugePageHostSnapshot,
+    HugePagePoolSnapshot, HugePageProbeStatus, HugePageReservationOwner,
+    HugePageReservationProjection, LatestCreateState, MigrationCancellation,
+    MigrationCancellationOutcome, MigrationDestinationStaging, MigrationDisposition,
+    MigrationRecord, MigrationStartFence, OperationJournalEntry, RecoveryClassification,
+    RecoveryDisposition, HUGEPAGE_INVENTORY_FUTURE_SKEW_MS, HUGEPAGE_INVENTORY_STALE_AFTER_MS,
+    HUGEPAGE_INVENTORY_STALE_AFTER_SECONDS,
 };
+pub type HugePageProbeProvider = std::sync::Arc<dyn Fn() -> HugePageHostSnapshot + Send + Sync>;
 use cellhv_core_types::{
     canonical_request_fingerprint, parse_migration_receiver_url, HostId, IdempotencyKey,
     ObservedPowerState, Operation, OperationEvent, OperationId, OperationKind,
@@ -27,6 +31,7 @@ pub use cellhv_core_types::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 const DEFAULT_MAX_ATTEMPTS: u32 = 3;
@@ -829,6 +834,14 @@ const STORE_MIGRATION_REFUSAL_CODES: &[&str] = &[
     "MIGRATION_TLS_MATERIAL_INVALID",
     "MIGRATION_TLS_MATERIAL_EXPIRED",
     "MIGRATION_TLS_TRUST_MISMATCH",
+    "HUGE_PAGE_INVENTORY_UNAVAILABLE",
+    "HUGE_PAGE_SIZE_UNSUPPORTED",
+    "HUGE_PAGE_CAPACITY_EXHAUSTED",
+    "HUGE_PAGE_UPDATE_REQUIRES_STOPPED",
+    "MIGRATION_HUGE_PAGE_UNSUPPORTED",
+    "MIGRATION_HUGE_PAGE_INVENTORY_UNAVAILABLE",
+    "MIGRATION_HUGE_PAGE_CAPACITY_EXHAUSTED",
+    "MIGRATION_HUGE_PAGE_POLICY_MISMATCH",
 ];
 
 fn map_migration_store_error(error: cellhv_core_store::StoreError) -> OperationServiceError {
@@ -870,6 +883,8 @@ pub use cellhv_core_store::{VmCoreStateObservation, VmCoreStateStatus};
 
 pub struct OperationService {
     store: CoreStore,
+    hugepage_probe: Option<HugePageProbeProvider>,
+    hugepage_admission_lock: Arc<Mutex<()>>,
 }
 
 impl OperationService {
@@ -920,7 +935,59 @@ impl OperationService {
     }
 
     pub fn new(store: CoreStore) -> Self {
-        Self { store }
+        Self {
+            store,
+            hugepage_probe: None,
+            hugepage_admission_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// Install the node's live host hugepage probe provider (#1256 slice 2).
+    /// Must be called before the authority actor starts accepting mutations.
+    pub fn set_hugepage_probe_provider(&mut self, provider: HugePageProbeProvider) {
+        self.hugepage_probe = Some(provider);
+    }
+
+    pub fn has_hugepage_probe_provider(&self) -> bool {
+        self.hugepage_probe.is_some()
+    }
+
+    fn command_requires_hugepage_probe(
+        &self,
+        command: &MutationCommand,
+        desired: Option<&VmDefinition>,
+    ) -> bool {
+        let definition_effective = |definition: &VmDefinition| {
+            definition
+                .hypervisor_tuning
+                .as_ref()
+                .is_some_and(|tuning| tuning.memory_hugepages == Some(true))
+        };
+        match command {
+            MutationCommand::CreateVm { definition } => definition_effective(definition),
+            MutationCommand::UpdateVm { definition } => definition_effective(definition),
+            MutationCommand::StartVm { .. }
+            | MutationCommand::RebootVm { .. }
+            | MutationCommand::ResumeVm { .. } => desired.is_some_and(definition_effective),
+            MutationCommand::RestoreSnapshot { vm_id, .. } => self
+                .store
+                .get_vm(vm_id)
+                .map(|definition| definition_effective(&definition))
+                .unwrap_or(false),
+            MutationCommand::MigrateVm {
+                vm_id,
+                destination_vm_definition,
+                ..
+            } => match destination_vm_definition {
+                Some(definition) => definition_effective(definition),
+                None => self
+                    .store
+                    .get_vm(vm_id)
+                    .map(|definition| definition_effective(&definition))
+                    .unwrap_or(false),
+            },
+            _ => false,
+        }
     }
 
     pub fn submit(&mut self, submission: SubmitMutation) -> Result<AcceptedOperation> {
@@ -975,6 +1042,16 @@ impl OperationService {
         validate_migration_operation_binding(&submission)?;
         let subject = submission.command.subject();
         let desired = self.desired_state(&submission)?;
+        let _admission_guard = self
+            .hugepage_admission_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let probe_snapshot =
+            if self.command_requires_hugepage_probe(&submission.command, desired.as_ref()) {
+                self.hugepage_probe.as_ref().map(|provider| provider())
+            } else {
+                None
+            };
         let operation = Operation {
             id: submission.operation_id,
             kind: submission.command.kind(),
@@ -988,15 +1065,18 @@ impl OperationService {
             let active_vm_id = submission.command.vm_id().cloned();
             return self
                 .store
-                .accept_migration_operation(&cellhv_core_store::AcceptMigration {
-                    operation: &operation,
-                    request: &request,
-                    metadata: &submission.metadata,
-                    idempotency_scope: &submission.idempotency_scope,
-                    idempotency_key: &submission.idempotency_key,
-                    expected_vm_version: submission.expected_vm_version,
-                    migration,
-                })
+                .accept_migration_operation_with_hugepage_admission(
+                    &cellhv_core_store::AcceptMigration {
+                        operation: &operation,
+                        request: &request,
+                        metadata: &submission.metadata,
+                        idempotency_scope: &submission.idempotency_scope,
+                        idempotency_key: &submission.idempotency_key,
+                        expected_vm_version: submission.expected_vm_version,
+                        migration,
+                    },
+                    probe_snapshot.as_ref(),
+                )
                 .map_err(|error| match error {
                     cellhv_core_store::StoreError::Conflict {
                         kind: "migration",
@@ -1015,15 +1095,18 @@ impl OperationService {
                 });
         }
         self.store
-            .accept_operation(&AcceptOperation {
-                operation: &operation,
-                request: &request,
-                desired_vm: desired.as_ref(),
-                metadata: &submission.metadata,
-                idempotency_scope: &submission.idempotency_scope,
-                idempotency_key: &submission.idempotency_key,
-                expected_vm_version: submission.expected_vm_version,
-            })
+            .accept_operation_with_hugepage_admission(
+                &AcceptOperation {
+                    operation: &operation,
+                    request: &request,
+                    desired_vm: desired.as_ref(),
+                    metadata: &submission.metadata,
+                    idempotency_scope: &submission.idempotency_scope,
+                    idempotency_key: &submission.idempotency_key,
+                    expected_vm_version: submission.expected_vm_version,
+                },
+                probe_snapshot.as_ref(),
+            )
             .map_err(map_migration_store_error)
     }
 
@@ -1895,10 +1978,51 @@ impl OperationService {
                         "update definitions cannot change cloud-init userdata".to_owned(),
                     ));
                 }
+                // #1256 slice 2: `UpdateVm` may change only the coherent
+                // hugepage policy pair and only on a non-live VM with no
+                // in-flight lifecycle/migration/restore/snapshot operation.
+                // Every other hypervisor tuning field stays immutable.
+                let hugepage_pair_changed =
+                    hugepage_policy_pair(definition.hypervisor_tuning.as_ref())
+                        != hugepage_policy_pair(current.hypervisor_tuning.as_ref());
                 if definition.hypervisor_tuning != current.hypervisor_tuning {
-                    return Err(OperationServiceError::Invalid(
-                        "update definitions cannot change hypervisor tuning".to_owned(),
-                    ));
+                    if !hugepage_pair_changed
+                        || tuning_without_hugepages(definition.hypervisor_tuning.as_ref())
+                            != tuning_without_hugepages(current.hypervisor_tuning.as_ref())
+                    {
+                        return Err(OperationServiceError::Invalid(
+                            "update definitions cannot change hypervisor tuning; only the coherent hugepage policy pair (memory_hugepages and memory_hugepage_size_bytes) is mutable".to_owned(),
+                        ));
+                    }
+                    if definition.compute != current.compute
+                        || definition.balloon != current.balloon
+                    {
+                        return Err(OperationServiceError::Invalid(
+                            "update definitions cannot change hugepage policy together with compute or balloon target".to_owned(),
+                        ));
+                    }
+                    let live = !matches!(
+                        current.observed_power_state,
+                        ObservedPowerState::Created
+                            | ObservedPowerState::Stopped
+                            | ObservedPowerState::Failed
+                    );
+                    let in_flight_operation = self
+                        .store
+                        .has_non_terminal_vm_operation(definition.id.as_str())?;
+                    let active_migration = self
+                        .store
+                        .active_migration_for_vm(&definition.id)?
+                        .is_some();
+                    if live || in_flight_operation || active_migration {
+                        return Err(OperationServiceError::Refused {
+                            code: "HUGE_PAGE_UPDATE_REQUIRES_STOPPED".to_owned(),
+                            reason: format!(
+                                "hugepage policy update requires a non-live VM with no in-flight lifecycle, migration, restore, or snapshot operation (observed state {:?})",
+                                current.observed_power_state
+                            ),
+                        });
+                    }
                 }
                 if definition.vsock != current.vsock {
                     return Err(OperationServiceError::Invalid(
@@ -3411,6 +3535,27 @@ fn validate_migration_operation_binding(submission: &SubmitMutation) -> Result<(
         _ => {}
     }
     Ok(())
+}
+
+/// Extract the coherent hugepage policy pair from optional Core tuning.
+fn hugepage_policy_pair(
+    tuning: Option<&cellhv_core_types::HypervisorTuning>,
+) -> (Option<bool>, Option<u64>) {
+    tuning
+        .map(|tuning| (tuning.memory_hugepages, tuning.memory_hugepage_size_bytes))
+        .unwrap_or((None, None))
+}
+
+/// Normalize optional tuning for the immutable-field comparison by clearing
+/// the one mutable hugepage policy pair and treating absent tuning as the
+/// default shape.
+fn tuning_without_hugepages(
+    tuning: Option<&cellhv_core_types::HypervisorTuning>,
+) -> cellhv_core_types::HypervisorTuning {
+    let mut normalized = tuning.cloned().unwrap_or_default();
+    normalized.memory_hugepages = None;
+    normalized.memory_hugepage_size_bytes = None;
+    normalized
 }
 
 fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
@@ -11325,5 +11470,335 @@ mod tests {
             matches!(error, OperationServiceError::Invalid(ref m) if m.contains("compute and balloon")),
             "unexpected combined error: {error:?}"
         );
+    }
+
+    fn hugepage_test_now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+
+    fn hugepage_test_snapshot(
+        default_size: u64,
+        pools: Vec<(u64, u64, u64)>,
+    ) -> HugePageHostSnapshot {
+        HugePageHostSnapshot::ok(
+            default_size,
+            hugepage_test_now_ms(),
+            pools
+                .into_iter()
+                .map(
+                    |(page_size_bytes, total_pages, free_pages)| HugePagePoolSnapshot {
+                        page_size_bytes,
+                        total_pages,
+                        free_pages,
+                        reserved_pages: 0,
+                        surplus_pages: 0,
+                    },
+                )
+                .collect(),
+        )
+    }
+
+    fn hugepage_vm(id: &str, memory_bytes: u64) -> VmDefinition {
+        use cellhv_core_types::HypervisorTuning;
+        let mut definition = vm(id);
+        definition.compute = ComputeSpec::new(2, memory_bytes).unwrap();
+        definition.hypervisor_tuning = Some(HypervisorTuning {
+            memory_hugepages: Some(true),
+            memory_hugepage_size_bytes: Some(2_097_152),
+            ..HypervisorTuning::default()
+        });
+        definition
+    }
+
+    #[test]
+    fn hugepage_refusal_codes_map_to_typed_operation_refusals() {
+        for (code, reason) in [
+            ("HUGE_PAGE_INVENTORY_UNAVAILABLE", "host probe unavailable"),
+            ("HUGE_PAGE_SIZE_UNSUPPORTED", "host hstate missing"),
+            ("HUGE_PAGE_CAPACITY_EXHAUSTED", "reserved > total"),
+            (
+                "HUGE_PAGE_UPDATE_REQUIRES_STOPPED",
+                "observed state Running",
+            ),
+            ("MIGRATION_HUGE_PAGE_UNSUPPORTED", "same-node transfer"),
+            (
+                "MIGRATION_HUGE_PAGE_INVENTORY_UNAVAILABLE",
+                "freshness missing",
+            ),
+            ("MIGRATION_HUGE_PAGE_CAPACITY_EXHAUSTED", "destination full"),
+            (
+                "MIGRATION_HUGE_PAGE_POLICY_MISMATCH",
+                "source 2MiB dest 1GiB",
+            ),
+        ] {
+            let mapped =
+                map_migration_store_error(StoreError::InvalidDomain(format!("{code}: {reason}")));
+            match mapped {
+                OperationServiceError::Refused {
+                    code: mapped_code,
+                    reason: mapped_reason,
+                } => {
+                    assert_eq!(mapped_code, code);
+                    assert_eq!(mapped_reason, reason);
+                }
+                other => panic!("{code} did not map to typed refusal: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn hugepage_probe_absence_stale_and_capacity_refuse_before_journaling() {
+        let (_dir, _path, mut service) = service();
+        assert!(!service.has_hugepage_probe_provider());
+        let definition = hugepage_vm("vm-hp-probe", 16 * 1024 * 1024);
+
+        // Absent provider: effective hugepages create is refused inventory
+        // unavailable before any journal row.
+        let error = service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: definition.clone(),
+                },
+                "op-hp-no-provider",
+                "key-hp-no-provider",
+                1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(error, OperationServiceError::Refused { ref code, .. } if code == "HUGE_PAGE_INVENTORY_UNAVAILABLE"),
+            "{error:?}"
+        );
+        assert!(service.store.list_operations(10).unwrap().is_empty());
+
+        // Partial probe is non-OK and refuses the same way.
+        let mut partial = hugepage_test_snapshot(2_097_152, vec![(2_097_152, 16, 16)]);
+        partial.status = HugePageProbeStatus::Partial;
+        partial.detail = Some("degraded".into());
+        service.set_hugepage_probe_provider(Arc::new(move || partial.clone()));
+        let error = service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: definition.clone(),
+                },
+                "op-hp-partial",
+                "key-hp-partial",
+                1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(error, OperationServiceError::Refused { ref code, .. } if code == "HUGE_PAGE_INVENTORY_UNAVAILABLE"),
+            "{error:?}"
+        );
+        assert!(service.store.list_operations(10).unwrap().is_empty());
+
+        // Missing requested pool refuses size unsupported.
+        service.set_hugepage_probe_provider(Arc::new(|| {
+            hugepage_test_snapshot(2_097_152, vec![(1_073_741_824, 4, 4)])
+        }));
+        let error = service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: definition.clone(),
+                },
+                "op-hp-no-pool",
+                "key-hp-no-pool",
+                1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(error, OperationServiceError::Refused { ref code, .. } if code == "HUGE_PAGE_SIZE_UNSUPPORTED"),
+            "{error:?}"
+        );
+        assert!(service.store.list_operations(10).unwrap().is_empty());
+
+        // Insufficient capacity refuses and writes nothing.
+        service.set_hugepage_probe_provider(Arc::new(|| {
+            hugepage_test_snapshot(2_097_152, vec![(2_097_152, 4, 4)])
+        }));
+        let error = service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: definition.clone(),
+                },
+                "op-hp-capacity",
+                "key-hp-capacity",
+                1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(error, OperationServiceError::Refused { ref code, .. } if code == "HUGE_PAGE_CAPACITY_EXHAUSTED"),
+            "{error:?}"
+        );
+        assert!(service.store.list_operations(10).unwrap().is_empty());
+
+        // Fresh OK probe admits.
+        service.set_hugepage_probe_provider(Arc::new(|| {
+            hugepage_test_snapshot(2_097_152, vec![(2_097_152, 16, 16)])
+        }));
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: definition.clone(),
+                },
+                "op-hp-ok",
+                "key-hp-ok",
+                1,
+            ))
+            .unwrap();
+        assert_eq!(service.store.list_operations(10).unwrap().len(), 1);
+        // Idempotent replay does not call the provider or add reservation.
+        let replay = service
+            .submit(submission(
+                MutationCommand::CreateVm { definition },
+                "op-hp-ok",
+                "key-hp-ok",
+                1,
+            ))
+            .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+    }
+
+    #[test]
+    fn hugepage_update_requires_stopped_refuses_before_probe_and_journal() {
+        use cellhv_core_types::HypervisorTuning;
+        let (_dir, _path, mut service) = service();
+        service.set_hugepage_probe_provider(Arc::new(|| {
+            hugepage_test_snapshot(2_097_152, vec![(2_097_152, 16, 16)])
+        }));
+        let definition = hugepage_vm("vm-hp-update", 16 * 1024 * 1024);
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: definition.clone(),
+                },
+                "op-hp-update-create",
+                "key-hp-update-create",
+                1,
+            ))
+            .unwrap();
+        // Observed state remains Unknown -> update pair must refuse typed
+        // before provider or journaling.
+        service.set_hugepage_probe_provider(Arc::new(|| -> HugePageHostSnapshot {
+            panic!("live-VM refusal must happen before host probe");
+        }));
+        let mut desired = definition.clone();
+        desired.resource_version = version(2);
+        desired.hypervisor_tuning = Some(HypervisorTuning {
+            memory_hugepages: Some(false),
+            memory_hugepage_size_bytes: None,
+            ..HypervisorTuning::default()
+        });
+        let error = service
+            .submit(submission(
+                MutationCommand::UpdateVm {
+                    definition: desired,
+                },
+                "op-hp-update-refused",
+                "key-hp-update-refused",
+                1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(error, OperationServiceError::Refused { ref code, .. } if code == "HUGE_PAGE_UPDATE_REQUIRES_STOPPED"),
+            "{error:?}"
+        );
+        assert_eq!(service.store.list_operations(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn hugepage_parallel_start_probe_is_serialized_and_consumes_dynamic_free_pages() {
+        let (_dir, _path, mut service) = service();
+        let good = hugepage_test_snapshot(2_097_152, vec![(2_097_152, 16, 16)]);
+        service.set_hugepage_probe_provider(Arc::new({
+            let good = good.clone();
+            move || good.clone()
+        }));
+        let vm_a = hugepage_vm("vm-hp-par-a", 16 * 1024 * 1024);
+        let vm_b = hugepage_vm("vm-hp-par-b", 16 * 1024 * 1024);
+        for (definition, id) in [(&vm_a, "a"), (&vm_b, "b")] {
+            service
+                .submit(submission(
+                    MutationCommand::CreateVm {
+                        definition: definition.clone(),
+                    },
+                    &format!("op-hp-par-create-{id}"),
+                    &format!("key-hp-par-create-{id}"),
+                    1,
+                ))
+                .unwrap();
+        }
+        // Mark both stopped and clear the create operations with terminal
+        // outcomes so starts may be accepted.
+        for (definition, id) in [(&vm_a, "a"), (&vm_b, "b")] {
+            service
+                .persist_observed_vm_state(&definition.id, ObservedPowerState::Stopped)
+                .unwrap();
+            let op_id = OperationId::new(format!("op-hp-par-create-{id}")).unwrap();
+            let claimed = service
+                .store
+                .claim_operation(&op_id, "attempt-create")
+                .unwrap();
+            assert_eq!(
+                claimed.disposition,
+                cellhv_core_store::ClaimDisposition::Acquired
+            );
+            service
+                .store
+                .persist_terminal_operation(
+                    &op_id,
+                    "attempt-create",
+                    OperationStatus::Succeeded,
+                    Some(&serde_json::json!({"created":true})),
+                    None,
+                )
+                .unwrap();
+        }
+
+        // First start observes free_pages=8, second observes free_pages=0:
+        // only one VMM can consume the remaining free pages.
+        let snapshots = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+            hugepage_test_snapshot(2_097_152, vec![(2_097_152, 16, 8)]),
+            hugepage_test_snapshot(2_097_152, vec![(2_097_152, 16, 0)]),
+        ])));
+        let snapshots_for_probe = Arc::clone(&snapshots);
+        service.set_hugepage_probe_provider(Arc::new(move || {
+            snapshots_for_probe
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected extra hugepage probe")
+        }));
+        service
+            .submit(submission(
+                MutationCommand::StartVm {
+                    vm_id: vm_a.id.clone(),
+                },
+                "op-hp-par-start-a",
+                "key-hp-par-start-a",
+                1,
+            ))
+            .unwrap();
+        let error = service
+            .submit(submission(
+                MutationCommand::StartVm {
+                    vm_id: vm_b.id.clone(),
+                },
+                "op-hp-par-start-b",
+                "key-hp-par-start-b",
+                1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(error, OperationServiceError::Refused { ref code, .. } if code == "HUGE_PAGE_CAPACITY_EXHAUSTED"),
+            "{error:?}"
+        );
+        assert!(snapshots.lock().unwrap().is_empty());
+        assert!(service
+            .store
+            .operation(&OperationId::new("op-hp-par-start-b").unwrap())
+            .is_err());
     }
 }

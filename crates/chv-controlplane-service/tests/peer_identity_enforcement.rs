@@ -498,6 +498,7 @@ fn enroll_payload(token: &str, node_id: &str) -> proto::EnrollmentRequest {
             nfs_mount: None,
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
+            hugepage_inventory: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: node_id.into(),
