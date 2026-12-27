@@ -1,11 +1,18 @@
 # Migration memory-stream native TLS (#1246 / ADR-056 L3b)
 
-**Status:** implementation evidence only — **not qualified**. No live
-nested-KVM migration or packet-capture qualification was performed for this
-change in this environment. Issue #1246 remains **open** until the
-nested-KVM/packet-capture evidence required by
-[ADR-056](../specs/adr/056-migration-memory-stream-tls.md) §11 is produced and
-reviewed.
+**Status:** implementation evidence plus a live nested-KVM/packet-capture
+qualification attempt — **not qualified / blocked**. The live attempt recorded
+in
+[`migration-memory-stream-tls-qualification-1246.md`](migration-memory-stream-tls-qualification-1246.md)
+observed that pinned Cloud Hypervisor v53.0 with its production-default seccomp
+policy kills the migration worker (`SIGSYS`, syscall 2 `open`) while loading
+per-migration TLS files, before any TLS handshake. That violates ADR-056 §12
+assumption 7 and blocks production-default qualification. Diagnostic runs with
+`--seccomp false` exercised the TLS data paths, packet capture, guest canary,
+mismatched-CA failure, rotation isolation, cleanup/orphan sweep, and `unix:`
+regression; see the linked qualification evidence for exact commands, results,
+and remaining gaps. Issue #1246 remains **open**; no encrypted-migration claim
+is made.
 **Issue:** #1246 (Wave 4 lane L3b)
 **Authority:** [ADR-056](../specs/adr/056-migration-memory-stream-tls.md),
 [`chv-live-migration-v1`](../specs/contracts/chv-live-migration-v1.md),
@@ -17,17 +24,24 @@ reviewed.
 This document does **not** claim:
 
 - encrypted-migration qualification, production readiness, or support-table
-  qualification for `tcp:` migration memory streams;
+  qualification for `tcp:` migration memory streams (production-default
+  qualification is blocked by the Cloud Hypervisor v53 default-seccomp defect
+  recorded in the linked qualification evidence);
 - that Cloud Hypervisor v53's pinned runtime TLS behavior, VMM seccomp access
   to `tls_dir`, handshake-failure source restoration, or cipher/TLS-version
-  policy in ADR-056 §12 were verified against a live nested-KVM VMM;
-- packet-capture proof that the migration port range (`49152–49200`) carries
-  only TLS records and no plaintext guest memory;
-- separate live qualification of the `shared_storage_memory` and
-  `local_precopy` `tcp:` paths;
-- qualification of mismatched-CA handshake failure with an observed-running
-  source, generation rotation during an in-flight transfer, or orphan sweep
-  behavior on a live host;
+  policy in ADR-056 §12 were verified under production-default settings against
+  a live nested-KVM VMM (diagnostic `--seccomp false` observations and
+  remaining gaps are in the linked qualification evidence);
+- production-default packet-capture qualification that the migration port range
+  (`49152–49200`) carries only TLS records and no plaintext guest memory
+  (diagnostic `--seccomp false` captures are recorded in the linked evidence);
+- full CP-orchestrated live qualification of the `shared_storage_memory` and
+  `local_precopy` `tcp:` paths (the linked evidence is adapter-level and records
+  the exact `local_precopy` simulation);
+- production-default qualification of mismatched-CA handshake failure,
+  generation rotation during an in-flight transfer, or orphan sweep behavior on
+  a live host (diagnostic/adapter-level runs and automated coverage are in the
+  linked evidence);
 - D-CL7 network-isolation proof, E09 qualification, or any change to `unix:`
   same-node migration, the stord disk-migration mTLS channel, or existing
   `allow_insecure_*` stord disk-token flags;
@@ -232,4 +246,8 @@ journaling/`migration_intent`, mismatched-CA handshake failure leaving the
 source `Running`/resumable with attributable logs, generation rotation
 isolation, confinement/cleanup/orphan behavior, and `unix:` unchanged behavior.
 Until that evidence is recorded and reviewed, keep #1246 open and make no
-encrypted-migration or support-table claim.
+encrypted-migration or support-table claim. The linked live qualification
+evidence records adapter-level diagnostic and automated results, but does not
+close #1246: production-default qualification remains blocked by the Cloud
+Hypervisor v53 default-seccomp `SIGSYS` defect, and several ADR-056 §12
+assumptions remain automated-only or unverified.
