@@ -4,8 +4,10 @@
 **Issue:** #1203 (ADR-053 Phase O3 online disk resize)
 **Status:** Partial O3 evidence only. `#1203` remains open and ADR-053 O3 is
 **not** fully qualified. No capability token advertisement, no O4 enablement,
-no UI/CLI online verb, no online disk attach, and no live NIC attach is claimed
-or changed by this evidence.
+no UI/CLI online verb, and no live NIC attach is claimed or changed by this
+evidence. No production/default online disk attach qualification, token, or
+enablement is claimed or changed; the addendum records a diagnostic-only online
+attach observation that is explicitly unqualified.
 
 This run proves a bounded live subset of ADR-053 O3 online volume resize
 against pinned Cloud Hypervisor v53.0 with real KVM, using the production
@@ -352,15 +354,19 @@ feature.
 No production code, proto, generated file, migration, capability
 advertisement, token, release artifact, UI/CLI online verb, or production
 default enablement was committed or changed by this lane. The temporary
-diagnostic patch was reverted before this evidence commit.
+diagnostic patch was reverted before evidence addendum commit
+`211d17761ec7752ce2e5384adf5c58724c251ef9`; the later documentation
+clarification follow-up changes only this evidence document.
 
 ### Environment, commits, and artifacts
 
 | Item | Value |
 |------|-------|
 | Worktree / branch | `/tmp/opencode/chv-1203-fullstack` on `evidence/1203-online-resize-fullstack` |
-| Base commit | `origin/main@ed1205327ad6683d157ae39f886f2ec476786b3c`; evidence commit is the commit containing this addendum |
-| Host services / lab | Existing systemd `chv-controlplane/chv-agent/chv-stord/chv-nwd` and `/tmp/opencode/lab` nodes were not stopped, killed, restarted, or mutated. Host PIDs remained `3566934` (controlplane), `3567059` (agent), `3566943` (stord), `3566941` (nwd); lab CH PIDs remained `1426518/1426521/1426525` |
+| Base commit | `origin/main@ed1205327ad6683d157ae39f886f2ec476786b3c` |
+| Evidence addendum commit | `211d17761ec7752ce2e5384adf5c58724c251ef9` (signed; contains the full-stack qualification addendum and initial disclosure) |
+| Documentation clarification | Signed follow-up commit after `211d17761ec7752ce2e5384adf5c58724c251ef9` containing only clarifications to this document; this file does not self-reference that follow-up's own hash |
+| Host services / lab processes | Existing systemd `chv-controlplane/chv-agent/chv-stord/chv-nwd` and `/tmp/opencode/lab` processes were not stopped, killed, or restarted. Host PIDs remained `3566934` (controlplane), `3567059` (agent), `3566943` (stord), `3566941` (nwd); lab CH PIDs remained `1426518/1426521/1426525`. This was not a host-write-free run: shared host `/var/lib/chv/controlplane.db`, `monitoring.db`, and `monitoring.db-wal` sizes changed, and nine files were written under shared `/var/lib/chv/backups/`; see the disclosure below |
 | Guest root image | `/var/lib/chv-qual/images/ubuntu-noble-direct.raw`, 3,758,096,384 B, sha256 `6e55839182a45da58dd41ac1fd84ee16d9b961b60a8907640e66575b9ec1d584` |
 | Guest kernel | `6.8.0-147-generic` (Ubuntu 24.04 cloud image); diagnostic stack guest boot id `cbdb6aac-b302-4b66-bcf2-f57b7170d34e` |
 | Firmware | `/var/lib/chv-qual/q1203j/firmware/hypervisor-fw`, 4,194,304 B, sha256 `dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624` |
@@ -396,7 +402,174 @@ After building the diagnostic binaries, both files were reverted with
 `ed1205327ad6683d157ae39f886f2ec476786b3c`, with restored source hashes
 `bootstrap.rs` `8d0e27789e5e4bdf67d41a32d17b07c7fe7766b78aea6363ecd26cb960a4eb0e`
 and `inventory.rs` `fe2f21ed9c37b7bd344c656506665ea99fe345066aa4e1b743f985ab0d9ae8f2`.
-The diagnostic patch is not part of the evidence commit.
+The diagnostic patch is not part of the evidence addendum commit
+`211d17761ec7752ce2e5384adf5c58724c251ef9` or the documentation clarification
+follow-up.
+
+### Executed commands and qualification-only SQL (archived)
+
+The snippets below are the key invocations actually executed in this lane.
+Wrapper lines that only created directories, updated `*.current` pointers, or
+captured status are omitted; variables such as `$TEST_DIR`, `$DB`, `$BFF_URL`,
+`$TOKEN`, `$BFF_TOKEN`, and `$CHVCTL_CONFIG_DIR` were sourced from the archived
+`deployment-map.sh` files. Script hashes at execution time were:
+`launch-stack.sh` `3fc5af4057b37e8c6a0ffbaa1d20fd5069dc2eb8742f457f80f0b75978397026`,
+`run-enabled.sh` `63939289ce6f301bb84bfe5b9ed1850a1b19db03b6cfaea3475afef89a95ae9b`,
+`run-initial.sh` `c8399a647e707ac8f917370e087975985eb3053208f4dbff9752efe33ade7c69`,
+and `stop-stack.sh` `3748af50717e4643fcac16ebb531ec03ecac59dc675c76e0bcdb06a5cea7b5f8`.
+Cited archived request/response/status and observation files are covered by the
+baseline manifest in the table above (`enabled-qual-manifest-20261227T212605Z.sha256`,
+sha256 `eba473dbca5bfd764bc2cb52ffb79cceee144234090e3d4cbd6d95775b3466a4`).
+
+**Stack launches and workflow scripts**
+
+Production-default stack:
+`/var/lib/chv-qual/deployments/chv-1203-prod-20261227T204744Z`:
+
+```bash
+TEST_DIR=$(cat /tmp/opencode/qual-1203-fullstack-harness/artifacts/prod-testdir.current)
+/tmp/opencode/qual-1203-fullstack-harness/launch-stack.sh "$TEST_DIR" \
+  /var/lib/chv-qual/chv-1203-prod-bin 2>&1 \
+  | tee /tmp/opencode/qual-1203-fullstack-harness/artifacts/prod-launch.log
+```
+
+Diagnostic stack `/var/lib/chv-qual/q1203i` (offline-attach workflow;
+`run-initial.sh`):
+
+```bash
+NEW=/var/lib/chv-qual/q1203i
+setsid /tmp/opencode/qual-1203-fullstack-harness/launch-stack.sh "$NEW" \
+  /var/lib/chv-qual/chv-1203-diag-bin \
+  /tmp/opencode/qual-1203-fullstack-nwd-stub-target/release/qual-nwd-health-stub \
+  > /tmp/opencode/qual-1203-fullstack-harness/artifacts/diag-launch-q1203i.txt 2>&1 < /dev/null
+source "$NEW/deployment-map.sh"
+# qualification-only trigger installation (exact SQL below)
+/tmp/opencode/qual-1203-fullstack-harness/run-initial.sh \
+  > /tmp/opencode/qual-1203-fullstack-harness/artifacts/enabled-initial-run-q1203i.log 2>&1 || true
+```
+
+Diagnostic stack `/var/lib/chv-qual/q1203j` (online-attach/resize workflow;
+`run-enabled.sh`):
+
+```bash
+NEW=/var/lib/chv-qual/q1203j
+setsid /tmp/opencode/qual-1203-fullstack-harness/launch-stack.sh "$NEW" \
+  /var/lib/chv-qual/chv-1203-diag2-bin \
+  /tmp/opencode/qual-1203-fullstack-nwd-stub-target/release/qual-nwd-health-stub \
+  > /tmp/opencode/qual-1203-fullstack-harness/artifacts/diag-launch-q1203j.txt 2>&1 < /dev/null
+source "$NEW/deployment-map.sh"
+# qualification-only trigger installation (exact SQL below)
+/tmp/opencode/qual-1203-fullstack-harness/run-enabled.sh "$NEW" disk-qual-1203-a \
+  > /tmp/opencode/qual-1203-fullstack-harness/artifacts/enabled-initial-run-q1203j.log 2>&1 || true
+```
+
+**Qualification-only SQLite triggers**
+
+Installed in both isolated control-plane DBs (`q1203i` and `q1203j`) with the
+exact command:
+
+```bash
+sqlite3 "$DB" "PRAGMA busy_timeout=5000; CREATE TRIGGER IF NOT EXISTS qual1203_drop_vm_nic AFTER INSERT ON vm_nic_desired_state BEGIN DELETE FROM vm_nic_desired_state WHERE nic_id = NEW.nic_id; END; CREATE TRIGGER IF NOT EXISTS qual1203_drop_network_desired AFTER INSERT ON network_desired_state BEGIN DELETE FROM network_desired_state WHERE network_id = NEW.network_id; END;"
+```
+
+The preserved `sqlite_master` definitions were exactly:
+
+```sql
+CREATE TRIGGER qual1203_drop_vm_nic AFTER INSERT ON vm_nic_desired_state BEGIN DELETE FROM vm_nic_desired_state WHERE nic_id = NEW.nic_id; END
+CREATE TRIGGER qual1203_drop_network_desired AFTER INSERT ON network_desired_state BEGIN DELETE FROM network_desired_state WHERE network_id = NEW.network_id; END
+```
+
+**Production-default gate refusal requests**
+
+The archived directory is
+`/tmp/opencode/qual-1203-fullstack-harness/artifacts/prod-refusal-20261227T204847Z`.
+Volume creation used `create-request.json`:
+
+```json
+{"name":"qual-prod-refusal-vol","display_name":"qual-prod-refusal-vol","node_id":"qual-1203-node","capacity_bytes":1048576,"storage_class":"local","image_type":"raw","migratable":false}
+```
+
+```bash
+TEST_DIR=$(cat /tmp/opencode/qual-1203-fullstack-harness/artifacts/prod-testdir.current)
+source "$TEST_DIR/deployment-map.sh"
+TOKEN=$(cat "$CHVCTL_CONFIG_DIR/chvctl/credentials")
+ART=/tmp/opencode/qual-1203-fullstack-harness/artifacts/prod-refusal-20261227T204847Z
+code=$(curl -sS --max-time 60 -o "$ART/create-response.json" -w '%{http_code}' \
+  -X POST "$BFF_URL/v1/volumes/create" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' --data-binary @"$ART/create-request.json")
+printf '%s' "$code" > "$ART/create-response.status"
+```
+
+The mutation helper and exact request calls were:
+
+```bash
+VOL_ID=$(cat "$ART/volume-id.txt") # 47ed46c704010c6b8724ce98777465a8
+req() {
+  local name="$1" body="$2"
+  printf '%s\n' "$body" > "$ART/${name}-request.json"
+  local code
+  code=$(curl -sS --max-time 60 -D "$ART/${name}-headers.txt" -o "$ART/${name}-response.json" -w '%{http_code}' \
+    -X POST "$BFF_URL/v1/volumes/mutate" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+    --data-binary @"$ART/${name}-request.json")
+  printf '%s' "$code" > "$ART/${name}-response.status"
+}
+req online-resize "{\"volume_id\":\"${VOL_ID}\",\"action\":\"resize\",\"resize_bytes\":2097152,\"expected_generation\":1,\"online\":true,\"attachment_id\":\"${VOL_ID}\"}"
+req online-resize-stale-gen "{\"volume_id\":\"${VOL_ID}\",\"action\":\"resize\",\"resize_bytes\":2097152,\"expected_generation\":999,\"online\":true,\"attachment_id\":\"${VOL_ID}\"}"
+req unknown-field "{\"volume_id\":\"${VOL_ID}\",\"action\":\"resize\",\"resize_bytes\":2097152,\"expected_generation\":1,\"online\":true,\"attachment_id\":\"${VOL_ID}\",\"online_resize\":true}"
+req online-missing-attachment "{\"volume_id\":\"${VOL_ID}\",\"action\":\"resize\",\"resize_bytes\":2097152,\"expected_generation\":1,\"online\":true}"
+req attachment-without-online "{\"volume_id\":\"${VOL_ID}\",\"action\":\"resize\",\"resize_bytes\":2097152,\"expected_generation\":1,\"online\":false,\"attachment_id\":\"${VOL_ID}\"}"
+req online-detached-no-gen "{\"volume_id\":\"${VOL_ID}\",\"action\":\"resize\",\"resize_bytes\":2097152,\"online\":true,\"attachment_id\":\"${VOL_ID}\"}"
+req online-nonexistent-volume "{\"volume_id\":\"doesnotexist1203\",\"action\":\"resize\",\"resize_bytes\":2097152,\"expected_generation\":1,\"online\":true,\"attachment_id\":\"doesnotexist1203\"}"
+```
+
+**Negative-check requests on `q1203j`**
+
+The archived directory is
+`/tmp/opencode/qual-1203-fullstack-harness/artifacts/enabled-negative-20261227T212346Z`.
+After sourcing `/var/lib/chv-qual/q1203j/deployment-map.sh` and
+`/tmp/opencode/qual-1203-fullstack-harness/artifacts/enabled-20261227T211918Z/ids.env`,
+the executed request generation and curl invocations were:
+
+```bash
+BFF_TOKEN="$(cat "$CHVCTL_CONFIG_DIR/chvctl/credentials")"
+NEG=/tmp/opencode/qual-1203-fullstack-harness/artifacts/enabled-negative-20261227T212346Z
+CUR_GEN="$(sqlite3 "$DB" "SELECT desired_generation FROM volume_desired_state WHERE volume_id='$VOL_ID'")"
+OLD_GEN="$(sqlite3 "$DB" "SELECT expected_generation FROM operations WHERE operation_type='ResizeVolume' AND status='Succeeded' ORDER BY requested_at DESC LIMIT 1")"
+
+# stale expected_generation (archived request had expected_generation=1798406426828)
+python3 - "$VOL_ID" "$OLD_GEN" "$ATTACH_ID" > "$NEG/stale-generation/request.json" <<'PY'
+import json,sys
+print(json.dumps({"volume_id":sys.argv[1],"action":"resize","resize_bytes":268435456,"expected_generation":int(sys.argv[2]),"online":True,"attachment_id":sys.argv[3]}))
+PY
+code="$(curl -sS --max-time 120 -o "$NEG/stale-generation/response.json" -w '%{http_code}' -X POST "$BFF_URL/v1/volumes/mutate" -H "Authorization: Bearer $BFF_TOKEN" -H 'Content-Type: application/json' --data-binary "@$NEG/stale-generation/request.json" 2>"$NEG/stale-generation/curl.stderr")"
+echo "$code" > "$NEG/stale-generation/response.status"
+
+# wrong attachment_id (archived request had expected_generation=1798406595905)
+python3 - "$VOL_ID" "$CUR_GEN" > "$NEG/wrong-attachment-id/request.json" <<'PY'
+import json,sys
+print(json.dumps({"volume_id":sys.argv[1],"action":"resize","resize_bytes":268435456,"expected_generation":int(sys.argv[2]),"online":True,"attachment_id":"disk-qual-1203-b"}))
+PY
+code="$(curl -sS --max-time 120 -o "$NEG/wrong-attachment-id/response.json" -w '%{http_code}' -X POST "$BFF_URL/v1/volumes/mutate" -H "Authorization: Bearer $BFF_TOKEN" -H 'Content-Type: application/json' --data-binary "@$NEG/wrong-attachment-id/request.json" 2>"$NEG/wrong-attachment-id/curl.stderr")"
+echo "$code" > "$NEG/wrong-attachment-id/response.status"
+```
+
+Pre/post desired-state, stord-session, backing-stat, guest-marker, and operation
+captures around both requests are archived in the same directory.
+
+**Host-side `mkfs.ext4` workaround in `q1203i`**
+
+After stopping `q1203i` VM `a7fea8fa85386be0e313aa274239d6d5` and before
+restarting it, the executed host-side workaround (with `TEST_DIR=/var/lib/chv-qual/q1203i`
+and `VOL_ID=beef8aa20accc2498c06e11fe3163c4b`) was:
+
+```bash
+mkfs.ext4 -F -q -L chvqual /var/lib/chv-qual/q1203i/stord/beef8aa20accc2498c06e11fe3163c4b.img
+blkid /var/lib/chv-qual/q1203i/stord/beef8aa20accc2498c06e11fe3163c4b.img
+```
+
+`blkid` reported `LABEL="chvqual"` and `TYPE="ext4"`; the VM was then started
+with `qual_chvctl --output json --yes vm start "$VM_ID"`. This host-side
+filesystem write is disclosed in Defect 1 below.
 
 ### Production-default gate refusal proof (completed)
 
@@ -440,6 +613,8 @@ deliberately zero-NIC, two **qualification-only SQLite triggers** were
 installed in the isolated control-plane DB:
 `qual1203_drop_vm_nic` (`AFTER INSERT ON vm_nic_desired_state`) and
 `qual1203_drop_network_desired` (`AFTER INSERT ON network_desired_state`).
+Their exact installation command and preserved `sqlite_master` definitions are
+recorded under "Executed commands and qualification-only SQL (archived)".
 Both desired-state row counts were verified `0`; this is documented
 test-harness DB behavior, not production code.
 
@@ -483,8 +658,11 @@ The earlier diagnostic stack `q1203i` used offline attach of volume
   write to sector 0 on a disk without specifying image_type` / `ReadOnly`).
   Guest `mkfs.ext4`/mount failed (`phase=mount-failed`). Evidence is saved at
   `/tmp/opencode/qual-1203-fullstack-harness/artifacts/attach-missing-image-type-observation/`.
-  A disclosed host-side `mkfs.ext4` workaround was used only to continue the
-  offline-attach test to the resize attempt.
+  A disclosed host-side workaround
+  (`mkfs.ext4 -F -q -L chvqual /var/lib/chv-qual/q1203i/stord/beef8aa20accc2498c06e11fe3163c4b.img`)
+  was run after stopping the VM and before restarting it (exact command in the
+  executed-commands section) and used only to continue the offline-attach test
+  to the resize attempt.
 - **Online resize handle mismatch:** the projected disk attachment id was the
   volume id `beef8aa20accc2498c06e11fe3163c4b`, while stord's offline attach
   session handle was
@@ -596,6 +774,8 @@ evidence is present in the cache.
 ### Negative checks on the diagnostic-enabled stack
 
 Artifacts: `/tmp/opencode/qual-1203-fullstack-harness/artifacts/enabled-negative-20261227T212346Z/`.
+The exact request-generation and `curl` invocations are recorded under
+"Executed commands and qualification-only SQL (archived)".
 
 - **Stale generation refused live (pass):** online resize requesting
   `expected_generation=1798406426828` when current desired generation was
@@ -632,8 +812,10 @@ Artifacts: `/tmp/opencode/qual-1203-fullstack-harness/artifacts/enabled-negative
   `controlplane.db.20261227211837.bak`, 4096 B each, root-owned). This was
   observed in the after diff and was not deleted or otherwise hidden. Host
   `/var/lib/chv/controlplane.db` and `monitoring.db` file sizes and
-  `monitoring.db-wal` size also changed while host services kept running;
-  active host services were not stopped, restarted, or directly mutated.
+  `monitoring.db-wal` size also changed while host services kept running.
+  Active host services were not stopped, killed, or restarted, but the isolated
+  instances did write to these shared host paths while host services continued
+  running; this run is therefore not claimed as host-write-free.
 
 ### O3 accounting for this addendum
 
@@ -665,14 +847,16 @@ Artifacts: `/tmp/opencode/qual-1203-fullstack-harness/artifacts/enabled-negative
   agent/stord/control-plane restart inspection, lifecycle lock/race edges,
   and broader storage/guest/filesystem combinations. These remain
   automated-test-only or unqualified and should be addressed in a separate
-  test-only or implementation change, not mixed into this evidence commit.
+  test-only or implementation change, not mixed into the evidence addendum or
+  documentation clarification commit.
 - Recommended test-only follow-up (separate from this branch): cover dynamic
   online attach/resize projection when Core returns a non-null result payload
   (including post-resize observed generation), assert terminal vs retry
   behavior for dispatch/validation errors such as attachment-id mismatch, and
   assert offline attach/online resize attachment identity and `image_type`
-  consistency. No claim is made that any such fix exists in this evidence
-  commit.
+  consistency. No claim is made that any such fix exists in evidence addendum
+  commit `211d17761ec7752ce2e5384adf5c58724c251ef9` or the documentation
+  clarification follow-up.
 - No production code, proto, generated file, migration, capability token,
   release artifact, UI, or CLI online verb was changed. All harness scripts,
   diagnostic binaries, SQLite triggers, guest markers, and artifact paths
