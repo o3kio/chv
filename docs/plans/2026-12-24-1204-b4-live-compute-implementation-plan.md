@@ -5,6 +5,13 @@ This plan implements the merged design in
 [ADR-052](../specs/adr/052-live-vm-cpu-memory-hotplug-reservations.md); it does
 not itself implement, enable, advertise, or qualify live CPU/memory updates.
 
+**B4.1 planning note (Wave 7 Lane L5, 2026-12-27):**
+[`2026-12-27-1204-b4-1-create-time-reservations-planning-note.md`](2026-12-27-1204-b4-1-create-time-reservations-planning-note.md)
+narrows this plan to the create-time reservation first slice and records the
+current baseline, compatibility/fail-closed rules, evidence gates, and the §9
+maintainer rulings that remain unresolved. It is planning only and does not
+record any maintainer decision or implementation.
+
 **Baseline:** `origin/main` at `f1cd078a`; ADR-052 design merged via PR #1221.
 Core schema is `crates/cellhv-core-store` and CP schema is
 `cmd/chv-controlplane/migrations` (current heads: Core
