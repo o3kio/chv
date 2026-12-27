@@ -76,7 +76,7 @@ no live VMM.
 | Scenario result | `scenario_rc=1`, `qual_errors=123`, `qual_warnings=1`; deploy fixture setup `[QUAL] errors=0 warnings=0`; `deploy rc=1` |
 | Live run log | `/tmp/opencode/qual-1253-snap-mig/live-run.log`, sha256 `286238c5b2b62430f70f5b21bea702d680e4d60d4135f4da1e85d9409518a225` |
 | Wrapper log | `/tmp/opencode/qual-1253-snap-mig/wrapper.log`, sha256 `e67b1c9de46c2ebc6ead7a8db5d31a626eadc1479b534a695a3e391b798d110a` |
-| Evidence export | `/tmp/opencode/qual-1253-snap-mig/artifacts/run-20261227T154115Z/` (384 files, 53 MiB; `latest` symlink points to it) |
+| Evidence export | `/tmp/opencode/qual-1253-snap-mig/artifacts/run-20261227T154115Z/` (382 files, 54 directories, 436 entries, 0 symlinks, 53 MiB; sibling `latest` symlink points to it) |
 | Preserved failed deployment | `/var/lib/chv-qual/deployments/chv-qual-failed-chv-qual-r04U8g` (empty `snapshots/`, VM disk/config/sidecar/console retained for post-mortem) |
 | System backup | `/tmp/opencode/qual-1253-snap-mig/system-backup-20261227T154039Z/` |
 
@@ -104,7 +104,7 @@ Key archived evidence files and sha256 values:
 Standalone CH reproduction artifacts:
 `/tmp/opencode/qual-1253-snap-mig/standalone/ch-snap-test.py`, sha256
 `ab633f3c3c592593db4dba684f0a7e5382338b220de7ae05bff084165d240b10`, and
-`/tmp/opencode/qual-1253-snap-mig/standalone/standalone-ch-snapshot-destination.log`,
+`/tmp/opencode/qual-1253-snap-mig/standalone-ch-snapshot-destination.log`,
 sha256 `6c05e9cedc22698a21acc999f17652240d439a838b3493f469602531e9c249ce`
 (the standalone `/tmp/opencode/ch-snap-test` workdir was removed after the run).
 
@@ -123,17 +123,25 @@ and remain outside git:
 cd /tmp/opencode/chv-1253-snap-mig
 /tmp/opencode/qual-1253-snap-mig/run-qualification.sh
 # wrapper backs up and stops the host CHV stack, exports /run/chv/nwd and
-# /var/lib/chv/nwd, then runs scripts/integration/qual/deploy.sh --exec with:
-#   GUEST_IMAGE=ubuntu-noble-direct.raw \
+# /var/lib/chv/nwd, then runs:
+#   GUEST_IMAGE=noble-server-cloudimg-amd64.img \
+#     scripts/integration/qual/deploy.sh --exec \
 #     /tmp/opencode/qual-1253-snap-mig/snapshot-migration.sh
 # deploy rc=1; fixture setup 0 errors; scenario rc=1, errors=123, warnings=1
 ```
+
+The deploy fixture imported `ubuntu-noble` from
+`/var/lib/chv-qual/images/noble-server-cloudimg-amd64.img` (`live-run.log`).
+The scenario separately imported the raw direct-kernel image
+`ubuntu-noble-direct` via BFF `/v1/images/import` using
+`direct/import-request.json`, and `live-run.log` records `direct image import
+HTTP status (200)`.
 
 Standalone pinned CH reproduction:
 
 ```bash
 python3 /tmp/opencode/qual-1253-snap-mig/standalone/ch-snap-test.py \
-  > /tmp/opencode/qual-1253-snap-mig/standalone/standalone-ch-snapshot-destination.log 2>&1
+  > /tmp/opencode/qual-1253-snap-mig/standalone-ch-snapshot-destination.log 2>&1
 ```
 
 ### Proven live in this run
@@ -278,11 +286,21 @@ that restore was attempted with a running observation.
 | `object_missing` | `fe9e3b46975e632fe8a9083c5b1a2e52` | `BOOT_ARTIFACT_UNAVAILABLE` | BFF HTTP 400 `BAD_REQUEST`; unlink of `boot-artifacts/objects/sha256/<kernel>` applied/restored, not validated by Core |
 | `object_digest_mismatch` | `aa79f6b26faa600bc027ac2c39c3f386` | `BOOT_ARTIFACT_DIGEST_MISMATCH` | BFF HTTP 400 `BAD_REQUEST`; first byte of kernel object flipped applied/restored, not validated by Core |
 
-The eight target files existed and were backed up by sha256 in
-`/tmp/opencode/qual-1253-snap-mig/scratch/run-20261227T154115Z/<case>/`,
-changed, and restored with sha256 verification; archived mutation logs and
-`mutation-manifest.json` files record each target, original sha256/mode/size,
-and `restored=1`. Because no snapshot existed, the four identity/payload
+The eight target files existed during the run; each `mutation-apply.log`
+reports `existed=True`, the target sha256, and `state=backed_up_and_changed`,
+and each `mutation-manifest.json` records the target path, `existed=true`,
+mode, original sha256, size, and an intended backup path under
+`/tmp/opencode/qual-1253-snap-mig/scratch/run-20261227T154115Z/<case>/`.
+Those scratch backup files were not preserved: the archived scratch directory
+contains only two empty directories for the failed cases
+(`missing_snapshot_artifact`, `boot_snapshot_mismatch`). Each of the eight
+applicable `mutation-restore.log` files contains `restored=1` (the manifests
+themselves do not record `restored`), and each
+`persisted-bundle-after-restore.txt` matches
+`persisted-bundle-before-mutation.txt`; the post-refusal bundle check also
+matched baseline. Exact-byte restoration is therefore supported by the
+archived restore logs and before/after bundle hashes, not by retained backup
+files. Because no snapshot existed, the four identity/payload
 mutations targeted the persisted VM sidecar
 (`agent/vms/9998059d35ccb9da8582eed71da86c91/vm-boot-identity.json`) and the
 manifest/object mutations targeted the shared boot-artifact store files under
@@ -290,8 +308,9 @@ manifest/object mutations targeted the shared boot-artifact store files under
 validated them because every restore call stopped at the BFF gate. The two
 snapshot-artifact mutations could not be applied (apply and restore raised
 `FileNotFoundError`), and their "unchanged" assertions passed only vacuously.
-After every mutation the exact bytes were restored, and the persisted bundle
-matched baseline after all refusals. None of the expected typed Core codes were
+All eight applicable restore logs report `restored=1` with identical
+before/after persisted-bundle hashes, and the persisted bundle matched baseline
+after all refusals. None of the expected typed Core codes were
 produced in this run. Likewise, no collapsed `BOOT_*` mapping,
 marker/VMM-absence assertion, or successful restore/resume is claimed as
 live-proven; those remain automated-test coverage only (listed below).
