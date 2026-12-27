@@ -99,13 +99,9 @@ assigned sequentially across the whole repository, never reset per track:
 - **Active-passive control-plane replication:** `ADR-051`.
 - **Live compute hotplug reservations:** `ADR-052`.
 - **Online disk/network attachment:** `ADR-053`.
-<<<<<<< HEAD
+- **Virtio-balloon and memory reclaim:** `ADR-054`.
 - **VM performance profiles:** `ADR-055`.
 - **Native TLS migration memory stream:** `ADR-056`.
-=======
-- **Virtio-balloon and memory reclaim:** `ADR-054`.
-- **Native TLS migration memory stream:** `ADR-056` (055 reserved).
->>>>>>> 23403c79 (feat: add virtio-balloon support (#1254))
 
 A new ADR takes the next free number after the highest canonical ADR. Do not
 reuse a number in another track. Cross-references use the bare `ADR-NNN` form;
