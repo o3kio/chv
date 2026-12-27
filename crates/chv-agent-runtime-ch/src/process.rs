@@ -14569,11 +14569,19 @@ impl ProcessCloudHypervisorAdapter {
                 reason: other.to_string(),
             },
         })?;
-        let staged = restore_marker::stage_confined_snapshot(&vms_root, vm_id, snapshot_dir)
-            .map_err(|reason| ChvError::InvalidArgument {
-                field: "snapshot_dir".to_string(),
-                reason,
-            })?;
+        let staged = if resolved.requires_snapshot_backing() {
+            restore_marker::stage_confined_snapshot_with_fingerprints(
+                &vms_root,
+                vm_id,
+                snapshot_dir,
+            )
+        } else {
+            restore_marker::stage_confined_snapshot(&vms_root, vm_id, snapshot_dir)
+        }
+        .map_err(|reason| ChvError::InvalidArgument {
+            field: "snapshot_dir".to_string(),
+            reason,
+        })?;
         if staged.canonical_path != canonical_path {
             return Err(ChvError::InvalidArgument {
                 field: "snapshot_dir".to_string(),
@@ -14603,10 +14611,13 @@ impl ProcessCloudHypervisorAdapter {
             });
         }
         let ondemand_pin = if resolved.requires_snapshot_backing() {
-            let canonical_artifacts = restore_marker::fingerprint_snapshot_dir(&canonical_path)
-                .map_err(|reason| Self::marker_precondition("RESTORE_PIN_INVALID", reason))?;
-            let staging_artifacts = restore_marker::fingerprint_snapshot_dir(&staged.staging_path)
-                .map_err(|reason| Self::marker_precondition("RESTORE_PIN_INVALID", reason))?;
+            let fingerprints = staged
+                .fingerprints
+                .as_ref()
+                .ok_or_else(|| ChvError::Internal {
+                    reason: "OnDemand restore staging is missing verified snapshot fingerprints"
+                        .to_string(),
+                })?;
             Some((
                 chv_common::restore_pin::RestorePin {
                     schema_version: chv_common::restore_pin::RESTORE_PIN_SCHEMA_VERSION,
@@ -14622,8 +14633,8 @@ impl ProcessCloudHypervisorAdapter {
                             })?
                             .to_string(),
                     ),
-                    canonical_artifacts,
-                    staging_artifacts,
+                    canonical_artifacts: fingerprints.canonical.clone(),
+                    staging_artifacts: fingerprints.staging.clone(),
                 },
                 staged.staging_path.clone(),
             ))
@@ -49095,6 +49106,16 @@ while True:
             assert!(
                 Path::new(staged_path).is_dir(),
                 "{action}: staging retained"
+            );
+            assert_eq!(
+                pin.canonical_artifacts,
+                crate::restore_marker::fingerprint_snapshot_dir(&fixture.snapshot_dir).unwrap(),
+                "{action}: canonical pin fingerprints must match the snapshot directory"
+            );
+            assert_eq!(
+                pin.staging_artifacts,
+                crate::restore_marker::fingerprint_snapshot_dir(Path::new(staged_path)).unwrap(),
+                "{action}: staged pin fingerprints must match the private staging directory"
             );
             let staged_name = Path::new(staged_path)
                 .file_name()

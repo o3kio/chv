@@ -2259,6 +2259,16 @@ impl StagingHandle {
     }
 }
 
+/// Verified content fingerprints for a private staged snapshot.
+///
+/// Both lists describe the same bytes: each fingerprint is derived only after
+/// the staged artifact copy has been verified against its pinned source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedSnapshotFingerprints {
+    pub canonical: Vec<chv_common::restore_pin::SnapshotFileFingerprint>,
+    pub staging: Vec<chv_common::restore_pin::SnapshotFileFingerprint>,
+}
+
 /// Agent-owned private copy of the three snapshot artifacts ready for a fresh
 /// VMM restore. `cleanup` (also invoked on drop) removes only the staging
 /// directory and its three known artifact files.
@@ -2267,6 +2277,8 @@ pub struct StagedSnapshot {
     pub canonical_path: PathBuf,
     pub staging_path: PathBuf,
     pub config: serde_json::Value,
+    /// Present only when staging was requested with verified fingerprints.
+    pub fingerprints: Option<StagedSnapshotFingerprints>,
     cleanup_state: Mutex<Option<StagingHandle>>,
 }
 
@@ -2337,7 +2349,8 @@ fn stage_artifact_streamed(
     max_bytes: u64,
     label: &str,
     expected_bytes: Option<&[u8]>,
-) -> Result<(), String> {
+    fingerprint: bool,
+) -> Result<Option<chv_common::restore_pin::SnapshotFileFingerprint>, String> {
     let (mut source, source_len) = open_named_regular_file(source_dir_fd, name, max_bytes, label)?;
     if let Some(expected) = expected_bytes {
         if source_len != expected.len() as u64 {
@@ -2376,6 +2389,7 @@ fn stage_artifact_streamed(
     staged
         .seek(SeekFrom::Start(0))
         .map_err(|e| format!("cannot seek staged {label}: {e}"))?;
+    let mut fingerprint_hasher = fingerprint.then(chv_common::Sha256Hasher::new);
 
     if let Some(expected) = expected_bytes {
         let mut offset = 0usize;
@@ -2397,6 +2411,9 @@ fn stage_artifact_streamed(
         if offset != expected.len() {
             return Err(format!("staged {label} copy verification failed"));
         }
+        if let Some(hasher) = fingerprint_hasher.as_mut() {
+            hasher.update(expected);
+        }
     } else {
         source
             .seek(SeekFrom::Start(0))
@@ -2416,6 +2433,9 @@ fn stage_artifact_streamed(
             if source_read == 0 {
                 break;
             }
+            if let Some(hasher) = fingerprint_hasher.as_mut() {
+                hasher.update(&buffer[..staged_read]);
+            }
             compared = compared
                 .checked_add(source_read as u64)
                 .ok_or_else(|| format!("{label} exceeds the {max_bytes} byte limit"))?;
@@ -2430,7 +2450,13 @@ fn stage_artifact_streamed(
     staged
         .set_permissions(fs::Permissions::from_mode(0o400))
         .map_err(|e| format!("cannot chmod staged {label}: {e}"))?;
-    Ok(())
+    Ok(
+        fingerprint_hasher.map(|hasher| chv_common::restore_pin::SnapshotFileFingerprint {
+            name: name.to_string(),
+            size: expected_len,
+            sha256: hasher.finalize_hex(),
+        }),
+    )
 }
 
 fn make_staging_dir(vm_dir_fd: RawFd) -> Result<(File, String), String> {
@@ -2494,6 +2520,29 @@ pub fn stage_confined_snapshot(
     vm_id: &str,
     requested: &str,
 ) -> Result<StagedSnapshot, String> {
+    stage_confined_snapshot_impl(runtime_dir, vm_id, requested, false)
+}
+
+/// Stage a confined snapshot and also return verified content fingerprints
+/// for both the canonical snapshot and the private staged copy.
+///
+/// The fingerprints are derived from the exact bytes already read and
+/// verified during staging, so an OnDemand restore does not need a separate
+/// multi-gigabyte pass over the canonical and staged `memory-ranges` files.
+pub fn stage_confined_snapshot_with_fingerprints(
+    runtime_dir: &Path,
+    vm_id: &str,
+    requested: &str,
+) -> Result<StagedSnapshot, String> {
+    stage_confined_snapshot_impl(runtime_dir, vm_id, requested, true)
+}
+
+fn stage_confined_snapshot_impl(
+    runtime_dir: &Path,
+    vm_id: &str,
+    requested: &str,
+    with_fingerprints: bool,
+) -> Result<StagedSnapshot, String> {
     let pinned = pin_confined_snapshot(runtime_dir, vm_id, requested)?;
     // Validate the two small JSON artifacts and the memory-ranges file shape
     // before creating any staging directory; artifact bytes for memory-ranges
@@ -2526,7 +2575,11 @@ pub fn stage_confined_snapshot(
         staging_name: staging_name.clone(),
     };
     let staging_path = pinned.canonical_vm_dir.join(&staging_name);
-    let result = (|| -> Result<serde_json::Value, String> {
+    let result = (|| -> Result<(serde_json::Value, Option<StagedSnapshotFingerprints>), String> {
+        let mut fingerprints = with_fingerprints.then(|| StagedSnapshotFingerprints {
+            canonical: Vec::with_capacity(SNAPSHOT_ARTIFACTS.len()),
+            staging: Vec::with_capacity(SNAPSHOT_ARTIFACTS.len()),
+        });
         for (name, max_bytes, label) in SNAPSHOT_ARTIFACTS {
             let max_bytes = if name == SNAPSHOT_MEMORY_RANGES_FILE {
                 memory_ranges_max
@@ -2538,14 +2591,21 @@ pub fn stage_confined_snapshot(
                 SNAPSHOT_STATE_FILE => Some(state_bytes.as_slice()),
                 _ => None,
             };
-            stage_artifact_streamed(
+            let artifact_fingerprint = stage_artifact_streamed(
                 pinned.leaf_fd.as_raw_fd(),
                 handle.staging_dir_fd.as_raw_fd(),
                 name,
                 max_bytes,
                 label,
                 expected,
+                with_fingerprints,
             )?;
+            if let (Some(fingerprints), Some(artifact_fingerprint)) =
+                (fingerprints.as_mut(), artifact_fingerprint)
+            {
+                fingerprints.canonical.push(artifact_fingerprint.clone());
+                fingerprints.staging.push(artifact_fingerprint);
+            }
         }
         handle
             .staging_dir_fd
@@ -2561,13 +2621,14 @@ pub fn stage_confined_snapshot(
         if !config.is_object() {
             return Err("snapshot config.json must be a JSON object".to_string());
         }
-        Ok(config)
+        Ok((config, fingerprints))
     })();
     match result {
-        Ok(config) => Ok(StagedSnapshot {
+        Ok((config, fingerprints)) => Ok(StagedSnapshot {
             canonical_path: pinned.canonical_path,
             staging_path,
             config,
+            fingerprints,
             cleanup_state: Mutex::new(Some(handle)),
         }),
         Err(error) => {
@@ -5951,6 +6012,87 @@ mod tests {
             "cleanup must not remove source snapshot"
         );
         drop(staged);
+    }
+
+    #[test]
+    fn stage_confined_snapshot_with_fingerprints_matches_verified_directories() {
+        let ctx = snapshot_ctx("vm-1");
+        // Use a memory-ranges artifact large enough to span multiple staging
+        // chunks so chunk-boundary hashing regressions are caught.
+        let len = STAGE_COPY_CHUNK_BYTES * 2 + 123;
+        let memory: Vec<u8> = (0..len).map(|index| (index % 251) as u8).collect();
+        fs::write(ctx.snapshot.join(SNAPSHOT_MEMORY_RANGES_FILE), &memory).unwrap();
+        let canonical = fs::canonicalize(&ctx.snapshot).unwrap();
+        let staged = stage_confined_snapshot_with_fingerprints(&ctx.runtime, "vm-1", "snap-1")
+            .expect("fingerprinted staging must succeed");
+        assert_eq!(staged.canonical_path, canonical);
+        assert_eq!(
+            stage_confined_snapshot_with_fingerprints(&ctx.runtime, "vm-1", "snap-1")
+                .unwrap()
+                .fingerprints,
+            Some(StagedSnapshotFingerprints {
+                canonical: fingerprint_snapshot_dir(&ctx.snapshot).unwrap(),
+                staging: fingerprint_snapshot_dir(&staged.staging_path).unwrap(),
+            })
+        );
+        let fingerprints = staged
+            .fingerprints
+            .as_ref()
+            .expect("fingerprinted staging must return fingerprints");
+        assert_eq!(
+            fingerprints.canonical,
+            fingerprint_snapshot_dir(&ctx.snapshot).unwrap()
+        );
+        assert_eq!(
+            fingerprints.staging,
+            fingerprint_snapshot_dir(&staged.staging_path).unwrap()
+        );
+        assert_eq!(fingerprints.canonical, fingerprints.staging);
+        assert_eq!(fingerprints.canonical.len(), SNAPSHOT_ARTIFACTS.len());
+        for (canonical_fp, staging_fp) in fingerprints
+            .canonical
+            .iter()
+            .zip(fingerprints.staging.iter())
+        {
+            assert_eq!(canonical_fp, staging_fp);
+            assert_eq!(canonical_fp.sha256.len(), 64);
+        }
+        assert_eq!(
+            staged.config,
+            parse_strict_json(
+                &fs::read(staged.staging_path.join(SNAPSHOT_CONFIG_FILE)).unwrap(),
+                "snapshot config.json"
+            )
+            .unwrap()
+        );
+
+        let plain = stage_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").unwrap();
+        assert!(
+            plain.fingerprints.is_none(),
+            "default Copy staging must stay unchanged and avoid hashing"
+        );
+
+        // A durable pin built from the fingerprinted staging result validates
+        // while the canonical snapshot is unchanged and fails closed after a
+        // canonical artifact mutation (the final byte is in the last chunk).
+        let pin = chv_common::restore_pin::RestorePin {
+            schema_version: chv_common::restore_pin::RESTORE_PIN_SCHEMA_VERSION,
+            memory_restore_mode: chv_common::restore_options::MemoryRestoreMode::OnDemand,
+            canonical_snapshot_path: canonical.to_string_lossy().into_owned(),
+            staging_snapshot_path: Some(staged.staging_path.to_string_lossy().into_owned()),
+            canonical_artifacts: fingerprints.canonical.clone(),
+            staging_artifacts: fingerprints.staging.clone(),
+        };
+        verify_restore_pin_artifacts(&pin).expect("unmodified pin artifacts must verify");
+        let memory_path = ctx.snapshot.join(SNAPSHOT_MEMORY_RANGES_FILE);
+        let mut file = OpenOptions::new().write(true).open(&memory_path).unwrap();
+        file.seek(SeekFrom::Start((len - 1) as u64)).unwrap();
+        file.write_all(&[memory[len - 1] ^ 0xff]).unwrap();
+        file.sync_all().unwrap();
+        assert!(
+            verify_restore_pin_artifacts(&pin).is_err(),
+            "canonical artifact mutation must fail pin verification"
+        );
     }
 
     #[test]
