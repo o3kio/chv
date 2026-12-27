@@ -51,8 +51,61 @@ fn legacy_create_failure_status(error: &ChvError) -> Status {
             }
             status
         }
+        ChvError::Unimplemented { reason } => {
+            let mut status = Status::unimplemented(reason.clone());
+            let code = refusal_error_code(error);
+            if code != chv_errors::ErrorCode::UNIMPLEMENTED {
+                if let Ok(value) = tonic::metadata::MetadataValue::try_from(code) {
+                    status
+                        .metadata_mut()
+                        .insert(chv_errors::REFUSAL_CODE_METADATA_KEY, value);
+                }
+            }
+            status
+        }
         _ => Status::internal(message),
     }
+}
+
+/// ADR-055 slice 2: a legacy direct path cannot consult Core reservation
+/// state, so it must refuse hugepage policy instead of bypassing accounting.
+/// The typed refusal keeps the compatibility matrix's `FEATURE_UNAVAILABLE`
+/// code and the contract's `UNIMPLEMENTED` gRPC class.
+const LEGACY_HUGE_PAGE_FEATURE_UNAVAILABLE_PREFIX: &str = "FEATURE_UNAVAILABLE:";
+
+fn legacy_hugepage_feature_unavailable(operation: &str) -> ChvError {
+    ChvError::Unimplemented {
+        reason: format!(
+            "{LEGACY_HUGE_PAGE_FEATURE_UNAVAILABLE_PREFIX} {operation} cannot admit hugepage \
+             policy on the legacy direct path without Core reservation accounting \
+             ({}); refusing before persistence or VMM effects",
+            chv_common::hypervisor::HUGE_PAGE_ACCOUNTING_CAPABILITY
+        ),
+    }
+}
+
+/// Stable contract code for a typed refusal. `ChvError::Unimplemented` is the
+/// contract carrier for `FEATURE_UNAVAILABLE`; keep that code instead of
+/// flattening it to the generic `UNIMPLEMENTED` class in result metadata.
+fn unimplemented_refusal_code(reason: &str) -> &'static str {
+    if reason.starts_with(LEGACY_HUGE_PAGE_FEATURE_UNAVAILABLE_PREFIX) {
+        "FEATURE_UNAVAILABLE"
+    } else {
+        chv_errors::ErrorCode::UNIMPLEMENTED
+    }
+}
+
+fn refusal_error_code(error: &ChvError) -> &'static str {
+    match error {
+        ChvError::Unimplemented { reason } => unimplemented_refusal_code(reason),
+        _ => error.error_code(),
+    }
+}
+
+fn vm_spec_requests_hugepages(spec: &crate::spec::VmSpec) -> bool {
+    spec.hypervisor_overrides.as_ref().is_some_and(|overrides| {
+        overrides.memory_hugepages == Some(true) || overrides.memory_hugepage_size_bytes.is_some()
+    })
 }
 
 /// E03: decode the access-mode L2 identity from a cached network fragment.
@@ -2704,6 +2757,24 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                 .map_err(|e| Status::failed_precondition(e.to_string()))?;
             cache.observed_generation.clone()
         };
+        // ADR-055 slice 2: the legacy direct path has no Core reservation
+        // authority (and legacy mode advertises no `hugepage-accounting`
+        // token), so refuse hugepage create/update requests before any
+        // fragment/tombstone persistence or VMM side effect. A stale
+        // generation keeps its FAILED_PRECONDITION class above.
+        if let Some(ref frag) = inner.fragment {
+            let requests_hugepages =
+                crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap_or(""))
+                    .ok()
+                    .is_some_and(|spec| vm_spec_requests_hugepages(&spec));
+            if requests_hugepages {
+                let error = legacy_hugepage_feature_unavailable("apply_vm_desired_state");
+                return match typed_refusal_meta(&meta.operation_id, observed_generation, &error) {
+                    Some(meta) => Ok(Response::new(proto::AckResponse { result: Some(meta) })),
+                    None => Err(Status::unimplemented(error.to_string())),
+                };
+            }
+        }
         if let Some(ref frag) = inner.fragment {
             if frag.generation == "1" {
                 // The qcow2 branch shells out to `qemu-img`; keep it off the
@@ -4195,7 +4266,18 @@ fn legacy_inject_nmi_error_status(error: &ChvError) -> Status {
 /// unsupported capability from malformed input.
 fn legacy_adapter_refusal(error: ChvError) -> Status {
     match error {
-        ChvError::Unimplemented { .. } => Status::from(error),
+        ChvError::Unimplemented { reason } => {
+            let code = unimplemented_refusal_code(&reason);
+            let mut status = Status::unimplemented(reason);
+            if code != chv_errors::ErrorCode::UNIMPLEMENTED {
+                if let Ok(value) = tonic::metadata::MetadataValue::try_from(code) {
+                    status
+                        .metadata_mut()
+                        .insert(REFUSAL_CODE_METADATA_KEY, value);
+                }
+            }
+            status
+        }
         other => Status::invalid_argument(other.to_string()),
     }
 }
@@ -4374,12 +4456,12 @@ fn typed_refusal_meta(
     ) {
         return None;
     }
-    let (_, error_code, human_summary) = error.to_result_fields();
+    let (_, _, human_summary) = error.to_result_fields();
     Some(proto::ResultMeta {
         operation_id: operation_id.to_string(),
         status: chv_common::ACK_STATUS_FAILED.to_string(),
         node_observed_generation: observed_generation,
-        error_code: error_code.to_string(),
+        error_code: refusal_error_code(error).to_string(),
         human_summary,
         receiver_url: String::new(),
     })
@@ -4846,6 +4928,14 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             crate::spec::VmSpec::from_json(std::str::from_utf8(&vm.vm_spec_json).unwrap_or(""))
                 .map_err(|e| Status::invalid_argument(format!("invalid vm_spec_json: {}", e)))?;
         vm_spec.validate().map_err(Status::from)?;
+        // ADR-055 slice 2: legacy direct create cannot consult Core
+        // reservation accounting; refuse hugepage policy before resolving
+        // boot artifacts, opening volumes/NICs, or creating a VMM.
+        if vm_spec_requests_hugepages(&vm_spec) {
+            return Err(legacy_create_failure_status(
+                &legacy_hugepage_feature_unavailable("create_vm"),
+            ));
+        }
         let cpu_placement = cellhv_core_types::resolve_cpu_placement(
             vm_spec.cpus,
             vm_spec.profile,
@@ -13355,6 +13445,100 @@ mod tests {
         let cache = server.cache.lock().await;
         assert_eq!(cache.get_generation("vm", "vm-1"), Some(&"5".to_string()));
         assert!(cache.get_fragment("vm", "vm-1").is_some());
+    }
+
+    /// ADR-055 slice 2: the legacy direct desired-state path has no Core
+    /// reservation authority and advertises no `hugepage-accounting` token.
+    /// A hugepage create or update must refuse with the contract's
+    /// `FEATURE_UNAVAILABLE` code before journaling a fragment, advancing the
+    /// observed generation, or leaving a refusal tombstone.
+    #[tokio::test]
+    async fn legacy_apply_vm_desired_state_refuses_hugepages_before_persistence() {
+        let server = test_server();
+        let cases = [
+            (
+                "1",
+                "op-hp-create",
+                serde_json::json!({
+                    "name": "vm-hp-create",
+                    "cpus": 1,
+                    "memory_bytes": 16 * 1024 * 1024,
+                    "kernel_path": "/dev/null",
+                    "disks": [],
+                    "nics": [],
+                    "hypervisor_overrides": {
+                        "memory_hugepages": true,
+                        "memory_hugepage_size_bytes": 2_097_152u64,
+                    },
+                }),
+            ),
+            (
+                "2",
+                "op-hp-update",
+                serde_json::json!({
+                    "name": "vm-hp-update",
+                    "cpus": 1,
+                    "memory_bytes": 16 * 1024 * 1024,
+                    "kernel_path": "/dev/null",
+                    "disks": [],
+                    "nics": [],
+                    "hypervisor_overrides": {"memory_hugepages": true},
+                }),
+            ),
+        ];
+        for (generation, operation_id, spec) in cases {
+            let vm_id = spec["name"].as_str().unwrap().to_string();
+            let before_observed = server.cache.lock().await.observed_generation.clone();
+            let req = proto::ApplyVmDesiredStateRequest {
+                meta: Some(lifecycle_meta(operation_id, generation)),
+                node_id: "node-1".to_string(),
+                vm_id: vm_id.clone(),
+                fragment: Some(proto::DesiredStateFragment {
+                    id: vm_id.clone(),
+                    kind: "vm".to_string(),
+                    generation: generation.to_string(),
+                    spec_json: spec.to_string().into_bytes(),
+                    policy_json: Vec::new(),
+                    updated_at: "1".to_string(),
+                    updated_by: "cp".to_string(),
+                }),
+            };
+            let resp = proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+                &server,
+                Request::new(req),
+            )
+            .await
+            .expect("a hugepage refusal is an in-band terminal ack");
+            let meta = resp
+                .into_inner()
+                .result
+                .expect("refusal carries result meta");
+            assert_eq!(meta.status, chv_common::ACK_STATUS_FAILED);
+            assert_eq!(meta.error_code, "FEATURE_UNAVAILABLE");
+            assert!(
+                meta.human_summary.contains("hugepage-accounting"),
+                "refusal must name the missing capability: {}",
+                meta.human_summary
+            );
+
+            let cache = server.cache.lock().await;
+            assert_eq!(
+                cache.observed_generation, before_observed,
+                "a refused hugepage desired state must not advance the cache"
+            );
+            assert!(
+                cache.get_generation("vm", &vm_id).is_none(),
+                "a refused hugepage fragment must not record a generation"
+            );
+            assert!(
+                cache.get_fragment("vm", &vm_id).is_none(),
+                "a refused hugepage fragment must not be persisted"
+            );
+            assert!(
+                !cache.local_vm_tombstones.contains_key(&vm_id),
+                "refusal must precede refusal-tombstone persistence"
+            );
+        }
     }
 
     /// #1249: legacy `apply_vm_desired_state` seeds desired power evidence
@@ -22840,6 +23024,55 @@ mod tests {
             Some("qcow2"),
             "the declared qcow2 type must reach Cloud Hypervisor, got {:?}",
             config.disks[0].image_type
+        );
+    }
+
+    /// ADR-055 slice 2: legacy direct `create_vm` cannot consult Core
+    /// reservation state and must refuse hugepage policy before opening
+    /// volumes, touching the network, or creating a VMM.
+    #[tokio::test]
+    async fn legacy_create_vm_refuses_hugepages_before_stord_or_vmm_effects() {
+        let (server, opens, mock, _dir) = create_vm_test_server(false).await;
+        let spec_json = r#"{"name":"vm-hp","cpus":1,"memory_bytes":16777216,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-hp"}],"nics":[],"hypervisor_overrides":{"memory_hugepages":true,"memory_hugepage_size_bytes":2097152}}"#;
+        let err = proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(proto::CreateVmRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm: Some(proto::VmMutationSpec {
+                    vm_id: "vm-hp".to_string(),
+                    vm_spec_json: spec_json.as_bytes().to_vec(),
+                }),
+            }),
+        )
+        .await
+        .expect_err("legacy direct create must refuse hugepages");
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
+        assert_eq!(
+            err.metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .expect("typed FEATURE_UNAVAILABLE metadata")
+                .to_str()
+                .unwrap(),
+            "FEATURE_UNAVAILABLE"
+        );
+        assert!(
+            err.message().contains("FEATURE_UNAVAILABLE")
+                && err.message().contains("hugepage-accounting"),
+            "refusal must carry stable code and capability: {}",
+            err.message()
+        );
+        assert!(
+            opens.open_options.lock().unwrap().is_empty(),
+            "refused create must not contact stord"
+        );
+        assert!(
+            mock.vms.lock().unwrap().is_empty(),
+            "refused create must not create a VMM"
+        );
+        assert!(
+            server.vm_runtime.get("vm-hp").await.is_none(),
+            "refused create must not record a runtime VM"
         );
     }
 

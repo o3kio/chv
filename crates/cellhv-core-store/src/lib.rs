@@ -1268,6 +1268,24 @@ impl CoreStore {
         Ok(())
     }
 
+    /// #1256 slice 2: revalidate hugepage admission at materialization inside
+    /// a fresh `BEGIN IMMEDIATE` transaction. The caller supplies the fresh
+    /// host probe snapshot and holds the node-local materialization lock
+    /// across this call and the VMM materialization effect.
+    pub fn revalidate_hugepage_materialization(
+        &mut self,
+        vm_id: &VmId,
+        operation_kind: OperationKind,
+        snapshot: Option<&HugePageHostSnapshot>,
+    ) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        hugepage::enforce_materialization_admission(&tx, vm_id.as_str(), operation_kind, snapshot)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Atomically writes the operation, scoped idempotency mapping, and first
     /// correlated event before a caller may execute external side effects.
     pub fn accept_operation(&mut self, request: &AcceptOperation<'_>) -> Result<AcceptedOperation> {
@@ -27062,5 +27080,87 @@ mod tests {
             "cutover promotion keeps one canonical owner, never double-counted"
         );
         assert_eq!(projection.owners.len(), 1);
+    }
+
+    #[test]
+    fn hugepage_materialization_revalidation_rejects_externally_consumed_free_pages() {
+        let (_directory, _path, mut store) = new_store();
+        // Total 16 pages, only 12 free (4 externally occupied). Two stopped
+        // 8-page VMs both pass acceptance independently because accepted
+        // reservations already fit total, but only one may materialize.
+        let total = hugepage_snapshot(2_097_152, vec![huge_pool(2_097_152, 16, 12)]);
+        let vm_a = huge_vm("vm-mat-a", 1, 16 * 1024 * 1024, Some(2_097_152), true);
+        let vm_b = huge_vm("vm-mat-b", 1, 16 * 1024 * 1024, Some(2_097_152), true);
+        for (definition, id) in [(&vm_a, "a"), (&vm_b, "b")] {
+            accept_create_vm_with_snapshot(
+                &mut store,
+                definition,
+                &format!("op-mat-create-{id}"),
+                &format!("key-mat-create-{id}"),
+                Some(&total),
+            )
+            .unwrap();
+            store
+                .persist_observed_vm_state(&definition.id, ObservedPowerState::Stopped)
+                .unwrap();
+        }
+        // First materialization sees free=12 and succeeds.
+        store
+            .revalidate_hugepage_materialization(
+                &vm_a.id,
+                cellhv_core_types::OperationKind::StartVm,
+                Some(&total),
+            )
+            .unwrap();
+        // After the first VMM consumes 8 pages the fresh probe reports free=4;
+        // the second stopped 8-page start must refuse before materialization.
+        let consumed = hugepage_snapshot(2_097_152, vec![huge_pool(2_097_152, 16, 4)]);
+        let error = store
+            .revalidate_hugepage_materialization(
+                &vm_b.id,
+                cellhv_core_types::OperationKind::StartVm,
+                Some(&consumed),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with("HUGE_PAGE_CAPACITY_EXHAUSTED")),
+            "{error:?}"
+        );
+        // Missing probe fails closed as inventory unavailable.
+        let error = store
+            .revalidate_hugepage_materialization(
+                &vm_a.id,
+                cellhv_core_types::OperationKind::StartVm,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with("HUGE_PAGE_INVENTORY_UNAVAILABLE")),
+            "{error:?}"
+        );
+        // An already-Running VM does not need fresh free pages.
+        store
+            .persist_observed_vm_state(&vm_b.id, ObservedPowerState::Running)
+            .unwrap();
+        store
+            .revalidate_hugepage_materialization(
+                &vm_b.id,
+                cellhv_core_types::OperationKind::StartVm,
+                Some(&consumed),
+            )
+            .unwrap();
+        // Creation always requires free pages, even if the row was observed
+        // Running (e.g. re-create of a former instance).
+        let error = store
+            .revalidate_hugepage_materialization(
+                &vm_b.id,
+                cellhv_core_types::OperationKind::CreateVm,
+                Some(&consumed),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with("HUGE_PAGE_CAPACITY_EXHAUSTED")),
+            "{error:?}"
+        );
     }
 }

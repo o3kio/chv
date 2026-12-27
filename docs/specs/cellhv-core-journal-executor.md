@@ -79,7 +79,13 @@ lifecycle/migration/restore/snapshot operation; live/`Paused`/`Unknown`/
 transient states refuse `HUGE_PAGE_UPDATE_REQUIRES_STOPPED` before adapter
 dispatch, while the adapter revalidates under the per-VM lifecycle lock and
 atomically rewrites/reads back the persisted config without starting a VMM.
-Other tuning changes remain refused before journaling. Stopped/non-running
+Before any VMM materialization (`CreateVm`, start/resume/reboot, restore, and
+migration destination standby), the runtime enters its node-local serialized
+materialization critical section, takes a fresh host hugepage probe, and
+revalidates durable reservation and free-page admission in Core `BEGIN
+IMMEDIATE`; refusal is typed `HUGE_PAGE_CAPACITY_EXHAUSTED` before the VMM
+materialization call. Other tuning changes remain refused before journaling.
+Stopped/non-running
 compute updates atomically persist verified next-boot compute config; running
 VMs already at target converge without a VMM side effect; running VMs needing
 a live compute change fail typed `Unsupported` before any config write or VMM

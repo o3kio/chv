@@ -16,13 +16,14 @@
 use cellhv_core_executor::{CoreVmRuntime, RuntimeFailure};
 use cellhv_core_operations::{
     Acceptance, AttemptToken, AuthorityActor, AuthorityActorJoin, AuthorityHandle, ClaimResult,
-    MutationCommand, OperationJournalEntry, OperationService, SubmitMutation, TerminalOutcome,
+    HugePageHostSnapshot, HugePagePoolSnapshot, MutationCommand, OperationJournalEntry,
+    OperationService, SubmitMutation, TerminalOutcome,
 };
 use cellhv_core_types::{
-    BootSpec, ComputeSpec, HostId, HostIdentity, IdempotencyKey, NetworkAttachmentRef,
-    ObservedPowerState, Operation, OperationId, OperationKind, OperationRequestMetadata,
-    OperationStatus, OperationSubject, RequestedPowerState, ResourceVersion, StorageAttachmentRef,
-    VmDefinition, VmId, VolumeId,
+    BootSpec, ComputeSpec, HostId, HostIdentity, HypervisorTuning, IdempotencyKey,
+    NetworkAttachmentRef, ObservedPowerState, Operation, OperationId, OperationKind,
+    OperationRequestMetadata, OperationStatus, OperationSubject, RequestedPowerState,
+    ResourceVersion, StorageAttachmentRef, VmDefinition, VmId, VolumeId,
 };
 use chv_agent_runtime_ch::adapter::ComputeUpdateOutcome;
 use chv_agent_runtime_ch::core_runtime::CloudHypervisorCoreRuntime;
@@ -2724,6 +2725,142 @@ async fn start_stop_reboot_passthrough() {
         ))
         .await
         .expect("reboot succeeds");
+}
+
+/// #1256 slice 2: acceptance-only serialization is insufficient when the host
+/// has fewer free hugepages than the sum of accepted stopped-VM reservations.
+/// With total=16 and free=12 (4 externally occupied), two stopped 8-page VMs
+/// both pass acceptance; the node-local materialization critical section plus
+/// fresh-probe/Core revalidation must let only the first reach the adapter and
+/// refuse the second `HUGE_PAGE_CAPACITY_EXHAUSTED` before VMM materialization.
+#[tokio::test]
+async fn concurrent_hugepage_start_materialization_serializes_and_refuses_second() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core_dir = dir.path().join("core");
+    std::fs::create_dir_all(&core_dir).expect("core dir");
+    std::fs::set_permissions(&core_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("core dir mode");
+    let runtime_dir = dir.path().join("runtime");
+    let adapter =
+        Arc::new(MockCloudHypervisorAdapter::default().with_runtime_dir(runtime_dir.clone()));
+    let controller = Arc::new(MockHostResourceController::new());
+    let runtime = Arc::new(
+        CloudHypervisorCoreRuntime::new(adapter.clone(), controller, runtime_dir)
+            .with_volume_in_use(Arc::new(NoVolumeInUse))
+            .with_volume_generation(Arc::new(StaticVolumeGeneration(Some(3)))),
+    );
+    let host = HostIdentity {
+        id: HostId::new("node-hugepage-serial").unwrap(),
+        resource_version: ResourceVersion::ONE,
+    };
+    let mut service =
+        OperationService::create_new(&core_dir.join("core.db"), &host).expect("core service");
+    let probe_adapter = adapter.clone();
+    service.set_hugepage_probe_provider(Arc::new(move || {
+        let free_pages = if probe_adapter.start_calls.lock().unwrap().is_empty() {
+            12
+        } else {
+            // The first VMM consumed its 8 pages; 4 remain externally occupied.
+            4
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        HugePageHostSnapshot::ok(
+            2_097_152,
+            now,
+            vec![HugePagePoolSnapshot {
+                page_size_bytes: 2_097_152,
+                total_pages: 16,
+                free_pages,
+                reserved_pages: 0,
+                surplus_pages: 0,
+            }],
+        )
+    }));
+
+    let vm_ids = ["vm-hp-serial-a", "vm-hp-serial-b"];
+    for vm_id in vm_ids {
+        let mut def = definition(vm_id, 0, 0);
+        def.compute = ComputeSpec::new(2, 16 * 1024 * 1024).expect("compute");
+        def.hypervisor_tuning = Some(HypervisorTuning {
+            memory_hugepages: Some(true),
+            memory_hugepage_size_bytes: Some(2_097_152),
+            ..HypervisorTuning::default()
+        });
+        service
+            .submit(online_seed_submission(
+                MutationCommand::CreateVm {
+                    definition: def.clone(),
+                },
+                &format!("seed-hp-create-{vm_id}"),
+                &format!("seed-hp-create-key-{vm_id}"),
+                Some(ResourceVersion::ONE),
+            ))
+            .expect("create accepted with total=16/free=12");
+        service
+            .persist_observed_vm_state(&def.id, ObservedPowerState::Stopped)
+            .expect("observed stopped");
+    }
+
+    let (authority, join) = AuthorityActor::spawn(service, 16).expect("authority actor");
+    runtime.bind_migration_authority(authority.clone()).await;
+
+    let mut entries = Vec::new();
+    for (index, vm_id) in vm_ids.into_iter().enumerate() {
+        let vm_id = VmId::new(vm_id).expect("vm id");
+        let current = authority.vm(vm_id.clone()).await.expect("current vm");
+        let accepted = authority
+            .submit(online_seed_submission(
+                MutationCommand::StartVm { vm_id },
+                &format!("op-hp-serial-start-{index}"),
+                &format!("key-hp-serial-start-{index}"),
+                Some(current.resource_version),
+            ))
+            .await
+            .expect("both starts accepted while free=12");
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        let token = AttemptToken::new(format!("attempt-hp-serial-{index}")).unwrap();
+        let entry = match authority
+            .execution_handle()
+            .claim_attempt(accepted.operation.id, token)
+            .await
+            .expect("claim start")
+        {
+            ClaimResult::Acquired(entry) => entry,
+            other => panic!("expected acquired start entry, got {other:?}"),
+        };
+        entries.push(entry);
+    }
+    assert_eq!(entries.len(), 2);
+
+    let (result_a, result_b) = tokio::join!(
+        runtime.execute(entries.remove(0)),
+        runtime.execute(entries.remove(0))
+    );
+    let results = [result_a, result_b];
+    assert_eq!(
+        results.iter().filter(|result| result.is_ok()).count(),
+        1,
+        "exactly one start may materialize: {results:?}"
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| matches!(result, Err(RuntimeFailure::HugePageCapacityExhausted(_))))
+            .count(),
+        1,
+        "the competing start must refuse HUGE_PAGE_CAPACITY_EXHAUSTED: {results:?}"
+    );
+    assert_eq!(
+        adapter.start_calls.lock().unwrap().len(),
+        1,
+        "the refused start must never reach adapter.start_vm"
+    );
+
+    let _ = authority.shutdown().await;
+    join.join().await.unwrap();
 }
 
 /// D-CL1 rule 3 executor gate: records what the runtime asked and what it

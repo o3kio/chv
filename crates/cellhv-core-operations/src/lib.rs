@@ -1110,6 +1110,22 @@ impl OperationService {
             .map_err(map_migration_store_error)
     }
 
+    /// #1256 slice 2: materialization-time hugepage admission revalidation.
+    /// The runtime holds the node-local materialization lock across this call
+    /// and the VMM materialization effect; this method takes a fresh host
+    /// probe and checks durable reservation/free-page invariants inside the
+    /// Core store's `BEGIN IMMEDIATE` transaction.
+    pub fn revalidate_hugepage_materialization(
+        &mut self,
+        vm_id: &VmId,
+        operation_kind: OperationKind,
+    ) -> Result<()> {
+        let snapshot = self.hugepage_probe.as_ref().map(|provider| provider());
+        self.store
+            .revalidate_hugepage_materialization(vm_id, operation_kind, snapshot.as_ref())
+            .map_err(map_migration_store_error)
+    }
+
     /// Migration-specific status view: durable role record plus its bound
     /// operation journal entry. `None` when no record exists for the key.
     pub fn migration_status(
@@ -11800,5 +11816,70 @@ mod tests {
             .store
             .operation(&OperationId::new("op-hp-par-start-b").unwrap())
             .is_err());
+    }
+
+    #[test]
+    fn hugepage_materialization_revalidation_uses_fresh_probe_and_maps_capacity_refusal() {
+        let (_dir, _path, mut service) = service();
+        let total_ok = hugepage_test_snapshot(2_097_152, vec![(2_097_152, 16, 12)]);
+        service.set_hugepage_probe_provider(Arc::new({
+            let snapshot = total_ok.clone();
+            move || snapshot.clone()
+        }));
+        let vm_a = hugepage_vm("vm-hp-mat-a", 16 * 1024 * 1024);
+        let vm_b = hugepage_vm("vm-hp-mat-b", 16 * 1024 * 1024);
+        for (definition, id) in [(&vm_a, "a"), (&vm_b, "b")] {
+            service
+                .submit(submission(
+                    MutationCommand::CreateVm {
+                        definition: definition.clone(),
+                    },
+                    &format!("op-hp-mat-create-{id}"),
+                    &format!("key-hp-mat-create-{id}"),
+                    1,
+                ))
+                .unwrap();
+            service
+                .persist_observed_vm_state(&definition.id, ObservedPowerState::Stopped)
+                .unwrap();
+        }
+        // A fresh probe after the first VMM materializes reports free=4.
+        let snapshots = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+            total_ok.clone(),
+            hugepage_test_snapshot(2_097_152, vec![(2_097_152, 16, 4)]),
+        ])));
+        let snapshots_for_probe = Arc::clone(&snapshots);
+        service.set_hugepage_probe_provider(Arc::new(move || {
+            snapshots_for_probe
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected extra materialization probe")
+        }));
+        service
+            .revalidate_hugepage_materialization(&vm_a.id, OperationKind::StartVm)
+            .unwrap();
+        let error = service
+            .revalidate_hugepage_materialization(&vm_b.id, OperationKind::StartVm)
+            .unwrap_err();
+        assert!(
+            matches!(error, OperationServiceError::Refused { ref code, .. } if code == "HUGE_PAGE_CAPACITY_EXHAUSTED"),
+            "{error:?}"
+        );
+        assert!(snapshots.lock().unwrap().is_empty());
+
+        // No probe provider fails closed as inventory unavailable.
+        service.set_hugepage_probe_provider(Arc::new(|| -> HugePageHostSnapshot {
+            panic!("no-provider test must not call a probe")
+        }));
+        let mut no_probe = service;
+        no_probe.hugepage_probe = None;
+        let error = no_probe
+            .revalidate_hugepage_materialization(&vm_a.id, OperationKind::StartVm)
+            .unwrap_err();
+        assert!(
+            matches!(error, OperationServiceError::Refused { ref code, .. } if code == "HUGE_PAGE_INVENTORY_UNAVAILABLE"),
+            "{error:?}"
+        );
     }
 }

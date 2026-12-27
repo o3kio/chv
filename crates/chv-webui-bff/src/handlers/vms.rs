@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 use axum::{
     extract::{Extension, Query, State},
@@ -20,6 +21,7 @@ use chv_controlplane_store::{
     HypervisorSettingsRepository, NodeRepository, PlacementError, PlacementPolicy,
     PlacementRepository, PlacementRequest,
 };
+use chv_controlplane_types::OperationStatus;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 /// Sanity ceilings for user-supplied sizes (see S2 overflow hardening):
@@ -1396,6 +1398,26 @@ fn hugepage_update_requires_stopped(reason: String) -> BffError {
         message: reason,
     }
 }
+
+/// Terminal operation statuses derived from the shared domain vocabulary,
+/// used with `NOT IN` to decide whether a live mutation/migration blocks a
+/// hugepage policy update. Terminal statuses (`Succeeded`, `Failed`,
+/// `Rejected`, `Cancelled`, `Stale`, `Conflict`) never block; any unknown
+/// status stays fail-closed as active.
+static TERMINAL_OPERATION_STATUSES_SQL: LazyLock<String> = LazyLock::new(|| {
+    OperationStatus::ALL
+        .iter()
+        .filter(|status| status.is_terminal())
+        .map(|status| format!("'{}'", status.as_str().to_ascii_lowercase()))
+        .collect::<Vec<_>>()
+        .join(", ")
+});
+
+/// Terminal durable migration phases derived from the store vocabulary so
+/// `NeedsAttention` (and any future terminal phase) never blocks an update;
+/// unknown phases remain fail-closed as active.
+static TERMINAL_MIGRATION_PHASES_SQL: LazyLock<String> =
+    LazyLock::new(chv_controlplane_store::terminal_migration_phases_sql);
 
 pub async fn create_vm(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
@@ -3431,55 +3453,66 @@ pub async fn update_vm_metadata(
                     observed_state
                 )));
             }
-            let in_flight: bool = sqlx::query_scalar(
+            let in_flight_sql = format!(
                 r#"SELECT EXISTS(
                        SELECT 1 FROM operations
                        WHERE resource_kind = 'vm' AND resource_id = ?
-                         AND LOWER(status) NOT IN ('succeeded', 'failed', 'cancelled', 'stale')
+                         AND LOWER(status) NOT IN ({})
                    )"#,
-            )
-            .bind(&vm_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| {
-                BffError::Internal(format!("failed to inspect in-flight operations: {e}"))
-            })?;
-            let active_migration: bool = sqlx::query_scalar(
+                TERMINAL_OPERATION_STATUSES_SQL.as_str()
+            );
+            let in_flight: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(in_flight_sql))
+                .bind(&vm_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BffError::Internal(format!("failed to inspect in-flight operations: {e}"))
+                })?;
+            let active_migration_sql = format!(
                 r#"SELECT EXISTS(
                        SELECT 1 FROM migrations
-                       WHERE vm_id = ? AND phase NOT IN ('Completed', 'Failed', 'RolledBack')
+                       WHERE vm_id = ? AND phase NOT IN ({})
                    )"#,
-            )
-            .bind(&vm_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| BffError::Internal(format!("failed to inspect active migrations: {e}")))?;
+                TERMINAL_MIGRATION_PHASES_SQL.as_str()
+            );
+            let active_migration: bool =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(active_migration_sql))
+                    .bind(&vm_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| {
+                        BffError::Internal(format!("failed to inspect active migrations: {e}"))
+                    })?;
             if in_flight || active_migration {
                 return Err(hugepage_update_requires_stopped(
                     "hugepage policy update requires no in-flight lifecycle, migration, restore, or snapshot operation".into(),
                 ));
             }
         }
-        if final_effective_hugepages {
-            let node_id = current.2.as_deref().ok_or_else(|| {
-                hugepage_update_requires_stopped(
-                    "hugepage policy update requires a placed node".into(),
-                )
-            })?;
-            let node = chv_controlplane_types::domain::NodeId::new(node_id.to_string())
-                .map_err(|e| BffError::Internal(format!("invalid VM node id: {e}")))?;
-            let advertised = NodeRepository::has_feature_capability_on(
-                &mut tx,
-                &node,
-                chv_common::hypervisor::HUGE_PAGE_ACCOUNTING_CAPABILITY,
-            )
-            .await
-            .map_err(|e| {
-                BffError::Internal(format!("failed to read node feature capabilities: {e}"))
-            })?;
-            if !advertised {
-                return Err(hugepage_feature_unavailable(node_id));
-            }
+    }
+    // The effective hugepage policy can be inherited from the global setting
+    // even when this request carries no hugepage patch, and dispatch builds an
+    // explicit override pair for every desired-state update. Enforce the
+    // owning node's durable capability before any mutation/journaling so a
+    // non-advertising agent is never asked to apply hugepages.
+    let final_effective_hugepages = new_hv_hugepages.unwrap_or(global_memory_hugepages);
+    if final_effective_hugepages || new_hv_size.is_some() {
+        let node_id = current.2.as_deref().ok_or_else(|| {
+            hugepage_update_requires_stopped("hugepage policy update requires a placed node".into())
+        })?;
+        let node = chv_controlplane_types::domain::NodeId::new(node_id.to_string())
+            .map_err(|e| BffError::Internal(format!("invalid VM node id: {e}")))?;
+        let advertised = NodeRepository::has_feature_capability_on(
+            &mut tx,
+            &node,
+            chv_common::hypervisor::HUGE_PAGE_ACCOUNTING_CAPABILITY,
+        )
+        .await
+        .map_err(|e| {
+            BffError::Internal(format!("failed to read node feature capabilities: {e}"))
+        })?;
+        if !advertised {
+            return Err(hugepage_feature_unavailable(node_id));
         }
     }
 

@@ -438,7 +438,10 @@ authoritative destination Core admission), and
 `MIGRATION_HUGE_PAGE_POLICY_MISMATCH` (source/destination policy or persisted
 runtime config divergence). CP preflight fast-fail is inventory-based;
 destination node Core admission remains authoritative for durable page
-reservation.
+reservation and revalidates destination standby admission in a node-local
+serialized critical section with a fresh host probe and Core `BEGIN IMMEDIATE`
+before VMM materialization, refusing `HUGE_PAGE_CAPACITY_EXHAUSTED` early
+without a VMM effect.
 
 Rules: a preflight refusal maps to `FAILED_PRECONDITION` (HTTP 409) and is
 never retried by the reaper. The implementation carries every §5.1 refusal as

@@ -1,9 +1,9 @@
 # Issue #1256 slice 2: hugepage policy/accounting non-claims
 
 **Date:** 2026-12-27
-**Status:** Slice 2 implementation and focused automated tests only. No live
+**Status:** Slice 2 implementation and automated tests only. No live
 nested-KVM hugepage qualification run was performed for this change. Issue
-#1256 remains open for slices 2 qualification and slices 3–4.
+#1256 remains open for slice-2 qualification and slices 3–4.
 
 ## Explicit non-claims
 
@@ -50,10 +50,19 @@ operator-resolved destructive recovery, parallel-start serialization,
 snapshot/restore reuse/acquire, migration staging dedupe/promotion/source
 retention/release proof, same-node refusal, and rollback cleanup; BFF/CP
 create/update tri-state omitted/null/integer handling, validation before
-mutation, token absence `FEATURE_UNAVAILABLE`, live-state 409 refusals, operator
-readback shapes, CP shared-migration inventory fast-fail and refusal mapping,
+mutation, token absence `FEATURE_UNAVAILABLE` at CP create, CP-dispatched
+desired-state updates, shared BFF metadata and CP admin-router metadata routes,
+and post-withdrawal metadata-only updates, live-state 409 refusals, operator
+readback shapes, shared terminal operation-status/migration-phase
+classification for in-flight update blocking (including `Rejected`,
+`Conflict`, and `NeedsAttention`), legacy direct apply/create hugepage
+refusal before persistence/VMM effects, node-local serialized
+materialization-time revalidation with fresh host probe and Core
+`BEGIN IMMEDIATE` (concurrent start capacity refusal before VMM
+materialization), CP shared-migration inventory fast-fail and refusal mapping,
 and terminal classification of all four `MIGRATION_HUGE_PAGE_*` codes.
 
 These tests do not substitute for the nested-KVM qualification required by
-ADR-055 and the 2026-12-27 slice-2 design gate. No production performance,
-isolation, NUMA, hugepage allocation, or migration capability is claimed.
+ADR-055 and the 2026-12-27 slice-2 design amendment. No production
+performance, isolation, NUMA, hugepage allocation, or migration capability is
+claimed.

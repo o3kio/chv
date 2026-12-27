@@ -5,24 +5,29 @@
 **Proposed — 2026-12-26.** Decision record for
 [issue #1256](https://github.com/o3kio/chv/issues/1256) (Wave 4 lane L2).
 
-**Slice 1 is implemented; slices 2–4 remain follow-ups and #1256 stays
-open.** A docs-only **Slice 2 design gate amendment (2026-12-27)** is appended
-below; it pins the slice-2 design but implements and qualifies nothing.
-Slice 1 adds only the explicit Cloud Hypervisor v53 knobs
-`cpus.topology` (threads/cores/dies/packages) and `cpus.core_scheduling`
-(`Vm`/`Vcpu`/`Off`) as additive optional VM compute fields. It defines the
-named profiles below and resolves profile input at the domain/API boundary,
-but only `standard` maps to a supported slice-1 configuration. `dedicated`
-and `numa-aligned` are refused with a typed unsupported error instead of being
-mapped to weaker knobs.
+**Slice 1 and slice 2 are implemented (slice 2 remains unqualified); slices
+3–4 remain follow-ups and #1256 stays open.** The **Slice 2 design gate
+amendment (2026-12-27)** is appended below; its design is implemented in
+slice 2 and remains unqualified pending live nested-KVM evidence. Slice 1 adds
+the explicit Cloud Hypervisor v53 knobs `cpus.topology`
+(threads/cores/dies/packages) and `cpus.core_scheduling` (`Vm`/`Vcpu`/`Off`)
+as additive optional VM compute fields. It defines the named profiles below
+and resolves profile input at the domain/API boundary, but only `standard`
+maps to a supported slice-1 configuration. `dedicated` and `numa-aligned` are
+refused with a typed unsupported error instead of being mapped to weaker
+knobs.
 
-This ADR does **not** claim any of the following:
+Slice 1 does **not** claim any of the following; slice-2 hugepages are
+recorded in §6 and the amendment below, with explicit implementation
+non-claims in
+[`docs/evidence/performance-profile-slice2-1256.md`](../../evidence/performance-profile-slice2-1256.md):
 
 - no host vCPU pinning, dedicated-CPU allocation, scheduler exclusivity,
   SMT-sibling isolation, or host scheduler capability;
 - no `cpus.affinity` emission or placement;
 - no hugepage-size selection, hugepage pool reservation, or free-page
-  capacity accounting;
+  capacity accounting in slice 1 (slice 2 implements the bounded, unqualified
+  hugepage policy/accounting rules below);
 - no guest NUMA topology, host NUMA memory binding, or `memory.zones`;
 - no migration re-pin, cross-host placement equivalence check, or profile
   migration in slice 1; and
@@ -327,14 +332,16 @@ and unadvertised.
 
 ## Slice 2 design gate amendment (2026-12-27)
 
-**Status: docs-only design gate. Slice 2 remains unimplemented and
-unqualified; ADR status stays Proposed and #1256 stays open.** This amendment
-pins the concrete contract for §6 before implementation. The bounded execution
-scope, file list, carrier confirmation, evidence matrix, and open maintainer
-decisions are recorded in
+**Status: design implemented in #1256 slice 2; unqualified; ADR status stays
+Proposed and #1256 stays open.** This amendment pins the concrete contract for
+§6, now implemented for non-live automated coverage only pending the nested-KVM
+qualification run. The bounded execution scope, file list, carrier
+confirmation, evidence matrix, and open maintainer decisions are recorded in
 [`docs/plans/2026-12-27-1256-hugepages-slice2-design.md`](../../plans/2026-12-27-1256-hugepages-slice2-design.md).
-No Rust, proto, generated code, database migration, lockfile, release status,
-or capability enablement changes in this amendment.
+The `hugepage-accounting` token is advertised by slice-2
+Core-managed/core-native agents and is not a production qualification claim.
+Implementation non-claims are recorded in
+[`docs/evidence/performance-profile-slice2-1256.md`](../../evidence/performance-profile-slice2-1256.md).
 
 ### A. Model contract
 
@@ -398,8 +405,12 @@ or capability enablement changes in this amendment.
   immutable. Core acceptance writes the definition and reservation delta in
   the same `BEGIN IMMEDIATE` transaction, and legacy-adapter/Core acceptance
   tests and the affected operation-model, journal-executor, cluster-API, and
-  ADR-052 docs must change atomically with that implementation. This gate
-  records the planned contract only; implementation remains open.
+  ADR-052 docs change atomically with the implemented contract recorded in
+  `docs/specs/cellhv-core-operation-model.md` and
+  `docs/specs/cellhv-core-journal-executor.md`. The direct legacy APIs that
+  cannot consult Core reservation state refuse hugepage requests typed
+  `FEATURE_UNAVAILABLE`/gRPC `UNIMPLEMENTED` before persistence or VMM
+  effects, and explicit legacy mode advertises no `hugepage-accounting` token.
 - **Mutation semantics.** The persisted/domain field remains
   `Option<u64>`, but CP/BFF update decoding uses a boundary patch DTO with
   `Option<Option<u64>>` (or equivalent explicit raw-key presence and a
@@ -435,8 +446,10 @@ or capability enablement changes in this amendment.
   before desired-state mutation; shared-migration preflight token absence on
   either source or destination refuses `MIGRATION_HUGE_PAGE_UNSUPPORTED`
   before journaling; the CP never sends explicit hugepage-size fields to a
-  non-advertising agent. The token is not advertised today. Generated Rust
-  arrives with the later workspace build and is never hand-edited.
+  non-advertising agent. The token is advertised only by slice-2
+  Core-managed/core-native agents; explicit legacy authority advertises no
+  token. Generated Rust is produced by the workspace build and is never
+  hand-edited.
 - **CP persistence and consumption.** CP migration
   `cmd/chv-controlplane/migrations/0114_vm_hugepages.sql` is confirmed for the
   follow-up: additive nullable `vms.hv_memory_hugepage_size_bytes` with a
@@ -502,7 +515,10 @@ or capability enablement changes in this amendment.
   and before materializing a VMM whose pages are not already held by its live
   VMM, `free_pages(size) >= pages_for_this_vm`. Parallel
   create/start/restore/standby attempts are serialized so only one can consume
-  remaining capacity. CP shared-migration preflight is limited to read-only
+  remaining capacity; each VMM materialization path revalidates in that
+  node-local serialized critical section with a fresh host probe and Core
+  `BEGIN IMMEDIATE` and refuses `HUGE_PAGE_CAPACITY_EXHAUSTED` before any VMM
+  materialization. CP shared-migration preflight is limited to read-only
   inventory-based fast-fail from persisted fresh inventory facts (pool exists,
   supported size, policy match, conservative host total/free check) because
   persisted `NodeInventory` carries host pool facts but no Core durable
@@ -510,8 +526,8 @@ or capability enablement changes in this amendment.
   capacity proof, and slice 2 adds no node/Core read-only preflight endpoint.
   The destination node's Core admission remains authoritative for the durable
   sum and free-page invariants. A legacy direct path that cannot consult Core
-  reservation state refuses hugepages typed unsupported rather than bypassing
-  accounting.
+  reservation state refuses hugepages typed unsupported (`FEATURE_UNAVAILABLE`
+  carrier) rather than bypassing accounting.
 - **Typed refusals and mapping.** Model validation checks only the fixed
   supported size constants, alignment, and coherence; violations are
   `InvalidArgument` on the field and model validation does not inspect host
@@ -520,7 +536,19 @@ or capability enablement changes in this amendment.
   `HUGE_PAGE_INVENTORY_UNAVAILABLE`, `HUGE_PAGE_SIZE_UNSUPPORTED` (including
   missing/unsupported host hstate/default), and
   `HUGE_PAGE_CAPACITY_EXHAUSTED`. Live-VM hugepage tuning updates refuse
-  `HUGE_PAGE_UPDATE_REQUIRES_STOPPED`. CP shared-migration preflight adds
+  `HUGE_PAGE_UPDATE_REQUIRES_STOPPED`. CP create and CP-dispatched desired-
+  state create/update enforce the owning node's `hugepage-accounting` token for
+  effective hugepages (including the global `hypervisor_settings` default),
+  explicit sizes, and post-BFF capability withdrawal; absence refuses
+  `FEATURE_UNAVAILABLE` before desired-state mutation/journaling/dispatch with
+  the node remaining schedulable. The authoritative CP update boundary is the
+  shared BFF `/v1/vms/metadata` route mounted in the CP admin router, and its
+  in-flight update guard derives terminal operation statuses and terminal
+  migration phases from the shared vocabularies so `Rejected`, `Conflict`, and
+  `NeedsAttention` do not block while unknown values remain fail-closed.
+  Legacy direct apply/create paths refuse hugepage policy with the same
+  `FEATURE_UNAVAILABLE` contract code before persistence or VMM effects.
+  CP shared-migration preflight adds
   `MIGRATION_HUGE_PAGE_UNSUPPORTED`,
   `MIGRATION_HUGE_PAGE_INVENTORY_UNAVAILABLE`,
   `MIGRATION_HUGE_PAGE_CAPACITY_EXHAUSTED`, and
@@ -538,7 +566,7 @@ or capability enablement changes in this amendment.
   | Requested size or host default hstate unsupported | `HUGE_PAGE_SIZE_UNSUPPORTED` | same operation refusal | `MIGRATION_HUGE_PAGE_UNSUPPORTED` |
   | Durable sum or free-page admission exhausted | `HUGE_PAGE_CAPACITY_EXHAUSTED` | same operation refusal | `MIGRATION_HUGE_PAGE_CAPACITY_EXHAUSTED` (inventory fast-fail or destination admission mapping) |
   | Source/destination policy or size diverges | n/a | n/a | `MIGRATION_HUGE_PAGE_POLICY_MISMATCH` |
-  | Node lacks `hugepage-accounting` token | CP refuses before dispatch | `FEATURE_UNAVAILABLE` before desired-state mutation/journaling (node stays schedulable) | `MIGRATION_HUGE_PAGE_UNSUPPORTED` before journaling |
+  | Node lacks `hugepage-accounting` token | CP refuses before dispatch; legacy direct paths refuse typed `FEATURE_UNAVAILABLE` | `FEATURE_UNAVAILABLE` at create/update and dispatch before desired-state mutation/journaling/agent RPC (terminal op, node stays schedulable) | `MIGRATION_HUGE_PAGE_UNSUPPORTED` before journaling |
 
 ### D. Runtime, restore, migration, and unwind
 
@@ -597,11 +625,13 @@ and rollback; non-live update contract and legacy-adapter immutability/
 atomicity tests (Created/Stopped/Failed accepted with reservation delta;
 Running/Paused/Unknown/transient refused before persistence/config/VMM
 effects); typed refusals before journaling/VMM effects including complete
-node→CP code mapping, `FEATURE_UNAVAILABLE` create/update token absence, and
-new §5.1 terminal-classification coverage in `migration.rs`; stop/start
-persistence; shared memory migration interaction and capability gating; CP
-preflight inventory fast-fail vs node authoritative admission; and CP `0114`
-repository tests.
+node→CP code mapping, `FEATURE_UNAVAILABLE` create/update token absence and
+post-withdrawal/dispatch enforcement, terminal operation-status/migration-phase
+classification, legacy direct refusal, serialized concurrent materialization
+capacity refusal, and new §5.1 terminal-classification coverage in
+`migration.rs`; stop/start persistence; shared memory migration interaction and
+capability gating; CP preflight inventory fast-fail vs node authoritative
+admission; and CP `0114` repository tests.
 
 Live nested-KVM qualification, when a host with provisioned 2 MiB/1 GiB
 hugepage pools is available, records evidence in

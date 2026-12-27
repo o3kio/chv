@@ -145,9 +145,17 @@ operation, idempotency mapping, and `operation.accepted` event.
     probe. Missing/stale/non-OK inventory, unsupported size/default, and
     capacity exhaustion refuse before any desired-state or journal write with
     `HUGE_PAGE_INVENTORY_UNAVAILABLE`, `HUGE_PAGE_SIZE_UNSUPPORTED`, and
-    `HUGE_PAGE_CAPACITY_EXHAUSTED` respectively. The legacy adapter enforces
-    the same observed-state and immutability boundary. Acceptance classification
-    journals `HugepagePolicyChanged` when only the hugepage pair changed.
+    `HUGE_PAGE_CAPACITY_EXHAUSTED` respectively. Every VMM-materializing path
+    (`CreateVm`, start/resume/reboot, restore, and migration standby) also
+    revalidates hugepage admission in the node-local serialized materialization
+    critical section with a fresh host probe and Core `BEGIN IMMEDIATE`, refusing
+    `HUGE_PAGE_CAPACITY_EXHAUSTED` before any VMM materialization even when
+    concurrent stopped VMs passed acceptance earlier. The legacy adapter
+    enforces the same observed-state and immutability boundary; direct legacy
+    apply/create paths outside the Core admission authority refuse hugepage
+    policy typed `FEATURE_UNAVAILABLE` before persistence or VMM effects.
+    Acceptance classification journals `HugepagePolicyChanged` when only the
+    hugepage pair changed.
 - Start, stop, pause, and resume change only requested power state (start and
   resume set `running`, stop sets `stopped`, pause sets `paused`) and advance
   the resource version. Reboot sets requested state to running while reserving

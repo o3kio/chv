@@ -671,6 +671,57 @@ pub(crate) fn enforce_migration_admission(
     check_admission(conn, &owners, snapshot, requested, require_free)
 }
 
+/// #1256 slice 2: materialization-time admission revalidation. The runtime
+/// holds its node-local materialization lock around this check and the actual
+/// VMM materialization call, so parallel create/start/restore/standby attempts
+/// are serialized and only one can consume the remaining host free pages.
+/// Runs inside a fresh `BEGIN IMMEDIATE` transaction with a fresh host probe.
+pub(crate) fn enforce_materialization_admission(
+    conn: &Connection,
+    vm_id: &str,
+    operation_kind: OperationKind,
+    snapshot: Option<&HugePageHostSnapshot>,
+) -> Result<()> {
+    let owners = collect_owner_definitions(conn)?;
+    let live_definitions = collect_live_definitions(conn)?;
+    let Some(definition) = owners.get(vm_id).or_else(|| live_definitions.get(vm_id)) else {
+        return Ok(());
+    };
+    if effective_hugepage_policy(definition).is_none() {
+        return Ok(());
+    }
+    let observed: Option<ObservedPowerState> = conn
+        .query_row(
+            "SELECT observed_power_state FROM vms WHERE vm_id=?1",
+            [definition.id.as_str()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|raw| super::parse_observed_power_state(&raw).ok());
+    let require_free = match operation_kind {
+        OperationKind::CreateVm | OperationKind::MigrateVm => true,
+        OperationKind::StartVm
+        | OperationKind::RebootVm
+        | OperationKind::ResumeVm
+        | OperationKind::RestoreSnapshot => !matches!(
+            observed,
+            Some(ObservedPowerState::Running | ObservedPowerState::Paused)
+        ),
+        _ => return Ok(()),
+    };
+    let Some(snapshot) = snapshot else {
+        return Err(refusal(
+            "HUGE_PAGE_INVENTORY_UNAVAILABLE",
+            "host hugepage probe is unavailable at Core materialization revalidation",
+        ));
+    };
+    let Some((page_size, pages)) = resolve_pages(definition, snapshot)? else {
+        return Ok(());
+    };
+    let requested = Some((page_size, pages, definition));
+    check_admission(conn, &owners, snapshot, requested, require_free)
+}
+
 impl crate::CoreStore {
     /// Read-only durable reservation projection over existing Core rows for
     /// operator inspection and tests. Size resolution of legacy boolean-only

@@ -186,14 +186,23 @@ size, and setting `memory_hugepages=false` clears the size in the same update.
 An explicit size requires effective `memory_hugepages=true` (per-VM override
 else global `hypervisor_settings.memory_hugepages`), and `memory_bytes` must be
 a positive exact multiple of the size; other tuning fields remain immutable.
-Validation runs before desired-state mutation. A hugepage pair update on a VM
-that is not non-live `Created`/`Stopped`/`Failed`, or that has an in-flight
+Validation runs before desired-state mutation. This route is mounted by both
+the BFF router and the authoritative CP admin router, with the same tri-state
+and validation behavior. A hugepage pair update on a VM that is not non-live
+`Created`/`Stopped`/`Failed`, or that has an in-flight
 lifecycle/migration/restore/snapshot operation, refuses typed
-`HUGE_PAGE_UPDATE_REQUIRES_STOPPED` (HTTP 409) before mutation. When the final
-effective policy enables hugepages, the owning node must advertise the
-`hugepage-accounting` token; absence refuses `FEATURE_UNAVAILABLE` (HTTP 501,
-terminal for the operation, node remains schedulable for other work) before
-desired-state mutation. Malformed payloads are rejected before journaling.
+`HUGE_PAGE_UPDATE_REQUIRES_STOPPED` (HTTP 409) before mutation; in-flight
+blocking excludes every terminal operation status (including `Rejected` and
+`Conflict`) and every terminal migration phase (including `NeedsAttention`)
+derived from the shared vocabularies, while unknown values remain fail-closed.
+When the final effective policy enables hugepages (including a metadata-only
+update inheriting the global `hypervisor_settings.memory_hugepages=true`
+default), the owning node must advertise the `hugepage-accounting` token;
+absence—including after capability withdrawal—refuses `FEATURE_UNAVAILABLE`
+(HTTP 501, terminal for the operation, node remains schedulable for other
+work) before desired-state mutation, generation bump, or journaling. Clearing
+hugepages to `false` in the same update needs no token. Malformed payloads and
+unknown/raw hypervisor overrides are rejected before journaling.
 Accepted requests answer `{accepted, task_id, vm_id, summary,
 next_refresh_path}` and journal `UpdateVmMetadata` with an idempotency key
 derived from the canonical payload (including the raw `hypervisor_overrides`

@@ -74,21 +74,9 @@ fn task_status_filter_expected() -> String {
 }
 
 /// Complete shared control-plane `OperationStatus` vocabulary. Terminal and
-/// non-terminal SQL status lists are derived from this single slice and
+/// non-terminal SQL status lists are derived from the domain vocabulary and
 /// `OperationStatus::is_terminal()` so the two cannot drift apart.
-const ALL_TASK_STATUSES: &[OperationStatus] = &[
-    OperationStatus::Pending,
-    OperationStatus::Accepted,
-    OperationStatus::Running,
-    OperationStatus::RetryPending,
-    OperationStatus::Succeeded,
-    OperationStatus::Failed,
-    OperationStatus::Rejected,
-    OperationStatus::Cancelled,
-    OperationStatus::Stale,
-    OperationStatus::Conflict,
-    OperationStatus::AwaitingOperatorInput,
-];
+const ALL_TASK_STATUSES: &[OperationStatus] = OperationStatus::ALL;
 
 fn task_statuses_sql<'a>(statuses: impl Iterator<Item = &'a OperationStatus>) -> String {
     statuses

@@ -1621,11 +1621,50 @@ impl MigrationRepository {
     }
 }
 
+/// Complete durable `migrations.phase` vocabulary (legacy live-orchestrator
+/// phases plus the E09 shared-storage/Core phases). SQL predicate builders in
+/// the CP and BFF derive active/terminal sets from this list and
+/// [`is_terminal_phase`] so a new terminal phase cannot be omitted by one
+/// caller.
+pub const ALL_MIGRATION_PHASES: &[&str] = &[
+    "Pending",
+    "PreCopyDisk",
+    "ConvergingDisk",
+    "MemoryMigration",
+    "Paused",
+    "PreflightPassed",
+    "Prepared",
+    "Transferring",
+    "Cutover",
+    "Activating",
+    "Completed",
+    "Failed",
+    "RolledBack",
+    "NeedsAttention",
+];
+
 pub fn is_terminal_phase(phase: &str) -> bool {
     matches!(
         phase,
         "Completed" | "Failed" | "RolledBack" | "NeedsAttention"
     )
+}
+
+/// SQL string literal list of every terminal durable migration phase. SQL
+/// predicates use `phase NOT IN (<terminal>)` so any new or unexpected phase
+/// stays active/fail-closed until the shared vocabulary classifies it.
+pub fn terminal_migration_phases_sql() -> String {
+    all_migration_phases_sql(is_terminal_phase)
+}
+
+fn all_migration_phases_sql(predicate: impl Fn(&str) -> bool) -> String {
+    ALL_MIGRATION_PHASES
+        .iter()
+        .copied()
+        .filter(|phase| predicate(phase))
+        .map(|phase| format!("'{phase}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(test)]

@@ -1,16 +1,21 @@
-# #1256 Slice 2 Hugepages Design Gate (Docs-Only)
+# #1256 Slice 2 Hugepages Design Gate and Implementation Record
 
-**Status:** Design gate complete (2026-12-27), docs-only. Implementation and
-qualification remain open; [#1256](https://github.com/o3kio/chv/issues/1256)
-stays open.
+**Status:** Design gate complete (2026-12-27); slice-2 implementation landed
+with non-live automated coverage only. Live nested-KVM qualification remains
+open; [#1256](https://github.com/o3kio/chv/issues/1256) stays open and slice 2
+is unqualified.
 
 **Authority:** Amends
 [`docs/specs/adr/055-vm-performance-profiles.md`](../specs/adr/055-vm-performance-profiles.md)
 §6 and its appended 2026-12-27 “Slice 2 design gate amendment” (sections
 A–E). This plan records the bounded execution scope, decisions, carrier
-confirmation, and validation/evidence plan for the follow-up implementation.
-It changes no Rust, proto, generated code, migration, package lock, or release
-status.
+confirmation, and validation/evidence plan for the implementation, now
+realized as recorded in §2 and §3 below. Non-claims and automated coverage are
+recorded in
+[`docs/evidence/performance-profile-slice2-1256.md`](../evidence/performance-profile-slice2-1256.md).
+The original design gate added no Rust, proto, generated code, migration,
+package lock, or release status; the follow-up implementation adds only the
+slice-2 carriers and behavior described here.
 
 ## 1. Scope and current state
 
@@ -18,7 +23,7 @@ ADR-055 §6 already states the normative slice-2 rules: explicit
 `memory.hugepage_size`, no profile inference, host support/capacity checks
 before journaling or starting, durable reservations covering stopped/starting
 and running VMs, typed fail-closed errors, and persistence/restore/migration
-preservation. The current implementation has only:
+preservation. Before slice 2, the implementation had only:
 
 - `HypervisorOverrides.memory_hugepages` and
   `HypervisorTuning.memory_hugepages` (`Option<bool>`, global default
@@ -34,8 +39,9 @@ preservation. The current implementation has only:
 - no explicit durable hugepage-size policy, host hugepage inventory, or
   cross-VM durable reservation accounting.
 
-This gate pins the missing design before any implementation. It does not
-implement slice 2, enable `numa-aligned`/`dedicated`, or claim qualification.
+This gate pinned the missing design before implementation. Slice 2 now
+implements that design without enabling `numa-aligned`/`dedicated` or claiming
+qualification.
 
 ## 2. Fixed decisions
 
@@ -80,10 +86,10 @@ implement slice 2, enable `numa-aligned`/`dedicated`, or claim qualification.
   with size absent is unchanged and reserves nothing.
 - Profiles never supply, infer, or clear the hugepage size. `standard` is
   unchanged; `dedicated` and `numa-aligned` stay refused in slice 2.
-- **Stopped/next-boot update contract change (planned, not implemented here).**
-  The current Core `UpdateVm` and legacy adapter reject every
-  `hypervisor_tuning` change. Slice 2 must change that contract atomically
-  with reservation accounting: `UpdateVm` may change only the coherent
+- **Stopped/next-boot update contract change (implemented).**
+  Before slice 2, Core `UpdateVm` and the legacy adapter rejected every
+  `hypervisor_tuning` change. Slice 2 changed that contract atomically with
+  reservation accounting: `UpdateVm` may change only the coherent
   hugepage pair (`memory_hugepages` and `memory_hugepage_size_bytes`) and only
   for a non-live VM whose observed state is `Created`, `Stopped`, or `Failed`
   with no live VMM ownership and no in-flight lifecycle, migration, restore,
@@ -96,9 +102,9 @@ implement slice 2, enable `numa-aligned`/`dedicated`, or claim qualification.
   transaction; the legacy adapter `reject_immutable_update_changes`, Core and
   legacy tests, and the affected docs (`cellhv-core-operation-model.md`,
   `cellhv-core-journal-executor.md`, `chv-cluster-api-v1.md`, and ADR-052)
-  must change in that same implementation, never independently. The planned
-  contract is recorded in `cellhv-core-operation-model.md` §4 as a design-gate
-  note; it is not yet implemented.
+  changed together with the implementation. The implemented contract is
+  recorded in `cellhv-core-operation-model.md` §4 and
+  `cellhv-core-journal-executor.md`.
 - **CP/BFF create/update parity** (`crates/chv-webui-bff/src/handlers/vms.rs`,
   `crates/chv-controlplane-service/src/orchestrator.rs`): the persisted/domain
   field remains `Option<u64>`, but update decoding uses a boundary patch DTO
@@ -135,8 +141,16 @@ implement slice 2, enable `numa-aligned`/`dedicated`, or claim qualification.
   HTTP 501, terminal for the operation, node remains schedulable for other
   work); shared-migration preflight token absence on source or destination is
   `MIGRATION_HUGE_PAGE_UNSUPPORTED` before journaling. The CP never sends
-  explicit hugepage-size fields to a non-advertising agent. The token is not
-  advertised today; slice 2 remains unimplemented/unqualified.
+  explicit hugepage-size fields to a non-advertising agent. The token is
+  advertised by slice-2 Core-managed/core-native agents only; explicit legacy
+  authority advertises no token, and legacy direct apply/create paths refuse
+  hugepage policy typed `FEATURE_UNAVAILABLE` before persistence/VMM effects.
+  Slice 2 remains unqualified. CP create, the shared BFF `/v1/vms/metadata`
+  route mounted in the CP admin router, and CP desired-state dispatch enforce
+  the token for effective hugepages (including the global default), explicit
+  size fields, and post-accept/post-BFF capability withdrawal before
+  mutation/journaling/dispatch while leaving the node schedulable for other
+  work.
 - CP persistence: confirmed additive migration
   `cmd/chv-controlplane/migrations/0114_vm_hugepages.sql` containing:
   - `ALTER TABLE vms ADD COLUMN hv_memory_hugepage_size_bytes INTEGER CHECK
@@ -211,7 +225,10 @@ implement slice 2, enable `numa-aligned`/`dedicated`, or claim qualification.
   - before materializing a VMM whose pages are not already held by a live
     VMM, `free_pages(size) >= pages_for_this_vm`.
   Parallel starts/creates/restores/standby-creates are serialized so only one
-  can consume remaining capacity. CP shared-migration preflight is limited to
+  can consume remaining capacity; materialization paths revalidate with a
+  fresh host probe and Core `BEGIN IMMEDIATE` inside that serialized node-local
+  critical section and refuse `HUGE_PAGE_CAPACITY_EXHAUSTED` before VMM
+  materialization. CP shared-migration preflight is limited to
   read-only inventory-based fast-fail using persisted fresh inventory facts
   (pool exists, supported size, policy match, and conservative host total/free
   check) because persisted `NodeInventory` does not contain the Core durable
@@ -288,9 +305,17 @@ implement slice 2, enable `numa-aligned`/`dedicated`, or claim qualification.
   allocation; no profile mapping; no slices 3/4; no release/qualification
   claim; and #1256 stays open.
 
-## 3. Implementation scope for the follow-up (not changed here)
+## 3. Implementation scope (implemented)
 
-| Area | Expected files |
+The slice-2 implementation adds the carriers and behavior listed below, plus
+the review-hardening boundaries: CP create/desired-state-dispatch capability
+enforcement, shared BFF/CP metadata-route tri-state validation and capability
+withdrawal handling, shared terminal operation-status/migration-phase
+classification for in-flight update blocking (including `Rejected`,
+`Conflict`, and `NeedsAttention`), typed legacy direct hugepage refusal, and
+node-local serialized materialization-time admission revalidation.
+
+| Area | Files |
 |---|---|
 | Shared model/payload and boundary tri-state | `crates/chv-common/src/hypervisor.rs`, `crates/chv-hypervisor-api/src/lib.rs`, `crates/chv-agent-runtime-ch/src/process.rs`, `crates/chv-agent-core/src/spec.rs` |
 | Core/legacy model, update contract, and parity | `crates/cellhv-core-types/src/lib.rs`, `crates/chv-agent-core/src/legacy_core_adapter.rs`, `crates/cellhv-core-operations/src/lib.rs` |
@@ -300,16 +325,18 @@ implement slice 2, enable `numa-aligned`/`dedicated`, or claim qualification.
 | Contracts/generated | `proto/controlplane/control-plane-node.proto` (generated later), `cmd/chv-controlplane/migrations/0114_vm_hugepages.sql`, `crates/chv-errors/src/lib.rs` |
 | Documentation updated atomically with implementation | `docs/specs/cellhv-core-operation-model.md`, `docs/specs/cellhv-core-journal-executor.md`, `docs/specs/contracts/chv-cluster-api-v1.md`, `docs/specs/adr/052-live-vm-cpu-memory-hotplug-reservations.md`, `docs/specs/contracts/chv-live-migration-v1.md` (§5.1 refusal table), `docs/specs/contracts/chv-cluster-compatibility-matrix-v1.md` (token semantics if qualification changes) |
 
-Implementation must add every new `chv-live-migration-v1` §5.1
+The implementation adds every new `chv-live-migration-v1` §5.1
 `MIGRATION_HUGE_PAGE_*` refusal code (`MIGRATION_HUGE_PAGE_UNSUPPORTED`,
 `MIGRATION_HUGE_PAGE_INVENTORY_UNAVAILABLE`,
 `MIGRATION_HUGE_PAGE_CAPACITY_EXHAUSTED`,
 `MIGRATION_HUGE_PAGE_POLICY_MISMATCH`) to
 `crates/chv-controlplane-service/src/migration.rs`
-`TERMINAL_MIGRATION_REFUSALS` and cover every one in the contract §5.1
+`TERMINAL_MIGRATION_REFUSALS` and covers every one in the contract §5.1
 terminal-classification test (plus the existing ADR-056 TLS test pattern), so
-none spends retry budget. No production Rust, proto, generated file,
-migration, lockfile, or changelog is modified by this design commit.
+none spends retry budget. The original design gate itself changed only docs;
+the follow-up implementation changes the production Rust, proto, generated
+code, additive CP migration, and pinned migration hash described above, while
+leaving historical migrations, lockfiles, and `CHANGELOG.md` untouched.
 
 ## 4. Required tests and evidence plan
 
@@ -326,11 +353,13 @@ Running/Paused/Unknown/transient refused `HUGE_PAGE_UPDATE_REQUIRES_STOPPED`
 before persistence/config/VMM mutation) including legacy adapter parity and
 immutability of all other tuning fields; typed refusals before journaling/VMM
 effects including inventory-unavailable/size-unsupported/capacity/token-
-absence mapping and `FEATURE_UNAVAILABLE` create/update token absence;
-stop/start persistence; shared-memory migration interaction and capability
-gating; CP migration preflight inventory fast-fail vs node Core durable
-admission; new §5.1 terminal refusal classification; CP migration `0114`
-repository tests.
+absence mapping, `FEATURE_UNAVAILABLE` create/update token absence and
+post-withdrawal/dispatch enforcement, shared terminal status/phase
+classification, legacy direct refusal, and concurrent serialized
+materialization capacity refusal; stop/start persistence; shared-memory
+migration interaction and capability gating; CP migration preflight inventory
+fast-fail vs node Core durable admission; new §5.1 terminal refusal
+classification; CP migration `0114` repository tests.
 
 Live nested-KVM qualification, if a host with provisioned 2 MiB/1 GiB
 hugepage pools is available, records evidence in
