@@ -1,6 +1,6 @@
 # Issue #1253: ADR-022 direct-kernel and firmware boot live qualification
 
-**Date:** 2026-12-26
+**Dates:** 2026-12-26 (initial live run), 2026-12-27 (boot-identity-reuse live increment)
 **Verdict:** Live KVM direct-kernel boot and basic lifecycle smoke checks
 completed for the pinned Cloud Hypervisor v53.0
 `ProcessCloudHypervisorAdapter` path on Ubuntu 24.04.5 LTS (Noble). An
@@ -14,32 +14,41 @@ reached the host TAP gateway. Reboot produced a fresh kernel banner and
 graceful stop, restart, fresh-adapter re-adoption, and delete succeeded. A
 firmware boot regression leg with the same image family, host, VMM, and
 managed firmware artifact booted and completed its lifecycle, with separated
-boot stage timings recorded for both modes.
+boot stage timings recorded for both modes. A 2026-12-27 live increment at
+post-hardening baseline `6db401bb` additionally proved that the persisted
+`vm-config.json` and `vm-boot-identity.json` bytes, direct-kernel boot-set
+digest, payload, cmdline, and platform identity remain identical across
+initial boot, reboot, graceful stop, and stop/start respawn.
 
 **Support state:** Firmware boot keeps its existing support level. Direct
 kernel boot remains **CODE-SUPPORTED, UNQUALIFIED** because the full
-qualification matrix below is not complete; this run provides live evidence
-for the direct-boot, cloud-init, basic lifecycle, and timing items on this
-host/profile but does not claim full-stack, digest-reuse-across-reboot,
-migration/snapshot, or full-agent-restart qualification.
+qualification matrix below is not complete; these runs provide live evidence
+for the direct-boot, cloud-init, basic lifecycle, timing, and explicit
+reboot/stop-start boot-identity reuse items on this host/profile, but do not
+claim full-stack, migration/snapshot, or full-agent-restart qualification.
 
-**Scope disclosure (non-claim):** The live run exercised
+**Scope disclosure (non-claim):** The initial live run exercised
 `BootArtifactStore::register_artifact_bytes`, `register_manifest`,
 `resolve_boot_set`, `register_firmware_file`, `resolve_firmware`, and the
 `ProcessCloudHypervisorAdapter` create/start/reboot/stop/restart/delete,
 `adopt_running_vms`, and `vm_info` paths with real Cloud Hypervisor v53.0 and
-real KVM. It did not run a full `chvctl -> BFF -> CP -> agent -> nwd` stack,
-multi-node artifact distribution, a full agent process restart, or live
-snapshot/migration of a direct-kernel VM. Artifact-missing, digest-mismatch,
-wrong-architecture, missing-set, and no-fallback refusals are proven by
-automated store/spec/runtime/BFF tests (listed below), not by booting a VMM
-with a bad artifact; by design those refusals occur before VMM mutation.
-Control-plane destination-definition tests cover incomplete/invalid v1
-identity construction and never substitute configured defaults, but they do
-not resolve artifacts. The temporary ignored integration test was removed
+real KVM. The 2026-12-27 increment exercised `register_artifact_file`,
+`register_manifest`, `resolve_boot_set`, `read_boot_identity`, and the
+`ProcessCloudHypervisorAdapter` create/start/reboot/stop/start/delete paths
+with real Cloud Hypervisor v53.0 and real KVM, without a NIC, cloud-init
+user-data, firmware leg, or fresh-adapter adoption leg. Neither run executed a
+full `chvctl -> BFF -> CP -> agent -> nwd` stack, multi-node artifact
+distribution, a full agent process restart, or live snapshot/migration of a
+direct-kernel VM. Artifact-missing, digest-mismatch, wrong-architecture,
+missing-set, and no-fallback refusals are proven by automated
+store/spec/runtime/BFF tests (listed below), not by booting a VMM with a bad
+artifact; by design those refusals occur before VMM mutation. Control-plane
+destination-definition tests cover incomplete/invalid v1 identity
+construction and never substitute configured defaults, but they do not
+resolve artifacts. Both temporary ignored integration tests were removed
 before commit.
 
-**Post-live hardening (not re-run live):** The live harness ran at commit
+**Post-live hardening (initial full run not re-run live):** The initial live harness ran at commit
 `c0d34256bf288f4c535cb5304669e3aa6ad5aa6e` (the initial implementation). The
 branch then received review-hardening commits before merge: per-agent
 node-local firmware registration from configured `firmware_path`, placement
@@ -58,8 +67,12 @@ rollback, stale non-regular sidecar refusal, BFF prepare-boot
 architecture-conflict refusal and idempotent response shape parity, CP
 direct-kernel boot-set architecture resolution scoped by `image_ref` with
 digest-wide fail-closed fallback, and sidecar lifecycle tests.
-Those changes were validated by automated tests and review, not by re-running
-the KVM harness, so this evidence does not claim the live run covered them.
+Those changes were validated by automated tests and review. The 2026-12-27
+increment re-ran the direct-kernel boot/reboot/stop-start identity path at
+post-hardening baseline `6db401bb`; it did not re-run the initial run's
+cloud-init/network, firmware regression, or fresh-adapter adoption legs, so
+this evidence does not claim those initial live coverage items were repeated
+after hardening.
 
 **Explicit non-claims:** Direct-kernel v1 is Linux-only (no Windows support);
 it does not provide Secure Boot or artifact signatures, automatic tracking of
@@ -144,6 +157,131 @@ QUAL1253_FIRMWARE_LIFECYCLE=ok
 QUAL1253_DONE
 ```
 
+## 2026-12-27 live increment: boot-identity reuse across reboot and stop/start
+
+The initial run recorded fresh kernel banners after reboot and restart but did
+not re-read or assert the persisted boot-set digest and boot identity. This
+increment closes that explicit qualification gap at baseline
+`6db401bb69c9bead0e38d9f1636099436046283d` using the same host, pinned VMM,
+Ubuntu image, and extracted kernel/initramfs artifacts. A temporary ignored
+test created a direct-kernel VM through `ProcessCloudHypervisorAdapter` with
+2 vCPUs, 4 GiB RAM, one raw root disk, no NIC, no cloud-init user-data, a
+fixed `PlatformIdentity` (UUID `550e8400-e29b-41d4-a716-446655440000`, serial
+`qual-1253-identity`), and cmdline `console=ttyS0 root=/dev/vda1 rw`. At
+create, initial boot, reboot, graceful stop, and stop/start respawn it read the
+raw `vm-config.json` and `vm-boot-identity.json` bytes, validated the sidecar
+with `read_boot_identity`, and asserted equality of the raw bytes, parsed
+`PersistedVmBootIdentity`, direct-kernel boot-set digest, cmdline, payload
+kernel/initramfs/cmdline paths, and platform UUID/serial against the baseline.
+It waited for fresh `Linux version` kernel banners after initial boot, reboot,
+and respawn. This proves kernel execution/boot identity reuse; it did not
+configure a userspace cloud-init marker or network check in this increment.
+
+| Item | Value |
+|------|-------|
+| CHV commit under live test | `6db401bb69c9bead0e38d9f1636099436046283d` (`origin/main`, post-hardening baseline) |
+| Host | Ubuntu 24.04.5 LTS, x86_64, host kernel `6.8.0-155-generic`, `/dev/kvm` present |
+| Hypervisor binary | `/usr/local/bin/cloud-hypervisor` v53.0, sha256 `448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc` |
+| Guest image | fresh sparse copy from `/tmp/opencode/qual-1259/root-pristine.raw` (sha256 `6e55839182a45da58dd41ac1fd84ee16d9b961b60a8907640e66575b9ec1d584`); post-run guest disk sha256 `c6a9a1243bc2a63f66c1a6ac33307cf14416cb6620823e2dda641c807111b59e` after guest boot writes |
+| Extracted kernel | `vmlinuz-6.8.0-147-generic`, sha256 `41ba36d860aa0b0cd995f4ca8856d80249b244577e704929b55be13fbd1ebd2f` |
+| Extracted initramfs | `initrd.img-6.8.0-147-generic`, sha256 `bf276ffc12872256080890698b42db0dc9c5a469c896d8b59af6bc4e723cd186` |
+| Managed boot-set manifest digest | `sha256:7021ac1e864d0603e31faa27605fcd03ab8eb185610621bbe48471da4ea14e5a` |
+| Adapter VM config | 2 vCPUs, 4 GiB RAM, one raw root disk, no NIC, no cloud-init user-data, fixed platform identity, cmdline `console=ttyS0 root=/dev/vda1 rw` |
+| Build profile | Release (`cargo test --release`) |
+| Run log | `/tmp/opencode/qual-1253-identity/run.log`, sha256 `06ab856e54e815f2740a08f5469f13fac96d5db8095a65b1552d49f6ceb8529a` |
+| Temporary harness | `crates/chv-agent-runtime-ch/tests/qual_live_1253_identity_tmp.rs`, sha256 `a93487f033bcc164ca4fdf3459bc708ea077a93834868e44519053478b3c09c9`, archived at `/tmp/opencode/qual-1253-identity/qual_live_1253_identity_tmp.rs`, removed after run |
+| Lab workdir | `/tmp/opencode/qual-1253-identity` (preserved logs/artifacts; no committed dependency) |
+
+Exact command and result:
+
+```bash
+CARGO_TARGET_DIR=/root/git/chv/target \
+  cargo test --release -p chv-agent-runtime-ch --test qual_live_1253_identity_tmp \
+  -- --ignored --nocapture
+# test qual_live_1253_boot_identity_reused_across_reboot_and_stop_start ... ok
+# test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 61.25s
+```
+
+### Observed 2026-12-27 run markers
+
+```text
+QUAL1253_IDENTITY_BOOT_SET_DIGEST=sha256:7021ac1e864d0603e31faa27605fcd03ab8eb185610621bbe48471da4ea14e5a
+QUAL1253_IDENTITY_KERNEL_DIGEST=sha256:41ba36d860aa0b0cd995f4ca8856d80249b244577e704929b55be13fbd1ebd2f
+QUAL1253_IDENTITY_INITRAMFS_DIGEST=sha256:bf276ffc12872256080890698b42db0dc9c5a469c896d8b59af6bc4e723cd186
+QUAL1253_IDENTITY_RESOLVED_KERNEL=/tmp/opencode/qual-1253-identity/boot-artifacts/objects/sha256/41ba36d860aa0b0cd995f4ca8856d80249b244577e704929b55be13fbd1ebd2f
+QUAL1253_IDENTITY_RESOLVED_INITRAMFS=/tmp/opencode/qual-1253-identity/boot-artifacts/objects/sha256/bf276ffc12872256080890698b42db0dc9c5a469c896d8b59af6bc4e723cd186
+QUAL1253_IDENTITY_CREATED_BOOT_SET_DIGEST=sha256:7021ac1e864d0603e31faa27605fcd03ab8eb185610621bbe48471da4ea14e5a
+QUAL1253_IDENTITY_CREATED_IDENTITY_CMDLINE=console=ttyS0 root=/dev/vda1 rw
+QUAL1253_IDENTITY_CREATED_CONFIG_SHA256=7550fa62fd3c1d91d484b614f0aab931e8d324e17be17c1a935ad037023ae390
+QUAL1253_IDENTITY_CREATED_SIDECAR_SHA256=aba8398bdb5d4c0bf91dafd63e8f05202ead3903c051da4c914984d02b2ec517
+QUAL1253_IDENTITY_CREATED_PAYLOAD_KERNEL=/tmp/opencode/qual-1253-identity/boot-artifacts/objects/sha256/41ba36d860aa0b0cd995f4ca8856d80249b244577e704929b55be13fbd1ebd2f
+QUAL1253_IDENTITY_CREATED_PAYLOAD_INITRAMFS=/tmp/opencode/qual-1253-identity/boot-artifacts/objects/sha256/bf276ffc12872256080890698b42db0dc9c5a469c896d8b59af6bc4e723cd186
+QUAL1253_IDENTITY_CREATED_PAYLOAD_CMDLINE=console=ttyS0 root=/dev/vda1 rw
+QUAL1253_IDENTITY_CREATED_PLATFORM_UUID=550e8400-e29b-41d4-a716-446655440000
+QUAL1253_IDENTITY_CREATED_PLATFORM_SERIAL=qual-1253-identity
+QUAL1253_IDENTITY_CREATED_BANNER_COUNT=0
+QUAL1253_IDENTITY_START_OBSERVATION=Observed
+QUAL1253_IDENTITY_BOOTED_BOOT_SET_DIGEST=sha256:7021ac1e864d0603e31faa27605fcd03ab8eb185610621bbe48471da4ea14e5a
+QUAL1253_IDENTITY_BOOTED_IDENTITY_CMDLINE=console=ttyS0 root=/dev/vda1 rw
+QUAL1253_IDENTITY_BOOTED_CONFIG_SHA256=7550fa62fd3c1d91d484b614f0aab931e8d324e17be17c1a935ad037023ae390
+QUAL1253_IDENTITY_BOOTED_SIDECAR_SHA256=aba8398bdb5d4c0bf91dafd63e8f05202ead3903c051da4c914984d02b2ec517
+QUAL1253_IDENTITY_BOOTED_PAYLOAD_KERNEL=/tmp/opencode/qual-1253-identity/boot-artifacts/objects/sha256/41ba36d860aa0b0cd995f4ca8856d80249b244577e704929b55be13fbd1ebd2f
+QUAL1253_IDENTITY_BOOTED_PAYLOAD_INITRAMFS=/tmp/opencode/qual-1253-identity/boot-artifacts/objects/sha256/bf276ffc12872256080890698b42db0dc9c5a469c896d8b59af6bc4e723cd186
+QUAL1253_IDENTITY_BOOTED_PAYLOAD_CMDLINE=console=ttyS0 root=/dev/vda1 rw
+QUAL1253_IDENTITY_BOOTED_PLATFORM_UUID=550e8400-e29b-41d4-a716-446655440000
+QUAL1253_IDENTITY_BOOTED_PLATFORM_SERIAL=qual-1253-identity
+QUAL1253_IDENTITY_BOOTED_BANNER_COUNT=1
+QUAL1253_IDENTITY_REBOOTED_BOOT_SET_DIGEST=sha256:7021ac1e864d0603e31faa27605fcd03ab8eb185610621bbe48471da4ea14e5a
+QUAL1253_IDENTITY_REBOOTED_IDENTITY_CMDLINE=console=ttyS0 root=/dev/vda1 rw
+QUAL1253_IDENTITY_REBOOTED_CONFIG_SHA256=7550fa62fd3c1d91d484b614f0aab931e8d324e17be17c1a935ad037023ae390
+QUAL1253_IDENTITY_REBOOTED_SIDECAR_SHA256=aba8398bdb5d4c0bf91dafd63e8f05202ead3903c051da4c914984d02b2ec517
+QUAL1253_IDENTITY_REBOOTED_PAYLOAD_KERNEL=/tmp/opencode/qual-1253-identity/boot-artifacts/objects/sha256/41ba36d860aa0b0cd995f4ca8856d80249b244577e704929b55be13fbd1ebd2f
+QUAL1253_IDENTITY_REBOOTED_PAYLOAD_INITRAMFS=/tmp/opencode/qual-1253-identity/boot-artifacts/objects/sha256/bf276ffc12872256080890698b42db0dc9c5a469c896d8b59af6bc4e723cd186
+QUAL1253_IDENTITY_REBOOTED_PAYLOAD_CMDLINE=console=ttyS0 root=/dev/vda1 rw
+QUAL1253_IDENTITY_REBOOTED_PLATFORM_UUID=550e8400-e29b-41d4-a716-446655440000
+QUAL1253_IDENTITY_REBOOTED_PLATFORM_SERIAL=qual-1253-identity
+QUAL1253_IDENTITY_REBOOTED_BANNER_COUNT=2
+QUAL1253_IDENTITY_REBOOT_BOOT_SET_DIGEST_UNCHANGED=true
+QUAL1253_IDENTITY_STOPPED_BOOT_SET_DIGEST=sha256:7021ac1e864d0603e31faa27605fcd03ab8eb185610621bbe48471da4ea14e5a
+QUAL1253_IDENTITY_STOPPED_IDENTITY_CMDLINE=console=ttyS0 root=/dev/vda1 rw
+QUAL1253_IDENTITY_STOPPED_CONFIG_SHA256=7550fa62fd3c1d91d484b614f0aab931e8d324e17be17c1a935ad037023ae390
+QUAL1253_IDENTITY_STOPPED_SIDECAR_SHA256=aba8398bdb5d4c0bf91dafd63e8f05202ead3903c051da4c914984d02b2ec517
+QUAL1253_IDENTITY_STOPPED_PAYLOAD_KERNEL=/tmp/opencode/qual-1253-identity/boot-artifacts/objects/sha256/41ba36d860aa0b0cd995f4ca8856d80249b244577e704929b55be13fbd1ebd2f
+QUAL1253_IDENTITY_STOPPED_PAYLOAD_INITRAMFS=/tmp/opencode/qual-1253-identity/boot-artifacts/objects/sha256/bf276ffc12872256080890698b42db0dc9c5a469c896d8b59af6bc4e723cd186
+QUAL1253_IDENTITY_STOPPED_PAYLOAD_CMDLINE=console=ttyS0 root=/dev/vda1 rw
+QUAL1253_IDENTITY_STOPPED_PLATFORM_UUID=550e8400-e29b-41d4-a716-446655440000
+QUAL1253_IDENTITY_STOPPED_PLATFORM_SERIAL=qual-1253-identity
+QUAL1253_IDENTITY_STOPPED_BANNER_COUNT=0
+QUAL1253_IDENTITY_GRACEFUL_STOP=ok
+QUAL1253_IDENTITY_RESTARTED_BOOT_SET_DIGEST=sha256:7021ac1e864d0603e31faa27605fcd03ab8eb185610621bbe48471da4ea14e5a
+QUAL1253_IDENTITY_RESTARTED_IDENTITY_CMDLINE=console=ttyS0 root=/dev/vda1 rw
+QUAL1253_IDENTITY_RESTARTED_CONFIG_SHA256=7550fa62fd3c1d91d484b614f0aab931e8d324e17be17c1a935ad037023ae390
+QUAL1253_IDENTITY_RESTARTED_SIDECAR_SHA256=aba8398bdb5d4c0bf91dafd63e8f05202ead3903c051da4c914984d02b2ec517
+QUAL1253_IDENTITY_RESTARTED_PAYLOAD_KERNEL=/tmp/opencode/qual-1253-identity/boot-artifacts/objects/sha256/41ba36d860aa0b0cd995f4ca8856d80249b244577e704929b55be13fbd1ebd2f
+QUAL1253_IDENTITY_RESTARTED_PAYLOAD_INITRAMFS=/tmp/opencode/qual-1253-identity/boot-artifacts/objects/sha256/bf276ffc12872256080890698b42db0dc9c5a469c896d8b59af6bc4e723cd186
+QUAL1253_IDENTITY_RESTARTED_PAYLOAD_CMDLINE=console=ttyS0 root=/dev/vda1 rw
+QUAL1253_IDENTITY_RESTARTED_PLATFORM_UUID=550e8400-e29b-41d4-a716-446655440000
+QUAL1253_IDENTITY_RESTARTED_PLATFORM_SERIAL=qual-1253-identity
+QUAL1253_IDENTITY_RESTARTED_BANNER_COUNT=1
+QUAL1253_IDENTITY_STOP_START_BOOT_SET_DIGEST_UNCHANGED=true
+QUAL1253_IDENTITY_DELETE=ok
+QUAL1253_IDENTITY_DONE
+```
+
+The initial boot counted one fresh `Linux version` banner, reboot produced a
+second fresh banner in the same active console log, and graceful stop rotated
+the previous console log to `console.log.last` (active log banner count 0)
+before respawn produced one fresh banner in the new active console log. Config
+file sha256 `7550fa62...` and sidecar file sha256 `aba8398b...` were identical
+at every snapshot, and both `...REBOOT_BOOT_SET_DIGEST_UNCHANGED=true` and
+`...STOP_START_BOOT_SET_DIGEST_UNCHANGED=true` were recorded. The VM was
+deleted at the end; persisted config/sidecar files are intentionally removed
+on delete, while console evidence remains under the lab workdir. This
+increment does not prove guest cloud-init userspace readiness/network, firmware
+regression, fresh-adapter adoption, full-stack integration, snapshot/restore,
+migration, or full-agent process restart, so `#1253` stays open and
+**CODE-SUPPORTED, UNQUALIFIED**.
+
 ### ADR-022 §14 / contract §22 qualification items
 
 - **Unmodified supported cloud image:** Ubuntu 24.04.5 Noble pristine raw image
@@ -164,14 +302,12 @@ QUAL1253_DONE
 - **Lifecycle (create/start/reboot/graceful stop/restart/delete):**
   direct-kernel leg completed all six steps, with fresh kernel banners on
   reboot and restart; firmware regression leg completed create/start/stop/
-  delete with the same marker/network checks. The run did **not** explicitly
-  re-read and assert the boot-set digest after reboot or restart; the log
-  records fresh banners only. Because the persisted payload pins the
-  content-addressed kernel and initramfs paths from that manifest and the
-  reboot/restart paths replay that payload without re-selecting artifacts, no
-  switch to a different artifact set was expected, but contract §22's
-  explicit reboot/stop-start identity-reuse proof is not yet recorded and
-  remains a qualification gap.
+  delete with the same marker/network checks. The initial run did not
+  explicitly re-read the boot-set digest after reboot or restart; the
+  2026-12-27 increment above records exact persisted config/sidecar bytes,
+  boot-set digest, payload, cmdline, and platform-identity equality across
+  reboot and stop/start respawn, closing that explicit contract §22
+  identity-reuse proof gap for the direct-kernel adapter path.
 - **Agent restart / VMM re-adoption:** a fresh
   `ProcessCloudHypervisorAdapter` instance ran `adopt_running_vms` against the
   persisted runtime tree and observed the direct-kernel VM still `Running`
@@ -249,11 +385,12 @@ QUAL1253_DONE
 
 ### Remaining qualification gaps (direct-kernel stays UNQUALIFIED)
 
-- Explicit proof (logged digest/identity check) that reboot reuses the same
-  boot-set digest and that stop/start respawn reuses the same boot identity.
 - Live full-stack create/prepare-boot/BFF/CP/agent/nwd qualification.
 - Live snapshot/restore and cross-host migration of a direct-kernel VM.
 - Full `chv-agent` process restart (rather than fresh-adapter adoption) and
   broader distro/image-family coverage.
 - Firmware lifecycle compatibility beyond the direct-kernel legacy firmware
   regression exercised here.
+- Post-hardening re-run of the initial cloud-init/userspace, networking, and
+  firmware-regression legs at `6db401bb`; the 2026-12-27 increment re-ran only
+  the direct-kernel boot/reboot/stop-start identity path.
