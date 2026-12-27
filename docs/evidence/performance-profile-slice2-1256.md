@@ -82,13 +82,29 @@ claimed.
 
 **Lane:** Wave 7 Lane L3 (`#1256` slice-2 live nested-KVM hugepage
 qualification), worktree `/tmp/opencode/chv-1256-qual`, branch
-`evidence/1256-hugepages-live-qual`, base/HEAD
-`ed1205327ad6683d157ae39f886f2ec476786b3c` (`origin/main` merge `#1298`).
+`evidence/1256-hugepages-live-qual`.
+**Qualification candidate/baseline:** `ed1205327ad6683d157ae39f886f2ec476786b3c`
+(`origin/main` merge `#1298`). The live binaries and all run artifacts in this
+addendum were produced against this commit.
+**Evidence commits:** original evidence addendum commit
+`69f4c86faca9f785c8b917f8f4a191aff36e00ef`; signed merge commit
+`a82c4104f3d44d3f48a676c6091925e758a4a185` integrates
+`origin/main@79e5b8792cd28ed3602a788e1c6c133b895a9d67`; later clarifications
+live in follow-up signed commit(s) on this branch.
 **Outcome:** bounded live evidence only. The isolated matrix run completed with
 `scenario_rc=0`, `qual_errors=0`, `qual_warnings=4`; the warnings are four
 recorded blockers/defects, not passes. `#1256` remains open and **no full
 slice-2 qualification is claimed**. No production code, tests, init units, or
 systemd configuration were changed by this lane.
+
+**Baseline vs. branch integration.** `origin/main@79e5b879` includes the
+`#1246` migration TLS/seccomp fix (PR `#1301`) and the `#1253` snapshot
+lifecycle/observed-power fix (PR `#1302`) merged after candidate commit
+`ed120532`. Those fixes were **not present in this qualification run and were
+not tested by it**; the run remains qualification-on-`ed120532` evidence.
+Snapshot/restore requalification is the separate L2b lane
+(`evidence/1253-snapshot-restore-requal`), and the `#1246` fix requires its own
+requalification.
 
 ### Environment, isolation, and hashes
 
@@ -135,9 +151,11 @@ noted). The evidence below is limited to what the artifacts show.
 2. **Exact 2 MiB payload and allocation (Leg 1, VM A
    `37428c8496e80c86d6b227b598fe5c0c`).** 384 MiB VM created with
    `memory_hugepages=true`, `memory_hugepage_size_bytes=2097152`,
-   `memory_prefault=true`. `vm-config.json` contains exactly
-   `{"size":402653184,"hugepages":true,"hugepage_size":2097152,
-   "prefault":true,"shared":false}`. CH `HugetlbPages: 393216 kB` (192 pages),
+   `memory_prefault=true`. The full `vm-config.json` `memory` object is exactly
+   `{"hugepage_size":2097152,"hugepages":true,"mergeable":false,"prefault":true,
+   "shared":false,"size":402653184}` (the selected-field summary artifact
+   `main-config-check.txt` omits `mergeable`; the hashed full config includes
+   `"mergeable":false`). CH `HugetlbPages: 393216 kB` (192 pages),
    `smaps` had one `KernelPageSize: 2048 kB` mapping, `numa_maps` showed
    `huge dirty=192 ... kernelpagesize_kB=2048`; host free 2 MiB pages dropped
    `512 -> 320` (exactly 192). Guest marker was observed with
