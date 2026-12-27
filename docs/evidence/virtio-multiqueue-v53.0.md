@@ -1,14 +1,17 @@
 # Issue #1252a: pinned Cloud Hypervisor v53.0 virtio multiqueue live qualification
 
-**Date:** 2026-12-26
+**Date:** 2026-12-26 (benchmark addendum: 2026-12-27)
 **Verdict:** Qualification passed for the pinned Cloud Hypervisor v53.0 adapter
 boot path: a 4-vCPU Linux guest booted through
 `ProcessCloudHypervisorAdapter` with derived multiqueue queue values showed
 multiple virtio-blk queues on both data disks and multiple virtio-net channels
 on its NIC. A legacy persisted payload with queue keys stripped remained
 byte-identical and respawned on a plain TAP with single-queue devices, matching
-Cloud Hypervisor's default queue layout. No performance claim is made because
-`fio` and `iperf3` were unavailable in the qualification guest.
+Cloud Hypervisor's default queue layout. The original qualification run made no
+performance claim because `fio` and `iperf3` were unavailable in that guest. A
+later fio-equipped follow-up run (addendum below) measured a short raw-disk
+before/after comparison for the same 4-vCPU topology; NIC/`iperf3` throughput
+remains unmeasured.
 
 **Scope disclosure (non-claim):** The live run exercised
 `ProcessCloudHypervisorAdapter::create_vm` / `start_vm` / `stop_vm` with real
@@ -181,9 +184,141 @@ QUAL1252_READY
 
 The guest reported `fio=unavailable iperf3=unavailable dd=/usr/bin/dd`, so the
 harness printed `FIO_UNAVAILABLE` and no throughput/latency comparison was
-run. This evidence makes **no performance claim**; it verifies queue
-configuration, guest-visible queue/channel fan-out, and legacy payload
-compatibility only.
+run in the original qualification. The original evidence makes **no
+performance claim**; it verifies queue configuration, guest-visible
+queue/channel fan-out, and legacy payload compatibility only. The follow-up
+addendum below adds a short `fio` disk comparison using a later fio-equipped
+guest image; `iperf3` remains unavailable, so there is still no network
+throughput/latency measurement.
+
+## Follow-up benchmark addendum (2026-12-27)
+
+**Result summary:** Two fresh paired lab runs of a 4-vCPU, 1 GiB guest against
+a raw virtio-blk data disk measured higher sequential throughput with the
+adapter's multiqueue layout (4 disk queues / 8 net queues) than with a legacy
+stripped payload (1 disk queue / 2 net queues). Random 4 KiB read IOPS was
+lower with multiqueue in both short samples. These are two short, non-isolated
+microbenchmark samples; see the non-claims below.
+
+### Method and environment
+
+- Same host, pinned binary, and firmware as the original qualification: host
+  `Linux dev 6.8.0-155-generic`, Cloud Hypervisor v53.0
+  (`sha256 448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc`),
+  firmware `sha256 dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624`.
+  The guest image was a later fio-equipped copy of
+  `/tmp/opencode/qual-1258/root-fio-base.qcow2` (`sha256
+  b1ef56fea6f5f7278acc128581cb9c6800aedd208742e3adb6ad110ce6255a84`), not the
+  original fio-free `/tmp/opencode/qual-1251/root.qcow2`.
+- Guest: Ubuntu 24.04.5 LTS, kernel `6.8.0-147-generic`, `NPROC=4`, guest
+  `fio-3.36` at `/opt/qual-fio/fio-run`.
+- Adapter VM config: 4 vCPUs, 1 GiB RAM, pinned firmware, cloud-init seed ISO,
+  one NIC (present but not targeted by `fio`; user-data included `network:
+  config: disabled`, while the adapter-generated seed `network-config`
+  configured `ens5`), qcow2 root disk, 512 MiB raw data disk (`/dev/vdb`),
+  16 MiB raw result disk (`/dev/vdc`). Each run used fresh root-image copies
+  and fresh raw data/result disks; run 1 and run 2 reused the same VM IDs and
+  serials, while legacy vs multiqueue within each paired run used distinct VM
+  IDs/serials/MACs/disk paths (run 2 under `/run2/`).
+- TAPs were pre-created manually with the same plain vs `multi_queue` arguments
+  as the original qualification: `tapq1252fio` (`tun_flags 0x5802`, plain) and
+  `tapq1252fiom` (`tun_flags 0x5902`, `IFF_MULTI_QUEUE` set).
+- Legacy VM `qual-1252-fio-legacy`: created, force-stopped, then its persisted
+  `vm-config.json` had `num_queues`/`queue_size` stripped from all disks and
+  net entries, then respawned via `ProcessCloudHypervisorAdapter::start_vm` on
+  the plain TAP. The persisted config was byte-identical to the stripped file
+  after start. Real CH `vm.info` reported data-disk `num_queues=1
+  queue_size=128` and NIC `num_queues=2 queue_size=256`; guest result output
+  reported `mq_count=1` for every virtio-blk disk (including the seed ISO) and
+  `ens5` queues `rx-0 tx-0` with `Combined: 1`.
+- Multiqueue VM `qual-1252-fio-mq` created and started on `tapq1252fiom`:
+  persisted payload carried `num_queues=4` on the root/data/result disks and
+  `num_queues=8` on the NIC. Real CH `vm.info` reported data-disk
+  `num_queues=4 queue_size=128` and NIC `num_queues=8 queue_size=256`; guest
+  result output reported `mq_count=4` for the root/data/result virtio-blk disks
+  (the seed ISO remained `mq_count=1`) and `ens5` queues `rx-0 rx-1 rx-2 rx-3
+  tx-0 tx-1 tx-2 tx-3` with `Combined: 4`.
+- `fio` ran in the guest directly against the raw data disk
+  (`--direct=1 --ioengine=libaio --group_reporting --time_based --runtime=4`):
+  `seqwrite` and `seqread` used `--bs=1m --size=128m --offset_increment=128m
+  --numjobs=4 --iodepth=8`; `randread` used `--bs=4k --size=128m
+  --offset_increment=128m --numjobs=4 --iodepth=16`. Guest result summaries
+  were written to the raw result disk with `dd ... conv=fsync,sync` because the
+  serial console was not the measurement channel.
+- Temporary ignored integration test
+  `crates/chv-agent-runtime-ch/tests/qual_live_1252_fio_tmp.rs` (removed after
+  the runs; run-2 source archived lab-locally at
+  `/tmp/opencode/qual-1252-fio/harness-run2.rs`, sha256
+  `9a272b6b9fc4ea1d888fde4d5e42fe75e8def410a243f61ce23810d54c97a209`) drove
+  `ProcessCloudHypervisorAdapter::create_vm` / `start_vm` / `stop_vm`; both
+  runs used the same production adapter path and guest workload script. Run 1
+  used lab dir `/tmp/opencode/qual-1252-fio` (its preserved artifacts were
+  later moved under `run1/`) and had an extra post-stop same-path raw-result
+  copy outside the measurement path that was removed for run 2; the run-1
+  harness source was not archived separately. Each run executed legacy first,
+  then multiqueue. All four console logs include cloud-init's
+  `schema.py[WARNING]: cloud-config failed schema validation` line; the
+  embedded `write_files`/`runcmd` script nevertheless executed and produced
+  the result-disk evidence.
+
+Exact command (run twice from `/tmp/opencode/chv-1252-fio` with fresh lab
+artifacts each time):
+
+```bash
+CARGO_TARGET_DIR=/tmp/opencode/chv-1258/target \
+  cargo test -p chv-agent-runtime-ch --test qual_live_1252_fio_tmp -- --ignored --nocapture
+# run 1: 1 passed; finished in 59.67s (log sha256 b93628de2366e80f6c5cc559f7dbe8326b39c417df437ba28e9d93702e78be96)
+# run 2: 1 passed; finished in 58.66s (log sha256 e4798f40c3a14c122c0427b580d8b61cdbc1ffaf8062bae9d2db0a18c088df2e)
+```
+
+### Measurements
+
+Each `fio` job ran for about 4.0 s; bandwidth is `bw_bytes / 1024^3` GiB/s
+(1 GiB = 1,073,741,824 bytes), and `fio` reported runtime 4,001–4,008 ms for
+every row.
+
+| Workload | Run | Legacy (1 disk queue) | Multiqueue (4 disk queues) | Change |
+|----------|-----|-----------------------|----------------------------|--------|
+| `seqwrite` 1 MiB, 4 jobs, iodepth 8 | 1 | 3.98 GiB/s (4,278,064,439 B/s, 4,079.88 IOPS) | 4.64 GiB/s (4,982,895,988 B/s, 4,752.06 IOPS) | +16.5% |
+| `seqread` 1 MiB, 4 jobs, iodepth 8 | 1 | 4.38 GiB/s (4,698,301,203 B/s, 4,480.65 IOPS) | 13.53 GiB/s (14,530,978,606 B/s, 13,857.82 IOPS) | +209.3% |
+| `randread` 4 KiB, 4 jobs, iodepth 16 | 1 | 146,089.48 IOPS (598,382,500 B/s) | 122,594.10 IOPS (502,145,439 B/s) | -16.1% |
+| `seqwrite` 1 MiB, 4 jobs, iodepth 8 | 2 | 3.89 GiB/s (4,175,205,684 B/s, 3,981.79 IOPS) | 4.60 GiB/s (4,935,583,888 B/s, 4,706.94 IOPS) | +18.2% |
+| `seqread` 1 MiB, 4 jobs, iodepth 8 | 2 | 4.49 GiB/s (4,823,711,416 B/s, 4,600.25 IOPS) | 16.57 GiB/s (17,791,730,310 B/s, 16,967.52 IOPS) | +268.8% |
+| `randread` 4 KiB, 4 jobs, iodepth 16 | 2 | 128,650.34 IOPS (526,951,782 B/s) | 121,176.46 IOPS (496,338,763 B/s) | -5.8% |
+
+Preserved extracted results and configs (lab-local, non-committed):
+`/tmp/opencode/qual-1252-fio/run{1,2}/results-{legacy,mq}.txt`,
+`vm-config-{legacy,mq}.json`, `vm-config-legacy-stripped.json` (runs 1 and 2),
+`vm-info-{legacy,mq}.json`, `console-{legacy,mq}.log`, and `test-run.log`.
+Selected sha256: run-1 `results-legacy.txt`
+`b4826ad000fbde3f5b7e1ccc59b8b0d0e5b2499e8042ace930f0fc927ca757af`,
+`results-mq.txt` `ed1ba97b3e9feb8d70e0301413dc36850e8050224f72febbebc1686f536a0a97`;
+run-2 `results-legacy.txt`
+`f45808f6b9a3540701217963eeb61b81b341f1f39b7315a5b07f68cee315c215`,
+`results-mq.txt`
+`7b8eb5a805f645963622d5cade0c54229a213144af0e510ec61966189549e75c`.
+
+### Addendum non-claims
+
+- Lab microbenchmark only on the pinned CH v53.0 binary, host kernel, host
+  filesystem/storage, shared 32-vCPU host, guest image/kernel, and 4-vCPU/1 GiB
+  topology above. Only two short (~4 s per workload) paired samples were run,
+  both in legacy-then-multiqueue order, with no alternation, isolation, repeats
+  beyond two, or statistical confidence analysis. CH disk backends ran with
+  `direct=false` (`vm-info-*.json`), guest `fio --direct=1` bypasses guest page
+  cache only, and host page cache was not dropped or flushed between workloads
+  or runs; sequential-read gains may include host-cache effects.
+- No network throughput/latency claim: `iperf3` is still unavailable and the
+  `fio` runs targeted the raw block data disk while the NIC was idle.
+- No claim that the sequential gains apply to random workloads (the observed
+  `randread` IOPS was lower with multiqueue in both runs), databases, 16-vCPU
+  guests, qcow2/NFS/vhost-user/encrypted disks, other queue sizes/caps, live
+  queue changes, or Windows guests.
+- No full-stack `chvctl -> BFF -> CP -> agent -> nwd` live path was executed;
+  TAPs were pre-created manually with the same `ip tuntap` semantics as the
+  original qualification and the adapter was driven directly.
+- No production code, plan, lockfile, DB migration, or CHANGELOG was modified
+  for this addendum.
 
 ## Unit-test and build evidence (worktree)
 
@@ -286,5 +421,7 @@ compatibility only.
   and Ubuntu cloud image recorded above.
 - No full-stack `chvctl/BFF/CP/agent/nwd` live create path was executed; TAPs
   were pre-created manually with the same `ip tuntap` semantics as nwd.
-- No benchmark throughput/latency result and no Windows guest qualification.
+- No network benchmark throughput/latency result (the 2026-12-27 addendum above
+  covers a short raw-disk `fio` comparison only) and no Windows guest
+  qualification.
 - No live queue mutation of an already-running device; no per-VM override.
