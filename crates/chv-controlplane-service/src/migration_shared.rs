@@ -482,6 +482,20 @@ async fn run_shared_state_machine(
     dest_dispatch_config.volume_authorizations = Vec::new();
     dest_dispatch_config.allow_insecure_unauthenticated = false;
     dest_dispatch_config.receiver_url = String::new();
+    if let Err(e) = orchestrator
+        .migration_tls_policy()
+        .apply_tcp_tls_config(&mut dest_dispatch_config)
+    {
+        rollback_before_send(
+            orchestrator,
+            state,
+            &prepared,
+            Some(&mut dest_client),
+            &format!("migration TLS dispatch config refused: {e}"),
+        )
+        .await;
+        return Err(e);
+    }
 
     let dest_ack = match dest_client
         .migrate_vm(
@@ -618,6 +632,26 @@ async fn run_shared_state_machine(
         }
     };
 
+    let mut source_dispatch_config = state.config.to_proto();
+    source_dispatch_config.pause_first = false;
+    source_dispatch_config.volume_authorizations = Vec::new();
+    source_dispatch_config.allow_insecure_unauthenticated = false;
+    source_dispatch_config.receiver_url = receiver_url.clone();
+    if let Err(e) = orchestrator
+        .migration_tls_policy()
+        .apply_dispatch_config(&mut source_dispatch_config, &receiver_url)
+    {
+        rollback_before_send(
+            orchestrator,
+            state,
+            &prepared,
+            Some(&mut dest_client),
+            &format!("migration TLS dispatch config refused: {e}"),
+        )
+        .await;
+        return Err(e);
+    }
+
     // Point of no return: the durable marker MUST exist before the RPC can
     // reach the agent. If the write fails, nothing has been sent and rollback
     // remains sound. A marker that already exists (another writer or an
@@ -673,12 +707,6 @@ async fn run_shared_state_machine(
             });
         }
     }
-
-    let mut source_dispatch_config = state.config.to_proto();
-    source_dispatch_config.pause_first = false;
-    source_dispatch_config.volume_authorizations = Vec::new();
-    source_dispatch_config.allow_insecure_unauthenticated = false;
-    source_dispatch_config.receiver_url = receiver_url;
 
     if let Err(e) = source_client
         .migrate_vm(
@@ -922,14 +950,19 @@ async fn shared_preflight(
     orchestrator: &Orchestrator,
     state: &MigrationState,
 ) -> Result<SharedPlan, ChvError> {
+    let deadline_ms = orchestrator
+        .migration_tls_policy()
+        .transfer_deadline_unix_ms(now_ms(), state.config.total_timeout_seconds);
     shared_preflight_for(
         orchestrator.store_pool(),
         orchestrator.migration_network_cidr(),
+        orchestrator.migration_tls_policy(),
         &PreflightTarget {
             vm_id: state.vm_id.clone(),
             source_node_id: state.source_node_id.clone(),
             dest_node_id: state.dest_node_id.clone(),
         },
+        deadline_ms,
     )
     .await
 }
@@ -940,30 +973,80 @@ async fn shared_preflight(
 /// `FAILED_PRECONDITION`/409 on the request instead of a failed operation the
 /// caller must poll for (`chv-live-migration-v1` §3.3, §5.2). The dispatch
 /// path repeats it as a fenced recheck; it is idempotent and read-only.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn preflight_shared_request(
     pool: &chv_controlplane_store::StorePool,
     cidr: Option<chv_config::Ipv4Cidr>,
+    policy: &crate::migration_tls::MigrationTlsPolicy,
     vm_id: &str,
     source_node_id: &str,
     dest_node_id: &str,
+    deadline_unix_ms: i64,
 ) -> Result<(), ChvError> {
     shared_preflight_for(
         pool,
         cidr,
+        policy,
         &PreflightTarget {
             vm_id: vm_id.to_string(),
             source_node_id: source_node_id.to_string(),
             dest_node_id: dest_node_id.to_string(),
         },
+        deadline_unix_ms,
     )
     .await
     .map(|_| ())
 }
 
+/// Read-only admission/dispatch preflight for the legacy `local_precopy` TCP
+/// path. Enforces the same D-CL7 migration-network proof and ADR-056 TLS
+/// material/capability/trust matrix as shared-storage migration before any
+/// operation or migration row is journaled or dispatched.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn preflight_local_precopy_request(
+    pool: &chv_controlplane_store::StorePool,
+    cidr: Option<chv_config::Ipv4Cidr>,
+    policy: &crate::migration_tls::MigrationTlsPolicy,
+    source_node_id: &str,
+    dest_node_id: &str,
+    deadline_unix_ms: i64,
+) -> Result<(), ChvError> {
+    let Some(cidr) = cidr else {
+        return Err(refusal(
+            "MIGRATION_NETWORK_UNISOLATED",
+            "control plane has no [migration] network_cidr; TCP migration is refused",
+        ));
+    };
+    let now = now_ms();
+    let source_address = migration_address(pool, source_node_id, cidr, now).await?;
+    let dest_address = migration_address(pool, dest_node_id, cidr, now).await?;
+    if source_address == dest_address {
+        return Err(refusal(
+            "MIGRATION_NETWORK_UNISOLATED",
+            format!(
+                "source and destination both advertise {source_address}; each node needs its \
+                 own migration address"
+            ),
+        ));
+    }
+    crate::migration_tls::preflight_migration_tls(
+        pool,
+        policy,
+        source_node_id,
+        dest_node_id,
+        source_address,
+        dest_address,
+        deadline_unix_ms,
+    )
+    .await
+}
+
 pub(crate) async fn shared_preflight_for(
     pool: &chv_controlplane_store::StorePool,
     cidr: Option<chv_config::Ipv4Cidr>,
+    policy: &crate::migration_tls::MigrationTlsPolicy,
     target: &PreflightTarget,
+    deadline_unix_ms: i64,
 ) -> Result<SharedPlan, ChvError> {
     let vm_row: Option<VmMigrationSettings> = sqlx::query_as(
         r#"SELECT v.node_id, v.hv_memory_shared, v.hv_memory_hugepages, vds.desired_power_state
@@ -1485,6 +1568,21 @@ pub(crate) async fn shared_preflight_for(
         ));
     }
 
+    // ADR-056 §5: every TCP memory-stream migration requires both nodes to
+    // advertise native TLS support and fresh, trustworthy, unexpired migration
+    // identity material bound to their migration addresses. Read-only, before
+    // journaling or any side effect.
+    crate::migration_tls::preflight_migration_tls(
+        pool,
+        policy,
+        &target.source_node_id,
+        &target.dest_node_id,
+        source_address,
+        dest_address,
+        deadline_unix_ms,
+    )
+    .await?;
+
     let generation = get_vm_generation(pool, &target.vm_id).await?;
     Ok(SharedPlan {
         volumes,
@@ -1527,7 +1625,7 @@ async fn advertised_uplink_mtus(
 }
 
 /// Resolve and validate one node's advertised migration address.
-async fn migration_address(
+pub(crate) async fn migration_address(
     pool: &chv_controlplane_store::StorePool,
     node_id: &str,
     cidr: chv_config::Ipv4Cidr,
@@ -1829,7 +1927,27 @@ fn core_migrate_config(
             }
         }),
         connections: Some(options.connections),
+        stream_security: 0,
+        migration_tls_ca_sha256: String::new(),
     }
+}
+
+fn core_dispatch_config(
+    orchestrator: &Orchestrator,
+    receiver_url: &str,
+    options: &chv_common::migration_tuning::MigrationSendOptions,
+) -> Result<control_plane_node_api::control_plane_node_api::MigrationConfig, ChvError> {
+    let mut config = core_migrate_config(receiver_url.to_string(), options);
+    if receiver_url.is_empty() {
+        orchestrator
+            .migration_tls_policy()
+            .apply_tcp_tls_config(&mut config)?;
+    } else {
+        orchestrator
+            .migration_tls_policy()
+            .apply_dispatch_config(&mut config, receiver_url)?;
+    }
+    Ok(config)
 }
 
 fn core_ms_to_rfc3339(observed_at_ms: i64) -> Result<String, ChvError> {
@@ -2397,6 +2515,7 @@ async fn core_rehome_dispatch_gate(
     let preflight = crate::node_rehome_preflight::revalidate_rehome_preflight_excluding_migration(
         pool,
         orchestrator.migration_network_cidr(),
+        orchestrator.migration_tls_policy(),
         &crate::node_rehome_preflight::RehomePreflightInput {
             vm_id: row.vm_id.clone(),
             source_node_id: row.source_node_id.clone(),
@@ -2859,6 +2978,7 @@ async fn core_dispatch_destination(
     use control_plane_node_api::control_plane_node_api as proto;
     let mut client = core_connect_node(orchestrator, &row.destination_node_id).await?;
     let generation = validated.placement_generation.to_string();
+    let config = core_dispatch_config(orchestrator, "", options)?;
     client
         .migrate_vm_core(
             &row.destination_node_id,
@@ -2866,7 +2986,7 @@ async fn core_dispatch_destination(
             &generation,
             &row.source_node_id,
             &row.destination_node_id,
-            core_migrate_config(String::new(), options),
+            config,
             &row.operation_id,
             Some("control-plane"),
             &row.migration_id,
@@ -2899,6 +3019,7 @@ async fn core_dispatch_source(
     use control_plane_node_api::control_plane_node_api as proto;
     let mut client = core_connect_node(orchestrator, &row.source_node_id).await?;
     let generation = validated.placement_generation.to_string();
+    let config = core_dispatch_config(orchestrator, receiver_url, options)?;
     client
         .migrate_vm_core(
             &row.source_node_id,
@@ -2906,7 +3027,7 @@ async fn core_dispatch_source(
             &generation,
             &row.source_node_id,
             &row.destination_node_id,
-            core_migrate_config(receiver_url.to_string(), options),
+            config,
             &row.operation_id,
             Some("control-plane"),
             &row.migration_id,
@@ -3163,6 +3284,61 @@ pub(crate) async fn execute_core_migration(
             .await)
         }
     };
+    let source_address = match migration_address(pool, &row.source_node_id, cidr, now_ms()).await {
+        Ok(address) => address,
+        Err(error) => {
+            return Err(core_abort_pre_send(
+                orchestrator,
+                row,
+                &validated,
+                error.to_string(),
+                "Failed",
+                false,
+            )
+            .await)
+        }
+    };
+    if source_address == dest_address {
+        return Err(core_abort_pre_send(
+            orchestrator,
+            row,
+            &validated,
+            refusal(
+                "MIGRATION_NETWORK_UNISOLATED",
+                format!(
+                    "source and destination both advertise {source_address}; each node needs its own migration address"
+                ),
+            )
+            .to_string(),
+            "Failed",
+            false,
+        )
+        .await);
+    }
+    let deadline_unix_ms = orchestrator
+        .migration_tls_policy()
+        .transfer_deadline_unix_ms(now_ms(), config.total_timeout_seconds);
+    if let Err(error) = crate::migration_tls::preflight_migration_tls(
+        pool,
+        orchestrator.migration_tls_policy(),
+        &row.source_node_id,
+        &row.destination_node_id,
+        source_address,
+        dest_address,
+        deadline_unix_ms,
+    )
+    .await
+    {
+        return Err(core_abort_pre_send(
+            orchestrator,
+            row,
+            &validated,
+            error.to_string(),
+            "Failed",
+            false,
+        )
+        .await);
+    }
     let plan = SharedPlan {
         volumes: validated
             .definition
@@ -4723,7 +4899,7 @@ async fn resolve_endpoint(
 mod tests {
     use super::*;
     use chv_controlplane_store::test_util::create_test_pool;
-    use chv_controlplane_store::{LeasePurpose, StorePool, VolumeLeaseRepository};
+    use chv_controlplane_store::{LeasePurpose, NodeRepository, StorePool, VolumeLeaseRepository};
 
     fn test_orchestrator(pool: &StorePool, cidr: Option<chv_config::Ipv4Cidr>) -> Orchestrator {
         Orchestrator::new(
@@ -4736,6 +4912,7 @@ mod tests {
             crate::convergence_metrics::new_shared(),
         )
         .with_migration_network_cidr(cidr)
+        .with_migration_tls_policy(crate::migration_tls::test_support::test_policy())
     }
 
     fn migration_state(vm_id: &str) -> MigrationState {
@@ -4793,6 +4970,76 @@ mod tests {
             Some(proto::MigrationTimeoutStrategy::Ignore as i32)
         );
         assert_eq!(config.connections, Some(4));
+    }
+
+    #[tokio::test]
+    async fn core_dispatch_config_injects_mandatory_tls_for_tcp_and_leaves_unix_unchanged() {
+        use chv_common::migration_tuning::MigrationSendOptions;
+        use control_plane_node_api::control_plane_node_api as proto;
+
+        let pool = create_test_pool().await;
+        let orchestrator =
+            test_orchestrator(&pool, Some("10.44.0.0/24".parse().expect("valid cidr")));
+        let options = MigrationSendOptions::default();
+        let tcp = core_dispatch_config(&orchestrator, "tcp://10.44.0.12:49152", &options)
+            .expect("TCP dispatch config gets mandatory TLS fields");
+        assert_eq!(
+            tcp.stream_security,
+            proto::MigrationStreamSecurity::TlsRequired as i32
+        );
+        assert_eq!(
+            tcp.migration_tls_ca_sha256,
+            crate::migration_tls::test_support::TEST_CA_FINGERPRINT
+        );
+        assert_eq!(tcp.receiver_url, "tcp://10.44.0.12:49152");
+
+        let unix = core_dispatch_config(&orchestrator, "unix:///tmp/chv-mig.sock", &options)
+            .expect("unix stays unchanged");
+        assert_eq!(
+            unix.stream_security,
+            proto::MigrationStreamSecurity::Unspecified as i32
+        );
+        assert!(unix.migration_tls_ca_sha256.is_empty());
+        assert_eq!(unix.receiver_url, "unix:///tmp/chv-mig.sock");
+
+        // Empty receiver_url is the destination role: tcp TLS is mandatory.
+        let dest = core_dispatch_config(&orchestrator, "", &options)
+            .expect("destination role gets mandatory TCP TLS fields");
+        assert_eq!(
+            dest.stream_security,
+            proto::MigrationStreamSecurity::TlsRequired as i32
+        );
+        assert_eq!(
+            dest.migration_tls_ca_sha256,
+            crate::migration_tls::test_support::TEST_CA_FINGERPRINT
+        );
+    }
+
+    #[tokio::test]
+    async fn core_dispatch_config_refuses_tcp_without_configured_migration_ca() {
+        use chv_common::migration_tuning::MigrationSendOptions;
+
+        let pool = create_test_pool().await;
+        let orchestrator = Orchestrator::new(
+            pool.clone(),
+            chv_controlplane_store::OperationRepository::new(pool.clone()),
+            String::new(),
+            "/kernel".to_string(),
+            String::new(),
+            crate::node_client_pool::NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        )
+        .with_migration_network_cidr(Some("10.44.0.0/24".parse().expect("valid cidr")));
+        match core_dispatch_config(
+            &orchestrator,
+            "tcp://10.44.0.12:49152",
+            &MigrationSendOptions::default(),
+        ) {
+            Err(ChvError::Precondition { code, .. }) => {
+                assert_eq!(code, "MIGRATION_TLS_MATERIAL_MISSING")
+            }
+            other => panic!("expected MIGRATION_TLS_MATERIAL_MISSING, got {other:?}"),
+        }
     }
 
     async fn seed_node(pool: &StorePool, node_id: &str, advertise: &str, management: &str) {
@@ -4858,6 +5105,13 @@ mod tests {
             })
             .await
             .expect("seed migration endpoint");
+        crate::migration_tls::test_support::seed_node_migration_tls(
+            pool,
+            node_id,
+            advertise,
+            chv_common::now_unix_ms(),
+        )
+        .await;
     }
 
     async fn seed_vm(
@@ -4991,6 +5245,122 @@ mod tests {
             .expect("valid shared migration passes preflight");
         assert_eq!(plan.volumes.len(), 1);
         assert_eq!(plan.dest_address, "10.44.0.12".parse::<Ipv4Addr>().unwrap());
+    }
+
+    #[tokio::test]
+    async fn shared_preflight_refuses_missing_unsupported_expired_and_mismatched_tls() {
+        use chv_common::migration_tls::MigrationTlsMetadata;
+
+        let pool = create_test_pool().await;
+        let state = seed_valid_migration(&pool).await;
+        let orchestrator = test_orchestrator(&pool, Some(cidr()));
+        let dest = NodeId::new("node-b").unwrap();
+        let now = chv_common::now_unix_ms();
+        let metadata_repo =
+            chv_controlplane_store::MigrationTlsMetadataRepository::new(pool.clone());
+        let node_repo = NodeRepository::new(pool.clone());
+        let original = metadata_repo
+            .get(&dest)
+            .await
+            .unwrap()
+            .expect("fixture metadata");
+
+        let assert_refusal = |error: ChvError, expected: &str| match error {
+            ChvError::Precondition { code, .. } => assert_eq!(code, expected),
+            other => panic!("expected {expected}, got {other:?}"),
+        };
+
+        metadata_repo.delete(&dest).await.unwrap();
+        assert_refusal(
+            shared_preflight(&orchestrator, &state)
+                .await
+                .expect_err("missing metadata must refuse"),
+            "MIGRATION_TLS_MATERIAL_MISSING",
+        );
+
+        metadata_repo
+            .upsert(&dest, &original.metadata_json)
+            .await
+            .unwrap();
+        node_repo
+            .set_feature_capabilities(&dest, &[], now)
+            .await
+            .unwrap();
+        assert_refusal(
+            shared_preflight(&orchestrator, &state)
+                .await
+                .expect_err("missing capability must refuse"),
+            "MIGRATION_TLS_UNSUPPORTED",
+        );
+        crate::migration_tls::test_support::seed_node_migration_tls(
+            &pool,
+            "node-b",
+            "10.44.0.12",
+            now,
+        )
+        .await;
+
+        let mut expired: MigrationTlsMetadata =
+            serde_json::from_str(&original.metadata_json).unwrap();
+        expired.server_not_after_unix_ms = now - 1_000;
+        metadata_repo
+            .upsert(&dest, &serde_json::to_string(&expired).unwrap())
+            .await
+            .unwrap();
+        assert_refusal(
+            shared_preflight(&orchestrator, &state)
+                .await
+                .expect_err("expired material must refuse"),
+            "MIGRATION_TLS_MATERIAL_EXPIRED",
+        );
+
+        let mut mismatched: MigrationTlsMetadata =
+            serde_json::from_str(&original.metadata_json).unwrap();
+        mismatched.ca_certificate_sha256 = "00".repeat(32);
+        metadata_repo
+            .upsert(&dest, &serde_json::to_string(&mismatched).unwrap())
+            .await
+            .unwrap();
+        assert_refusal(
+            shared_preflight(&orchestrator, &state)
+                .await
+                .expect_err("mismatched CA fingerprint must refuse"),
+            "MIGRATION_TLS_TRUST_MISMATCH",
+        );
+    }
+
+    #[tokio::test]
+    async fn local_precopy_preflight_requires_tls_material_before_dispatch() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a", "10.44.0.11", "192.0.2.11").await;
+        seed_node(&pool, "node-b", "10.44.0.12", "192.0.2.12").await;
+        let policy = crate::migration_tls::test_support::test_policy();
+        let deadline = chv_common::now_unix_ms() + 60_000;
+
+        preflight_local_precopy_request(&pool, Some(cidr()), &policy, "node-a", "node-b", deadline)
+            .await
+            .expect("valid local_precopy TLS metadata passes preflight");
+
+        let dest = NodeId::new("node-b").unwrap();
+        chv_controlplane_store::MigrationTlsMetadataRepository::new(pool.clone())
+            .delete(&dest)
+            .await
+            .unwrap();
+        match preflight_local_precopy_request(
+            &pool,
+            Some(cidr()),
+            &policy,
+            "node-a",
+            "node-b",
+            deadline,
+        )
+        .await
+        {
+            Err(ChvError::Precondition { code, .. }) => {
+                assert_eq!(code, "MIGRATION_TLS_MATERIAL_MISSING")
+            }
+            other => panic!("expected MIGRATION_TLS_MATERIAL_MISSING, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -7443,7 +7813,8 @@ mod tests {
             crate::node_client_pool::NodeClientPool::new(),
             crate::convergence_metrics::new_shared(),
         )
-        .with_migration_network_cidr(Some(cidr()));
+        .with_migration_network_cidr(Some(cidr()))
+        .with_migration_tls_policy(crate::migration_tls::test_support::test_policy());
 
         CoreExecHarness {
             _dir: dir,
@@ -8227,7 +8598,8 @@ mod tests {
             chv_controlplane_store::EventRepository::new(harness.pool.clone()),
             chv_controlplane_store::DesiredStateRepository::new(harness.pool.clone()),
         )
-        .with_migration_network_cidr(Some(cidr()));
+        .with_migration_network_cidr(Some(cidr()))
+        .with_migration_tls_policy(crate::migration_tls::test_support::test_policy());
         let report = crate::NodeRehomeService::new(lifecycle)
             .observe_outcomes(chv_common::now_unix_ms())
             .await

@@ -834,14 +834,18 @@ For detailed step-by-step procedures covering VM snapshot restore, volume snapsh
 > multi-host mTLS transport, enrollment, rotation/revocation, endpoint fencing,
 > and TCP dispatch are implemented (cluster-1.0 E01) and were exercised on a
 > five-node nested-KVM lane, but there is no bare-metal 3-/5-node
-> qualification, no automatic control-plane HA/failover, and no live migration.
+> qualification, no automatic control-plane HA/failover, and no live-migration
+> qualification. ADR-056 native TLS for the Cloud Hypervisor `tcp:` migration
+> memory stream is implemented and fail-closed but unqualified
+> ([evidence](evidence/migration-memory-stream-tls-1246.md)); `unix:` same-node
+> migration and stord disk migration are unchanged.
 > Active-passive control-plane SQLite replication with manual fenced
 > promotion is design-only (ADR-051/E14). The qualified topology is the
 > single-host all-in-one install.
 > `scripts/install.sh --role=control-plane` / `--role=node` generates the
-> multi-host three-CA shape and writes the corresponding TOMLs (covered by
-> offline contract tests and tarball assembly, not by a bare-metal qualification
-> lane). The runbook below remains authoritative for the trust model and for
+> multi-host trust-domain shape (node, CP server/client, and migration CAs) and
+> writes the corresponding TOMLs (covered by offline contract tests and tarball
+> assembly, not by a bare-metal qualification lane). The runbook below remains authoritative for the trust model and for
 > hand-configured deployments. The `--role=control-plane` TLS edge is signed
 > by `/etc/chv/pki/cp-server-ca.crt`; trust that CA (not
 > `/etc/chv/certs/ca.crt`) for the role host's HTTPS UI/API.
@@ -850,15 +854,18 @@ For detailed step-by-step procedures covering VM snapshot restore, volume snapsh
 
 The authoritative procedure is
 [`docs/runbooks/multi-host-pki.md`](runbooks/multi-host-pki.md) — it defines
-the three-CA trust model, the file placement, and the exact configuration
-fields. In outline:
+the multi-host trust model (including the independent ADR-056 migration CA),
+the file placement, and the exact configuration fields. In outline:
 
 1. **On the control-plane host**, generate the credential set with
    `scripts/gen-multi-host-pki.sh <pki-dir> <cp-address> [cp-dns]`. Configure
    `controlplane.toml` with `deployment.topology = "multi-host"`, the node CA
    as issuer (`[tls].ca_cert_path`/`ca_key_path`, `client_ca_path`), the
-   control-plane server leaf, and the `[agent_transport]` TCP block with the
-   control-plane client leaf.
+   control-plane server leaf, the `[agent_transport]` TCP block with the
+   control-plane client leaf, and (for `tcp:` migration) `[migration]
+   ca_cert_path`/`ca_key_path` plus an explicit `[migration] network_cidr`
+   exclusive migration segment. Set each agent's `[migration] advertise_address`
+   to a unicast IPv4 inside that CIDR; TLS never replaces D-CL7 isolation.
 2. Mint **one bootstrap token** per node and insert its SHA-256 hash into
    `bootstrap_tokens` (see [`docs/DEPLOYMENT.md`](DEPLOYMENT.md) §10), then
    mint that node's **one-time bootstrap client credential** with
@@ -877,16 +884,68 @@ fields. In outline:
    `allowed_client_identity = "chv-controlplane-client"`.
 4. Place the token at `/etc/chv/bootstrap.token` (`root:chv`, `0640`) and
    start `chv-stord`, `chv-nwd`, then `chv-agent`. The agent enrolls, receives
-   its managed node-client/node-server identities, and reports inventory.
+   its managed node-client/node-server identities (and, when the CP has a
+   migration CA configured, agent-local-CSR migration client/server identities
+   plus the public migration CA), and reports inventory. Migration private keys
+   stay on the agent; never copy `migration-ca.key` to a node.
 5. **Verify** with `chvctl node list --output json`: the node must be
    `TenantReady`, `health: "healthy"`, and `placement.schedulable: true`, and
    `placement.inventory_age_seconds` must be within 45 s. Then create the
    network and place workloads.
 
 Never copy the control plane's `[tls]` key material to a node and never place
-`node-ca.key` on a node: the control plane holds the issuer key and delivers
-each node's long-lived identities in the enrollment response. Delete the
-bootstrap pair after enrollment.
+`node-ca.key` or `migration-ca.key` on a node: the control plane holds the
+issuer keys and delivers each node's long-lived identities in the enrollment
+response (migration leaves are signed from agent-local CSRs; only public
+material returns to the CP). Delete the bootstrap pair after enrollment.
+
+### Migration memory-stream TLS (ADR-056; implemented, unqualified)
+
+Every `tcp:` Cloud Hypervisor migration memory stream requires native TLS
+through the CH v53 `tls_dir` mechanism on both source and destination; there is
+no plaintext fallback or insecure override. `unix:` same-node migration is
+unchanged. The path is fail-closed at CP preflight before a migration row or
+`migration_intent` is journaled, rechecked by the agent before source intent or
+destination standby/receive, and validated by the runtime before any CH HTTP
+call:
+
+- **CP config:** `[migration] ca_cert_path` and `ca_key_path` must be configured
+  together, readable PEM, CA=true, matching keypair, and separate from the node
+  CA (certificate and key). Unset/unconfigured migration CA refuses `tcp:`
+  migration with `MIGRATION_TLS_MATERIAL_MISSING`; `[migration] network_cidr`
+  remains mandatory and unset refuses `MIGRATION_NETWORK_UNISOLATED`.
+- **Agent config:** `[migration] advertise_address` is the canonical unicast
+  IPv4 inside `network_cidr` that the CH receiver binds and reports; the
+  migration server leaf is issued with that exact IP SAN. Changing the address
+  requires migration identity rotation; preflight refuses a mismatched SAN with
+  `MIGRATION_TLS_TRUST_MISMATCH` until rotated.
+- **Agent identity material:** `{runtime_dir}/identity/<generation>/` holds
+  `migration-client.crt`/`.key`, `migration-server.crt`/`.key`, and
+  `migration-ca.crt` (mode `0600`, validated before generation publish). Never
+  hand-edit, copy between nodes, or place migration keys outside the managed
+  generation.
+- **Per-migration snapshots:** material is copied into confined
+  `{runtime_dir}/migration-tls/<vm_id>/<migration_id>/<role>/` directories
+  (`0700`, files `0600`, source has `ca-cert.pem`/`client-cert.pem`/
+  `client-key.pem`, destination has `ca-cert.pem`/`server-cert.pem`/
+  `server-key.pem`), independent of generation rotation and removed after
+  worker termination only on definite terminal outcomes; startup sweeps bounded
+  orphans without deleting active/live snapshots.
+- **Typed refusals:** `MIGRATION_TLS_UNSUPPORTED`,
+  `MIGRATION_TLS_MATERIAL_MISSING`, `MIGRATION_TLS_MATERIAL_INVALID`,
+  `MIGRATION_TLS_MATERIAL_EXPIRED`, `MIGRATION_TLS_TRUST_MISMATCH` are terminal
+  preflight refusals (no journaling, no reaper retry, VM untouched).
+  `MIGRATION_TLS_HANDSHAKE_FAILED` is runtime-only with observed source-running
+  proof; the source stays running/resumable and no automatic source resume or
+  plaintext retry occurs. Logs identify role/stage/peer/classification without
+  PEM bodies or private keys.
+- **Qualification gap:** unit/integration/wire tests are present, but the
+  nested-KVM packet-capture qualification (shared-storage and `local_precopy`
+  tcp paths, TLS records/no plaintext guest memory, mismatched-CA handshake,
+  rotation isolation) has not been recorded; see
+  [`docs/evidence/migration-memory-stream-tls-1246.md`](evidence/migration-memory-stream-tls-1246.md).
+  Do not claim encrypted migration qualification until that evidence exists and
+  is reviewed.
 
 ---
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Generate the cluster-1.0 multi-host credential set (ADR-029 §3).
 #
-# Three independent trust domains, never interchangeable:
+# Four independent trust domains, never interchangeable:
 #
 #   node CA        -> node-client (clientAuth) and node-server (serverAuth)
 #                     certificates. The control plane issues these at
@@ -11,17 +11,27 @@
 #                     (agents' [agent].control_plane_ca_cert_path).
 #   CP client CA   -> the control-plane client identity node listeners verify
 #                     ([agent.grpc].client_ca_path / allowed_client_identity).
+#   migration CA   -> Cloud Hypervisor tcp: migration memory-stream client/server
+#                     leaves (ADR-056). The control plane issues those leaves
+#                     from agent-local CSRs; this script only creates the CA
+#                     and proves it is separate from the other trust domains.
 #
 # Any holder of a node certificate must not be able to impersonate the control
-# plane, so the CP server certificate MUST NOT chain to the node CA. This
-# script refuses to reuse a key and proves the separation before exiting.
+# plane, so the CP server certificate MUST NOT chain to the node CA. The
+# migration CA is likewise a separate trust domain from the node/CP CAs and
+# from stord mTLS. This script refuses to reuse a key and proves the
+# separation before exiting.
 #
 # Usage:
 #   gen-multi-host-pki.sh [options] <outdir> <cp-ip> [cp-dns]
 #
 #     --force          overwrite existing files
 #     --refresh-leaves reissue only cp-server/cp-client from the existing CAs
-#                      (safe: enrolled nodes pin the node CA, not these leaves)
+#                      (safe: enrolled nodes pin the node CA, not these leaves);
+#                      if a legacy PKI lacks migration-ca, create that CA too
+#                      without rotating the existing node/CP CAs; an existing
+#                      migration CA pair is validated (key match, CA:TRUE,
+#                      unexpired) before reuse, otherwise rotate the whole PKI
 #     --months N       leaf lifetime in months (default 27)
 #     --ca-years N     CA lifetime in years (default 10)
 #
@@ -33,7 +43,10 @@
 # every key is 0600. Copy the CP server key + certificate and the client
 # identity to the control plane, the node CA certificate (public) to every
 # agent, and the CP client CA certificate (public) to every agent's
-# [agent.grpc].client_ca_path. Never copy a node CA private key to an agent.
+# [agent.grpc].client_ca_path. The migration CA private key stays on the
+# control plane; agents receive the public migration CA and their migration
+# leaves through enrollment/rotation. Never copy node-ca.key, cp-server.key,
+# cp-client.key, or migration-ca.key to an agent.
 set -euo pipefail
 
 FORCE=0
@@ -42,7 +55,7 @@ LEAF_MONTHS=27
 CA_YEARS=10
 
 usage() {
-  sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//' | sed '/^$/q'
+  sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//' | sed '/^$/q'
   exit 1
 }
 
@@ -93,6 +106,38 @@ refuse_existing() {
     echo "FATAL: $path already exists (use --force to overwrite)" >&2
     exit 1
   fi
+}
+
+fail() {
+  echo "FATAL: $*" >&2
+  exit 1
+}
+
+cert_pubkey_hash() {
+  local cert=$1
+  openssl x509 -in "$cert" -noout -pubkey 2>/dev/null \
+    | openssl pkey -pubin -outform DER 2>/dev/null \
+    | sha256sum | awk '{print $1}'
+}
+
+validate_ca_pair_for_refresh() {
+  local name=$1 cert="$OUT/$1.crt" key="$OUT/$1.key"
+  local rotate="rotate the whole PKI with --force and re-enroll every node"
+  local cert_pub key_pub constraints
+  openssl x509 -in "$cert" -noout >/dev/null 2>&1 \
+    || fail "cannot read existing $name certificate $cert; $rotate"
+  openssl pkey -in "$key" -noout -passin pass: >/dev/null 2>&1 \
+    || fail "cannot read existing $name private key $key; $rotate"
+  cert_pub="$(cert_pubkey_hash "$cert")"
+  key_pub="$(openssl pkey -in "$key" -pubout -outform DER -passin pass: 2>/dev/null \
+    | sha256sum | awk '{print $1}')"
+  [[ $cert_pub == "$key_pub" ]] \
+    || fail "existing $name certificate and private key do not match; $rotate"
+  openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1 \
+    || fail "existing $name certificate is expired (openssl x509 -checkend 0 failed); $rotate"
+  constraints="$(openssl x509 -in "$cert" -noout -ext basicConstraints 2>/dev/null || true)"
+  [[ $constraints == *CA:TRUE* ]] \
+    || fail "existing $name certificate is not a CA (basicConstraints CA:TRUE missing); $rotate"
 }
 
 san_for() {
@@ -149,6 +194,17 @@ if [[ $REFRESH_LEAVES -eq 1 ]]; then
       exit 1
     }
   done
+  if [[ -e "$OUT/migration-ca.crt" || -e "$OUT/migration-ca.key" ]]; then
+    if [[ ! -s "$OUT/migration-ca.crt" || ! -s "$OUT/migration-ca.key" ]]; then
+      echo "FATAL: --refresh-leaves found an incomplete migration CA pair at $OUT/migration-ca.{crt,key}; restore the missing file or rotate the whole PKI with --force" >&2
+      exit 1
+    fi
+    validate_ca_pair_for_refresh migration-ca
+    echo "==> reusing existing migration CA"
+  else
+    echo "==> migration CA (legacy PKI lacked it; existing node/CP CAs stay untouched)"
+    gen_ca migration-ca chv-migration-memory-stream-ca
+  fi
   echo "==> reissuing control-plane leaves from the existing CAs"
   rm -f "$OUT/cp-server.crt" "$OUT/cp-server.key" \
     "$OUT/cp-client.crt" "$OUT/cp-client.key"
@@ -162,6 +218,8 @@ else
   gen_ca cp-server-ca chv-control-plane-server-ca
   echo "==> control-plane client CA"
   gen_ca cp-client-ca chv-control-plane-client-ca
+  echo "==> migration CA (ADR-056 memory-stream TLS trust domain)"
+  gen_ca migration-ca chv-migration-memory-stream-ca
 
   echo "==> control-plane server certificate (agents verify this)"
   leaf cp-server-ca cp-server chv-controlplane-server serverAuth "$(san_for)"
@@ -176,15 +234,16 @@ fi
 # Separation proofs. These are the trust-separation properties the control
 # plane depends on; failing here is cheaper than failing at startup.
 # ---------------------------------------------------------------------------
-fail() {
-  echo "FATAL: $*" >&2
-  exit 1
-}
-
-for pair in "node-ca cp-server-ca" "node-ca cp-client-ca" "cp-server-ca cp-client-ca"; do
-  # shellcheck disable=SC2086
-  set -- $pair
-  cmp -s "$OUT/$1.crt" "$OUT/$2.crt" && fail "$1 and $2 are the same certificate"
+ca_names=(node-ca cp-server-ca cp-client-ca migration-ca)
+for ((i = 0; i < ${#ca_names[@]}; i++)); do
+  for ((j = i + 1; j < ${#ca_names[@]}; j++)); do
+    first=${ca_names[i]}
+    second=${ca_names[j]}
+    cmp -s "$OUT/$first.crt" "$OUT/$second.crt" \
+      && fail "$first and $second are the same certificate"
+    [[ "$(cert_pubkey_hash "$OUT/$first.crt")" != "$(cert_pubkey_hash "$OUT/$second.crt")" ]] \
+      || fail "$first and $second share the same public key"
+  done
 done
 
 if openssl verify -CAfile "$OUT/node-ca.crt" "$OUT/cp-server.crt" >/dev/null 2>&1; then
@@ -192,6 +251,12 @@ if openssl verify -CAfile "$OUT/node-ca.crt" "$OUT/cp-server.crt" >/dev/null 2>&
 fi
 if openssl verify -CAfile "$OUT/node-ca.crt" "$OUT/cp-client.crt" >/dev/null 2>&1; then
   fail "cp-client.crt verifies against the node CA; node certificates must not authenticate as the control plane (ADR-029 §3)"
+fi
+if openssl verify -CAfile "$OUT/migration-ca.crt" "$OUT/cp-server.crt" >/dev/null 2>&1; then
+  fail "cp-server.crt verifies against the migration CA; migration identities must not authenticate as the control plane"
+fi
+if openssl verify -CAfile "$OUT/migration-ca.crt" "$OUT/cp-client.crt" >/dev/null 2>&1; then
+  fail "cp-client.crt verifies against the migration CA; migration identities must not authenticate as the control plane"
 fi
 
 # The server certificate must carry the address agents dial.
@@ -217,12 +282,21 @@ PKI written to $OUT
     client_key_path  = "$OUT/cp-client.key"
     ca_cert_path     = "$OUT/node-ca.crt"        # verifies agent node-server certs
 
+  control plane (migration memory-stream TLS, [migration])
+    ca_cert_path = "$OUT/migration-ca.crt"       # issues migration identities (ADR-056)
+    ca_key_path  = "$OUT/migration-ca.key"
+    # network_cidr = "10.44.0.0/30"              # D-CL7 exclusive migration segment; unset refuses TCP migration
+
   every agent
     [agent]
     control_plane_ca_cert_path = "$OUT/cp-server-ca.crt"
     [agent.grpc]
     client_ca_path = "$OUT/cp-client-ca.crt"
     allowed_client_identity = "chv-controlplane-client"
+    [migration]                                  # unicast IPv4 inside CP network_cidr
+    advertise_address = "<node-migration-ip>"
 
-  never copy cp-server.key, cp-client.key, or node-ca.key to an agent.
+  never copy cp-server.key, cp-client.key, node-ca.key, or migration-ca.key to an
+  agent. Agents receive migration-ca.crt and their migration leaves via enrollment
+  and rotation; their private keys are generated locally and never returned to the CP.
 EOF

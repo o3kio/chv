@@ -126,6 +126,13 @@ async fn seed_node(
         })
         .await
         .expect("seed migration endpoint");
+    crate::migration_tls::test_support::seed_node_migration_tls(
+        pool,
+        node_id,
+        migration_address,
+        now_ms,
+    )
+    .await;
 }
 
 async fn seed_vm(pool: &StorePool, vm_id: &str, source_node_id: &str, now_ms: i64) {
@@ -227,6 +234,7 @@ fn lifecycle_service(pool: &StorePool) -> LifecycleServiceImplementation {
         DesiredStateRepository::new(pool.clone()),
     )
     .with_migration_network_cidr(Some(cidr()))
+    .with_migration_tls_policy(crate::migration_tls::test_support::test_policy())
 }
 
 fn orchestrator_without_rehome(pool: &StorePool) -> Orchestrator {

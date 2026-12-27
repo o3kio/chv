@@ -741,6 +741,7 @@ impl NodeRehomeService {
         let decision = crate::node_rehome_preflight::evaluate_rehome_preflight(
             &self.lifecycle.rehome_pool(),
             self.lifecycle.rehome_migration_network_cidr(),
+            self.lifecycle.rehome_migration_tls_policy(),
             &crate::node_rehome_preflight::RehomePreflightInput {
                 vm_id: entry.vm_id.clone(),
                 source_node_id: plan.node_id.clone(),
@@ -1524,6 +1525,7 @@ pub(crate) async fn handle_core_managed_drain(
                 let decision = crate::node_rehome_preflight::evaluate_rehome_preflight(
                     &pool,
                     lifecycle.rehome_migration_network_cidr(),
+                    lifecycle.rehome_migration_tls_policy(),
                     &crate::node_rehome_preflight::RehomePreflightInput {
                         vm_id: vm_id.clone(),
                         source_node_id: node_id.as_str().to_string(),

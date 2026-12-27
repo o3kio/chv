@@ -88,6 +88,40 @@ message NodeInventory {
   // behaviour: no marker, and an `in_progress` ack carries no replay
   // guarantee. Additive field; older control planes ignore it.
   bool legacy_copy_replay_v1 = 19;
+  // ADR-056: public metadata of the agent's current migration TLS identity
+  // material. Never contains private keys, PEM bodies, or CSR bodies.
+  MigrationTlsInventory migration_tls = 20;
+}
+
+// ADR-056: agent-observed local state of its migration TLS material.
+enum MigrationTlsState {
+  MIGRATION_TLS_STATE_UNSPECIFIED = 0;
+  MIGRATION_TLS_STATE_READY = 1;
+  MIGRATION_TLS_STATE_MISSING = 2;
+  MIGRATION_TLS_STATE_INVALID = 3;
+  MIGRATION_TLS_STATE_EXPIRED = 4;
+  MIGRATION_TLS_STATE_NOT_YET_VALID = 5;
+}
+
+// ADR-056: public certificate metadata for CP migration TLS preflight.
+// Contains no private keys, PEM bodies, or CSR bodies.
+message MigrationTlsInventory {
+  MigrationTlsState state = 1;
+  string ca_certificate_sha256 = 2;
+  int64 ca_not_before_unix_ms = 3;
+  int64 ca_not_after_unix_ms = 4;
+  string client_certificate_serial = 5;
+  string client_certificate_sha256 = 6;
+  int64 client_not_before_unix_ms = 7;
+  int64 client_not_after_unix_ms = 8;
+  string server_certificate_serial = 9;
+  string server_certificate_sha256 = 10;
+  int64 server_not_before_unix_ms = 11;
+  int64 server_not_after_unix_ms = 12;
+  repeated string server_ip_sans = 13;
+  // Agent-local identity generation directory name that carries this
+  // migration material. Required for READY material (ADR-056 §5).
+  string generation = 14;
 }
 
 // Agent gRPC transport advertised in inventory (ADR-029 §1/§4).
@@ -163,6 +197,17 @@ message EnrollmentRequest {
   string bootstrap_token = 1;
   NodeInventory inventory = 2;
   ServiceVersions versions = 3;
+  // ADR-056: agent-local migration keypair CSRs and current migration
+  // advertise address. Public data only; private keys never leave the agent.
+  MigrationIdentityRequest migration_tls = 4;
+}
+
+// ADR-056: agent-generated CSRs for migration client/server leaves and the
+// node's current migration advertise address. No private keys.
+message MigrationIdentityRequest {
+  bytes client_csr_pem = 1;
+  bytes server_csr_pem = 2;
+  string migration_advertise_addr = 3;
 }
 
 message EnrollmentResponse {
@@ -182,11 +227,26 @@ message EnrollmentResponse {
   string node_credential_secret = 9;
   string node_credential_audience = 10;
   uint64 node_credential_epoch = 11;
+  // ADR-056: CP-signed public migration certificates + migration CA.
+  // Contains no private keys.
+  MigrationTlsIdentity migration_tls = 12;
+}
+
+// ADR-056: CP-signed public migration identity. No private keys.
+message MigrationTlsIdentity {
+  bytes ca_certificate_pem = 1;
+  bytes client_certificate_pem = 2;
+  bytes server_certificate_pem = 3;
+  string client_serial = 4;
+  string server_serial = 5;
 }
 
 message RotateNodeCertificateRequest {
   RequestMeta meta = 1;
   string node_id = 2;
+  // ADR-056: fresh migration CSRs + current advertise address. Additive;
+  // older control planes ignore it.
+  MigrationIdentityRequest migration_tls = 3;
 }
 
 message RotateNodeCertificateResponse {
@@ -203,6 +263,8 @@ message RotateNodeCertificateResponse {
   string node_credential_secret = 8;
   string node_credential_audience = 9;
   uint64 node_credential_epoch = 10;
+  // ADR-056: CP-signed public migration certificates + migration CA.
+  MigrationTlsIdentity migration_tls = 11;
 }
 
 message ReportBootstrapResultRequest {
@@ -1275,6 +1337,20 @@ message MigrationConfig {
   optional uint64 timeout_s = 11;
   optional MigrationTimeoutStrategy timeout_strategy = 12;
   optional uint32 connections = 13;
+  // ADR-056: memory-stream transport security. For `tcp:` the CP must set
+  // TLS_REQUIRED and the agent refuses tcp unless TLS_REQUIRED; `unix:` may
+  // omit it. There is no plaintext enum value and no fallback.
+  MigrationStreamSecurity stream_security = 14;
+  // ADR-056: public SHA-256 fingerprint of the CP migration CA expected by
+  // this migration; required when stream_security = TLS_REQUIRED.
+  string migration_tls_ca_sha256 = 15;
+}
+
+// ADR-056: Cloud Hypervisor memory-stream transport security. No plaintext
+// enum value; TLS is mandatory for `tcp:` migration.
+enum MigrationStreamSecurity {
+  MIGRATION_STREAM_SECURITY_UNSPECIFIED = 0;
+  MIGRATION_STREAM_SECURITY_TLS_REQUIRED = 1;
 }
 
 // Issue #1247: Cloud Hypervisor v53 migration timeout strategy. The default

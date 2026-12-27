@@ -311,6 +311,20 @@ pub enum ChvError {
     #[error("MIGRATION_TIMEOUT_CANCELED: send-migration for vm {vm_id} hit the Cloud Hypervisor worker timeout for {timeout_s}s under Cancel; Cloud Hypervisor stopped the transfer and the source VM remains running")]
     MigrationTimeoutCanceled { vm_id: String, timeout_s: u64 },
 
+    /// ADR-056 §6: Cloud Hypervisor classified a TLS handshake failure on the
+    /// destination receive path. The destination does not observe the source
+    /// VM and must never claim the source-running-proof
+    /// `MIGRATION_TLS_HANDSHAKE_FAILED` precondition; this structured internal
+    /// classification lets the destination cleanup worker distinguish a proven
+    /// handshake failure from generic post-receive-start ambiguity without
+    /// exposing a terminal typed failure code.
+    #[error("migration TLS handshake failed for vm {vm_id} (stage=tls_handshake classification={classification}): {reason}")]
+    MigrationTlsHandshakeFailed {
+        vm_id: String,
+        classification: String,
+        reason: String,
+    },
+
     #[error("internal error: {reason}")]
     Internal { reason: String },
 }
@@ -483,6 +497,7 @@ impl ChvError {
             ChvError::OutcomeUnknown { .. } => ErrorCode::OUTCOME_UNKNOWN,
             ChvError::MigrationSourceResumed { .. } => ErrorCode::INTERNAL,
             ChvError::MigrationTimeoutCanceled { .. } => ErrorCode::MIGRATION_TIMEOUT_CANCELED,
+            ChvError::MigrationTlsHandshakeFailed { .. } => ErrorCode::INTERNAL,
             ChvError::Internal { .. } => ErrorCode::INTERNAL,
         }
     }
@@ -705,6 +720,7 @@ impl From<ChvError> for tonic::Status {
             }
             ChvError::Io { .. }
             | ChvError::MigrationSourceResumed { .. }
+            | ChvError::MigrationTlsHandshakeFailed { .. }
             | ChvError::Internal { .. } => tonic::Status::internal("internal error"),
         }
     }

@@ -3876,8 +3876,10 @@ async fn test_enrollment_extended_inventory_persistence() {
     labels.insert("env".to_string(), "prod".to_string());
 
     let request = proto::EnrollmentRequest {
+        migration_tls: None,
         bootstrap_token: "123".into(),
         inventory: Some(proto::NodeInventory {
+            migration_tls: None,
             node_id: "node-new-1".into(),
             hostname: "host-1".into(),
             architecture: "x86_64".into(),
@@ -4136,8 +4138,10 @@ async fn test_enrollment_registers_fabric_identity() {
         .unwrap();
 
     let request = proto::EnrollmentRequest {
+        migration_tls: None,
         bootstrap_token: "123".into(),
         inventory: Some(proto::NodeInventory {
+            migration_tls: None,
             node_id: "node-fab-1".into(),
             hostname: "host-fab-1".into(),
             architecture: "x86_64".into(),
@@ -4222,6 +4226,7 @@ async fn test_enrollment_registers_fabric_identity() {
                 request_unix_ms: 1000,
             }),
             inventory: Some(proto::NodeInventory {
+                migration_tls: None,
                 node_id: "node-fab-1".into(),
                 hostname: "host-fab-1".into(),
                 architecture: "x86_64".into(),
@@ -4293,8 +4298,10 @@ async fn test_enrollment_with_peer_addr_derives_underlay_endpoint() {
         .unwrap();
 
     let request = proto::EnrollmentRequest {
+        migration_tls: None,
         bootstrap_token: "123".into(),
         inventory: Some(proto::NodeInventory {
+            migration_tls: None,
             node_id: "node-fab-ep".into(),
             hostname: "host-fab-ep".into(),
             architecture: "x86_64".into(),
@@ -4395,8 +4402,10 @@ async fn test_enrollment_with_ipv6_peer_addr_stores_bracketed_endpoint() {
         .unwrap();
 
     let request = proto::EnrollmentRequest {
+        migration_tls: None,
         bootstrap_token: "123".into(),
         inventory: Some(proto::NodeInventory {
+            migration_tls: None,
             node_id: "node-fab-v6".into(),
             hostname: "host-fab-v6".into(),
             architecture: "x86_64".into(),
@@ -4469,8 +4478,10 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
         .unwrap();
 
     let request = proto::EnrollmentRequest {
+        migration_tls: None,
         bootstrap_token: "123".into(),
         inventory: Some(proto::NodeInventory {
+            migration_tls: None,
             node_id: "node-fab-pin".into(),
             hostname: "host-fab-pin".into(),
             architecture: "x86_64".into(),
@@ -4528,6 +4539,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
                 request_unix_ms: 1000,
             }),
             inventory: Some(proto::NodeInventory {
+                migration_tls: None,
                 node_id: "node-fab-pin".into(),
                 hostname: "host-fab-pin".into(),
                 architecture: "x86_64".into(),
@@ -4581,6 +4593,7 @@ async fn test_rotate_certificate_missing_node() {
         EnrollmentServiceImplementation::new(node_repo, token_repo, Some(cert_issuer), vtep_repo);
 
     let request = proto::RotateNodeCertificateRequest {
+        migration_tls: None,
         node_id: "non-existent-node".into(),
         meta: Some(proto::RequestMeta {
             operation_id: "op-1".into(),
@@ -4602,6 +4615,7 @@ async fn test_rotate_certificate_missing_node() {
 
 fn rotate_certificate_request(node_id: &str) -> proto::RotateNodeCertificateRequest {
     proto::RotateNodeCertificateRequest {
+        migration_tls: None,
         node_id: node_id.into(),
         meta: Some(proto::RequestMeta {
             operation_id: "op-rotate".into(),
@@ -5099,6 +5113,295 @@ async fn test_rotate_certificate_insecure_mode_bootstraps_legacy_null_serial() {
 }
 
 #[tokio::test]
+async fn enrollment_and_rotation_persist_public_issued_migration_identity_metadata() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    seed_dual_enrollment_token(&test_db.pool).await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let service = ca_backed_service(&test_db).with_migration_tls_issuer(
+        test_migration_tls_issuer(),
+        Some("10.44.0.0/24".parse().unwrap()),
+    );
+    let node_id = NodeId::new("node-migration-issued").unwrap();
+    let migration_address = "10.44.0.12";
+
+    let mut enroll = enrollment_request(
+        node_id.as_str(),
+        proto::AgentTransport::Tcp,
+        "192.168.10.20",
+        9443,
+    );
+    enroll
+        .inventory
+        .as_mut()
+        .expect("inventory")
+        .migration_advertise_addr = migration_address.into();
+    enroll.migration_tls = Some(migration_identity_request_for_test(
+        node_id.as_str(),
+        migration_address,
+    ));
+    let enrolled = service
+        .enroll_node(enroll, None, None)
+        .await
+        .expect("enroll with migration identity");
+    let enrolled_identity = enrolled
+        .migration_tls
+        .as_ref()
+        .expect("enrollment returns migration identity");
+    let first_metadata = crate::migration_tls::issued_migration_tls_metadata_from_identity(
+        &node_id,
+        enrolled_identity,
+    )
+    .expect("derive enrolled issued metadata");
+    let metadata_repo = MigrationTlsMetadataRepository::new(test_db.pool.clone());
+    assert_eq!(
+        metadata_repo.list_issued(&node_id).await.unwrap(),
+        vec![first_metadata.clone()],
+        "enrollment transaction records public issued migration metadata"
+    );
+    let stored_issued: String =
+        sqlx::query_scalar("SELECT value FROM system_settings WHERE key = ?")
+            .bind(chv_controlplane_store::migration_tls_issued_metadata_key(
+                node_id.as_str(),
+            ))
+            .fetch_one(&test_db.pool)
+            .await
+            .unwrap();
+    for forbidden in [
+        "BEGIN CERTIFICATE",
+        "BEGIN PRIVATE KEY",
+        "BEGIN CERTIFICATE REQUEST",
+        "PRIVATE KEY",
+        "CERTIFICATE REQUEST",
+    ] {
+        assert!(
+            !stored_issued.contains(forbidden),
+            "issued migration metadata must be public-only; found {forbidden}"
+        );
+    }
+    let issued_serials: Vec<(String, String)> = node_repo
+        .list_issued_certificate_serials(&node_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.serial, row.kind))
+        .collect();
+    assert!(issued_serials.contains(&(
+        enrolled_identity.client_serial.clone(),
+        "client".to_string()
+    )));
+    assert!(issued_serials.contains(&(
+        enrolled_identity.server_serial.clone(),
+        "server".to_string()
+    )));
+
+    // Rotation piggybacks the existing certificate rotation RPC and appends
+    // the new issued migration generation in the same transaction.
+    MigrationEndpointRepository::new(test_db.pool.clone())
+        .upsert(&MigrationEndpointInput {
+            node_id: node_id.clone(),
+            advertise_address: migration_address.parse().unwrap(),
+            validated_unix_ms: chv_common::now_unix_ms(),
+        })
+        .await
+        .unwrap();
+    let current_node_serial = node_repo
+        .get_certificate_serials(&node_id)
+        .await
+        .unwrap()
+        .certificate_serial
+        .expect("enrolled node client serial");
+    let mut rotate = rotate_certificate_request(node_id.as_str());
+    rotate.migration_tls = Some(migration_identity_request_for_test(
+        node_id.as_str(),
+        migration_address,
+    ));
+    let rotated = service
+        .rotate_node_certificate(rotate, Some(current_node_serial.clone()), false, None)
+        .await
+        .expect("rotate with migration identity");
+    let rotated_identity = rotated
+        .migration_tls
+        .as_ref()
+        .expect("rotation returns migration identity");
+    assert_ne!(
+        rotated_identity.client_serial,
+        enrolled_identity.client_serial
+    );
+    let second_metadata = crate::migration_tls::issued_migration_tls_metadata_from_identity(
+        &node_id,
+        rotated_identity,
+    )
+    .expect("derive rotated issued metadata");
+    assert_eq!(
+        metadata_repo.list_issued(&node_id).await.unwrap(),
+        vec![first_metadata.clone(), second_metadata.clone()],
+        "rotation appends to issued migration history without dropping the prior generation"
+    );
+
+    // Old-CP / legacy clients that omit migration_tls still rotate node
+    // identities without clearing or replacing migration issuance history.
+    let current_node_serial = node_repo
+        .get_certificate_serials(&node_id)
+        .await
+        .unwrap()
+        .certificate_serial
+        .expect("rotated node client serial");
+    service
+        .rotate_node_certificate(
+            rotate_certificate_request(node_id.as_str()),
+            Some(current_node_serial),
+            false,
+            None,
+        )
+        .await
+        .expect("legacy rotation without migration_tls");
+    assert_eq!(
+        metadata_repo.list_issued(&node_id).await.unwrap(),
+        vec![first_metadata, second_metadata],
+        "old-CP behavior preserves prior issued migration metadata"
+    );
+}
+
+#[tokio::test]
+async fn insecure_legacy_rotation_records_migration_metadata_atomically() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let service = ca_backed_service(&test_db).with_migration_tls_issuer(
+        test_migration_tls_issuer(),
+        Some("10.44.0.0/24".parse().unwrap()),
+    );
+    let node_id = NodeId::new("node-migration-legacy").unwrap();
+    let migration_address = "10.44.0.12";
+    seed_node_with_certificate_serial(&node_repo, node_id.as_str(), None).await;
+    MigrationEndpointRepository::new(test_db.pool.clone())
+        .upsert(&MigrationEndpointInput {
+            node_id: node_id.clone(),
+            advertise_address: migration_address.parse().unwrap(),
+            validated_unix_ms: chv_common::now_unix_ms(),
+        })
+        .await
+        .unwrap();
+    let mut rotate = rotate_certificate_request(node_id.as_str());
+    rotate.migration_tls = Some(migration_identity_request_for_test(
+        node_id.as_str(),
+        migration_address,
+    ));
+
+    let rotated = service
+        .rotate_node_certificate(rotate, None, true, None)
+        .await
+        .expect("insecure/dev mode must record legacy migration issuance");
+    let identity = rotated
+        .migration_tls
+        .as_ref()
+        .expect("legacy rotation returns migration identity");
+    let metadata =
+        crate::migration_tls::issued_migration_tls_metadata_from_identity(&node_id, identity)
+            .expect("derive legacy issued metadata");
+    assert_eq!(
+        MigrationTlsMetadataRepository::new(test_db.pool.clone())
+            .list_issued(&node_id)
+            .await
+            .unwrap(),
+        vec![metadata],
+        "legacy NULL-serial branch must record migration metadata with the serial update"
+    );
+    let issued = node_repo
+        .list_issued_certificate_serials(&node_id)
+        .await
+        .unwrap();
+    assert!(issued
+        .iter()
+        .any(|row| row.serial == identity.client_serial && row.kind == "client"));
+    assert!(issued
+        .iter()
+        .any(|row| row.serial == identity.server_serial && row.kind == "server"));
+    assert!(node_repo
+        .get_certificate_serial(&node_id)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn rotation_rolls_back_issued_migration_history_when_metadata_store_fails() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let service = ca_backed_service(&test_db).with_migration_tls_issuer(
+        test_migration_tls_issuer(),
+        Some("10.44.0.0/24".parse().unwrap()),
+    );
+    let node_id = NodeId::new("node-migration-rollback").unwrap();
+    let migration_address = "10.44.0.12";
+    seed_node_with_dual_serials_and_transport(
+        &node_repo,
+        node_id.as_str(),
+        Some("old-client"),
+        Some("old-server"),
+        None,
+        None,
+        None,
+    )
+    .await;
+    MigrationEndpointRepository::new(test_db.pool.clone())
+        .upsert(&MigrationEndpointInput {
+            node_id: node_id.clone(),
+            advertise_address: migration_address.parse().unwrap(),
+            validated_unix_ms: chv_common::now_unix_ms(),
+        })
+        .await
+        .unwrap();
+    let issued_key = chv_controlplane_store::migration_tls_issued_metadata_key(node_id.as_str());
+    sqlx::query("INSERT INTO system_settings (key, value) VALUES (?, ?)")
+        .bind(&issued_key)
+        .bind("{corrupt issued history")
+        .execute(&test_db.pool)
+        .await
+        .unwrap();
+
+    let mut rotate = rotate_certificate_request(node_id.as_str());
+    rotate.migration_tls = Some(migration_identity_request_for_test(
+        node_id.as_str(),
+        migration_address,
+    ));
+    service
+        .rotate_node_certificate(rotate, Some("old-client".into()), false, None)
+        .await
+        .expect_err("corrupt issued metadata history must fail closed");
+
+    let serials = node_repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(serials.certificate_serial.as_deref(), Some("old-client"));
+    assert_eq!(
+        serials.server_certificate_serial.as_deref(),
+        Some("old-server")
+    );
+    let issued: Vec<String> = node_repo
+        .list_issued_certificate_serials(&node_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.serial)
+        .collect();
+    assert_eq!(issued, vec!["old-client", "old-server"]);
+    let raw: String = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = ?")
+        .bind(&issued_key)
+        .fetch_one(&test_db.pool)
+        .await
+        .unwrap();
+    assert_eq!(raw, "{corrupt issued history");
+    assert!(
+        chv_controlplane_store::NodeAgentCredentialRepository::with_crypto(
+            test_db.pool.clone(),
+            chv_controlplane_store::test_util::test_credential_encryption(),
+        )
+        .list_for_node(node_id.as_str())
+        .await
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn test_report_bootstrap_result_persistence() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let pool = test_db.pool.clone();
@@ -5348,8 +5651,10 @@ fn enrollment_request(
     port: u16,
 ) -> proto::EnrollmentRequest {
     proto::EnrollmentRequest {
+        migration_tls: None,
         bootstrap_token: "123".into(),
         inventory: Some(proto::NodeInventory {
+            migration_tls: None,
             node_id: node_id.into(),
             hostname: "host".into(),
             architecture: "x86_64".into(),
@@ -5395,6 +5700,57 @@ fn ca_backed_service(
         db.pool.clone(),
         chv_controlplane_store::test_util::test_credential_encryption(),
     ))
+}
+
+fn test_migration_tls_issuer() -> Arc<crate::migration_tls::MigrationTlsIssuer> {
+    use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
+
+    let mut params = CertificateParams::default();
+    params.distinguished_name = DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "chv-test-migration-ca");
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let key = KeyPair::generate().expect("migration CA keypair");
+    let cert = params.self_signed(&key).expect("self-signed migration CA");
+    Arc::new(
+        crate::migration_tls::MigrationTlsIssuer::from_pem(
+            cert.pem().as_bytes(),
+            key.serialize_pem().as_bytes(),
+        )
+        .expect("valid migration issuer"),
+    )
+}
+
+fn migration_csr_for_test(node_id: &str) -> Vec<u8> {
+    use rcgen::{
+        string::Ia5String, CertificateParams, DistinguishedName, DnType, KeyPair, SanType,
+    };
+
+    let key = KeyPair::generate().expect("migration leaf keypair");
+    let mut params = CertificateParams::default();
+    params.distinguished_name = DistinguishedName::new();
+    params.distinguished_name.push(DnType::CommonName, node_id);
+    params.subject_alt_names = vec![SanType::DnsName(
+        Ia5String::try_from(node_id).expect("valid migration node DNS SAN"),
+    )];
+    params
+        .serialize_request(&key)
+        .expect("migration CSR")
+        .pem()
+        .expect("migration CSR PEM")
+        .into_bytes()
+}
+
+fn migration_identity_request_for_test(
+    node_id: &str,
+    migration_address: &str,
+) -> proto::MigrationIdentityRequest {
+    proto::MigrationIdentityRequest {
+        client_csr_pem: migration_csr_for_test(node_id),
+        server_csr_pem: migration_csr_for_test(node_id),
+        migration_advertise_addr: migration_address.into(),
+    }
 }
 
 #[tokio::test]
@@ -6513,8 +6869,10 @@ async fn test_enrollment_rejects_invalid_bootstrap_token() {
         EnrollmentServiceImplementation::new(node_repo, token_repo, Some(cert_issuer), vtep_repo);
 
     let request = proto::EnrollmentRequest {
+        migration_tls: None,
         bootstrap_token: "invalid-token".into(),
         inventory: Some(proto::NodeInventory {
+            migration_tls: None,
             node_id: "node-invalid".into(),
             hostname: "host".into(),
             architecture: "x86_64".into(),
@@ -7211,6 +7569,7 @@ fn lifecycle_service_for_migration_test(pool: &StorePool) -> LifecycleServiceImp
         EventRepository::new(pool.clone()),
         DesiredStateRepository::new(pool.clone()),
     )
+    .with_migration_tls_policy(crate::migration_tls::test_support::test_policy())
 }
 
 async fn seed_migration_fixture(pool: &StorePool, vm_node_id: &str) {
@@ -7281,6 +7640,13 @@ async fn seed_e09_shared_admission_fixture(pool: &StorePool) {
             })
             .await
             .unwrap();
+        crate::migration_tls::test_support::seed_node_migration_tls(
+            pool,
+            node_id,
+            migration_address,
+            chv_common::now_unix_ms(),
+        )
+        .await;
     }
     sqlx::query(
         "UPDATE vms SET hv_memory_shared = 1, placement_generation = 1 \
@@ -7320,6 +7686,29 @@ async fn seed_e09_shared_admission_fixture(pool: &StorePool) {
     .execute(pool)
     .await
     .unwrap();
+}
+
+async fn seed_local_precopy_admission_fixture(pool: &StorePool) {
+    seed_migration_fixture(pool, "node-656-a").await;
+    let now_ms = chv_common::now_unix_ms();
+    for (node_id, migration_address) in [("node-656-a", "10.44.0.11"), ("node-656-b", "10.44.0.12")]
+    {
+        chv_controlplane_store::MigrationEndpointRepository::new(pool.clone())
+            .upsert(&chv_controlplane_store::MigrationEndpointInput {
+                node_id: NodeId::new(node_id).unwrap(),
+                advertise_address: migration_address.parse().unwrap(),
+                validated_unix_ms: now_ms,
+            })
+            .await
+            .unwrap();
+        crate::migration_tls::test_support::seed_node_migration_tls(
+            pool,
+            node_id,
+            migration_address,
+            now_ms,
+        )
+        .await;
+    }
 }
 
 fn migrate_vm_request(
@@ -7394,8 +7783,9 @@ async fn test_lifecycle_migrate_vm_rejects_live_path_without_operation() {
 async fn test_lifecycle_migrate_vm_accepts_pause_first() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let pool = test_db.pool.clone();
-    seed_migration_fixture(&pool, "node-656-a").await;
-    let service = lifecycle_service_for_migration_test(&pool);
+    seed_local_precopy_admission_fixture(&pool).await;
+    let service = lifecycle_service_for_migration_test(&pool)
+        .with_migration_network_cidr(Some("10.44.0.0/24".parse().unwrap()));
 
     service
         .migrate_vm(
@@ -7538,8 +7928,9 @@ async fn test_lifecycle_migrate_vm_freezes_explicit_tuning_for_replay() {
 
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let pool = test_db.pool.clone();
-    seed_migration_fixture(&pool, "node-656-a").await;
-    let service = lifecycle_service_for_migration_test(&pool);
+    seed_local_precopy_admission_fixture(&pool).await;
+    let service = lifecycle_service_for_migration_test(&pool)
+        .with_migration_network_cidr(Some("10.44.0.0/24".parse().unwrap()));
 
     let mut request = migrate_vm_request(
         "node-656-a",
@@ -7723,6 +8114,257 @@ async fn test_lifecycle_migrate_vm_refuses_shared_preflight_synchronously() {
         count, 0,
         "a refused shared-storage request must not journal an operation"
     );
+}
+
+/// ADR-056 §5: both shared-storage and legacy `local_precopy` TCP admission
+/// run the read-only migration TLS preflight before any operation or migration
+/// row is journaled. Every deterministic TLS refusal surfaces as a typed 409
+/// and leaves zero journaled side effects.
+#[tokio::test]
+async fn test_lifecycle_migrate_vm_refuses_tls_preflight_before_journaling() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Shared,
+        LocalPrecopy,
+    }
+    #[derive(Clone, Copy)]
+    enum Mutation {
+        Capability,
+        Missing,
+        Malformed,
+        Expired,
+        TrustMismatch,
+    }
+
+    let cases = [
+        (Mutation::Capability, "MIGRATION_TLS_UNSUPPORTED"),
+        (Mutation::Missing, "MIGRATION_TLS_MATERIAL_MISSING"),
+        (Mutation::Malformed, "MIGRATION_TLS_MATERIAL_INVALID"),
+        (Mutation::Expired, "MIGRATION_TLS_MATERIAL_EXPIRED"),
+        (Mutation::TrustMismatch, "MIGRATION_TLS_TRUST_MISMATCH"),
+    ];
+    let modes = [Mode::Shared, Mode::LocalPrecopy];
+
+    for mode in &modes {
+        for &(mutation, expected_code) in &cases {
+            let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+            let pool = test_db.pool.clone();
+            let now_ms = chv_common::now_unix_ms();
+            match *mode {
+                Mode::Shared => {
+                    seed_migration_fixture(&pool, "node-656-a").await;
+                    seed_e09_shared_admission_fixture(&pool).await;
+                }
+                Mode::LocalPrecopy => seed_local_precopy_admission_fixture(&pool).await,
+            }
+            let dest = NodeId::new("node-656-b").unwrap();
+            let metadata_repo = MigrationTlsMetadataRepository::new(pool.clone());
+            let node_repo = NodeRepository::new(pool.clone());
+            let existing = metadata_repo
+                .get(&dest)
+                .await
+                .unwrap()
+                .expect("fixture seeds destination migration TLS metadata");
+            match mutation {
+                Mutation::Capability => {
+                    node_repo
+                        .set_feature_capabilities(&dest, &[], now_ms)
+                        .await
+                        .unwrap();
+                }
+                Mutation::Missing => {
+                    metadata_repo.delete(&dest).await.unwrap();
+                }
+                Mutation::Malformed => {
+                    metadata_repo.upsert(&dest, "{not-json").await.unwrap();
+                }
+                Mutation::Expired => {
+                    let mut metadata: chv_common::migration_tls::MigrationTlsMetadata =
+                        serde_json::from_str(&existing.metadata_json).unwrap();
+                    metadata.client_not_after_unix_ms = now_ms - 1_000;
+                    metadata.server_not_after_unix_ms = now_ms - 1_000;
+                    metadata_repo
+                        .upsert(&dest, &serde_json::to_string(&metadata).unwrap())
+                        .await
+                        .unwrap();
+                }
+                Mutation::TrustMismatch => {
+                    let mut metadata: chv_common::migration_tls::MigrationTlsMetadata =
+                        serde_json::from_str(&existing.metadata_json).unwrap();
+                    metadata.ca_certificate_sha256 = "00".repeat(32);
+                    metadata_repo
+                        .upsert(&dest, &serde_json::to_string(&metadata).unwrap())
+                        .await
+                        .unwrap();
+                }
+            }
+            let service = lifecycle_service_for_migration_test(&pool)
+                .with_migration_network_cidr(Some("10.44.0.0/24".parse().unwrap()));
+            let config = match *mode {
+                Mode::Shared => proto::MigrationConfig {
+                    mode: proto::MigrationMode::SharedStorageMemory as i32,
+                    ..Default::default()
+                },
+                Mode::LocalPrecopy => proto::MigrationConfig {
+                    pause_first: true,
+                    ..Default::default()
+                },
+            };
+            let err = service
+                .migrate_vm(migrate_vm_request("node-656-a", Some(config)), None)
+                .await
+                .expect_err("deterministic TLS refusal must fail admission");
+            match err {
+                ControlPlaneServiceError::ClusterApi {
+                    status,
+                    code,
+                    message,
+                } => {
+                    assert_eq!(status, 409, "TLS refusals are 409 preconditions");
+                    assert_eq!(code, expected_code, "unexpected refusal code");
+                    assert!(!message.trim().is_empty(), "refusal must carry a reason");
+                }
+                other => panic!("expected typed TLS refusal {expected_code}, got {other:?}"),
+            }
+            let counts: (i64, i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM operations), \
+                        (SELECT COUNT(*) FROM migrations), \
+                        (SELECT COUNT(*) FROM audit_outbox)",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                counts,
+                (0, 0, 0),
+                "refusal {expected_code} must happen before operation/migration/audit journaling"
+            );
+        }
+    }
+}
+
+/// ADR-056 §1/§5: a caller-supplied `unix:` local_precopy endpoint remains
+/// unchanged, requires no migration TLS material or policy, and never injects
+/// TLS fields. The default test service has no configured migration CA and no
+/// `network_cidr`, which would refuse any TCP request.
+#[tokio::test]
+async fn test_lifecycle_migrate_vm_unix_local_precopy_skips_migration_tls_material() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_migration_fixture(&pool, "node-656-a").await;
+    let service = LifecycleServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        OperationRepository::new(pool.clone()),
+        EventRepository::new(pool.clone()),
+        DesiredStateRepository::new(pool.clone()),
+    );
+
+    service
+        .migrate_vm(
+            migrate_vm_request(
+                "node-656-a",
+                Some(proto::MigrationConfig {
+                    pause_first: true,
+                    receiver_url: "unix:///tmp/chv-migration.sock".into(),
+                    ..Default::default()
+                }),
+            ),
+            None,
+        )
+        .await
+        .expect("unix local_precopy must not require migration TLS material");
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    let migrations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(migrations, 0);
+    let correlation_id: Option<String> = sqlx::query_scalar(
+        "SELECT correlation_id FROM operations WHERE operation_type = 'MigrateVm'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let correlation_id = correlation_id.expect("unix migration correlation carrier");
+    assert!(
+        correlation_id.contains(":receiver_url=unix%3A"),
+        "unix endpoint must ride the durable correlation carrier: {correlation_id}"
+    );
+    assert!(
+        !correlation_id.contains("stream_security")
+            && !correlation_id.contains("migration_tls")
+            && !correlation_id.contains("tls_dir"),
+        "correlation carrier must not contain TLS material/paths: {correlation_id}"
+    );
+    let (_, _, config) = crate::migration::MigrationConfig::from_correlation_id(&correlation_id)
+        .expect("persisted unix correlation must parse");
+    assert_eq!(config.receiver_url, "unix:///tmp/chv-migration.sock");
+    assert_eq!(
+        config.stream_security,
+        proto::MigrationStreamSecurity::Unspecified as i32
+    );
+    assert!(config.migration_tls_ca_sha256.is_empty());
+}
+
+/// ADR-056 §5: default/unconfigured migration CA refuses TCP admission before
+/// journaling rather than falling back to plaintext TCP, including when the
+/// caller explicitly supplies a `tcp:` receiver URL.
+#[tokio::test]
+async fn test_lifecycle_migrate_vm_tcp_without_migration_ca_refuses_missing_material() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_local_precopy_admission_fixture(&pool).await;
+    let service = LifecycleServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        OperationRepository::new(pool.clone()),
+        EventRepository::new(pool.clone()),
+        DesiredStateRepository::new(pool.clone()),
+    )
+    .with_migration_network_cidr(Some("10.44.0.0/24".parse().unwrap()));
+
+    for receiver_url in [
+        "",
+        "tcp://10.44.0.12:49152",
+        "tcp://plaintext.example.invalid:49152",
+    ] {
+        let err = service
+            .migrate_vm(
+                migrate_vm_request(
+                    "node-656-a",
+                    Some(proto::MigrationConfig {
+                        pause_first: true,
+                        receiver_url: receiver_url.into(),
+                        ..Default::default()
+                    }),
+                ),
+                None,
+            )
+            .await
+            .expect_err("TCP without CP migration CA must refuse fail-closed");
+        match err {
+            ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+                assert_eq!(status, 409, "{receiver_url:?}");
+                assert_eq!(code, "MIGRATION_TLS_MATERIAL_MISSING", "{receiver_url:?}");
+            }
+            other => panic!("expected MIGRATION_TLS_MATERIAL_MISSING, got {other:?}"),
+        }
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM operations), (SELECT COUNT(*) FROM migrations)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            counts,
+            (0, 0),
+            "refusal {receiver_url:?} must journal nothing"
+        );
+    }
 }
 
 /// E09 (ADR-033 §3): `pause_first=true` + shared mode is refused with
@@ -7947,8 +8589,9 @@ async fn test_lifecycle_migrate_vm_rejects_colon_in_node_reference() {
 async fn test_lifecycle_migrate_vm_replay_rejects_changed_configuration() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let pool = test_db.pool.clone();
-    seed_migration_fixture(&pool, "node-656-a").await;
-    let service = lifecycle_service_for_migration_test(&pool);
+    seed_local_precopy_admission_fixture(&pool).await;
+    let service = lifecycle_service_for_migration_test(&pool)
+        .with_migration_network_cidr(Some("10.44.0.0/24".parse().unwrap()));
 
     let mut first = migrate_vm_request(
         "node-656-a",
@@ -8051,8 +8694,9 @@ async fn test_lifecycle_migrate_vm_rejects_unplaced_vm() {
 async fn test_lifecycle_migrate_vm_replay_rejects_terminal_operation() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let pool = test_db.pool.clone();
-    seed_migration_fixture(&pool, "node-656-a").await;
-    let service = lifecycle_service_for_migration_test(&pool);
+    seed_local_precopy_admission_fixture(&pool).await;
+    let service = lifecycle_service_for_migration_test(&pool)
+        .with_migration_network_cidr(Some("10.44.0.0/24".parse().unwrap()));
 
     let mut request = migrate_vm_request(
         "node-656-a",
@@ -8098,7 +8742,7 @@ async fn test_lifecycle_migrate_vm_replay_rejects_terminal_operation() {
 async fn test_lifecycle_migrate_vm_replay_rejects_foreign_operation() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let pool = test_db.pool.clone();
-    seed_migration_fixture(&pool, "node-656-a").await;
+    seed_local_precopy_admission_fixture(&pool).await;
     sqlx::query(
         "INSERT INTO operations \
             (operation_id, idempotency_key, resource_kind, resource_id, \
@@ -8109,7 +8753,8 @@ async fn test_lifecycle_migrate_vm_replay_rejects_foreign_operation() {
     .execute(&pool)
     .await
     .unwrap();
-    let service = lifecycle_service_for_migration_test(&pool);
+    let service = lifecycle_service_for_migration_test(&pool)
+        .with_migration_network_cidr(Some("10.44.0.0/24".parse().unwrap()));
 
     let mut request = migrate_vm_request(
         "node-656-a",
@@ -8452,6 +9097,7 @@ async fn test_rotate_certificate_returns_not_found_status() {
     let server = crate::server::EnrollmentServer::new(Arc::new(service));
 
     let request = tonic::Request::new(proto::RotateNodeCertificateRequest {
+        migration_tls: None,
         node_id: "non-existent-node".into(),
         meta: Some(proto::RequestMeta {
             operation_id: "op-1".into(),
@@ -18304,6 +18950,7 @@ async fn report_node_inventory_persists_authority_mode() {
             request_unix_ms: 1000,
         }),
         inventory: Some(proto::NodeInventory {
+            migration_tls: None,
             node_id: node.into(),
             hostname: "host".into(),
             architecture: "x86_64".into(),
@@ -18438,6 +19085,7 @@ async fn report_node_inventory_persists_legacy_copy_replay_capability() {
             request_unix_ms: 1000,
         }),
         inventory: Some(proto::NodeInventory {
+            migration_tls: None,
             node_id: node_id.to_string(),
             hostname: "host".into(),
             legacy_copy_replay_v1: capability,
@@ -18513,6 +19161,7 @@ fn nfs_inventory_report(
             request_unix_ms: 1_000,
         }),
         inventory: Some(proto::NodeInventory {
+            migration_tls: None,
             node_id: node.into(),
             hostname: "host-nfs".into(),
             architecture: "x86_64".into(),
@@ -25051,6 +25700,7 @@ fn endpoint_inventory_report(
             request_unix_ms: 1000,
         }),
         inventory: Some(proto::NodeInventory {
+            migration_tls: None,
             node_id: node.into(),
             hostname: "host".into(),
             architecture: "x86_64".into(),
@@ -25230,8 +25880,10 @@ async fn enrollment_persists_tcp_advertisement_through_upsert_node() {
         .unwrap();
 
     let request = proto::EnrollmentRequest {
+        migration_tls: None,
         bootstrap_token: "123".into(),
         inventory: Some(proto::NodeInventory {
+            migration_tls: None,
             node_id: "node-advert-enroll".into(),
             hostname: "host".into(),
             architecture: "x86_64".into(),

@@ -26,7 +26,8 @@ layer credential:
    the control plane's client certificate against the dedicated control-plane
    client CA and accepts only `[agent.grpc].allowed_client_identity`; the
    control plane verifies the node's server certificate against the node CA
-   with `server_name = node_id`. Deployment steps and the three-CA model are in
+   with `server_name = node_id`. Deployment steps and the multi-host trust
+   domains (node, CP server/client, and ADR-056 migration CAs) are in
    [`multi-host-pki.md`](multi-host-pki.md).
 
 Every control-plane → agent RPC carries

@@ -129,6 +129,7 @@ pub mod disk_qos;
 pub mod firewall;
 pub mod hypervisor;
 pub mod migration_auth;
+pub mod migration_tls;
 pub mod migration_tuning;
 pub mod platform;
 pub mod restore_options;

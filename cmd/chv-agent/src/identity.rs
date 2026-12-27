@@ -145,6 +145,13 @@ pub struct IdentityPaths {
     pub server_certificate: Option<PathBuf>,
     pub server_private_key: Option<PathBuf>,
     pub node_credential: Option<PathBuf>,
+    /// ADR-056 migration identity files. All five are `Some` for a generation
+    /// that carries migration material; `None` for legacy generations.
+    pub migration_ca_certificate: Option<PathBuf>,
+    pub migration_client_certificate: Option<PathBuf>,
+    pub migration_client_private_key: Option<PathBuf>,
+    pub migration_server_certificate: Option<PathBuf>,
+    pub migration_server_private_key: Option<PathBuf>,
 }
 
 impl IdentityPaths {
@@ -161,6 +168,17 @@ impl IdentityPaths {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(_) => Some(credential_path),
         };
+        let migration_files = [
+            chv_common::migration_tls::MIGRATION_CA_CERT_IDENTITY_FILE,
+            chv_common::migration_tls::MIGRATION_CLIENT_CERT_IDENTITY_FILE,
+            chv_common::migration_tls::MIGRATION_CLIENT_KEY_IDENTITY_FILE,
+            chv_common::migration_tls::MIGRATION_SERVER_CERT_IDENTITY_FILE,
+            chv_common::migration_tls::MIGRATION_SERVER_KEY_IDENTITY_FILE,
+        ];
+        let has_migration_material = migration_files
+            .iter()
+            .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok());
+        let migration = |name: &str| has_migration_material.then(|| dir.join(name));
         Self {
             generation: Some(generation.to_string()),
             client_certificate: dir.join(CLIENT_CERTIFICATE),
@@ -169,7 +187,37 @@ impl IdentityPaths {
             server_certificate: Some(dir.join(SERVER_CERTIFICATE)),
             server_private_key: Some(dir.join(SERVER_PRIVATE_KEY)),
             node_credential,
+            migration_ca_certificate: migration(
+                chv_common::migration_tls::MIGRATION_CA_CERT_IDENTITY_FILE,
+            ),
+            migration_client_certificate: migration(
+                chv_common::migration_tls::MIGRATION_CLIENT_CERT_IDENTITY_FILE,
+            ),
+            migration_client_private_key: migration(
+                chv_common::migration_tls::MIGRATION_CLIENT_KEY_IDENTITY_FILE,
+            ),
+            migration_server_certificate: migration(
+                chv_common::migration_tls::MIGRATION_SERVER_CERT_IDENTITY_FILE,
+            ),
+            migration_server_private_key: migration(
+                chv_common::migration_tls::MIGRATION_SERVER_KEY_IDENTITY_FILE,
+            ),
         }
+    }
+
+    /// Migration identity paths for inventory/reporting, if this layout
+    /// carries a migration identity set.
+    pub fn migration_tls_paths(
+        &self,
+    ) -> Option<chv_agent_core::migration_tls::MigrationIdentityPaths> {
+        Some(chv_agent_core::migration_tls::MigrationIdentityPaths {
+            generation: self.generation.clone(),
+            ca_certificate: self.migration_ca_certificate.clone()?,
+            client_certificate: self.migration_client_certificate.clone()?,
+            client_private_key: self.migration_client_private_key.clone()?,
+            server_certificate: self.migration_server_certificate.clone()?,
+            server_private_key: self.migration_server_private_key.clone()?,
+        })
     }
 
     /// The pre-generation flat files written by enrollment. Used only as a
@@ -184,6 +232,11 @@ impl IdentityPaths {
             server_certificate: Some(runtime_dir.join("agent-server.crt")),
             server_private_key: Some(runtime_dir.join("agent-server.key")),
             node_credential: None,
+            migration_ca_certificate: None,
+            migration_client_certificate: None,
+            migration_client_private_key: None,
+            migration_server_certificate: None,
+            migration_server_private_key: None,
         }
     }
 }
@@ -203,6 +256,14 @@ pub struct GenerationMaterial<'a> {
     /// inside the generation with mode 0600. `None` for legacy control
     /// planes that do not issue one.
     pub node_credential: Option<&'a chv_common::NodeAgentCredential>,
+    /// ADR-056 migration identity set (public CA/certs + local private keys).
+    /// All-or-nothing; `None` only when the control plane issued no migration
+    /// identity or the intent is a unix-only/legacy enrollment.
+    pub migration_ca_certificate: Option<&'a [u8]>,
+    pub migration_client_certificate: Option<&'a [u8]>,
+    pub migration_client_private_key: Option<&'a [u8]>,
+    pub migration_server_certificate: Option<&'a [u8]>,
+    pub migration_server_private_key: Option<&'a [u8]>,
 }
 
 /// On-disk representation of one per-node agent credential inside an
@@ -1302,11 +1363,59 @@ pub async fn publish_generation(
         } else {
             false
         };
-        Ok((wrote_server, wrote_credential))
+        let migration_material = [
+            (
+                chv_common::migration_tls::MIGRATION_CA_CERT_IDENTITY_FILE,
+                material.migration_ca_certificate,
+            ),
+            (
+                chv_common::migration_tls::MIGRATION_CLIENT_CERT_IDENTITY_FILE,
+                material.migration_client_certificate,
+            ),
+            (
+                chv_common::migration_tls::MIGRATION_CLIENT_KEY_IDENTITY_FILE,
+                material.migration_client_private_key,
+            ),
+            (
+                chv_common::migration_tls::MIGRATION_SERVER_CERT_IDENTITY_FILE,
+                material.migration_server_certificate,
+            ),
+            (
+                chv_common::migration_tls::MIGRATION_SERVER_KEY_IDENTITY_FILE,
+                material.migration_server_private_key,
+            ),
+        ];
+        let wrote_migration = if migration_material
+            .iter()
+            .any(|(_, contents)| contents.is_some())
+        {
+            if migration_material
+                .iter()
+                .any(|(_, contents)| contents.is_none())
+            {
+                return Err(IdentityError::invalid(
+                    &staging,
+                    "migration identity material must be supplied as a complete five-file set",
+                ));
+            }
+            for (offset, (name, contents)) in migration_material.iter().enumerate() {
+                let Some(contents) = contents else {
+                    return Err(IdentityError::invalid(
+                        &staging,
+                        "migration identity material must be supplied as a complete five-file set",
+                    ));
+                };
+                write_staged_file(&staging.join(name), contents, 0o600, 7 + offset, hooks).await?;
+            }
+            true
+        } else {
+            false
+        };
+        Ok((wrote_server, wrote_credential, wrote_migration))
     }
     .await;
 
-    let (wrote_server, wrote_credential) = match staged {
+    let (wrote_server, wrote_credential, wrote_migration) = match staged {
         Ok(staged) => staged,
         Err(error) => {
             let _ = remove_dir_all_durable(&identity_dir, &staging).await;
@@ -1329,6 +1438,16 @@ pub async fn publish_generation(
         server_certificate: wrote_server.then(|| staging.join(SERVER_CERTIFICATE)),
         server_private_key: wrote_server.then(|| staging.join(SERVER_PRIVATE_KEY)),
         node_credential: wrote_credential.then(|| staging.join(NODE_CREDENTIAL)),
+        migration_ca_certificate: wrote_migration
+            .then(|| staging.join(chv_common::migration_tls::MIGRATION_CA_CERT_IDENTITY_FILE)),
+        migration_client_certificate: wrote_migration
+            .then(|| staging.join(chv_common::migration_tls::MIGRATION_CLIENT_CERT_IDENTITY_FILE)),
+        migration_client_private_key: wrote_migration
+            .then(|| staging.join(chv_common::migration_tls::MIGRATION_CLIENT_KEY_IDENTITY_FILE)),
+        migration_server_certificate: wrote_migration
+            .then(|| staging.join(chv_common::migration_tls::MIGRATION_SERVER_CERT_IDENTITY_FILE)),
+        migration_server_private_key: wrote_migration
+            .then(|| staging.join(chv_common::migration_tls::MIGRATION_SERVER_KEY_IDENTITY_FILE)),
     };
     let validation = async {
         validate_client_paths(&staged_paths).await?;
@@ -1340,6 +1459,37 @@ pub async fn publish_generation(
             if let Some(validation) = server_validation {
                 validate_server_paths(&staged_paths, validation).await?;
             }
+        }
+        if wrote_migration {
+            let expected_node_id = chv_agent_core::tls::certificate_common_name_from_pem(
+                material.client_certificate,
+                "node client certificate",
+            )
+            .map_err(|reason| IdentityError::invalid(&staging, reason))?;
+            let read_staged = |path: Option<&PathBuf>| -> Result<Vec<u8>, IdentityError> {
+                let path = path.ok_or_else(|| {
+                    IdentityError::invalid(
+                        &staging,
+                        "staged migration identity file path is missing",
+                    )
+                })?;
+                std::fs::read(path)
+                    .map_err(|error| IdentityError::io("read staged migration file", path, error))
+            };
+            let ca = read_staged(staged_paths.migration_ca_certificate.as_ref())?;
+            let client_cert = read_staged(staged_paths.migration_client_certificate.as_ref())?;
+            let client_key = read_staged(staged_paths.migration_client_private_key.as_ref())?;
+            let server_cert = read_staged(staged_paths.migration_server_certificate.as_ref())?;
+            let server_key = read_staged(staged_paths.migration_server_private_key.as_ref())?;
+            chv_agent_core::migration_tls::validate_migration_tls_identity_material(
+                &ca,
+                &client_cert,
+                &client_key,
+                &server_cert,
+                &server_key,
+                &expected_node_id,
+            )
+            .map_err(|reason| IdentityError::invalid(&staging, reason))?;
         }
         if wrote_credential {
             // Validate the serialized credential record (mode 0600, binding

@@ -273,6 +273,109 @@ fn inventory_report_due(tick_count: u64) -> bool {
     tick_count > 0 && (tick_count - 1).is_multiple_of(6)
 }
 
+/// ADR-056 §3: a durable migration record protects its TLS snapshot while it
+/// is active or non-terminal (`terminal_at` unset, including
+/// `NeedsAttention`).
+fn migration_tls_active_migrations_from_core_records(
+    records: &[cellhv_core_operations::MigrationRecord],
+) -> std::collections::BTreeSet<(String, String)> {
+    records
+        .iter()
+        .filter(|record| record.active || record.terminal_at.is_none())
+        .map(|record| {
+            (
+                record.vm_id.as_str().to_owned(),
+                record.migration_id.as_str().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// ADR-056 §3 startup orphan-sweep scope from Core authority state.
+///
+/// A migration snapshot is preserved while its durable Core record is active
+/// or non-terminal (`terminal_at` unset, including `NeedsAttention`). Every
+/// VM the Core authority still lists is also treated as live, plus the
+/// caller-supplied startup-adoption protections. Any authority read failure
+/// returns `None` so no snapshot is deleted on incomplete information.
+type MigrationTlsCoreScope = (
+    std::collections::BTreeSet<(String, String)>,
+    std::collections::BTreeSet<String>,
+);
+
+fn migration_tls_core_scope(
+    service: &cellhv_core_operations::OperationService,
+    extra_live_vms: impl IntoIterator<Item = String>,
+) -> Option<MigrationTlsCoreScope> {
+    let records = match service.migration_records() {
+        Ok(records) => records,
+        Err(error) => {
+            warn!(
+                %error,
+                "skipping migration TLS orphan sweep: cannot list Core migration records"
+            );
+            return None;
+        }
+    };
+    let vms = match service.vms() {
+        Ok(vms) => vms,
+        Err(error) => {
+            warn!(
+                %error,
+                "skipping migration TLS orphan sweep: cannot list Core VMs"
+            );
+            return None;
+        }
+    };
+    let active_migrations = migration_tls_active_migrations_from_core_records(&records);
+    let mut live_vms: std::collections::BTreeSet<String> =
+        vms.iter().map(|vm| vm.id.as_str().to_owned()).collect();
+    live_vms.extend(extra_live_vms);
+    Some((active_migrations, live_vms))
+}
+
+/// ADR-056 §3 startup orphan-sweep scope for the legacy composition.
+///
+/// Legacy has no durable role-migration table. An unresolved source migration
+/// intent is the only durable migration marker, and its request-supplied
+/// migration id is not retained in the cache, so every snapshot for a VM with
+/// an unresolved intent is preserved by treating that VM as live. Live runtime
+/// VMs and startup-adoption protections are added by the caller.
+fn migration_tls_legacy_scope(
+    cache: &NodeCache,
+    extra_live_vms: impl IntoIterator<Item = String>,
+) -> (
+    std::collections::BTreeSet<(String, String)>,
+    std::collections::BTreeSet<String>,
+) {
+    let mut active_migrations = std::collections::BTreeSet::new();
+    let mut live_vms: std::collections::BTreeSet<String> = extra_live_vms.into_iter().collect();
+    for (vm_id, intent) in &cache.migration_intents {
+        active_migrations.insert((vm_id.clone(), intent.operation_id.clone()));
+        live_vms.insert(vm_id.clone());
+    }
+    (active_migrations, live_vms)
+}
+
+fn sweep_orphaned_migration_tls_at_startup(
+    runtime_dir: &Path,
+    active_migrations: &std::collections::BTreeSet<(String, String)>,
+    live_vms: &std::collections::BTreeSet<String>,
+) {
+    match chv_agent_core::migration_tls_material::sweep_orphaned_migration_tls(
+        runtime_dir,
+        active_migrations,
+        live_vms,
+    ) {
+        Ok(0) => {}
+        Ok(removed) => info!(removed, "swept orphaned migration TLS snapshots at startup"),
+        Err(error) => warn!(
+            %error,
+            "migration TLS startup orphan sweep skipped; ambiguous entries and root retained"
+        ),
+    }
+}
+
 // Startup wiring carries both the adoption snapshot and the guarded release
 // callback; keeping them explicit makes the ordering contract testable.
 #[allow(clippy::too_many_arguments)]
@@ -462,12 +565,28 @@ where
             );
         }
     }
+    // ADR-056 §3: bounded startup orphan sweep before the runtime/executor can
+    // materialize a new snapshot. Synchronous so no late sweep can race a
+    // migration that starts after this point.
+    if let Some((active_migrations, live_vms)) = migration_tls_core_scope(
+        activated.service(),
+        startup_adoption.protected_vm_ids.iter().cloned(),
+    ) {
+        sweep_orphaned_migration_tls_at_startup(&config.runtime_dir, &active_migrations, &live_vms);
+    }
     let runtime = Arc::new(
         chv_agent_runtime_ch::core_runtime::CloudHypervisorCoreRuntime::new(
             adapter,
             resources,
             config.runtime_dir.clone(),
         )
+        .with_migration_tls_materializer(Arc::new(
+            chv_agent_core::migration_tls_material::NodeCacheMigrationTlsMaterializer::new(
+                cache.clone(),
+                config.runtime_dir.clone(),
+                parsed_migration_advertise_addr(config),
+            ),
+        ))
         .with_network_usage(network_usage_lookup(config))
         // #379 DP5: LVM-class opens locate against the operator's VG
         // (the same stord-config source as the reported backend class).
@@ -558,6 +677,7 @@ async fn start_core_native(
     if let Err(e) = process_adapter.adopt_running_vms(&config.runtime_dir).await {
         warn!(error = %e, "vm runtime state adoption failed; starting with an empty runtime map");
     }
+    let startup_adoption = process_adapter.startup_adoption_state().await;
     // Keep a concrete handle for the graceful-shutdown console drain;
     // the dyn Arc below is the one the runtime uses.
     let process_adapter = Arc::new(process_adapter);
@@ -633,12 +753,27 @@ async fn start_core_native(
             );
         }
     }
+    // ADR-056 §3: synchronous bounded startup orphan sweep before the
+    // runtime/executor starts.
+    if let Some((active_migrations, live_vms)) = migration_tls_core_scope(
+        activated.service(),
+        startup_adoption.protected_vm_ids.iter().cloned(),
+    ) {
+        sweep_orphaned_migration_tls_at_startup(&config.runtime_dir, &active_migrations, &live_vms);
+    }
     let runtime = Arc::new(
         chv_agent_runtime_ch::core_runtime::CloudHypervisorCoreRuntime::new(
             adapter,
             resources,
             config.runtime_dir.clone(),
         )
+        .with_migration_tls_materializer(Arc::new(
+            chv_agent_core::migration_tls_material::NodeCacheMigrationTlsMaterializer::new(
+                cache.clone(),
+                config.runtime_dir.clone(),
+                parsed_migration_advertise_addr(config),
+            ),
+        ))
         .with_network_usage(network_usage_lookup(config))
         // #379 DP5: LVM-class opens locate against the operator's VG
         // (the same stord-config source as the reported backend class).
@@ -942,6 +1077,173 @@ fn cached_identity_paths(cache: &NodeCache) -> Option<IdentityPaths> {
         server_certificate: cache.server_certificate_path.as_deref().map(PathBuf::from),
         server_private_key: cache.server_private_key_path.as_deref().map(PathBuf::from),
         node_credential: cache.node_credential_path.as_deref().map(PathBuf::from),
+        migration_ca_certificate: cache.migration_ca_path.as_deref().map(PathBuf::from),
+        migration_client_certificate: cache
+            .migration_client_certificate_path
+            .as_deref()
+            .map(PathBuf::from),
+        migration_client_private_key: cache
+            .migration_client_private_key_path
+            .as_deref()
+            .map(PathBuf::from),
+        migration_server_certificate: cache
+            .migration_server_certificate_path
+            .as_deref()
+            .map(PathBuf::from),
+        migration_server_private_key: cache
+            .migration_server_private_key_path
+            .as_deref()
+            .map(PathBuf::from),
+    })
+}
+
+/// Owned public+private migration identity material for one generation.
+/// Debug redacts private keys so a logged error can never leak them.
+struct MigrationIdentityMaterial {
+    ca_certificate: Vec<u8>,
+    client_certificate: Vec<u8>,
+    client_private_key: Vec<u8>,
+    server_certificate: Vec<u8>,
+    server_private_key: Vec<u8>,
+}
+
+impl std::fmt::Debug for MigrationIdentityMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MigrationIdentityMaterial")
+            .field("ca_certificate_len", &self.ca_certificate.len())
+            .field("client_certificate_len", &self.client_certificate.len())
+            .field("client_private_key", &"<redacted>")
+            .field("server_certificate_len", &self.server_certificate.len())
+            .field("server_private_key", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Generate fresh migration keypairs/CSRs when the node advertises a
+/// migration address and has a node id. No request is sent for a node that
+/// does not advertise migration (no `[migration] advertise_address`).
+fn migration_request_bundle(
+    node_id: &str,
+    migration_address: Option<std::net::Ipv4Addr>,
+) -> Result<Option<chv_agent_core::migration_tls::MigrationTlsCsrBundle>, String> {
+    if migration_address.is_none() || node_id.trim().is_empty() {
+        return Ok(None);
+    }
+    chv_agent_core::migration_tls::generate_migration_tls_csrs(node_id).map(Some)
+}
+
+fn migration_request_proto(
+    keys: Option<&chv_agent_core::migration_tls::MigrationTlsCsrBundle>,
+    migration_address: Option<std::net::Ipv4Addr>,
+) -> Option<control_plane_node_api::control_plane_node_api::MigrationIdentityRequest> {
+    let (keys, address) = (keys?, migration_address?);
+    Some(
+        control_plane_node_api::control_plane_node_api::MigrationIdentityRequest {
+            client_csr_pem: keys.client_csr_pem.clone(),
+            server_csr_pem: keys.server_csr_pem.clone(),
+            migration_advertise_addr: address.to_string(),
+        },
+    )
+}
+
+fn migration_material_for_issued(
+    issued: Option<&control_plane_node_api::control_plane_node_api::MigrationTlsIdentity>,
+    local_keys: Option<&chv_agent_core::migration_tls::MigrationTlsCsrBundle>,
+    expected_node_id: &str,
+) -> Result<Option<MigrationIdentityMaterial>, String> {
+    let Some(issued) = issued else {
+        return Ok(None);
+    };
+    let Some(keys) = local_keys else {
+        return Err(
+            "control plane returned a migration TLS identity but no local migration keypairs exist              for this request"
+                .to_string(),
+        );
+    };
+    if issued.ca_certificate_pem.is_empty()
+        || issued.client_certificate_pem.is_empty()
+        || issued.server_certificate_pem.is_empty()
+    {
+        return Err("control plane returned incomplete migration TLS certificates".to_string());
+    }
+    let material = MigrationIdentityMaterial {
+        ca_certificate: issued.ca_certificate_pem.clone(),
+        client_certificate: issued.client_certificate_pem.clone(),
+        client_private_key: keys.client_key_pem.clone(),
+        server_certificate: issued.server_certificate_pem.clone(),
+        server_private_key: keys.server_key_pem.clone(),
+    };
+    chv_agent_core::migration_tls::validate_migration_tls_identity_material(
+        &material.ca_certificate,
+        &material.client_certificate,
+        &material.client_private_key,
+        &material.server_certificate,
+        &material.server_private_key,
+        expected_node_id,
+    )?;
+    Ok(Some(material))
+}
+
+/// Existing migration material from the cache is carried across an old-CP
+/// rotation only when it is still valid. Expired/invalid/missing material is
+/// dropped so inventory reports `MISSING` and `tcp:` remains refused.
+async fn existing_valid_migration_material(
+    cache: &NodeCache,
+    expected_node_id: &str,
+) -> Option<MigrationIdentityMaterial> {
+    let paths = cached_migration_tls_paths(cache)?;
+    let (inspection, material) =
+        chv_agent_core::migration_tls::inspect_migration_tls_paths_with_material(
+            &paths,
+            expected_node_id,
+            now_unix_ms(),
+        );
+    if inspection.status != chv_common::migration_tls::MigrationTlsStatus::Ready {
+        warn!(
+            status = %chv_agent_core::migration_tls::migration_tls_status_text(inspection.status),
+            "existing migration TLS identity is not valid; dropping it instead of carrying it              across identity rotation"
+        );
+        return None;
+    }
+    let material = material?;
+    Some(MigrationIdentityMaterial {
+        ca_certificate: material.ca_certificate,
+        client_certificate: material.client_certificate,
+        client_private_key: material.client_private_key,
+        server_certificate: material.server_certificate,
+        server_private_key: material.server_private_key,
+    })
+}
+
+fn cached_migration_tls_paths(
+    cache: &NodeCache,
+) -> Option<chv_agent_core::migration_tls::MigrationIdentityPaths> {
+    let ca_certificate = PathBuf::from(cache.migration_ca_path.as_deref()?);
+    let client_certificate = PathBuf::from(cache.migration_client_certificate_path.as_deref()?);
+    let client_private_key = PathBuf::from(cache.migration_client_private_key_path.as_deref()?);
+    let server_certificate = PathBuf::from(cache.migration_server_certificate_path.as_deref()?);
+    let server_private_key = PathBuf::from(cache.migration_server_private_key_path.as_deref()?);
+    let parent = ca_certificate.parent()?;
+    let generation = parent.file_name()?.to_str()?.to_string();
+    if !chv_common::migration_tls::is_safe_migration_generation_id(&generation)
+        || [
+            &client_certificate,
+            &client_private_key,
+            &server_certificate,
+            &server_private_key,
+        ]
+        .iter()
+        .any(|path| path.parent() != Some(parent))
+    {
+        return None;
+    }
+    Some(chv_agent_core::migration_tls::MigrationIdentityPaths {
+        generation: Some(generation),
+        ca_certificate,
+        client_certificate,
+        client_private_key,
+        server_certificate,
+        server_private_key,
     })
 }
 
@@ -1041,7 +1343,42 @@ async fn recover_identity_layout(config: &AgentConfig, cache: &mut NodeCache) {
             && cache.server_certificate_path.as_deref() != server_certificate.as_deref())
         || (server_private_key.is_some()
             && cache.server_private_key_path.as_deref() != server_private_key.as_deref())
-        || cache.node_credential_path.as_deref() != node_credential_path.as_deref();
+        || cache.node_credential_path.as_deref() != node_credential_path.as_deref()
+        || cache.migration_ca_path.as_deref()
+            != resolved
+                .paths
+                .migration_ca_certificate
+                .as_ref()
+                .map(|path| path.to_string_lossy())
+                .as_deref()
+        || cache.migration_client_certificate_path.as_deref()
+            != resolved
+                .paths
+                .migration_client_certificate
+                .as_ref()
+                .map(|path| path.to_string_lossy())
+                .as_deref()
+        || cache.migration_client_private_key_path.as_deref()
+            != resolved
+                .paths
+                .migration_client_private_key
+                .as_ref()
+                .map(|path| path.to_string_lossy())
+                .as_deref()
+        || cache.migration_server_certificate_path.as_deref()
+            != resolved
+                .paths
+                .migration_server_certificate
+                .as_ref()
+                .map(|path| path.to_string_lossy())
+                .as_deref()
+        || cache.migration_server_private_key_path.as_deref()
+            != resolved
+                .paths
+                .migration_server_private_key
+                .as_ref()
+                .map(|path| path.to_string_lossy())
+                .as_deref();
     if !changed {
         return;
     }
@@ -1685,6 +2022,15 @@ async fn attempt_enrollment(
         )
     };
 
+    let migration_address = parsed_migration_advertise_addr(config);
+    let migration_keys = match migration_request_bundle(&node_id, migration_address) {
+        Ok(bundle) => bundle,
+        Err(error) => {
+            warn!(error = %error, "cannot generate migration TLS CSRs for enrollment");
+            return false;
+        }
+    };
+    let migration_request = migration_request_proto(migration_keys.as_ref(), migration_address);
     let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
         .unwrap_or_else(|_| "unknown".to_string())
         .trim()
@@ -1694,7 +2040,7 @@ async fn attempt_enrollment(
         .with_authority_mode(config.authority_mode.clone())
         .with_agent_grpc(config.agent.grpc.clone())
         .with_network_features(config.network.clone())
-        .with_migration_advertise_addr(parsed_migration_advertise_addr(config));
+        .with_migration_advertise_addr(migration_address);
     // Best-effort fabric identity (ADR-021): nwd may not be up yet during
     // enrollment; the empty identity is reported then and re-sent on the
     // periodic inventory cycle once nwd is reachable. The NFS probe is also
@@ -1754,14 +2100,21 @@ async fn attempt_enrollment(
 
     let enrolled = tokio::time::timeout(
         ENROLLMENT_RPC_TIMEOUT,
-        client.enroll_node(token, inventory, versions),
+        client.enroll_node(token, inventory, versions, migration_request),
     )
     .await;
     match enrolled {
         Ok(Ok(resp)) => {
             let persisted = {
                 let mut cache = cache.lock().await;
-                persist_enrollment_material(config, &mut cache, &resp).await
+                persist_enrollment_material_with_local_migration_keys(
+                    config,
+                    &mut cache,
+                    &resp,
+                    migration_keys.as_ref(),
+                    StageHooks::default(),
+                )
+                .await
             };
             // Report from a snapshot so the bootstrap-result RPC does not
             // hold the cache lock across the network. The report is
@@ -2036,6 +2389,7 @@ fn bootstrap_result_meta(
 /// Returns `true` only when the generation and the NodeCache record are both
 /// durable. A failure after the pointer commit keeps the committed generation
 /// (it is authoritative) and leaves the marker for startup to finalize.
+#[cfg(test)]
 async fn persist_enrollment_material(
     config: &AgentConfig,
     cache: &mut NodeCache,
@@ -2044,10 +2398,31 @@ async fn persist_enrollment_material(
     persist_enrollment_material_with_hooks(config, cache, issued, StageHooks::default()).await
 }
 
+#[cfg(test)]
 async fn persist_enrollment_material_with_hooks(
     config: &AgentConfig,
     cache: &mut NodeCache,
     issued: &BootstrapResponse,
+    hooks: StageHooks,
+) -> bool {
+    persist_enrollment_material_inner(config, cache, issued, None, hooks).await
+}
+
+async fn persist_enrollment_material_with_local_migration_keys(
+    config: &AgentConfig,
+    cache: &mut NodeCache,
+    issued: &BootstrapResponse,
+    local_migration_keys: Option<&chv_agent_core::migration_tls::MigrationTlsCsrBundle>,
+    hooks: StageHooks,
+) -> bool {
+    persist_enrollment_material_inner(config, cache, issued, local_migration_keys, hooks).await
+}
+
+async fn persist_enrollment_material_inner(
+    config: &AgentConfig,
+    cache: &mut NodeCache,
+    issued: &BootstrapResponse,
+    local_migration_keys: Option<&chv_agent_core::migration_tls::MigrationTlsCsrBundle>,
     hooks: StageHooks,
 ) -> bool {
     if let Err(e) = tokio::fs::create_dir_all(&config.runtime_dir).await {
@@ -2171,6 +2546,24 @@ async fn persist_enrollment_material_with_hooks(
         return false;
     }
 
+    let migration_material = match migration_material_for_issued(
+        issued.migration_tls.as_ref(),
+        local_migration_keys,
+        &issued.node_id,
+    ) {
+        Ok(Some(material)) => Some(material),
+        Ok(None) => existing_valid_migration_material(cache, &issued.node_id).await,
+        Err(error) => {
+            warn!(
+                error = %error,
+                node_id = %issued.node_id,
+                "control plane returned invalid migration TLS identity material; refusing to \
+                 publish the enrollment"
+            );
+            return false;
+        }
+    };
+
     let now = now_unix_ms();
     let intent =
         identity::EnrollmentIntent::new(issued.node_id.clone(), Some(client_serial.clone()), now);
@@ -2195,6 +2588,21 @@ async fn persist_enrollment_material_with_hooks(
         server_private_key: server_material.map(|(_, private_key)| private_key),
         enrollment: Some(&metadata),
         node_credential: node_credential.as_ref(),
+        migration_ca_certificate: migration_material
+            .as_ref()
+            .map(|material| material.ca_certificate.as_slice()),
+        migration_client_certificate: migration_material
+            .as_ref()
+            .map(|material| material.client_certificate.as_slice()),
+        migration_client_private_key: migration_material
+            .as_ref()
+            .map(|material| material.client_private_key.as_slice()),
+        migration_server_certificate: migration_material
+            .as_ref()
+            .map(|material| material.server_certificate.as_slice()),
+        migration_server_private_key: migration_material
+            .as_ref()
+            .map(|material| material.server_private_key.as_slice()),
     };
     let published = match identity::publish_generation(
         &config.runtime_dir,
@@ -2275,6 +2683,26 @@ fn record_generation_paths(cache: &mut NodeCache, paths: &IdentityPaths) {
         .node_credential
         .as_ref()
         .map(|path| path.to_string_lossy().to_string());
+    cache.migration_ca_path = paths
+        .migration_ca_certificate
+        .as_ref()
+        .map(|path| path.to_string_lossy().to_string());
+    cache.migration_client_certificate_path = paths
+        .migration_client_certificate
+        .as_ref()
+        .map(|path| path.to_string_lossy().to_string());
+    cache.migration_client_private_key_path = paths
+        .migration_client_private_key
+        .as_ref()
+        .map(|path| path.to_string_lossy().to_string());
+    cache.migration_server_certificate_path = paths
+        .migration_server_certificate
+        .as_ref()
+        .map(|path| path.to_string_lossy().to_string());
+    cache.migration_server_private_key_path = paths
+        .migration_server_private_key
+        .as_ref()
+        .map(|path| path.to_string_lossy().to_string());
 }
 
 /// Warn once and return `false` when the control plane returned no node-server
@@ -2295,6 +2723,7 @@ fn server_identity_present(certificate_pem: &[u8], private_key_pem: &[u8]) -> bo
 struct RotationOutcome {
     generation: String,
     server_paths: Option<(PathBuf, PathBuf)>,
+    migration_tls_paths: Option<chv_agent_core::migration_tls::MigrationIdentityPaths>,
 }
 
 async fn existing_server_material(cache: &NodeCache) -> Option<(Vec<u8>, Vec<u8>)> {
@@ -2318,10 +2747,31 @@ async fn existing_server_material(cache: &NodeCache) -> Option<(Vec<u8>, Vec<u8>
 /// disagree) and the next startup repairs the cache from the pointer. That
 /// repair is logged as a warning; the rotation itself is not reported as a
 /// failure because the new identity is already live and valid.
+#[cfg(test)]
 async fn apply_rotation(
     config: &AgentConfig,
     cache: &Arc<tokio::sync::Mutex<NodeCache>>,
     rotated: &RotatedCertificate,
+    hooks: StageHooks,
+) -> Result<RotationOutcome, String> {
+    apply_rotation_inner(config, cache, rotated, None, hooks).await
+}
+
+async fn apply_rotation_with_migration_keys(
+    config: &AgentConfig,
+    cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+    rotated: &RotatedCertificate,
+    local_migration_keys: Option<&chv_agent_core::migration_tls::MigrationTlsCsrBundle>,
+    hooks: StageHooks,
+) -> Result<RotationOutcome, String> {
+    apply_rotation_inner(config, cache, rotated, local_migration_keys, hooks).await
+}
+
+async fn apply_rotation_inner(
+    config: &AgentConfig,
+    cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+    rotated: &RotatedCertificate,
+    local_migration_keys: Option<&chv_agent_core::migration_tls::MigrationTlsCsrBundle>,
     hooks: StageHooks,
 ) -> Result<RotationOutcome, String> {
     let snapshot = cache.lock().await.clone();
@@ -2406,6 +2856,18 @@ async fn apply_rotation(
                 .to_string(),
         );
     }
+    let expected_node_id = expected_identity_node_id(config, &snapshot);
+    let migration_material = match rotated.migration_tls.as_ref() {
+        Some(_) => migration_material_for_issued(
+            rotated.migration_tls.as_ref(),
+            local_migration_keys,
+            &expected_node_id,
+        )
+        .map_err(|error| {
+            format!("control plane returned invalid migration TLS identity material: {error}")
+        })?,
+        None => existing_valid_migration_material(&snapshot, &expected_node_id).await,
+    };
     let material = GenerationMaterial {
         client_certificate: &rotated.certificate_pem,
         client_private_key: &rotated.private_key_pem,
@@ -2418,6 +2880,21 @@ async fn apply_rotation(
             .map(|(_, private_key)| private_key.as_slice()),
         enrollment: None,
         node_credential: node_credential.as_ref(),
+        migration_ca_certificate: migration_material
+            .as_ref()
+            .map(|material| material.ca_certificate.as_slice()),
+        migration_client_certificate: migration_material
+            .as_ref()
+            .map(|material| material.client_certificate.as_slice()),
+        migration_client_private_key: migration_material
+            .as_ref()
+            .map(|material| material.client_private_key.as_slice()),
+        migration_server_certificate: migration_material
+            .as_ref()
+            .map(|material| material.server_certificate.as_slice()),
+        migration_server_private_key: migration_material
+            .as_ref()
+            .map(|material| material.server_private_key.as_slice()),
     };
     let published = identity::publish_generation(
         &config.runtime_dir,
@@ -2469,6 +2946,7 @@ async fn apply_rotation(
             .node_credential
             .as_ref()
             .map(|path| path.to_string_lossy().to_string());
+        record_generation_paths(&mut cache, &published.paths);
         cache.last_certificate_rotation_unix_ms = Some(now_unix_ms());
         cache.save(&config.cache_path).await
     };
@@ -2493,6 +2971,7 @@ async fn apply_rotation(
     Ok(RotationOutcome {
         generation: published.generation,
         server_paths,
+        migration_tls_paths: published.paths.migration_tls_paths(),
     })
 }
 
@@ -2518,13 +2997,23 @@ async fn adopt_server_identity(
         desired_state_version: String::new(),
         request_unix_ms: now_unix_ms(),
     };
+    let migration_address = parsed_migration_advertise_addr(config);
+    let migration_keys = migration_request_bundle(&node_id, migration_address)
+        .map_err(|e| format!("cannot generate migration TLS CSRs for node {node_id}: {e}"))?;
+    let migration_request = migration_request_proto(migration_keys.as_ref(), migration_address);
     let rotated = client
-        .rotate_node_certificate(meta, &node_id)
+        .rotate_node_certificate(meta, &node_id, migration_request)
         .await
         .map_err(|e| format!("node-server identity rotation failed for node {node_id}: {e}"))?;
-    let outcome = apply_rotation(config, cache, &rotated, StageHooks::default())
-        .await
-        .map_err(|e| format!("cannot persist the adopted node-server identity: {e}"))?;
+    let outcome = apply_rotation_with_migration_keys(
+        config,
+        cache,
+        &rotated,
+        migration_keys.as_ref(),
+        StageHooks::default(),
+    )
+    .await
+    .map_err(|e| format!("cannot persist the adopted node-server identity: {e}"))?;
     if outcome.server_paths.is_none() {
         return Err(format!(
             "control plane returned no node-server identity for node {node_id}; the TCP \
@@ -2772,7 +3261,35 @@ async fn send_or_defer_control_plane_message(
     }
 }
 
-fn certificate_rotation_due(cache: &NodeCache, now_unix_ms: i64) -> bool {
+/// Compare the configured `[migration] advertise_address` with the committed
+/// migration server leaf's validated IPv4 SAN. Returns `Some(false)` only when
+/// a valid committed server certificate names a different address. Missing,
+/// unreadable, or invalid committed material returns `None` so address-change
+/// rotation falls back to the normal interval instead of looping against a
+/// control plane that does not issue migration identities (or a consistently
+/// invalid generation).
+fn committed_migration_address_matches(config: &AgentConfig, cache: &NodeCache) -> Option<bool> {
+    let expected = parsed_migration_advertise_addr(config)?;
+    let ca_path = cache.migration_ca_path.as_deref()?;
+    let server_path = cache.migration_server_certificate_path.as_deref()?;
+    let node_id = expected_identity_node_id(config, cache);
+    match chv_agent_core::migration_tls::committed_migration_server_advertise_addr(
+        std::path::Path::new(ca_path),
+        std::path::Path::new(server_path),
+        &node_id,
+    ) {
+        Ok(actual) => Some(actual == expected),
+        Err(error) => {
+            tracing::debug!(
+                error = %error,
+                "committed migration server certificate is missing or invalid; address-change rotation falls back to the normal interval"
+            );
+            None
+        }
+    }
+}
+
+fn certificate_rotation_due(config: &AgentConfig, cache: &NodeCache, now_unix_ms: i64) -> bool {
     if !cache.enrollment_complete {
         return false;
     }
@@ -2786,10 +3303,14 @@ fn certificate_rotation_due(cache: &NodeCache, now_unix_ms: i64) -> bool {
     if !std::path::Path::new(cert_path).exists() || !std::path::Path::new(key_path).exists() {
         return false;
     }
-    cache
+    let interval_due = cache
         .last_certificate_rotation_unix_ms
         .map(|last| now_unix_ms - last >= CERT_ROTATION_INTERVAL_SECS * 1000)
-        .unwrap_or(true)
+        .unwrap_or(true);
+    // ADR-056 §2: changing `[migration] advertise_address` requires rotating
+    // the migration server identity so its IP SAN matches the advertised
+    // address; otherwise the old leaf remains a preflight trust mismatch.
+    interval_due || committed_migration_address_matches(config, cache) == Some(false)
 }
 
 /// Certificate rotation must wait for an in-flight late-enrollment task: both
@@ -2797,11 +3318,12 @@ fn certificate_rotation_due(cache: &NodeCache, now_unix_ms: i64) -> bool {
 /// and joined before this is evaluated again, so a wedge cannot suppress
 /// rotation forever.
 fn certificate_rotation_allowed(
+    config: &AgentConfig,
     late_enrollment_task: Option<&LateEnrollmentTask>,
     cache: &NodeCache,
     now_unix_ms: i64,
 ) -> bool {
-    late_enrollment_task.is_none() && certificate_rotation_due(cache, now_unix_ms)
+    late_enrollment_task.is_none() && certificate_rotation_due(config, cache, now_unix_ms)
 }
 
 /// Resolve `[migration] advertise_address` once for inventory and the
@@ -3216,6 +3738,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .into_iter()
             .map(|record| record.vm_id)
             .collect();
+        // ADR-056 §3: legacy composition has no durable Core migration table;
+        // preserve snapshots for unresolved migration intents, startup
+        // adoption protections, and live runtime VMs, then sweep orphans
+        // synchronously before the AgentServer starts.
+        let (active_migrations, live_vms) = {
+            let cache_guard = cache.lock().await;
+            migration_tls_legacy_scope(
+                &cache_guard,
+                startup_adoption
+                    .protected_vm_ids
+                    .iter()
+                    .cloned()
+                    .chain(live_vm_ids.iter().cloned()),
+            )
+        };
+        sweep_orphaned_migration_tls_at_startup(&config.runtime_dir, &active_migrations, &live_vms);
         let restored = volume_leases.restore_open_authority_for(&live_vm_ids).await;
         if restored > 0 {
             info!(
@@ -3250,6 +3788,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_volume_leases(volume_leases.clone())
     .with_vm_lifecycle_locks(vm_lifecycle_locks.clone())
     .with_migration_advertise_addr(parsed_migration_advertise_addr(&config))
+    .with_migration_tls_materializer(Arc::new(
+        chv_agent_core::migration_tls_material::NodeCacheMigrationTlsMaterializer::new(
+            cache.clone(),
+            config.runtime_dir.clone(),
+            parsed_migration_advertise_addr(&config),
+        ),
+    ))
     .with_authority_mode(config.authority_mode.clone())
     // #662: fail-closed application-layer authentication for the
     // control-plane → agent Unix socket. Config validation has already
@@ -3544,12 +4089,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .trim()
         .to_string();
     let node_id = cache.lock().await.node_id.clone();
+    let initial_migration_tls_paths = {
+        let cache = cache.lock().await;
+        cached_migration_tls_paths(&cache)
+    };
     let inventory_reporter = InventoryReporter::new(&node_id, hostname)
         .with_stord_backend(stord_backend.clone())
         .with_authority_mode(config.authority_mode.clone())
         .with_agent_grpc(config.agent.grpc.clone())
         .with_network_features(config.network.clone())
-        .with_migration_advertise_addr(parsed_migration_advertise_addr(&config));
+        .with_migration_advertise_addr(parsed_migration_advertise_addr(&config))
+        .with_migration_tls_paths(initial_migration_tls_paths);
     let mut tick_count = 0u64;
     let mut consecutive_health_failures = 0u32;
     let mut consecutive_reconcile_failures: u32 = 0;
@@ -3663,6 +4213,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .await
                         {
                             Ok(()) => {
+                                let migration_paths = {
+                                    let cache = cache.lock().await;
+                                    cached_migration_tls_paths(&cache)
+                                };
+                                inventory_reporter.set_migration_tls_paths(migration_paths);
                                 if let Err(error) =
                                     refresh_agent_auth_credential(&agent_auth, &config, &cache)
                                         .await
@@ -3800,7 +4355,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // joined above, so a wedge cannot suppress rotation indefinitely.
         let rotate_due = {
             let cache = cache.lock().await;
-            certificate_rotation_allowed(late_enrollment_task.as_ref(), &cache, now)
+            certificate_rotation_allowed(&config, late_enrollment_task.as_ref(), &cache, now)
         };
         if rotate_due {
             match connect_enrollment_client(&cache, &config).await {
@@ -3813,15 +4368,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         desired_state_version: String::new(),
                         request_unix_ms: now,
                     };
-                    match client.rotate_node_certificate(meta, &node_id).await {
+                    let migration_address = parsed_migration_advertise_addr(&config);
+                    let migration_keys = match migration_request_bundle(&node_id, migration_address)
+                    {
+                        Ok(bundle) => bundle,
+                        Err(error) => {
+                            warn!(error = %error, "cannot generate migration TLS CSRs for rotation");
+                            None
+                        }
+                    };
+                    let migration_request =
+                        migration_request_proto(migration_keys.as_ref(), migration_address);
+                    match client
+                        .rotate_node_certificate(meta, &node_id, migration_request)
+                        .await
+                    {
                         Ok(resp) => {
-                            match apply_rotation(&config, &cache, &resp, StageHooks::default())
-                                .await
+                            match apply_rotation_with_migration_keys(
+                                &config,
+                                &cache,
+                                &resp,
+                                migration_keys.as_ref(),
+                                StageHooks::default(),
+                            )
+                            .await
                             {
                                 Ok(outcome) => {
                                     info!(
                                         generation = %outcome.generation,
                                         "published a complete rotated identity generation"
+                                    );
+                                    inventory_reporter.set_migration_tls_paths(
+                                        outcome.migration_tls_paths.clone(),
                                     );
                                     if let Err(error) =
                                         refresh_agent_auth_credential(&agent_auth, &config, &cache)
@@ -4910,7 +5488,7 @@ mod tests {
         // matching their names alone would not prove they wrap anything).
         let source = include_str!("main.rs");
         let production = source
-            .split("#[cfg(test)]")
+            .split("#[cfg(test)]\nmod tests {")
             .next()
             .expect("production module before tests");
         let compact: String = production
@@ -4924,8 +5502,9 @@ mod tests {
         assert!(compact.contains(
             "poll_late_enrollment_task(&mutlate_enrollment_task,LATE_ENROLLMENT_TASK_TIMEOUT)"
         ));
-        assert!(compact
-            .contains("certificate_rotation_allowed(late_enrollment_task.as_ref(),&cache,now)"));
+        assert!(compact.contains(
+            "certificate_rotation_allowed(&config,late_enrollment_task.as_ref(),&cache,now)"
+        ));
         assert!(compact.contains("spawn_late_enrollment("));
         assert!(compact.contains("late_enrollment_task=Some(spawn_late_enrollment("));
         assert!(compact.contains("run_enrollment_retries(&[],"));
@@ -4941,7 +5520,7 @@ mod tests {
             "tokio::time::timeout(CONTROL_PLANE_CONNECT_TIMEOUT,EnrollmentClient::connect_with_tls("
         ));
         assert!(compact.contains(
-            "tokio::time::timeout(ENROLLMENT_RPC_TIMEOUT,client.enroll_node(token,inventory,versions),"
+            "tokio::time::timeout(ENROLLMENT_RPC_TIMEOUT,client.enroll_node(token,inventory,versions,migration_request),"
         ));
         assert!(compact.contains(
             "tokio::time::timeout(ENROLLMENT_RPC_TIMEOUT,report_enrollment_result(config,&cache_snapshot,&resp,persisted),"
@@ -4956,6 +5535,9 @@ mod tests {
             std::fs::create_dir(path).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
+        let runtime = run.join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
         AgentConfig {
             authority_mode: AgentAuthorityMode::CoreNative,
             cache_path: cache.join("agent-cache.json"),
@@ -4963,6 +5545,7 @@ mod tests {
             core_archive_path: core.join("node-cache.archive"),
             core_api_socket_path: run.join("core.sock"),
             node_id: "native-test-host".to_owned(),
+            runtime_dir: run.join("runtime"),
             ..AgentConfig::default()
         }
     }
@@ -5171,6 +5754,198 @@ mod tests {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => panic!("cannot read quarantine: {error}"),
         }
+    }
+
+    fn write_migration_tls_snapshot(
+        runtime_dir: &std::path::Path,
+        vm_id: &str,
+        migration_id: &str,
+        role: &str,
+        file_name: &str,
+    ) -> std::path::PathBuf {
+        let dir = runtime_dir
+            .join("migration-tls")
+            .join(vm_id)
+            .join(migration_id)
+            .join(role);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(file_name), b"fixture-secret-material").unwrap();
+        dir
+    }
+
+    fn startup_migration_record(
+        vm_id: &str,
+        migration_id: &str,
+        active: bool,
+        terminal_at: Option<&str>,
+    ) -> cellhv_core_operations::MigrationRecord {
+        use cellhv_core_operations::{
+            MigrationMode, MigrationPhase, MigrationRecord, MigrationRole,
+        };
+        use cellhv_core_types::{HostId, MigrationId, OperationId, ResourceVersion, VmId};
+        MigrationRecord {
+            migration_id: MigrationId::new(migration_id).unwrap(),
+            role: MigrationRole::Source,
+            operation_id: OperationId::new(format!("op-{migration_id}")).unwrap(),
+            vm_id: VmId::new(vm_id).unwrap(),
+            peer_node_id: HostId::new("node-b").unwrap(),
+            mode: MigrationMode::SharedStorageMemory,
+            placement_generation: ResourceVersion::new(1).unwrap(),
+            handoff_epoch: ResourceVersion::new(1).unwrap(),
+            receiver_url: String::new(),
+            local_phase: MigrationPhase::Prepared,
+            intent_recorded_at: None,
+            intent_cleared_at: None,
+            intent_clear_reason: None,
+            send_invoked_at: None,
+            receiver_ready_at: None,
+            receive_started_at: None,
+            receive_completed_at: None,
+            cutover_observed_at: None,
+            activation_observed_at: None,
+            activated_at: None,
+            refusal_code: None,
+            refusal_reason: None,
+            resolution_note: None,
+            resolution_completed: None,
+            resolution_recorded_at: None,
+            terminal_at: terminal_at.map(str::to_owned),
+            active,
+        }
+    }
+
+    #[test]
+    fn startup_migration_tls_active_scope_preserves_active_and_nonterminal_records() {
+        let records = vec![
+            startup_migration_record("vm-active", "mig-active", true, Some("2026-01-01")),
+            startup_migration_record("vm-needs-attention", "mig-na", false, None),
+            startup_migration_record("vm-completed", "mig-done", false, Some("2026-01-01")),
+        ];
+        let active = migration_tls_active_migrations_from_core_records(&records);
+        assert!(active.contains(&("vm-active".into(), "mig-active".into())));
+        assert!(active.contains(&("vm-needs-attention".into(), "mig-na".into())));
+        assert!(!active.contains(&("vm-completed".into(), "mig-done".into())));
+    }
+
+    #[test]
+    fn startup_migration_tls_legacy_scope_preserves_unresolved_intent_vm() {
+        let mut cache = NodeCache::new("node-a".to_owned());
+        cache.record_migration_intent("vm-migrating", "op-1", "node-b", 1_700_000_000_000);
+        let (active, live) = migration_tls_legacy_scope(&cache, ["vm-runtime".to_owned()]);
+        assert!(active.contains(&("vm-migrating".into(), "op-1".into())));
+        assert!(live.contains("vm-migrating"));
+        assert!(live.contains("vm-runtime"));
+    }
+
+    #[test]
+    fn startup_migration_tls_sweep_preserves_active_live_and_ambiguous_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime_dir = directory.path();
+        let active = write_migration_tls_snapshot(
+            runtime_dir,
+            "vm-active",
+            "mig-active",
+            "source",
+            "ca-cert.pem",
+        );
+        let live = write_migration_tls_snapshot(
+            runtime_dir,
+            "vm-live",
+            "mig-live",
+            "destination",
+            "server-cert.pem",
+        );
+        let orphan = write_migration_tls_snapshot(
+            runtime_dir,
+            "vm-orphan",
+            "mig-orphan",
+            "source",
+            "ca-cert.pem",
+        );
+        let unknown_role = write_migration_tls_snapshot(
+            runtime_dir,
+            "vm-unknown-role",
+            "mig-unknown",
+            "unexpected-role",
+            "note.txt",
+        );
+        let root = runtime_dir.join("migration-tls");
+        let outside = directory.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("vm-link")).unwrap();
+        std::fs::write(root.join("unexpected-entry"), b"keep").unwrap();
+
+        let active_migrations =
+            std::collections::BTreeSet::from([("vm-active".to_owned(), "mig-active".to_owned())]);
+        let live_vms = std::collections::BTreeSet::from(["vm-live".to_owned()]);
+        sweep_orphaned_migration_tls_at_startup(runtime_dir, &active_migrations, &live_vms);
+
+        assert!(active.exists());
+        assert!(live.exists());
+        assert!(!orphan.exists());
+        assert!(unknown_role.exists());
+        assert!(root.join("vm-link").symlink_metadata().is_ok());
+        assert!(root.join("unexpected-entry").is_file());
+    }
+
+    #[tokio::test]
+    async fn core_managed_startup_sweeps_migration_tls_but_keeps_live_vm_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = core_managed_config(&directory);
+        seed_core_authority(&config, &["vm-live"], &[]);
+        let live = write_migration_tls_snapshot(
+            &config.runtime_dir,
+            "vm-live",
+            "mig-live",
+            "source",
+            "ca-cert.pem",
+        );
+        let orphan = write_migration_tls_snapshot(
+            &config.runtime_dir,
+            "vm-orphan",
+            "mig-orphan",
+            "destination",
+            "server-cert.pem",
+        );
+        let cache = Arc::new(tokio::sync::Mutex::new(
+            load_or_initialize_cache(&config).await,
+        ));
+        let adapter: Arc<dyn chv_agent_runtime_ch::adapter::CloudHypervisorAdapter> =
+            Arc::new(chv_agent_runtime_ch::MockCloudHypervisorAdapter::default());
+        let owner = start_core_managed(
+            &config,
+            adapter,
+            &chv_agent_runtime_ch::StartupVmAdoption::default(),
+            &cache,
+            config.cache_path.clone(),
+            &StordBackendInfo::default(),
+            None,
+            |_, _| true,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(live.exists(), "snapshot for authority-listed VM retained");
+        assert!(!orphan.exists(), "unreferenced snapshot swept at startup");
+        owner.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_native_startup_sweeps_orphaned_migration_tls_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = core_config(&directory);
+        let orphan = write_migration_tls_snapshot(
+            &config.runtime_dir,
+            "vm-orphan",
+            "mig-orphan",
+            "source",
+            "ca-cert.pem",
+        );
+        let (owner, _process_adapter) = start_core_native(&config, &StordBackendInfo::default())
+            .await
+            .unwrap();
+        assert!(!orphan.exists(), "unreferenced snapshot swept at startup");
+        owner.shutdown().await.unwrap();
     }
 
     /// #1070 residual (finding 1): a refused cache-fragment retirement must
@@ -5864,45 +6639,170 @@ mod tests {
     fn certificate_rotation_due_respects_interval() {
         let cert_file = tempfile::NamedTempFile::new().unwrap();
         let key_file = tempfile::NamedTempFile::new().unwrap();
+        let config = AgentConfig::default();
 
         let mut cache = NodeCache::new("node-1");
         cache.enrollment_complete = true;
         cache.certificate_path = Some(cert_file.path().to_str().unwrap().to_string());
         cache.private_key_path = Some(key_file.path().to_str().unwrap().to_string());
         assert!(certificate_rotation_due(
+            &config,
             &cache,
             CERT_ROTATION_INTERVAL_SECS * 1000
         ));
 
         cache.last_certificate_rotation_unix_ms = Some(1_000);
         assert!(!certificate_rotation_due(
+            &config,
             &cache,
             1_000 + (CERT_ROTATION_INTERVAL_SECS * 1000) - 1
         ));
         assert!(certificate_rotation_due(
+            &config,
             &cache,
             1_000 + (CERT_ROTATION_INTERVAL_SECS * 1000)
         ));
+    }
+
+    fn issue_migration_test_server_cert(
+        ca: &EnrollmentTestCa,
+        node_id: &str,
+        address: std::net::Ipv4Addr,
+    ) -> Vec<u8> {
+        use rcgen::string::Ia5String;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::default();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, node_id);
+        params.subject_alt_names = vec![
+            rcgen::SanType::DnsName(Ia5String::try_from(node_id).unwrap()),
+            rcgen::SanType::IpAddress(address.into()),
+        ];
+        params.is_ca = rcgen::IsCa::NoCa;
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let issuer = rcgen::Issuer::from_params(&ca.params, &ca.key);
+        params.signed_by(&key, &issuer).unwrap().pem().into_bytes()
+    }
+
+    #[test]
+    fn certificate_rotation_due_forces_rotation_on_migration_address_change() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("node.crt");
+        let key_path = dir.path().join("node.key");
+        std::fs::write(&cert_path, "node").unwrap();
+        std::fs::write(&key_path, "key").unwrap();
+
+        let ca = enrollment_test_ca("migration-ca");
+        let ca_path = dir.path().join("migration-ca.crt");
+        std::fs::write(&ca_path, &ca.cert_pem).unwrap();
+        std::fs::set_permissions(&ca_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let server_path = dir.path().join("migration-server.crt");
+        std::fs::write(
+            &server_path,
+            issue_migration_test_server_cert(&ca, "node-1", "10.44.0.11".parse().unwrap()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&server_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut config = AgentConfig::default();
+        config.migration.advertise_address = Some("10.44.0.11".to_string());
+        let mut cache = NodeCache::new("node-1");
+        cache.enrollment_complete = true;
+        cache.certificate_path = Some(cert_path.to_str().unwrap().to_string());
+        cache.private_key_path = Some(key_path.to_str().unwrap().to_string());
+        cache.migration_ca_path = Some(ca_path.to_str().unwrap().to_string());
+        cache.migration_server_certificate_path = Some(server_path.to_str().unwrap().to_string());
+        cache.last_certificate_rotation_unix_ms = Some(1_000);
+        let now = 1_000 + 1_000;
+
+        // Unchanged address inside the interval is not due.
+        assert!(!certificate_rotation_due(&config, &cache, now));
+        // Changed advertise_address forces immediate rotation even inside the
+        // interval, without waiting for the periodic schedule.
+        config.migration.advertise_address = Some("10.44.0.12".to_string());
+        assert!(certificate_rotation_due(&config, &cache, now));
+        // Restoring the matching address removes the forced condition.
+        config.migration.advertise_address = Some("10.44.0.11".to_string());
+        assert!(!certificate_rotation_due(&config, &cache, now));
+        // Interval still triggers normally for a matching committed cert.
+        assert!(certificate_rotation_due(
+            &config,
+            &cache,
+            1_000 + CERT_ROTATION_INTERVAL_SECS * 1000
+        ));
+
+        // Unconfigured advertise_address never forces rotation.
+        config.migration.advertise_address = None;
+        assert!(!certificate_rotation_due(&config, &cache, now));
+        config.migration.advertise_address = Some("10.44.0.12".to_string());
+
+        // Missing/invalid committed material falls back to interval semantics
+        // (no rotation storm) while still rotating once the interval elapses.
+        cache.migration_server_certificate_path = None;
+        assert!(!certificate_rotation_due(&config, &cache, now));
+        assert!(certificate_rotation_due(
+            &config,
+            &cache,
+            1_000 + CERT_ROTATION_INTERVAL_SECS * 1000
+        ));
+
+        cache.migration_server_certificate_path =
+            Some(dir.path().join("absent.crt").to_str().unwrap().to_string());
+        assert!(!certificate_rotation_due(&config, &cache, now));
+
+        let malformed_path = dir.path().join("malformed.crt");
+        std::fs::write(&malformed_path, "not a certificate").unwrap();
+        std::fs::set_permissions(&malformed_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        cache.migration_server_certificate_path =
+            Some(malformed_path.to_str().unwrap().to_string());
+        assert!(!certificate_rotation_due(&config, &cache, now));
+
+        // A committed server cert for the wrong node or with an unsafe mode is
+        // also treated as invalid material rather than a trust mismatch.
+        let wrong_node_path = dir.path().join("wrong-node.crt");
+        std::fs::write(
+            &wrong_node_path,
+            issue_migration_test_server_cert(&ca, "other-node", "10.44.0.11".parse().unwrap()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrong_node_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        cache.migration_server_certificate_path =
+            Some(wrong_node_path.to_str().unwrap().to_string());
+        assert!(!certificate_rotation_due(&config, &cache, now));
+
+        std::fs::set_permissions(&server_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        cache.migration_server_certificate_path = Some(server_path.to_str().unwrap().to_string());
+        assert!(!certificate_rotation_due(&config, &cache, now));
     }
 
     #[tokio::test]
     async fn late_enrollment_hard_deadline_lets_rotation_resume() {
         let cert_file = tempfile::NamedTempFile::new().unwrap();
         let key_file = tempfile::NamedTempFile::new().unwrap();
+        let config = AgentConfig::default();
 
         let mut cache = NodeCache::new("node-1");
         cache.enrollment_complete = true;
         cache.certificate_path = Some(cert_file.path().to_str().unwrap().to_string());
         cache.private_key_path = Some(key_file.path().to_str().unwrap().to_string());
         let now = CERT_ROTATION_INTERVAL_SECS * 1000;
-        assert!(certificate_rotation_due(&cache, now));
+        assert!(certificate_rotation_due(&config, &cache, now));
 
         // A task that never completes would otherwise suppress rotation
         // forever, because the main loop only consumes finished handles.
         let mut task = Some(LateEnrollmentTask::new(tokio::spawn(async {
             std::future::pending::<LateEnrollmentTaskResult>().await
         })));
-        assert!(!certificate_rotation_allowed(task.as_ref(), &cache, now));
+        assert!(!certificate_rotation_allowed(
+            &config,
+            task.as_ref(),
+            &cache,
+            now
+        ));
 
         // Before the deadline the task stays in flight and rotation remains
         // deferred.
@@ -5911,7 +6811,12 @@ mod tests {
             LateEnrollmentPoll::Pending
         ));
         assert!(task.is_some());
-        assert!(!certificate_rotation_allowed(task.as_ref(), &cache, now));
+        assert!(!certificate_rotation_allowed(
+            &config,
+            task.as_ref(),
+            &cache,
+            now
+        ));
 
         // At the deadline the task is aborted and joined first, so no
         // certificate write can overlap, and rotation becomes eligible again.
@@ -5921,7 +6826,12 @@ mod tests {
             "an expired task must be aborted and joined"
         );
         assert!(task.is_none());
-        assert!(certificate_rotation_allowed(task.as_ref(), &cache, now));
+        assert!(certificate_rotation_allowed(
+            &config,
+            task.as_ref(),
+            &cache,
+            now
+        ));
     }
 
     // ---- first-enrollment bootstrap result (#709) -------------------------
@@ -6123,6 +7033,7 @@ mod tests {
             server_certificate_pem: Vec::new(),
             server_private_key_pem: Vec::new(),
             node_credential: None,
+            migration_tls: None,
         };
         let mut cache = NodeCache::new("qual-enroll");
 
@@ -6199,6 +7110,7 @@ mod tests {
             server_certificate_pem: Vec::new(),
             server_private_key_pem: Vec::new(),
             node_credential: None,
+            migration_tls: None,
         };
         let mut cache = NodeCache::new("qual-enroll");
 
@@ -6250,6 +7162,7 @@ mod tests {
             server_certificate_pem: Vec::new(),
             server_private_key_pem: Vec::new(),
             node_credential: None,
+            migration_tls: None,
         };
         let mut cache = NodeCache::new("qual-enroll");
 
@@ -6333,6 +7246,7 @@ mod tests {
             server_certificate_pem: server_cert.clone(),
             server_private_key_pem: server_key.clone(),
             node_credential: None,
+            migration_tls: None,
         };
         (issued, server_cert, server_key)
     }
@@ -6371,6 +7285,11 @@ mod tests {
             server_private_key: Some(&issued.server_private_key_pem),
             enrollment: metadata,
             node_credential: issued.node_credential.as_ref(),
+            migration_ca_certificate: None,
+            migration_client_certificate: None,
+            migration_client_private_key: None,
+            migration_server_certificate: None,
+            migration_server_private_key: None,
         }
     }
 
@@ -7132,6 +8051,7 @@ mod tests {
             server_certificate_pem: Vec::new(),
             server_private_key_pem: Vec::new(),
             node_credential: None,
+            migration_tls: None,
         };
 
         assert!(
@@ -7377,6 +8297,11 @@ mod tests {
             server_private_key: Some(&issued.server_private_key_pem),
             enrollment: Some(&metadata),
             node_credential: None,
+            migration_ca_certificate: None,
+            migration_client_certificate: None,
+            migration_client_private_key: None,
+            migration_server_certificate: None,
+            migration_server_private_key: None,
         };
         identity::publish_generation(&config.runtime_dir, material, None, StageHooks::default())
             .await
@@ -7776,6 +8701,11 @@ mod tests {
             server_private_key: Some(&issued.server_private_key_pem),
             enrollment: Some(&metadata),
             node_credential: None,
+            migration_ca_certificate: None,
+            migration_client_certificate: None,
+            migration_client_private_key: None,
+            migration_server_certificate: None,
+            migration_server_private_key: None,
         };
         let published = identity::publish_generation(
             &config.runtime_dir,
@@ -7864,6 +8794,7 @@ mod tests {
             server_certificate_pem: server_cert,
             server_private_key_pem: server_key,
             node_credential: None,
+            migration_tls: None,
         }
     }
 
@@ -7908,6 +8839,11 @@ mod tests {
             server_private_key: Some(&rotated.server_private_key_pem),
             enrollment: None,
             node_credential: rotated.node_credential.as_ref(),
+            migration_ca_certificate: None,
+            migration_client_certificate: None,
+            migration_client_private_key: None,
+            migration_server_certificate: None,
+            migration_server_private_key: None,
         }
     }
 
@@ -8424,6 +9360,73 @@ mod tests {
         assert_eq!(
             resolved.generation.as_deref(),
             Some(third.generation.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn identity_generation_prune_does_not_touch_pinned_migration_tls_snapshot() {
+        let ca = enrollment_test_ca("node-ca");
+        let dir = tempfile::tempdir().unwrap();
+        let config = rotation_config(&dir, &ca);
+        let grpc = config.agent.grpc.as_ref().unwrap();
+
+        // A live/in-flight migration pins a materialized independent snapshot
+        // under migration-tls, outside the identity generation tree.
+        let pinned = config
+            .runtime_dir
+            .join("migration-tls")
+            .join("vm-rot")
+            .join("mig-rot")
+            .join("source");
+        std::fs::create_dir_all(&pinned).unwrap();
+        for (name, bytes) in [
+            ("ca-cert.pem", b"pinned-ca\n".as_slice()),
+            ("client-cert.pem", b"pinned-cert\n".as_slice()),
+            ("client-key.pem", b"pinned-key\n".as_slice()),
+        ] {
+            std::fs::write(pinned.join(name), bytes).unwrap();
+        }
+
+        let first = identity::publish_generation(
+            &config.runtime_dir,
+            generation_material(&issued_rotation(&ca)),
+            Some(test_server_validation(grpc)),
+            StageHooks::default(),
+        )
+        .await
+        .unwrap();
+        let second = identity::publish_generation(
+            &config.runtime_dir,
+            generation_material(&issued_rotation(&ca)),
+            Some(test_server_validation(grpc)),
+            StageHooks::default(),
+        )
+        .await
+        .unwrap();
+        let third = identity::publish_generation(
+            &config.runtime_dir,
+            generation_material(&issued_rotation(&ca)),
+            Some(test_server_validation(grpc)),
+            StageHooks::default(),
+        )
+        .await
+        .unwrap();
+
+        identity::prune_generations(&config.runtime_dir, &[third.generation.as_str()])
+            .await
+            .unwrap();
+
+        let identity_dir = identity::identity_dir(&config.runtime_dir);
+        assert!(!identity_dir.join(&first.generation).exists());
+        assert!(identity_dir.join(&second.generation).exists());
+        assert!(pinned.is_dir(), "prune must not remove pinned snapshot");
+        assert_eq!(
+            std::fs::read(pinned.join("client-cert.pem")).unwrap(),
+            b"pinned-cert\n"
+        );
+        assert_eq!(
+            std::fs::read(pinned.join("client-key.pem")).unwrap(),
+            b"pinned-key\n"
         );
     }
 

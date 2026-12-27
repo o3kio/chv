@@ -45,8 +45,8 @@ journaling with a code the operator can act on.
 - Out of scope: changing the stord disk-migration channel (already mTLS),
   multi-connection/timeout tuning (#1247), or post-copy. Native TLS for the
   Cloud Hypervisor `tcp:` memory stream is governed by
-  [ADR-056](../../../specs/adr/056-migration-memory-stream-tls.md) (design-only
-  until L3b); shared migration still requires unconditional network isolation
+  [ADR-056](../../../specs/adr/056-migration-memory-stream-tls.md) (implemented
+  fail-closed in #1246; unqualified); shared migration still requires unconditional network isolation
   (an exclusive migration VLAN or an operator tunnel, D-CL7), which TLS does
   not replace. `unix:` same-node migration is unchanged.
 
@@ -156,7 +156,7 @@ otherwise ambiguous/no-source-resume; never a plaintext retry).
   partition during preflight.
 - Evidence (proposed): `docs/evidence/cluster-1.0/E09-live-migration.md` with the run
   matrix, blackout percentiles, and rollback results.
-- Native TLS qualification (ADR-056 / issue #1246, after L3b): packet capture
+- Native TLS qualification (ADR-056 / issue #1246; implementation landed, qualification pending): packet capture
   at a point where plaintext would be visible absent TLS shows TLS records and
   no plaintext guest memory; missing/invalid/expired material is refused before
   journaling/`migration_intent`; mismatched CA fails the handshake with the
@@ -203,7 +203,7 @@ records the lane explicitly.
 ## 11. References
 
 - `docs/specs/adr/033-live-migration-shared-storage.md`
-- `docs/specs/adr/056-migration-memory-stream-tls.md` (native TLS memory stream, design-only until L3b)
+- `docs/specs/adr/056-migration-memory-stream-tls.md` (native TLS memory stream, implemented fail-closed in #1246; unqualified)
 - `docs/specs/adr/012-*` (pause-first fallback)
 - `docs/specs/adr/029-multi-host-dispatch.md` (dispatch transport)
 - `docs/specs/cluster/live-migration-cluster-spec.md`
@@ -213,6 +213,7 @@ records the lane explicitly.
 **No capability claim.** Passing E09 proves shared-storage memory migration
 only; local-storage live migration and post-copy remain unclaimed and must not
 appear in UI or release notes. Native TLS for `tcp:` migration memory streams
-(ADR-056) is also unclaimed until L3b implements and qualifies it with
-nested-KVM packet-capture evidence under `docs/evidence/`; no document or UI
-may describe the current plaintext stream as encrypted before then.
+(ADR-056) is implemented fail-closed in #1246 but remains unqualified until
+nested-KVM packet-capture evidence is recorded and reviewed under
+`docs/evidence/`; no document or UI may claim qualified encrypted migration
+before then.

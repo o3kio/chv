@@ -23,6 +23,9 @@ pub struct BootstrapResponse {
     /// enrollment (#1054). `None` when talking to a control plane that
     /// predates per-node credentials (single-host legacy compatibility).
     pub node_credential: Option<chv_common::NodeAgentCredential>,
+    /// CP-signed public migration TLS identity (ADR-056). `None` when talking
+    /// to a control plane that predates migration TLS or has no migration CA.
+    pub migration_tls: Option<proto::MigrationTlsIdentity>,
 }
 
 /// Both identities rotated in one commit. `server_*` is empty when the control
@@ -36,6 +39,8 @@ pub struct RotatedCertificate {
     /// Fresh per-node agent credential rotated atomically with the certs
     /// (#1054). `None` from a legacy control plane.
     pub node_credential: Option<chv_common::NodeAgentCredential>,
+    /// CP-signed public migration TLS identity (ADR-056), if issued.
+    pub migration_tls: Option<proto::MigrationTlsIdentity>,
 }
 
 /// Convert the additive per-node credential fields from a proto response.
@@ -162,11 +167,13 @@ impl EnrollmentClient {
         bootstrap_token: &str,
         inventory: proto::NodeInventory,
         versions: proto::ServiceVersions,
+        migration_tls: Option<proto::MigrationIdentityRequest>,
     ) -> Result<BootstrapResponse, ChvError> {
         let req = proto::EnrollmentRequest {
             bootstrap_token: bootstrap_token.to_string(),
             inventory: Some(inventory),
             versions: Some(versions),
+            migration_tls,
         };
         let resp =
             self.inner
@@ -210,6 +217,7 @@ impl EnrollmentClient {
             server_certificate_pem: inner.server_certificate_pem,
             server_private_key_pem: inner.server_private_key_pem,
             node_credential,
+            migration_tls: inner.migration_tls,
         })
     }
 
@@ -217,10 +225,12 @@ impl EnrollmentClient {
         &mut self,
         meta: proto::RequestMeta,
         node_id: &str,
+        migration_tls: Option<proto::MigrationIdentityRequest>,
     ) -> Result<RotatedCertificate, ChvError> {
         let req = proto::RotateNodeCertificateRequest {
             meta: Some(meta),
             node_id: node_id.to_string(),
+            migration_tls,
         };
         let resp = self.inner.rotate_node_certificate(req).await.map_err(|e| {
             ChvError::ControlPlaneUnavailable {
@@ -261,6 +271,7 @@ impl EnrollmentClient {
             server_certificate_pem: inner.server_certificate_pem,
             server_private_key_pem: inner.server_private_key_pem,
             node_credential,
+            migration_tls: inner.migration_tls,
         })
     }
 
@@ -362,6 +373,7 @@ mod tests {
                     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
                 node_credential_audience: "chv:agent:node-123".to_string(),
                 node_credential_epoch: 1,
+                migration_tls: None,
             }))
         }
 
@@ -388,6 +400,7 @@ mod tests {
                     "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string(),
                 node_credential_audience: "chv:agent:node-123".to_string(),
                 node_credential_epoch: 2,
+                migration_tls: None,
             }))
         }
 
@@ -452,6 +465,7 @@ mod tests {
             nfs_mount: None,
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
+            migration_tls: None,
         };
         let versions = proto::ServiceVersions {
             node_id: "node-123".to_string(),
@@ -464,7 +478,7 @@ mod tests {
         };
 
         let resp = client
-            .enroll_node("token", inventory, versions)
+            .enroll_node("token", inventory, versions, None)
             .await
             .unwrap();
         assert_eq!(resp.node_id, "node-123");
@@ -518,7 +532,7 @@ mod tests {
         };
 
         let resp = client
-            .rotate_node_certificate(meta, "node-123")
+            .rotate_node_certificate(meta, "node-123", None)
             .await
             .unwrap();
         assert_eq!(resp.certificate_pem, b"rotated-cert");

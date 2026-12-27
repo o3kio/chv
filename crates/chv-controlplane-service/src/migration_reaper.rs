@@ -1882,6 +1882,21 @@ impl MigrationReaper {
                 }
                 Ok(ResumeOutcome::SkippedNotTerminal { .. }) => Some("cancelled"),
                 Ok(ResumeOutcome::SkippedMissing) => Some("missing"),
+                Ok(outcome @ ResumeOutcome::SkippedTerminalRefusal { code }) => {
+                    metrics::counter!(
+                        "migration_reaper_resume_skipped_total",
+                        "reason" => outcome.reason()
+                    )
+                    .increment(1);
+                    warn!(
+                        migration_id = %row.migration_id,
+                        vm_id = %row.vm_id,
+                        source_node_id = %row.source_node_id,
+                        refusal_code = %code,
+                        "migration reaper: refusing to auto-resume or retry source VM for a terminal migration refusal; operator review required"
+                    );
+                    Some("blocked")
+                }
                 Ok(
                     outcome @ (ResumeOutcome::SkippedResumeBlocked
                     | ResumeOutcome::SkippedCoreLane
@@ -3074,12 +3089,14 @@ impl MigrationReaper {
         // already rolled back). Never resume a Completed migration: VM state
         // lives on the destination in that case.
         let state: Option<ResumeGateRow> = sqlx::query_as(
-            "SELECT phase, agent_cancel_pending, agent_cancel_last_error, \
-                        reaper_resume_state, send_invoked_at, \
-                        CAST((julianday('now') - julianday(agent_cancel_confirmed_at)) * 86400 \
+            "SELECT m.phase, m.agent_cancel_pending, m.agent_cancel_last_error, \
+                        m.reaper_resume_state, m.send_invoked_at, \
+                        CAST((julianday('now') - julianday(m.agent_cancel_confirmed_at)) * 86400 \
                              AS INTEGER), \
-                        migration_lane \
-                 FROM migrations WHERE migration_id = ?",
+                        m.migration_lane, o.error_code \
+                 FROM migrations m \
+                 LEFT JOIN operations o ON o.operation_id = m.operation_id \
+                 WHERE m.migration_id = ?",
         )
         .bind(&row.migration_id)
         .fetch_optional(&self.pool)
@@ -3098,10 +3115,19 @@ impl MigrationReaper {
             send_invoked_at,
             cancel_settle_secs,
             persisted_lane,
+            operation_error_code,
         ) = match state {
             Some(state) => state,
             None => return Ok(ResumeOutcome::SkippedMissing),
         };
+        if let Some(code) = operation_error_code
+            .as_deref()
+            .filter(|code| crate::migration::is_terminal_migration_refusal(code))
+        {
+            return Ok(ResumeOutcome::SkippedTerminalRefusal {
+                code: code.to_string(),
+            });
+        }
         // P7-5: the legacy resume path is only for the explicit legacy lane.
         // A Core row (or an unknown lane) can never call legacy `resume_vm`.
         match MigrationLane::from_persisted(&persisted_lane) {
@@ -3587,11 +3613,16 @@ enum ResumeOutcome {
     SkippedCoreLane,
     /// P7-5: the persisted lane is unknown; fail closed and never resume.
     SkippedUnknownLane,
+    /// ADR-056 §5: a deterministic terminal preflight refusal (including the
+    /// MIGRATION_TLS_* codes) must never be auto-resumed/retried.
+    SkippedTerminalRefusal {
+        code: String,
+    },
 }
 
 /// Gate inputs re-read at resume time: `(phase, agent_cancel_pending,
 /// agent_cancel_last_error, reaper_resume_state, send_invoked_at, seconds since
-/// the cancel was confirmed, migration_lane)`.
+/// the cancel was confirmed, migration_lane, operation_error_code)`.
 type ResumeGateRow = (
     String,
     i64,
@@ -3600,6 +3631,7 @@ type ResumeGateRow = (
     Option<String>,
     Option<i64>,
     String,
+    Option<String>,
 );
 
 impl ResumeOutcome {
@@ -3618,6 +3650,7 @@ impl ResumeOutcome {
             Self::SkippedMissing => "missing",
             Self::SkippedCoreLane => "core_lane",
             Self::SkippedUnknownLane => "unknown_lane",
+            Self::SkippedTerminalRefusal { .. } => "terminal_refusal",
         }
     }
 }
@@ -4914,6 +4947,77 @@ mod tests {
             .await
             .expect("a blocked resume is not an error");
         assert_eq!(outcome, ResumeOutcome::SkippedResumeBlocked);
+    }
+
+    /// ADR-056 §5: a persisted terminal migration refusal (including every
+    /// MIGRATION_TLS_* preflight code) must never be auto-resumed or retried
+    /// by the reaper. The drain marks the row `blocked` for operator review
+    /// without contacting any agent or mutating the operation status.
+    #[tokio::test]
+    async fn resume_source_vm_refuses_terminal_tls_refusal_and_drain_blocks() {
+        for code in chv_common::migration_tls::MIGRATION_TLS_REFUSAL_CODES {
+            let test_db = TestDb::new().await;
+            let id = format!("tls-refusal-{code}");
+            seed_migration(&test_db.pool, &id, "Failed", -10_800, -10_800).await;
+            sqlx::query(
+                "UPDATE operations SET status = 'Failed', error_code = ?, error_message = ? \
+                 WHERE operation_id = ?",
+            )
+            .bind(*code)
+            .bind(format!("synthetic refusal {code}"))
+            .bind(format!("op-{id}"))
+            .execute(&test_db.pool)
+            .await
+            .expect("record terminal refusal cause");
+            sqlx::query(
+                "UPDATE migrations \
+                 SET reaper_resume_state = 'pending', reaper_stalled_secs = 10_800, \
+                     migration_lane = 'legacy' WHERE migration_id = ?",
+            )
+            .bind(&id)
+            .execute(&test_db.pool)
+            .await
+            .expect("queue pending resume");
+
+            let reaper = test_reaper(test_db.pool.clone(), 60);
+            let row = StuckMigrationRow {
+                reaper_resume_state: Some("pending".to_string()),
+                ..stuck_row(&id)
+            };
+            let outcome = reaper
+                .resume_source_vm(&row)
+                .await
+                .expect("terminal refusal is a skip, not an error");
+            assert_eq!(
+                outcome,
+                ResumeOutcome::SkippedTerminalRefusal {
+                    code: (*code).to_string()
+                },
+                "the reaper must refuse to auto-resume {code}"
+            );
+
+            reaper
+                .drain_pending_resumes()
+                .await
+                .expect("drain completes without retrying the refusal");
+            let (resume_state, status, error_code): (Option<String>, String, Option<String>) =
+                sqlx::query_as(
+                    "SELECT m.reaper_resume_state, o.status, o.error_code \
+                     FROM migrations m JOIN operations o ON o.operation_id = m.operation_id \
+                     WHERE m.migration_id = ?",
+                )
+                .bind(&id)
+                .fetch_one(&test_db.pool)
+                .await
+                .expect("read drained row");
+            assert_eq!(
+                resume_state.as_deref(),
+                Some("blocked"),
+                "{code} must be parked blocked for operator review"
+            );
+            assert_eq!(status, "Failed");
+            assert_eq!(error_code.as_deref(), Some(*code));
+        }
     }
 
     // ---------------------------------------------------------------------

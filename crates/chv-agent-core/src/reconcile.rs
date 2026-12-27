@@ -9297,10 +9297,19 @@ mod tests {
             vm_id: &str,
             destination_url: &str,
             options: &chv_common::migration_tuning::MigrationSendOptions,
+            tls_dir: Option<&str>,
             operation_id: Option<&str>,
+            migration_id: Option<&str>,
         ) -> Result<(), ChvError> {
             self.inner
-                .send_migration(vm_id, destination_url, options, operation_id)
+                .send_migration(
+                    vm_id,
+                    destination_url,
+                    options,
+                    tls_dir,
+                    operation_id,
+                    migration_id,
+                )
                 .await
         }
 
@@ -9308,10 +9317,12 @@ mod tests {
             &self,
             vm_id: &str,
             receiver_url: &str,
+            tls_dir: Option<&str>,
             operation_id: Option<&str>,
+            migration_id: Option<&str>,
         ) -> Result<(), ChvError> {
             self.inner
-                .receive_migration(vm_id, receiver_url, operation_id)
+                .receive_migration(vm_id, receiver_url, tls_dir, operation_id, migration_id)
                 .await
         }
 

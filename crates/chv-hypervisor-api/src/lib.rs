@@ -1132,24 +1132,32 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
     ///
     /// Calls `PUT /api/v1/vm.send-migration` with `destination_url` plus the
     /// four explicit Cloud Hypervisor v53 tuning fields from `options`
-    /// (`downtime_ms`, `timeout_s`, `timeout_strategy`, `connections`).
-    /// Implementations must validate the options and endpoint restrictions
-    /// before connecting or issuing the HTTP request.
+    /// (`downtime_ms`, `timeout_s`, `timeout_strategy`, `connections`), and
+    /// the ADR-056 mandatory `tls_dir` for every `tcp:` destination. `unix:`
+    /// destinations must receive `tls_dir = None`. Implementations must
+    /// validate the options, endpoint restrictions, and materialized TLS
+    /// directory before connecting or issuing the HTTP request.
     async fn send_migration(
         &self,
         vm_id: &str,
         destination_url: &str,
         options: &chv_common::migration_tuning::MigrationSendOptions,
+        tls_dir: Option<&str>,
         operation_id: Option<&str>,
+        migration_id: Option<&str>,
     ) -> Result<(), ChvError>;
 
     /// Open a migration receiving socket.
-    /// Calls PUT /api/v1/vm.receive-migration with {"receiver_url": "tcp://0.0.0.0:{port}"}
+    /// Calls PUT /api/v1/vm.receive-migration with {"receiver_url": "..."} and
+    /// the ADR-056 mandatory `tls_dir` for every `tcp:` URL. `unix:` URLs must
+    /// receive `tls_dir = None`.
     async fn receive_migration(
         &self,
         vm_id: &str,
         receiver_url: &str,
+        tls_dir: Option<&str>,
         operation_id: Option<&str>,
+        migration_id: Option<&str>,
     ) -> Result<(), ChvError>;
 
     /// Wait until the hypervisor's migration receiver is actually listening

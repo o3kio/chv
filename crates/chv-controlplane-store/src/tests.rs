@@ -24304,6 +24304,778 @@ async fn test_migration_0110_backfills_existing_vm_platform_uuids_once() {
     );
 }
 
+fn test_issued_migration_metadata(node_id: &str, tag: &str) -> IssuedMigrationTlsMetadata {
+    IssuedMigrationTlsMetadata {
+        node_id: node_id.to_string(),
+        ca_certificate_sha256: "c".repeat(64),
+        ca_not_before_unix_ms: 1_700_000_000_000,
+        ca_not_after_unix_ms: 4_102_444_800_000,
+        client_certificate_serial: format!("{tag}-mig-client"),
+        client_certificate_sha256: format!("{tag}-client-fp"),
+        client_not_before_unix_ms: 1_700_000_000_000,
+        client_not_after_unix_ms: 4_102_444_800_000,
+        server_certificate_serial: format!("{tag}-mig-server"),
+        server_certificate_sha256: format!("{tag}-server-fp"),
+        server_not_before_unix_ms: 1_700_000_000_000,
+        server_not_after_unix_ms: 4_102_444_800_000,
+        server_ip_sans: vec!["10.44.0.12".to_string()],
+    }
+}
+
+/// ADR-056 §2: enrollment records the issued migration client/server leaf
+/// serials in the same transaction as token consumption, the node row, the
+/// per-node credential, and audit evidence. A failed audit enqueue or invalid
+/// serial pair rolls back every write, including migration issuance history.
+#[tokio::test]
+async fn enrollment_commit_records_migration_serials_atomically() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_repo = NodeRepository::new(pool.clone());
+    let token_repo = BootstrapTokenRepository::new(pool.clone());
+    let vtep_repo = VtepRepository::new(pool.clone());
+    let credential_repo =
+        NodeAgentCredentialRepository::with_crypto(pool.clone(), test_credential_encryption());
+    let node_id = NodeId::new("node-enroll-migration-serials").unwrap();
+
+    let token_hash = "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3";
+    sqlx::query("INSERT INTO bootstrap_tokens (token_hash, one_time_use) VALUES (?, true)")
+        .bind(token_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let node = dual_serial_upsert_input(&node_id, Some("enroll-client"), Some("enroll-server"));
+    let inventory = node_transport_inventory_input(&node_id, 8, None, None, None, None);
+    let version = NodeVersionInput {
+        node_id: node_id.clone(),
+        component_name: "chv-agent".into(),
+        version: "0.4.0".into(),
+        source: Some("enrollment".into()),
+        reported_unix_ms: 2_000,
+    };
+    let oversized_audit = AuditOutboxInsert {
+        outbox_id: "ob-enroll-migration-oversized".into(),
+        audit_id: "audit-enroll-migration-oversized".into(),
+        payload: AuditLogInsert {
+            occurred_at_ms: 1_000,
+            actor_id: node_id.to_string(),
+            actor_username: node_id.to_string(),
+            actor_role: "node".into(),
+            action: "EnrollNode".into(),
+            method: "gRPC".into(),
+            path: "chv.controlplane.node.v1.EnrollmentService/EnrollNode".into(),
+            resource_kind: Some("node".into()),
+            resource_id: Some(node_id.to_string()),
+            outcome: "success".into(),
+            status_code: 200,
+            correlation_id: None,
+            operation_id: None,
+            source_ip: None,
+            metadata: "x".repeat(16 * 1024 + 1),
+        },
+        created_at_ms: 1_000,
+    };
+    let prepared = credential_repo.prepare(node_id.as_str()).unwrap();
+    let invalid_metadata = IssuedMigrationTlsMetadata {
+        client_certificate_serial: "same-serial".into(),
+        server_certificate_serial: "same-serial".into(),
+        ..test_issued_migration_metadata(node_id.as_str(), "invalid")
+    };
+    let invalid_pair = EnrollmentCommit {
+        token: "123",
+        node_id: node_id.as_str(),
+        node: &node,
+        prepared_credential: Some(&prepared),
+        inventory: &inventory,
+        version: &version,
+        feature_capabilities: &[],
+        vtep_ip: None,
+        fabric_identity: None,
+        migration_tls: Some(&invalid_metadata),
+    };
+    let error = commit_enrollment(
+        &node_repo,
+        &token_repo,
+        &vtep_repo,
+        &invalid_pair,
+        Some(&oversized_audit),
+    )
+    .await
+    .expect_err("identical migration serials must be refused before any write");
+    assert!(matches!(error, StoreError::InvalidConfiguration { .. }));
+    assert_eq!(
+        token_repo.validate("123").await.unwrap(),
+        BootstrapTokenValidation::Valid,
+        "an invalid migration serial pair must not consume the bootstrap token"
+    );
+
+    let failing_metadata = test_issued_migration_metadata(node_id.as_str(), "fail");
+    let failing = EnrollmentCommit {
+        token: "123",
+        node_id: node_id.as_str(),
+        node: &node,
+        prepared_credential: Some(&prepared),
+        inventory: &inventory,
+        version: &version,
+        feature_capabilities: &[],
+        vtep_ip: None,
+        fabric_identity: None,
+        migration_tls: Some(&failing_metadata),
+    };
+    let error = commit_enrollment(
+        &node_repo,
+        &token_repo,
+        &vtep_repo,
+        &failing,
+        Some(&oversized_audit),
+    )
+    .await
+    .expect_err("oversized audit evidence must roll back enrollment");
+    assert!(matches!(error, StoreError::InvalidConfiguration { .. }));
+    assert_eq!(
+        token_repo.validate("123").await.unwrap(),
+        BootstrapTokenValidation::Valid,
+        "rolled-back enrollment must leave the one-time token unconsumed"
+    );
+    assert!(matches!(
+        node_repo.get_certificate_serials(&node_id).await,
+        Err(StoreError::NotFound { .. })
+    ));
+    let history = node_repo
+        .list_issued_certificate_serials(&node_id)
+        .await
+        .unwrap();
+    assert!(
+        history.is_empty(),
+        "no migration serial may survive rollback"
+    );
+    assert!(
+        MigrationTlsMetadataRepository::new(pool.clone())
+            .list_issued(&node_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "no issued migration TLS metadata may survive rollback"
+    );
+    assert!(credential_repo
+        .list_for_node(node_id.as_str())
+        .await
+        .unwrap()
+        .is_empty());
+    let (outbox_rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox_rows, 0);
+
+    let audit = AuditOutboxInsert {
+        outbox_id: "ob-enroll-migration".into(),
+        audit_id: "audit-enroll-migration".into(),
+        payload: AuditLogInsert {
+            occurred_at_ms: 1_000,
+            actor_id: node_id.to_string(),
+            actor_username: node_id.to_string(),
+            actor_role: "node".into(),
+            action: "EnrollNode".into(),
+            method: "gRPC".into(),
+            path: "chv.controlplane.node.v1.EnrollmentService/EnrollNode".into(),
+            resource_kind: Some("node".into()),
+            resource_id: Some(node_id.to_string()),
+            outcome: "success".into(),
+            status_code: 200,
+            correlation_id: None,
+            operation_id: None,
+            source_ip: None,
+            metadata: "{}".into(),
+        },
+        created_at_ms: 1_000,
+    };
+    let success_metadata = test_issued_migration_metadata(node_id.as_str(), "ok");
+    let success = EnrollmentCommit {
+        token: "123",
+        node_id: node_id.as_str(),
+        node: &node,
+        prepared_credential: Some(&prepared),
+        inventory: &inventory,
+        version: &version,
+        feature_capabilities: &[],
+        vtep_ip: None,
+        fabric_identity: None,
+        migration_tls: Some(&success_metadata),
+    };
+    let outcome = commit_enrollment(&node_repo, &token_repo, &vtep_repo, &success, Some(&audit))
+        .await
+        .expect("valid enrollment commits");
+    assert!(matches!(
+        outcome,
+        EnrollmentCommitOutcome::Committed {
+            node_credential: Some(_)
+        }
+    ));
+    assert_eq!(
+        token_repo.validate("123").await.unwrap(),
+        BootstrapTokenValidation::AlreadyUsed {
+            consumed_by_node_id: Some(node_id.to_string())
+        }
+    );
+    let serials = node_repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(serials.certificate_serial.as_deref(), Some("enroll-client"));
+    assert_eq!(
+        serials.server_certificate_serial.as_deref(),
+        Some("enroll-server")
+    );
+    let history: Vec<(String, String)> = node_repo
+        .list_issued_certificate_serials(&node_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.serial, row.kind))
+        .collect();
+    assert_eq!(
+        history,
+        vec![
+            ("enroll-client".to_string(), "client".to_string()),
+            ("enroll-server".to_string(), "server".to_string()),
+            ("ok-mig-client".to_string(), "client".to_string()),
+            ("ok-mig-server".to_string(), "server".to_string()),
+        ],
+        "node and migration leaf serials commit into the shared issuance history"
+    );
+    assert_eq!(
+        MigrationTlsMetadataRepository::new(pool.clone())
+            .list_issued(&node_id)
+            .await
+            .unwrap(),
+        vec![success_metadata],
+        "issued migration TLS metadata commits with the serials"
+    );
+    assert!(credential_repo
+        .get_active(node_id.as_str())
+        .await
+        .unwrap()
+        .is_some());
+    let (outbox_rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox_rows, 1);
+}
+
+/// ADR-056 §2: certificate rotation and the legacy update path record optional
+/// migration client/server serial pairs atomically with node serials, the
+/// credential, and audit outbox evidence. Lost CAS, invalid pairs, and audit
+/// failures roll back every write.
+#[tokio::test]
+async fn rotation_and_update_record_migration_serials_atomically() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_repo = NodeRepository::new(pool.clone());
+    let credential_repo =
+        NodeAgentCredentialRepository::with_crypto(pool.clone(), test_credential_encryption());
+    let node_id = NodeId::new("node-rotate-migration-serials").unwrap();
+    node_repo
+        .upsert_node(&dual_serial_upsert_input(
+            &node_id,
+            Some("client-a"),
+            Some("server-a"),
+        ))
+        .await
+        .unwrap();
+
+    let audit = AuditOutboxInsert {
+        outbox_id: "ob-rotate-migration".into(),
+        audit_id: "audit-rotate-migration".into(),
+        payload: AuditLogInsert {
+            occurred_at_ms: 1_000,
+            actor_id: node_id.to_string(),
+            actor_username: node_id.to_string(),
+            actor_role: "node".into(),
+            action: "RotateNodeCertificate".into(),
+            method: "gRPC".into(),
+            path: "chv.controlplane.node.v1.EnrollmentService/RotateNodeCertificate".into(),
+            resource_kind: Some("node".into()),
+            resource_id: Some(node_id.to_string()),
+            outcome: "success".into(),
+            status_code: 200,
+            correlation_id: None,
+            operation_id: None,
+            source_ip: None,
+            metadata: "{}".into(),
+        },
+        created_at_ms: 1_000,
+    };
+    let prepared = credential_repo.prepare(node_id.as_str()).unwrap();
+
+    let invalid_rotate_metadata = IssuedMigrationTlsMetadata {
+        client_certificate_serial: "mig-same".into(),
+        server_certificate_serial: "mig-same".into(),
+        ..test_issued_migration_metadata(node_id.as_str(), "rotate-invalid")
+    };
+    let error = node_repo
+        .rotate_certificate_serials_with_proof_credential_and_migration(
+            &node_id,
+            "client-a",
+            "client-a",
+            "client-b",
+            Some("server-b"),
+            Some(&prepared),
+            Some(&audit),
+            Some(&invalid_rotate_metadata),
+        )
+        .await
+        .expect_err("identical migration serials are refused");
+    assert!(matches!(error, StoreError::InvalidConfiguration { .. }));
+    let stale_rotate_metadata = test_issued_migration_metadata(node_id.as_str(), "rotate-stale");
+    assert!(
+        !node_repo
+            .rotate_certificate_serials_with_proof_credential_and_migration(
+                &node_id,
+                "stale-client",
+                "stale-client",
+                "client-b",
+                Some("server-b"),
+                Some(&prepared),
+                Some(&audit),
+                Some(&stale_rotate_metadata),
+            )
+            .await
+            .unwrap()
+            .rotated,
+        "a lost CAS must report false"
+    );
+    assert_eq!(
+        node_repo
+            .get_certificate_serials(&node_id)
+            .await
+            .unwrap()
+            .certificate_serial
+            .as_deref(),
+        Some("client-a"),
+        "lost CAS must leave the node serial untouched"
+    );
+    let history_after_lost_cas: Vec<String> = node_repo
+        .list_issued_certificate_serials(&node_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.serial)
+        .collect();
+    assert!(
+        !history_after_lost_cas
+            .iter()
+            .any(|serial| serial.starts_with("mig-")),
+        "lost CAS must not record migration serials: {history_after_lost_cas:?}"
+    );
+    assert_eq!(
+        history_after_lost_cas,
+        vec!["client-a", "server-a"],
+        "only the seeded identity serials exist after a lost CAS"
+    );
+    assert!(
+        MigrationTlsMetadataRepository::new(pool.clone())
+            .list_issued(&node_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a lost CAS must not record issued migration TLS metadata"
+    );
+    assert!(credential_repo
+        .list_for_node(node_id.as_str())
+        .await
+        .unwrap()
+        .is_empty());
+    let (outbox_rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox_rows, 0);
+
+    let rotate_metadata = test_issued_migration_metadata(node_id.as_str(), "rotate");
+    let outcome = node_repo
+        .rotate_certificate_serials_with_proof_credential_and_migration(
+            &node_id,
+            "client-a",
+            "client-a",
+            "client-b",
+            Some("server-b"),
+            Some(&prepared),
+            Some(&audit),
+            Some(&rotate_metadata),
+        )
+        .await
+        .unwrap();
+    assert!(outcome.rotated);
+    assert!(outcome.node_credential.is_some());
+    let history: Vec<(String, String)> = node_repo
+        .list_issued_certificate_serials(&node_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.serial, row.kind))
+        .collect();
+    assert_eq!(
+        history,
+        vec![
+            ("client-a".to_string(), "client".to_string()),
+            ("server-a".to_string(), "server".to_string()),
+            ("client-b".to_string(), "client".to_string()),
+            ("server-b".to_string(), "server".to_string()),
+            ("rotate-mig-client".to_string(), "client".to_string()),
+            ("rotate-mig-server".to_string(), "server".to_string()),
+        ]
+    );
+    assert_eq!(
+        MigrationTlsMetadataRepository::new(pool.clone())
+            .list_issued(&node_id)
+            .await
+            .unwrap(),
+        vec![rotate_metadata.clone()]
+    );
+    let (outbox_rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox_rows, 1);
+
+    // Legacy/old-CP rotation without migration identity keeps prior issued
+    // migration metadata intact rather than clearing the history.
+    assert!(node_repo
+        .rotate_certificate_serials(
+            &node_id,
+            "client-b",
+            "client-legacy-next",
+            Some("server-legacy-next"),
+            None,
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        MigrationTlsMetadataRepository::new(pool.clone())
+            .list_issued(&node_id)
+            .await
+            .unwrap(),
+        vec![rotate_metadata],
+        "old-CP rotation path must preserve issued migration metadata"
+    );
+
+    // Legacy update path: an audit failure after the serials are staged rolls
+    // back the serial update, history, and migration issuance records.
+    let legacy_id = NodeId::new("node-update-migration-serials").unwrap();
+    node_repo
+        .upsert_node(&dual_serial_upsert_input(&legacy_id, None, None))
+        .await
+        .unwrap();
+    let oversized = AuditOutboxInsert {
+        outbox_id: "ob-update-migration-oversized".into(),
+        audit_id: "audit-update-migration-oversized".into(),
+        payload: AuditLogInsert {
+            occurred_at_ms: 1_000,
+            actor_id: legacy_id.to_string(),
+            actor_username: legacy_id.to_string(),
+            actor_role: "node".into(),
+            action: "RotateNodeCertificate".into(),
+            method: "gRPC".into(),
+            path: "chv.controlplane.node.v1.EnrollmentService/RotateNodeCertificate".into(),
+            resource_kind: Some("node".into()),
+            resource_id: Some(legacy_id.to_string()),
+            outcome: "success".into(),
+            status_code: 200,
+            correlation_id: None,
+            operation_id: None,
+            source_ip: None,
+            metadata: "x".repeat(16 * 1024 + 1),
+        },
+        created_at_ms: 1_000,
+    };
+    let update_fail_metadata = test_issued_migration_metadata(legacy_id.as_str(), "update-fail");
+    let error = node_repo
+        .update_certificate_serial_with_credential_and_migration(
+            &legacy_id,
+            "client-update",
+            None,
+            Some(&oversized),
+            Some(&update_fail_metadata),
+        )
+        .await
+        .expect_err("oversized audit must roll back the update");
+    assert!(matches!(error, StoreError::InvalidConfiguration { .. }));
+    assert_eq!(
+        node_repo.get_certificate_serial(&legacy_id).await.unwrap(),
+        None,
+        "the serial update must roll back"
+    );
+    assert!(node_repo
+        .list_issued_certificate_serials(&legacy_id)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(MigrationTlsMetadataRepository::new(pool.clone())
+        .list_issued(&legacy_id)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let update_audit = AuditOutboxInsert {
+        outbox_id: "ob-update-migration".into(),
+        audit_id: "audit-update-migration".into(),
+        payload: AuditLogInsert {
+            occurred_at_ms: 1_000,
+            actor_id: legacy_id.to_string(),
+            actor_username: legacy_id.to_string(),
+            actor_role: "node".into(),
+            action: "RotateNodeCertificate".into(),
+            method: "gRPC".into(),
+            path: "chv.controlplane.node.v1.EnrollmentService/RotateNodeCertificate".into(),
+            resource_kind: Some("node".into()),
+            resource_id: Some(legacy_id.to_string()),
+            outcome: "success".into(),
+            status_code: 200,
+            correlation_id: None,
+            operation_id: None,
+            source_ip: None,
+            metadata: "{}".into(),
+        },
+        created_at_ms: 1_000,
+    };
+    let update_metadata = test_issued_migration_metadata(legacy_id.as_str(), "update");
+    node_repo
+        .update_certificate_serial_with_credential_and_migration(
+            &legacy_id,
+            "client-update",
+            None,
+            Some(&update_audit),
+            Some(&update_metadata),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        node_repo
+            .get_certificate_serial(&legacy_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("client-update")
+    );
+    let history: Vec<String> = node_repo
+        .list_issued_certificate_serials(&legacy_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.serial)
+        .collect();
+    assert_eq!(
+        history,
+        vec!["client-update", "update-mig-client", "update-mig-server"]
+    );
+    assert_eq!(
+        MigrationTlsMetadataRepository::new(pool.clone())
+            .list_issued(&legacy_id)
+            .await
+            .unwrap(),
+        vec![update_metadata.clone()],
+        "legacy insecure update records migration metadata atomically"
+    );
+
+    // Old-CP update without migration identity preserves prior issued metadata.
+    node_repo
+        .update_certificate_serial(&legacy_id, "client-update-legacy-next", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        MigrationTlsMetadataRepository::new(pool.clone())
+            .list_issued(&legacy_id)
+            .await
+            .unwrap(),
+        vec![update_metadata],
+        "old-CP legacy update path must preserve issued migration metadata"
+    );
+}
+
+/// ADR-029 §3 / ADR-056 §2: the control plane's issuance checks reject
+/// previously issued serials across nodes and kinds, and a duplicate serial
+/// fails enrollment/rotation atomically without committing any write (no new
+/// schema migration or DB-level unique index is relied on).
+#[tokio::test]
+async fn issued_certificate_serials_conflicts_roll_back_transactionally() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_repo = NodeRepository::new(pool.clone());
+    let credential_repo =
+        NodeAgentCredentialRepository::with_crypto(pool.clone(), test_credential_encryption());
+
+    let node_a = NodeId::new("node-serial-unique-a").unwrap();
+    let node_b = NodeId::new("node-serial-unique-b").unwrap();
+    node_repo
+        .upsert_node(&dual_serial_upsert_input(
+            &node_a,
+            Some("unique-client-a"),
+            Some("unique-server-a"),
+        ))
+        .await
+        .unwrap();
+    node_repo
+        .upsert_node(&dual_serial_upsert_input(
+            &node_b,
+            Some("unique-client-b"),
+            Some("unique-server-b"),
+        ))
+        .await
+        .unwrap();
+
+    // Exact retry of an existing row is idempotent.
+    node_repo
+        .record_issued_migration_serials(&node_a, "unique-mig-client", "unique-mig-server")
+        .await
+        .unwrap();
+    node_repo
+        .record_issued_migration_serials(&node_a, "unique-mig-client", "unique-mig-server")
+        .await
+        .unwrap();
+    let node_a_serials: Vec<String> = node_repo
+        .list_issued_certificate_serials(&node_a)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.serial)
+        .collect();
+    assert_eq!(
+        node_a_serials
+            .iter()
+            .filter(|serial| serial.as_str() == "unique-mig-client")
+            .count(),
+        1,
+        "idempotent retry must not duplicate history"
+    );
+
+    // Reusing a migration serial on another node is a conflict, and the
+    // failed pair records neither leaf.
+    let error = node_repo
+        .record_issued_migration_serials(&node_b, "unique-mig-client", "unique-mig-server-b")
+        .await
+        .expect_err("cross-node serial reuse must be refused");
+    assert!(
+        matches!(
+            &error,
+            StoreError::Conflict {
+                entity: "certificate_serial",
+                ..
+            }
+        ),
+        "unexpected error: {error:?}"
+    );
+    let node_b_serials: Vec<String> = node_repo
+        .list_issued_certificate_serials(&node_b)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.serial)
+        .collect();
+    assert_eq!(
+        node_b_serials,
+        vec!["unique-client-b", "unique-server-b"],
+        "failed migration serial pair must record nothing"
+    );
+
+    // Reusing a node serial for a migration identity fails too.
+    let error = node_repo
+        .record_issued_migration_serials(&node_b, "unique-client-a", "unique-server-new")
+        .await
+        .expect_err("node/migration serial reuse must be refused");
+    assert!(matches!(
+        &error,
+        StoreError::Conflict {
+            entity: "certificate_serial",
+            ..
+        }
+    ));
+
+    // Rotation with a colliding node serial rolls back serials, history,
+    // credential, migration metadata, and audit outbox together.
+    let prepared = credential_repo.prepare(node_b.as_str()).unwrap();
+    let audit = AuditOutboxInsert {
+        outbox_id: "ob-serial-conflict".into(),
+        audit_id: "audit-serial-conflict".into(),
+        payload: AuditLogInsert {
+            occurred_at_ms: 1_000,
+            actor_id: node_b.to_string(),
+            actor_username: node_b.to_string(),
+            actor_role: "node".into(),
+            action: "RotateNodeCertificate".into(),
+            method: "gRPC".into(),
+            path: "chv.controlplane.node.v1.EnrollmentService/RotateNodeCertificate".into(),
+            resource_kind: Some("node".into()),
+            resource_id: Some(node_b.to_string()),
+            outcome: "success".into(),
+            status_code: 200,
+            correlation_id: None,
+            operation_id: None,
+            source_ip: None,
+            metadata: "{}".into(),
+        },
+        created_at_ms: 1_000,
+    };
+    let metadata = test_issued_migration_metadata(node_b.as_str(), "unique-conflict");
+    let error = node_repo
+        .rotate_certificate_serials_with_proof_credential_and_migration(
+            &node_b,
+            "unique-client-b",
+            "unique-client-b",
+            "unique-client-a",
+            Some("unique-server-rotated"),
+            Some(&prepared),
+            Some(&audit),
+            Some(&metadata),
+        )
+        .await
+        .expect_err("rotation onto an already issued serial must fail");
+    assert!(
+        matches!(
+            &error,
+            StoreError::Conflict {
+                entity: "certificate_serial",
+                ..
+            }
+        ),
+        "unexpected error: {error:?}"
+    );
+    let serials = node_repo.get_certificate_serials(&node_b).await.unwrap();
+    assert_eq!(
+        serials.certificate_serial.as_deref(),
+        Some("unique-client-b"),
+        "failed rotation must not change the active serial"
+    );
+    assert_eq!(
+        serials.server_certificate_serial.as_deref(),
+        Some("unique-server-b")
+    );
+    assert_eq!(
+        node_repo
+            .list_issued_certificate_serials(&node_b)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.serial)
+            .collect::<Vec<_>>(),
+        vec!["unique-client-b", "unique-server-b"],
+        "failed rotation must not record the colliding node or migration serials"
+    );
+    assert!(credential_repo
+        .list_for_node(node_b.as_str())
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(MigrationTlsMetadataRepository::new(pool.clone())
+        .list_issued(&node_b)
+        .await
+        .unwrap()
+        .is_empty());
+    let outbox_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox_rows, 0);
+}
+
 #[tokio::test]
 async fn test_vm_balloon_upsert_refuses_missing_or_nonpositive_memory() {
     let test_db = TestDb::new().await;

@@ -418,6 +418,9 @@ async fn test_disk_convergence_dirty_block_decrease() {
             pause_first: false,
             mode: MigrationMode::LocalPrecopy,
             migration_options: chv_common::migration_tuning::MigrationSendOptions::default(),
+            stream_security: 0,
+            migration_tls_ca_sha256: String::new(),
+            receiver_url: String::new(),
         },
         bytes_transferred: 0,
         total_bytes: 0,
@@ -957,6 +960,9 @@ async fn test_performance_baseline_block_streaming_throughput() {
             pause_first: false,
             mode: MigrationMode::LocalPrecopy,
             migration_options: chv_common::migration_tuning::MigrationSendOptions::default(),
+            stream_security: 0,
+            migration_tls_ca_sha256: String::new(),
+            receiver_url: String::new(),
         },
         bytes_transferred: 0,
         total_bytes: 0,
@@ -1278,6 +1284,9 @@ async fn test_migration_config_roundtrip_via_correlation_id() {
         pause_first: false,
         mode: MigrationMode::LocalPrecopy,
         migration_options: chv_common::migration_tuning::MigrationSendOptions::default(),
+        stream_security: 0,
+        migration_tls_ca_sha256: String::new(),
+        receiver_url: String::new(),
     };
 
     let correlation_id = format!(

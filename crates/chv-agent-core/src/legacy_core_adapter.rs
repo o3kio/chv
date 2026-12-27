@@ -80,6 +80,10 @@ pub struct CoreMigrateVmInput {
     pub timeout_s: Option<u64>,
     pub timeout_strategy: Option<i32>,
     pub connections: Option<u32>,
+    /// ADR-056 stream security enum value from `MigrationConfig`.
+    pub stream_security: i32,
+    /// ADR-056 public migration CA SHA-256 fingerprint from `MigrationConfig`.
+    pub migration_tls_ca_sha256: String,
     /// Trusted locally-bound destination receiver URL (destination role only).
     pub destination_receiver_url: Option<String>,
     pub expected_placement_generation: u64,
@@ -628,6 +632,10 @@ pub fn adapt_core_migrate_vm_request(
         timeout_s: config.and_then(|config| config.timeout_s),
         timeout_strategy: config.and_then(|config| config.timeout_strategy),
         connections: config.and_then(|config| config.connections),
+        stream_security: config.map(|config| config.stream_security).unwrap_or(0),
+        migration_tls_ca_sha256: config
+            .map(|config| config.migration_tls_ca_sha256.clone())
+            .unwrap_or_default(),
         destination_receiver_url: destination_receiver_url.map(str::to_owned),
         expected_placement_generation: request.expected_placement_generation,
         handoff_epoch: request.handoff_epoch,
@@ -773,6 +781,20 @@ pub fn adapt_core_migrate_vm(
         }
     };
 
+    // ADR-056: validate transport security against the resolved endpoint
+    // before any journal submission or side effect. `tcp:` requires TLS and
+    // the expected CA fingerprint; `unix:` must carry no TLS fields.
+    let _expected_migration_tls_ca_sha256 =
+        crate::migration_tls_material::validate_migration_tls_config(
+            &receiver_url,
+            input.stream_security,
+            &input.migration_tls_ca_sha256,
+        )
+        .map_err(|error| chv_errors::ChvError::Precondition {
+            code: error.code().to_string(),
+            reason: error.reason().to_string(),
+        })?;
+
     let resolved_options = chv_common::migration_tuning::MigrationSendOptions::resolve_optional(
         input.downtime_ms,
         input.timeout_s,
@@ -904,6 +926,8 @@ pub fn adapt_core_migrate_vm(
         timeout_s,
         timeout_strategy,
         connections,
+        stream_security: input.stream_security,
+        migration_tls_ca_sha256: input.migration_tls_ca_sha256,
     };
     let submission = SubmitMutation {
         operation_id,
@@ -6140,6 +6164,8 @@ mod tests {
             timeout_s: None,
             timeout_strategy: None,
             connections: None,
+            stream_security: chv_common::migration_tls::MIGRATION_STREAM_SECURITY_TLS_REQUIRED,
+            migration_tls_ca_sha256: "a".repeat(64),
             destination_receiver_url: None,
             expected_placement_generation: 4,
             handoff_epoch: 5,
@@ -6190,6 +6216,8 @@ mod tests {
                 timeout_s: None,
                 timeout_strategy: None,
                 connections: None,
+                stream_security: chv_common::migration_tls::MIGRATION_STREAM_SECURITY_TLS_REQUIRED,
+                migration_tls_ca_sha256: "a".repeat(64),
             }
         );
         assert_eq!(intent.submission.expected_vm_version, Some(version(2)));
@@ -6306,6 +6334,9 @@ mod tests {
         // before any HTTP call).
         let mut unix_multi = migrate_input(proto::MigrationRole::Source);
         unix_multi.receiver_url = "unix:/run/chv/mig.sock".into();
+        unix_multi.stream_security =
+            chv_common::migration_tls::MIGRATION_STREAM_SECURITY_UNSPECIFIED;
+        unix_multi.migration_tls_ca_sha256.clear();
         unix_multi.connections = Some(2);
         let error = adapt_core_migrate_vm(&meta(), "node-a", unix_multi)
             .expect_err("unix multi-connect must be refused");
@@ -6426,6 +6457,8 @@ mod tests {
                 timeout_s: None,
                 timeout_strategy: None,
                 connections: None,
+                stream_security: chv_common::migration_tls::MIGRATION_STREAM_SECURITY_TLS_REQUIRED,
+                migration_tls_ca_sha256: "a".repeat(64),
             }
         );
 
@@ -6720,6 +6753,8 @@ mod tests {
             config: Some(proto::MigrationConfig {
                 mode: proto::MigrationMode::SharedStorageMemory as i32,
                 receiver_url: "tcp://10.0.0.2:49152".into(),
+                stream_security: chv_common::migration_tls::MIGRATION_STREAM_SECURITY_TLS_REQUIRED,
+                migration_tls_ca_sha256: "a".repeat(64),
                 ..Default::default()
             }),
             migration_id: "mig-1".into(),

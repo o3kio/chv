@@ -9,6 +9,10 @@
 
 use crate::audit_outbox::{enqueue_adopted_row, AuditOutboxInsert};
 use crate::bootstrap_tokens::{BootstrapTokenRepository, BootstrapTokenValidation};
+use crate::migration_tls_metadata::{
+    record_issued_migration_tls_on, validate_issued_migration_tls_metadata,
+    IssuedMigrationTlsMetadata,
+};
 use crate::node_agent_credentials::{
     issue_or_rotate_node_agent_credential_on, IssuedNodeAgentCredential,
     PreparedNodeAgentCredential,
@@ -43,6 +47,10 @@ pub struct EnrollmentCommit<'a> {
     /// the same transaction when present.
     pub vtep_ip: Option<&'a str>,
     pub fabric_identity: Option<FabricIdentityCommit<'a>>,
+    /// ADR-056 public migration client/server leaf identity issued during
+    /// enrollment (serials + fingerprints + validity windows + server IP SAN).
+    /// Recorded in the same transaction as the node row and token consumption.
+    pub migration_tls: Option<&'a IssuedMigrationTlsMetadata>,
 }
 
 /// Result of [`commit_enrollment`]: either enrollment committed, or the
@@ -68,6 +76,17 @@ pub async fn commit_enrollment(
     input: &EnrollmentCommit<'_>,
     audit: Option<&AuditOutboxInsert>,
 ) -> Result<EnrollmentCommitOutcome, StoreError> {
+    if let Some(metadata) = input.migration_tls {
+        validate_issued_migration_tls_metadata(metadata)?;
+        if metadata.node_id != input.node_id {
+            return Err(StoreError::InvalidConfiguration {
+                reason: format!(
+                    "issued migration TLS metadata is bound to node {}, not {}",
+                    metadata.node_id, input.node_id
+                ),
+            });
+        }
+    }
     let mut tx = node_repo.pool().begin_with("BEGIN IMMEDIATE;").await?;
 
     // Fail closed on a mis-bound prepared credential before touching the
@@ -93,6 +112,9 @@ pub async fn commit_enrollment(
     }
 
     node_repo.upsert_node_on(&mut tx, input.node).await?;
+    if let Some(metadata) = input.migration_tls {
+        record_issued_migration_tls_on(&mut tx, metadata).await?;
+    }
     let node_credential = match input.prepared_credential {
         Some(prepared) => Some(
             issue_or_rotate_node_agent_credential_on(&mut tx, prepared, Some("enrollment")).await?,

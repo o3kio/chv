@@ -2,15 +2,20 @@
 
 ## Status
 
-**Proposed — 2026-12-26; design-only.** Drafted for issue
-[#1246](https://github.com/o3kio/chv/issues/1246) (Wave 4 lane L3a) and
-accepted as the design gate for L3b implementation. This ADR amends
+**Accepted — 2026-12-26. Implemented fail-closed for `tcp:` migration;
+unqualified.** Drafted for issue
+[#1246](https://github.com/o3kio/chv/issues/1246) (Wave 4 lane L3a) as the
+design gate and implemented in L3b (#1246). This ADR amends
 [ADR-033](033-live-migration-shared-storage.md) and the
 [`chv-live-migration-v1`](../contracts/chv-live-migration-v1.md) /
 [`live-migration-cluster-spec`](../cluster/live-migration-cluster-spec.md)
-contracts; it is not an implementation or qualification claim. The current
-tree still sends the Cloud Hypervisor memory stream over plaintext TCP until
-L3b lands.
+contracts. The implementation status below is **not** a qualification or
+capability claim: the nested-KVM/packet-capture qualification required by §11
+has not been recorded (see
+[`docs/evidence/migration-memory-stream-tls-1246.md`](../../evidence/migration-memory-stream-tls-1246.md)),
+and issue #1246 remains open. The tree now requires native TLS for every
+`tcp:` memory stream and has no plaintext fallback; `unix:` same-node
+migration is unchanged.
 
 Relationship to existing decisions:
 
@@ -32,13 +37,15 @@ Relationship to existing decisions:
 
 ## Context
 
-### 1. The current memory stream is plaintext TCP
+### 1. Why the memory stream needs encryption (pre-L3b baseline)
 
-Cloud Hypervisor's `vm.send-migration` / `vm.receive-migration` memory stream
-currently runs plaintext on the migration network (`49152–49200` port pool;
-contract §8.2; cluster spec §10). The security control is D-CL7: an exclusive
+Before L3b, Cloud Hypervisor's `vm.send-migration` / `vm.receive-migration`
+memory stream ran plaintext on the migration network (`49152–49200` port pool;
+contract §8.2; cluster spec §10). The security control was D-CL7: an exclusive
 migration VLAN or a dedicated operator WireGuard/IPsec tunnel. That design was
-written against CH v43, which had no TLS migration support.
+written against CH v43, which had no TLS migration support. The implemented
+tree now requires native mTLS for every `tcp:` stream; this section records
+the problem context.
 
 Guest memory contains secrets (keys, credentials, tenant data). Encryption in
 transit must not rely on correct VLAN or tunnel configuration alone. The
@@ -49,8 +56,9 @@ through `tls_dir` on both `SendMigrationData` and `ReceiveMigrationData`.
 
 Verified against the pinned v53.0 tree (`vm-migration/src/tls.rs`,
 `vmm/src/api/mod.rs`, `vmm/src/migration/transport.rs`,
-`docs/live_migration.md`) and the installed v53.0 binary; L3b must re-verify
-the runtime assumptions listed in §12.
+`docs/live_migration.md`) and the installed v53.0 binary. Implementation
+follows this contract, but live nested-KVM qualification must still verify the
+runtime assumptions listed in §12.
 
 - **Send (source):** the request body is
   `{"destination_url":"tcp:<host>:<port>","tls_dir":"<path>", ...tuning...}`.
@@ -205,6 +213,30 @@ CP server CA, CP client CA, and stord trust configuration.**
     materialized directory contains that trust anchor. The agent trusts this CA
     for the peer certificate; the CP records issued migration serials and
     enforces revocation.
+  - **Serial uniqueness and issued-metadata binding (implemented).**
+    Because revocation is keyed by serial alone, the control plane prevents
+    reusing any previously issued or currently revoked certificate serial
+    across all nodes and certificate kinds: serial selection rejects issued
+    history and the live revocation cache (retrying collisions), and the atomic
+    enrollment/rotation transaction's issuance checks reject any conflicting
+    serial and roll back all writes. Serial uniqueness is therefore enforced by
+    CP issuance checks and transactions; L3b adds no schema migration or
+    DB-level global unique index (a DB-level constraint/index over
+    `node_certificate_issued_serials(serial)` remains an explicit follow-up,
+    not implemented). The same transaction records issued serials and the
+    append-only public issued-identity metadata
+    (`node_migration_tls_issued:<node_id>` in `system_settings`, containing
+    fingerprints, serials, validity windows, and server IP SANs — no keys, PEM,
+    or CSR bodies).
+  - **Agent generation carrier (implemented).** Inventory reports the
+    committed identity generation directory that carries the migration files
+    via additive `MigrationTlsInventory.generation = 14` (and persisted metadata
+    carries the same public field). Preflight requires a non-empty safe
+    generation (`MIGRATION_TLS_MATERIAL_MISSING` if absent,
+    `MIGRATION_TLS_MATERIAL_INVALID` if unsafe) and exact public-field equality
+    against one issued identity for that node. Prior still-valid issued
+    generations therefore pass while a generation between commit and inventory
+    refresh, but mixed, tampered, unissued, or revoked material fails closed.
 
 - **Configuration/identity binding:** the migration identity is stored in the
   existing generation-based identity layout under
@@ -239,14 +271,18 @@ never handles migration private keys.
   Do not place the unused role's key/cert in the directory. Files are regular
   files, no symlinks/hardlinks, created with `O_NOFOLLOW|O_CREAT|O_EXCL`,
   keys/certs `0600`, directories `0700`, owned by the agent runtime user (the
-  VMM runs as that user; verify in L3b). No file content is logged.
+  VMM runs as that user; verify in L3b). Snapshot reads validate the exact role
+  file set, regular-file identity (rejecting symlinks and hardlinks with
+  `nlink != 1`), mode/ownership, and canonical confinement without following
+  paths. No file content is logged.
 - **Atomic publish:** copy from the committed identity generation into a
   sibling staging directory on the same filesystem (`0700`), write with
   explicit modes, fsync files and directory, validate the complete role file
   set, parse/check key/cert/CA/trust/SANs/expiry, then rename to the final
-  path. A partial or invalid directory is never handed to CH. A replay for the
-  same migration/role may reuse an existing final directory only after
-  revalidating its exact contents and generation; otherwise it fails closed.
+  path. A partial, failed-publish, or invalid staging directory is removed and
+  never handed to CH. A replay for the same migration/role may reuse an
+  existing final directory only after revalidating its exact contents and
+  generation against the current committed identity; otherwise it fails closed.
 - **When materialized:** after admission and immediately before side effects:
   the source agent validates identity and materializes its source snapshot
   **before** persisting `migration_intent`; the destination agent validates
@@ -259,12 +295,22 @@ never handles migration private keys.
   so rotation or prior-generation pruning cannot change it. Keep it until every
   CH connection/worker for that role has terminated:
   - pre-send refusal/rollback: remove after confirming no CH request started
-    (or after failed receiver/sender cleanup);
+    (or after failed receiver/sender cleanup); once a destination receive
+    worker exists it owns snapshot cleanup and deletes only after that
+    in-flight CH call returns (clean decision sent before spawn readiness or
+    pre-send unwind; an undecided sender drop fails closed to retention);
   - completed send/receive: remove after the CH call/worker has returned and
-    the VMM no longer needs the directory;
+    the VMM no longer needs the directory (source only on clean `Ok(())`
+    terminal success);
   - post-send failure / unknown / `NeedsAttention`: retain while a transfer or
     VMM may still reference it; remove only after cancellation/stop/VM cleanup
-    or successful terminal cleanup;
+    or successful terminal cleanup. Exception (implemented): a destination
+    classified runtime TLS handshake failure
+    (`ChvError::MigrationTlsHandshakeFailed`, destination-only, never
+    source-running proof) may remove the destination snapshot after its
+    in-flight receive worker returns while the record still parks
+    `NeedsAttention`/`MIGRATION_CUTOVER_UNKNOWN` and retains standby/tickets;
+    generic post-receive-start errors and unproven outcomes retain the snapshot;
   - crash/startup: an orphan sweep removes only directories not referenced by
     a non-terminal migration and not referenced by a live VMM; ambiguous
     directories are retained and logged, never blindly deleted. Cleanup
@@ -317,11 +363,14 @@ contract) plus the CP's configured migration CA/capability. It validates:
 1. both source and destination agents advertise
    `live-migration.memory-stream-tls` and support CH v53 TLS (feature/token
    absence is `MIGRATION_TLS_UNSUPPORTED`);
-2. both agents report valid migration identity/material metadata: generation
-   present, CA fingerprint equals the CP migration CA and equals each other,
-   serials correspond to issued, non-revoked certificates, required EKUs/SANs
-   present, destination server IP SAN equals the destination's
-   `[migration] advertise_address`, and client/server key material loaded by
+2. both agents report valid migration identity/material metadata: a non-empty
+   safe agent generation is present and every public field exactly matches one
+   identity the CP issued to that node (append-only issued metadata), CA
+   fingerprint equals the CP migration CA and equals each other, serials
+   correspond to issued certificates that do not collide with previously
+   issued or revoked serials and are non-revoked, required
+   EKUs/SANs are present, destination server IP SAN equals the destination's
+   `[migration] advertise_address`, and client/server key material is loaded by
    the agent;
 3. both reported leaf/CA validity windows cover now (with bounded clock skew)
    and the resolved transfer deadline; expired/not-yet-valid/insufficient
@@ -343,8 +392,8 @@ MUST NOT retry them):
 | Code | Condition |
 |---|---|
 | `MIGRATION_TLS_UNSUPPORTED` | CP/agent lacks the TLS feature or the source/destination node does not advertise `live-migration.memory-stream-tls` for a `tcp:` migration, or requests `stream_security` other than `TLS_REQUIRED`. |
-| `MIGRATION_TLS_MATERIAL_MISSING` | Migration CA config, enrollment/rotation migration identity, required `tls_dir` file/report field, or material on either node is absent/unprovisioned. |
-| `MIGRATION_TLS_MATERIAL_INVALID` | Material is malformed/unreadable, not regular/confined, has unsafe permissions/symlink, key/cert mismatch, wrong EKU/SAN, malformed CA, materialization failure, or the on-disk directory cannot be validated. |
+| `MIGRATION_TLS_MATERIAL_MISSING` | Migration CA config, enrollment/rotation migration identity, required `tls_dir` file/report field (including missing agent generation), or material on either node is absent/unprovisioned. |
+| `MIGRATION_TLS_MATERIAL_INVALID` | Material is malformed/unreadable, not regular/confined, has unsafe permissions/symlink/hardlink, key/cert mismatch, wrong EKU/SAN, malformed CA, malformed issued-metadata history, invalid/unsafe generation identifier, materialization failure, or the on-disk directory cannot be validated. |
 | `MIGRATION_TLS_MATERIAL_EXPIRED` | Leaf or CA is expired/not yet valid at admission (outside bounded clock skew) or lacks the required validity horizon. |
 | `MIGRATION_TLS_TRUST_MISMATCH` | CA fingerprint differs between CP/nodes or between source and destination; leaf does not chain to the CP migration CA; serial is unissued/revoked; node identity or server IP SAN does not match the expected node/`migration.advertise_address`; requested CA fingerprint mismatch. |
 
@@ -369,15 +418,34 @@ same `ChvError::Precondition { code, reason }` mapping as existing §5.1 codes.
   the TLS handshake fails before memory is sent. The source VM MUST remain
   `Running`/resumable: the CH v53 sender performs `send_migration_socket` /
   `TlsStream::new_client` before `send_config`, `start_migration`, and any
-  pause; L3b MUST verify on the pinned binary that a handshake failure restores
-  the source to owned/running state and produces a definite pre-cutover
-  failure. The destination receiver fails its accept/handshake and cleans up.
-  The operation rolls back pre-send with a typed runtime code
+  pause; live qualification MUST verify on the pinned binary that a handshake
+  failure restores the source to owned/running state and produces a definite
+  pre-cutover failure. The destination receiver fails its accept/handshake and
+  cleans up. The operation rolls back pre-send with a typed runtime code
   `MIGRATION_TLS_HANDSHAKE_FAILED` mapped as
   `ChvError::Precondition { code, reason }` (contract §5.2) only when observed
-  source-running proof is present; otherwise the existing
-  ambiguous/no-source-resume rules apply. The source MUST NOT be auto-resumed
-  merely because the error string mentions TLS.
+  source-running proof is present (`vm.counters` HTTP 200 proof after the
+  failed send; non-zero VMM exit or HTTP-only TLS diagnostics stay ambiguous);
+  otherwise the existing ambiguous/no-source-resume rules apply. The source
+  MUST NOT be auto-resumed merely because the error string mentions TLS.
+  - **Implemented source semantics:** a typed source handshake failure requires
+    the observed running proof, drains pending cancellation, durably rolls back
+    source intent with provenance `tls_handshake_failed`/intent clearance,
+    persists observed `Running`, retains the source snapshot for non-success
+    inspection, and returns the typed failure with no resend. Persistence or
+    cancellation-drain failure parks `NeedsAttention`/ambiguous with the source
+    fence closed and is replay-safe.
+  - **Implemented destination semantics:** the destination has no
+    source-running proof and never maps its failure to the source-proof
+    precondition. Config-validation TLS failures map to the typed material
+    invalidity refusal before receive start; a classified runtime handshake
+    failure surfaces as internal destination-only
+    `ChvError::MigrationTlsHandshakeFailed`. After receive start the record
+    parks `NeedsAttention`/`MIGRATION_CUTOVER_UNKNOWN` retaining standby and
+    prepared tickets; the worker may remove only the destination snapshot
+    after its in-flight receive returns for that classified handshake failure,
+    while every generic/unknown post-receive-start failure retains the
+    snapshot.
 - **Attributable logs (compare #402):** both source and destination MUST log
   handshake/TLS failures with `migration_id`/`operation_id`, `vm_id`, `role`,
   peer address/port, stage (`tls_handshake`/`tls_config`), and an attributable
@@ -426,7 +494,7 @@ All proto changes are additive with generated numbering; do not hand-edit
 | `MigrationConfig` | `string migration_tls_ca_sha256 = 15;` | Public SHA-256 fingerprint of the CP migration CA expected by this migration; required when `stream_security = TLS_REQUIRED`; agent checks local material matches. No secrets. |
 | `NodeInventory` (tags 1–19 used) | `MigrationTlsInventory migration_tls = 20;` | Public metadata of the agent's current migration identity/material for CP preflight; never contains private keys/PEM/CSR bodies. |
 | new enum `MigrationTlsState` | `UNSPECIFIED=0`, `READY=1`, `MISSING=2`, `INVALID=3`, `EXPIRED=4`, `NOT_YET_VALID=5` | Agent-observed local material state. |
-| new message `MigrationTlsInventory` | `state=1`, `ca_certificate_sha256=2`, `ca_not_before_unix_ms=3`, `ca_not_after_unix_ms=4`, `client_certificate_serial=5`, `client_certificate_sha256=6`, `client_not_before_unix_ms=7`, `client_not_after_unix_ms=8`, `server_certificate_serial=9`, `server_certificate_sha256=10`, `server_not_before_unix_ms=11`, `server_not_after_unix_ms=12`, `repeated string server_ip_sans=13` | Public certificate metadata for preflight validation; no private keys, PEM bodies, or CSR bodies. |
+| new message `MigrationTlsInventory` | `state=1`, `ca_certificate_sha256=2`, `ca_not_before_unix_ms=3`, `ca_not_after_unix_ms=4`, `client_certificate_serial=5`, `client_certificate_sha256=6`, `client_not_before_unix_ms=7`, `client_not_after_unix_ms=8`, `server_certificate_serial=9`, `server_certificate_sha256=10`, `server_not_before_unix_ms=11`, `server_not_after_unix_ms=12`, `repeated string server_ip_sans=13`, `string generation=14` (agent identity generation directory name; required for `READY` material in preflight) | Public certificate metadata for preflight validation; no private keys, PEM bodies, or CSR bodies. |
 | `EnrollmentRequest` (tags 1–3 used) | `MigrationIdentityRequest migration_tls = 4;` | Agent sends migration client/server CSRs + current `migration_advertise_addr`. |
 | `RotateNodeCertificateRequest` (tags 1–2 used) | `MigrationIdentityRequest migration_tls = 3;` | Rotation carries fresh CSRs + current `migration_advertise_addr`. |
 | new message `MigrationIdentityRequest` | `bytes client_csr_pem=1`, `bytes server_csr_pem=2`, `string migration_advertise_addr=3` | CSR/public data only; no private keys. |
@@ -453,8 +521,14 @@ TLS is not an operator option. `ResultMeta.receiver_url` is unchanged.
   dispatch and have no effect on memory-stream TLS.
 - `operations.correlation_id` carries no TLS material, paths, or secrets, and
   no new tuning token is added. Migration rows/preflight reports may record the
-  derived public `stream_security`/CA fingerprint/refusal metadata; no schema
-  migration and no secret persistence in CP journals is required.
+  derived public `stream_security`/CA fingerprint/refusal metadata; public
+  node metadata and append-only issued-identity history use `system_settings`
+  keys `node_migration_tls:<node_id>` and
+  `node_migration_tls_issued:<node_id>`, with no secret persistence in CP
+  journals. Serial uniqueness is enforced by CP issuance checks and
+  transactions (rejecting previously issued and revoked serials); L3b adds no
+  schema migration or DB-level global unique index, and a DB-level unique
+  index remains an explicit follow-up/non-claim.
 
 ### 9. Compatibility and rollout
 
@@ -507,10 +581,11 @@ is refused before journaling/`migration_intent`; TLS does not weaken D-CL7.
   dispatch mTLS, or the fabric WireGuard tunnel.
 - Online CA rotation with mixed trust anchors, CRL checks inside CH, or
   post-copy.
-- Any qualification or production-readiness claim before L3b implements and
-  runs the nested-KVM/packet-capture evidence under `docs/evidence/`.
+- Any qualification or production-readiness claim before nested-KVM and
+  packet-capture evidence is recorded and reviewed under `docs/evidence/`
+  (the implementation in #1246 is fail-closed but unqualified).
 - Exact CH cipher/TLS-version policy beyond the pinned v53.0 rustls defaults;
-  verify against the pinned binary in L3b.
+  verify against the pinned binary during qualification.
 
 ### 11. Tests and qualification expectations (L3b)
 
@@ -523,36 +598,80 @@ evidence under `docs/evidence/` (for example
 `docs/evidence/cluster-1.0/1246-migration-tls/` or an issue-specific evidence
 file owned by L3b). Passing unit tests alone is not qualification.
 
-Unit/integration/wire tests (must pass before qualification):
+Unit/integration/wire tests (implemented and passing; necessary but not
+qualification):
 
 1. Exact CH request bodies: `send-migration` includes `tls_dir` plus the four
    existing tuning keys in stable order; `receive-migration` includes
    `receiver_url` + `tls_dir`; `unix:` omits `tls_dir`; missing/invalid
    `tls_dir` for `tcp:` fails before any CH HTTP call; no plaintext fallback.
+   Covered by `receive_migration_sends_exact_tls_and_unix_bodies`,
+   `migration_tls_pre_http_refusals`,
+   `migration_tls_config_validation_failures_are_typed_and_redacted`, and
+   `migration_tls_handshake_mapping_requires_source_running_proof` (which also
+   asserts one encrypted send/receive request carrying the role `tls_dir`, no
+   retry, and no plaintext fallback).
 2. Materialization: exact role file sets, `0700`/`0600`, agent ownership,
-   confined path/traversal/symlink refusal, atomic publish/no partial dir,
-   key/cert/CA/trust validation, snapshot independent of generation rotation,
-   cleanup/startup orphan sweep bounded and non-destructive to active
-   transfers.
+   confined path/traversal/symlink/hardlink refusal, atomic publish/no partial
+   dir and failed-publish cleanup, key/cert/CA/trust validation, snapshot
+   independent of generation rotation/pruning, cleanup/startup orphan sweep
+   bounded and non-destructive to active transfers. Covered by
+   `chv-agent-core` migration TLS material tests (including
+   `materialize_publish_failure_removes_staging_directory`),
+   `chv-agent-runtime-ch` startup orphan-sweep tests, and
+   `identity_generation_prune_does_not_touch_pinned_migration_tls_snapshot`.
 3. Preflight/refusal matrix: one negative test per new §5.1 code on source,
    destination, and CP (missing CA config, missing identity/file, malformed
    PEM, key mismatch, wrong EKU/SAN, unsafe mode, expired/not-yet-valid,
    insufficient validity horizon, CA mismatch/fingerprint mismatch, server
    SAN != advertise, revoked/unissued serial, missing token,
-   `stream_security` invalid/absent for tcp); each asserts the typed code,
-   no CP migration journal/handoff/destination standby/receiver/intent, and
-   untouched VM. `unix:` regression passes without TLS material.
+   `stream_security` invalid/absent for tcp, missing/unsafe generation,
+   tampered issued metadata); each asserts the typed code, no CP migration
+   journal/handoff/destination standby/receiver/intent, and untouched VM.
+   `unix:` regression passes without TLS material. Covered by CP
+   `preflight_refusal_matrix_covers_capability_material_window_trust_and_revocation`,
+   `preflight_fails_closed_when_reported_metadata_differs_from_issued_record`,
+   `preflight_supports_prior_still_valid_generation_but_rejects_revoked_or_unissued`,
+   `preflight_requires_non_empty_safe_agent_generation`,
+   `test_lifecycle_migrate_vm_refuses_tls_preflight_before_journaling`,
+   `test_lifecycle_migrate_vm_unix_local_precopy_skips_migration_tls_material`,
+   `test_lifecycle_migrate_vm_tcp_without_migration_ca_refuses_missing_material`,
+   runtime dispatch-side refusal matrices
+   (`source_dispatch_tls_refusal_matrix_is_typed_and_effect_free`,
+   `destination_dispatch_tls_refusal_matrix_is_typed_and_effect_free`,
+   `migration_without_tls_materializer_fails_closed_on_both_roles`),
+   destination pre-readiness config-validation refusal
+   (`destination_tls_config_validation_failure_refuses_typed_before_receiver_ready`),
+   CP serial-minting collision tests against issued history and the revocation
+   cache, and store serial conflict/transactional rollback tests.
 4. Dispatch recheck: material changed/removed after inventory; source agent
    refuses before `migration_intent`; destination refuses before standby/receive;
-   cleanup removes partial dirs.
+   cleanup removes partial dirs. Covered by
+   `source_dispatch_recheck_refuses_removed_or_changed_material_before_intent`,
+   `destination_dispatch_recheck_refuses_changed_material_before_standby`, and
+   the agent-core failed-publish cleanup test.
 5. Rotation: rotate generation while a multi-connection migration is in flight;
    pinned snapshot unaffected and completes; new preflight uses the new
    generation; previous generation prune does not break the snapshot; expired
    material after preflight is handled by runtime failure/no-resume rules.
+   Covered by
+   `source_inflight_multi_connection_snapshot_is_isolated_from_new_generation`,
+   CP prior/still-valid generation preflight tests, identity-prune test, and
+   `expired_material_after_preflight_refuses_without_resume_or_retry` (typed
+   refusal before intent/send/fence/resume, replay never rematerializes, source
+   stays `Running`).
 6. Handshake failure: mismatched destination CA (or replaced destination
    material) fails handshake; source VM remains `Running`/resumable (with CH
    v53 probe proof), destination cleans up, logs identify role/stage/peer and
-   attributable cause where available, no plaintext retry.
+   attributable cause where available, no plaintext retry. Covered by
+   `migration_tls_handshake_mapping_requires_source_running_proof`,
+   `migration_tls_diagnostic_classification_inspects_source_chain_and_stage`,
+   `migration_tls_failure_log_includes_migration_and_operation_ids_without_secrets`,
+   `source_tls_handshake_failure_rolls_back_durably_and_stays_resumable`,
+   `source_tls_handshake_persistence_failure_keeps_fence_and_is_replay_safe`,
+   `destination_tls_handshake_failure_cleans_snapshot_after_worker_but_parks_record`,
+   and store `migration_tls_handshake_failed_requires_active_transferring_pre_cutover_record`
+   tests. Live CH v53 source restoration remains a qualification item.
 
 Nested-KVM qualification (record under `docs/evidence/` with exact CHV commit,
 CH v53 hash, topology, and exact pass/fail/gaps; keep #1246 open without it):
@@ -576,10 +695,12 @@ CH v53 hash, topology, and exact pass/fail/gaps; keep #1246 open without it):
   resumable and attributable logs; rotation during in-flight transfer; `unix:`
   same-node unchanged; D-CL7 isolation still enforced (no toggle/downgrade).
 
-### 12. Assumptions requiring verification against pinned CH v53.0 before L3b
+### 12. Assumptions requiring live verification against pinned CH v53.0
 
-L3b MUST verify these against the pinned v53.0 binary/tests before claiming
-completion; if any is false, update this ADR/contract before implementation:
+The implementation is written against these assumptions derived from the
+pinned v53.0 source. Nested-KVM/packet-capture qualification MUST verify them
+before claiming completion or closing #1246; if any is false, update this
+ADR/contract (and fix the implementation) before claiming qualification:
 
 1. `SendMigrationData`/`ReceiveMigrationData` JSON `tls_dir` is accepted by
    the pinned binary with the role-required file names (extra files ignored);

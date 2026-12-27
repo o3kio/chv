@@ -49,15 +49,17 @@ source node, and node references containing the correlation-id delimiter
 disk+memory transfer. Live migration returns when #394 is proven; this
 gate is not a capability claim.
 
-**Memory-stream transport (ADR-056, design-only until L3b):** this
+**Memory-stream transport (ADR-056, implemented in #1246; unqualified):** this
 `local_precopy` path also invokes Cloud Hypervisor `send-migration` /
 `receive-migration`. For `tcp:` URLs
 [ADR-056](../adr/056-migration-memory-stream-tls.md) requires role-correct
 native mTLS via `tls_dir` with no unencrypted fallback, fail-closed
-`MIGRATION_TLS_*` preflight, and D-CL7 network isolation still mandatory; the
-current tree remains plaintext until L3b implements it. `unix:` same-node
-migration is unchanged, and the stord disk-migration channel described below
-already uses mTLS.
+`MIGRATION_TLS_*` preflight before journaling/`migration_intent`, and D-CL7
+network isolation still mandatory. The implementation is present and
+fail-closed but has not completed nested-KVM packet-capture qualification; see
+[`docs/evidence/migration-memory-stream-tls-1246.md`](../../evidence/migration-memory-stream-tls-1246.md).
+`unix:` same-node migration is unchanged and carries no `tls_dir`, and the
+stord disk-migration channel described below already uses mTLS.
 
 ## State Machine
 
@@ -124,9 +126,9 @@ aligned (see Configuration).
 ### Phase 3: MemoryMigration
 **Actions:**
 1. CP instructs dest agent: open the Cloud Hypervisor migration receiving socket on a port from the pool, bound to the node's configured `[migration] advertise_address` (never `0.0.0.0`; D-CL7)
-2. Dest agent calls the Cloud Hypervisor API: `PUT /api/v1/vm.receive-migration` with `{"receiver_url": "tcp:{advertise_address}:{port}"}` (the canonical `tcp://` URL is translated to CH's `tcp:` form; for `tcp:`, ADR-056 adds a role-correct `tls_dir` once L3b lands — the current tree sends no `tls_dir`)
+2. Dest agent calls the Cloud Hypervisor API: `PUT /api/v1/vm.receive-migration` with `{"receiver_url": "tcp:{advertise_address}:{port}", "tls_dir": "<confined destination tls_dir>"}` (the canonical `tcp://` URL is translated to CH's `tcp:` form; ADR-056 requires the role-correct materialized `tls_dir` and the adapter rejects missing/invalid material before any CH HTTP call; `unix:` omits `tls_dir`)
 3. CP instructs source agent: start memory migration to the destination socket advertised by the destination
-4. Source agent calls the Cloud Hypervisor API: `PUT /api/v1/vm.send-migration` with `{"destination_url": "tcp:{dest_ip}:{port}", ...tuning...}` (the send-migration field is `destination_url`, not `receiver_url`; for `tcp:`, ADR-056 adds a role-correct `tls_dir` once L3b lands — the current tree sends no `tls_dir`)
+4. Source agent calls the Cloud Hypervisor API: `PUT /api/v1/vm.send-migration` with `{"destination_url": "tcp:{dest_ip}:{port}", "tls_dir": "<confined source tls_dir>", ...tuning...}` (the send-migration field is `destination_url`, not `receiver_url`; ADR-056 requires the role-correct materialized `tls_dir` on `tcp:` while preserving the tuning key order; `unix:` omits `tls_dir`)
 5. Cloud Hypervisor handles iterative memory pre-copy (dirty pages tracked internally by Cloud Hypervisor)
 6. CP monitors: `wait_for_memory_migration` polls the migration record's phase (driven by agent-reported `MigrationProgress`) until Paused/Completed (`crates/chv-controlplane-service/src/migration.rs`)
 
@@ -440,8 +442,8 @@ constants above.
   [ADR-033](../adr/033-live-migration-shared-storage.md); this component spec
   remains authoritative only for the `local_precopy` path. Native TLS for the
   Cloud Hypervisor `tcp:` memory stream applies to both paths and is specified
-  in [ADR-056](../adr/056-migration-memory-stream-tls.md) (design-only until
-  L3b).
+  in [ADR-056](../adr/056-migration-memory-stream-tls.md) (implemented in
+  #1246, unqualified; see `docs/evidence/migration-memory-stream-tls-1246.md`).
 
 ## Recovery model
 - If CP crashes during migration: on the next startup the control-plane
