@@ -220,8 +220,8 @@ done
 
 # ADR-029 P2.1 / cluster-1.0 E01: `--role` is a real installation shape.
 # all-in-one remains the default and is byte-for-byte the qualified path below;
-# control-plane and node write the three-CA multi-host configuration described
-# in docs/runbooks/multi-host-pki.md. Validation happens before any host
+# control-plane and node write the multi-host trust-domain configuration
+# described in docs/runbooks/multi-host-pki.md. Validation happens before any host
 # mutation (and before the root check in main) so a bad role fails closed with
 # exit 2 and no side effects.
 case "$INSTALL_CHV_ROLE" in
@@ -4355,6 +4355,10 @@ client_cert_path = "${pki_dir}/cp-client.crt"
 client_key_path  = "${pki_dir}/cp-client.key"
 ca_cert_path     = "${pki_dir}/node-ca.crt"
 
+[migration]
+ca_cert_path = "${pki_dir}/migration-ca.crt"
+ca_key_path  = "${pki_dir}/migration-ca.key"
+
 [webui]
 enabled = true
 dir = "${CHV_UI_DIR}"
@@ -4552,14 +4556,15 @@ ensure_multi_host_pki() {
     local pki_dir="$1" cp_address="$2" cp_dns="${3:-}" pki_script
     local ca_files=(node-ca.crt node-ca.key cp-server-ca.crt cp-server-ca.key \
         cp-client-ca.crt cp-client-ca.key)
+    local migration_ca_files=(migration-ca.crt migration-ca.key)
     local leaf_files=(cp-server.crt cp-server.key cp-client.crt cp-client.key)
-    local f present=0 missing_ca=0 missing_leaf=0 need_refresh=0
+    local f present=0 missing_ca=0 missing_leaf=0 missing_migration_ca=0 need_refresh=0
 
     mkdir -p "$pki_dir"
     chmod 0750 "$pki_dir"
     chown root:"$CHV_USER" "$pki_dir" 2>/dev/null || true
 
-    for f in "${ca_files[@]}" "${leaf_files[@]}"; do
+    for f in "${ca_files[@]}" "${migration_ca_files[@]}" "${leaf_files[@]}"; do
         [ -s "${pki_dir}/${f}" ] && present=$((present + 1))
     done
     for f in "${ca_files[@]}"; do
@@ -4568,12 +4573,15 @@ ensure_multi_host_pki() {
     for f in "${leaf_files[@]}"; do
         [ -s "${pki_dir}/${f}" ] || missing_leaf=1
     done
+    for f in "${migration_ca_files[@]}"; do
+        [ -s "${pki_dir}/${f}" ] || missing_migration_ca=1
+    done
 
     if [ "$present" -eq 0 ]; then
         pki_script="$(locate_multi_host_pki_script)" || {
             fatal "multi-host PKI helper not found. Reinstall from a v0.4.0-rc.19+ tarball (scripts/gen-multi-host-pki.sh), run from a repository checkout, or generate the PKI manually as described in docs/runbooks/multi-host-pki.md §2."
         }
-        info "Generating the multi-host three-CA PKI in ${pki_dir}..."
+        info "Generating the multi-host PKI (node, CP server/client, migration CAs) in ${pki_dir}..."
         if [ -n "$cp_dns" ]; then
             "$pki_script" "$pki_dir" "$cp_address" "$cp_dns"
         else
@@ -4582,6 +4590,20 @@ ensure_multi_host_pki() {
     elif [ "$missing_ca" -eq 1 ]; then
         fatal "the multi-host PKI in ${pki_dir} is incomplete: a CA certificate or CA private key is missing. Restore the missing file from backup, or rotate the whole PKI with --wipe and re-enroll every node. Refusing to rotate the node CA in place."
     else
+        if [ "$missing_migration_ca" -eq 1 ]; then
+            # A partial migration CA pair is not safe to regenerate over; an
+            # absent pair on a legacy PKI is safe to add without touching
+            # node/CP CAs.
+            local migration_pair_present=0
+            for f in "${migration_ca_files[@]}"; do
+                [ -e "${pki_dir}/${f}" ] && migration_pair_present=$((migration_pair_present + 1))
+            done
+            if [ "$migration_pair_present" -ne 0 ]; then
+                fatal "the multi-host PKI in ${pki_dir} has an incomplete migration CA pair (migration-ca.crt/migration-ca.key). Restore the missing file from backup, or rotate the whole PKI with --wipe and re-enroll every node."
+            fi
+            warn "multi-host PKI lacks the migration CA (ADR-056); generating it from the existing CAs without rotating enrolled identities."
+            need_refresh=1
+        fi
         if [ "$missing_leaf" -eq 1 ]; then
             warn "multi-host PKI is missing a control-plane leaf; reissuing the leaves from the existing CAs (enrolled nodes keep their trust)."
             need_refresh=1
@@ -4841,7 +4863,8 @@ refuse_control_plane_keys_on_node() {
     for f in \
         "${CHV_CONFIG_DIR}/pki/node-ca.key" \
         "${CHV_CONFIG_DIR}/pki/cp-server.key" \
-        "${CHV_CONFIG_DIR}/pki/cp-client.key"; do
+        "${CHV_CONFIG_DIR}/pki/cp-client.key" \
+        "${CHV_CONFIG_DIR}/pki/migration-ca.key"; do
         [ -e "$f" ] && found+=("$f")
     done
     for f in "${CHV_CONFIG_DIR}"/certs/*.key; do

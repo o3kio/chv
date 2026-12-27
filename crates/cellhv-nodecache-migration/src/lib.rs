@@ -642,6 +642,24 @@ struct NodeCacheV1 {
     /// post-enrollment agent writes or the Core migration cannot start.
     #[serde(default)]
     node_credential_path: Option<String>,
+    /// ADR-056 migration TLS identity paths. Node-local identity material has
+    /// no Core representation; declared so `deny_unknown_fields` accepts a
+    /// post-migration-TLS agent cache. Accepted and ignored.
+    #[serde(default)]
+    #[allow(dead_code)]
+    migration_ca_path: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    migration_client_certificate_path: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    migration_client_private_key_path: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    migration_server_certificate_path: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    migration_server_private_key_path: Option<String>,
     #[serde(default)]
     last_certificate_rotation_unix_ms: Option<i64>,
     vm_generations: BTreeMap<String, String>,

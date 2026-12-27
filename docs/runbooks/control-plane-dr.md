@@ -281,7 +281,7 @@ without an edge, omit `/etc/chv/certs` entirely.
 # Multi-host layout (/etc/chv/pki, scripts/gen-multi-host-pki.sh, see
 # multi-host-pki.md):
 #   node-ca.crt/key, cp-server-ca.crt/key, cp-client-ca.crt/key,
-#   cp-server.crt/key, cp-client.crt/key, etc.
+#   cp-server.crt/key, cp-client.crt/key, and (ADR-056) migration-ca.crt/key.
 # Restore the directory that matches the effective controlplane.toml paths.
 # /etc/chv/certs is needed by all-in-one single-host files and/or the TLS edge
 # pair on a multi-host role host:
@@ -318,7 +318,7 @@ sudo chmod 0644 /etc/chv/pki/*.crt
 ```
 
 Losing the CA key means every node must re-enroll. Do not copy the control
-plane's TLS key material or `node-ca.key` to worker nodes. The ADR-051/E14
+plane's TLS key material, `node-ca.key`, or `migration-ca.key` to worker nodes. The ADR-051/E14
 design adds cluster identity/epoch/instance metadata as an implementation
 prerequisite; that schema does not exist in this release (see the design path
 in §2c).
@@ -478,15 +478,18 @@ Use CHV's supported PKI generation/rotation tooling where available
 (`scripts/gen-multi-host-pki.sh` for multi-host; see
 [`multi-host-pki.md`](multi-host-pki.md)) or follow the certificate procedures
 for your installation. Do not hand-generate a CA using ad-hoc `openssl` if the
-deployment's trust model requires dedicated node/CP CAs (multi-host uses
-three CAs: node CA, CP server CA, CP client CA).
+deployment's trust model requires dedicated node/CP/migration CAs (multi-host
+uses four independent CAs: node CA, CP server CA, CP client CA, and the ADR-056
+migration CA; the migration CA key stays on the control plane).
 
 1. Generate the new CA(s) and control-plane server/client certificates on the
    control-plane host.
 2. Distribute the new trust anchor(s) to agents:
    - single-host: `/etc/chv/certs/ca.crt`;
    - multi-host: `control_plane_ca_cert_path` (`cp-server-ca.crt`) and
-     `[agent.grpc].client_ca_path` (`cp-client-ca.crt`) as applicable.
+     `[agent.grpc].client_ca_path` (`cp-client-ca.crt`) as applicable; agent
+     migration leaves/CA arrive through re-enrollment or rotation rather than
+     manual copies.
 3. Restart the control plane and agents.
 4. Re-enroll every node whose identity cannot be reissued under the new trust
    chain (agent-driven bootstrap token procedure). Certificate revocation

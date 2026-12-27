@@ -2407,6 +2407,55 @@ impl CoreStore {
         Ok(updated)
     }
 
+    /// Records the typed `MIGRATION_TLS_HANDSHAKE_FAILED` proof that the
+    /// source VMM observed a pre-cutover TLS handshake failure while the
+    /// source VM remained running (`vm.counters` proof). Like
+    /// [`Self::record_migration_source_resumed`], this clears the source
+    /// intent and terminalizes the source record as rolled back without
+    /// permitting a resend. Only an active transferring pre-cutover source
+    /// with unresolved intent and the durable send-invoked marker qualifies.
+    pub fn record_migration_tls_handshake_failed(
+        &mut self,
+        migration_id: &MigrationId,
+        operation_id: &OperationId,
+    ) -> Result<MigrationRecord> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = require_migration_record(&tx, migration_id, MigrationRole::Source)?;
+        require_migration_operation_binding(&tx, &record, operation_id, None)?;
+        if !record.active
+            || record.terminal_at.is_some()
+            || record.local_phase != MigrationPhase::Transferring
+            || record.send_invoked_at.is_none()
+            || record.cutover_observed_at.is_some()
+            || record.activation_observed_at.is_some()
+            || record.activated_at.is_some()
+            || record.intent_recorded_at.is_none()
+            || record.intent_cleared_at.is_some()
+        {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!(
+                    "{migration_id} (TLS handshake failure proof requires an active transferring pre-cutover source with unresolved intent)"
+                ),
+            });
+        }
+        let changed = tx.execute(
+            "UPDATE migration_records SET intent_cleared_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),intent_clear_reason='tls_handshake_failed',local_phase='rolled_back',active=0,terminal_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?1 AND role='source' AND active=1 AND terminal_at IS NULL AND local_phase='transferring' AND send_invoked_at IS NOT NULL AND cutover_observed_at IS NULL AND activation_observed_at IS NULL AND activated_at IS NULL AND intent_recorded_at IS NOT NULL AND intent_cleared_at IS NULL",
+            [migration_id.as_str()],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!("{migration_id} (TLS handshake failure transition raced)"),
+            });
+        }
+        let updated = require_migration_record(&tx, migration_id, MigrationRole::Source)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
     /// Clears a source intent only when send was provably never invoked and
     /// the record is still in an active pre-send `accepted`/`prepared` phase.
     /// Active `cleanup_pending` and `needs_attention` records must use their
@@ -19498,6 +19547,150 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(terminal, resumed);
+    }
+
+    #[test]
+    fn migration_tls_handshake_failed_requires_active_transferring_pre_cutover_record() {
+        let (_directory, _path, mut store) = new_store();
+        let metadata = migration_metadata(None);
+
+        fn prepare_source(
+            store: &mut CoreStore,
+            suffix: &str,
+            metadata: &OperationRequestMetadata,
+        ) -> (MigrationId, OperationId) {
+            let vm_id = format!("vm-{suffix}");
+            let migration_id = format!("m-{suffix}");
+            let operation_id = format!("migration:{migration_id}:source");
+            store.create_vm(&vm(&vm_id, 1)).unwrap();
+            accept_source_migration(
+                store,
+                &migration_id,
+                &vm_id,
+                &operation_id,
+                &format!("key-{suffix}"),
+                &serde_json::json!({"migration": migration_id}),
+                1,
+                metadata,
+                3,
+                4,
+            )
+            .unwrap();
+            let migration_id = MigrationId::new(&migration_id).unwrap();
+            let operation_id = OperationId::new(&operation_id).unwrap();
+            store
+                .claim_operation(&operation_id, &format!("attempt-{suffix}"))
+                .unwrap();
+            (migration_id, operation_id)
+        }
+
+        // Pre-send intent without a durable send-invoked marker is not proof
+        // of an observed sender handshake failure.
+        let (pre_send_migration, pre_send_op) =
+            prepare_source(&mut store, "src-tls-handshake-pre-send", &metadata);
+        store
+            .record_migration_source_intent(&pre_send_migration, &pre_send_op, None)
+            .unwrap();
+        assert!(matches!(
+            store.record_migration_tls_handshake_failed(&pre_send_migration, &pre_send_op),
+            Err(StoreError::Conflict { .. })
+        ));
+        let pre_send = store
+            .migration_record(&pre_send_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pre_send.local_phase, MigrationPhase::Prepared);
+        assert!(pre_send.active);
+        assert!(pre_send.intent_cleared_at.is_none());
+
+        // Post-cutover record cannot be rolled back by a late handshake
+        // failure proof.
+        let (cutover_migration, cutover_op) =
+            prepare_source(&mut store, "src-tls-handshake-cutover", &metadata);
+        store
+            .record_migration_source_intent(&cutover_migration, &cutover_op, None)
+            .unwrap();
+        store
+            .record_migration_send_invoked(&cutover_migration, &cutover_op, None)
+            .unwrap();
+        store
+            .record_migration_cutover_observed(&cutover_migration, &cutover_op, None)
+            .unwrap();
+        assert!(matches!(
+            store.record_migration_tls_handshake_failed(&cutover_migration, &cutover_op),
+            Err(StoreError::Conflict { .. })
+        ));
+        let cutover = store
+            .migration_record(&cutover_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cutover.local_phase, MigrationPhase::CutoverObserved);
+        assert!(cutover.active);
+        assert!(cutover.intent_cleared_at.is_none());
+
+        // NeedsAttention quarantine must use explicit operator resolution, not
+        // the pre-cutover typed handshake rollback.
+        let (attention_migration, attention_op) =
+            prepare_source(&mut store, "src-tls-handshake-attention", &metadata);
+        store
+            .record_migration_source_intent(&attention_migration, &attention_op, None)
+            .unwrap();
+        store
+            .record_migration_send_invoked(&attention_migration, &attention_op, None)
+            .unwrap();
+        store
+            .record_migration_needs_attention(
+                &attention_migration,
+                MigrationRole::Source,
+                &attention_op,
+                Some("MIGRATION_CUTOVER_UNKNOWN"),
+                "send outcome unknown",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.record_migration_tls_handshake_failed(&attention_migration, &attention_op),
+            Err(StoreError::Conflict { .. })
+        ));
+        let attention = store
+            .migration_record(&attention_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(attention.local_phase, MigrationPhase::NeedsAttention);
+        assert!(attention.active);
+        assert!(attention.intent_cleared_at.is_none());
+
+        // Active transferring pre-cutover source with send invoked and
+        // unresolved intent: the typed proof durably clears intent/terminalizes.
+        let (valid_migration, valid_op) =
+            prepare_source(&mut store, "src-tls-handshake-valid", &metadata);
+        store
+            .record_migration_source_intent(&valid_migration, &valid_op, None)
+            .unwrap();
+        store
+            .record_migration_send_invoked(&valid_migration, &valid_op, None)
+            .unwrap();
+        let failed = store
+            .record_migration_tls_handshake_failed(&valid_migration, &valid_op)
+            .unwrap();
+        assert_eq!(failed.local_phase, MigrationPhase::RolledBack);
+        assert!(!failed.active);
+        assert!(failed.terminal_at.is_some());
+        assert!(failed.send_invoked_at.is_some());
+        assert!(failed.intent_cleared_at.is_some());
+        assert_eq!(
+            failed.intent_clear_reason.as_deref(),
+            Some("tls_handshake_failed")
+        );
+        assert!(!failed.has_unresolved_source_intent());
+        assert!(matches!(
+            store.record_migration_tls_handshake_failed(&valid_migration, &valid_op),
+            Err(StoreError::Conflict { .. })
+        ));
+        let terminal = store
+            .migration_record(&valid_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(terminal, failed);
     }
 
     #[test]

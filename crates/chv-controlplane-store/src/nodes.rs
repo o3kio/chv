@@ -1,4 +1,8 @@
 use crate::audit_outbox::{enqueue_adopted_row, AuditOutboxInsert};
+use crate::migration_tls_metadata::{
+    record_issued_migration_tls_on, validate_issued_migration_tls_metadata,
+    IssuedMigrationTlsMetadata,
+};
 use crate::nfs_mounts::{NfsMountRepository, NFS_MOUNT_STALE_AFTER_MS};
 use crate::node_agent_credentials::{
     issue_or_rotate_node_agent_credential_on, revoke_node_agent_credentials_on,
@@ -375,7 +379,6 @@ VALUES (
     $3,
     COALESCE($4, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
 )
-ON CONFLICT (node_id, serial, kind) DO NOTHING
 "#;
 
 const SELECT_ISSUED_CERTIFICATE_SERIALS_SQL: &str = r#"
@@ -1064,13 +1067,101 @@ async fn record_issued_certificate_serial_on(
     let Some(serial) = serial.map(str::trim).filter(|serial| !serial.is_empty()) else {
         return Ok(());
     };
-    sqlx::query(INSERT_ISSUED_CERTIFICATE_SERIAL_SQL)
+    // Issued serials are globally unique across nodes and kinds (ADR-029 §3,
+    // ADR-056 §2) because revocation is keyed by serial alone. An exact retry
+    // of the same row is idempotent; any other holder is a conflict.
+    let existing: Option<(String, String)> = sqlx::query_as(
+        "SELECT node_id, kind FROM node_certificate_issued_serials WHERE serial = ? LIMIT 1",
+    )
+    .bind(serial)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some((existing_node, existing_kind)) = existing {
+        if existing_node == node_id.as_str() && existing_kind == kind {
+            return Ok(());
+        }
+        return Err(StoreError::Conflict {
+            entity: "certificate_serial",
+            id: serial.to_string(),
+            reason: format!(
+                "serial {serial} was already issued to node {existing_node} ({existing_kind}); \
+                 refusing duplicate issuance"
+            ),
+        });
+    }
+    match sqlx::query(INSERT_ISSUED_CERTIFICATE_SERIAL_SQL)
         .bind(node_id.as_str())
         .bind(serial)
         .bind(kind)
         .bind(None::<&str>)
         .execute(&mut *conn)
-        .await?;
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
+            Err(StoreError::Conflict {
+                entity: "certificate_serial",
+                id: serial.to_string(),
+                reason: format!(
+                    "serial {serial} was concurrently issued to another certificate identity; \
+                     refusing duplicate issuance"
+                ),
+            })
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn validate_migration_serials(client_serial: &str, server_serial: &str) -> Result<(), StoreError> {
+    if client_serial.trim().is_empty() || server_serial.trim().is_empty() {
+        return Err(StoreError::InvalidConfiguration {
+            reason: "migration certificate serials must not be empty".into(),
+        });
+    }
+    if client_serial.trim() == server_serial.trim() {
+        return Err(StoreError::InvalidConfiguration {
+            reason: "migration client and server serials must be distinct".into(),
+        });
+    }
+    Ok(())
+}
+
+async fn record_issued_migration_serials_on(
+    conn: &mut sqlx::SqliteConnection,
+    node_id: &NodeId,
+    client_serial: &str,
+    server_serial: &str,
+) -> Result<(), StoreError> {
+    record_issued_certificate_serial_on(conn, node_id, Some(client_serial), "client").await?;
+    record_issued_certificate_serial_on(conn, node_id, Some(server_serial), "server").await?;
+    Ok(())
+}
+
+pub(crate) async fn record_issued_migration_serials_on_conn(
+    conn: &mut sqlx::SqliteConnection,
+    node_id: &str,
+    client_serial: &str,
+    server_serial: &str,
+) -> Result<(), StoreError> {
+    let node_id = NodeId::new(node_id).map_err(|error| StoreError::InvalidConfiguration {
+        reason: format!("invalid node id while recording migration serials: {error}"),
+    })?;
+    record_issued_migration_serials_on(conn, &node_id, client_serial, server_serial).await
+}
+
+fn validate_migration_tls_metadata_for_node(
+    node_id: &NodeId,
+    metadata: &IssuedMigrationTlsMetadata,
+) -> Result<(), StoreError> {
+    validate_issued_migration_tls_metadata(metadata)?;
+    if metadata.node_id != node_id.as_str() {
+        return Err(StoreError::InvalidConfiguration {
+            reason: format!(
+                "issued migration TLS metadata is bound to node {}, not {node_id}",
+                metadata.node_id
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -1931,6 +2022,36 @@ impl NodeRepository {
         })
     }
 
+    /// Record the public serials of a migration client/server leaf pair issued
+    /// to a live node (ADR-056 §2). Serials share the existing append-only
+    /// issuance history and revocation denylist with node identities, so node
+    /// removal and explicit revocation contain migration leaves without a
+    /// schema change.
+    pub async fn record_issued_migration_serials(
+        &self,
+        node_id: &NodeId,
+        client_serial: &str,
+        server_serial: &str,
+    ) -> Result<(), StoreError> {
+        validate_migration_serials(client_serial, server_serial)?;
+        let mut tx = self.pool.begin().await?;
+        let live: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM nodes WHERE node_id = ? AND removed_at IS NULL")
+                .bind(node_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await?;
+        if live.is_none() {
+            tx.rollback().await?;
+            return Err(StoreError::NotFound {
+                entity: "node",
+                id: node_id.to_string(),
+            });
+        }
+        record_issued_migration_serials_on(&mut tx, node_id, client_serial, server_serial).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Every serial ever issued to a node, in issuance order.
     ///
     /// Used by the compromise-revocation containment path and by operators
@@ -1946,6 +2067,20 @@ impl NodeRepository {
                 .bind(node_id.as_str())
                 .fetch_all(&self.pool)
                 .await?;
+        Ok(rows)
+    }
+
+    /// Every serial ever issued by the control plane across all nodes.
+    ///
+    /// Used by certificate issuance to avoid minting a serial that already
+    /// belongs to an issued leaf in the shared revocation history; a serial
+    /// collision would make revocation and audit attribution ambiguous.
+    pub async fn list_all_issued_certificate_serials(&self) -> Result<Vec<String>, StoreError> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT serial FROM node_certificate_issued_serials ORDER BY serial",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows)
     }
 
@@ -2040,6 +2175,38 @@ impl NodeRepository {
         prepared_credential: Option<&PreparedNodeAgentCredential>,
         audit: Option<&AuditOutboxInsert>,
     ) -> Result<NodeCredentialRotationOutcome, StoreError> {
+        self.rotate_certificate_serials_with_proof_credential_and_migration(
+            node_id,
+            expected_client_serial,
+            presented_client_serial,
+            new_client_serial,
+            new_server_serial,
+            prepared_credential,
+            audit,
+            None,
+        )
+        .await
+    }
+
+    /// Rotate certificate serials, optional node-agent credential, and an
+    /// optional migration client/server leaf serial pair in one transaction
+    /// (ADR-056 §2). A lost CAS rolls back everything: neither new node serials,
+    /// the credential, nor migration issuance history are committed.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rotate_certificate_serials_with_proof_credential_and_migration(
+        &self,
+        node_id: &NodeId,
+        expected_client_serial: &str,
+        presented_client_serial: &str,
+        new_client_serial: &str,
+        new_server_serial: Option<&str>,
+        prepared_credential: Option<&PreparedNodeAgentCredential>,
+        audit: Option<&AuditOutboxInsert>,
+        migration_tls: Option<&IssuedMigrationTlsMetadata>,
+    ) -> Result<NodeCredentialRotationOutcome, StoreError> {
+        if let Some(metadata) = migration_tls {
+            validate_migration_tls_metadata_for_node(node_id, metadata)?;
+        }
         let mut tx = self.pool.begin().await?;
         if !Self::rotate_certificate_serials_on(
             &mut tx,
@@ -2063,6 +2230,9 @@ impl NodeRepository {
         record_issued_certificate_serial_on(&mut tx, node_id, Some(new_client_serial), "client")
             .await?;
         record_issued_certificate_serial_on(&mut tx, node_id, new_server_serial, "server").await?;
+        if let Some(metadata) = migration_tls {
+            record_issued_migration_tls_on(&mut tx, metadata).await?;
+        }
         let node_credential = match prepared_credential {
             Some(prepared) => {
                 if prepared.node_id != node_id.as_str() {
@@ -2137,9 +2307,36 @@ impl NodeRepository {
         prepared_credential: Option<&PreparedNodeAgentCredential>,
         audit: Option<&AuditOutboxInsert>,
     ) -> Result<Option<IssuedNodeAgentCredential>, StoreError> {
+        self.update_certificate_serial_with_credential_and_migration(
+            node_id,
+            serial,
+            prepared_credential,
+            audit,
+            None,
+        )
+        .await
+    }
+
+    /// Insecure/dev legacy-row update with optional atomic credential and
+    /// migration serial issuance. A missing node or invalid migration serial
+    /// pair rolls back every write.
+    pub async fn update_certificate_serial_with_credential_and_migration(
+        &self,
+        node_id: &NodeId,
+        serial: &str,
+        prepared_credential: Option<&PreparedNodeAgentCredential>,
+        audit: Option<&AuditOutboxInsert>,
+        migration_tls: Option<&IssuedMigrationTlsMetadata>,
+    ) -> Result<Option<IssuedNodeAgentCredential>, StoreError> {
+        if let Some(metadata) = migration_tls {
+            validate_migration_tls_metadata_for_node(node_id, metadata)?;
+        }
         let mut tx = self.pool.begin().await?;
         Self::update_certificate_serial_on(&mut tx, node_id, serial).await?;
         record_issued_certificate_serial_on(&mut tx, node_id, Some(serial), "client").await?;
+        if let Some(metadata) = migration_tls {
+            record_issued_migration_tls_on(&mut tx, metadata).await?;
+        }
         let node_credential = match prepared_credential {
             Some(prepared) => {
                 if prepared.node_id != node_id.as_str() {

@@ -171,6 +171,103 @@ impl MigrationMode {
     }
 }
 
+/// Fixed fallback destination port for legacy `local_precopy` TCP migration
+/// (mirrors the agent-side legacy fallback).
+pub(crate) const DEFAULT_MIGRATION_PORT: u16 = 49152;
+
+/// Validate a caller-supplied `unix:` migration receiver endpoint.
+///
+/// Only same-node legacy `local_precopy` uses `unix:` endpoints. Requiring an
+/// absolute socket path and rejecting NUL/control bytes fails closed on
+/// malformed or truncated URLs before admission/journaling. The proto
+/// round-trip preserves `receiver_url` unchanged as a dispatch field; the
+/// durable `operations.correlation_id` boundary follows the existing
+/// `receiver_url=` unix suffix contract below, and no TLS secrets, `tls_dir`
+/// paths, certificate material, or fingerprints are ever persisted there.
+pub(crate) fn validate_unix_migration_url(receiver_url: &str) -> Result<(), String> {
+    let Some(path) = receiver_url.strip_prefix("unix:") else {
+        return Err(format!(
+            "receiver_url {receiver_url:?} is not a unix: migration endpoint"
+        ));
+    };
+    if path.is_empty() {
+        return Err("unix migration receiver_url requires a socket path".to_string());
+    }
+    if !path.starts_with('/') {
+        return Err(format!(
+            "unix migration receiver_url {receiver_url:?} must name an absolute socket path"
+        ));
+    }
+    if path.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(format!(
+            "unix migration receiver_url {receiver_url:?} contains a NUL or control byte"
+        ));
+    }
+    Ok(())
+}
+
+fn percent_encode_receiver_url(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        let unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/');
+        if unreserved {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    encoded
+}
+
+fn percent_decode_receiver_url(value: &str) -> Result<String, String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return Err("truncated percent escape in receiver_url".to_string());
+            }
+            let hi = (bytes[index + 1] as char).to_digit(16);
+            let lo = (bytes[index + 2] as char).to_digit(16);
+            let (Some(hi), Some(lo)) = (hi, lo) else {
+                return Err("invalid percent escape in receiver_url".to_string());
+            };
+            decoded.push(((hi << 4) | lo) as u8);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded)
+        .map_err(|_| "receiver_url percent-decodes to invalid UTF-8".to_string())
+}
+
+/// Encode the additive `:receiver_url=` correlation_id suffix for a validated
+/// legacy `unix:` local_precopy endpoint.
+///
+/// The suffix is omitted for every TCP/default request so pre-existing
+/// correlation strings stay byte-identical. The endpoint is percent-encoded
+/// because `:` is the correlation_id key delimiter. Proto round-trips preserve
+/// `receiver_url` on the transient dispatch config, while this durable carrier
+/// stays limited to the validated unix endpoint; no TLS secrets, `tls_dir`
+/// paths, certificates, or fingerprints are ever placed in it.
+pub(crate) fn correlation_receiver_url_suffix(receiver_url: &str) -> Result<String, String> {
+    if receiver_url.is_empty() {
+        return Ok(String::new());
+    }
+    validate_unix_migration_url(receiver_url)?;
+    Ok(format!(
+        ":receiver_url={}",
+        percent_encode_receiver_url(receiver_url)
+    ))
+}
+
 /// Configuration parameters for a migration operation.
 #[derive(Debug, Clone)]
 pub struct MigrationConfig {
@@ -194,6 +291,19 @@ pub struct MigrationConfig {
     /// correlation_id only when it differs from CHV defaults so legacy
     /// correlation strings stay byte-identical.
     pub migration_options: MigrationSendOptions,
+    /// ADR-056: memory-stream transport security. `TLS_REQUIRED` is required
+    /// for every `tcp:` dispatch; `unix:` is unchanged. Never persisted in
+    /// `operations.correlation_id` (filled at dispatch from CP config).
+    pub stream_security: i32,
+    /// ADR-056: public SHA-256 fingerprint of the CP migration CA expected by
+    /// this migration. Not a secret; filled at dispatch from CP startup config.
+    pub migration_tls_ca_sha256: String,
+    /// Dispatch receiver endpoint carried over the RPC (the proto round-trip
+    /// preserves it unchanged). It is not a TLS secret/path carrier: durable
+    /// persistence is limited to the existing validated `unix:` local_precopy
+    /// correlation suffix, while TCP endpoints are derived at dispatch from
+    /// the preflighted destination migration address.
+    pub receiver_url: String,
 }
 
 impl Default for MigrationConfig {
@@ -207,6 +317,9 @@ impl Default for MigrationConfig {
             pause_first: false,
             mode: MigrationMode::LocalPrecopy,
             migration_options: MigrationSendOptions::default(),
+            stream_security: 0,
+            migration_tls_ca_sha256: String::new(),
+            receiver_url: String::new(),
         }
     }
 }
@@ -271,6 +384,9 @@ impl MigrationConfig {
             pause_first: proto.pause_first,
             mode: MigrationMode::from_proto(proto.mode).unwrap_or_default(),
             migration_options: Self::tuning_from_proto(proto)?,
+            stream_security: proto.stream_security,
+            migration_tls_ca_sha256: proto.migration_tls_ca_sha256.clone(),
+            receiver_url: proto.receiver_url.clone(),
         })
     }
 
@@ -286,7 +402,7 @@ impl MigrationConfig {
             volume_authorizations: Vec::new(),
             allow_insecure_unauthenticated: false,
             mode: self.mode.to_proto(),
-            receiver_url: String::new(),
+            receiver_url: self.receiver_url.clone(),
             downtime_ms: Some(self.migration_options.downtime_ms),
             timeout_s: Some(self.migration_options.timeout_s),
             timeout_strategy: Some(match self.migration_options.timeout_strategy {
@@ -294,6 +410,8 @@ impl MigrationConfig {
                 MigrationTimeoutStrategy::Ignore => proto::MigrationTimeoutStrategy::Ignore as i32,
             }),
             connections: Some(self.migration_options.connections),
+            stream_security: self.stream_security,
+            migration_tls_ca_sha256: self.migration_tls_ca_sha256.clone(),
         }
     }
 
@@ -320,6 +438,13 @@ impl MigrationConfig {
     /// CHV default, but a present malformed, out-of-range, or unknown-strategy
     /// token fails closed with a typed [`MigrationTuningError`] instead of
     /// silently running replay with defaults.
+    ///
+    /// ADR-056: the optional `receiver_url=` token is the durable carrier for
+    /// a caller-supplied legacy `unix:` local_precopy endpoint only. It is
+    /// percent-encoded (no `:` delimiter inside), carries no TLS material or
+    /// `tls_dir` path, and fails closed if malformed or if it names a non-unix
+    /// endpoint. TCP destination endpoints are always derived from the
+    /// preflighted advertised address, never from durable caller input.
     pub fn from_correlation_id(corr: &str) -> Result<(String, String, Self), MigrationTuningError> {
         let mut source_node = String::new();
         let mut dest_node = String::new();
@@ -412,7 +537,32 @@ impl MigrationConfig {
                     });
                 }
                 config.migration_options.connections = parsed;
+            } else if let Some(val) = part.strip_prefix("receiver_url=") {
+                if !config.receiver_url.is_empty() {
+                    return Err(MigrationTuningError {
+                        field: "receiver_url",
+                        reason: "duplicate receiver_url token".to_string(),
+                    });
+                }
+                let decoded =
+                    percent_decode_receiver_url(val).map_err(|reason| MigrationTuningError {
+                        field: "receiver_url",
+                        reason,
+                    })?;
+                validate_unix_migration_url(&decoded).map_err(|reason| MigrationTuningError {
+                    field: "receiver_url",
+                    reason,
+                })?;
+                config.receiver_url = decoded;
             }
+        }
+
+        if !config.receiver_url.is_empty() && config.mode != MigrationMode::LocalPrecopy {
+            return Err(MigrationTuningError {
+                field: "receiver_url",
+                reason: "a unix: receiver_url is supported only for local_precopy migration"
+                    .to_string(),
+            });
         }
 
         Ok((source_node, dest_node, config))
@@ -2769,7 +2919,19 @@ const TERMINAL_MIGRATION_REFUSALS: &[&str] = &[
     "MIGRATION_ANTI_AFFINITY",
     "MIGRATION_DEST_CONFLICT",
     "MIGRATION_PRECONDITION_FAILED",
+    chv_common::migration_tls::MIGRATION_TLS_UNSUPPORTED,
+    chv_common::migration_tls::MIGRATION_TLS_MATERIAL_MISSING,
+    chv_common::migration_tls::MIGRATION_TLS_MATERIAL_INVALID,
+    chv_common::migration_tls::MIGRATION_TLS_MATERIAL_EXPIRED,
+    chv_common::migration_tls::MIGRATION_TLS_TRUST_MISMATCH,
 ];
+
+/// Whether `code` is a deterministic migration preflight refusal that must
+/// never be retried or auto-resumed by the dispatcher/reaper (contract §5.1
+/// plus ADR-056 §5 `MIGRATION_TLS_*` codes).
+pub(crate) fn is_terminal_migration_refusal(code: &str) -> bool {
+    TERMINAL_MIGRATION_REFUSALS.contains(&code)
+}
 
 /// Read the durable row for a `MigrateVm` retry and classify it.
 pub(crate) async fn migration_retry_disposition(
@@ -3873,7 +4035,7 @@ pub(crate) async fn notify_overlay_after_migration(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn terminal_migration_refusals_cover_every_contract_5_1_code() {
+    fn terminal_migration_refusals_cover_every_contract_5_1_and_adr_056_tls_code() {
         // chv-live-migration-v1 §5.1 / §6.4: every deterministic preflight
         // refusal code is terminal and must not spend the retry budget.
         for code in [
@@ -3905,6 +4067,23 @@ mod tests {
                 "§5.1 code {code} must be classified terminal"
             );
         }
+    }
+
+    #[test]
+    fn terminal_migration_refusals_cover_all_adr_056_tls_codes_and_handshake_stays_runtime() {
+        for code in chv_common::migration_tls::MIGRATION_TLS_REFUSAL_CODES {
+            assert!(
+                TERMINAL_MIGRATION_REFUSALS.contains(code),
+                "ADR-056 refusal {code} must be classified terminal"
+            );
+            assert!(is_terminal_migration_refusal(code));
+        }
+        assert!(
+            !is_terminal_migration_refusal(
+                chv_common::migration_tls::MIGRATION_TLS_HANDSHAKE_FAILED
+            ),
+            "the runtime post-send handshake failure is not a preflight refusal"
+        );
     }
 
     use super::*;
@@ -4189,12 +4368,114 @@ mod tests {
         let config = MigrationConfig::from_proto(&decoded)
             .expect("absent additive tuning fields must default");
         assert_eq!(config.mode, MigrationMode::SharedStorageMemory);
+        assert_eq!(
+            config.receiver_url, "tcp://10.0.0.9:49160",
+            "receiver_url is a transient dispatch field carried in the RPC config"
+        );
         let out = config.to_proto();
         assert_eq!(out.mode, proto::MigrationMode::SharedStorageMemory as i32);
         assert_eq!(
-            out.receiver_url, "",
-            "receiver_url is a transient dispatch field, not persisted config"
+            out.receiver_url, "tcp://10.0.0.9:49160",
+            "receiver_url is injected at dispatch and carried over the RPC only"
         );
+        let tuning_suffix = correlation_tuning_suffix(&config.migration_options);
+        assert!(
+            !tuning_suffix.contains("receiver_url")
+                && !tuning_suffix.contains("stream_security")
+                && !tuning_suffix.contains("migration_tls"),
+            "transient dispatch fields must not persist in correlation_id: {tuning_suffix}"
+        );
+        let serialized_correlation = format!(
+            "source=node-a:dest=node-b:pause_first=true{suffix}",
+            suffix = tuning_suffix
+        );
+        for forbidden in [
+            "receiver_url",
+            "stream_security",
+            "migration_tls",
+            "tls_dir",
+            "BEGIN CERTIFICATE",
+            "PRIVATE KEY",
+        ] {
+            assert!(
+                !serialized_correlation.contains(forbidden),
+                "correlation serialization must not carry transient/TLS field {forbidden}: \
+                 {serialized_correlation}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_migration_unix_receiver_url_correlation_suffix_round_trips_and_fails_closed() {
+        assert_eq!(correlation_receiver_url_suffix("").expect("empty"), "");
+
+        for unix_url in [
+            "unix:///tmp/chv-migration.sock",
+            "unix:/run/chv/mig.sock",
+            "unix:/run/chv/mig with:colon.sock",
+        ] {
+            let suffix = correlation_receiver_url_suffix(unix_url).expect("valid unix url");
+            assert!(suffix.starts_with(":receiver_url="), "{suffix}");
+            assert!(
+                !suffix.contains(":receiver_url=unix:"),
+                "scheme must be encoded"
+            );
+            assert!(!suffix.contains("stream_security"));
+            assert!(!suffix.contains("migration_tls"));
+            for forbidden in ["tls_dir", "ca_sha256", "BEGIN CERTIFICATE", "PRIVATE KEY"] {
+                assert!(
+                    !suffix.contains(forbidden),
+                    "unix correlation suffix must not carry TLS field {forbidden}: {suffix}"
+                );
+            }
+            let corr =
+                format!("source=node-a:dest=node-b:pause_first=true:mode=local_precopy{suffix}");
+            let (source, dest, config) =
+                MigrationConfig::from_correlation_id(&corr).expect("round-trip unix url");
+            assert_eq!(source, "node-a");
+            assert_eq!(dest, "node-b");
+            assert!(config.pause_first);
+            assert_eq!(config.mode, MigrationMode::LocalPrecopy);
+            assert_eq!(
+                config.receiver_url, unix_url,
+                "caller unix endpoint must survive the durable carrier byte-identically"
+            );
+            assert_eq!(config.stream_security, 0);
+            assert!(config.migration_tls_ca_sha256.is_empty());
+        }
+
+        for bad_url in [
+            "unix:",
+            "unix:relative.sock",
+            "tcp://10.44.0.12:49152",
+            "http://example.invalid",
+            "unix:/run/bad\0.sock",
+        ] {
+            assert!(
+                correlation_receiver_url_suffix(bad_url).is_err(),
+                "malformed/unsupported receiver_url must fail suffix encoding: {bad_url:?}"
+            );
+        }
+
+        for bad_corr in [
+            "source=a:dest=b:mode=local_precopy:receiver_url=unix",
+            "source=a:dest=b:mode=local_precopy:receiver_url=unix%3Arelative",
+            "source=a:dest=b:mode=local_precopy:receiver_url=unix%3A",
+            "source=a:dest=b:mode=local_precopy:receiver_url=unix%3A%2",
+            "source=a:dest=b:mode=local_precopy:receiver_url=unix%3A%ZZ",
+            "source=a:dest=b:mode=local_precopy:receiver_url=tcp%3A%2F%2F10.44.0.12%3A49152",
+            "source=a:dest=b:mode=shared_storage_memory:receiver_url=unix%3A%2Frun%2Fr.sock",
+        ] {
+            let error = MigrationConfig::from_correlation_id(bad_corr).expect_err(&format!(
+                "malformed persisted receiver_url must fail: {bad_corr}"
+            ));
+            assert_eq!(error.field, "receiver_url", "{bad_corr}");
+        }
+        let duplicate = "source=a:dest=b:mode=local_precopy:\
+                         receiver_url=unix%3A%2Fa.sock:receiver_url=unix%3A%2Fb.sock";
+        let error = MigrationConfig::from_correlation_id(duplicate)
+            .expect_err("duplicate receiver_url token must fail closed");
+        assert_eq!(error.field, "receiver_url");
     }
 
     #[test]

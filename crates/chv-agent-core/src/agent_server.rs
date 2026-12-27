@@ -652,6 +652,10 @@ pub struct AgentServer {
     /// migration destination on this node. Never defaulted to a management
     /// address or `0.0.0.0`.
     pub migration_advertise_addr: Option<Ipv4Addr>,
+    /// ADR-056 agent-side materializer for confined per-migration TLS
+    /// snapshots (both legacy and Core-managed lanes).
+    migration_tls_materializer:
+        Option<Arc<dyn chv_agent_runtime_ch::migration_tls::MigrationTlsMaterializer>>,
     /// Test-only seam for the Core destination receiver allocator. Production
     /// always binds through [`crate::migration::prepare_destination_receiver`];
     /// handler tests need a deterministic non-loopback advertised address that
@@ -954,6 +958,7 @@ impl AgentServer {
             allow_insecure_migration_dispatch: false,
             volume_leases: None,
             migration_advertise_addr: None,
+            migration_tls_materializer: None,
             #[cfg(test)]
             migration_receiver_test_binder: None,
             #[cfg(test)]
@@ -992,6 +997,60 @@ impl AgentServer {
     pub fn with_migration_advertise_addr(mut self, advertise_addr: Option<Ipv4Addr>) -> Self {
         self.migration_advertise_addr = advertise_addr;
         self
+    }
+
+    /// Install the ADR-056 migration TLS materializer used by migration
+    /// admission and receive/send materialization.
+    pub fn with_migration_tls_materializer(
+        mut self,
+        materializer: Arc<dyn chv_agent_runtime_ch::migration_tls::MigrationTlsMaterializer>,
+    ) -> Self {
+        self.migration_tls_materializer = Some(materializer);
+        self
+    }
+
+    /// Validate the ADR-056 `MigrationConfig` TLS fields and materialize the
+    /// role snapshot. Returns `None` only for a `unix:` destination URL.
+    async fn materialize_migration_tls_for_legacy(
+        &self,
+        vm_id: &str,
+        migration_id: &str,
+        role: &str,
+        receiver_url: &str,
+        config: Option<&proto::MigrationConfig>,
+    ) -> Result<Option<String>, ChvError> {
+        let (stream_security, ca_sha256) = match config {
+            Some(config) => (
+                config.stream_security,
+                config.migration_tls_ca_sha256.as_str(),
+            ),
+            None => (0, ""),
+        };
+        let expected = crate::migration_tls_material::validate_migration_tls_config(
+            receiver_url,
+            stream_security,
+            ca_sha256,
+        )
+        .map_err(crate::migration_tls_material::MigrationTlsMaterialError::into_chv_error)?;
+        let Some(expected) = expected else {
+            return Ok(None);
+        };
+        let materializer =
+            self.migration_tls_materializer
+                .as_ref()
+                .ok_or_else(|| ChvError::Precondition {
+                    code: chv_common::migration_tls::MIGRATION_TLS_UNSUPPORTED.to_string(),
+                    reason: "this agent has no migration TLS identity materializer configured"
+                        .to_string(),
+                })?;
+        let dir = materializer
+            .materialize(vm_id, migration_id, role, &expected)
+            .await?;
+        let text = dir.to_str().ok_or_else(|| ChvError::InvalidArgument {
+            field: "migration_tls_dir".to_string(),
+            reason: "materialized migration TLS path is not valid UTF-8".to_string(),
+        })?;
+        Ok(Some(text.to_string()))
     }
 
     /// Acquire the CP grant an `nfs` open must present. Non-`nfs` classes
@@ -3351,6 +3410,15 @@ fn migration_send_options_from_proto(
 /// helper guarantees such validation errors are reported to legacy clients as
 /// `invalid_argument` instead of a 500 for *every* lifecycle handler — not
 /// just the ones that happen to carry the `Invalid` arm inline.
+fn migration_tls_refusal_status(error: ChvError) -> Status {
+    match error {
+        ChvError::Precondition { code, reason } => {
+            Status::failed_precondition(format!("{code}: {reason}"))
+        }
+        other => Status::failed_precondition(other.to_string()),
+    }
+}
+
 /// Build the source-side disk pre-copy config for a `MigrateVm` dispatch.
 ///
 /// E09 (live-migration spec §5.5/§5.6, ADR-033 D-CL2): shared-storage mode
@@ -3399,6 +3467,7 @@ fn build_source_disk_config(
         // a local-pre-copy concept; shared mode is never pause-first.
         pause_first: !shared_storage && config.is_some_and(|config| config.pause_first),
         migration_options,
+        migration_tls_dir: None,
     }
 }
 
@@ -9731,7 +9800,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 let allow_insecure_unauthenticated =
                     cp_requested_insecure && self.allow_insecure_migration_dispatch;
 
-                let disk_config = build_source_disk_config(
+                let mut disk_config = build_source_disk_config(
                     inner.config.as_ref(),
                     attached_volumes,
                     &dest_host,
@@ -9816,6 +9885,23 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     }
                 }
 
+                let migration_id = if inner.migration_id.is_empty() {
+                    operation_id.as_str()
+                } else {
+                    inner.migration_id.as_str()
+                };
+                let migration_tls_dir = self
+                    .materialize_migration_tls_for_legacy(
+                        &vm_id,
+                        migration_id,
+                        chv_common::migration_tls::MIGRATION_TLS_SOURCE_ROLE,
+                        &destination_url,
+                        inner.config.as_ref(),
+                    )
+                    .await
+                    .map_err(migration_tls_refusal_status)?;
+                disk_config.migration_tls_dir = migration_tls_dir.clone();
+
                 // Build a progress reporter that enqueues migration progress to the
                 // control plane via the cache's pending message queue.
                 let cache_for_reporter = self.cache.clone();
@@ -9847,6 +9933,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 let transfer_for_task = transfer.clone();
                 let registry = self.migration_tasks.clone();
                 let op_id_for_task = operation_id.clone();
+                let migration_id_for_task = migration_id.to_string();
                 let op_id_for_log = operation_id.clone();
                 let node_id_for_task = my_node_id.clone();
                 let cancel_for_task = cancel_token.clone();
@@ -9869,11 +9956,15 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 let node_id_for_failure = my_node_id.clone();
                 let vm_id_for_failure = vm_id.clone();
                 let op_id_for_failure = operation_id.clone();
+                let tls_cleanup_materializer = self.migration_tls_materializer.clone();
+                let tls_cleanup_dir = migration_tls_dir.clone();
                 let handle = tokio::spawn(async move {
-                    crate::migration::source_migration_with_disk_precopy(
+                    let transfer_for_cleanup = transfer_for_task.clone();
+                    let result = crate::migration::source_migration_with_disk_precopy(
                         vm_runtime,
                         vm_id,
                         op_id_for_task,
+                        migration_id_for_task,
                         node_id_for_task,
                         destination_url,
                         disk_config,
@@ -9883,7 +9974,25 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                         intent_sink,
                         migration_power,
                     )
-                    .await
+                    .await;
+                    // ADR-056 §3: remove the source snapshot only after a
+                    // definite terminal return (success, pre-send refusal, or
+                    // typed source-resumed/timeout-cancel). A sealed unknown
+                    // transfer may still be referenced by CH; retain it.
+                    if !transfer_for_cleanup.is_unknown() {
+                        if let (Some(dir), Some(materializer)) = (
+                            tls_cleanup_dir.as_deref(),
+                            tls_cleanup_materializer.as_ref(),
+                        ) {
+                            materializer
+                                .cleanup(
+                                    std::path::Path::new(dir),
+                                    chv_common::migration_tls::MIGRATION_TLS_SOURCE_ROLE,
+                                )
+                                .await;
+                        }
+                    }
+                    result
                 });
                 let abort_handle = handle.abort_handle();
                 self.migration_tasks.insert_with_transfer_window(
@@ -10001,10 +10110,12 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     }
                 }
                 // Destination agent: open receive-migration socket bound
-                // exactly to `[migration] advertise_address` (E09 §5.7). The
-                // memory stream is plaintext TCP; a wildcard bind or a guessed
-                // management/interface address would expose it outside the
-                // exclusive migration segment, so absence fails closed.
+                // exactly to `[migration] advertise_address` (E09 §5.7).
+                // ADR-056 requires native mTLS for the memory stream, but D-CL7
+                // isolation still applies; a wildcard bind or a guessed
+                // management/interface address would expose the endpoint
+                // outside the exclusive migration segment, so absence fails
+                // closed.
                 let Some(bind_addr) = self.migration_advertise_addr else {
                     let error = ChvError::InvalidArgument {
                         field: "[migration] advertise_address".to_string(),
@@ -10034,6 +10145,21 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 drop(probe_listener);
                 let receiver_url = crate::migration::build_receiver_url(bind_addr, port);
                 receiver_url_for_ack = receiver_url.clone();
+                let migration_id = if inner.migration_id.is_empty() {
+                    operation_id.as_str()
+                } else {
+                    inner.migration_id.as_str()
+                };
+                let migration_tls_dir = self
+                    .materialize_migration_tls_for_legacy(
+                        &vm_id,
+                        migration_id,
+                        chv_common::migration_tls::MIGRATION_TLS_DESTINATION_ROLE,
+                        &receiver_url,
+                        inner.config.as_ref(),
+                    )
+                    .await
+                    .map_err(migration_tls_refusal_status)?;
 
                 tracing::info!(
                     vm_id = %vm_id,
@@ -10061,11 +10187,14 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     self.cache_path.clone(),
                     self.vm_lifecycle_locks.clone(),
                 ));
-                let handle = crate::migration::spawn_destination_migration(
+                let handle = crate::migration::spawn_destination_migration_with_tls(
                     vm_runtime,
                     vm_id,
                     operation_id.clone(),
+                    migration_id.to_string(),
                     receiver_url,
+                    migration_tls_dir,
+                    self.migration_tls_materializer.clone(),
                     transfer_for_task,
                     migration_power,
                 );
@@ -11606,6 +11735,41 @@ mod tests {
         test_server_with_runtime_dir(std::path::PathBuf::from("/var/lib/chv/agent"))
     }
 
+    struct TestMigrationTlsMaterializer {
+        root: std::path::PathBuf,
+    }
+
+    impl TestMigrationTlsMaterializer {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            Self { root: dir.keep() }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl chv_agent_runtime_ch::migration_tls::MigrationTlsMaterializer
+        for TestMigrationTlsMaterializer
+    {
+        async fn materialize(
+            &self,
+            vm_id: &str,
+            migration_id: &str,
+            role: &str,
+            _expected_ca_sha256: &str,
+        ) -> Result<std::path::PathBuf, ChvError> {
+            let dir = self
+                .root
+                .join("migration-tls")
+                .join(vm_id)
+                .join(migration_id)
+                .join(role);
+            std::fs::create_dir_all(&dir).unwrap();
+            Ok(dir)
+        }
+
+        async fn cleanup(&self, _tls_dir: &std::path::Path, _role: &str) {}
+    }
+
     /// A server over a retained mock runtime so a test can inspect the
     /// `AddDiskParams` the handler built (#985). The temp dir keeps the
     /// runtime/stord paths inside the test's lifetime; no stord connection is
@@ -12910,7 +13074,8 @@ mod tests {
             std::path::PathBuf::from("/var/lib/chv/agent"),
         )
         .with_authority_mode(AgentAuthorityMode::Legacy)
-        .with_migration_advertise_addr(Some(std::net::Ipv4Addr::LOCALHOST));
+        .with_migration_advertise_addr(Some(std::net::Ipv4Addr::LOCALHOST))
+        .with_migration_tls_materializer(Arc::new(TestMigrationTlsMaterializer::new()));
 
         let req = proto::MigrateVmRequest {
             meta: Some(test_meta("1")),
@@ -12918,7 +13083,11 @@ mod tests {
             vm_id: "vm-1".to_string(),
             source_node_id: "node-2".to_string(),
             destination_node_id: "node-1".to_string(),
-            config: None,
+            config: Some(proto::MigrationConfig {
+                stream_security: chv_common::migration_tls::MIGRATION_STREAM_SECURITY_TLS_REQUIRED,
+                migration_tls_ca_sha256: "a".repeat(64),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let ack = proto::lifecycle_service_server::LifecycleService::migrate_vm(
@@ -13113,7 +13282,8 @@ mod tests {
             None,
             dir.path().to_path_buf(),
         )
-        .with_authority_mode(AgentAuthorityMode::Legacy);
+        .with_authority_mode(AgentAuthorityMode::Legacy)
+        .with_migration_tls_materializer(Arc::new(TestMigrationTlsMaterializer::new()));
 
         let req = proto::MigrateVmRequest {
             meta: Some(test_meta("1")),
@@ -13121,7 +13291,12 @@ mod tests {
             vm_id: "vm-1".to_string(),
             source_node_id: "node-1".to_string(),
             destination_node_id: "node-2".to_string(),
-            config: None,
+            config: Some(proto::MigrationConfig {
+                receiver_url: "tcp://10.0.0.2:49152".to_string(),
+                stream_security: chv_common::migration_tls::MIGRATION_STREAM_SECURITY_TLS_REQUIRED,
+                migration_tls_ca_sha256: "a".repeat(64),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         proto::lifecycle_service_server::LifecycleService::migrate_vm(&server, Request::new(req))
@@ -27387,6 +27562,8 @@ mod tests {
                         timeout_s: None,
                         timeout_strategy: None,
                         connections: None,
+                        stream_security: 0,
+                        migration_tls_ca_sha256: String::new(),
                     },
                 )
             }
@@ -33076,6 +33253,8 @@ mod tests {
                 } else {
                     String::new()
                 },
+                stream_security: chv_common::migration_tls::MIGRATION_STREAM_SECURITY_TLS_REQUIRED,
+                migration_tls_ca_sha256: "a".repeat(64),
                 ..Default::default()
             }),
             migration_id: migration_id.to_string(),
@@ -35203,6 +35382,8 @@ mod tests {
                     timeout_s: None,
                     timeout_strategy: None,
                     connections: None,
+                    stream_security: 0,
+                    migration_tls_ca_sha256: String::new(),
                 },
             })
             .await

@@ -404,9 +404,11 @@ The CHV agent uses direct HTTP requests; operators can use `ch-remote` for manua
    certificate SAN; the server verifies the client chain against `ca-cert.pem`
    (no client CN/node-id pinning in v53). Private keys should be mode `0600`.
    CHV adoption is governed by
-   [ADR-056](../adr/056-migration-memory-stream-tls.md) (design-only until
-   L3b; the current CHV tree still sends `tcp:` plaintext under mandatory D-CL7
-   isolation, and `unix:` is unchanged).
+   [ADR-056](../adr/056-migration-memory-stream-tls.md) (implemented
+   fail-closed in #1246; unqualified). The current tree requires native mTLS
+   for every `tcp:` stream under mandatory D-CL7 isolation with no plaintext
+   fallback; live nested-KVM/packet-capture qualification is still pending, and
+   `unix:` is unchanged.
 
 ## CHV dual VM boot model (ADR-022 / boot contract v1)
 

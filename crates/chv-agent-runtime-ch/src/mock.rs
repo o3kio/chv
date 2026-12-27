@@ -720,6 +720,7 @@ impl HostResourceController for MockHostResourceController {
             return Err(error);
         }
         self.begin_step("standby_open")?;
+        let pause_key = self.next_step_key("standby_open");
         self.record("standby_open", volume_id);
         self.standby_open_calls.lock().unwrap().push((
             volume_id.to_string(),
@@ -731,6 +732,7 @@ impl HostResourceController for MockHostResourceController {
             .lock()
             .unwrap()
             .insert(volume_id.to_string(), MockStandbyHintState::Prepared);
+        self.pause_if_step(&pause_key).await;
         Ok((
             volume_id.to_string(),
             format!("standby-handle-{volume_id}"),
@@ -1331,6 +1333,12 @@ pub struct MockCloudHypervisorAdapter {
     /// Fires when a `create_vm` call parks (the stored permit makes
     /// `notified()` deterministic regardless of await ordering).
     pub create_parked: Arc<tokio::sync::Notify>,
+    /// One-shot deterministic pause after `create_vm` has recorded the VM but
+    /// before it returns; lets a test inject an authority failure between the
+    /// standby VMM creation and a subsequent cancellation poll.
+    pub create_vm_return_pause: Arc<Mutex<bool>>,
+    pub create_vm_return_pause_started: Arc<tokio::sync::Notify>,
+    pub create_vm_return_pause_release: Arc<tokio::sync::Notify>,
     /// When true, `create_vm` fails deterministically (a generic `Internal`
     /// effect failure) WITHOUT recording the VM. Used to pin that a create
     /// path unwinds the volumes it already opened+attached when the runtime
@@ -1380,6 +1388,17 @@ pub struct MockCloudHypervisorAdapter {
     /// not prove the sender stopped. Send-only: destination semantics are
     /// unchanged.
     pub migration_backend_unavailable: Arc<Mutex<bool>>,
+    /// When true, `send_migration` returns the ADR-056 typed source
+    /// `MIGRATION_TLS_HANDSHAKE_FAILED` precondition (observed source-running
+    /// proof) while leaving the source VM Running.
+    pub migration_source_handshake_failure: Arc<Mutex<bool>>,
+    /// When true, `receive_migration` returns the destination-only
+    /// `ChvError::MigrationTlsHandshakeFailed` classification (not the
+    /// source-proof precondition) without starting/altering the standby VM.
+    pub migration_destination_handshake_failure: Arc<Mutex<bool>>,
+    /// Migration TLS `tls_dir` arguments in call order:
+    /// `send:<vm>:<tls_dir-or->`, `receive:<vm>:<tls_dir-or->`.
+    pub migration_tls_dirs: Arc<Mutex<Vec<String>>>,
     /// Migration adapter invocations in call order:
     /// `send:<vm>:<url>:<op>`, `receive:<vm>:<url>:<op>`,
     /// `ready:<url>`. Allows tests to prove a refusal/cancel never reached
@@ -1407,6 +1426,13 @@ pub struct MockCloudHypervisorAdapter {
     pub migration_receive_aborted: Arc<MigrationAbortSignal>,
     /// Fires once a parked `receive_migration` exits (release or abort).
     pub migration_receive_finished: Arc<tokio::sync::Notify>,
+    /// One-shot deterministic hold inside `receive_migration` after standby
+    /// deletion aborts the parked call and before the receive task returns.
+    /// Proves the runtime never deletes the destination TLS snapshot while
+    /// the CH receive call is still in flight.
+    pub migration_receive_hold_after_abort: Arc<Mutex<bool>>,
+    pub migration_receive_abort_held: Arc<tokio::sync::Notify>,
+    pub migration_receive_abort_release: Arc<tokio::sync::Notify>,
     /// One-shot deterministic park inside `send_migration` after the call is
     /// recorded and before it returns: `migration_send_started` fires and the
     /// call waits for `migration_send_release`. Lets tests inspect durable
@@ -1805,6 +1831,19 @@ impl MockCloudHypervisorAdapter {
         *self.migration_receive_ready_park.lock().unwrap() = true;
     }
 
+    /// Hold the next aborted parked `receive_migration` call after abort is
+    /// observed and before it returns. One-shot; the caller resumes it with
+    /// `migration_receive_abort_release`.
+    pub fn hold_next_migration_receive_after_abort(&self) {
+        *self.migration_receive_hold_after_abort.lock().unwrap() = true;
+    }
+
+    /// Pause the next `create_vm` after the standby VM is recorded and before
+    /// the call returns. One-shot; resume with `create_vm_return_pause_release`.
+    pub fn pause_next_create_vm_return(&self) {
+        *self.create_vm_return_pause.lock().unwrap() = true;
+    }
+
     /// Seed a VM with an explicit `vm_info` state. Used by lease-enforcement
     /// tests to distinguish a running guest from an already paused/stopped
     /// one without driving a full create.
@@ -1903,6 +1942,10 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             .lock()
             .unwrap()
             .insert(config.vm_id.clone(), state);
+        if std::mem::take(&mut *self.create_vm_return_pause.lock().unwrap()) {
+            self.create_vm_return_pause_started.notify_one();
+            self.create_vm_return_pause_release.notified().await;
+        }
         Ok(config.vm_id.clone())
     }
 
@@ -2869,12 +2912,18 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         vm_id: &str,
         destination_url: &str,
         options: &chv_common::migration_tuning::MigrationSendOptions,
+        tls_dir: Option<&str>,
         operation_id: Option<&str>,
+        _migration_id: Option<&str>,
     ) -> Result<(), ChvError> {
         self.migration_calls.lock().unwrap().push(format!(
             "send:{vm_id}:{destination_url}:{}",
             operation_id.unwrap_or("-")
         ));
+        self.migration_tls_dirs
+            .lock()
+            .unwrap()
+            .push(format!("send:{vm_id}:{}", tls_dir.unwrap_or("-")));
         self.migration_send_options.lock().unwrap().push(*options);
         if std::mem::take(&mut *self.migration_send_park.lock().unwrap()) {
             self.migration_send_started.notify_one();
@@ -2918,6 +2967,16 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
                 vm_id: vm_id.to_string(),
             });
         }
+        if *self.migration_source_handshake_failure.lock().unwrap() {
+            return Err(ChvError::Precondition {
+                code: chv_common::migration_tls::MIGRATION_TLS_HANDSHAKE_FAILED.to_string(),
+                reason: format!(
+                    "role=source stage=tls_handshake peer={destination_url} migration_id={} operation_id={} classification=unknown_ca observed_source_running=true",
+                    _migration_id.unwrap_or("-"),
+                    operation_id.unwrap_or("-")
+                ),
+            });
+        }
         if self.vms.lock().unwrap().contains_key(vm_id) {
             self.vm_states
                 .lock()
@@ -2931,12 +2990,18 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         &self,
         vm_id: &str,
         receiver_url: &str,
+        tls_dir: Option<&str>,
         operation_id: Option<&str>,
+        _migration_id: Option<&str>,
     ) -> Result<(), ChvError> {
         self.migration_calls.lock().unwrap().push(format!(
             "receive:{vm_id}:{receiver_url}:{}",
             operation_id.unwrap_or("-")
         ));
+        self.migration_tls_dirs
+            .lock()
+            .unwrap()
+            .push(format!("receive:{vm_id}:{}", tls_dir.unwrap_or("-")));
         let mut abort = self.migration_receive_aborted.subscribe();
         let abort_seen = *abort.borrow();
         if std::mem::take(&mut *self.migration_receive_park.lock().unwrap()) {
@@ -2944,6 +3009,10 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             tokio::select! {
                 _ = self.migration_receive_release.notified() => {}
                 _ = wait_for_abort(&mut abort, abort_seen) => {
+                    if std::mem::take(&mut *self.migration_receive_hold_after_abort.lock().unwrap()) {
+                        self.migration_receive_abort_held.notify_one();
+                        self.migration_receive_abort_release.notified().await;
+                    }
                     self.migration_receive_finished.notify_one();
                     return Err(ChvError::NotFound {
                         resource: "vm".to_string(),
@@ -2968,6 +3037,17 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         if *self.migration_definitive_failure.lock().unwrap() {
             return Err(ChvError::Internal {
                 reason: "receive-migration failed (mock)".to_string(),
+            });
+        }
+        if *self.migration_destination_handshake_failure.lock().unwrap() {
+            return Err(ChvError::MigrationTlsHandshakeFailed {
+                vm_id: vm_id.to_string(),
+                classification: "unknown_ca".to_string(),
+                reason: format!(
+                    "role=destination stage=tls_handshake peer={receiver_url} migration_id={} operation_id={} classification=unknown_ca",
+                    _migration_id.unwrap_or("-"),
+                    operation_id.unwrap_or("-")
+                ),
             });
         }
         if self.vms.lock().unwrap().contains_key(vm_id) {

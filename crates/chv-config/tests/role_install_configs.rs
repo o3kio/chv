@@ -58,6 +58,23 @@ fn generated_control_plane_config_passes_the_multi_host_gates() {
     assert!(tls.client_ca_path.is_some());
     assert!(tls.ca_cert_path.is_some());
     assert!(tls.ca_key_path.is_some());
+    let migration = cfg.migration;
+    assert!(
+        migration
+            .ca_cert_path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("migration-ca.crt")),
+        "role install must configure the ADR-056 migration CA cert: {:?}",
+        migration.ca_cert_path
+    );
+    assert!(
+        migration
+            .ca_key_path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("migration-ca.key")),
+        "role install must configure the ADR-056 migration CA key on the control plane: {:?}",
+        migration.ca_key_path
+    );
 }
 
 #[test]

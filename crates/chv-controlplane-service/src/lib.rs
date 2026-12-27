@@ -22,6 +22,7 @@ mod migration_boot_identity;
 mod migration_core;
 mod migration_reaper;
 mod migration_shared;
+pub mod migration_tls;
 mod netbox_projection_worker;
 // Entirely behind the feature: default-feature builds never see the
 // module (ADR-024's compile-time half of the plain-HTTP double gate).
@@ -73,6 +74,10 @@ pub use inventory::{InventoryService, InventoryServiceImplementation};
 pub use lifecycle::{LifecycleService, LifecycleServiceImplementation};
 pub use migration::{MigrationRecoveryReport, MigrationRegistry, RecoveredMigration};
 pub use migration_reaper::MigrationReaper;
+pub use migration_tls::{
+    is_migration_tls_refusal_code, preflight_migration_tls, MigrationCertificateIssuer,
+    MigrationTlsIssuer, MigrationTlsPolicy,
+};
 pub use netbox_projection_worker::NetboxProjectionWorker;
 pub use node_client::NodeClient;
 pub use node_client_pool::NodeClientPool;

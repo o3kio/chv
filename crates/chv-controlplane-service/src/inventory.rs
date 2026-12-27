@@ -2,9 +2,9 @@ use crate::error::ControlPlaneServiceError;
 use async_trait::async_trait;
 use chv_config::DeploymentTopology;
 use chv_controlplane_store::{
-    MigrationEndpointInput, MigrationEndpointRepository, NfsMountInput, NfsMountRepository,
-    NfsMountStatus, NodeInventoryInput, NodeRepository, NodeVersionInput, VtepRepository,
-    NFS_MOUNT_FUTURE_SKEW_MS,
+    MigrationEndpointInput, MigrationEndpointRepository, MigrationTlsMetadataRepository,
+    NfsMountInput, NfsMountRepository, NfsMountStatus, NodeInventoryInput, NodeRepository,
+    NodeVersionInput, VtepRepository, NFS_MOUNT_FUTURE_SKEW_MS,
 };
 use chv_controlplane_types::domain::NodeId;
 use chv_controlplane_types::transport::{NodeEndpoint, NodeTransport};
@@ -38,6 +38,7 @@ pub struct InventoryServiceImplementation {
     vtep_repo: VtepRepository,
     nfs_mount_repo: NfsMountRepository,
     migration_endpoint_repo: MigrationEndpointRepository,
+    migration_tls_metadata_repo: MigrationTlsMetadataRepository,
     deployment_topology: DeploymentTopology,
 }
 
@@ -48,11 +49,14 @@ impl InventoryServiceImplementation {
         nfs_mount_repo: NfsMountRepository,
     ) -> Self {
         let migration_endpoint_repo = MigrationEndpointRepository::new(node_repo.pool().clone());
+        let migration_tls_metadata_repo =
+            MigrationTlsMetadataRepository::new(node_repo.pool().clone());
         Self {
             node_repo,
             vtep_repo,
             nfs_mount_repo,
             migration_endpoint_repo,
+            migration_tls_metadata_repo,
             deployment_topology: DeploymentTopology::SingleHost,
         }
     }
@@ -404,6 +408,27 @@ impl InventoryService for InventoryServiceImplementation {
                     validated_unix_ms: now,
                 })
                 .await?;
+        }
+
+        // ADR-056: persist only public migration identity/material metadata
+        // for preflight. Withdrawal is a delete so stale material never
+        // outlives the report that stopped carrying it. Never stores PEM,
+        // private keys, or CSR bodies.
+        match inventory.migration_tls.as_ref() {
+            Some(reported) => {
+                let metadata = crate::migration_tls::migration_tls_metadata_from_proto(reported);
+                let json = serde_json::to_string(&metadata).map_err(|error| {
+                    ControlPlaneServiceError::Internal(format!(
+                        "failed to serialize migration TLS metadata: {error}"
+                    ))
+                })?;
+                self.migration_tls_metadata_repo
+                    .upsert(&node_id, &json)
+                    .await?;
+            }
+            None => {
+                self.migration_tls_metadata_repo.delete(&node_id).await?;
+            }
         }
 
         // Re-sync the node's fabric identity (ADR-021 §5) on every periodic

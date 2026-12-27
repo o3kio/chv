@@ -4,9 +4,11 @@
 # Runs the shipped generators and the role-install config renderer against a
 # temporary directory. No root, network, systemd, or KVM is needed.
 #
-#   - the three CAs are distinct;
+#   - the four CAs (node, CP server, CP client, migration) are distinct and
+#     have distinct public keys;
 #   - cp-server carries the dialled IP (and optional DNS) and serverAuth;
-#   - cp-server/cp-client do NOT verify against the node CA;
+#   - cp-server/cp-client do NOT verify against the node or migration CA;
+#   - --refresh-leaves preserves all CAs and adds a missing legacy migration CA;
 #   - private keys are 0600 and certificates are 0644;
 #   - one bootstrap certificate names exactly one node id and chains to the
 #     node CA with clientAuth;
@@ -59,13 +61,16 @@ PKI="$TMP/pki"
 "${REPO_ROOT}/scripts/gen-multi-host-pki.sh" "$PKI" "$CP_IP" "$CP_DNS" >/dev/null
 
 for f in node-ca.crt node-ca.key cp-server-ca.crt cp-client-ca.crt \
+    migration-ca.crt migration-ca.key \
     cp-server.crt cp-server.key cp-client.crt cp-client.key; do
     [ -s "$PKI/$f" ] || FAIL "missing $PKI/$f"
 done
 expect_mode "$PKI/node-ca.key" 600
 expect_mode "$PKI/cp-server.key" 600
+expect_mode "$PKI/migration-ca.key" 600
 expect_mode "$PKI/cp-server.crt" 644
 expect_mode "$PKI/node-ca.crt" 644
+expect_mode "$PKI/migration-ca.crt" 644
 
 # The generator's 0600 keys are transient staging state. Assert the installer's
 # final installed modes/ownership: CP runs as User=chv and must read the keys.
@@ -79,11 +84,13 @@ expect_mode "$PKI/node-ca.crt" 644
 expect_mode "$PKI/node-ca.key" 640
 expect_mode "$PKI/cp-server.key" 640
 expect_mode "$PKI/cp-client.key" 640
+expect_mode "$PKI/migration-ca.key" 640
 expect_mode "$PKI/cp-server.crt" 644
 expect_mode "$PKI/cp-server-ca.crt" 644
+expect_mode "$PKI/migration-ca.crt" 644
 if [ "$(id -u)" -eq 0 ]; then
     want_owner="root:$(id -gn)"
-    for f in node-ca.key cp-server.key cp-server.crt; do
+    for f in node-ca.key cp-server.key cp-client.key migration-ca.key cp-server.crt; do
         got_owner="$(stat -c '%U:%G' "$PKI/$f")"
         [ "$got_owner" = "$want_owner" ] \
             && pass "$f installed owner $got_owner" \
@@ -91,13 +98,24 @@ if [ "$(id -u)" -eq 0 ]; then
     done
 fi
 
-for pair in "node-ca cp-server-ca" "node-ca cp-client-ca" "cp-server-ca cp-client-ca"; do
-    set -- $pair
-    if cmp -s "$PKI/$1.crt" "$PKI/$2.crt"; then
-        FAIL "$1 and $2 are the same certificate"
-    else
-        pass "$1 and $2 are distinct CAs"
-    fi
+ca_names=(node-ca cp-server-ca cp-client-ca migration-ca)
+for ((i = 0; i < ${#ca_names[@]}; i++)); do
+    for ((j = i + 1; j < ${#ca_names[@]}; j++)); do
+        first=${ca_names[i]}
+        second=${ca_names[j]}
+        if cmp -s "$PKI/$first.crt" "$PKI/$second.crt"; then
+            FAIL "$first and $second are the same certificate"
+        else
+            pass "$first and $second are distinct CAs"
+        fi
+        first_pub="$(openssl x509 -in "$PKI/$first.crt" -noout -pubkey \
+            | openssl pkey -pubin -outform DER | sha256sum | awk '{print $1}')"
+        second_pub="$(openssl x509 -in "$PKI/$second.crt" -noout -pubkey \
+            | openssl pkey -pubin -outform DER | sha256sum | awk '{print $1}')"
+        [ "$first_pub" != "$second_pub" ] \
+            && pass "$first and $second use distinct keys" \
+            || FAIL "$first and $second share a public key"
+    done
 done
 
 san="$(openssl x509 -in "$PKI/cp-server.crt" -noout -ext subjectAltName)"
@@ -142,12 +160,44 @@ if openssl verify -CAfile "$PKI/node-ca.crt" "$PKI/cp-client.crt" >/dev/null 2>&
 else
     pass "cp-client does not verify against the node CA"
 fi
+if openssl verify -CAfile "$PKI/migration-ca.crt" "$PKI/cp-server.crt" >/dev/null 2>&1; then
+    FAIL "cp-server verifies against the migration CA"
+else
+    pass "cp-server does not verify against the migration CA"
+fi
+if openssl verify -CAfile "$PKI/migration-ca.crt" "$PKI/cp-client.crt" >/dev/null 2>&1; then
+    FAIL "cp-client verifies against the migration CA"
+else
+    pass "cp-client does not verify against the migration CA"
+fi
+
+# A legacy PKI generated before ADR-056 lacks migration-ca; --refresh-leaves
+# creates just that CA and preserves the node/CP CAs byte-for-byte.
+LEGACY_REFRESH="$TMP/legacy-refresh"
+cp -a "$PKI" "$LEGACY_REFRESH"
+rm -f "$LEGACY_REFRESH/migration-ca.crt" "$LEGACY_REFRESH/migration-ca.key"
+legacy_before="$(cat "$LEGACY_REFRESH/node-ca.crt" "$LEGACY_REFRESH/cp-server-ca.crt" "$LEGACY_REFRESH/cp-client-ca.crt" | sha256sum | awk '{print $1}')"
+"${REPO_ROOT}/scripts/gen-multi-host-pki.sh" --refresh-leaves "$LEGACY_REFRESH" "$CP_IP" "$CP_DNS" >/dev/null
+legacy_after="$(cat "$LEGACY_REFRESH/node-ca.crt" "$LEGACY_REFRESH/cp-server-ca.crt" "$LEGACY_REFRESH/cp-client-ca.crt" | sha256sum | awk '{print $1}')"
+[ "$legacy_before" = "$legacy_after" ] \
+    && pass "--refresh-leaves adds a missing migration CA without rotating existing CAs" \
+    || FAIL "--refresh-leaves rotated an existing CA while adding migration CA"
+[ -s "$LEGACY_REFRESH/migration-ca.crt" ] && [ -s "$LEGACY_REFRESH/migration-ca.key" ] \
+    && pass "--refresh-leaves generated the missing migration CA pair" \
+    || FAIL "--refresh-leaves did not generate the missing migration CA pair"
+rm -f "$LEGACY_REFRESH/migration-ca.key"
+if "${REPO_ROOT}/scripts/gen-multi-host-pki.sh" --refresh-leaves "$LEGACY_REFRESH" "$CP_IP" >/dev/null 2>&1; then
+    FAIL "--refresh-leaves accepted a partial migration CA pair"
+else
+    pass "--refresh-leaves refuses a partial migration CA pair"
+fi
 
 # --refresh-leaves reissues only the CP leaves; the node CA (and therefore
-# every enrolled node's trust) must be byte-identical.
-ca_before="$(cat "$PKI/node-ca.crt" "$PKI/cp-server-ca.crt" "$PKI/cp-client-ca.crt" | sha256sum | awk '{print $1}')"
+# every enrolled node's trust) must be byte-identical, and the migration CA
+# stays unchanged as well.
+ca_before="$(cat "$PKI/node-ca.crt" "$PKI/cp-server-ca.crt" "$PKI/cp-client-ca.crt" "$PKI/migration-ca.crt" | sha256sum | awk '{print $1}')"
 "${REPO_ROOT}/scripts/gen-multi-host-pki.sh" --refresh-leaves "$PKI" 192.168.122.99 "$CP_DNS" >/dev/null
-ca_after="$(cat "$PKI/node-ca.crt" "$PKI/cp-server-ca.crt" "$PKI/cp-client-ca.crt" | sha256sum | awk '{print $1}')"
+ca_after="$(cat "$PKI/node-ca.crt" "$PKI/cp-server-ca.crt" "$PKI/cp-client-ca.crt" "$PKI/migration-ca.crt" | sha256sum | awk '{print $1}')"
 [ "$ca_before" = "$ca_after" ] \
     && pass "--refresh-leaves keeps the CA set" \
     || FAIL "--refresh-leaves rotated a CA"
@@ -173,6 +223,24 @@ ca_after="$(sha256sum "$PKI/node-ca.crt" | awk '{print $1}')"
 openssl x509 -in "$PKI/cp-server.crt" -noout -ext subjectAltName | grep -Fq "IP Address:${CP_IP}" \
     && pass "installer restores the current CP SAN" \
     || FAIL "installer did not restore the current CP SAN"
+
+# Installer preflight: a legacy PKI missing migration-ca gains that CA while
+# preserving the existing node CA and leaf issuance.
+INSTALLER_LEGACY="$TMP/installer-legacy"
+cp -a "$PKI" "$INSTALLER_LEGACY"
+rm -f "$INSTALLER_LEGACY/migration-ca.crt" "$INSTALLER_LEGACY/migration-ca.key"
+legacy_node_before="$(sha256sum "$INSTALLER_LEGACY/node-ca.crt" | awk '{print $1}')"
+if installer_ensure_multi_host_pki "$INSTALLER_LEGACY" "$CP_IP" "$CP_DNS" >/dev/null 2>&1; then
+    legacy_node_after="$(sha256sum "$INSTALLER_LEGACY/node-ca.crt" | awk '{print $1}')"
+    [ "$legacy_node_before" = "$legacy_node_after" ] \
+        && pass "installer adds a missing migration CA without rotating the node CA" \
+        || FAIL "installer rotated the node CA while adding migration CA"
+    [ -s "$INSTALLER_LEGACY/migration-ca.crt" ] && [ -s "$INSTALLER_LEGACY/migration-ca.key" ] \
+        && pass "installer generated the missing migration CA" \
+        || FAIL "installer did not generate the migration CA"
+else
+    FAIL "installer refused to add a missing migration CA"
+fi
 
 # A rerun with a different management address must detect the stale SAN and
 # reissue the leaf, not silently reuse an endpoint agents cannot verify.
@@ -285,6 +353,9 @@ for needle in \
     'deployment.topology = "multi-host"' \
     'mode = "tcp"' \
     '[agent_transport.tls]' \
+    '[migration]' \
+    'migration-ca.crt' \
+    'migration-ca.key' \
     'client_ca_path' \
     'server_cert_path'; do
     grep -qF "$needle" "$ROLE/controlplane.toml" \

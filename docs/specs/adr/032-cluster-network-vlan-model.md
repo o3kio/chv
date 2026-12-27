@@ -82,7 +82,7 @@ A cluster has at least four traffic classes that must not share a flat L2:
 | Role | Traffic | Notes |
 |---|---|---|
 | `management` | CP → agent gRPC, inventory, console | ADR-029 listeners |
-| `migration` | Cloud Hypervisor migration TCP (49152–49200) | isolated in v1 (ADR-033); native mTLS required for `tcp:` by ADR-056 (design-only until L3b; current tree plaintext) |
+| `migration` | Cloud Hypervisor migration TCP (49152–49200) | isolated in v1 (ADR-033); native mTLS required for `tcp:` by ADR-056 (implemented fail-closed in #1246; unqualified) |
 | `storage` | NFS mount (ADR-031) | latency-sensitive |
 | `tenant` | guest data | one or more per tenant |
 
@@ -93,9 +93,10 @@ them, and must be able to prove separation from inventory. For **migration**
 this is not optional: a `migration` role network MUST be exclusive, and a
 deployment that combines migration with tenant, storage, or management traffic
 is refused by preflight (D-CL7). There is no `transport.security` toggle and no
-insecure override. [ADR-056](056-migration-memory-stream-tls.md) (design-only
-until L3b) requires Cloud Hypervisor v53 native mTLS via `tls_dir` for every
-`tcp:` migration in addition to this isolation; TLS does not relax role
+insecure override. [ADR-056](056-migration-memory-stream-tls.md) (implemented
+fail-closed in #1246; unqualified) requires Cloud Hypervisor v53 native mTLS
+via `tls_dir` for every `tcp:` migration in addition to this isolation; TLS
+does not relax role
 separation or make the migration network shareable. `unix:` same-node
 migration is unchanged.
 

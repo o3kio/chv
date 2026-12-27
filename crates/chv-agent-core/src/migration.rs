@@ -333,6 +333,17 @@ pub fn extract_destination_host(req: &proto::MigrateVmRequest) -> String {
     req.destination_node_id.clone()
 }
 
+/// Bounded ADR-056 TLS log fields for a migration error (static tokens only;
+/// never PEM/key/request-body content).
+fn migration_tls_log_fields(error: &ChvError) -> (&'static str, &'static str) {
+    match error {
+        ChvError::Precondition { code, reason } => {
+            chv_common::migration_tls::migration_tls_log_fields(code, reason).unwrap_or(("-", "-"))
+        }
+        _ => ("-", "-"),
+    }
+}
+
 /// Execute migration as the destination agent.
 /// This spawns a background task that calls CH receive-migration.
 pub fn spawn_destination_migration(
@@ -343,11 +354,44 @@ pub fn spawn_destination_migration(
     transfer: Arc<TransferWindow>,
     power: Option<MigrationPowerHooks>,
 ) -> tokio::task::JoinHandle<Result<(), String>> {
+    let migration_id = operation_id.clone();
+    spawn_destination_migration_with_tls(
+        vm_runtime,
+        vm_id,
+        operation_id,
+        migration_id,
+        receiver_url,
+        None,
+        None,
+        transfer,
+        power,
+    )
+}
+
+/// ADR-056 destination receive with an agent-materialized `tls_dir` and
+/// best-effort cleanup after the Cloud Hypervisor receive worker terminates.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_destination_migration_with_tls(
+    vm_runtime: VmRuntime,
+    vm_id: String,
+    operation_id: String,
+    migration_id: String,
+    receiver_url: String,
+    migration_tls_dir: Option<String>,
+    tls_materializer: Option<
+        Arc<dyn chv_agent_runtime_ch::migration_tls::MigrationTlsMaterializer>,
+    >,
+    transfer: Arc<TransferWindow>,
+    power: Option<MigrationPowerHooks>,
+) -> tokio::task::JoinHandle<Result<(), String>> {
     tokio::spawn(async move {
         info!(
             vm_id = %vm_id,
+            migration_id = %migration_id,
             receiver_url = %receiver_url,
             operation_id = %operation_id,
+            role = "destination",
+            peer = %receiver_url,
             "destination agent: starting receive-migration"
         );
 
@@ -357,13 +401,34 @@ pub fn spawn_destination_migration(
         if !transfer.try_begin() {
             warn!(
                 vm_id = %vm_id,
+                migration_id = %migration_id,
                 operation_id = %operation_id,
+                role = "destination",
+                peer = %receiver_url,
                 "destination agent: migration cancelled before receive-migration"
             );
+            // No CH receive call started, so no VMM can reference the
+            // materialized snapshot; remove it now instead of leaking it.
+            if let (Some(dir), Some(materializer)) =
+                (migration_tls_dir.as_deref(), tls_materializer.as_ref())
+            {
+                materializer
+                    .cleanup(
+                        Path::new(dir),
+                        chv_common::migration_tls::MIGRATION_TLS_DESTINATION_ROLE,
+                    )
+                    .await;
+            }
             return Err("migration cancelled before receive-migration".to_string());
         }
         let result = vm_runtime
-            .receive_migration(&vm_id, &receiver_url, Some(&operation_id))
+            .receive_migration(
+                &vm_id,
+                &receiver_url,
+                migration_tls_dir.as_deref(),
+                Some(&operation_id),
+                Some(&migration_id),
+            )
             .await;
         match &result {
             // The agent stopped waiting, or lost the VMM reply, while Cloud
@@ -393,15 +458,34 @@ pub fn spawn_destination_migration(
                 }
                 info!(
                     vm_id = %vm_id,
+                    migration_id = %migration_id,
                     operation_id = %operation_id,
+                    role = "destination",
+                    peer = %receiver_url,
                     "destination agent: receive-migration completed, VM is now running"
                 );
+                if let (Some(dir), Some(materializer)) =
+                    (migration_tls_dir.as_deref(), tls_materializer.as_ref())
+                {
+                    materializer
+                        .cleanup(
+                            Path::new(dir),
+                            chv_common::migration_tls::MIGRATION_TLS_DESTINATION_ROLE,
+                        )
+                        .await;
+                }
                 Ok(())
             }
             Err(e) => {
+                let (stage, classification) = migration_tls_log_fields(&e);
                 error!(
                     vm_id = %vm_id,
+                    migration_id = %migration_id,
                     operation_id = %operation_id,
+                    role = "destination",
+                    peer = %receiver_url,
+                    stage,
+                    classification,
                     error = %e,
                     "destination agent: receive-migration failed"
                 );
@@ -427,11 +511,24 @@ pub fn spawn_destination_migration(
                         Err(cleanup) => {
                             warn!(
                                 vm_id = %vm_id,
+                                migration_id = %migration_id,
                                 operation_id = %operation_id,
+                                role = "destination",
+                                peer = %receiver_url,
                                 error = %cleanup,
                                 "destination agent: failed to remove the aborted standby VMM"
                             );
                         }
+                    }
+                    if let (Some(dir), Some(materializer)) =
+                        (migration_tls_dir.as_deref(), tls_materializer.as_ref())
+                    {
+                        materializer
+                            .cleanup(
+                                Path::new(dir),
+                                chv_common::migration_tls::MIGRATION_TLS_DESTINATION_ROLE,
+                            )
+                            .await;
                     }
                 }
                 Err(e.to_string())
@@ -486,6 +583,9 @@ pub struct DiskPrecopyConfig {
     pub pause_first: bool,
     /// Issue #1247: explicit Cloud Hypervisor v53 send-migration tuning.
     pub migration_options: chv_common::migration_tuning::MigrationSendOptions,
+    /// ADR-056 agent-materialized source `tls_dir` for `tcp:` memory streams.
+    /// `None` only for `unix:` (which Cloud Hypervisor rejects `tls_dir` for).
+    pub migration_tls_dir: Option<String>,
 }
 
 /// A callback type for reporting migration progress to the control plane.
@@ -1031,6 +1131,7 @@ pub async fn source_migration_with_disk_precopy(
     vm_runtime: VmRuntime,
     vm_id: String,
     operation_id: String,
+    migration_id: String,
     node_id: String,
     destination_url: String,
     disk_config: DiskPrecopyConfig,
@@ -1042,8 +1143,11 @@ pub async fn source_migration_with_disk_precopy(
 ) -> Result<(), String> {
     info!(
         vm_id = %vm_id,
+        migration_id = %migration_id,
         destination_url = %destination_url,
         operation_id = %operation_id,
+        role = "source",
+        peer = %destination_url,
         volume_count = disk_config.volumes.len(),
         dest_stord_endpoint = %disk_config.dest_stord_endpoint,
         "source agent: starting migration with disk pre-copy"
@@ -1058,7 +1162,10 @@ pub async fn source_migration_with_disk_precopy(
             if cancel_token.is_cancelled() {
                 warn!(
                     vm_id = %vm_id,
+                    migration_id = %migration_id,
                     operation_id = %operation_id,
+                    role = "source",
+                    peer = %destination_url,
                     phase = $phase,
                     "source agent: migration cancelled at phase boundary"
                 );
@@ -1210,10 +1317,11 @@ pub async fn source_migration_with_disk_precopy(
         return Err("migration cancelled at phase: pre-memory-migration".to_string());
     }
 
-    send_memory_migration(
+    send_memory_migration_with_tls(
         &vm_runtime,
         &vm_id,
         &operation_id,
+        &migration_id,
         &node_id,
         &destination_url,
         &disk_config.migration_options,
@@ -1221,6 +1329,7 @@ pub async fn source_migration_with_disk_precopy(
         &mut pause_guard,
         &transfer,
         intent.as_ref(),
+        disk_config.migration_tls_dir.as_deref(),
     )
     .await
 }
@@ -1236,6 +1345,7 @@ pub async fn source_migration_with_disk_precopy(
 ///
 /// Extracted so the seal/resume wiring has a direct test against a real paused
 /// VM, not just the classification predicates.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn send_memory_migration(
     vm_runtime: &VmRuntime,
@@ -1249,11 +1359,46 @@ async fn send_memory_migration(
     transfer: &TransferWindow,
     intent: Option<&SourceIntentSink>,
 ) -> Result<(), String> {
+    send_memory_migration_with_tls(
+        vm_runtime,
+        vm_id,
+        operation_id,
+        operation_id,
+        node_id,
+        destination_url,
+        migration_options,
+        progress_reporter,
+        pause_guard,
+        transfer,
+        intent,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_memory_migration_with_tls(
+    vm_runtime: &VmRuntime,
+    vm_id: &str,
+    operation_id: &str,
+    migration_id: &str,
+    node_id: &str,
+    destination_url: &str,
+    migration_options: &chv_common::migration_tuning::MigrationSendOptions,
+    progress_reporter: Option<&ProgressReporter>,
+    pause_guard: &mut PausedVmGuard,
+    transfer: &TransferWindow,
+    intent: Option<&SourceIntentSink>,
+    migration_tls_dir: Option<&str>,
+) -> Result<(), String> {
     // Phase 2: Memory migration
     info!(
         vm_id = %vm_id,
+        migration_id = %migration_id,
         destination_url = %destination_url,
         operation_id = %operation_id,
+        role = "source",
+        peer = %destination_url,
         "source agent: starting memory migration (send-migration)"
     );
 
@@ -1279,7 +1424,10 @@ async fn send_memory_migration(
     if !transfer.try_begin() {
         warn!(
             vm_id = %vm_id,
+            migration_id = %migration_id,
             operation_id = %operation_id,
+            role = "source",
+            peer = %destination_url,
             "source agent: migration cancelled before send-migration"
         );
         pause_guard.resume_if_paused().await;
@@ -1307,7 +1455,10 @@ async fn send_memory_migration(
         if let Err(e) = persisted {
             tracing::error!(
                 vm_id = %vm_id,
+                migration_id = %migration_id,
                 operation_id = %operation_id,
+                role = "source",
+                peer = %destination_url,
                 error = %e,
                 "source agent: failed to persist the migration intent; refusing send-migration"
             );
@@ -1328,7 +1479,9 @@ async fn send_memory_migration(
             vm_id,
             destination_url,
             migration_options,
+            migration_tls_dir,
             Some(operation_id),
+            Some(migration_id),
         )
         .await;
     // A post-send error is not proof that the sender stopped. Seal the
@@ -1360,15 +1513,37 @@ async fn send_memory_migration(
 
             info!(
                 vm_id = %vm_id,
+                migration_id = %migration_id,
                 operation_id = %operation_id,
+                role = "source",
+                peer = %destination_url,
                 "source agent: send-migration completed successfully (disk + memory)"
             );
             Ok(())
         }
         Err(e) => {
+            let (stage, classification) = migration_tls_log_fields(&e);
+            if stage != "-" {
+                warn!(
+                    vm_id = %vm_id,
+                    migration_id = %migration_id,
+                    operation_id = %operation_id,
+                    role = "source",
+                    peer = %destination_url,
+                    stage,
+                    classification,
+                    error = %e,
+                    "source agent: migration TLS failure"
+                );
+            }
             error!(
                 vm_id = %vm_id,
+                migration_id = %migration_id,
                 operation_id = %operation_id,
+                role = "source",
+                peer = %destination_url,
+                stage,
+                classification,
                 error = %e,
                 "source agent: memory migration (send-migration) failed"
             );
@@ -1685,6 +1860,7 @@ mod tests {
             migration_options: chv_common::migration_tuning::MigrationSendOptions::default(),
             volume_authorizations: std::collections::HashMap::new(),
             allow_insecure_unauthenticated: false,
+            migration_tls_dir: None,
             volumes: vec![
                 MigrationVolume {
                     volume_id: "vol-1".to_string(),
@@ -1713,6 +1889,7 @@ mod tests {
             migration_options: chv_common::migration_tuning::MigrationSendOptions::default(),
             volume_authorizations: std::collections::HashMap::new(),
             allow_insecure_unauthenticated: false,
+            migration_tls_dir: None,
             volumes: vec![],
         };
         assert!(config.volumes.is_empty());

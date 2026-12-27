@@ -3204,6 +3204,8 @@ fn submit_migrate(
             timeout_s: None,
             timeout_strategy: None,
             connections: None,
+            stream_security: 0,
+            migration_tls_ca_sha256: String::new(),
         },
     }
 }
@@ -3330,6 +3332,30 @@ fn migration_runtime_failure_codes_and_lock_subjects_are_explicit() {
             "MIGRATION_VM_UNHEALTHY",
         ),
         (RuntimeFailure::MigrationSeedLocal, "MIGRATION_SEED_LOCAL"),
+        (
+            RuntimeFailure::MigrationTlsUnsupported,
+            "MIGRATION_TLS_UNSUPPORTED",
+        ),
+        (
+            RuntimeFailure::MigrationTlsMaterialMissing,
+            "MIGRATION_TLS_MATERIAL_MISSING",
+        ),
+        (
+            RuntimeFailure::MigrationTlsMaterialInvalid,
+            "MIGRATION_TLS_MATERIAL_INVALID",
+        ),
+        (
+            RuntimeFailure::MigrationTlsMaterialExpired,
+            "MIGRATION_TLS_MATERIAL_EXPIRED",
+        ),
+        (
+            RuntimeFailure::MigrationTlsTrustMismatch,
+            "MIGRATION_TLS_TRUST_MISMATCH",
+        ),
+        (
+            RuntimeFailure::MigrationTlsHandshakeFailed,
+            "MIGRATION_TLS_HANDSHAKE_FAILED",
+        ),
         (
             RuntimeFailure::MigrationAntiAffinity,
             "MIGRATION_ANTI_AFFINITY",

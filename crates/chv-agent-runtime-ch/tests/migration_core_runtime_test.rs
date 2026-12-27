@@ -38,6 +38,91 @@ use tempfile::TempDir;
 
 const RECEIVER_URL: &str = "tcp://10.0.0.2:49152";
 
+#[derive(Default)]
+struct TestMigrationTlsMaterializerState {
+    calls: Vec<(String, String, String, String)>,
+    cleanups: Vec<String>,
+    next_errors: std::collections::VecDeque<ChvError>,
+}
+
+struct TestMigrationTlsMaterializer {
+    root: PathBuf,
+    state: std::sync::Mutex<TestMigrationTlsMaterializerState>,
+}
+
+impl TestMigrationTlsMaterializer {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            state: std::sync::Mutex::new(TestMigrationTlsMaterializerState::default()),
+        }
+    }
+
+    fn fail_next(&self, error: ChvError) {
+        self.state.lock().unwrap().next_errors.push_back(error);
+    }
+
+    fn calls(&self) -> Vec<(String, String, String, String)> {
+        self.state.lock().unwrap().calls.clone()
+    }
+
+    fn cleanup_count(&self) -> usize {
+        self.state.lock().unwrap().cleanups.len()
+    }
+}
+
+#[async_trait::async_trait]
+impl chv_agent_runtime_ch::migration_tls::MigrationTlsMaterializer
+    for TestMigrationTlsMaterializer
+{
+    async fn materialize(
+        &self,
+        vm_id: &str,
+        migration_id: &str,
+        role: &str,
+        expected_ca_sha256: &str,
+    ) -> Result<PathBuf, ChvError> {
+        let injected = {
+            let mut state = self.state.lock().unwrap();
+            state.calls.push((
+                vm_id.to_string(),
+                migration_id.to_string(),
+                role.to_string(),
+                expected_ca_sha256.to_string(),
+            ));
+            state.next_errors.pop_front()
+        };
+        if let Some(error) = injected {
+            return Err(error);
+        }
+        let dir = self
+            .root
+            .join("migration-tls")
+            .join(vm_id)
+            .join(migration_id)
+            .join(role);
+        std::fs::create_dir_all(&dir).unwrap();
+        Ok(dir)
+    }
+
+    async fn cleanup(&self, tls_dir: &std::path::Path, _role: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .cleanups
+            .push(tls_dir.display().to_string());
+        match std::fs::remove_dir_all(tls_dir) {
+            Ok(()) => {}
+            Err(error) => assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::NotFound,
+                "test materializer cleanup failed for {}: {error}",
+                tls_dir.display()
+            ),
+        }
+    }
+}
+
 fn version(value: u64) -> ResourceVersion {
     ResourceVersion::new(value).unwrap()
 }
@@ -151,6 +236,8 @@ fn migrate_submission(
             timeout_s: None,
             timeout_strategy: None,
             connections: None,
+            stream_security: chv_common::migration_tls::MIGRATION_STREAM_SECURITY_TLS_REQUIRED,
+            migration_tls_ca_sha256: "a".repeat(64),
         },
         &operation_id,
         &format!("key-migrate-{migration_id}-{}", role_token(role)),
@@ -223,6 +310,7 @@ struct MigrationHarness {
     runtime_dir: PathBuf,
     adapter: Arc<MockCloudHypervisorAdapter>,
     controller: Arc<MockHostResourceController>,
+    materializer: Arc<TestMigrationTlsMaterializer>,
     runtime: Arc<CloudHypervisorCoreRuntime>,
     authority: AuthorityHandle,
     join: Option<AuthorityActorJoin>,
@@ -238,12 +326,14 @@ impl MigrationHarness {
         let adapter =
             Arc::new(MockCloudHypervisorAdapter::default().with_runtime_dir(runtime_dir.clone()));
         let controller = Arc::new(MockHostResourceController::new());
+        let materializer = Arc::new(TestMigrationTlsMaterializer::new(runtime_dir.clone()));
         let runtime = Arc::new(
             CloudHypervisorCoreRuntime::new(
                 adapter.clone(),
                 controller.clone(),
                 runtime_dir.clone(),
             )
+            .with_migration_tls_materializer(materializer.clone())
             .with_migration_activation_timeout(Duration::ZERO)
             .with_migration_receiver_ready_timeout(Duration::ZERO),
         );
@@ -259,6 +349,7 @@ impl MigrationHarness {
             runtime_dir,
             adapter,
             controller,
+            materializer,
             runtime,
             authority,
             join: Some(join),
@@ -306,6 +397,29 @@ impl MigrationHarness {
 
     fn vm_dir(&self, vm_id: &str) -> PathBuf {
         self.runtime_dir.join("vms").join(vm_id)
+    }
+
+    fn tls_snapshot_dir(&self, vm_id: &str, migration_id: &str, role: &str) -> PathBuf {
+        self.runtime_dir
+            .join("migration-tls")
+            .join(vm_id)
+            .join(migration_id)
+            .join(role)
+    }
+
+    async fn wait_for_tls_snapshot_removed(&self, path: &std::path::Path) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if !path.exists() {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected TLS snapshot {} to be removed",
+                path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     fn write_source_disk_config(&self, vm_id: &str, payload: &serde_json::Value) {
@@ -550,6 +664,7 @@ async fn fresh_bound_runtime(
             h.controller.clone(),
             h.runtime_dir.clone(),
         )
+        .with_migration_tls_materializer(h.materializer.clone())
         .with_migration_activation_timeout(activation_timeout)
         .with_migration_receiver_ready_timeout(Duration::ZERO),
     );
@@ -673,6 +788,11 @@ async fn source_persists_intent_before_send_and_blocks_start_family() {
     .await
     .expect("send should start");
 
+    let source_tls = h.tls_snapshot_dir("vm-a", "m-src", "source");
+    assert!(
+        source_tls.is_dir(),
+        "source TLS snapshot must exist while the CH send is in flight"
+    );
     let record = h.record("m-src", MigrationRole::Source).await;
     assert_eq!(record.local_phase, MigrationPhase::Transferring);
     assert!(record.intent_recorded_at.is_some());
@@ -774,6 +894,10 @@ async fn source_persists_intent_before_send_and_blocks_start_family() {
         .expect("post-cutover source intent remains fenced");
     assert_eq!(fence.restart_class, MigrationRestartClass::PostCutover);
     assert_eq!(h.migration_calls().len(), 1);
+    assert!(
+        !source_tls.exists(),
+        "clean terminal source success must remove the TLS snapshot"
+    );
     h.finish().await;
 }
 
@@ -834,6 +958,11 @@ async fn source_pre_send_cancel_and_refusal_roll_back_without_send() {
         .await
         .unwrap()
         .is_none());
+    assert!(
+        !h.tls_snapshot_dir("vm-a", "m-cancel-pre", "source")
+            .exists(),
+        "pre-send source cancellation rollback must clean the TLS snapshot"
+    );
 
     // Deterministic preflight refusal (storage no longer migratable in live
     // Core desired state) is terminal, record phase Refused, and never calls
@@ -933,6 +1062,10 @@ async fn source_post_send_unknown_is_needs_attention_and_never_resumes() {
     assert_eq!(h.migration_calls().len(), 1);
     assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
     assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(
+        h.tls_snapshot_dir("vm-a", "m-unknown", "source").is_dir(),
+        "post-send unknown source outcome must retain the TLS snapshot"
+    );
 
     // A post-send cancellation converges to NeedsAttention, not a source
     // resume/rollback, and replay never issues a second send.
@@ -1036,6 +1169,11 @@ async fn typed_migration_source_resumed_clears_the_only_post_send_fence() {
         .unwrap()
         .is_none());
     assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(
+        h.tls_snapshot_dir("vm-a", "m-resumed", "source")
+            .is_dir(),
+        "MigrationSourceResumed is not clean Ok(()) terminal success; the source TLS snapshot must be retained"
+    );
     // The typed proof is the only post-send clear: a subsequent explicit
     // StartVm is admitted through the fence and reaches the adapter.
     let start_entry = entry(
@@ -1194,6 +1332,11 @@ async fn typed_timeout_canceled_proof_persists_durable_failure_and_clears_source
     assert_eq!(h.migration_calls().len(), 1);
     assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
     assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(
+        h.tls_snapshot_dir("vm-timeout-canceled", "m-timeout-canceled", "source")
+            .is_dir(),
+        "MigrationTimeoutCanceled is not clean Ok(()) terminal success; the source TLS snapshot must be retained"
+    );
     assert_eq!(
         h.authority
             .vm(vm_id.clone())
@@ -1261,6 +1404,11 @@ async fn bare_send_timeout_without_source_resumed_proof_stays_ambiguous() {
     );
     assert!(h.adapter.start_calls.lock().unwrap().is_empty());
     assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(
+        h.tls_snapshot_dir("vm-timeout-ambiguous", "m-timeout-ambiguous", "source")
+            .is_dir(),
+        "bare post-send timeout must retain the source TLS snapshot"
+    );
     h.finish().await;
 }
 
@@ -1463,6 +1611,11 @@ async fn destination_standby_activation_success_proves_serial_off_standby_and_pr
 
     let record = h.record("m-dst", MigrationRole::Destination).await;
     assert_eq!(record.local_phase, MigrationPhase::Completed);
+    assert!(
+        !h.tls_snapshot_dir("vm-dst", "m-dst", "destination")
+            .exists(),
+        "clean terminal destination success must remove the TLS snapshot"
+    );
     assert!(record.receiver_ready_at.is_some());
     assert!(record.receive_started_at.is_some());
     assert!(record.receive_completed_at.is_some());
@@ -1987,6 +2140,11 @@ async fn destination_pre_send_cancel_while_awaiting_receiver_rolls_back_safely()
     .await
     .expect("receiver handshake should start and park");
     assert!(h.adapter.vms.lock().unwrap().contains_key("vm-cancel-recv"));
+    let destination_tls = h.tls_snapshot_dir("vm-cancel-recv", "m-cancel-recv", "destination");
+    assert!(
+        destination_tls.is_dir(),
+        "destination TLS snapshot must exist while receive is in flight"
+    );
     let receive_finished = h.adapter.migration_receive_finished.notified();
 
     h.authority
@@ -2043,6 +2201,7 @@ async fn destination_pre_send_cancel_while_awaiting_receiver_rolls_back_safely()
         .await
         .unwrap()
         .is_none());
+    h.wait_for_tls_snapshot_removed(&destination_tls).await;
     h.finish().await;
 }
 
@@ -2418,6 +2577,11 @@ async fn destination_post_receive_start_definitive_error_parks_needs_attention_w
     assert!(record.active);
     assert!(record.terminal_at.is_none());
     assert!(h.adapter.vms.lock().unwrap().contains_key("vm-dst-fail"));
+    assert!(
+        h.tls_snapshot_dir("vm-dst-fail", "m-dst-fail", "destination")
+            .is_dir(),
+        "post-receive-start failure/NeedsAttention must retain the destination TLS snapshot"
+    );
     let calls = h.controller_calls();
     assert!(
         !calls
@@ -3672,6 +3836,8 @@ async fn receiver_url_mode_pause_first_and_authorization_requests_fail_closed() 
             timeout_s: None,
             timeout_strategy: None,
             connections: None,
+            stream_security: 0,
+            migration_tls_ca_sha256: String::new(),
         };
         let bad_entry = entry(OperationKind::MigrateVm, "vm-url", &op_id, command);
         assert_eq!(
@@ -3729,6 +3895,8 @@ async fn receiver_url_mode_pause_first_and_authorization_requests_fail_closed() 
         timeout_s: None,
         timeout_strategy: None,
         connections: None,
+        stream_security: 0,
+        migration_tls_ca_sha256: String::new(),
     };
     let mut unknown_mode = entry(OperationKind::MigrateVm, "vm-unknown-mode", &op_id, command);
     unknown_mode.request["command"]["mode"] = serde_json::json!("local_precopy");
@@ -5203,6 +5371,15 @@ async fn source_cutover_marker_write_failure_keeps_fence_and_never_resumes_or_re
     assert_eq!(h.migration_calls().len(), 1);
     assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
     assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(
+        h.tls_snapshot_dir(
+            "vm-src-cutover-write-fail",
+            "m-src-cutover-write-fail",
+            "source"
+        )
+        .is_dir(),
+        "post-send cutover authority failure must retain the source TLS snapshot"
+    );
     let fence = h
         .authority
         .migration_start_fence(vm_id.clone())
@@ -5434,6 +5611,11 @@ async fn source_success_cancellation_consume_failure_surfaces_non_terminal_cutov
     assert_eq!(h.migration_calls().len(), 1);
     assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
     assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(
+        h.tls_snapshot_dir("vm-src-consume-fail", "m-src-consume-fail", "source")
+            .is_dir(),
+        "post-send cancellation-drain authority failure must retain the source TLS snapshot"
+    );
 
     let service = h.offline_service();
     let record = service
@@ -5500,6 +5682,11 @@ async fn destination_success_cancellation_consume_failure_surfaces_non_terminal_
     assert_eq!(result, Err(RuntimeFailure::MigrationCutoverUnknown));
     assert_eq!(h.migration_calls().len(), calls_before);
     assert_eq!(h.controller_calls(), controller_calls_before);
+    assert!(
+        h.tls_snapshot_dir("vm-dst-consume-fail", "m-dst-consume-fail", "destination")
+            .is_dir(),
+        "post-send cancellation-drain authority failure must retain the destination TLS snapshot"
+    );
 
     let service = h.offline_service();
     let record = service
@@ -5831,17 +6018,226 @@ async fn destination_receiver_ready_poll_authority_failure_fails_closed_without_
     assert!(record.terminal_at.is_none());
     assert!(record.refusal_code.is_none());
 
+    let destination_tls =
+        h.tls_snapshot_dir("vm-poll-auth-fail", "m-poll-auth-fail", "destination");
+    assert!(
+        destination_tls.is_dir(),
+        "destination TLS snapshot must be retained while the receive worker is still in flight"
+    );
+
     let finished = h.adapter.migration_receive_finished.notified();
     h.adapter.migration_receive_release.notify_one();
     tokio::time::timeout(Duration::from_secs(5), finished)
         .await
         .expect("released receive task should finish");
+    // The receive worker owns pre-send snapshot cleanup and removes it only
+    // after its CH call has returned; standby resources stay withheld.
+    h.wait_for_tls_snapshot_removed(&destination_tls).await;
     assert!(h
         .adapter
         .vms
         .lock()
         .unwrap()
         .contains_key("vm-poll-auth-fail"));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn destination_pre_send_rollback_never_deletes_tls_snapshot_while_receive_worker_in_flight() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_destination_vm("vm-no-race-tls").await;
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-no-race-tls",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    h.adapter.park_next_migration_receive();
+    h.adapter.park_next_migration_receive_ready();
+    h.adapter.hold_next_migration_receive_after_abort();
+    let runtime = h.runtime.clone();
+    let execution = tokio::spawn(async move { runtime.execute(destination_entry).await });
+    let receive_started = h.adapter.migration_receive_started.notified();
+    let ready_started = h.adapter.migration_receive_ready_started.notified();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        receive_started.await;
+        ready_started.await;
+    })
+    .await
+    .expect("receiver handshake should start and park");
+    let destination_tls = h.tls_snapshot_dir("vm-no-race-tls", "m-no-race-tls", "destination");
+    assert!(
+        destination_tls.is_dir(),
+        "destination TLS snapshot must exist while receive is in flight"
+    );
+
+    h.authority
+        .submit(cancel_submission(
+            "m-no-race-tls",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+        ))
+        .await
+        .unwrap();
+    let abort_held = h.adapter.migration_receive_abort_held.notified();
+    tokio::time::timeout(Duration::from_secs(5), abort_held)
+        .await
+        .expect("standby deletion should abort the parked receive worker");
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("pre-send rollback must converge promptly")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::MigrationPreconditionFailed));
+    let record = h.record("m-no-race-tls", MigrationRole::Destination).await;
+    assert_eq!(record.local_phase, MigrationPhase::RolledBack);
+    assert!(!record.active);
+    // The receive worker is still inside its CH receive call even after abort
+    // was signalled: rollback must not have removed the snapshot yet.
+    assert!(
+        destination_tls.is_dir(),
+        "destination TLS snapshot must not be deleted while the receive worker is still active"
+    );
+
+    let finished = h.adapter.migration_receive_finished.notified();
+    h.adapter.migration_receive_abort_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), finished)
+        .await
+        .expect("released receive worker should finish");
+    h.wait_for_tls_snapshot_removed(&destination_tls).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn destination_cancellation_poll_authority_failure_before_standby_vmm_cleans_tls_snapshot() {
+    let mut h = MigrationHarness::new().await;
+    let vm_id = h.create_destination_vm("vm-poll-pre-standby").await;
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-poll-pre-standby",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let operation_id = destination_entry.operation.id.clone();
+    h.controller.pause_step_once("standby_open:1");
+    let runtime = h.runtime.clone();
+    let execution = tokio::spawn(async move { runtime.execute(destination_entry).await });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        h.controller.pause_step_reached.notified(),
+    )
+    .await
+    .expect("standby open should pause before the pre-standby-vmm cancellation poll");
+    let destination_tls =
+        h.tls_snapshot_dir("vm-poll-pre-standby", "m-poll-pre-standby", "destination");
+    assert!(destination_tls.is_dir());
+
+    h.stop_authority().await;
+    h.controller.pause_step_release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("pre-standby poll authority failure must converge promptly")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::Ambiguous));
+    assert!(
+        !destination_tls.exists(),
+        "pre-worker cancellation poll authority failure must clean the destination TLS snapshot synchronously"
+    );
+    let calls = h.controller_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+        "poll authority failure must still withhold standby cleanup: {calls:?}"
+    );
+    assert!(h.migration_calls().is_empty());
+    assert!(!h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-poll-pre-standby"));
+    let service = h.offline_service();
+    let record = service
+        .migration_record_by_operation(&operation_id)
+        .unwrap()
+        .expect("migration record");
+    assert_eq!(record.local_phase, MigrationPhase::Prepared);
+    assert!(record.receiver_ready_at.is_none());
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn destination_cancellation_poll_authority_failure_before_receiver_cleans_tls_snapshot() {
+    let mut h = MigrationHarness::new().await;
+    let vm_id = h.create_destination_vm("vm-poll-pre-recv").await;
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-poll-pre-recv",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let operation_id = destination_entry.operation.id.clone();
+    h.adapter.pause_next_create_vm_return();
+    let runtime = h.runtime.clone();
+    let execution = tokio::spawn(async move { runtime.execute(destination_entry).await });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        h.adapter.create_vm_return_pause_started.notified(),
+    )
+    .await
+    .expect("standby create should pause before the pre-receiver cancellation poll");
+    let destination_tls = h.tls_snapshot_dir("vm-poll-pre-recv", "m-poll-pre-recv", "destination");
+    assert!(destination_tls.is_dir());
+
+    h.stop_authority().await;
+    h.adapter.create_vm_return_pause_release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("pre-receiver poll authority failure must converge promptly")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::Ambiguous));
+    assert!(
+        !destination_tls.exists(),
+        "pre-receiver cancellation poll authority failure must clean the destination TLS snapshot synchronously"
+    );
+    assert!(h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-poll-pre-recv"));
+    let calls = h.controller_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+        "poll authority failure must still withhold standby cleanup: {calls:?}"
+    );
+    assert!(h.migration_calls().is_empty());
+    let service = h.offline_service();
+    let record = service
+        .migration_record_by_operation(&operation_id)
+        .unwrap()
+        .expect("migration record");
+    assert_eq!(record.local_phase, MigrationPhase::Prepared);
+    assert!(record.receiver_ready_at.is_none());
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
     h.finish().await;
 }
 
@@ -7932,5 +8328,829 @@ async fn staged_destination_carries_balloon_into_standby_config() {
         .record("m-staged-balloon", MigrationRole::Destination)
         .await;
     assert_eq!(record.local_phase, MigrationPhase::Completed);
+    h.finish().await;
+}
+
+fn tls_precondition(code: &str, detail: &str) -> ChvError {
+    ChvError::Precondition {
+        code: code.to_string(),
+        reason: detail.to_string(),
+    }
+}
+
+fn tls_dispatch_failure(code: &str) -> Option<(RuntimeFailure, &'static str)> {
+    match code {
+        chv_common::migration_tls::MIGRATION_TLS_UNSUPPORTED => Some((
+            RuntimeFailure::MigrationTlsUnsupported,
+            chv_common::migration_tls::MIGRATION_TLS_UNSUPPORTED,
+        )),
+        chv_common::migration_tls::MIGRATION_TLS_MATERIAL_MISSING => Some((
+            RuntimeFailure::MigrationTlsMaterialMissing,
+            chv_common::migration_tls::MIGRATION_TLS_MATERIAL_MISSING,
+        )),
+        chv_common::migration_tls::MIGRATION_TLS_MATERIAL_INVALID => Some((
+            RuntimeFailure::MigrationTlsMaterialInvalid,
+            chv_common::migration_tls::MIGRATION_TLS_MATERIAL_INVALID,
+        )),
+        chv_common::migration_tls::MIGRATION_TLS_MATERIAL_EXPIRED => Some((
+            RuntimeFailure::MigrationTlsMaterialExpired,
+            chv_common::migration_tls::MIGRATION_TLS_MATERIAL_EXPIRED,
+        )),
+        chv_common::migration_tls::MIGRATION_TLS_TRUST_MISMATCH => Some((
+            RuntimeFailure::MigrationTlsTrustMismatch,
+            chv_common::migration_tls::MIGRATION_TLS_TRUST_MISMATCH,
+        )),
+        _ => None,
+    }
+}
+
+/// ADR-056 §5/§11 item 3: every typed dispatch-side TLS refusal on the source
+/// is terminal, mapped to its typed Core failure, and leaves no migration
+/// intent, send call, fence, source mutation, or stale TLS snapshot.
+#[tokio::test]
+async fn source_dispatch_tls_refusal_matrix_is_typed_and_effect_free() {
+    for code in [
+        chv_common::migration_tls::MIGRATION_TLS_UNSUPPORTED,
+        chv_common::migration_tls::MIGRATION_TLS_MATERIAL_MISSING,
+        chv_common::migration_tls::MIGRATION_TLS_MATERIAL_INVALID,
+        chv_common::migration_tls::MIGRATION_TLS_MATERIAL_EXPIRED,
+        chv_common::migration_tls::MIGRATION_TLS_TRUST_MISMATCH,
+    ] {
+        let h = MigrationHarness::new().await;
+        let slug = code.to_ascii_lowercase().replace('_', "-");
+        let vm_id = h.create_running_source(&format!("vm-src-{slug}")).await;
+        h.materializer
+            .fail_next(tls_precondition(code, "dispatch material refusal"));
+        let migration_id = format!("m-src-{slug}");
+        let source_entry = h
+            .submit_and_claim(migrate_submission(
+                &migration_id,
+                &vm_id,
+                MigrationRole::Source,
+                2,
+                RECEIVER_URL,
+            ))
+            .await;
+        let (expected_failure, expected_code) =
+            tls_dispatch_failure(code).expect("known TLS refusal code");
+        assert_eq!(
+            h.runtime.execute(source_entry).await.unwrap_err(),
+            expected_failure,
+            "{code}"
+        );
+        let record = h.record(&migration_id, MigrationRole::Source).await;
+        assert_eq!(record.local_phase, MigrationPhase::Refused, "{code}");
+        assert_eq!(
+            record.refusal_code.as_deref(),
+            Some(expected_code),
+            "{code}"
+        );
+        assert!(record.intent_recorded_at.is_none(), "{code}");
+        assert!(record.intent_cleared_at.is_none(), "{code}");
+        assert!(record.send_invoked_at.is_none(), "{code}");
+        assert!(!record.active, "{code}");
+        assert!(record.terminal_at.is_some(), "{code}");
+        assert!(h.migration_calls().is_empty(), "{code}");
+        assert!(h.adapter.start_calls.lock().unwrap().is_empty(), "{code}");
+        assert!(h.adapter.resume_calls.lock().unwrap().is_empty(), "{code}");
+        assert!(h
+            .authority
+            .migration_start_fence(vm_id.clone())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(
+            !h.tls_snapshot_dir(vm_id.as_str(), &migration_id, "source")
+                .exists(),
+            "{code}: failed materialization must not leave a final snapshot"
+        );
+        assert!(h.adapter.vms.lock().unwrap().contains_key(vm_id.as_str()));
+        assert_eq!(
+            h.adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get(vm_id.as_str())
+                .map(String::as_str),
+            Some("Running"),
+            "{code}: source VM must remain untouched/running"
+        );
+        assert_eq!(
+            h.authority
+                .vm(vm_id.clone())
+                .await
+                .unwrap()
+                .observed_power_state,
+            ObservedPowerState::Running,
+            "{code}"
+        );
+        let calls = h.materializer.calls();
+        assert_eq!(calls.len(), 1, "{code}");
+        assert_eq!(calls[0].0, vm_id.as_str(), "{code}");
+        assert_eq!(calls[0].1, migration_id, "{code}");
+        assert_eq!(calls[0].2, "source", "{code}");
+        assert_eq!(calls[0].3, "a".repeat(64), "{code}");
+
+        // The terminal refusal clears any start fence: an explicit StartVm is
+        // admitted through the authority (and reaches only the mock adapter).
+        let start_entry = entry(
+            OperationKind::StartVm,
+            vm_id.as_str(),
+            &format!("op-start-after-{slug}"),
+            MutationCommand::StartVm {
+                vm_id: vm_id.clone(),
+            },
+        );
+        assert_eq!(h.runtime.execute(start_entry).await.unwrap(), None);
+        assert_eq!(
+            h.adapter.start_calls.lock().unwrap().as_slice(),
+            [vm_id.as_str().to_string()]
+        );
+        h.finish().await;
+    }
+}
+
+/// ADR-056 §5/§11 item 3: every typed dispatch-side TLS refusal on the
+/// destination happens before standby preparation, receiver start, storage,
+/// or VM mutation, and preserves the existing VM definition untouched.
+#[tokio::test]
+async fn destination_dispatch_tls_refusal_matrix_is_typed_and_effect_free() {
+    for code in [
+        chv_common::migration_tls::MIGRATION_TLS_UNSUPPORTED,
+        chv_common::migration_tls::MIGRATION_TLS_MATERIAL_MISSING,
+        chv_common::migration_tls::MIGRATION_TLS_MATERIAL_INVALID,
+        chv_common::migration_tls::MIGRATION_TLS_MATERIAL_EXPIRED,
+        chv_common::migration_tls::MIGRATION_TLS_TRUST_MISMATCH,
+    ] {
+        let h = MigrationHarness::new().await;
+        let slug = code.to_ascii_lowercase().replace('_', "-");
+        let vm_id = h.create_destination_vm(&format!("vm-dst-{slug}")).await;
+        h.materializer
+            .fail_next(tls_precondition(code, "dispatch material refusal"));
+        let migration_id = format!("m-dst-{slug}");
+        let entry = h
+            .submit_and_claim(migrate_submission(
+                &migration_id,
+                &vm_id,
+                MigrationRole::Destination,
+                1,
+                RECEIVER_URL,
+            ))
+            .await;
+        let (expected_failure, expected_code) =
+            tls_dispatch_failure(code).expect("known TLS refusal code");
+        assert_eq!(
+            h.runtime.execute(entry).await.unwrap_err(),
+            expected_failure,
+            "{code}"
+        );
+        let record = h.record(&migration_id, MigrationRole::Destination).await;
+        assert_eq!(record.local_phase, MigrationPhase::Refused, "{code}");
+        assert_eq!(
+            record.refusal_code.as_deref(),
+            Some(expected_code),
+            "{code}"
+        );
+        assert!(record.receiver_ready_at.is_none(), "{code}");
+        assert!(record.receive_started_at.is_none(), "{code}");
+        assert!(!record.active, "{code}");
+        assert!(record.terminal_at.is_some(), "{code}");
+        assert!(
+            h.controller.standby_open_calls.lock().unwrap().is_empty(),
+            "{code}"
+        );
+        assert!(
+            h.controller.calls.lock().unwrap().is_empty(),
+            "{code}: destination TLS preflight refusal must not mutate host resources"
+        );
+        assert!(h.migration_calls().is_empty(), "{code}");
+        assert!(h.adapter.start_calls.lock().unwrap().is_empty(), "{code}");
+        assert!(h.adapter.resume_calls.lock().unwrap().is_empty(), "{code}");
+        assert!(
+            !h.adapter.vms.lock().unwrap().contains_key(vm_id.as_str()),
+            "{code}"
+        );
+        assert!(
+            !h.tls_snapshot_dir(vm_id.as_str(), &migration_id, "destination")
+                .exists(),
+            "{code}: failed materialization must not leave a final snapshot"
+        );
+        let definition = h.authority.vm(vm_id.clone()).await.unwrap();
+        let mut expected_definition = migration_definition(vm_id.as_str());
+        expected_definition.observed_power_state = ObservedPowerState::Stopped;
+        assert_eq!(definition, expected_definition, "{code}");
+        let calls = h.materializer.calls();
+        assert_eq!(calls.len(), 1, "{code}");
+        assert_eq!(calls[0].2, "destination", "{code}");
+        h.finish().await;
+    }
+}
+
+/// ADR-056 §3/§5: a runtime without a configured materializer fails `tcp:`
+/// migration closed as `MIGRATION_TLS_UNSUPPORTED` on both roles before any
+/// intent/side effect.
+#[tokio::test]
+async fn migration_without_tls_materializer_fails_closed_on_both_roles() {
+    let h = MigrationHarness::new().await;
+    let runtime = Arc::new(CloudHypervisorCoreRuntime::new(
+        h.adapter.clone(),
+        h.controller.clone(),
+        h.runtime_dir.clone(),
+    ));
+    runtime.bind_migration_authority(h.authority.clone()).await;
+
+    let source_vm = h.create_running_source("vm-src-no-materializer").await;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-no-materializer",
+            &source_vm,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        runtime.execute(source_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationTlsUnsupported
+    );
+    let source_record = h
+        .record("m-src-no-materializer", MigrationRole::Source)
+        .await;
+    assert_eq!(source_record.local_phase, MigrationPhase::Refused);
+    assert_eq!(
+        source_record.refusal_code.as_deref(),
+        Some("MIGRATION_TLS_UNSUPPORTED")
+    );
+    assert!(source_record.intent_recorded_at.is_none());
+    assert!(h.migration_calls().is_empty());
+    assert!(h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-src-no-materializer"));
+
+    let dest_vm = h.create_destination_vm("vm-dst-no-materializer").await;
+    let dest_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-dst-no-materializer",
+            &dest_vm,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        runtime.execute(dest_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationTlsUnsupported
+    );
+    let dest_record = h
+        .record("m-dst-no-materializer", MigrationRole::Destination)
+        .await;
+    assert_eq!(dest_record.local_phase, MigrationPhase::Refused);
+    assert_eq!(
+        dest_record.refusal_code.as_deref(),
+        Some("MIGRATION_TLS_UNSUPPORTED")
+    );
+    assert!(!h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-dst-no-materializer"));
+    assert!(h.controller.standby_open_calls.lock().unwrap().is_empty());
+    h.finish().await;
+}
+
+/// ADR-056 §5/§11 item 4: material removed or changed after the CP's
+/// read-only inventory is rechecked at agent dispatch. The source refuses
+/// before `migration_intent`/send and stays resumable/running.
+#[tokio::test]
+async fn source_dispatch_recheck_refuses_removed_or_changed_material_before_intent() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_running_source("vm-src-recheck").await;
+    // CP admission/journaling already happened (claimed operation); the agent
+    // then observes that the local material was removed before dispatch.
+    h.materializer.fail_next(tls_precondition(
+        "MIGRATION_TLS_MATERIAL_MISSING",
+        "identity generation removed after CP inventory observation",
+    ));
+    let entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-recheck",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(entry).await.unwrap_err(),
+        RuntimeFailure::MigrationTlsMaterialMissing
+    );
+    let record = h.record("m-src-recheck", MigrationRole::Source).await;
+    assert_eq!(record.local_phase, MigrationPhase::Refused);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_TLS_MATERIAL_MISSING")
+    );
+    assert!(record.intent_recorded_at.is_none());
+    assert!(record.send_invoked_at.is_none());
+    assert!(h.migration_calls().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(h
+        .authority
+        .migration_start_fence(vm_id.clone())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(h.adapter.vms.lock().unwrap().contains_key(vm_id.as_str()));
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(vm_id.as_str())
+            .map(String::as_str),
+        Some("Running")
+    );
+    h.finish().await;
+}
+
+/// ADR-056 §5/§11 item 4: changed dispatch material on the destination is
+/// rechecked before standby marker/create, storage open, receiver readiness,
+/// or any VM mutation, and stays typed/effect-free.
+#[tokio::test]
+async fn destination_dispatch_recheck_refuses_changed_material_before_standby() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_destination_vm("vm-dst-recheck").await;
+    h.materializer.fail_next(tls_precondition(
+        "MIGRATION_TLS_TRUST_MISMATCH",
+        "local migration CA changed after CP inventory observation",
+    ));
+    let entry = h
+        .submit_and_claim(migrate_submission(
+            "m-dst-recheck",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(entry).await.unwrap_err(),
+        RuntimeFailure::MigrationTlsTrustMismatch
+    );
+    let record = h.record("m-dst-recheck", MigrationRole::Destination).await;
+    assert_eq!(record.local_phase, MigrationPhase::Refused);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_TLS_TRUST_MISMATCH")
+    );
+    assert!(record.receiver_ready_at.is_none());
+    assert!(record.receive_started_at.is_none());
+    assert!(h.controller.standby_open_calls.lock().unwrap().is_empty());
+    assert!(h.controller.calls.lock().unwrap().is_empty());
+    assert!(h.migration_calls().is_empty());
+    assert!(!h.adapter.vms.lock().unwrap().contains_key(vm_id.as_str()));
+    h.finish().await;
+}
+
+/// ADR-056 §4/§11 item 5: a multi-connection migration pins one materialized
+/// snapshot; creating a newer-generation snapshot for another migration does
+/// not mutate it, and the in-flight transfer completes with the exact pinned
+/// `tls_dir` before only that snapshot is cleaned.
+#[tokio::test]
+async fn source_inflight_multi_connection_snapshot_is_isolated_from_new_generation() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_running_source("vm-src-rotate").await;
+    let mut submission = migrate_submission(
+        "m-src-rotate",
+        &vm_id,
+        MigrationRole::Source,
+        2,
+        RECEIVER_URL,
+    );
+    let MutationCommand::MigrateVm { connections, .. } = &mut submission.command else {
+        panic!("expected MigrateVm");
+    };
+    *connections = Some(4);
+    let entry = h.submit_and_claim(submission).await;
+    h.adapter.park_next_migration_send();
+    let runtime = h.runtime.clone();
+    let execution = tokio::spawn(async move { runtime.execute(entry).await });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        h.adapter.migration_send_started.notified(),
+    )
+    .await
+    .expect("multi-connection send should start and park");
+
+    let pinned = h.tls_snapshot_dir(vm_id.as_str(), "m-src-rotate", "source");
+    assert!(pinned.is_dir());
+    std::fs::write(pinned.join("pinned-generation.marker"), "old-generation").unwrap();
+
+    // A new preflight/materialization uses a fresh snapshot; it must neither
+    // rewrite nor remove the pinned in-flight snapshot.
+    use chv_agent_runtime_ch::migration_tls::MigrationTlsMaterializer as _;
+    let newer = h
+        .materializer
+        .materialize(
+            vm_id.as_str(),
+            "m-src-rotate-new",
+            "source",
+            &"b".repeat(64),
+        )
+        .await
+        .unwrap();
+    std::fs::write(newer.join("pinned-generation.marker"), "new-generation").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(pinned.join("pinned-generation.marker")).unwrap(),
+        "old-generation"
+    );
+    assert_eq!(
+        std::fs::read_to_string(newer.join("pinned-generation.marker")).unwrap(),
+        "new-generation"
+    );
+
+    let tls_dirs = h.adapter.migration_tls_dirs.lock().unwrap().clone();
+    assert_eq!(
+        tls_dirs,
+        vec![format!("send:{}:{}", vm_id.as_str(), pinned.display())],
+        "the in-flight send must receive the pinned non-plaintext tls_dir"
+    );
+    assert_eq!(
+        h.adapter.migration_send_options.lock().unwrap()[0].connections,
+        4
+    );
+
+    h.adapter.migration_send_release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("multi-connection send must finish")
+        .unwrap();
+    assert_eq!(result, Ok(None));
+    let record = h.record("m-src-rotate", MigrationRole::Source).await;
+    assert_eq!(record.local_phase, MigrationPhase::Completed);
+    assert!(
+        !pinned.exists(),
+        "clean source completion removes only its pinned snapshot"
+    );
+    assert!(newer.is_dir(), "newer migration snapshot must survive");
+    h.finish().await;
+}
+
+/// ADR-056 §6/§11 item 6: a typed source handshake failure with observed
+/// source-running proof durably rolls back the source intent, leaves the
+/// source Running/startable, retains the snapshot for inspection, and never
+/// resends or resumes automatically.
+#[tokio::test]
+async fn source_tls_handshake_failure_rolls_back_durably_and_stays_resumable() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_running_source("vm-src-tls-handshake").await;
+    *h.adapter.migration_source_handshake_failure.lock().unwrap() = true;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-tls-handshake",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(source_entry.clone()).await.unwrap_err(),
+        RuntimeFailure::MigrationTlsHandshakeFailed
+    );
+    let record = h.record("m-src-tls-handshake", MigrationRole::Source).await;
+    assert_eq!(record.local_phase, MigrationPhase::RolledBack);
+    assert_eq!(
+        record.intent_clear_reason.as_deref(),
+        Some("tls_handshake_failed")
+    );
+    assert!(record.intent_cleared_at.is_some());
+    assert!(record.send_invoked_at.is_some());
+    assert!(record.terminal_at.is_some());
+    assert!(!record.active);
+    assert_eq!(h.migration_calls().len(), 1);
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h
+        .authority
+        .migration_start_fence(vm_id.clone())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(
+        h.tls_snapshot_dir(vm_id.as_str(), "m-src-tls-handshake", "source")
+            .is_dir(),
+        "typed handshake failure is non-success and must retain the source snapshot"
+    );
+    assert!(h.adapter.vms.lock().unwrap().contains_key(vm_id.as_str()));
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(vm_id.as_str())
+            .map(String::as_str),
+        Some("Running")
+    );
+    assert_eq!(
+        h.authority
+            .vm(vm_id.clone())
+            .await
+            .unwrap()
+            .observed_power_state,
+        ObservedPowerState::Running
+    );
+
+    // Replaying the terminal typed proof neither resends nor auto-resumes.
+    assert_eq!(
+        h.runtime.execute(source_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationTlsHandshakeFailed
+    );
+    assert_eq!(h.migration_calls().len(), 1);
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+
+    // The durable proof clears the start fence: only an explicit operator
+    // StartVm reaches the adapter (and no automatic resume happened).
+    let start_entry = entry(
+        OperationKind::StartVm,
+        vm_id.as_str(),
+        "op-start-after-tls-handshake",
+        MutationCommand::StartVm {
+            vm_id: vm_id.clone(),
+        },
+    );
+    assert_eq!(h.runtime.execute(start_entry).await.unwrap(), None);
+    assert_eq!(
+        h.adapter.start_calls.lock().unwrap().as_slice(),
+        [vm_id.as_str().to_string()]
+    );
+    h.finish().await;
+}
+
+/// ADR-056 §6: failure to persist the typed source handshake proof keeps the
+/// source fence closed, returns non-terminal `Ambiguous`, and never resends or
+/// auto-resumes while no durable rollback proof exists.
+#[tokio::test]
+async fn source_tls_handshake_persistence_failure_keeps_fence_and_is_replay_safe() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h
+        .create_running_source("vm-src-tls-handshake-auth-fail")
+        .await;
+    *h.adapter.migration_source_handshake_failure.lock().unwrap() = true;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-tls-handshake-auth-fail",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    let op_id = source_entry.operation.id.clone();
+    h.adapter.park_next_migration_send();
+    let runtime = h.runtime.clone();
+    let spawned_entry = source_entry.clone();
+    let execution = tokio::spawn(async move { runtime.execute(spawned_entry).await });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        h.adapter.migration_send_started.notified(),
+    )
+    .await
+    .expect("send should start and park");
+    h.fail_operation_terminally(&op_id).await;
+    h.adapter.migration_send_release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("handshake persistence failure must converge promptly")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::Ambiguous));
+    let record = h
+        .record("m-src-tls-handshake-auth-fail", MigrationRole::Source)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Transferring);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(record.intent_recorded_at.is_some());
+    assert!(record.intent_cleared_at.is_none());
+    assert!(record.intent_clear_reason.is_none());
+    assert!(record.send_invoked_at.is_some());
+    assert_eq!(h.migration_calls().len(), 1);
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    let fence = h
+        .authority
+        .migration_start_fence(vm_id.clone())
+        .await
+        .unwrap()
+        .expect("failed handshake proof must keep the source fence closed");
+    assert_eq!(
+        fence.restart_class,
+        MigrationRestartClass::SendInvokedAmbiguous
+    );
+    let operation = h.authority.operation(op_id).await.unwrap();
+    assert_eq!(operation.operation.status, OperationStatus::Failed);
+
+    let replayed = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(
+        replayed.execute(source_entry).await.unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    assert_eq!(h.migration_calls().len(), 1);
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    h.finish().await;
+}
+
+/// ADR-056 §6/§11 item 6: a destination-classified TLS handshake failure
+/// cleans only the destination snapshot after the in-flight worker returns,
+/// keeps the record parked in NeedsAttention/CutoverUnknown, preserves the
+/// standby/tickets, and never maps to the source-proof failure code.
+#[tokio::test]
+async fn destination_tls_handshake_failure_cleans_snapshot_after_worker_but_parks_record() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_destination_vm("vm-dst-tls-handshake").await;
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    *h.adapter
+        .migration_destination_handshake_failure
+        .lock()
+        .unwrap() = true;
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-dst-tls-handshake",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime
+            .execute(destination_entry.clone())
+            .await
+            .unwrap_err(),
+        RuntimeFailure::MigrationCutoverUnknown
+    );
+    let record = h
+        .record("m-dst-tls-handshake", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_CUTOVER_UNKNOWN")
+    );
+    assert_ne!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_TLS_HANDSHAKE_FAILED"),
+        "destination handshake failure must never record the source-proof code"
+    );
+    assert!(record.receive_started_at.is_some());
+    assert!(record.receive_completed_at.is_none());
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(
+        h.adapter.vms.lock().unwrap().contains_key(vm_id.as_str()),
+        "standby VM must be retained for inspection"
+    );
+    let calls = h.controller_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+        "destination handshake failure must not release standby tickets: {calls:?}"
+    );
+    assert_eq!(h.controller.standby_open_calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        h.controller.standby_hints.lock().unwrap().get("vol-0"),
+        Some(&MockStandbyHintState::Prepared)
+    );
+    let tls_dirs = h.adapter.migration_tls_dirs.lock().unwrap().clone();
+    assert_eq!(
+        tls_dirs.last().map(String::as_str),
+        Some(
+            format!(
+                "receive:{}:{}",
+                vm_id.as_str(),
+                h.tls_snapshot_dir(vm_id.as_str(), "m-dst-tls-handshake", "destination")
+                    .display()
+            )
+            .as_str()
+        ),
+        "destination receive must receive a non-plaintext tls_dir"
+    );
+    assert!(
+        !h.tls_snapshot_dir(vm_id.as_str(), "m-dst-tls-handshake", "destination")
+            .exists(),
+        "classified destination handshake failure cleans the snapshot only after the receive worker returns"
+    );
+    assert!(h.materializer.cleanup_count() >= 1);
+    assert_eq!(h.migration_calls().len(), 2);
+    let migration_calls_before_replay = h.migration_calls().len();
+    // Replay preserves NeedsAttention/CutoverUnknown and issues no second
+    // receive or cleanup of standby resources.
+    assert_eq!(
+        h.runtime.execute(destination_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationCutoverUnknown
+    );
+    assert_eq!(h.migration_calls().len(), migration_calls_before_replay);
+    assert!(h.adapter.vms.lock().unwrap().contains_key(vm_id.as_str()));
+    let record = h
+        .record("m-dst-tls-handshake", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_CUTOVER_UNKNOWN")
+    );
+    h.finish().await;
+}
+
+/// ADR-056 §5/§11 item 5: material that passed the control-plane preflight
+/// can expire before agent dispatch. Dispatch refuses with the typed expired
+/// code before intent/send/standby, never auto-resumes or retries, replays
+/// the stored terminal refusal without another materialization, and leaves
+/// the source Running/startable.
+#[tokio::test]
+async fn expired_material_after_preflight_refuses_without_resume_or_retry() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h
+        .create_running_source("vm-src-expired-after-preflight")
+        .await;
+    // The CP already admitted and claimed the operation after its inventory
+    // preflight; the agent's generation material is expired by dispatch time.
+    h.materializer.fail_next(tls_precondition(
+        chv_common::migration_tls::MIGRATION_TLS_MATERIAL_EXPIRED,
+        "migration identity expired after control-plane preflight passed",
+    ));
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-expired-after-preflight",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(source_entry.clone()).await.unwrap_err(),
+        RuntimeFailure::MigrationTlsMaterialExpired
+    );
+    let record = h
+        .record("m-src-expired-after-preflight", MigrationRole::Source)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Refused);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some(chv_common::migration_tls::MIGRATION_TLS_MATERIAL_EXPIRED)
+    );
+    assert!(record.intent_recorded_at.is_none());
+    assert!(record.intent_cleared_at.is_none());
+    assert!(record.send_invoked_at.is_none());
+    assert!(record.terminal_at.is_some());
+    assert!(!record.active);
+    assert!(h.migration_calls().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(h
+        .authority
+        .migration_start_fence(vm_id.clone())
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(vm_id.as_str())
+            .map(String::as_str),
+        Some("Running")
+    );
+    assert_eq!(
+        h.authority
+            .vm(vm_id.clone())
+            .await
+            .unwrap()
+            .observed_power_state,
+        ObservedPowerState::Running
+    );
+    assert!(!h
+        .tls_snapshot_dir(vm_id.as_str(), "m-src-expired-after-preflight", "source")
+        .exists());
+    assert_eq!(h.materializer.calls().len(), 1);
+
+    // Replaying the terminal refusal returns the same typed code and issues no
+    // new materialization, send, or automatic resume.
+    assert_eq!(
+        h.runtime.execute(source_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationTlsMaterialExpired
+    );
+    assert_eq!(h.materializer.calls().len(), 1);
+    assert!(h.migration_calls().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
     h.finish().await;
 }

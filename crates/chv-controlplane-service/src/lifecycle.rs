@@ -922,6 +922,9 @@ pub struct LifecycleServiceImplementation {
     /// every shared-storage request is refused (`MIGRATION_NETWORK_UNISOLATED`),
     /// matching the orchestrator's dispatch-time gate.
     migration_network_cidr: Option<chv_config::Ipv4Cidr>,
+    /// ADR-056: dedicated migration memory-stream CA policy used by admission
+    /// preflight for both shared-storage and local-precopy `tcp:` migrations.
+    migration_tls_policy: crate::migration_tls::MigrationTlsPolicy,
     /// P7-5: boot artifacts used when building the canonical Core destination
     /// migration `VmDefinition`. Defaults match the orchestrator's legacy
     /// defaults and are wired from `[hypervisor]` configuration at startup.
@@ -1592,6 +1595,7 @@ impl LifecycleServiceImplementation {
             removal_poll_interval: Duration::from_millis(500),
             removal_graceful_timeout: Duration::from_secs(30),
             migration_network_cidr: None,
+            migration_tls_policy: crate::migration_tls::MigrationTlsPolicy::unconfigured(),
             migration_kernel_path: "/var/lib/chv/vmlinux".to_string(),
             migration_firmware_path: "/var/lib/chv/hypervisor-fw".to_string(),
             online_volume_resize_enabled: false,
@@ -1626,6 +1630,16 @@ impl LifecycleServiceImplementation {
     /// still re-runs the same read-only checks at dispatch (TOCTOU recheck).
     pub fn with_migration_network_cidr(mut self, cidr: Option<chv_config::Ipv4Cidr>) -> Self {
         self.migration_network_cidr = cidr;
+        self
+    }
+
+    /// ADR-056: wires the startup-validated migration CA policy for migration
+    /// admission preflight.
+    pub fn with_migration_tls_policy(
+        mut self,
+        policy: crate::migration_tls::MigrationTlsPolicy,
+    ) -> Self {
+        self.migration_tls_policy = policy;
         self
     }
 
@@ -1682,6 +1696,10 @@ impl LifecycleServiceImplementation {
 
     pub(crate) fn rehome_migration_network_cidr(&self) -> Option<chv_config::Ipv4Cidr> {
         self.migration_network_cidr
+    }
+
+    pub(crate) fn rehome_migration_tls_policy(&self) -> &crate::migration_tls::MigrationTlsPolicy {
+        &self.migration_tls_policy
     }
 
     /// #990: override the artifact probe (tests).
@@ -9102,14 +9120,23 @@ impl LifecycleServiceImplementation {
         let operation_ids = crate::migration_core::core_operation_ids(&migration_id)
             .map_err(Self::map_core_migration_preflight_error)?;
 
+        let total_timeout_seconds =
+            crate::migration::MigrationConfig::from_correlation_id(&correlation_id)
+                .map(|(_, _, config)| config.total_timeout_seconds)
+                .unwrap_or(0);
+        let deadline_unix_ms = self
+            .migration_tls_policy
+            .transfer_deadline_unix_ms(Self::now_ms(), total_timeout_seconds);
         let plan = crate::migration_shared::shared_preflight_for(
             self.operation_repo.pool(),
             self.migration_network_cidr,
+            &self.migration_tls_policy,
             &crate::migration_shared::PreflightTarget {
                 vm_id: vm_id.as_str().to_string(),
                 source_node_id: source_node_id.to_string(),
                 dest_node_id: destination_node_id.to_string(),
             },
+            deadline_unix_ms,
         )
         .await
         .map_err(Self::map_core_migration_preflight_error)?;
@@ -13875,6 +13902,35 @@ impl LifecycleService for LifecycleServiceImplementation {
             ));
         }
 
+        let request_receiver_url = request
+            .config
+            .as_ref()
+            .map(|config| config.receiver_url.as_str())
+            .unwrap_or("");
+        let request_unix_url =
+            chv_common::migration_tls::is_unix_migration_url(request_receiver_url);
+        let request_tcp_url = chv_common::migration_tls::is_tcp_migration_url(request_receiver_url);
+        if !request_receiver_url.is_empty() && !request_unix_url && !request_tcp_url {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "unsupported migration receiver_url scheme: {request_receiver_url:?}"
+            )));
+        }
+        if shared_storage && request_unix_url {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "a unix: receiver_url is supported only with mode=local_precopy".into(),
+            ));
+        }
+        let unix_local = !shared_storage && request_unix_url;
+        if unix_local {
+            crate::migration::validate_unix_migration_url(request_receiver_url).map_err(
+                |reason| {
+                    ControlPlaneServiceError::InvalidArgument(format!(
+                        "invalid migration receiver_url: {reason}"
+                    ))
+                },
+            )?;
+        }
+
         let mode_suffix = crate::migration::MigrationMode::from_proto(mode_value)
             .map(|mode| format!(":mode={}", mode.as_str()))
             .unwrap_or_default();
@@ -13882,13 +13938,28 @@ impl LifecycleService for LifecycleServiceImplementation {
         // retries/replay freeze the admitted values. Default tuning produces
         // an empty suffix and preserves pre-#1247 correlation strings exactly.
         let tuning_suffix = crate::migration::correlation_tuning_suffix(&migration_options);
+        // ADR-056: only a legacy local_precopy caller-supplied `unix:` endpoint
+        // rides the durable carrier (percent-encoded, no TLS material/path).
+        // TCP destination endpoints stay derived at dispatch from preflight.
+        let receiver_url_suffix = if unix_local {
+            crate::migration::correlation_receiver_url_suffix(request_receiver_url).map_err(
+                |reason| {
+                    ControlPlaneServiceError::InvalidArgument(format!(
+                        "invalid migration receiver_url: {reason}"
+                    ))
+                },
+            )?
+        } else {
+            String::new()
+        };
         let correlation_id = format!(
-            "source={}:dest={}{}{}{}",
+            "source={}:dest={}{}{}{}{}",
             request.source_node_id,
             request.destination_node_id,
             if pause_first { ":pause_first=true" } else { "" },
             mode_suffix,
             tuning_suffix,
+            receiver_url_suffix,
         );
         // Resolve the request's durable idempotency key before any live
         // preflight: caller-supplied tokens use the fixed `request:<token>`
@@ -14073,16 +14144,40 @@ impl LifecycleService for LifecycleServiceImplementation {
         // checks (see `replay_of_accepted_request` above): freshness can
         // expire while the caller retries, and §6.1 requires the replay to
         // return the accepted operation.
-        if shared_storage && !replay_of_accepted_request {
-            crate::migration_shared::preflight_shared_request(
-                self.operation_repo.pool(),
-                self.migration_network_cidr,
-                vm_id.as_str(),
-                &request.source_node_id,
-                &request.destination_node_id,
-            )
-            .await
-            .map_err(|e| match e {
+        if !replay_of_accepted_request {
+            let total_timeout_seconds = request
+                .config
+                .as_ref()
+                .map(|config| config.total_timeout_seconds)
+                .unwrap_or(0);
+            let deadline_unix_ms = self
+                .migration_tls_policy
+                .transfer_deadline_unix_ms(Self::now_ms(), total_timeout_seconds);
+            let preflight = if shared_storage {
+                crate::migration_shared::preflight_shared_request(
+                    self.operation_repo.pool(),
+                    self.migration_network_cidr,
+                    &self.migration_tls_policy,
+                    vm_id.as_str(),
+                    &request.source_node_id,
+                    &request.destination_node_id,
+                    deadline_unix_ms,
+                )
+                .await
+            } else if unix_local {
+                Ok(())
+            } else {
+                crate::migration_shared::preflight_local_precopy_request(
+                    self.operation_repo.pool(),
+                    self.migration_network_cidr,
+                    &self.migration_tls_policy,
+                    &request.source_node_id,
+                    &request.destination_node_id,
+                    deadline_unix_ms,
+                )
+                .await
+            };
+            preflight.map_err(|e| match e {
                 chv_errors::ChvError::Precondition { code, reason } => {
                     ControlPlaneServiceError::ClusterApi {
                         status: 409,
@@ -14091,7 +14186,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                     }
                 }
                 other => ControlPlaneServiceError::Internal(format!(
-                    "failed to preflight shared-storage migration: {other}"
+                    "failed to preflight migration: {other}"
                 )),
             })?;
         }

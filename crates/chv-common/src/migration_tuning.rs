@@ -241,6 +241,29 @@ impl MigrationSendOptions {
     /// All five keys (`destination_url` plus the four tuning keys) are always
     /// present, including defaults, in a stable field order.
     pub fn send_migration_body(&self, destination_url: &str) -> String {
+        self.send_migration_body_with_tls_dir(destination_url, None)
+    }
+
+    /// Serialize the exact Cloud Hypervisor `vm.send-migration` JSON body
+    /// with an optional ADR-056 `tls_dir`.
+    ///
+    /// Without `tls_dir` the historical five-key body is byte-preserved.
+    /// With `tls_dir` the key is emitted immediately after `destination_url`
+    /// and before the four tuning keys, in stable order.
+    pub fn send_migration_body_with_tls_dir(
+        &self,
+        destination_url: &str,
+        tls_dir: Option<&str>,
+    ) -> String {
+        #[derive(Serialize)]
+        struct BodyWithTls<'a> {
+            destination_url: &'a str,
+            tls_dir: &'a str,
+            downtime_ms: u64,
+            timeout_s: u64,
+            timeout_strategy: MigrationTimeoutStrategy,
+            connections: u32,
+        }
         #[derive(Serialize)]
         struct Body<'a> {
             destination_url: &'a str,
@@ -254,16 +277,54 @@ impl MigrationSendOptions {
             clippy::expect_used,
             reason = "the body contains only a string, integers, and a unit enum variant, so JSON serialization cannot fail"
         )]
-        let body = serde_json::to_string(&Body {
-            destination_url,
-            downtime_ms: self.downtime_ms,
-            timeout_s: self.timeout_s,
-            timeout_strategy: self.timeout_strategy,
-            connections: self.connections,
-        })
+        let body = match tls_dir {
+            Some(tls_dir) => serde_json::to_string(&BodyWithTls {
+                destination_url,
+                tls_dir,
+                downtime_ms: self.downtime_ms,
+                timeout_s: self.timeout_s,
+                timeout_strategy: self.timeout_strategy,
+                connections: self.connections,
+            }),
+            None => serde_json::to_string(&Body {
+                destination_url,
+                downtime_ms: self.downtime_ms,
+                timeout_s: self.timeout_s,
+                timeout_strategy: self.timeout_strategy,
+                connections: self.connections,
+            }),
+        }
         .expect("serializing migration send body cannot fail");
         body
     }
+}
+
+/// Serialize the exact Cloud Hypervisor `vm.receive-migration` JSON body.
+///
+/// Without `tls_dir` the historical single-key body is byte-preserved. With
+/// `tls_dir` the key is emitted after `receiver_url`.
+pub fn receive_migration_body(receiver_url: &str, tls_dir: Option<&str>) -> String {
+    #[derive(Serialize)]
+    struct BodyWithTls<'a> {
+        receiver_url: &'a str,
+        tls_dir: &'a str,
+    }
+    #[derive(Serialize)]
+    struct Body<'a> {
+        receiver_url: &'a str,
+    }
+    #[allow(
+        clippy::expect_used,
+        reason = "the body contains only strings, so JSON serialization cannot fail"
+    )]
+    match tls_dir {
+        Some(tls_dir) => serde_json::to_string(&BodyWithTls {
+            receiver_url,
+            tls_dir,
+        }),
+        None => serde_json::to_string(&Body { receiver_url }),
+    }
+    .expect("serializing migration receive body cannot fail")
 }
 
 impl Default for MigrationSendOptions {
@@ -375,6 +436,29 @@ mod tests {
         assert_eq!(
             override_body,
             r#"{"destination_url":"tcp:10.0.0.2:49152","downtime_ms":750,"timeout_s":120,"timeout_strategy":"Ignore","connections":4}"#
+        );
+    }
+
+    #[test]
+    fn body_with_tls_dir_keeps_stable_order_and_receive_body_is_exact() {
+        let options = MigrationSendOptions::default();
+        assert_eq!(
+            options.send_migration_body_with_tls_dir(
+                "tcp:10.0.0.2:49152",
+                Some("/var/lib/chv/agent/migration-tls/vm/mig/source")
+            ),
+            r#"{"destination_url":"tcp:10.0.0.2:49152","tls_dir":"/var/lib/chv/agent/migration-tls/vm/mig/source","downtime_ms":300,"timeout_s":3600,"timeout_strategy":"Cancel","connections":1}"#
+        );
+        assert_eq!(
+            receive_migration_body("tcp:10.0.0.2:49152", None),
+            r#"{"receiver_url":"tcp:10.0.0.2:49152"}"#
+        );
+        assert_eq!(
+            receive_migration_body(
+                "tcp:10.0.0.2:49152",
+                Some("/var/lib/chv/agent/migration-tls/vm/mig/destination")
+            ),
+            r#"{"receiver_url":"tcp:10.0.0.2:49152","tls_dir":"/var/lib/chv/agent/migration-tls/vm/mig/destination"}"#
         );
     }
 

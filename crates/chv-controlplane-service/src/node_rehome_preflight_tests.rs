@@ -5,6 +5,7 @@ use chv_controlplane_store::{
 };
 use chv_controlplane_types::domain::{NodeId, ResourceId};
 
+use crate::migration_tls::test_support::{seed_node_migration_tls, test_policy};
 use crate::node_rehome_preflight::{
     evaluate_rehome_preflight, revalidate_rehome_preflight, RehomePreflightDecision,
     RehomePreflightInput, REHOME_MIGRATION_MEMORY_OVERHEAD_BYTES,
@@ -158,6 +159,7 @@ async fn seed_node(
         })
         .await
         .expect("seed migration endpoint");
+    seed_node_migration_tls(pool, node_id, migration_address, now_ms).await;
 }
 
 async fn seed_vm(pool: &StorePool, vm_id: &str, source_node_id: &str, now_ms: i64) {
@@ -287,14 +289,20 @@ async fn seed_extra_vm_on_node(
 async fn automatic_and_explicit_preflight_select_eligible_destination() {
     let (pool, now_ms) = seed_fixture().await;
 
-    let automatic = evaluate_rehome_preflight(&pool, Some(cidr()), &input("node-a", None, now_ms))
-        .await
-        .expect("automatic preflight returns a decision");
+    let automatic = evaluate_rehome_preflight(
+        &pool,
+        Some(cidr()),
+        &test_policy(),
+        &input("node-a", None, now_ms),
+    )
+    .await
+    .expect("automatic preflight returns a decision");
     assert_eligible(&automatic, "node-b", now_ms);
 
     let explicit = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -312,16 +320,26 @@ async fn automatic_selection_is_least_allocated_deterministic_and_never_selects_
     // the source is excluded and the node_id tie-break is deterministic.
     seed_extra_vm_on_node(&pool, "vm-b-heavy", "node-b", 4, 4 * GIB).await;
     seed_extra_vm_on_node(&pool, "vm-c-heavy", "node-c", 4, 4 * GIB).await;
-    let decision = evaluate_rehome_preflight(&pool, Some(cidr()), &input("node-a", None, now_ms))
-        .await
-        .expect("automatic preflight returns a decision");
+    let decision = evaluate_rehome_preflight(
+        &pool,
+        Some(cidr()),
+        &test_policy(),
+        &input("node-a", None, now_ms),
+    )
+    .await
+    .expect("automatic preflight returns a decision");
     assert_eligible(&decision, "node-b", now_ms);
 
     // Make node-b more allocated; least-allocated must now choose node-c.
     seed_extra_vm_on_node(&pool, "vm-b-extra", "node-b", 1, GIB).await;
-    let decision = evaluate_rehome_preflight(&pool, Some(cidr()), &input("node-a", None, now_ms))
-        .await
-        .expect("automatic preflight returns a decision");
+    let decision = evaluate_rehome_preflight(
+        &pool,
+        Some(cidr()),
+        &test_policy(),
+        &input("node-a", None, now_ms),
+    )
+    .await
+    .expect("automatic preflight returns a decision");
     assert_eligible(&decision, "node-c", now_ms);
 }
 
@@ -339,6 +357,7 @@ async fn explicit_target_refusal_never_falls_back_to_another_eligible_node() {
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-c"), now_ms),
     )
     .await
@@ -348,6 +367,7 @@ async fn explicit_target_refusal_never_falls_back_to_another_eligible_node() {
     let missing = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-missing"), now_ms),
     )
     .await
@@ -359,6 +379,7 @@ async fn explicit_target_refusal_never_falls_back_to_another_eligible_node() {
     let other = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -375,13 +396,23 @@ async fn automatic_with_no_candidate_refuses_deterministically() {
         .await
         .expect("remove node-b");
 
-    let first = evaluate_rehome_preflight(&pool, Some(cidr()), &input("node-a", None, now_ms))
-        .await
-        .expect("no-candidate preflight returns a decision");
+    let first = evaluate_rehome_preflight(
+        &pool,
+        Some(cidr()),
+        &test_policy(),
+        &input("node-a", None, now_ms),
+    )
+    .await
+    .expect("no-candidate preflight returns a decision");
     assert_refused(&first, "MIGRATION_DEST_UNREACHABLE", now_ms);
-    let second = evaluate_rehome_preflight(&pool, Some(cidr()), &input("node-a", None, now_ms))
-        .await
-        .expect("repeated no-candidate preflight returns a decision");
+    let second = evaluate_rehome_preflight(
+        &pool,
+        Some(cidr()),
+        &test_policy(),
+        &input("node-a", None, now_ms),
+    )
+    .await
+    .expect("repeated no-candidate preflight returns a decision");
     assert_eq!(first, second);
 }
 
@@ -415,10 +446,14 @@ async fn destination_membership_paused_draining_and_health_gates_refuse() {
             .execute(&pool)
             .await
             .expect("apply scenario");
-        let decision =
-            evaluate_rehome_preflight(&pool, Some(cidr()), &input("node-a", None, now_ms))
-                .await
-                .expect("preflight returns a decision");
+        let decision = evaluate_rehome_preflight(
+            &pool,
+            Some(cidr()),
+            &test_policy(),
+            &input("node-a", None, now_ms),
+        )
+        .await
+        .expect("preflight returns a decision");
         assert_refused(&decision, expected_code, now_ms);
     }
 }
@@ -434,6 +469,7 @@ async fn destination_stale_heartbeat_and_inventory_refuse_against_supplied_now()
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -449,6 +485,7 @@ async fn destination_stale_heartbeat_and_inventory_refuse_against_supplied_now()
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -503,10 +540,14 @@ async fn source_unhealthy_or_unreachable_refuses() {
                 .await
                 .expect("apply scenario");
         }
-        let decision =
-            evaluate_rehome_preflight(&pool, Some(cidr()), &input("node-a", None, now_ms))
-                .await
-                .expect("preflight returns a decision");
+        let decision = evaluate_rehome_preflight(
+            &pool,
+            Some(cidr()),
+            &test_policy(),
+            &input("node-a", None, now_ms),
+        )
+        .await
+        .expect("preflight returns a decision");
         assert_refused(&decision, expected_code, now_ms);
     }
 }
@@ -526,6 +567,7 @@ async fn draining_source_is_eligible_while_destination_draining_refuses() {
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -541,6 +583,7 @@ async fn draining_source_is_eligible_while_destination_draining_refuses() {
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -558,6 +601,7 @@ async fn draining_source_is_eligible_while_destination_draining_refuses() {
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -573,6 +617,7 @@ async fn draining_source_is_eligible_while_destination_draining_refuses() {
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -587,9 +632,14 @@ async fn draining_source_is_eligible_while_destination_draining_refuses() {
     .execute(&pool)
     .await
     .expect("set destination Draining");
-    let decision = evaluate_rehome_preflight(&pool, Some(cidr()), &input("node-a", None, now_ms))
-        .await
-        .expect("preflight returns a decision");
+    let decision = evaluate_rehome_preflight(
+        &pool,
+        Some(cidr()),
+        &test_policy(),
+        &input("node-a", None, now_ms),
+    )
+    .await
+    .expect("preflight returns a decision");
     assert_refused(&decision, "MIGRATION_DEST_UNREACHABLE", now_ms);
 }
 
@@ -619,10 +669,14 @@ async fn source_and_destination_require_explicit_core_managed_authority() {
             .execute(&pool)
             .await
             .expect("apply scenario");
-        let decision =
-            evaluate_rehome_preflight(&pool, Some(cidr()), &input("node-a", None, now_ms))
-                .await
-                .expect("preflight returns a decision");
+        let decision = evaluate_rehome_preflight(
+            &pool,
+            Some(cidr()),
+            &test_policy(),
+            &input("node-a", None, now_ms),
+        )
+        .await
+        .expect("preflight returns a decision");
         assert_refused(&decision, expected_code, now_ms);
     }
 }
@@ -638,6 +692,7 @@ async fn shared_preflight_local_storage_refusal_passes_through() {
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -671,6 +726,7 @@ async fn shared_preflight_nat_refusal_passes_through() {
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -681,9 +737,14 @@ async fn shared_preflight_nat_refusal_passes_through() {
 #[tokio::test]
 async fn shared_preflight_migration_network_missing_cidr_passes_through() {
     let (pool, now_ms) = seed_fixture().await;
-    let decision = evaluate_rehome_preflight(&pool, None, &input("node-a", Some("node-b"), now_ms))
-        .await
-        .expect("preflight returns a decision");
+    let decision = evaluate_rehome_preflight(
+        &pool,
+        None,
+        &test_policy(),
+        &input("node-a", Some("node-b"), now_ms),
+    )
+    .await
+    .expect("preflight returns a decision");
     assert_refused(&decision, "MIGRATION_NETWORK_UNISOLATED", now_ms);
 }
 
@@ -697,6 +758,7 @@ async fn capacity_refuses_missing_stale_or_ineligible_destination_nfs_and_storag
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -712,6 +774,7 @@ async fn capacity_refuses_missing_stale_or_ineligible_destination_nfs_and_storag
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -726,6 +789,7 @@ async fn capacity_refuses_missing_stale_or_ineligible_destination_nfs_and_storag
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -740,6 +804,7 @@ async fn capacity_refuses_missing_stale_or_ineligible_destination_nfs_and_storag
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -761,6 +826,7 @@ async fn capacity_refuses_insufficient_cpu_memory_and_nfs_free_space() {
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -776,6 +842,7 @@ async fn capacity_refuses_insufficient_cpu_memory_and_nfs_free_space() {
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -791,6 +858,7 @@ async fn capacity_refuses_insufficient_cpu_memory_and_nfs_free_space() {
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -830,6 +898,7 @@ async fn cpu_baseline_absent_empty_malformed_or_mismatched_refuses() {
         let decision = evaluate_rehome_preflight(
             &pool,
             Some(cidr()),
+            &test_policy(),
             &input("node-a", Some("node-b"), now_ms),
         )
         .await
@@ -849,6 +918,7 @@ async fn cpu_baseline_match_is_eligible_and_stale_inventory_refuses() {
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -866,6 +936,7 @@ async fn cpu_baseline_match_is_eligible_and_stale_inventory_refuses() {
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -895,6 +966,7 @@ async fn anti_affinity_conflict_on_destination_refuses() {
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -943,6 +1015,7 @@ async fn anti_affinity_inflight_migration_to_destination_refuses() {
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -960,6 +1033,7 @@ async fn destination_conflict_evidence_refuses_without_fallback() {
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -971,15 +1045,21 @@ async fn destination_conflict_evidence_refuses_without_fallback() {
         .execute(&pool)
         .await
         .expect("seed destination desired-placement conflict");
-    let decision = evaluate_rehome_preflight(&pool, Some(cidr()), &input("node-a", None, now_ms))
-        .await
-        .expect("preflight returns a decision");
+    let decision = evaluate_rehome_preflight(
+        &pool,
+        Some(cidr()),
+        &test_policy(),
+        &input("node-a", None, now_ms),
+    )
+    .await
+    .expect("preflight returns a decision");
     assert_refused(&decision, "MIGRATION_DEST_CONFLICT", now_ms);
 
     let (pool, now_ms) = seed_fixture().await;
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-a"), now_ms),
     )
     .await
@@ -1014,10 +1094,14 @@ async fn active_migration_for_vm_on_any_lane_refuses() {
             .execute(&pool)
             .await
             .expect("insert active migration row");
-        let decision =
-            evaluate_rehome_preflight(&pool, Some(cidr()), &input("node-a", None, now_ms))
-                .await
-                .expect("preflight returns a decision");
+        let decision = evaluate_rehome_preflight(
+            &pool,
+            Some(cidr()),
+            &test_policy(),
+            &input("node-a", None, now_ms),
+        )
+        .await
+        .expect("preflight returns a decision");
         assert_refused(&decision, "MIGRATION_IN_PROGRESS", now_ms);
     }
 }
@@ -1036,9 +1120,14 @@ async fn active_volume_migration_refuses_as_in_progress() {
     .execute(&pool)
     .await
     .expect("insert active volume migration");
-    let decision = evaluate_rehome_preflight(&pool, Some(cidr()), &input("node-a", None, now_ms))
-        .await
-        .expect("preflight returns a decision");
+    let decision = evaluate_rehome_preflight(
+        &pool,
+        Some(cidr()),
+        &test_policy(),
+        &input("node-a", None, now_ms),
+    )
+    .await
+    .expect("preflight returns a decision");
     assert_refused(&decision, "MIGRATION_IN_PROGRESS", now_ms);
 }
 
@@ -1053,9 +1142,14 @@ async fn volume_lease_missing_conflicting_or_fenced_refuses() {
     .execute(&pool)
     .await
     .expect("release source lease");
-    let decision = evaluate_rehome_preflight(&pool, Some(cidr()), &input("node-a", None, now_ms))
-        .await
-        .expect("preflight returns a decision");
+    let decision = evaluate_rehome_preflight(
+        &pool,
+        Some(cidr()),
+        &test_policy(),
+        &input("node-a", None, now_ms),
+    )
+    .await
+    .expect("preflight returns a decision");
     assert_refused(&decision, "MIGRATION_LEASE_CONFLICT", now_ms);
 
     let (pool, now_ms) = seed_fixture().await;
@@ -1063,9 +1157,14 @@ async fn volume_lease_missing_conflicting_or_fenced_refuses() {
         .execute(&pool)
         .await
         .expect("move lease owner to destination");
-    let decision = evaluate_rehome_preflight(&pool, Some(cidr()), &input("node-a", None, now_ms))
-        .await
-        .expect("preflight returns a decision");
+    let decision = evaluate_rehome_preflight(
+        &pool,
+        Some(cidr()),
+        &test_policy(),
+        &input("node-a", None, now_ms),
+    )
+    .await
+    .expect("preflight returns a decision");
     assert_refused(&decision, "MIGRATION_LEASE_CONFLICT", now_ms);
 
     let (pool, now_ms) = seed_fixture().await;
@@ -1073,9 +1172,14 @@ async fn volume_lease_missing_conflicting_or_fenced_refuses() {
         .execute(&pool)
         .await
         .expect("fence live lease");
-    let decision = evaluate_rehome_preflight(&pool, Some(cidr()), &input("node-a", None, now_ms))
-        .await
-        .expect("preflight returns a decision");
+    let decision = evaluate_rehome_preflight(
+        &pool,
+        Some(cidr()),
+        &test_policy(),
+        &input("node-a", None, now_ms),
+    )
+    .await
+    .expect("preflight returns a decision");
     assert_refused(&decision, "MIGRATION_LEASE_CONFLICT", now_ms);
 
     let (pool, now_ms) = seed_fixture().await;
@@ -1087,9 +1191,14 @@ async fn volume_lease_missing_conflicting_or_fenced_refuses() {
     .execute(&pool)
     .await
     .expect("seed mismatched prepared handoff");
-    let decision = evaluate_rehome_preflight(&pool, Some(cidr()), &input("node-a", None, now_ms))
-        .await
-        .expect("preflight returns a decision");
+    let decision = evaluate_rehome_preflight(
+        &pool,
+        Some(cidr()),
+        &test_policy(),
+        &input("node-a", None, now_ms),
+    )
+    .await
+    .expect("preflight returns a decision");
     assert_refused(&decision, "MIGRATION_LEASE_CONFLICT", now_ms);
 }
 
@@ -1103,6 +1212,7 @@ async fn shared_preflight_export_path_and_fsid_mismatch_passes_through() {
     let decision = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -1128,6 +1238,7 @@ async fn capacity_counts_committed_vms_and_accepts_exact_bounded_headroom() {
     let exact = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -1139,6 +1250,7 @@ async fn capacity_counts_committed_vms_and_accepts_exact_bounded_headroom() {
     let committed = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -1271,6 +1383,7 @@ async fn evaluator_is_read_only_for_eligible_and_refused_decisions() {
     let eligible = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-b"), now_ms),
     )
     .await
@@ -1279,6 +1392,7 @@ async fn evaluator_is_read_only_for_eligible_and_refused_decisions() {
     let refused = evaluate_rehome_preflight(
         &pool,
         Some(cidr()),
+        &test_policy(),
         &input("node-a", Some("node-c"), now_ms),
     )
     .await
@@ -1294,7 +1408,7 @@ async fn dispatch_revalidation_pins_destination_and_detects_changed_state() {
     let (pool, now_ms) = seed_fixture().await;
     seed_node(&pool, "node-c", "10.44.0.13", "192.0.2.13", now_ms).await;
     let request = input("node-a", None, now_ms);
-    let initial = evaluate_rehome_preflight(&pool, Some(cidr()), &request)
+    let initial = evaluate_rehome_preflight(&pool, Some(cidr()), &test_policy(), &request)
         .await
         .expect("initial preflight returns a decision");
     assert_eligible(&initial, "node-b", now_ms);
@@ -1308,12 +1422,13 @@ async fn dispatch_revalidation_pins_destination_and_detects_changed_state() {
     .execute(&pool)
     .await
     .expect("degrade pinned destination");
-    let revalidated = revalidate_rehome_preflight(&pool, Some(cidr()), &request, "node-b")
-        .await
-        .expect("revalidation returns a decision");
+    let revalidated =
+        revalidate_rehome_preflight(&pool, Some(cidr()), &test_policy(), &request, "node-b")
+            .await
+            .expect("revalidation returns a decision");
     assert_refused(&revalidated, "MIGRATION_DEST_UNREACHABLE", now_ms);
 
-    let fresh_automatic = evaluate_rehome_preflight(&pool, Some(cidr()), &request)
+    let fresh_automatic = evaluate_rehome_preflight(&pool, Some(cidr()), &test_policy(), &request)
         .await
         .expect("fresh automatic decision");
     assert_eligible(&fresh_automatic, "node-c", now_ms);

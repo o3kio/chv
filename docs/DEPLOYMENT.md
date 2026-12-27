@@ -151,10 +151,13 @@ sudo "$INSTALL" --role=control-plane \
 ```
 
 This installs only `chv-controlplane`, the Web UI, and migrations; generates
-the three-CA PKI in `/etc/chv/pki` on a fresh host (later runs reuse it), writes
+the multi-host trust-domain PKI in `/etc/chv/pki` (node CA, CP server CA, CP
+client CA, and ADR-056 migration CA) on a fresh host (later runs reuse it and
+only add a missing legacy migration CA without rotating existing CAs), writes
 `controlplane.toml` with
-`deployment.topology = "multi-host"`, the `[tls]` node CA, and
-`[agent_transport] mode = "tcp"` plus `[agent_transport.tls]`; applies the
+`deployment.topology = "multi-host"`, the `[tls]` node CA,
+`[agent_transport] mode = "tcp"` plus `[agent_transport.tls]`, and the
+`[migration]` migration CA paths; applies the
 database migrations; seeds the `admin` user exactly as the all-in-one path does;
 and leaves the control plane healthy. It also writes the shared
 `/etc/chv/jwt.secret` (`root:chv 0640`) that nodes use for the remaining
@@ -695,6 +698,13 @@ ca_cert_path = "/etc/chv/certs/ca.crt"
 [secrets]
 console_jwt = "<same as controlplane.toml [secrets] console_jwt>"
 agent_auth_token = "<same as controlplane.toml [secrets] agent_auth_token>"
+
+[migration]
+# ADR-056: unicast IPv4 the Cloud Hypervisor migration receiver binds and
+# reports. Must be inside the CP's exclusive [migration] network_cidr and
+# differ from management addresses; changing it requires migration identity
+# rotation (re-enroll/rotate the node). Absent/outside refuses tcp: migration.
+# advertise_address = "10.44.0.11"
 
 [security]
 # Fail-closed default. On the agent, allow_insecure_agent_auth is a

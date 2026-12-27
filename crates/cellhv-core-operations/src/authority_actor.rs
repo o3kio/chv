@@ -122,6 +122,7 @@ enum Request {
     ),
     RecordMigrationSourceResumed(MigrationId, OperationId, Reply<MigrationRecord>),
     RecordMigrationTimeoutCanceled(MigrationId, OperationId, Reply<MigrationRecord>),
+    RecordMigrationTlsHandshakeFailed(MigrationId, OperationId, Reply<MigrationRecord>),
     ClearMigrationSourceIntentPreSend(MigrationId, OperationId, String, Reply<MigrationRecord>),
     RecordMigrationStandbyPreparing(
         MigrationId,
@@ -790,6 +791,22 @@ impl AuthorityHandle {
         .await
     }
 
+    /// Records the typed `MIGRATION_TLS_HANDSHAKE_FAILED` proof that a source
+    /// handshake failed before cutover with observed source-running proof.
+    pub async fn record_migration_tls_handshake_failed(
+        &self,
+        migration_id: MigrationId,
+        operation_id: OperationId,
+    ) -> Result<MigrationRecord> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::RecordMigrationTlsHandshakeFailed(migration_id, operation_id, reply),
+            receive,
+        )
+        .await
+    }
+
     pub async fn clear_migration_source_intent_pre_send(
         &self,
         migration_id: MigrationId,
@@ -1344,6 +1361,16 @@ impl AuthorityActor {
                                     &migration_id,
                                     &operation_id,
                                 ));
+                        }
+                        Request::RecordMigrationTlsHandshakeFailed(
+                            migration_id,
+                            operation_id,
+                            reply,
+                        ) => {
+                            let _ = reply.send(service.record_migration_tls_handshake_failed(
+                                &migration_id,
+                                &operation_id,
+                            ));
                         }
                         Request::ClearMigrationSourceIntentPreSend(
                             migration_id,

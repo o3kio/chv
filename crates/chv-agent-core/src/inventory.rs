@@ -1,6 +1,7 @@
 use chv_config::{AgentAuthorityMode, AgentGrpcConfig};
 use control_plane_node_api::control_plane_node_api as proto;
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 use tracing::warn;
 
 use crate::stord_backend::StordBackendInfo;
@@ -77,6 +78,10 @@ pub struct InventoryReporter {
     /// `network_capabilities` when enabled so placement can schedule VLAN
     /// networks only on nodes whose nwd realizes them.
     network_features: chv_config::NetworkFeatures,
+    /// ADR-056 migration TLS identity paths for the active generation. Shared
+    /// so rotation can update the paths without rebuilding the reporter;
+    /// inventory reads and reports only public certificate metadata.
+    migration_tls_paths: Arc<RwLock<Option<crate::migration_tls::MigrationIdentityPaths>>>,
 }
 
 impl InventoryReporter {
@@ -89,6 +94,28 @@ impl InventoryReporter {
             agent_grpc: None,
             migration_advertise_addr: None,
             network_features: chv_config::NetworkFeatures::default(),
+            migration_tls_paths: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// Attach the migration identity paths of the active identity generation
+    /// (ADR-056). Inventory reports public metadata (state, fingerprints,
+    /// windows, serials, server IP SANs) only — never private keys or PEM.
+    pub fn with_migration_tls_paths(
+        mut self,
+        paths: Option<crate::migration_tls::MigrationIdentityPaths>,
+    ) -> Self {
+        self.migration_tls_paths = Arc::new(RwLock::new(paths));
+        self
+    }
+
+    /// Update the migration identity paths after enrollment or rotation.
+    pub fn set_migration_tls_paths(
+        &self,
+        paths: Option<crate::migration_tls::MigrationIdentityPaths>,
+    ) {
+        if let Ok(mut guard) = self.migration_tls_paths.write() {
+            *guard = paths;
         }
     }
 
@@ -223,6 +250,25 @@ impl InventoryReporter {
             }
         }
 
+        let migration_tls = {
+            let guard = self.migration_tls_paths.read().ok();
+            let paths = guard.as_deref().and_then(|paths| paths.as_ref());
+            let inspection = match paths {
+                Some(paths) => crate::migration_tls::inspect_migration_tls_paths(
+                    paths,
+                    &self.node_id,
+                    chv_common::now_unix_ms(),
+                ),
+                None => crate::migration_tls::missing_migration_tls_inspection(
+                    "no migration TLS identity generation is recorded",
+                ),
+            };
+            Some(crate::migration_tls::migration_tls_metadata_to_proto(
+                inspection.status,
+                &inspection.metadata,
+            ))
+        };
+
         proto::NodeInventory {
             node_id: self.node_id.clone(),
             hostname: self.hostname.clone(),
@@ -259,6 +305,7 @@ impl InventoryReporter {
             // legacy lane capability, so a mixed-version control plane cannot
             // route their copies through legacy replay.
             legacy_copy_replay_v1: matches!(self.authority_mode, AgentAuthorityMode::Legacy),
+            migration_tls,
         }
     }
 
@@ -273,6 +320,7 @@ impl InventoryReporter {
             AgentAuthorityMode::CoreManaged | AgentAuthorityMode::CoreNative => vec![
                 "live-migration".to_string(),
                 "live-migration.shared-storage".to_string(),
+                chv_common::migration_tls::MIGRATION_TLS_CAPABILITY.to_string(),
             ],
         };
         proto::ServiceVersions {
@@ -423,8 +471,9 @@ mod tests {
                 vec![
                     "live-migration".to_string(),
                     "live-migration.shared-storage".to_string(),
+                    chv_common::migration_tls::MIGRATION_TLS_CAPABILITY.to_string(),
                 ],
-                "{mode:?} must advertise both migration tokens"
+                "{mode:?} must advertise both migration tokens and the TLS capability"
             );
         }
         assert!(

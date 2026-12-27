@@ -679,6 +679,18 @@ pub struct NodeCache {
     /// never written to `cache.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_credential_path: Option<String>,
+    /// ADR-056 migration TLS identity paths inside the live generation. Only
+    /// public paths are cached; migration private keys never enter the cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_ca_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_client_certificate_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_client_private_key_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_server_certificate_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_server_private_key_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_certificate_rotation_unix_ms: Option<i64>,
     pub vm_generations: HashMap<String, String>,
@@ -936,6 +948,11 @@ impl NodeCache {
             server_certificate_path: None,
             server_private_key_path: None,
             node_credential_path: None,
+            migration_ca_path: None,
+            migration_client_certificate_path: None,
+            migration_client_private_key_path: None,
+            migration_server_certificate_path: None,
+            migration_server_private_key_path: None,
             last_certificate_rotation_unix_ms: None,
             vm_generations: HashMap::new(),
             volume_generations: HashMap::new(),

@@ -19,6 +19,8 @@ pub mod lifecycle_locks;
 pub mod metrics_server;
 pub mod migration;
 pub mod migration_registry;
+pub mod migration_tls;
+pub mod migration_tls_material;
 pub mod network_replay;
 pub mod network_usage;
 pub mod nfs_advertisement;

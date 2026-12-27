@@ -192,6 +192,8 @@ mod tests {
                 timeout_s: None,
                 timeout_strategy: None,
                 connections: None,
+                stream_security: 0,
+                migration_tls_ca_sha256: String::new(),
             },
         }
     }

@@ -688,6 +688,7 @@ async fn server_audit_enrollment_certificate_rotation_writes_row() {
 
     let request = peer_request(
         proto::RotateNodeCertificateRequest {
+            migration_tls: None,
             meta: Some(meta("op-rotate")),
             node_id: "node-a".into(),
         },
@@ -727,8 +728,10 @@ async fn server_audit_enroll_node_is_anonymous_and_uses_issued_id() {
     // never the peer/inventory node id.
     let request = peer_request(
         proto::EnrollmentRequest {
+            migration_tls: None,
             bootstrap_token: "bootstrap-secret-token".into(),
             inventory: Some(proto::NodeInventory {
+                migration_tls: None,
                 node_id: "node-enrolled".into(),
                 ..Default::default()
             }),
@@ -779,6 +782,7 @@ async fn server_audit_rotation_rejected_for_revoked_peer_writes_denied_row() {
 
     let mut request = peer_request(
         proto::RotateNodeCertificateRequest {
+            migration_tls: None,
             meta: Some(meta("op-rotate-revoked")),
             node_id: "node-a".into(),
         },
@@ -921,8 +925,10 @@ async fn server_audit_failed_enroll_is_anonymous_with_inventory_fallback() {
 
     let request = peer_request(
         proto::EnrollmentRequest {
+            migration_tls: None,
             bootstrap_token: "bootstrap-secret-token".into(),
             inventory: Some(proto::NodeInventory {
+                migration_tls: None,
                 node_id: "node-claimed".into(),
                 ..Default::default()
             }),
@@ -1230,8 +1236,10 @@ fn dispatcher(pool: &StorePool) -> AuditOutboxDispatcher {
 
 fn enrollment_request(node_id: &str, wireguard_public_key: &str) -> proto::EnrollmentRequest {
     proto::EnrollmentRequest {
+        migration_tls: None,
         bootstrap_token: TEST_TOKEN.into(),
         inventory: Some(proto::NodeInventory {
+            migration_tls: None,
             node_id: node_id.into(),
             hostname: format!("{node_id}-host"),
             architecture: "x86_64".into(),
@@ -1709,6 +1717,7 @@ async fn server_audit_rotate_node_certificate_adopts_outbox_and_dispatches_exact
 
     let mut request = peer_request(
         proto::RotateNodeCertificateRequest {
+            migration_tls: None,
             meta: Some(meta("op-rotate-adopted")),
             node_id: "node-a".into(),
         },
@@ -1799,6 +1808,7 @@ async fn server_audit_rotate_mismatched_serial_writes_no_outbox_row_and_one_deni
 
     let mut request = peer_request(
         proto::RotateNodeCertificateRequest {
+            migration_tls: None,
             meta: Some(meta("op-rotate-lost")),
             node_id: "node-a".into(),
         },
@@ -3305,6 +3315,10 @@ async fn server_audit_migrate_vm_accepted_replay_records_direct_row_only() {
                 destination_node_id: "node-b".into(),
                 config: Some(proto::MigrationConfig {
                     pause_first: true,
+                    // ADR-056: this audit-replay fixture is not about TCP/TLS
+                    // admission; a caller-supplied unix endpoint keeps the
+                    // fresh request admissible without a migration CA/CIDR.
+                    receiver_url: "unix:///tmp/chv-migrate-replay.sock".into(),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -4770,6 +4784,10 @@ async fn call_adopted_lifecycle_rpc(
                         destination_node_id: "node-b".into(),
                         config: Some(proto::MigrationConfig {
                             pause_first: true,
+                            // ADR-056: audit-outbox coupling is orthogonal to
+                            // TCP/TLS admission; unix keeps this fixture
+                            // admissible without a migration CA/CIDR.
+                            receiver_url: "unix:///tmp/chv-adopted-lifecycle.sock".into(),
                             ..Default::default()
                         }),
                         ..Default::default()
@@ -4991,6 +5009,10 @@ async fn call_adopted_lifecycle_rpc_service(
                         destination_node_id: "node-b".into(),
                         config: Some(proto::MigrationConfig {
                             pause_first: true,
+                            // ADR-056: audit-outbox coupling is orthogonal to
+                            // TCP/TLS admission; unix keeps this fixture
+                            // admissible without a migration CA/CIDR.
+                            receiver_url: "unix:///tmp/chv-adopted-lifecycle.sock".into(),
                             ..Default::default()
                         }),
                         ..Default::default()

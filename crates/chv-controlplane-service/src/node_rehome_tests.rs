@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::lifecycle::{LifecycleService, LifecycleServiceImplementation};
+use crate::migration_tls::test_support::{seed_node_migration_tls, test_policy};
 use crate::NodeRehomeService;
 
 const GIB: i64 = 1024 * 1024 * 1024;
@@ -121,6 +122,7 @@ async fn seed_node(
         })
         .await
         .expect("seed migration endpoint");
+    seed_node_migration_tls(pool, node_id, migration_address, now_ms).await;
 }
 
 async fn seed_vm(pool: &StorePool, vm_id: &str, source_node_id: &str, now_ms: i64) {
@@ -536,6 +538,7 @@ impl RehomeFixture {
             DesiredStateRepository::new(self.pool.clone()),
         )
         .with_migration_network_cidr(migration_network_cidr)
+        .with_migration_tls_policy(test_policy())
         .with_node_egress(crate::NodeClientPool::new(), self.egress_pattern())
     }
 
@@ -842,7 +845,8 @@ async fn no_workload_drain_completes_only_with_fresh_node_empty_proof_and_stays_
         EventRepository::new(pool.clone()),
         DesiredStateRepository::new(pool.clone()),
     )
-    .with_migration_network_cidr(Some(cidr()));
+    .with_migration_network_cidr(Some(cidr()))
+    .with_migration_tls_policy(test_policy());
 
     let ack = service
         .drain_node(drain_request("node-a", "op-drain-empty", false), None)
@@ -3164,7 +3168,8 @@ fn no_workload_immediate_completion_records_one_accurate_success_sample() {
             EventRepository::new(pool.clone()),
             DesiredStateRepository::new(pool.clone()),
         )
-        .with_migration_network_cidr(Some(cidr()));
+        .with_migration_network_cidr(Some(cidr()))
+        .with_migration_tls_policy(test_policy());
         let ack = service
             .drain_node(drain_request("node-a", "op-metric-empty", false), None)
             .await

@@ -65,6 +65,10 @@ impl AttemptToken {
     }
 }
 
+fn is_zero_i32(value: &i32) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MutationCommand {
@@ -343,6 +347,16 @@ pub enum MutationCommand {
         timeout_strategy: Option<cellhv_core_types::MigrationTimeoutStrategy>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         connections: Option<u32>,
+        /// ADR-056: raw `MigrationStreamSecurity` value. Zero/omitted keeps
+        /// historical canonical request JSON byte-compatible; the runtime
+        /// requires TLS_REQUIRED (1) for every `tcp:` migration and refuses
+        /// plaintext.
+        #[serde(default, skip_serializing_if = "is_zero_i32")]
+        stream_security: i32,
+        /// ADR-056: public SHA-256 fingerprint of the expected migration CA.
+        /// Empty/omitted keeps historical request JSON byte-compatible.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        migration_tls_ca_sha256: String,
     },
     /// Idempotent journal-only migration cancellation control. It performs no
     /// hypervisor effect itself: acceptance writes a dispatch-scoped durable
@@ -810,6 +824,11 @@ const STORE_MIGRATION_REFUSAL_CODES: &[&str] = &[
     "MIGRATION_DEST_CONFLICT",
     "MIGRATION_IN_PROGRESS",
     "MIGRATION_VM_UNHEALTHY",
+    "MIGRATION_TLS_UNSUPPORTED",
+    "MIGRATION_TLS_MATERIAL_MISSING",
+    "MIGRATION_TLS_MATERIAL_INVALID",
+    "MIGRATION_TLS_MATERIAL_EXPIRED",
+    "MIGRATION_TLS_TRUST_MISMATCH",
 ];
 
 fn map_migration_store_error(error: cellhv_core_store::StoreError) -> OperationServiceError {
@@ -1213,6 +1232,16 @@ impl OperationService {
         Ok(self
             .store
             .record_migration_timeout_canceled(migration_id, operation_id)?)
+    }
+
+    pub(crate) fn record_migration_tls_handshake_failed(
+        &mut self,
+        migration_id: &MigrationId,
+        operation_id: &OperationId,
+    ) -> Result<MigrationRecord> {
+        Ok(self
+            .store
+            .record_migration_tls_handshake_failed(migration_id, operation_id)?)
     }
 
     pub(crate) fn clear_migration_source_intent_pre_send(
@@ -2280,6 +2309,7 @@ impl OperationService {
                 timeout_s,
                 timeout_strategy,
                 connections,
+                ..
             } => {
                 validate_migration_role(*role)?;
                 validate_migration_mode(*mode)?;
@@ -3430,6 +3460,7 @@ fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
                     timeout_s,
                     timeout_strategy,
                     connections,
+                    ..
                 } => {
                     validate_migration_role(*role)?;
                     validate_migration_mode(*mode)?;
@@ -3721,6 +3752,26 @@ mod tests {
             (
                 "MIGRATION_PRECONDITION_FAILED",
                 "cancellation target operation differs from the durable marker",
+            ),
+            (
+                "MIGRATION_TLS_UNSUPPORTED",
+                "node agent does not advertise live-migration.memory-stream-tls",
+            ),
+            (
+                "MIGRATION_TLS_MATERIAL_MISSING",
+                "migration TLS material is absent",
+            ),
+            (
+                "MIGRATION_TLS_MATERIAL_INVALID",
+                "migration TLS material is malformed",
+            ),
+            (
+                "MIGRATION_TLS_MATERIAL_EXPIRED",
+                "migration TLS material is expired",
+            ),
+            (
+                "MIGRATION_TLS_TRUST_MISMATCH",
+                "migration TLS trust mismatch",
             ),
             ("INJECT_NMI_VM_NOT_FOUND", "vm vm-missing was not found"),
             (
@@ -8722,6 +8773,8 @@ mod tests {
             timeout_s: None,
             timeout_strategy: None,
             connections: None,
+            stream_security: 0,
+            migration_tls_ca_sha256: String::new(),
         }
     }
 

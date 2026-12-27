@@ -272,6 +272,11 @@ impl MigrationStderrWatch {
         })
     }
 
+    /// Appended stderr text after the pre-send watermark (bounded tail).
+    fn appended_tail(&self) -> Option<String> {
+        self.read_appended_tail()
+    }
+
     /// Whether bytes appended after the watermark prove the exact worker
     /// timeout fired. Missing/truncated logs or an absent diagnostic return
     /// `false` (conservative fallback to `MigrationSourceResumed`).
@@ -309,6 +314,190 @@ impl MigrationStderrWatch {
             .read_to_end(&mut buf)
             .ok()?;
         Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+}
+
+/// ADR-056 §6 migration TLS diagnostic stage. Cloud Hypervisor v53 surfaces
+/// TLS directory/config errors at the request-validation stage and runtime
+/// handshake failures through the migration worker's `anyhow` source chain or
+/// VMM stderr; the adapter classifies both without matching only a top-level
+/// `MigratableError::Tls` variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MigrationTlsStage {
+    Config,
+    Handshake,
+}
+
+impl MigrationTlsStage {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Config => "tls_config",
+            Self::Handshake => "tls_handshake",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MigrationTlsClassification {
+    stage: MigrationTlsStage,
+    classification: &'static str,
+}
+
+fn redact_migration_diagnostic(text: &str) -> String {
+    if text.contains("-----BEGIN") || text.to_ascii_uppercase().contains("PRIVATE KEY") {
+        return "<redacted pem-like migration diagnostic>".to_string();
+    }
+    let mut out = String::new();
+    for ch in text.chars().take(512) {
+        if ch == '\n' || ch == '\r' || ch == '\t' {
+            out.push(' ');
+        } else if ch.is_control() {
+            continue;
+        } else {
+            out.push(ch);
+        }
+    }
+    if text.chars().count() > 512 {
+        out.push_str("...");
+    }
+    out
+}
+
+/// Best-effort attributable classification of a bounded Cloud Hypervisor / VMM
+/// migration TLS diagnostic. `None` means the text does not identify a TLS
+/// config or handshake stage; callers must not invent a cause.
+fn classify_migration_tls_diagnostic(text: &str) -> Option<MigrationTlsClassification> {
+    let lower = text.to_ascii_lowercase();
+    let mentions_tls = lower.contains("tls")
+        || lower.contains("rustls")
+        || lower.contains("webpki")
+        || lower.contains("certificate")
+        || lower.contains("handshake");
+    if !mentions_tls {
+        return None;
+    }
+    let mentions_config_validation = lower.contains("validationerror")
+        || lower.contains("validation error")
+        || lower.contains("configerror")
+        || lower.contains("vm_send_migration_config")
+        || lower.contains("vm_receive_migration_config")
+        || lower.contains("vmsendmigrationconfig")
+        || lower.contains("vmreceivemigrationconfig")
+        || lower.contains("validate_tls_dir")
+        || (lower.contains("tls_dir")
+            && (lower.contains("not a directory")
+                || lower.contains("failed to read")
+                || lower.contains("does not exist")
+                || lower.contains("no such file")
+                || lower.contains("missing")
+                || lower.contains("regular file")
+                || lower.contains("readable")
+                || lower.contains("permission denied")
+                || lower.contains("invalid")));
+    if mentions_config_validation {
+        return Some(MigrationTlsClassification {
+            stage: MigrationTlsStage::Config,
+            classification: "malformed_material",
+        });
+    }
+    let classification = if lower.contains("unknownissuer")
+        || lower.contains("unknown issuer")
+        || lower.contains("unknown ca")
+        || lower.contains("unknown_ca")
+    {
+        "unknown_ca"
+    } else if lower.contains("notvalidforname")
+        || lower.contains("not valid for name")
+        || lower.contains("name mismatch")
+        || lower.contains("invalid dnsname")
+        || lower.contains("invalid dns name")
+    {
+        "name_mismatch"
+    } else if lower.contains("expired")
+        || lower.contains("notvalidyet")
+        || lower.contains("not yet valid")
+    {
+        "certificate_expired"
+    } else if lower.contains("alertreceived")
+        || lower.contains("alert received")
+        || lower.contains("peer rejected")
+        || lower.contains("bad certificate")
+        || lower.contains("badcertificate")
+        || lower.contains("certificateunknown")
+    {
+        "peer_rejected"
+    } else if lower.contains("handshakeerror")
+        || lower.contains("handshake error")
+        || lower.contains("handshake failed")
+        || lower.contains("handshake stall")
+        || lower.contains("tls handshake")
+        || lower.contains("timed out during handshake")
+    {
+        "handshake_stall"
+    } else if lower.contains("tls")
+        || lower.contains("rustls")
+        || lower.contains("webpki")
+        || lower.contains("certificate")
+    {
+        "tls_error"
+    } else {
+        return None;
+    };
+    Some(MigrationTlsClassification {
+        stage: MigrationTlsStage::Handshake,
+        classification,
+    })
+}
+
+fn migration_tls_precondition(
+    failure: chv_common::migration_tls::MigrationTlsMaterialFailure,
+) -> ChvError {
+    ChvError::Precondition {
+        code: failure.code().to_string(),
+        reason: failure.reason().to_string(),
+    }
+}
+
+/// Validate the ADR-056 `tls_dir` contract before any socket lookup or HTTP
+/// request. `tcp:` requires a role-correct materialized snapshot; `unix:` must
+/// not carry `tls_dir` and requires no migration TLS material.
+fn validate_migration_tls_dir_for_role(
+    url: &str,
+    tls_dir: Option<&str>,
+    role: &str,
+) -> Result<Option<String>, ChvError> {
+    if chv_common::migration_tls::is_tcp_migration_url(url) {
+        match tls_dir {
+            Some(dir) => {
+                chv_common::migration_tls::validate_materialized_tls_dir(Path::new(dir), role)
+                    .map_err(migration_tls_precondition)?;
+                Ok(Some(dir.to_string()))
+            }
+            None => Err(ChvError::Precondition {
+                code: chv_common::migration_tls::MIGRATION_TLS_MATERIAL_MISSING.to_string(),
+                reason: format!(
+                    "tcp migration for role {role} requires an agent-materialized tls_dir (ADR-056); plaintext tcp fallback is forbidden"
+                ),
+            }),
+        }
+    } else if chv_common::migration_tls::is_unix_migration_url(url) {
+        if tls_dir.is_some() {
+            Err(ChvError::Precondition {
+                code: chv_common::migration_tls::MIGRATION_TLS_MATERIAL_INVALID.to_string(),
+                reason: format!(
+                    "unix migration for role {role} must not carry tls_dir (Cloud Hypervisor rejects tls_dir with unix:)"
+                ),
+            })
+        } else {
+            Ok(None)
+        }
+    } else {
+        Err(ChvError::Precondition {
+            code: chv_common::migration_tls::MIGRATION_TLS_UNSUPPORTED.to_string(),
+            reason: format!(
+                "unsupported migration URL scheme for role {role}: ADR-056 supports only tcp: with TLS and same-node unix:"
+            ),
+        })
     }
 }
 
@@ -2729,6 +2918,15 @@ fn net_tap_rollback_error(original: ChvError, rollback_failures: &[String]) -> C
                 timeout_s,
             }
         }
+        ChvError::MigrationTlsHandshakeFailed {
+            vm_id,
+            classification,
+            reason,
+        } => ChvError::MigrationTlsHandshakeFailed {
+            vm_id,
+            classification,
+            reason: format!("{reason}{suffix}"),
+        },
     }
 }
 
@@ -4662,11 +4860,19 @@ impl ProcessCloudHypervisorAdapter {
     /// that exited non-zero proves no live sender remains, but does not prove
     /// the source is running again, so it stays a generic `Internal` and the
     /// source agent must fail closed.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper; billet args keep call sites explicit"
+    )]
     async fn wait_for_send_completion(
         &self,
         vm_id: &str,
         api_socket: &Path,
         options: &chv_common::migration_tuning::MigrationSendOptions,
+        tls_configured: bool,
+        destination_url: &str,
+        operation_id: Option<&str>,
+        migration_id: Option<&str>,
         stderr_watch: Option<&MigrationStderrWatch>,
     ) -> Result<(), ChvError> {
         let started = tokio::time::Instant::now();
@@ -4685,6 +4891,25 @@ impl ProcessCloudHypervisorAdapter {
             match self.vmm_exit(vm_id).await {
                 VmmExit::Exited(status) if status.success() => return Ok(()),
                 VmmExit::Exited(status) => {
+                    if tls_configured {
+                        if let Some(classification) = stderr_watch
+                            .and_then(|watch| watch.appended_tail())
+                            .and_then(|tail| classify_migration_tls_diagnostic(&tail))
+                        {
+                            warn!(
+                                vm_id = %vm_id,
+                                migration_id = migration_id.unwrap_or("-"),
+                                operation_id = operation_id.unwrap_or("-"),
+                                role = "source",
+                                stage = classification.stage.as_str(),
+                                classification = classification.classification,
+                                peer = %destination_url,
+                                op = operation_id.unwrap_or("-"),
+                                exit = %status,
+                                "send-migration VMM exited after a TLS diagnostic; no source-running proof, returning generic failure"
+                            );
+                        }
+                    }
                     return Err(ChvError::Internal {
                         reason: format!(
                             "send-migration VMM for vm {vm_id} exited with {status}; \
@@ -4726,6 +4951,41 @@ impl ProcessCloudHypervisorAdapter {
                             vm_id: vm_id.to_string(),
                             timeout_s: options.timeout_s,
                         });
+                    }
+                    if tls_configured {
+                        if let Some(classification) = stderr_watch
+                            .and_then(|watch| watch.appended_tail())
+                            .and_then(|tail| classify_migration_tls_diagnostic(&tail))
+                        {
+                            if classification.stage == MigrationTlsStage::Handshake {
+                                // Observed `vm.counters` 200 while the VMM is
+                                // alive is the source-running proof ADR-056 §6
+                                // requires before mapping an attributable TLS
+                                // handshake failure to the typed precondition.
+                                warn!(
+                                    vm_id = %vm_id,
+                                    migration_id = migration_id.unwrap_or("-"),
+                                    operation_id = operation_id.unwrap_or("-"),
+                                    role = "source",
+                                    stage = classification.stage.as_str(),
+                                    classification = classification.classification,
+                                    peer = %destination_url,
+                                    op = operation_id.unwrap_or("-"),
+                                    "send-migration TLS handshake failure with observed source-running proof"
+                                );
+                                return Err(ChvError::Precondition {
+                                    code: chv_common::migration_tls::MIGRATION_TLS_HANDSHAKE_FAILED
+                                        .to_string(),
+                                    reason: format!(
+                                        "TLS handshake failed before cutover for vm {vm_id} (migration_id={} operation_id={} role=source stage={} peer={destination_url} classification={}); source-running proof observed via vm.counters",
+                                        migration_id.unwrap_or("-"),
+                                        operation_id.unwrap_or("-"),
+                                        classification.stage.as_str(),
+                                        classification.classification
+                                    ),
+                                });
+                            }
+                        }
                     }
                     if options.timeout_strategy
                         == chv_common::migration_tuning::MigrationTimeoutStrategy::Cancel
@@ -17802,7 +18062,9 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         vm_id: &str,
         destination_url: &str,
         options: &chv_common::migration_tuning::MigrationSendOptions,
+        tls_dir: Option<&str>,
         operation_id: Option<&str>,
+        migration_id: Option<&str>,
     ) -> Result<(), ChvError> {
         let options = *options;
         // Issue #1247: validate tuning and the `unix:` connections restriction
@@ -17813,12 +18075,25 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 field: error.field.to_string(),
                 reason: error.reason,
             })?;
+        // ADR-056 §1/§6: every `tcp:` send carries a role-correct,
+        // agent-materialized `tls_dir`, validated before any socket lookup or
+        // HTTP call. `unix:` is unchanged and must not carry `tls_dir`.
+        let tls_dir = validate_migration_tls_dir_for_role(
+            destination_url,
+            tls_dir,
+            chv_common::migration_tls::MIGRATION_TLS_SOURCE_ROLE,
+        )?;
         let destination_url = Self::ch_migration_endpoint(destination_url)?;
         let api_socket = self.get_vm_socket(vm_id).await?;
 
         info!(
             vm_id = %vm_id,
+            migration_id = migration_id.unwrap_or("-"),
+            operation_id = operation_id.unwrap_or("-"),
+            role = "source",
+            peer = %destination_url,
             destination_url = %destination_url,
+            tls_enabled = tls_dir.is_some(),
             downtime_ms = options.downtime_ms,
             timeout_s = options.timeout_s,
             timeout_strategy = %options.timeout_strategy,
@@ -17827,9 +18102,10 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             "initiating send-migration via ch api"
         );
 
-        let body = options.send_migration_body(&destination_url);
+        let body = options.send_migration_body_with_tls_dir(&destination_url, tls_dir.as_deref());
         // Capture the stderr log watermark before delivering the request so
-        // only diagnostics appended by this worker can prove a Cancel timeout.
+        // only diagnostics appended by this worker can prove a Cancel timeout
+        // or an attributable TLS handshake failure.
         let stderr_watch = MigrationStderrWatch::capture(&api_socket);
         #[cfg(test)]
         let http_send_timeout = self
@@ -17878,21 +18154,61 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         };
 
         // Source-resume invariant: only the observed source-resumed completion
-        // proofs (`MigrationSourceResumed`, or `MigrationTimeoutCanceled` when
-        // `Cancel` plus `vm.counters` source-resumed proof plus the pinned CH
-        // v53 worker-timeout diagnostic appended after the pre-send stderr
-        // watermark prove the source resumed) let the agent resume the source
-        // and clear the durable migration intent. Keep transient transport failures on `Io`,
-        // `Timeout`, or `OutcomeUnknown`; HTTP refusals and VMM exits are
-        // deliberately not that signal because they do not confirm the
-        // source is running again. Mapping a transient failure to a
-        // definitive-safe variant would reintroduce the post-send
-        // source-resume race.
+        // proofs (`MigrationSourceResumed`, `MigrationTimeoutCanceled`, or an
+        // attributable TLS handshake failure with observed `vm.counters`
+        // source-running proof mapped to the ADR-056 typed precondition) let
+        // the agent treat the source as pre-cutover failed. Keep transient
+        // transport failures on `Io`, `Timeout`, or `OutcomeUnknown`; HTTP
+        // refusals and VMM exits are deliberately not that signal because they
+        // do not confirm the source is running again. Mapping a transient
+        // failure or a bare TLS error string to a definitive-safe variant
+        // would reintroduce the post-send source-resume race.
         if status != 200 && status != 204 {
+            let tls_classification =
+                classify_migration_tls_diagnostic(&response_body).or_else(|| {
+                    if tls_dir.is_some() {
+                        let lower = response_body.to_ascii_lowercase();
+                        if lower.contains("validationerror")
+                            || lower.contains("configerror")
+                            || lower.contains("vm_send_migration_config")
+                        {
+                            return Some(MigrationTlsClassification {
+                                stage: MigrationTlsStage::Config,
+                                classification: "malformed_material",
+                            });
+                        }
+                    }
+                    None
+                });
+            let redacted = redact_migration_diagnostic(&response_body);
+            if let Some(classification) = tls_classification {
+                warn!(
+                    vm_id = %vm_id,
+                    migration_id = migration_id.unwrap_or("-"),
+                    operation_id = operation_id.unwrap_or("-"),
+                    role = "source",
+                    stage = classification.stage.as_str(),
+                    classification = classification.classification,
+                    peer = %destination_url,
+                    status,
+                    op = operation_id.unwrap_or("-"),
+                    diagnostic = %redacted,
+                    "send-migration TLS failure classified from Cloud Hypervisor response"
+                );
+                if classification.stage == MigrationTlsStage::Config {
+                    return Err(ChvError::Precondition {
+                        code: chv_common::migration_tls::MIGRATION_TLS_MATERIAL_INVALID
+                            .to_string(),
+                        reason: format!(
+                            "vm.send-migration rejected tls_dir at config-validation stage ({}): {redacted}",
+                            classification.classification
+                        ),
+                    });
+                }
+            }
             return Err(ChvError::Internal {
                 reason: format!(
-                    "vm.send-migration returned status {} for vm {}: {}",
-                    status, vm_id, response_body
+                    "vm.send-migration returned status {status} for vm {vm_id}: {redacted}"
                 ),
             });
         }
@@ -17900,27 +18216,51 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // CH accepted the worker spawn; the transfer itself is asynchronous.
         // Never report a successful send (and therefore a cutover) until the
         // VMM proves the worker completed.
-        self.wait_for_send_completion(vm_id, &api_socket, &options, stderr_watch.as_ref())
-            .await
+        self.wait_for_send_completion(
+            vm_id,
+            &api_socket,
+            &options,
+            tls_dir.is_some(),
+            &destination_url,
+            operation_id,
+            migration_id,
+            stderr_watch.as_ref(),
+        )
+        .await
     }
 
     async fn receive_migration(
         &self,
         vm_id: &str,
         receiver_url: &str,
+        tls_dir: Option<&str>,
         operation_id: Option<&str>,
+        migration_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        // ADR-056 §1/§6: validate the role snapshot before any socket lookup or
+        // HTTP call; `tcp:` requires tls_dir and `unix:` forbids it.
+        let tls_dir = validate_migration_tls_dir_for_role(
+            receiver_url,
+            tls_dir,
+            chv_common::migration_tls::MIGRATION_TLS_DESTINATION_ROLE,
+        )?;
         let api_socket = self.get_vm_socket(vm_id).await?;
         let receiver_url = Self::ch_migration_endpoint(receiver_url)?;
 
         info!(
             vm_id = %vm_id,
+            migration_id = migration_id.unwrap_or("-"),
+            operation_id = operation_id.unwrap_or("-"),
+            role = "destination",
+            peer = %receiver_url,
             receiver_url = %receiver_url,
+            tls_enabled = tls_dir.is_some(),
             op = operation_id.unwrap_or("-"),
             "initiating receive-migration via ch api"
         );
 
-        let body = serde_json::json!({"receiver_url": receiver_url}).to_string();
+        let body =
+            chv_common::migration_tuning::receive_migration_body(&receiver_url, tls_dir.as_deref());
         // receive-migration is also a long-running blocking call.
         let (status, response_body) = {
             let mut stream = tokio::net::UnixStream::connect(&api_socket)
@@ -17967,10 +18307,68 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         };
 
         if status != 200 && status != 204 {
+            let tls_classification =
+                classify_migration_tls_diagnostic(&response_body).or_else(|| {
+                    if tls_dir.is_some() {
+                        let lower = response_body.to_ascii_lowercase();
+                        if lower.contains("validationerror")
+                            || lower.contains("configerror")
+                            || lower.contains("vm_receive_migration_config")
+                        {
+                            return Some(MigrationTlsClassification {
+                                stage: MigrationTlsStage::Config,
+                                classification: "malformed_material",
+                            });
+                        }
+                    }
+                    None
+                });
+            let redacted = redact_migration_diagnostic(&response_body);
+            if let Some(classification) = tls_classification {
+                warn!(
+                    vm_id = %vm_id,
+                    migration_id = migration_id.unwrap_or("-"),
+                    operation_id = operation_id.unwrap_or("-"),
+                    role = "destination",
+                    stage = classification.stage.as_str(),
+                    classification = classification.classification,
+                    peer = %receiver_url,
+                    status,
+                    op = operation_id.unwrap_or("-"),
+                    diagnostic = %redacted,
+                    "receive-migration TLS failure classified from Cloud Hypervisor response"
+                );
+                if classification.stage == MigrationTlsStage::Config {
+                    return Err(ChvError::Precondition {
+                        code: chv_common::migration_tls::MIGRATION_TLS_MATERIAL_INVALID
+                            .to_string(),
+                        reason: format!(
+                            "vm.receive-migration rejected tls_dir at config-validation stage ({}): {redacted}",
+                            classification.classification
+                        ),
+                    });
+                }
+                // ADR-056 §6: the destination has no source-running proof and
+                // must never return the source-proof precondition code. The
+                // structured internal variant lets the destination runtime
+                // distinguish a proven handshake failure for TLS-snapshot
+                // cleanup while keeping the record parked per post-receive-start
+                // safety rules.
+                return Err(ChvError::MigrationTlsHandshakeFailed {
+                    vm_id: vm_id.to_string(),
+                    classification: classification.classification.to_string(),
+                    reason: format!(
+                        "role=destination stage={} peer={receiver_url} migration_id={} operation_id={} classification={} diagnostic={redacted}",
+                        classification.stage.as_str(),
+                        migration_id.unwrap_or("-"),
+                        operation_id.unwrap_or("-"),
+                        classification.classification,
+                    ),
+                });
+            }
             return Err(ChvError::Internal {
                 reason: format!(
-                    "vm.receive-migration returned status {} for vm {}: {}",
-                    status, vm_id, response_body
+                    "vm.receive-migration returned status {status} for vm {vm_id}: {redacted}"
                 ),
             });
         }
@@ -20632,6 +21030,7 @@ mod tests {
     use super::add_net_body;
     use super::build_cpus_config;
     use super::build_vm_create_payload;
+    use super::classify_migration_tls_diagnostic;
     use super::cloud_init_default_userdata;
     use super::cloud_init_meta_data;
     use super::derive_boot_vcpu_queues;
@@ -20649,6 +21048,7 @@ mod tests {
     use super::probe_console_for_boot_banner;
     use super::read_migration_http_response;
     use super::read_persisted_device_queues;
+    use super::redact_migration_diagnostic;
     use super::rewrite_persisted_platform_payload;
     use super::tcp_listener_present;
     use super::update_persisted_compute_config;
@@ -20670,6 +21070,7 @@ mod tests {
     use super::LiveDiskImageType;
     use super::LiveDiskState;
     use super::LiveNetState;
+    use super::MigrationTlsStage;
     use super::ProcessCloudHypervisorAdapter;
     use super::ProducerTestGate;
     use super::SerialTransport;
@@ -31210,6 +31611,7 @@ done
     #[tokio::test]
     async fn send_migration_waits_for_a_successful_vmm_exit() {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let tls_dir = create_source_migration_tls_dir(dir.path());
         let sock = dir.path().join("vm.sock");
         let migrating = (
             500u16,
@@ -31228,7 +31630,9 @@ done
                 "vm-1",
                 "tcp://127.0.0.1:49152",
                 &chv_common::migration_tuning::MigrationSendOptions::default(),
+                Some(tls_dir.as_str()),
                 Some("op-1"),
+                Some("mig-test"),
             )
             .await
             .expect("an exited-0 VMM proves the transfer completed");
@@ -31245,6 +31649,7 @@ done
     #[tokio::test]
     async fn send_migration_vmm_exit_failure_is_not_the_source_resumed_signal() {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let tls_dir = create_source_migration_tls_dir(dir.path());
         let sock = dir.path().join("vm.sock");
         let migrating = (
             500u16,
@@ -31263,7 +31668,9 @@ done
                 "vm-1",
                 "tcp://127.0.0.1:49152",
                 &chv_common::migration_tuning::MigrationSendOptions::default(),
+                Some(tls_dir.as_str()),
                 Some("op-1"),
+                Some("mig-test"),
             )
             .await
             .expect_err("a non-zero VMM exit must fail the send");
@@ -31284,6 +31691,7 @@ done
     #[tokio::test]
     async fn send_migration_http_refusal_is_not_the_source_resumed_signal() {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let tls_dir = create_source_migration_tls_dir(dir.path());
         let sock = dir.path().join("vm.sock");
         let _requests = serve_send_migration_with_send_response(
             &sock,
@@ -31303,7 +31711,9 @@ done
                 "vm-1",
                 "tcp://127.0.0.1:49152",
                 &chv_common::migration_tuning::MigrationSendOptions::default(),
+                Some(tls_dir.as_str()),
                 Some("op-1"),
+                Some("mig-test"),
             )
             .await
             .expect_err("an HTTP refusal must fail the send");
@@ -31332,6 +31742,7 @@ done
     #[tokio::test]
     async fn send_migration_fails_when_the_vmm_resumes_the_source() {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let tls_dir = create_source_migration_tls_dir(dir.path());
         let sock = dir.path().join("vm.sock");
         let migrating = (
             500u16,
@@ -31351,7 +31762,9 @@ done
                 "vm-1",
                 "tcp://127.0.0.1:49152",
                 &chv_common::migration_tuning::MigrationSendOptions::default(),
+                Some(tls_dir.as_str()),
                 Some("op-1"),
+                Some("mig-test"),
             )
             .await
             .expect_err("a resumed source must never be reported as a successful send");
@@ -31370,10 +31783,1014 @@ done
         }
     }
 
+    fn precondition_code(error: &ChvError) -> Option<&str> {
+        match error {
+            ChvError::Precondition { code, .. } => Some(code.as_str()),
+            _ => None,
+        }
+    }
+
+    /// ADR-056 §1/§3: `vm.receive-migration` carries the destination role
+    /// snapshot as `tls_dir` in exact key order; `unix:` keeps its historical
+    /// single-key body and never carries `tls_dir`.
+    #[tokio::test]
+    async fn receive_migration_sends_exact_tls_and_unix_bodies() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let tls_dir = create_destination_migration_tls_dir(dir.path());
+        let sock = dir.path().join("vm.sock");
+        let requests = serve_receive_migration(&sock, 200, String::new());
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        insert_migration_vm(&adapter, "vm-1", &sock, child).await;
+
+        adapter
+            .receive_migration(
+                "vm-1",
+                "tcp://127.0.0.1:49152",
+                Some(tls_dir.as_str()),
+                Some("op-recv-tls"),
+                Some("mig-test"),
+            )
+            .await
+            .expect("200 receive-migration completes");
+        let seen = requests.lock().unwrap().clone();
+        let raw = seen
+            .iter()
+            .find(|r| r.contains("vm.receive-migration"))
+            .expect("a receive-migration request must be issued");
+        assert!(raw.starts_with("PUT /api/v1/vm.receive-migration HTTP/1.1"));
+        assert_eq!(
+            request_body(raw),
+            format!(
+                r#"{{"receiver_url":"tcp:127.0.0.1:49152","tls_dir":"{}"}}"#,
+                tls_dir
+            )
+        );
+        cleanup_migration_vm(&adapter, "vm-1").await;
+
+        let dir_unix = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let sock_unix = dir_unix.path().join("vm.sock");
+        let requests_unix = serve_receive_migration(&sock_unix, 200, String::new());
+        let child_unix = tokio::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let adapter_unix = ProcessCloudHypervisorAdapter::new(dir_unix.path().join("chv"));
+        insert_migration_vm(&adapter_unix, "vm-1", &sock_unix, child_unix).await;
+        adapter_unix
+            .receive_migration(
+                "vm-1",
+                "unix:/run/chv/mig.sock",
+                None,
+                Some("op-recv-unix"),
+                Some("mig-test"),
+            )
+            .await
+            .expect("unix receive-migration succeeds without TLS material");
+        let raw_unix = requests_unix
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.contains("vm.receive-migration"))
+            .cloned()
+            .expect("a receive-migration request must be issued");
+        assert_eq!(
+            request_body(&raw_unix),
+            r#"{"receiver_url":"unix:/run/chv/mig.sock"}"#
+        );
+        cleanup_migration_vm(&adapter_unix, "vm-1").await;
+    }
+
+    /// ADR-056 §1: `unix:` send-migration is unchanged and byte-preserves the
+    /// historical five-key body without `tls_dir`.
+    #[tokio::test]
+    async fn send_migration_unix_keeps_historical_body() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let sock = dir.path().join("vm.sock");
+        let requests = serve_send_migration(&sock, vec![]);
+        let child = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 0.25; exit 0"])
+            .spawn()
+            .unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        insert_migration_vm(&adapter, "vm-1", &sock, child).await;
+        adapter
+            .send_migration(
+                "vm-1",
+                "unix:/run/chv/mig.sock",
+                &chv_common::migration_tuning::MigrationSendOptions::default(),
+                None,
+                Some("op-send-unix"),
+                Some("mig-test"),
+            )
+            .await
+            .expect("unix send succeeds without TLS material");
+        let raw = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.contains("vm.send-migration"))
+            .cloned()
+            .expect("a send-migration request must be issued");
+        assert_eq!(
+            request_body(&raw),
+            r#"{"destination_url":"unix:/run/chv/mig.sock","downtime_ms":300,"timeout_s":3600,"timeout_strategy":"Cancel","connections":1}"#
+        );
+        cleanup_migration_vm(&adapter, "vm-1").await;
+    }
+
+    /// ADR-056 §6: missing/invalid role material and `unix:`+`tls_dir` are
+    /// refused before any socket lookup or HTTP request.
+    #[tokio::test]
+    async fn migration_tls_pre_http_refusals() {
+        use chv_common::migration_tls::{
+            MIGRATION_TLS_MATERIAL_INVALID, MIGRATION_TLS_MATERIAL_MISSING,
+            MIGRATION_TLS_UNSUPPORTED,
+        };
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let source_dir = create_source_migration_tls_dir(dir.path());
+        let dest_dir = create_destination_migration_tls_dir(dir.path());
+        let missing_dir = dir.path().join("does-not-exist");
+        let sock = dir.path().join("vm.sock");
+        let send_requests = serve_send_migration(&sock, vec![]);
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        insert_migration_vm(&adapter, "vm-1", &sock, child).await;
+
+        let send_cases: Vec<(&str, &str, Option<&str>, &str)> = vec![
+            (
+                "tcp missing tls_dir",
+                "tcp://127.0.0.1:49152",
+                None,
+                MIGRATION_TLS_MATERIAL_MISSING,
+            ),
+            (
+                "tcp nonexistent tls_dir",
+                "tcp://127.0.0.1:49152",
+                Some(missing_dir.to_str().unwrap()),
+                MIGRATION_TLS_MATERIAL_MISSING,
+            ),
+            (
+                "tcp wrong role snapshot",
+                "tcp://127.0.0.1:49152",
+                Some(dest_dir.as_str()),
+                MIGRATION_TLS_MATERIAL_INVALID,
+            ),
+            (
+                "unix with tls_dir",
+                "unix:/run/chv/mig.sock",
+                Some(source_dir.as_str()),
+                MIGRATION_TLS_MATERIAL_INVALID,
+            ),
+            (
+                "unsupported http scheme",
+                "http://127.0.0.1:49152",
+                None,
+                MIGRATION_TLS_UNSUPPORTED,
+            ),
+            (
+                "unsupported scheme ignores tls_dir",
+                "http://127.0.0.1:49152",
+                Some(source_dir.as_str()),
+                MIGRATION_TLS_UNSUPPORTED,
+            ),
+            (
+                "empty scheme",
+                "127.0.0.1:49152",
+                None,
+                MIGRATION_TLS_UNSUPPORTED,
+            ),
+        ];
+        for (label, url, tls_dir, expected) in send_cases {
+            let error = adapter
+                .send_migration(
+                    "vm-1",
+                    url,
+                    &chv_common::migration_tuning::MigrationSendOptions::default(),
+                    tls_dir,
+                    Some("op-pre-http-send"),
+                    Some("mig-test"),
+                )
+                .await
+                .expect_err(label);
+            assert_eq!(
+                precondition_code(&error),
+                Some(expected),
+                "{label}: {error:?}"
+            );
+        }
+        // Also prove validation precedes VM lookup on send.
+        let error = adapter
+            .send_migration(
+                "missing-vm",
+                "tcp://127.0.0.1:49152",
+                &chv_common::migration_tuning::MigrationSendOptions::default(),
+                None,
+                None,
+                Some("mig-test"),
+            )
+            .await
+            .expect_err("missing tls_dir must fail before VM lookup");
+        assert_eq!(
+            precondition_code(&error),
+            Some(MIGRATION_TLS_MATERIAL_MISSING)
+        );
+        assert!(
+            send_requests.lock().unwrap().is_empty(),
+            "pre-HTTP TLS refusals must issue zero send-migration requests"
+        );
+
+        let recv_sock = dir.path().join("vm-recv.sock");
+        let recv_requests = serve_receive_migration(&recv_sock, 500, String::new());
+        let recv_child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        insert_migration_vm(&adapter, "vm-recv", &recv_sock, recv_child).await;
+        let recv_cases: Vec<(&str, &str, Option<&str>, &str)> = vec![
+            (
+                "receive tcp missing tls_dir",
+                "tcp://127.0.0.1:49152",
+                None,
+                MIGRATION_TLS_MATERIAL_MISSING,
+            ),
+            (
+                "receive tcp wrong role snapshot",
+                "tcp://127.0.0.1:49152",
+                Some(source_dir.as_str()),
+                MIGRATION_TLS_MATERIAL_INVALID,
+            ),
+            (
+                "receive unix with tls_dir",
+                "unix:/run/chv/mig.sock",
+                Some(dest_dir.as_str()),
+                MIGRATION_TLS_MATERIAL_INVALID,
+            ),
+            (
+                "receive unsupported http scheme",
+                "http://127.0.0.1:49152",
+                None,
+                MIGRATION_TLS_UNSUPPORTED,
+            ),
+            (
+                "receive unsupported scheme ignores tls_dir",
+                "http://127.0.0.1:49152",
+                Some(dest_dir.as_str()),
+                MIGRATION_TLS_UNSUPPORTED,
+            ),
+        ];
+        for (label, url, tls_dir, expected) in recv_cases {
+            let error = adapter
+                .receive_migration(
+                    "vm-recv",
+                    url,
+                    tls_dir,
+                    Some("op-pre-http-recv"),
+                    Some("mig-test"),
+                )
+                .await
+                .expect_err(label);
+            assert_eq!(
+                precondition_code(&error),
+                Some(expected),
+                "{label}: {error:?}"
+            );
+        }
+        assert!(
+            recv_requests.lock().unwrap().is_empty(),
+            "pre-HTTP TLS refusals must issue zero receive-migration requests"
+        );
+        cleanup_migration_vm(&adapter, "vm-1").await;
+        cleanup_migration_vm(&adapter, "vm-recv").await;
+    }
+
+    /// ADR-056 §6: Cloud Hypervisor's config-validation-stage TLS refusal maps
+    /// to the typed `MIGRATION_TLS_MATERIAL_INVALID` precondition on both
+    /// roles, and redacts PEM-like diagnostics.
+    #[tokio::test]
+    async fn migration_tls_config_validation_failures_are_typed_and_redacted() {
+        use chv_common::migration_tls::MIGRATION_TLS_MATERIAL_INVALID;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let source_dir = create_source_migration_tls_dir(dir.path());
+        let dest_dir = create_destination_migration_tls_dir(dir.path());
+        let secret_body = "VmSendMigrationConfig(ValidationError(\"tls_dir invalid\")): -----BEGIN PRIVATE KEY-----\\nSECRET-MATERIAL\\n-----END PRIVATE KEY-----";
+
+        let sock = dir.path().join("vm-send.sock");
+        let send_requests =
+            serve_send_migration_with_send_response(&sock, 500, secret_body.to_string(), vec![]);
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        insert_migration_vm(&adapter, "vm-send", &sock, child).await;
+        let error = adapter
+            .send_migration(
+                "vm-send",
+                "tcp://127.0.0.1:49152",
+                &chv_common::migration_tuning::MigrationSendOptions::default(),
+                Some(source_dir.as_str()),
+                Some("op-send-config"),
+                Some("mig-test"),
+            )
+            .await
+            .expect_err("config-validation refusal must fail");
+        assert_eq!(
+            precondition_code(&error),
+            Some(MIGRATION_TLS_MATERIAL_INVALID),
+            "{error:?}"
+        );
+        assert!(
+            !error.to_string().contains("SECRET-MATERIAL")
+                && !error.to_string().contains("PRIVATE KEY"),
+            "diagnostics must not leak PEM material: {error}"
+        );
+        assert!(send_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.contains("vm.send-migration")));
+
+        let recv_sock = dir.path().join("vm-recv.sock");
+        let recv_body = "VmReceiveMigrationConfig(ValidationError(\"tls_dir invalid\"))";
+        let recv_requests = serve_receive_migration(&recv_sock, 500, recv_body.to_string());
+        let recv_child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        insert_migration_vm(&adapter, "vm-recv", &recv_sock, recv_child).await;
+        let error = adapter
+            .receive_migration(
+                "vm-recv",
+                "tcp://127.0.0.1:49152",
+                Some(dest_dir.as_str()),
+                Some("op-recv-config"),
+                Some("mig-test"),
+            )
+            .await
+            .expect_err("config-validation refusal must fail");
+        assert_eq!(
+            precondition_code(&error),
+            Some(MIGRATION_TLS_MATERIAL_INVALID),
+            "{error:?}"
+        );
+        assert!(recv_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.contains("vm.receive-migration")));
+        cleanup_migration_vm(&adapter, "vm-send").await;
+        cleanup_migration_vm(&adapter, "vm-recv").await;
+    }
+
+    /// ADR-056 §6: a source handshake diagnostic maps to
+    /// `MIGRATION_TLS_HANDSHAKE_FAILED` only after observed `vm.counters` 200
+    /// source-running proof; HTTP-only and non-zero-exit diagnostics stay
+    /// generic so no source resume is inferred from a TLS string.
+    #[tokio::test]
+    async fn migration_tls_handshake_mapping_requires_source_running_proof() {
+        use chv_common::migration_tls::MIGRATION_TLS_HANDSHAKE_FAILED;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let source_dir = create_source_migration_tls_dir(dir.path());
+        let dest_dir = create_destination_migration_tls_dir(dir.path());
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        let migrating = (
+            500u16,
+            r#"["Error from API","VM is currently migrating and can't be modified"]"#.to_string(),
+        );
+
+        // Observed source-running proof + attributable handshake diagnostic.
+        let proof_dir = dir.path().join("proof");
+        std::fs::create_dir_all(&proof_dir).unwrap();
+        let stderr_log = proof_dir.join("cloud-hypervisor.stderr.log");
+        std::fs::write(&stderr_log, "starting\\n").unwrap();
+        let sock = proof_dir.join("vm.sock");
+        let requests = serve_send_migration_with_stderr_append(
+            &sock,
+            vec![migrating.clone(), (200u16, "{}".to_string())],
+            &stderr_log,
+            "Migration failed: Tls(HandshakeError(UnknownIssuer))\\n",
+        );
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        insert_migration_vm(&adapter, "vm-proof", &sock, child).await;
+        let error = adapter
+            .send_migration(
+                "vm-proof",
+                "tcp://127.0.0.1:49152",
+                &chv_common::migration_tuning::MigrationSendOptions::default(),
+                Some(source_dir.as_str()),
+                Some("op-proof"),
+                Some("mig-test"),
+            )
+            .await
+            .expect_err("attributable handshake failure with source proof must fail");
+        assert_eq!(
+            precondition_code(&error),
+            Some(MIGRATION_TLS_HANDSHAKE_FAILED),
+            "{error:?}"
+        );
+        let detail = error.to_string();
+        assert!(detail.contains("role=source"), "{detail}");
+        assert!(detail.contains("stage=tls_handshake"), "{detail}");
+        assert!(detail.contains("classification=unknown_ca"), "{detail}");
+        assert!(detail.contains("peer=tcp:127.0.0.1:49152"), "{detail}");
+        assert!(detail.contains("migration_id=mig-test"), "{detail}");
+        assert!(detail.contains("operation_id=op-proof"), "{detail}");
+        assert!(!detail.contains("PRIVATE KEY"), "{detail}");
+        // ADR-056 §6/§11 item 6: the handshake failure must never be retried
+        // as plaintext; the single request carries the snapshot tls_dir.
+        let seen = requests.lock().unwrap().clone();
+        let send_requests: Vec<_> = seen
+            .iter()
+            .filter(|request| request.contains("vm.send-migration"))
+            .collect();
+        assert_eq!(
+            send_requests.len(),
+            1,
+            "failed TLS handshake must not retry or fall back to plaintext: {seen:?}"
+        );
+        let body = request_body(send_requests[0]);
+        assert!(
+            body.contains(&format!(r#""tls_dir":"{source_dir}""#)),
+            "only encrypted send request may reach CH: {body}"
+        );
+        assert!(
+            seen.iter()
+                .filter(|request| !request.contains("vm.send-migration"))
+                .all(|request| request.contains("vm.counters")),
+            "only read-only vm.counters proof may follow the failed send: {seen:?}"
+        );
+
+        // Non-zero VMM exit with the same TLS string has no source-running
+        // proof and must stay generic Internal, never handshake-mapped or
+        // silently treated as source-resumed.
+        let exit_dir = dir.path().join("exit");
+        std::fs::create_dir_all(&exit_dir).unwrap();
+        let exit_stderr = exit_dir.join("cloud-hypervisor.stderr.log");
+        std::fs::write(&exit_stderr, "starting\\n").unwrap();
+        let exit_sock = exit_dir.join("vm.sock");
+        let _requests = serve_send_migration_with_stderr_append(
+            &exit_sock,
+            vec![],
+            &exit_stderr,
+            "Migration failed: Tls(HandshakeError(UnknownIssuer))\\n",
+        );
+        let exit_child = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 0.3; exit 1"])
+            .spawn()
+            .unwrap();
+        insert_migration_vm(&adapter, "vm-exit", &exit_sock, exit_child).await;
+        let error = adapter
+            .send_migration(
+                "vm-exit",
+                "tcp://127.0.0.1:49152",
+                &chv_common::migration_tuning::MigrationSendOptions::default(),
+                Some(source_dir.as_str()),
+                Some("op-exit-tls"),
+                Some("mig-test"),
+            )
+            .await
+            .expect_err("non-zero VMM exit must fail");
+        assert!(matches!(error, ChvError::Internal { .. }), "{error:?}");
+        assert_ne!(
+            precondition_code(&error),
+            Some(MIGRATION_TLS_HANDSHAKE_FAILED)
+        );
+        assert!(!matches!(error, ChvError::MigrationSourceResumed { .. }));
+
+        // HTTP-only handshake error has no `vm.counters` proof.
+        let http_sock = dir.path().join("vm-http-tls.sock");
+        let _requests = serve_send_migration_with_send_response(
+            &http_sock,
+            500,
+            r#"["Error from API","Tls(HandshakeError(UnknownIssuer))"]"#.to_string(),
+            vec![],
+        );
+        let http_child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        insert_migration_vm(&adapter, "vm-http-tls", &http_sock, http_child).await;
+        let error = adapter
+            .send_migration(
+                "vm-http-tls",
+                "tcp://127.0.0.1:49152",
+                &chv_common::migration_tuning::MigrationSendOptions::default(),
+                Some(source_dir.as_str()),
+                Some("op-http-tls"),
+                Some("mig-test"),
+            )
+            .await
+            .expect_err("HTTP handshake diagnostic must fail");
+        assert!(matches!(error, ChvError::Internal { .. }), "{error:?}");
+        assert_ne!(
+            precondition_code(&error),
+            Some(MIGRATION_TLS_HANDSHAKE_FAILED)
+        );
+
+        // Destination handshake diagnostics are logged but never mapped to
+        // the source-proof code.
+        let recv_sock = dir.path().join("vm-recv-tls.sock");
+        let recv_requests = serve_receive_migration(
+            &recv_sock,
+            500,
+            r#"["Error from API","Tls(HandshakeError(UnknownIssuer))"]"#.to_string(),
+        );
+        let recv_child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        insert_migration_vm(&adapter, "vm-recv-tls", &recv_sock, recv_child).await;
+        let error = adapter
+            .receive_migration(
+                "vm-recv-tls",
+                "tcp://127.0.0.1:49152",
+                Some(dest_dir.as_str()),
+                Some("op-recv-tls-fail"),
+                Some("mig-test"),
+            )
+            .await
+            .expect_err("destination handshake diagnostic must fail");
+        match &error {
+            ChvError::MigrationTlsHandshakeFailed {
+                vm_id,
+                classification,
+                reason,
+            } => {
+                assert_eq!(vm_id, "vm-recv-tls");
+                assert_eq!(classification, "unknown_ca");
+                assert!(reason.contains("role=destination"), "{reason}");
+                assert!(reason.contains("stage=tls_handshake"), "{reason}");
+                assert!(reason.contains("peer=tcp:127.0.0.1:49152"), "{reason}");
+                assert!(reason.contains("migration_id=mig-test"), "{reason}");
+                assert!(reason.contains("operation_id=op-recv-tls-fail"), "{reason}");
+                assert!(reason.contains("classification=unknown_ca"), "{reason}");
+            }
+            other => panic!(
+                "destination handshake diagnostic must return the destination-only classified error, got {other:?}"
+            ),
+        }
+        assert!(
+            !matches!(error, ChvError::Internal { .. }),
+            "classified destination handshake failure must stay distinguishable from generic Internal"
+        );
+        assert_ne!(
+            precondition_code(&error),
+            Some(MIGRATION_TLS_HANDSHAKE_FAILED),
+            "destination must never return the source-proof precondition"
+        );
+        assert!(precondition_code(&error).is_none(), "{error:?}");
+        let recv_seen = recv_requests.lock().unwrap().clone();
+        let recv_calls: Vec<_> = recv_seen
+            .iter()
+            .filter(|request| request.contains("vm.receive-migration"))
+            .collect();
+        assert_eq!(
+            recv_calls.len(),
+            1,
+            "failed destination TLS handshake must not retry/fallback: {recv_seen:?}"
+        );
+        let recv_body = request_body(recv_calls[0]);
+        assert!(
+            recv_body.contains(&format!(r#""tls_dir":"{dest_dir}""#)),
+            "destination receive must carry its role tls_dir: {recv_body}"
+        );
+
+        cleanup_migration_vm(&adapter, "vm-proof").await;
+        cleanup_migration_vm(&adapter, "vm-exit").await;
+        cleanup_migration_vm(&adapter, "vm-http-tls").await;
+        cleanup_migration_vm(&adapter, "vm-recv-tls").await;
+    }
+
+    /// ADR-056 §6: a classified TLS failure log carries migration_id and
+    /// operation_id alongside vm_id/role/peer/stage/classification, while the
+    /// bounded diagnostic never leaks PEM/key material.
+    #[tokio::test]
+    async fn migration_tls_failure_log_includes_migration_and_operation_ids_without_secrets() {
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        type CapturedEvent = Vec<(String, String)>;
+
+        #[derive(Clone, Default)]
+        struct Collector {
+            events: Arc<Mutex<Vec<CapturedEvent>>>,
+        }
+        struct Visitor(Vec<(String, String)>);
+        impl Visit for Visitor {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0
+                    .push((field.name().to_string(), format!("{value:?}")));
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.0.push((field.name().to_string(), value.to_string()));
+            }
+            fn record_u64(&mut self, field: &Field, value: u64) {
+                self.0.push((field.name().to_string(), value.to_string()));
+            }
+            fn record_i64(&mut self, field: &Field, value: i64) {
+                self.0.push((field.name().to_string(), value.to_string()));
+            }
+        }
+        impl Subscriber for Collector {
+            fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _span: &Id, _values: &Record<'_>) {}
+            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut visitor = Visitor(Vec::new());
+                event.record(&mut visitor);
+                // The global subscriber sees every test's events; retain only
+                // the ADR-056 classified TLS failure warns under test.
+                if visitor.0.iter().any(|(k, v)| {
+                    k == "message" && v.contains("TLS failure classified from Cloud Hypervisor")
+                }) {
+                    self.events.lock().unwrap().push(visitor.0);
+                }
+            }
+            fn enter(&self, _span: &Id) {}
+            fn exit(&self, _span: &Id) {}
+        }
+
+        // Install a process-global test subscriber once. A thread-local
+        // `set_default` is racy with tracing's global callsite-interest cache
+        // when libtest runs other tests in parallel.
+        static GLOBAL: std::sync::OnceLock<Collector> = std::sync::OnceLock::new();
+        let collector = GLOBAL.get_or_init(|| {
+            let collector = Collector::default();
+            let _ = tracing::subscriber::set_global_default(collector.clone());
+            collector
+        });
+
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let source_dir = create_source_migration_tls_dir(dir.path());
+        let secret_body = "VmSendMigrationConfig(ValidationError(\"tls_dir invalid\")): -----BEGIN PRIVATE KEY-----\nSECRET-MATERIAL\n-----END PRIVATE KEY-----";
+        let sock = dir.path().join("vm-log.sock");
+        let _requests =
+            serve_send_migration_with_send_response(&sock, 500, secret_body.to_string(), vec![]);
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        insert_migration_vm(&adapter, "vm-log", &sock, child).await;
+        let error = adapter
+            .send_migration(
+                "vm-log",
+                "tcp://127.0.0.1:49152",
+                &chv_common::migration_tuning::MigrationSendOptions::default(),
+                Some(source_dir.as_str()),
+                Some("op-log"),
+                Some("mig-log"),
+            )
+            .await
+            .expect_err("config-validation refusal must fail");
+        assert_eq!(
+            precondition_code(&error),
+            Some(chv_common::migration_tls::MIGRATION_TLS_MATERIAL_INVALID),
+            "{error:?}"
+        );
+        cleanup_migration_vm(&adapter, "vm-log").await;
+
+        let events = collector.events.lock().unwrap().clone();
+        let event = events
+            .iter()
+            .find(|fields| {
+                fields.iter().any(|(k, v)| k == "vm_id" && v == "vm-log")
+                    && fields.iter().any(|(k, v)| {
+                        k == "message" && v.contains("send-migration TLS failure classified")
+                    })
+            })
+            .expect("classified TLS failure warn must be emitted");
+        let field = |name: &str| {
+            event
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+                .unwrap_or_else(|| panic!("missing log field {name}: {event:?}"))
+        };
+        assert_eq!(field("vm_id"), "vm-log");
+        assert_eq!(field("migration_id"), "mig-log");
+        assert_eq!(field("operation_id"), "op-log");
+        assert_eq!(field("role"), "source");
+        assert_eq!(field("peer"), "tcp:127.0.0.1:49152");
+        assert_eq!(field("stage"), "tls_config");
+        assert_eq!(field("classification"), "malformed_material");
+        let joined = event
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(!joined.contains("SECRET-MATERIAL"), "{joined}");
+        assert!(!joined.contains("PRIVATE KEY"), "{joined}");
+
+        // Destination side: the same attributable, redacted fields on a
+        // receive-migration TLS config failure.
+        let dest_dir = create_destination_migration_tls_dir(dir.path());
+        let recv_secret = "VmReceiveMigrationConfig(ValidationError(\"tls_dir invalid\")): -----BEGIN PRIVATE KEY-----\nRECV-SECRET-MATERIAL\n-----END PRIVATE KEY-----";
+        let recv_sock = dir.path().join("vm-recv-log.sock");
+        let _recv_requests = serve_receive_migration(&recv_sock, 500, recv_secret.to_string());
+        let recv_child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        insert_migration_vm(&adapter, "vm-recv-log", &recv_sock, recv_child).await;
+        let recv_error = adapter
+            .receive_migration(
+                "vm-recv-log",
+                "tcp://127.0.0.1:49152",
+                Some(dest_dir.as_str()),
+                Some("op-recv-log"),
+                Some("mig-recv-log"),
+            )
+            .await
+            .expect_err("receive config-validation refusal must fail");
+        assert_eq!(
+            precondition_code(&recv_error),
+            Some(chv_common::migration_tls::MIGRATION_TLS_MATERIAL_INVALID),
+            "{recv_error:?}"
+        );
+        cleanup_migration_vm(&adapter, "vm-recv-log").await;
+
+        let events = collector.events.lock().unwrap().clone();
+        let recv_event = events
+            .iter()
+            .find(|fields| {
+                fields
+                    .iter()
+                    .any(|(k, v)| k == "vm_id" && v == "vm-recv-log")
+                    && fields.iter().any(|(k, v)| {
+                        k == "message" && v.contains("receive-migration TLS failure classified")
+                    })
+            })
+            .expect("destination classified TLS failure warn must be emitted");
+        let recv_field = |name: &str| {
+            recv_event
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+                .unwrap_or_else(|| panic!("missing log field {name}: {recv_event:?}"))
+        };
+        assert_eq!(recv_field("vm_id"), "vm-recv-log");
+        assert_eq!(recv_field("migration_id"), "mig-recv-log");
+        assert_eq!(recv_field("operation_id"), "op-recv-log");
+        assert_eq!(recv_field("role"), "destination");
+        assert_eq!(recv_field("peer"), "tcp:127.0.0.1:49152");
+        assert_eq!(recv_field("stage"), "tls_config");
+        assert_eq!(recv_field("classification"), "malformed_material");
+        let recv_joined = recv_event
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !recv_joined.contains("RECV-SECRET-MATERIAL"),
+            "{recv_joined}"
+        );
+        assert!(!recv_joined.contains("PRIVATE KEY"), "{recv_joined}");
+
+        // Destination runtime handshake failure (not config validation):
+        // attributable role/stage/peer/classification fields are logged and
+        // the error stays the destination-only classified variant.
+        let recv_handshake_sock = dir.path().join("vm-recv-handshake-log.sock");
+        let _recv_handshake_requests = serve_receive_migration(
+            &recv_handshake_sock,
+            500,
+            "Migration failed: Tls(HandshakeError(UnknownIssuer))".to_string(),
+        );
+        let recv_handshake_child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        insert_migration_vm(
+            &adapter,
+            "vm-recv-handshake-log",
+            &recv_handshake_sock,
+            recv_handshake_child,
+        )
+        .await;
+        let recv_handshake_error = adapter
+            .receive_migration(
+                "vm-recv-handshake-log",
+                "tcp://127.0.0.1:49152",
+                Some(dest_dir.as_str()),
+                Some("op-recv-handshake-log"),
+                Some("mig-recv-handshake-log"),
+            )
+            .await
+            .expect_err("destination runtime handshake failure must fail");
+        match &recv_handshake_error {
+            ChvError::MigrationTlsHandshakeFailed {
+                vm_id,
+                classification,
+                ..
+            } => {
+                assert_eq!(vm_id, "vm-recv-handshake-log");
+                assert_eq!(classification, "unknown_ca");
+            }
+            other => panic!("expected destination handshake classification, got {other:?}"),
+        }
+        assert_ne!(
+            precondition_code(&recv_handshake_error),
+            Some(chv_common::migration_tls::MIGRATION_TLS_HANDSHAKE_FAILED)
+        );
+        cleanup_migration_vm(&adapter, "vm-recv-handshake-log").await;
+
+        let events = collector.events.lock().unwrap().clone();
+        let recv_handshake_event = events
+            .iter()
+            .find(|fields| {
+                fields
+                    .iter()
+                    .any(|(k, v)| k == "vm_id" && v == "vm-recv-handshake-log")
+                    && fields.iter().any(|(k, v)| {
+                        k == "message" && v.contains("receive-migration TLS failure classified")
+                    })
+            })
+            .expect("destination runtime handshake warn must be emitted");
+        let recv_handshake_field = |name: &str| {
+            recv_handshake_event
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+                .unwrap_or_else(|| panic!("missing log field {name}: {recv_handshake_event:?}"))
+        };
+        assert_eq!(recv_handshake_field("vm_id"), "vm-recv-handshake-log");
+        assert_eq!(
+            recv_handshake_field("migration_id"),
+            "mig-recv-handshake-log"
+        );
+        assert_eq!(
+            recv_handshake_field("operation_id"),
+            "op-recv-handshake-log"
+        );
+        assert_eq!(recv_handshake_field("role"), "destination");
+        assert_eq!(recv_handshake_field("peer"), "tcp:127.0.0.1:49152");
+        assert_eq!(recv_handshake_field("stage"), "tls_handshake");
+        assert_eq!(recv_handshake_field("classification"), "unknown_ca");
+        let recv_handshake_joined = recv_handshake_event
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !recv_handshake_joined.contains("PRIVATE KEY"),
+            "{recv_handshake_joined}"
+        );
+    }
+
+    #[test]
+    fn migration_tls_diagnostic_classification_inspects_source_chain_and_stage() {
+        let config = classify_migration_tls_diagnostic(
+            r#"VmSendMigrationConfig(ValidationError("tls_dir is not a directory"))"#,
+        )
+        .expect("config stage must classify");
+        assert_eq!(config.stage, MigrationTlsStage::Config);
+        assert_eq!(config.classification, "malformed_material");
+
+        let nested = classify_migration_tls_diagnostic(
+            "Migration failed: Tls(HandshakeError(UnknownIssuer))",
+        )
+        .expect("nested handshake source chain must classify");
+        assert_eq!(nested.stage, MigrationTlsStage::Handshake);
+        assert_eq!(nested.classification, "unknown_ca");
+
+        assert!(classify_migration_tls_diagnostic("destination connection reset").is_none());
+        assert!(classify_migration_tls_diagnostic("Migration failed: Tls").is_some());
+
+        let redacted = redact_migration_diagnostic(
+            "prefix\n-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----",
+        );
+        assert!(!redacted.contains("SECRET"));
+        assert!(!redacted.contains("PRIVATE KEY"));
+        assert!(!redacted.contains('\n'));
+    }
+
     fn request_body(raw: &str) -> &str {
         raw.split_once("\r\n\r\n")
             .map(|(_, body)| body)
             .unwrap_or("")
+    }
+
+    /// Create a structurally valid role snapshot for runtime pre-HTTP tests.
+    /// The runtime adapter validates layout/modes only; certificate trust is
+    /// proven by the agent materializer's own tests.
+    fn create_source_migration_tls_dir(root: &std::path::Path) -> String {
+        create_migration_tls_dir(root, "vm-1", "mig-1", "source")
+    }
+
+    fn create_destination_migration_tls_dir(root: &std::path::Path) -> String {
+        create_migration_tls_dir(root, "vm-1", "mig-1", "destination")
+    }
+
+    /// Create a structurally valid role snapshot for runtime pre-HTTP tests.
+    /// The runtime adapter validates layout/modes only; certificate trust is
+    /// proven by the agent materializer's own tests.
+    fn create_migration_tls_dir(
+        root: &std::path::Path,
+        vm_id: &str,
+        migration_id: &str,
+        role: &str,
+    ) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let tls_dir = root
+            .join("migration-tls")
+            .join(vm_id)
+            .join(migration_id)
+            .join(role);
+        std::fs::create_dir_all(&tls_dir).unwrap();
+        std::fs::set_permissions(&tls_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let files: &[(&str, &str)] = match role {
+            "source" => &[
+                (
+                    "ca-cert.pem",
+                    "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+                ),
+                (
+                    "client-cert.pem",
+                    "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+                ),
+                (
+                    "client-key.pem",
+                    "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+                ),
+            ],
+            "destination" => &[
+                (
+                    "ca-cert.pem",
+                    "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+                ),
+                (
+                    "server-cert.pem",
+                    "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+                ),
+                (
+                    "server-key.pem",
+                    "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+                ),
+            ],
+            other => panic!("unsupported test migration TLS role: {other}"),
+        };
+        for (name, pem) in files {
+            let path = tls_dir.join(name);
+            std::fs::write(&path, pem).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        tls_dir
+            .canonicalize()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// Serve one `vm.receive-migration` request (and the best-effort follow-up
+    /// `vm.info` from post-migration adoption), recording every raw request.
+    fn serve_receive_migration(
+        path: &std::path::Path,
+        status: u16,
+        body: String,
+    ) -> Arc<std::sync::Mutex<Vec<String>>> {
+        use std::io::{Read as _, Write as _};
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { break };
+                let mut buf = [0u8; 4096];
+                let n = conn.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let line = request.lines().next().unwrap_or("").to_string();
+                seen.lock().unwrap().push(request);
+                let (reply_status, reply_body) = if line.contains("vm.receive-migration") {
+                    (status, body.clone())
+                } else {
+                    (404, String::new())
+                };
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 {reply_status} X\r\nContent-Length: {}\r\n\r\n{reply_body}",
+                    reply_body.len()
+                );
+            }
+        });
+        requests
     }
 
     /// Serve one `vm.send-migration` request, record its full raw request,
@@ -31413,6 +32830,7 @@ done
     #[tokio::test]
     async fn send_migration_sends_exact_default_tuning_body() {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let tls_dir = create_source_migration_tls_dir(dir.path());
         let sock = dir.path().join("vm.sock");
         let requests = serve_send_migration(&sock, vec![]);
         let child = tokio::process::Command::new("sh")
@@ -31427,7 +32845,9 @@ done
                 "vm-1",
                 "tcp://127.0.0.1:49152",
                 &chv_common::migration_tuning::MigrationSendOptions::default(),
+                Some(tls_dir.as_str()),
                 Some("op-default-body"),
+                Some("mig-test"),
             )
             .await
             .expect("exited-0 VMM completes the migration");
@@ -31439,7 +32859,10 @@ done
             .expect("a send-migration request must be issued");
         assert_eq!(
             request_body(raw),
-            r#"{"destination_url":"tcp:127.0.0.1:49152","downtime_ms":300,"timeout_s":3600,"timeout_strategy":"Cancel","connections":1}"#
+            format!(
+                r#"{{"destination_url":"tcp:127.0.0.1:49152","tls_dir":"{}","downtime_ms":300,"timeout_s":3600,"timeout_strategy":"Cancel","connections":1}}"#,
+                tls_dir
+            )
         );
         cleanup_migration_vm(&adapter, "vm-1").await;
     }
@@ -31447,6 +32870,7 @@ done
     #[tokio::test]
     async fn send_migration_sends_exact_overridden_tuning_body() {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let tls_dir = create_source_migration_tls_dir(dir.path());
         let sock = dir.path().join("vm.sock");
         let requests = serve_send_migration(&sock, vec![]);
         let child = tokio::process::Command::new("sh")
@@ -31467,7 +32891,9 @@ done
                 "vm-1",
                 "tcp://127.0.0.1:49152",
                 &options,
+                Some(tls_dir.as_str()),
                 Some("op-override-body"),
+                Some("mig-test"),
             )
             .await
             .expect("exited-0 VMM completes the migration");
@@ -31479,7 +32905,10 @@ done
             .expect("a send-migration request must be issued");
         assert_eq!(
             request_body(raw),
-            r#"{"destination_url":"tcp:127.0.0.1:49152","downtime_ms":750,"timeout_s":120,"timeout_strategy":"Ignore","connections":4}"#
+            format!(
+                r#"{{"destination_url":"tcp:127.0.0.1:49152","tls_dir":"{}","downtime_ms":750,"timeout_s":120,"timeout_strategy":"Ignore","connections":4}}"#,
+                tls_dir
+            )
         );
         cleanup_migration_vm(&adapter, "vm-1").await;
     }
@@ -31490,6 +32919,7 @@ done
     async fn send_migration_refuses_invalid_tuning_before_any_http() {
         use chv_common::migration_tuning::MigrationSendOptions;
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let tls_dir = create_source_migration_tls_dir(dir.path());
         let sock = dir.path().join("vm.sock");
         let requests = serve_send_migration(&sock, vec![]);
         let child = tokio::process::Command::new("sleep")
@@ -31548,8 +32978,20 @@ done
             ),
         ];
         for (label, options, url, expected_field) in cases {
+            let tls_arg = if url.starts_with("unix:") {
+                None
+            } else {
+                Some(tls_dir.as_str())
+            };
             let err = adapter
-                .send_migration("vm-1", url, &options, Some("op-invalid"))
+                .send_migration(
+                    "vm-1",
+                    url,
+                    &options,
+                    tls_arg,
+                    Some("op-invalid"),
+                    Some("mig-test"),
+                )
                 .await
                 .expect_err(label);
             match err {
@@ -31569,7 +33011,9 @@ done
                     downtime_ms: 0,
                     ..base
                 },
+                Some(tls_dir.as_str()),
                 None,
+                Some("mig-test"),
             )
             .await
             .expect_err("invalid tuning must fail before VM lookup");
@@ -31589,6 +33033,7 @@ done
     async fn send_migration_cancel_timeout_with_diagnostic_and_source_resumed_is_typed() {
         use chv_common::migration_tuning::MigrationSendOptions;
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let tls_dir = create_source_migration_tls_dir(dir.path());
         let sock = dir.path().join("vm.sock");
         let stderr_log = dir.path().join("cloud-hypervisor.stderr.log");
         std::fs::write(&stderr_log, "cloud hypervisor starting\n").unwrap();
@@ -31619,7 +33064,9 @@ done
                 "vm-1",
                 "tcp://127.0.0.1:49152",
                 &options,
+                Some(tls_dir.as_str()),
                 Some("op-cancel-timeout"),
+                Some("mig-test"),
             )
             .await
             .expect_err("a cancelled worker timeout must fail the send");
@@ -31643,6 +33090,7 @@ done
     async fn send_migration_cancel_without_timeout_diagnostic_is_not_timeout_canceled() {
         use chv_common::migration_tuning::MigrationSendOptions;
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let tls_dir = create_source_migration_tls_dir(dir.path());
         let sock = dir.path().join("vm.sock");
         let stderr_log = dir.path().join("cloud-hypervisor.stderr.log");
         std::fs::write(&stderr_log, "cloud hypervisor starting\n").unwrap();
@@ -31675,7 +33123,9 @@ done
                 "vm-1",
                 "tcp://127.0.0.1:49152",
                 &options,
+                Some(tls_dir.as_str()),
                 Some("op-cancel-no-diag"),
+                Some("mig-test"),
             )
             .await
             .expect_err("a resumed source must never be reported as a successful send");
@@ -31700,6 +33150,7 @@ done
     async fn send_migration_stale_timeout_diagnostic_before_watermark_is_not_timeout_canceled() {
         use chv_common::migration_tuning::MigrationSendOptions;
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let tls_dir = create_source_migration_tls_dir(dir.path());
         let sock = dir.path().join("vm.sock");
         let stderr_log = dir.path().join("cloud-hypervisor.stderr.log");
         std::fs::write(
@@ -31729,7 +33180,9 @@ done
                 "vm-1",
                 "tcp://127.0.0.1:49152",
                 &options,
+                Some(tls_dir.as_str()),
                 Some("op-stale-diag"),
+                Some("mig-test"),
             )
             .await
             .expect_err("a resumed source must fail the send");
@@ -31747,6 +33200,7 @@ done
     async fn send_migration_timeout_diagnostic_for_mismatched_timeout_s_is_not_timeout_canceled() {
         use chv_common::migration_tuning::MigrationSendOptions;
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let tls_dir = create_source_migration_tls_dir(dir.path());
         let sock = dir.path().join("vm.sock");
         let stderr_log = dir.path().join("cloud-hypervisor.stderr.log");
         std::fs::write(&stderr_log, "cloud hypervisor starting\n").unwrap();
@@ -31772,7 +33226,9 @@ done
                 "vm-1",
                 "tcp://127.0.0.1:49152",
                 &options,
+                Some(tls_dir.as_str()),
                 Some("op-mismatch-diag"),
+                Some("mig-test"),
             )
             .await
             .expect_err("a resumed source must fail the send");
@@ -31789,6 +33245,7 @@ done
     async fn send_migration_missing_stderr_log_falls_back_to_source_resumed() {
         use chv_common::migration_tuning::MigrationSendOptions;
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let tls_dir = create_source_migration_tls_dir(dir.path());
         let sock = dir.path().join("vm.sock");
         let _requests = serve_send_migration(&sock, vec![(200u16, "{}".to_string())]);
         let child = tokio::process::Command::new("sleep")
@@ -31807,7 +33264,9 @@ done
                 "vm-1",
                 "tcp://127.0.0.1:49152",
                 &options,
+                Some(tls_dir.as_str()),
                 Some("op-missing-log"),
+                Some("mig-test"),
             )
             .await
             .expect_err("a resumed source must fail the send");
@@ -31825,6 +33284,7 @@ done
     async fn send_migration_http_timeout_is_ambiguous_not_source_resumed() {
         use chv_common::migration_tuning::MigrationSendOptions;
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let tls_dir = create_source_migration_tls_dir(dir.path());
         let sock = dir.path().join("vm.sock");
         let requests = serve_hung_send_migration(&sock, std::time::Duration::from_millis(600));
         let child = tokio::process::Command::new("sleep")
@@ -31840,7 +33300,9 @@ done
                 "vm-1",
                 "tcp://127.0.0.1:49152",
                 &MigrationSendOptions::default(),
+                Some(tls_dir.as_str()),
                 Some("op-http-timeout"),
+                Some("mig-test"),
             )
             .await
             .expect_err("a hung HTTP send must time out");
@@ -31873,6 +33335,7 @@ done
     async fn send_migration_completion_timeout_without_proof_is_ambiguous() {
         use chv_common::migration_tuning::MigrationSendOptions;
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let tls_dir = create_source_migration_tls_dir(dir.path());
         let sock = dir.path().join("vm.sock");
         let migrating = (
             500u16,
@@ -31892,7 +33355,9 @@ done
                 "vm-1",
                 "tcp://127.0.0.1:49152",
                 &MigrationSendOptions::default(),
+                Some(tls_dir.as_str()),
                 Some("op-completion-timeout"),
+                Some("mig-test"),
             )
             .await
             .expect_err("an unproven completion deadline must fail");

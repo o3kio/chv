@@ -820,9 +820,10 @@ cosmetics. Default `root_squash`; file/dir modes as §5.4; the class refuses a
 file owned by another UID. The lease file is owner-only; the CP records the last
 epoch and flags a regression. No credentials or keys are stored on the export.
 Memory migration is a separate stream requiring an isolated network; for
-`tcp:` streams [ADR-056](../adr/056-migration-memory-stream-tls.md) (design-only
-until L3b) additionally requires Cloud Hypervisor v53 native mTLS via
-`tls_dir`, while the current tree remains plaintext until that lands
+`tcp:` streams [ADR-056](../adr/056-migration-memory-stream-tls.md) (implemented
+fail-closed in #1246; unqualified) additionally requires Cloud Hypervisor v53
+native mTLS via `tls_dir` with no plaintext fallback, while live nested-KVM
+packet-capture qualification remains pending
 ([live-migration spec](live-migration-cluster-spec.md) §10).
 
 ## 11. Observability

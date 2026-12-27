@@ -346,10 +346,18 @@ impl DestinationCandidateEval {
 pub(crate) async fn evaluate_rehome_preflight(
     pool: &StorePool,
     migration_network_cidr: Option<chv_config::Ipv4Cidr>,
+    migration_tls_policy: &crate::migration_tls::MigrationTlsPolicy,
     input: &RehomePreflightInput,
 ) -> Result<RehomePreflightDecision, ChvError> {
-    evaluate_rehome_preflight_excluding_migration(pool, migration_network_cidr, input, None, None)
-        .await
+    evaluate_rehome_preflight_excluding_migration(
+        pool,
+        migration_network_cidr,
+        migration_tls_policy,
+        input,
+        None,
+        None,
+    )
+    .await
 }
 
 /// Dispatch-time evaluation variant that ignores the already-admitted migration
@@ -358,6 +366,7 @@ pub(crate) async fn evaluate_rehome_preflight(
 async fn evaluate_rehome_preflight_excluding_migration(
     pool: &StorePool,
     migration_network_cidr: Option<chv_config::Ipv4Cidr>,
+    migration_tls_policy: &crate::migration_tls::MigrationTlsPolicy,
     input: &RehomePreflightInput,
     excluded_migration_id: Option<&str>,
     handoff_operation_id: Option<&str>,
@@ -458,6 +467,7 @@ async fn evaluate_rehome_preflight_excluding_migration(
         let evaluated = evaluate_destination_candidate(
             pool,
             migration_network_cidr,
+            migration_tls_policy,
             input,
             &source_node,
             &source_facts,
@@ -496,6 +506,7 @@ async fn evaluate_rehome_preflight_excluding_migration(
                 evaluate_destination_candidate(
                     pool,
                     migration_network_cidr,
+                    migration_tls_policy,
                     input,
                     &source_node,
                     &source_facts,
@@ -562,12 +573,14 @@ async fn evaluate_rehome_preflight_excluding_migration(
 pub(crate) async fn revalidate_rehome_preflight(
     pool: &StorePool,
     migration_network_cidr: Option<chv_config::Ipv4Cidr>,
+    migration_tls_policy: &crate::migration_tls::MigrationTlsPolicy,
     input: &RehomePreflightInput,
     expected_destination_node_id: &str,
 ) -> Result<RehomePreflightDecision, ChvError> {
     revalidate_rehome_preflight_excluding_migration(
         pool,
         migration_network_cidr,
+        migration_tls_policy,
         input,
         expected_destination_node_id,
         None,
@@ -583,6 +596,7 @@ pub(crate) async fn revalidate_rehome_preflight(
 pub(crate) async fn revalidate_rehome_preflight_excluding_migration(
     pool: &StorePool,
     migration_network_cidr: Option<chv_config::Ipv4Cidr>,
+    migration_tls_policy: &crate::migration_tls::MigrationTlsPolicy,
     input: &RehomePreflightInput,
     expected_destination_node_id: &str,
     excluded_migration_id: Option<&str>,
@@ -597,6 +611,7 @@ pub(crate) async fn revalidate_rehome_preflight_excluding_migration(
     evaluate_rehome_preflight_excluding_migration(
         pool,
         migration_network_cidr,
+        migration_tls_policy,
         &pinned,
         excluded_migration_id,
         handoff_operation_id,
@@ -1540,6 +1555,7 @@ fn check_destination_conflict(
 async fn evaluate_destination_candidate(
     pool: &StorePool,
     migration_network_cidr: Option<chv_config::Ipv4Cidr>,
+    migration_tls_policy: &crate::migration_tls::MigrationTlsPolicy,
     input: &RehomePreflightInput,
     source_node: &NodeId,
     source_facts: &NodeGateFacts,
@@ -1610,7 +1626,15 @@ async fn evaluate_destination_candidate(
         source_node_id: input.source_node_id.clone(),
         dest_node_id: destination_node_id.to_string(),
     };
-    match crate::migration_shared::shared_preflight_for(pool, migration_network_cidr, &target).await
+    let deadline_unix_ms = migration_tls_policy.transfer_deadline_unix_ms(input.now_ms, 0);
+    match crate::migration_shared::shared_preflight_for(
+        pool,
+        migration_network_cidr,
+        migration_tls_policy,
+        &target,
+        deadline_unix_ms,
+    )
+    .await
     {
         Ok(_) => {}
         Err(ChvError::Precondition { code, reason }) => {

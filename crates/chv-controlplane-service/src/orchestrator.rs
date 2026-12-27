@@ -1678,6 +1678,9 @@ pub struct Orchestrator {
     /// every shared-storage migration is refused with
     /// `MIGRATION_NETWORK_UNISOLATED` (fail closed, no default).
     migration_network_cidr: Option<chv_config::Ipv4Cidr>,
+    /// ADR-056: dedicated migration memory-stream CA policy. Unconfigured
+    /// refuses every `tcp:` migration at preflight (`MIGRATION_TLS_MATERIAL_MISSING`).
+    migration_tls_policy: crate::migration_tls::MigrationTlsPolicy,
     /// #959 PR 3: the supervised legacy-copy lane's budget/deadline policy.
     legacy_copy: LegacyCopyConfig,
     /// #959 PR 3: tick-owned queue/running registry. The tick is the only
@@ -1839,6 +1842,7 @@ impl Orchestrator {
             migration_token_ttl: chv_common::migration_auth::DEFAULT_MIGRATION_TOKEN_TTL,
             allow_insecure_migration_authorization: false,
             migration_network_cidr: None,
+            migration_tls_policy: crate::migration_tls::MigrationTlsPolicy::unconfigured(),
             legacy_copy: legacy_copy.clone(),
             legacy_copy_registry: Mutex::new(LegacyCopyRegistry::new(legacy_copy)),
             pending_inline_legacy_copy_observations: Mutex::new(Vec::new()),
@@ -1890,6 +1894,20 @@ impl Orchestrator {
 
     pub(crate) fn migration_network_cidr(&self) -> Option<chv_config::Ipv4Cidr> {
         self.migration_network_cidr
+    }
+
+    /// ADR-056: install the startup-validated migration CA policy. The policy
+    /// is required for every `tcp:` dispatch injection and preflight recheck.
+    pub fn with_migration_tls_policy(
+        mut self,
+        policy: crate::migration_tls::MigrationTlsPolicy,
+    ) -> Self {
+        self.migration_tls_policy = policy;
+        self
+    }
+
+    pub(crate) fn migration_tls_policy(&self) -> &crate::migration_tls::MigrationTlsPolicy {
+        &self.migration_tls_policy
     }
 
     /// Configure control-plane migration authorization minting (issue #663).
@@ -2978,6 +2996,52 @@ impl Orchestrator {
                         return Ok(());
                     }
                 };
+            // ADR-056 §5: a typed terminal migration refusal (including the
+            // five `MIGRATION_TLS_*` preflight codes) before the migration row
+            // was journaled terminalises the operation with that code and must
+            // never enter the generic bounded-retry arm. Rows that already
+            // journaled a migration are classified below through their row
+            // cause so recovery/reaper evidence is preserved.
+            if let ChvError::Precondition { code, .. } = e {
+                if crate::migration::is_terminal_migration_refusal(code) {
+                    let no_row = match chv_controlplane_store::MigrationRepository::new(
+                        self.pool.clone(),
+                    )
+                    .get(&migration_id)
+                    .await
+                    {
+                        Ok(Some(_)) => false,
+                        Ok(None) => true,
+                        Err(err) => {
+                            warn!(
+                                operation_id = %row.operation_id,
+                                error = %err,
+                                "failed to read migration row during terminal refusal classification; \
+                                 leaving operation for recovery"
+                            );
+                            false
+                        }
+                    };
+                    if no_row {
+                        let status_update = OperationStatusUpdateInput {
+                            operation_id: OperationId::new(row.operation_id.clone()).map_err(
+                                |error| ChvError::Internal {
+                                    reason: format!("invalid operation_id: {error}"),
+                                },
+                            )?,
+                            status: OperationStatus::Failed,
+                            error_code: Some(code.clone()),
+                            error_message: Some(e.to_string()),
+                            observed_generation: None,
+                            updated_by: Some("orchestrator".into()),
+                            updated_unix_ms: now_unix_ms(),
+                        };
+                        self.apply_terminal_ack_outcome(row, &status_update).await?;
+                        return Ok(());
+                    }
+                }
+            }
+
             // P7-5: Core and unknown lanes never enter the legacy retry
             // classification or generic bounded-retry arm. A Core row is owned
             // by its persisted row/markers (a failed dispatch leaves durable
@@ -5748,6 +5812,99 @@ impl Orchestrator {
         .await
     }
 
+    /// ADR-056 §5: parse the MigrateVm correlation, recheck the D-CL7 network
+    /// proof and migration TLS preflight for the target mode before any agent
+    /// RPC or journal write, and return the config with mandatory TCP TLS
+    /// fields injected. Caller-supplied `unix:` endpoints stay unchanged and
+    /// skip network/TLS preflight.
+    async fn prepare_legacy_migrate_vm_dispatch(
+        &self,
+        row: &AcceptedOperationRow,
+    ) -> Result<(String, String, crate::migration::MigrationConfig), ChvError> {
+        let corr = row.correlation_id.as_deref().unwrap_or("");
+        let (source_node_id, dest_node_id, mut config) =
+            crate::migration::MigrationConfig::from_correlation_id(corr).map_err(|error| {
+                ChvError::InvalidArgument {
+                    field: error.field.to_string(),
+                    reason: error.reason,
+                }
+            })?;
+
+        if source_node_id.is_empty() || dest_node_id.is_empty() {
+            return Err(ChvError::InvalidArgument {
+                field: "correlation_id".to_string(),
+                reason: format!(
+                    "MigrateVm requires source= and dest= in correlation_id, got: {}",
+                    corr
+                ),
+            });
+        }
+
+        let now = now_unix_ms();
+        let deadline_unix_ms = self
+            .migration_tls_policy
+            .transfer_deadline_unix_ms(now, config.total_timeout_seconds);
+        if config.mode == crate::migration::MigrationMode::SharedStorageMemory {
+            crate::migration_shared::preflight_shared_request(
+                &self.pool,
+                self.migration_network_cidr,
+                &self.migration_tls_policy,
+                &row.resource_id,
+                &source_node_id,
+                &dest_node_id,
+                deadline_unix_ms,
+            )
+            .await?;
+            let mut proto_config = config.to_proto();
+            self.migration_tls_policy
+                .apply_tcp_tls_config(&mut proto_config)?;
+            config.stream_security = proto_config.stream_security;
+            config.migration_tls_ca_sha256 = proto_config.migration_tls_ca_sha256;
+        } else {
+            let mut proto_config = config.to_proto();
+            if chv_common::migration_tls::is_unix_migration_url(&config.receiver_url) {
+                self.migration_tls_policy
+                    .apply_dispatch_config(&mut proto_config, &config.receiver_url)?;
+            } else {
+                let Some(cidr) = self.migration_network_cidr else {
+                    return Err(ChvError::Precondition {
+                        code: "MIGRATION_NETWORK_UNISOLATED".to_string(),
+                        reason: "control plane has no [migration] network_cidr; TCP migration is refused"
+                            .to_string(),
+                    });
+                };
+                crate::migration_shared::preflight_local_precopy_request(
+                    &self.pool,
+                    Some(cidr),
+                    &self.migration_tls_policy,
+                    &source_node_id,
+                    &dest_node_id,
+                    deadline_unix_ms,
+                )
+                .await?;
+                let dest_address = crate::migration_shared::migration_address(
+                    &self.pool,
+                    &dest_node_id,
+                    cidr,
+                    now,
+                )
+                .await?;
+                let receiver_url = format!(
+                    "tcp://{}:{}",
+                    dest_address,
+                    crate::migration::DEFAULT_MIGRATION_PORT
+                );
+                self.migration_tls_policy
+                    .apply_dispatch_config(&mut proto_config, &receiver_url)?;
+                config.receiver_url = receiver_url;
+            }
+            config.stream_security = proto_config.stream_security;
+            config.migration_tls_ca_sha256 = proto_config.migration_tls_ca_sha256;
+        }
+
+        Ok((source_node_id, dest_node_id, config))
+    }
+
     /// P7-5: drive a persisted Core `MigrateVm` from its immutable Core
     /// migration row. Returns `Ok(true)` when the operation was handled here
     /// (Core lane, unknown lane, or a Core-capable request whose Core row is
@@ -6388,6 +6545,16 @@ impl Orchestrator {
         if row.operation_type == "ForceStopVm" && self.node_is_core_managed(node_id).await? {
             return self.fail_core_managed_force_stop(row, node_id).await;
         }
+
+        // ADR-056 §5: legacy MigrateVm runs the read-only D-CL7 + migration
+        // TLS preflight and config injection before endpoint resolution,
+        // agent contact, dispatch-attempt accounting, or journaling a
+        // migration row / `migration_intent`.
+        let mut legacy_migrate_preflight = if row.operation_type == "MigrateVm" {
+            Some(self.prepare_legacy_migrate_vm_dispatch(row).await?)
+        } else {
+            None
+        };
 
         // Schedulability check: operations that place new workloads require TenantReady
         if Self::requires_schedulable_node(&row.operation_type) {
@@ -8988,26 +9155,17 @@ impl Orchestrator {
                     .await
             }
             "MigrateVm" => {
-                // MigrateVm is a long-running operation driven by the migration state machine.
-                // Parse correlation_id to extract source, dest, and config.
-                let corr = row.correlation_id.as_deref().unwrap_or("");
-                let (source_node_id, dest_node_id, config) =
-                    crate::migration::MigrationConfig::from_correlation_id(corr).map_err(
-                        |error| ChvError::InvalidArgument {
-                            field: error.field.to_string(),
-                            reason: error.reason,
-                        },
-                    )?;
-
-                if source_node_id.is_empty() || dest_node_id.is_empty() {
-                    return Err(ChvError::InvalidArgument {
-                        field: "correlation_id".to_string(),
+                // MigrateVm is a long-running operation driven by the migration
+                // state machine. The correlation/config and ADR-056 D-CL7 +
+                // TLS preflight ran before endpoint resolution above.
+                let (source_node_id, dest_node_id, config) = legacy_migrate_preflight
+                    .take()
+                    .ok_or_else(|| ChvError::Internal {
                         reason: format!(
-                            "MigrateVm requires source= and dest= in correlation_id, got: {}",
-                            corr
+                            "MigrateVm {} reached dispatch without its legacy preflight",
+                            row.operation_id
                         ),
-                    });
-                }
+                    })?;
 
                 let migration_id = format!("mig-{}", row.operation_id);
 
@@ -13035,6 +13193,7 @@ mod tests {
     use super::*;
     use chv_controlplane_store::test_util::create_test_pool;
     use chv_controlplane_store::{
+        MigrationEndpointInput, MigrationEndpointRepository, MigrationTlsMetadataRepository,
         NfsMountInput, NfsMountStatus, INJECT_NMI_AUTHORITY_PREFIX, NFS_MOUNT_STALE_AFTER_MS,
     };
     use control_plane_node_api::control_plane_node_api as proto;
@@ -23409,6 +23568,14 @@ mod tests {
         /// pre-#947 agent (gRPC UNIMPLEMENTED); `Some(..)` reports the
         /// configured observation, or the configured error status.
         operation_status: std::sync::Arc<std::sync::Mutex<Option<MockOperationStatus>>>,
+        /// ADR-056: every MigrateVm dispatch request, so tests can prove the
+        /// control plane forwards the caller's `unix:` endpoint and injected
+        /// TCP TLS fields verbatim.
+        migrate_vm_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::MigrateVmRequest>>>,
+        /// Answer for `migrate_vm`; UNIMPLEMENTED by default (pre-existing
+        /// mock behavior). Tests use a non-OK status to stop after capturing
+        /// the request without driving the convergence loop.
+        migrate_vm_status: tonic::Status,
     }
 
     /// #947: one programmable `GetOperationStatus` answer.
@@ -23465,6 +23632,8 @@ mod tests {
                 inject_nmi_calls: Default::default(),
                 operation_status_requests: Default::default(),
                 operation_status: Default::default(),
+                migrate_vm_calls: Default::default(),
+                migrate_vm_status: tonic::Status::unimplemented(""),
             }
         }
     }
@@ -23508,6 +23677,8 @@ mod tests {
             inject_nmi_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             operation_status_requests: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             operation_status: Default::default(),
+            migrate_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            migrate_vm_status: tonic::Status::unimplemented(""),
         }
     }
 
@@ -24506,9 +24677,28 @@ mod tests {
 
         async fn migrate_vm(
             &self,
-            _request: tonic::Request<proto::MigrateVmRequest>,
+            request: tonic::Request<proto::MigrateVmRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
-            Err(tonic::Status::unimplemented(""))
+            let inner = request.into_inner();
+            let op_id = inner
+                .meta
+                .as_ref()
+                .map(|meta| meta.operation_id.clone())
+                .unwrap_or_default();
+            self.migrate_vm_calls.lock().unwrap().push(inner);
+            if self.migrate_vm_status.code() != tonic::Code::Ok {
+                return Err(self.migrate_vm_status.clone());
+            }
+            Ok(tonic::Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: op_id,
+                    status: "ok".to_string(),
+                    node_observed_generation: "1".to_string(),
+                    error_code: String::new(),
+                    human_summary: "migration accepted".to_string(),
+                    receiver_url: String::new(),
+                }),
+            }))
         }
 
         async fn migrate_volume(
@@ -44277,6 +44467,341 @@ mod tests {
                 "{phase}"
             );
         }
+    }
+
+    /// ADR-056 §5: legacy dispatch re-runs the read-only TLS preflight before
+    /// journaling a migration row / `migration_intent`. A deterministic
+    /// `MIGRATION_TLS_*` refusal terminalises the operation with zero retries
+    /// and leaves no migration row or destination side effect.
+    #[tokio::test]
+    async fn migrate_vm_tls_preflight_refusal_precedes_migration_row_and_is_terminal() {
+        let pool = create_test_pool().await;
+        for (node_id, advertise) in [("node-a", "10.44.0.11"), ("node-b", "10.44.0.12")] {
+            seed_node(&pool, node_id).await;
+            seed_node_tenant_ready(&pool, node_id).await;
+            set_legacy_node_authority(&pool, node_id).await;
+            seed_nfs_facts(
+                &pool,
+                node_id,
+                1_099_511_627_776,
+                824_633_720_832,
+                chv_common::now_unix_ms(),
+            )
+            .await;
+            MigrationEndpointRepository::new(pool.clone())
+                .upsert(&MigrationEndpointInput {
+                    node_id: NodeId::new(node_id).unwrap(),
+                    advertise_address: advertise.parse().unwrap(),
+                    validated_unix_ms: chv_common::now_unix_ms(),
+                })
+                .await
+                .expect("seed migration endpoint");
+            crate::migration_tls::test_support::seed_node_migration_tls(
+                &pool,
+                node_id,
+                advertise,
+                chv_common::now_unix_ms(),
+            )
+            .await;
+        }
+        let vm_id = "vm-orch-tls-refusal";
+        seed_vm(&pool, vm_id, "node-a").await;
+        sqlx::query(
+            "UPDATE vms SET hv_memory_shared = 1, placement_generation = 1 WHERE vm_id = ?",
+        )
+        .bind(vm_id)
+        .execute(&pool)
+        .await
+        .expect("mark shared memory");
+        sqlx::query("UPDATE vm_desired_state SET desired_power_state = 'Running' WHERE vm_id = ?")
+            .bind(vm_id)
+            .execute(&pool)
+            .await
+            .expect("desired running");
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status, node_id) \
+             VALUES (?, 1, 'Running', 'node-a')",
+        )
+        .bind(vm_id)
+        .execute(&pool)
+        .await
+        .expect("observed running");
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES ('vol-orch-tls', 'vol-orch-tls', 1073741824, 'nfs', 'raw', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, attached_vm_id) \
+             VALUES ('vol-orch-tls', 1, ?)",
+        )
+        .bind(vm_id)
+        .execute(&pool)
+        .await
+        .expect("attach volume");
+
+        // Remove the destination's reported public migration TLS material so
+        // the dispatch-time preflight refuses deterministically.
+        MigrationTlsMetadataRepository::new(pool.clone())
+            .delete(&NodeId::new("node-b").unwrap())
+            .await
+            .expect("delete destination TLS metadata");
+
+        let orchestrator = test_orchestrator(&pool, "/tmp/unused-tls-refusal-{node_id}.sock")
+            .with_migration_network_cidr(Some("10.44.0.0/24".parse().unwrap()))
+            .with_migration_tls_policy(crate::migration_tls::test_support::test_policy());
+        let operation_id = "op-orch-tls-refusal";
+        let correlation = "source=node-a:dest=node-b:mode=shared_storage_memory";
+        seed_migrate_vm_operation_row(&pool, operation_id, vm_id, "Accepted", correlation).await;
+        let row = migrate_vm_dispatch_row(operation_id, vm_id, correlation);
+
+        let err = orchestrator
+            .dispatch_operation(&row)
+            .await
+            .expect_err("dispatch preflight must refuse before journaling the row");
+        match &err {
+            ChvError::Precondition { code, .. } => {
+                assert_eq!(code, "MIGRATION_TLS_MATERIAL_MISSING")
+            }
+            other => panic!("expected MIGRATION_TLS_MATERIAL_MISSING, got {other:?}"),
+        }
+        orchestrator
+            .handle_dispatch_error(&row, &err, DispatchLane::Inline, false, false)
+            .await
+            .expect("terminal preflight refusal must terminalise without retry");
+
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, operation_id).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(
+            error_code.as_deref(),
+            Some("MIGRATION_TLS_MATERIAL_MISSING")
+        );
+        assert_eq!(
+            retry_count, 0,
+            "terminal TLS refusal must not spend retries"
+        );
+        assert!(next_retry_at.is_none());
+        assert!(completed_at.is_some());
+        let migrations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM migrations")
+            .fetch_one(&pool)
+            .await
+            .expect("count migrations");
+        assert_eq!(
+            migrations, 0,
+            "refusal must occur before migration row / migration_intent journaling"
+        );
+    }
+
+    /// ADR-056 §1/§5: a caller-supplied legacy `unix:` local_precopy endpoint
+    /// is carried through `operations.correlation_id`, preserves its exact URL
+    /// into the source agent's MigrateVm request, and requires neither
+    /// `[migration] network_cidr` nor migration TLS material/policy.
+    #[tokio::test]
+    async fn migrate_vm_unix_local_precopy_dispatch_preserves_url_without_cidr_or_tls() {
+        let pool = create_test_pool().await;
+        for node_id in ["node-a", "node-b"] {
+            seed_node(&pool, node_id).await;
+            seed_node_tenant_ready(&pool, node_id).await;
+            set_legacy_node_authority(&pool, node_id).await;
+        }
+        let vm_id = "vm-orch-unix-dispatch";
+        seed_vm(&pool, vm_id, "node-a").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            migrate_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            migrate_vm_status: tonic::Status::unavailable("stop after capturing request"),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-a", agent.clone());
+
+        // Deliberately no migration_network_cidr, no migration CA policy, and
+        // no seeded node migration TLS metadata.
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        let receiver_url = "unix:///tmp/chv-orch-unix-dispatch.sock";
+        let suffix = crate::migration::correlation_receiver_url_suffix(receiver_url)
+            .expect("unix receiver_url carrier suffix");
+        let correlation =
+            format!("source=node-a:dest=node-b:pause_first=true:mode=local_precopy{suffix}");
+        let operation_id = "op-orch-unix-dispatch";
+        seed_migrate_vm_operation_row(&pool, operation_id, vm_id, "Accepted", &correlation).await;
+        let row = migrate_vm_dispatch_row(operation_id, vm_id, &correlation);
+
+        let err = orchestrator
+            .dispatch_operation(&row)
+            .await
+            .expect_err("mock migrate_vm stops the run after its request is captured");
+        assert!(!err.to_string().is_empty());
+
+        {
+            let calls = agent.migrate_vm_calls.lock().unwrap();
+            assert_eq!(
+                calls.len(),
+                1,
+                "source agent must receive exactly one MigrateVm request"
+            );
+            let request = &calls[0];
+            assert_eq!(request.source_node_id, "node-a");
+            assert_eq!(request.destination_node_id, "node-b");
+            let config = request.config.as_ref().expect("migration config");
+            assert_eq!(
+                config.receiver_url, receiver_url,
+                "caller unix: receiver URL must survive dispatch byte-identically"
+            );
+            assert!(config.pause_first);
+            assert_eq!(
+                config.stream_security,
+                proto::MigrationStreamSecurity::Unspecified as i32,
+                "unix: dispatch must not inject TCP TLS requirements"
+            );
+            assert!(config.migration_tls_ca_sha256.is_empty());
+        }
+
+        let metadata = MigrationTlsMetadataRepository::new(pool.clone())
+            .get(&NodeId::new("node-b").unwrap())
+            .await
+            .expect("read destination migration TLS metadata");
+        assert!(
+            metadata.is_none(),
+            "unix: dispatch must not need or create migration TLS material"
+        );
+    }
+
+    /// ADR-056 §5: legacy TCP local_precopy dispatch stays fail-closed without
+    /// `[migration] network_cidr`, without the dedicated migration CA/policy,
+    /// and without node TLS material. It never falls back to plaintext TCP and
+    /// once configured rewrites the destination endpoint to the preflighted
+    /// advertised address with mandatory TLS fields.
+    #[tokio::test]
+    async fn migrate_vm_tcp_local_precopy_dispatch_requires_cidr_tls_and_never_plaintext() {
+        let pool = create_test_pool().await;
+        for (node_id, advertise) in [("node-a", "10.44.0.11"), ("node-b", "10.44.0.12")] {
+            seed_node(&pool, node_id).await;
+            seed_node_tenant_ready(&pool, node_id).await;
+            set_legacy_node_authority(&pool, node_id).await;
+            MigrationEndpointRepository::new(pool.clone())
+                .upsert(&MigrationEndpointInput {
+                    node_id: NodeId::new(node_id).unwrap(),
+                    advertise_address: advertise.parse().unwrap(),
+                    validated_unix_ms: chv_common::now_unix_ms(),
+                })
+                .await
+                .expect("seed migration endpoint");
+        }
+        let vm_id = "vm-orch-tcp-dispatch";
+        seed_vm(&pool, vm_id, "node-a").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            migrate_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            migrate_vm_status: tonic::Status::unavailable("stop after capturing request"),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-a", agent.clone());
+
+        let operation_id = "op-orch-tcp-dispatch";
+        let correlation = "source=node-a:dest=node-b:pause_first=true:mode=local_precopy";
+        seed_migrate_vm_operation_row(&pool, operation_id, vm_id, "Accepted", correlation).await;
+        let row = migrate_vm_dispatch_row(operation_id, vm_id, correlation);
+
+        let no_cidr = test_orchestrator(&pool, &pattern);
+        match no_cidr.prepare_legacy_migrate_vm_dispatch(&row).await {
+            Err(ChvError::Precondition { code, .. }) => {
+                assert_eq!(code, "MIGRATION_NETWORK_UNISOLATED")
+            }
+            other => panic!("expected MIGRATION_NETWORK_UNISOLATED, got {other:?}"),
+        }
+
+        let unconfigured = test_orchestrator(&pool, &pattern)
+            .with_migration_network_cidr(Some("10.44.0.0/24".parse().unwrap()));
+        match unconfigured.prepare_legacy_migrate_vm_dispatch(&row).await {
+            Err(ChvError::Precondition { code, .. }) => {
+                assert_eq!(code, "MIGRATION_TLS_MATERIAL_MISSING")
+            }
+            other => panic!("expected MIGRATION_TLS_MATERIAL_MISSING, got {other:?}"),
+        }
+
+        let configured = test_orchestrator(&pool, &pattern)
+            .with_migration_network_cidr(Some("10.44.0.0/24".parse().unwrap()))
+            .with_migration_tls_policy(crate::migration_tls::test_support::test_policy());
+        match configured.prepare_legacy_migrate_vm_dispatch(&row).await {
+            Err(ChvError::Precondition { code, .. }) => {
+                assert_eq!(code, "MIGRATION_TLS_UNSUPPORTED")
+            }
+            other => {
+                panic!("expected MIGRATION_TLS_UNSUPPORTED before TLS material, got {other:?}")
+            }
+        }
+        assert!(
+            agent.migrate_vm_calls.lock().unwrap().is_empty(),
+            "every refused TCP preflight must occur before any agent RPC"
+        );
+
+        for (node_id, advertise) in [("node-a", "10.44.0.11"), ("node-b", "10.44.0.12")] {
+            crate::migration_tls::test_support::seed_node_migration_tls(
+                &pool,
+                node_id,
+                advertise,
+                chv_common::now_unix_ms(),
+            )
+            .await;
+        }
+
+        // A durable `receiver_url=tcp:...` token is refused (TCP endpoints are
+        // derived at dispatch from preflight, never from persisted caller
+        // input) and never reaches the agent.
+        let tcp_carrier = "source=node-a:dest=node-b:pause_first=true:mode=local_precopy:\
+                           receiver_url=tcp%3A%2F%2F10.44.0.12%3A49152";
+        let carrier_row = migrate_vm_dispatch_row("op-orch-tcp-carrier", vm_id, tcp_carrier);
+        match configured
+            .prepare_legacy_migrate_vm_dispatch(&carrier_row)
+            .await
+        {
+            Err(ChvError::InvalidArgument { field, .. }) => assert_eq!(field, "receiver_url"),
+            other => {
+                panic!("expected InvalidArgument for persisted tcp receiver_url, got {other:?}")
+            }
+        }
+        assert!(agent.migrate_vm_calls.lock().unwrap().is_empty());
+
+        let _err = configured
+            .dispatch_operation(&row)
+            .await
+            .expect_err("mock migrate_vm stops the run after its request is captured");
+        let calls = agent.migrate_vm_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let config = calls[0].config.as_ref().expect("migration config");
+        assert_eq!(
+            config.receiver_url, "tcp://10.44.0.12:49152",
+            "TCP dispatch must derive the advertised destination endpoint"
+        );
+        assert_eq!(
+            config.stream_security,
+            proto::MigrationStreamSecurity::TlsRequired as i32,
+            "TCP dispatch must require TLS, never plaintext"
+        );
+        assert_eq!(
+            config.migration_tls_ca_sha256,
+            crate::migration_tls::test_support::TEST_CA_FINGERPRINT
+        );
     }
 
     #[tokio::test]

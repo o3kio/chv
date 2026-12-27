@@ -2,7 +2,9 @@
 
 This runbook covers the credential set and configuration for a
 `deployment.topology = multi-host` control plane that dispatches to node agents
-over mTLS TCP instead of the single-host Unix socket.
+over mTLS TCP instead of the single-host Unix socket, plus the independent
+migration memory-stream TLS trust domain for Cloud Hypervisor `tcp:` live
+migration (ADR-056).
 
 It is the operational counterpart to
 [ADR-029](../specs/adr/029-multi-host-dispatch.md). It does not describe the
@@ -14,8 +16,8 @@ do not qualify the cluster. Qualification is E13.
 
 ## 1. Trust model
 
-Three independent CAs. They are never interchangeable, and the control plane
-refuses to start if the separation is violated.
+Four independent CAs / trust domains. They are never interchangeable, and the
+control plane refuses to start if the node/migration separation is violated.
 
 ```
                      issues at enrollment (private key never leaves the CP)
@@ -34,6 +36,12 @@ refuses to start if the separation is violated.
    CP server CA ──issues────────► cp-server.crt (serverAuth, SAN = address agents dial)
                                                     │
                                                     └─ agent [agent].control_plane_ca_cert_path
+
+   migration CA ──issues via CSR─► migration-client.crt (clientAuth, CN/DNS SAN=node id)
+       (ADR-056)                   migration-server.crt (serverAuth, CN/DNS SAN=node id,
+                                                         exact advertise IPv4 IP SAN)
+                                                    │
+                                                    └─ agent-local keypairs; CP signs CSRs only
 ```
 
 | Direction | Verified by | Trust anchor | Certificate | Required properties |
@@ -42,6 +50,8 @@ refuses to start if the separation is violated.
 | Agent → control plane (client) | the control plane | `[tls].client_ca_path` | enrolled node-client cert, or the one-time bootstrap certificate | chains to the node CA, `clientAuth`, `CN`/first DNS SAN = node id |
 | Control plane → agent | the control plane | `[agent_transport.tls].ca_cert_path` | node `serverAuth` cert | chains to the node CA, `serverAuth`, `CN`/first DNS SAN = node id |
 | Control plane → agent listener | the agent | `[agent.grpc].client_ca_path` | `cp-client.crt` | `clientAuth`, `CN` = `allowed_client_identity` |
+| Migration source → destination (`tcp:` CH memory stream) | Cloud Hypervisor (server leaf) | agent-materialized `tls_dir/ca-cert.pem` | `migration-server.crt` | chains to the dedicated migration CA, `serverAuth`, `CN`/DNS SAN = node id, IP SAN = exact `[migration] advertise_address` |
+| Migration destination verifies source (`tcp:` CH memory stream) | Cloud Hypervisor (client leaf) | agent-materialized `tls_dir/ca-cert.pem` | `migration-client.crt` | chains to the dedicated migration CA, `clientAuth`, `CN`/DNS SAN = node id |
 
 `[tls].client_ca_path` is the **node CA**, not the CP client CA: it verifies
 the certificates nodes present *to* the control plane. The control plane's own
@@ -55,15 +65,38 @@ server certificate, any node could mint itself a valid control-plane identity.
 The control plane checks this at startup (`multi-host control-plane TLS:`
 prefix) and the agent checks it after enrollment.
 
-**Migration TLS trust domain (ADR-056, design-only until L3b).** Native TLS for
-the Cloud Hypervisor `tcp:` migration memory stream uses a fourth independent
-migration CA, separate from the three CAs below and from stord trust. The
-migration CA private key stays on the control plane; agents generate migration
-keypairs locally and receive CP-signed certificates via CSRs; only public
-material is reported in inventory and stored in `{runtime_dir}/identity/`
-generations, then copied into confined per-migration `0700`/`0600` `tls_dir`
-snapshots. This script does not generate or install migration CA material yet;
-L3b owns the tooling and rollout.
+**Migration TLS trust domain (ADR-056, implemented in #1246; unqualified).**
+Native TLS for the Cloud Hypervisor `tcp:` migration memory stream uses the
+fourth independent migration CA, separate from the node/CP CAs and from stord
+trust. The migration CA private key stays on the control plane
+(`[migration] ca_key_path`, mode `0640 root:chv` after role install). Agents
+generate migration client/server keypairs locally and submit only CSRs during
+enrollment and rotation; those private keys never reach the control plane,
+inventory, journals, logs, or CSR/RPC responses. The signed leaves and public
+migration CA are persisted in the agent's `{runtime_dir}/identity/<generation>/`
+generation (`migration-client.crt`/`.key`, `migration-server.crt`/`.key`,
+`migration-ca.crt`, mode `0600`), reported to the CP only as public metadata,
+and copied into confined per-migration
+`{runtime_dir}/migration-tls/<vm_id>/<migration_id>/<role>/` `0700`/`0600`
+snapshots immediately before Cloud Hypervisor use. `unix:` same-node migration
+is unchanged and requires no migration TLS material. Qualification still
+requires nested-KVM packet-capture evidence and the non-claims in
+[`docs/evidence/migration-memory-stream-tls-1246.md`](../evidence/migration-memory-stream-tls-1246.md);
+do not treat unit/integration tests as production qualification.
+
+Inventory reports the committed agent identity generation and public certificate
+metadata only; preflight requires a non-empty safe generation and exact
+public-field equality with one issued identity for that node (prior still-valid
+generations allowed). The CP records issued serials globally uniquely (schema
+migration `0114_certificate_serial_global_uniqueness`; upgrade fails closed
+naming duplicate holders without rewriting rows) and stores append-only public
+issued-identity history atomically with enrollment/rotation. A classified
+destination runtime TLS handshake failure never counts as source-running proof:
+the destination record still parks `NeedsAttention`/`MIGRATION_CUTOVER_UNKNOWN`
+and retains standby/tickets, while the destination snapshot may be removed only
+after its in-flight receive worker returns; generic post-receive-start failures
+retain the snapshot. Source `MIGRATION_TLS_HANDSHAKE_FAILED` requires observed
+source-running proof (`vm.counters` 200 after the failed send).
 
 ## 2. Generate the credential set
 
@@ -74,19 +107,24 @@ scripts/gen-multi-host-pki.sh /etc/chv/pki 192.168.122.1 chv-cp.lab
 Arguments: output directory, the **address agents dial**, optional DNS name.
 The script:
 
-- creates `node-ca`, `cp-server-ca`, `cp-client-ca` (4096-bit, 10 years by
-  default), and the two control-plane leaves (27 months by default);
+- creates `node-ca`, `cp-server-ca`, `cp-client-ca`, and `migration-ca`
+  (4096-bit, 10 years by default), plus the two control-plane leaves (27 months
+  by default);
 - puts the dialled IP (and optional DNS name) in the `cp-server` SAN;
-- proves the three CAs are distinct and that neither control-plane certificate
-  verifies against the node CA;
+- proves all four CAs are distinct certificates with distinct public keys, that
+  neither control-plane certificate verifies against the node or migration CA,
+  and that the migration CA key never belongs on an agent;
 - refuses to overwrite existing files without `--force`; `--refresh-leaves`
-  reissues only the two control-plane leaves from the existing CAs (the node
-  CA and all enrolled-node trust stay unchanged);
-- prints the exact configuration snippets for §3 and §4.
+  reissues only the two control-plane leaves from the existing CAs, keeps the
+  node/CP/migration CAs byte-identical, and on a legacy PKI that predates
+  ADR-056 creates the missing migration CA pair without rotating the existing
+  CAs;
+- prints the exact configuration snippets for §3 and §4, including `[migration]`.
 
-It never issues node certificates: those are minted by the control plane at
-enrollment and delivered in the enrollment response. Node private keys stay on
-the node.
+It never issues node or migration leaf certificates: those are minted by the
+control plane at enrollment/rotation and delivered in the enrollment/rotation
+response (migration leaves only from agent-local CSRs). Node and migration
+private keys stay on the node.
 
 ### File placement
 
@@ -98,7 +136,10 @@ the node.
 | `cp-server.crt` / `cp-server.key` | yes (`[tls].server_*`) | no | the CP's own identity |
 | `cp-client-ca.crt` | no | yes (`[agent.grpc].client_ca_path`) | agent verifies the CP client identity |
 | `cp-client.crt` / `cp-client.key` | yes (`[agent_transport.tls].client_*`) | no | the CP's dispatch identity |
+| `migration-ca.crt` | yes (`[migration].ca_cert_path`) | via enrollment/rotation into the identity generation | public migration memory-stream trust anchor; returned by enrollment/rotation, no manual copy needed |
+| `migration-ca.key` | yes (`[migration].ca_key_path`) | **never** | migration memory-stream issuer key; CP-only, never in responses/journals/logs |
 | node-client / node-server | no (serial only in the DB) | cache + `{runtime_dir}/identity/` generations | issued at enrollment; rotation commits a new generation |
+| migration-client / migration-server | no (public metadata and serials only) | identity generation + per-migration `tls_dir` snapshot | generated locally as keypairs/CSRs; CP signs leaves; address change requires rotation |
 | `bootstrap-<node-id>.crt` / `.key` | no | one node only, until enrolled | enrollment bootstrap credential (§3) |
 
 **Generator output vs installed state.** The generator writes into a staging
@@ -188,6 +229,8 @@ Startup refuses, with an error naming the field and ADR-029, when:
 | server certificate is or chains to the node CA | `multi-host control-plane TLS:` |
 | `[agent_transport.tls]` missing or partial | `[agent_transport.tls] requires …` |
 | `agent_transport.mode = "unix"` | `agent_transport.mode = unix` |
+| `[migration] ca_cert_path`/`ca_key_path` only one set | `[migration] ca_cert_path is set without ca_key_path` (or the reverse) |
+| migration CA PEM unreadable/malformed, not a CA, key mismatch, or same cert/key as node CA | startup error naming `[migration] ca_cert_path`/`ca_key_path` and migration/node CA separation |
 
 The all-in-one installer (`scripts/install.sh` with the default role) generates
 a **single-host** certificate set (`DNS:localhost`, one CA for everything). It
@@ -208,9 +251,13 @@ sudo "$INSTALL" --role=control-plane \
 ```
 
 It writes `${CHV_CONFIG_DIR}/pki` with `scripts/gen-multi-host-pki.sh`, writes
-`controlplane.toml` with the keys above, applies migrations, seeds the admin
-user, and prints the per-node enrollment commands. Rerunning it reuses an
-existing complete PKI instead of rotating the node CA. Release tarballs from
+`controlplane.toml` with the keys above (including `[migration]` CA paths),
+applies migrations, seeds the admin user, and prints the per-node enrollment
+commands. Rerunning it reuses an existing complete PKI instead of rotating the
+node CA; a legacy PKI missing only `migration-ca.crt`/`.key` gains that pair
+without rotating existing CAs. It does not configure `[migration] network_cidr`
+or agent `[migration] advertise_address` — set those explicitly for your
+exclusive migration segment before enabling `tcp:` migration. Release tarballs from
 `v0.4.0-rc.19` onward carry `gen-multi-host-pki.sh`,
 `gen-node-bootstrap-cert.sh`, and `mint-node-bootstrap.sh` under `scripts/`, so
 the tarball layout is fully supported; the three-node qualification lane is
@@ -247,6 +294,13 @@ advertise_addr = "192.168.122.11"    # the unicast address the CP dials
 port = 9443
 client_ca_path = "/etc/chv/pki/cp-client-ca.crt"
 allowed_client_identity = "chv-controlplane-client"
+
+[migration]
+# ADR-056: canonical unicast IPv4 the CH migration receiver binds and reports.
+# Must be inside CP [migration] network_cidr and differ from the management
+# address; the CP signs this exact IPv4 into the migration server leaf IP SAN.
+# Changing it requires a migration identity rotation (re-enroll/rotate).
+advertise_address = "10.44.0.11"
 ```
 
 `scripts/install.sh --role=node` writes this file from the operator-supplied
@@ -267,13 +321,17 @@ The agent refuses to start when:
 | `allowed_client_identity` equals this node's own id | a node must not authenticate as the control plane |
 | a TCP bind is a wildcard without `allow_wildcard_bind` | accidental exposure (ADR-029 §2.2) |
 | the persisted per-node agent credential is missing/malformed (multi-host, non-dev) | multi-host dispatch requires a #1054 node-bound credential; legacy shared-token fallback is refused |
+| `[migration] advertise_address` is absent/non-IPv4/non-unicast | migration TLS server issuance/preflight cannot bind the exact address; `tcp:` migration is refused fail-closed |
 
 The node-server certificate used by the listener is always the **managed
 enrolled node-server identity**. Enrollment publishes the complete
 node-client/node-server/CA set plus the per-node agent credential
 (`node-credential.json`, mode `0600`, schema 1) as a managed generation under
 `{runtime_dir}/identity/<generation>/` (`client.crt`, `client.key`, `ca.crt`,
-`server.crt`, `server.key`, `node-credential.json`, plus `enrollment.json`)
+`server.crt`, `server.key`, `node-credential.json`, plus when the CP has a
+migration CA configured: `migration-client.crt`, `migration-client.key`,
+`migration-server.crt`, `migration-server.key`, `migration-ca.crt`, and
+`enrollment.json`)
 and commits it with the `identity/current` pointer replace that rotation uses;
 startup completes that commit if a crash lands before the replace. Startup
 adoption and every rotation write the same layout. `cache.json` records only
@@ -392,6 +450,14 @@ bounded to the time between receiving the response and writing the marker.
    node-server identities plus the per-node agent credential (#1054), which it
    persists only inside the new mode-0600 identity generation. Delete the
    bootstrap pair after the node reports `TenantReady`.
+4a. When the control plane has a migration CA configured, the agent's
+   enrollment request includes locally generated migration client/server CSRs
+   (never private keys). The CP validates the authenticated node id and
+   reported migration advertise address, ignores CSR-requested SAN/EKU/CA
+   fields, signs fixed node-id/EKU templates with the migration CA, records the
+   public serials atomically with enrollment, and returns the migration identity
+   in the enrollment response for the agent to validate and publish in its
+   identity generation. The migration CA key never leaves the CP.
 5. The control plane first binds the inventory's asserted `node_id` to the mTLS
    peer identity. A bootstrap credential whose CN/DNS SAN is a different node id
    is refused with `PermissionDenied` **before** the token is consumed, so the
@@ -425,11 +491,13 @@ openssl s_client -connect 192.168.122.11:9443 \
 | Credential | Mechanism | Operator action |
 |---|---|---|
 | node-client / node-server | automatic, every 12 h (`rotate_certificate_serials` CAS + denylist) | none; a successful rotation advances `agent_endpoint_generation` and atomically publishes a new identity generation, then the live listener reloads in-process. A failed rotation before the commit leaves the previous generation live and the cache unchanged; a cache-save failure after the commit keeps the new generation authoritative and is repaired at startup |
+| migration-client / migration-server | automatic with node certificate rotation (agent-local CSRs; CP records migration serials atomically with node serials) | none for the same advertised address. After changing `[migration] advertise_address`, the server leaf IP SAN no longer matches, so preflight refuses `MIGRATION_TLS_TRUST_MISMATCH` until the node re-enrolls or rotates its migration identity to obtain a leaf with the new IP SAN. In-flight migrations keep their pinned snapshot across rotation; new preflight uses the new generation |
 | per-node agent credential | automatic with node certificate rotation or re-enrollment (#1054) | none; the control plane commits the fresh node/audience-bound credential atomically with the rotated serials, returns the secret once, revokes the previous epoch, and evicts only that node's pooled channel; the agent publishes it in the new identity generation (`node-credential.json`, `0600`) and switches live auth immediately. A revoked node's active credential never falls back to the legacy shared token |
 | control-plane server certificate | manual | change `--control-plane-address`/`--control-plane-dns` and rerun: the installer detects a stale SAN and reissues the leaf from the existing CA; otherwise replace `server_cert_path`/`server_key_path`, restart; agents verify on reconnect |
 | control-plane client identity | manual | replace `[agent_transport.tls].client_*`, restart; a node listener accepts the new CN-identical certificate without a config change |
 | node CA | out of scope for v1 | re-enrollment |
 | control-plane CAs | out of scope for v1 | re-enrollment |
+| migration CA | out of scope for v1 | rotate/re-enroll all nodes and retire the old trust domain; agents accept only the CP-provided current migration CA |
 
 **Rotation proof after a lost response.** Rotation still commits with a
 compare-and-swap on the node's **current** client serial, and only the current
@@ -490,6 +558,11 @@ After a containment revocation:
 - installing a newer endpoint generation evicts every older generation for the
   node, so an address rotation or certificate rotation leaves one pooled
   channel (the breaker remains node-keyed);
+- migration serials (client/server) are recorded in the same append-only
+  issuance history as node serials and checked by `tcp:` migration preflight;
+  revocation/default containment denylists every migration serial ever issued
+  to the node, and unissued or revoked migration serials refuse
+  `MIGRATION_TLS_TRUST_MISMATCH` before journaling;
 - control-plane startup validates `[agent_transport.tls]`: all three files are
   read, the node CA must parse as a CA, and building the rustls client config
   proves the key matches the certificate. The client leaf's subject CN must
@@ -668,12 +741,22 @@ The rotation contract is covered by:
 | agent: `… client_ca_path … is the node CA` | `[agent.grpc].client_ca_path` points at the enrolled node CA | point it at the dedicated control-plane client CA; trusting the node CA would let any node authenticate as the control plane |
 | agent: `[agent.grpc].client_ca_path … not a valid PEM certificate` | the configured client CA is missing or unparseable | install the control-plane client CA (§2/§4); startup is fatal |
 | `node <id> declares agent_transport = tcp but [agent_transport].mode = unix` | control plane is in `unix` mode | set `mode = "tcp"` or `"auto"` |
+| `MIGRATION_TLS_UNSUPPORTED` before journaling | either node does not advertise `live-migration.memory-stream-tls` (for example explicit `legacy` authority or an older agent), or a request asks for something other than `TLS_REQUIRED` on `tcp:` | upgrade/enable Core-managed agents on both nodes; never expect a plaintext fallback. `unix:` migration is unaffected |
+| `MIGRATION_TLS_MATERIAL_MISSING` before journaling | CP `[migration] ca_cert_path`/`ca_key_path` unset, or a node has no migration identity generation/material/report yet | configure the migration CA in `controlplane.toml` (restart CP) and re-enroll/rotate nodes so they receive migration identities; confirm known-present files |
+| `MIGRATION_TLS_MATERIAL_INVALID` before journaling or at runtime config-validation stage | malformed/unreadable PEM, key/cert mismatch, wrong EKU/SAN, unsafe permissions/symlink, or confined `tls_dir` validation failure | restore the regular `0600` identity files in the live generation via rotation/re-enrollment; inspect agent migration TLS logs (role/stage/peer, no PEMs), never hand-edit generations or copy files between nodes |
+| `MIGRATION_TLS_MATERIAL_EXPIRED` before journaling | migration leaf or CA expired/not yet valid beyond bounded skew or lacks the transfer validity horizon | rotate/re-enroll the node to issue fresh leaves; check host clocks; inspect `migration_tls` public metadata timestamps |
+| `MIGRATION_TLS_TRUST_MISMATCH` before journaling | CA fingerprint mismatch, leaf does not chain to the CP migration CA, serial unissued/revoked, node identity mismatch, or server IP SAN differs from the validated `[migration] advertise_address` | re-enroll/rotate the node after confirming CP migration CA config matches and `[migration] advertise_address` is the intended unicast IPv4 inside `network_cidr`; check revocation history |
+| `MIGRATION_TLS_HANDSHAKE_FAILED` at runtime | destination unreachable/rejected the TLS handshake after send invocation, with observed source-running proof; destination agents never emit this source-proof code | inspect both agents' migration TLS classification logs (migration_id/operation_id/role/stage/peer; no secrets) and destination identity/CA/clock state; source stays running/resumable with durable intent rollback, no plaintext retry or automatic source resume occurs; destination records park `NeedsAttention`/`MIGRATION_CUTOVER_UNKNOWN` |
+| `MIGRATION_NETWORK_UNISOLATED` after configuring TLS | `[migration] network_cidr` unset or a node address absent/outside/duplicate/management address | set CP `[migration] network_cidr` and both agents' `[migration] advertise_address` inside that exclusive segment; TLS does not replace D-CL7 isolation |
 
 ## 8. Not covered here
 
 - Fabric/VXLAN realization and per-node tap placement — ADR-021, E03.
 - Shared storage and its export identity — ADR-031, E07.
-- Live migration cutover — ADR-033, E09.
+- Live migration cutover and the full ADR-056 qualification matrix — ADR-033,
+  E09, ADR-056. This runbook documents the credential/config surface only; see
+  `docs/evidence/migration-memory-stream-tls-1246.md` for the explicit
+  non-claims and remaining nested-KVM packet-capture gaps.
 - Active-passive control-plane replication and manual fenced promotion — E14 /
   ADR-051 (design-only). Superseded HA-lite host fencing/VM takeover (E12) is
   not implemented.

@@ -150,6 +150,7 @@ fn request_with_peer_serial<T>(payload: T, peer_node_id: &str, serial: Option<&s
 
 fn rotate_payload(node_id: &str, operation_id: &str) -> proto::RotateNodeCertificateRequest {
     proto::RotateNodeCertificateRequest {
+        migration_tls: None,
         meta: Some(proto::RequestMeta {
             operation_id: operation_id.into(),
             requested_by: "node-a".into(),
@@ -174,6 +175,7 @@ async fn rotate_node_certificate_rejects_peer_node_id_mismatch() {
     let (server, _repo) = build_enrollment_server().await;
 
     let payload = proto::RotateNodeCertificateRequest {
+        migration_tls: None,
         meta: Some(proto::RequestMeta {
             operation_id: "op-1".into(),
             requested_by: "node-a".into(),
@@ -213,6 +215,7 @@ async fn rotate_node_certificate_accepts_matching_peer_and_serial() {
     let (server, repo) = build_enrollment_server().await;
 
     let payload = proto::RotateNodeCertificateRequest {
+        migration_tls: None,
         meta: Some(proto::RequestMeta {
             operation_id: "op-2".into(),
             requested_by: "node-a".into(),
@@ -472,8 +475,10 @@ async fn expired_bootstrap_token_is_invalid() {
 
 fn enroll_payload(token: &str, node_id: &str) -> proto::EnrollmentRequest {
     proto::EnrollmentRequest {
+        migration_tls: None,
         bootstrap_token: token.into(),
         inventory: Some(proto::NodeInventory {
+            migration_tls: None,
             node_id: node_id.into(),
             hostname: "host-reenroll".into(),
             architecture: "x86_64".into(),
@@ -685,6 +690,7 @@ async fn rotate_node_certificate_rejects_when_peer_identity_missing() {
     let (server, _repo) = build_enrollment_server().await;
 
     let payload = proto::RotateNodeCertificateRequest {
+        migration_tls: None,
         meta: Some(proto::RequestMeta {
             operation_id: "op-4".into(),
             requested_by: "node-a".into(),
@@ -715,6 +721,7 @@ async fn rotate_node_certificate_insecure_mode_skips_check() {
     let (server, repo) = build_enrollment_server().await;
 
     let payload = proto::RotateNodeCertificateRequest {
+        migration_tls: None,
         meta: Some(proto::RequestMeta {
             operation_id: "op-5".into(),
             requested_by: "anyone".into(),

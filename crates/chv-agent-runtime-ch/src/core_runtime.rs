@@ -678,6 +678,9 @@ pub struct CloudHypervisorCoreRuntime {
     /// rollback/terminal-replay pending-cancellation consume. `None` in all
     /// production paths.
     migration_pre_send_cancellation_gate: Mutex<Option<MigrationPostReceiverReadyGate>>,
+    /// ADR-056: agent-composed materializer for confined per-migration TLS
+    /// snapshots. `None` fails closed for any `tcp:` migration.
+    migration_tls_materializer: Option<Arc<dyn crate::migration_tls::MigrationTlsMaterializer>>,
     /// E04 M2: live-disk copy gate. Fail-closed by default; production wires
     /// the NodeCache-backed oracle.
     volume_in_use: Arc<dyn VolumeInUseOracle>,
@@ -741,9 +744,20 @@ impl CloudHypervisorCoreRuntime {
             migration_post_receiver_ready_gate: Mutex::new(None),
             migration_completed_cancellation_gate: Mutex::new(None),
             migration_pre_send_cancellation_gate: Mutex::new(None),
+            migration_tls_materializer: None,
             volume_in_use: Arc::new(AssumeVolumeInUse),
             volume_generation: Arc::new(AssumeVolumeUnobserved),
         }
+    }
+
+    /// Wire the ADR-056 agent-side migration TLS materializer. Without it
+    /// every `tcp:` migration fails closed (`MIGRATION_TLS_UNSUPPORTED`).
+    pub fn with_migration_tls_materializer(
+        mut self,
+        materializer: Arc<dyn crate::migration_tls::MigrationTlsMaterializer>,
+    ) -> Self {
+        self.migration_tls_materializer = Some(materializer);
+        self
     }
 
     /// Wire the durable "attached to a running VM" authority for the E04
@@ -1089,6 +1103,12 @@ impl CloudHypervisorCoreRuntime {
             }
             "MIGRATION_VM_UNHEALTHY" => Some(RuntimeFailure::MigrationVmUnhealthy),
             "MIGRATION_SEED_LOCAL" => Some(RuntimeFailure::MigrationSeedLocal),
+            "MIGRATION_TLS_UNSUPPORTED" => Some(RuntimeFailure::MigrationTlsUnsupported),
+            "MIGRATION_TLS_MATERIAL_MISSING" => Some(RuntimeFailure::MigrationTlsMaterialMissing),
+            "MIGRATION_TLS_MATERIAL_INVALID" => Some(RuntimeFailure::MigrationTlsMaterialInvalid),
+            "MIGRATION_TLS_MATERIAL_EXPIRED" => Some(RuntimeFailure::MigrationTlsMaterialExpired),
+            "MIGRATION_TLS_TRUST_MISMATCH" => Some(RuntimeFailure::MigrationTlsTrustMismatch),
+            "MIGRATION_TLS_HANDSHAKE_FAILED" => Some(RuntimeFailure::MigrationTlsHandshakeFailed),
             "MIGRATION_ANTI_AFFINITY" => Some(RuntimeFailure::MigrationAntiAffinity),
             "MIGRATION_SOURCE_UNREACHABLE" => Some(RuntimeFailure::MigrationSourceUnreachable),
             "MIGRATION_DEST_UNREACHABLE" => Some(RuntimeFailure::MigrationDestUnreachable),
@@ -7513,6 +7533,22 @@ struct DestinationCleanupTarget<'a> {
     volumes: &'a [(String, String, bool)],
     op_id: &'a str,
     adapter_created: bool,
+    migration_tls_dir: Option<&'a Path>,
+}
+
+/// ADR-056 destination TLS snapshot ownership decision handed to the spawned
+/// receive worker. `Undecided` when the sender disappears (or when a
+/// post-send failure returns early) fails closed to retention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DestinationTlsCleanupPolicy {
+    Undecided,
+    CleanOnReturn,
+    /// Clean the snapshot after the receive worker returns only when the
+    /// worker observed the destination-only classified TLS handshake failure
+    /// (ADR-056 §6). Every generic post-receive-start error/unknown retains
+    /// the snapshot for inspection.
+    CleanOnTlsHandshakeFailure,
+    Retain,
 }
 
 /// Durable pre-send destination transition that must be committed before any
@@ -7537,6 +7573,8 @@ struct CoreMigrationRequest {
     record: MigrationRecord,
     destination_vm_definition: Option<VmDefinition>,
     send_options: chv_common::migration_tuning::MigrationSendOptions,
+    stream_security: i32,
+    migration_tls_ca_sha256: String,
 }
 
 /// Failure while loading destination staging provenance: either the authority
@@ -7556,6 +7594,21 @@ impl CloudHypervisorCoreRuntime {
             );
             RuntimeFailure::MigrationPreconditionFailed
         })
+    }
+
+    /// Bounded ADR-056 TLS log fields for a migration error (static tokens
+    /// only; never certificate/PEM content).
+    fn migration_tls_log_fields(error: &ChvError) -> (&'static str, &str) {
+        match error {
+            ChvError::Precondition { code, reason } => {
+                chv_common::migration_tls::migration_tls_log_fields(code, reason)
+                    .unwrap_or(("-", "-"))
+            }
+            ChvError::MigrationTlsHandshakeFailed { classification, .. } => {
+                ("tls_handshake", classification.as_str())
+            }
+            _ => ("-", "-"),
+        }
     }
 
     /// Map a deterministic pre-send failure. Timeouts/unknown replies before
@@ -7612,6 +7665,9 @@ impl CloudHypervisorCoreRuntime {
             }
             ChvError::MigrationTimeoutCanceled { .. } => {
                 RuntimeFailure::MigrationTimeoutCanceled.code()
+            }
+            ChvError::MigrationTlsHandshakeFailed { .. } => {
+                RuntimeFailure::MigrationCutoverUnknown.code()
             }
             ChvError::Timeout { .. } | ChvError::OutcomeUnknown { .. } => {
                 RuntimeFailure::MigrationPreconditionFailed.code()
@@ -8246,6 +8302,8 @@ impl CloudHypervisorCoreRuntime {
             timeout_s,
             timeout_strategy,
             connections,
+            stream_security,
+            migration_tls_ca_sha256,
         } = Self::request_command(&operation.request)?
         else {
             return Err(RuntimeFailure::InvalidRequest);
@@ -8404,8 +8462,67 @@ impl CloudHypervisorCoreRuntime {
                 record,
                 destination_vm_definition,
                 send_options,
+                stream_security,
+                migration_tls_ca_sha256,
             },
         ))
+    }
+
+    async fn materialize_migration_tls_snapshot(
+        &self,
+        vm_id: &VmId,
+        migration_id: &MigrationId,
+        role: MigrationRole,
+        receiver_url: &str,
+        stream_security: i32,
+        migration_tls_ca_sha256: &str,
+    ) -> Result<Option<PathBuf>, ChvError> {
+        let expected_ca = chv_common::migration_tls::validate_migration_tls_config_fields(
+            receiver_url,
+            stream_security,
+            migration_tls_ca_sha256,
+        )
+        .map_err(|failure| ChvError::Precondition {
+            code: failure.code().to_string(),
+            reason: failure.reason().to_string(),
+        })?;
+        let Some(expected_ca) = expected_ca else {
+            return Ok(None);
+        };
+        let materializer =
+            self.migration_tls_materializer
+                .as_ref()
+                .ok_or_else(|| ChvError::Precondition {
+                    code: chv_common::migration_tls::MIGRATION_TLS_UNSUPPORTED.to_string(),
+                    reason: "this runtime has no migration TLS identity materializer configured"
+                        .to_string(),
+                })?;
+        let role_text = match role {
+            MigrationRole::Source => chv_common::migration_tls::MIGRATION_TLS_SOURCE_ROLE,
+            MigrationRole::Destination => chv_common::migration_tls::MIGRATION_TLS_DESTINATION_ROLE,
+        };
+        materializer
+            .materialize(
+                vm_id.as_str(),
+                migration_id.as_str(),
+                role_text,
+                &expected_ca,
+            )
+            .await
+            .map(Some)
+    }
+
+    async fn cleanup_migration_tls_snapshot(&self, tls_dir: Option<&Path>, role: MigrationRole) {
+        let (Some(tls_dir), Some(materializer)) =
+            (tls_dir, self.migration_tls_materializer.as_ref())
+        else {
+            return;
+        };
+        let role_text = match role {
+            MigrationRole::Source => chv_common::migration_tls::MIGRATION_TLS_SOURCE_ROLE,
+            MigrationRole::Destination => chv_common::migration_tls::MIGRATION_TLS_DESTINATION_ROLE,
+        };
+        materializer.cleanup(tls_dir, role_text).await;
     }
 
     async fn record_migration_refusal(
@@ -8978,6 +9095,44 @@ impl CloudHypervisorCoreRuntime {
         }
     }
 
+    /// Funnel a pre-worker pre-send destination refusal/rollback through the
+    /// store-transition-first unwind and then remove the materialized
+    /// destination TLS snapshot synchronously. No CH receive request has
+    /// started on these paths, so removal cannot race a receiver worker.
+    /// Callers that have already spawned the receive worker must clear
+    /// `migration_tls_dir` on their target so the worker owns cleanup.
+    #[allow(clippy::too_many_arguments)]
+    async fn unwind_destination_pre_send(
+        &self,
+        authority: &AuthorityHandle,
+        migration_id: &MigrationId,
+        operation_id: &cellhv_core_types::OperationId,
+        cancel_operation_id: Option<cellhv_core_types::OperationId>,
+        transition: DestinationPreSendTransition<'_>,
+        cleanup: Option<DestinationCleanupTarget<'_>>,
+    ) -> RuntimeFailure {
+        let migration_tls_dir = cleanup
+            .as_ref()
+            .and_then(|target| target.migration_tls_dir)
+            .map(Path::to_path_buf);
+        let failure = self
+            .unwind_destination_pre_send_store_transition(
+                authority,
+                migration_id,
+                operation_id,
+                cancel_operation_id,
+                transition,
+                cleanup,
+            )
+            .await;
+        self.cleanup_migration_tls_snapshot(
+            migration_tls_dir.as_deref(),
+            MigrationRole::Destination,
+        )
+        .await;
+        failure
+    }
+
     /// Funnel every pre-send destination refusal/rollback unwind through the
     /// store-transition-first ordering:
     /// 1. if standby resources may exist, commit the durable active
@@ -8993,9 +9148,10 @@ impl CloudHypervisorCoreRuntime {
     ///
     /// The same store-transition-first ordering applies even when no standby
     /// cleanup target exists because destination staging cleanup is still
-    /// required.
+    /// required. The destination TLS snapshot is not touched here; the outer
+    /// wrapper or the spawned receive worker owns it.
     #[allow(clippy::too_many_arguments)]
-    async fn unwind_destination_pre_send(
+    async fn unwind_destination_pre_send_store_transition(
         &self,
         authority: &AuthorityHandle,
         migration_id: &MigrationId,
@@ -9421,6 +9577,7 @@ impl CloudHypervisorCoreRuntime {
             match record.intent_clear_reason.as_deref() {
                 Some("source_resumed") => return RuntimeFailure::MigrationSourceResumed,
                 Some("timeout_canceled") => return RuntimeFailure::MigrationTimeoutCanceled,
+                Some("tls_handshake_failed") => return RuntimeFailure::MigrationTlsHandshakeFailed,
                 _ => {}
             }
         }
@@ -9496,6 +9653,8 @@ impl CloudHypervisorCoreRuntime {
             record,
             destination_vm_definition: _,
             send_options,
+            stream_security,
+            migration_tls_ca_sha256,
         } = request;
         let operation_id = operation.operation.id.clone();
         if record.terminal_at.is_some() {
@@ -9792,12 +9951,36 @@ impl CloudHypervisorCoreRuntime {
                 )),
             };
         }
+        // ADR-056: validate the transport-security contract and materialize
+        // the confined role snapshot before any durable source intent.
+        let mut migration_tls_dir: Option<PathBuf> = None;
+        if preflight.is_ok() {
+            match self
+                .materialize_migration_tls_snapshot(
+                    &vm_id,
+                    &migration_id,
+                    MigrationRole::Source,
+                    &receiver_url,
+                    stream_security,
+                    &migration_tls_ca_sha256,
+                )
+                .await
+            {
+                Ok(dir) => migration_tls_dir = dir,
+                Err(error) => preflight = Err(error),
+            }
+        }
         if let Err(error) = preflight {
             let (code, reason) = Self::migration_error_record(&error);
+            let (stage, classification) = Self::migration_tls_log_fields(&error);
             warn!(
                 vm_id = vm_id.as_str(),
                 operation_id = op_id,
                 migration_id = migration_id.as_str(),
+                role = "source",
+                peer = %receiver_url,
+                stage,
+                classification,
                 code = %code,
                 reason = %reason,
                 "source migration preflight refused"
@@ -9821,6 +10004,11 @@ impl CloudHypervisorCoreRuntime {
             .record_migration_source_intent(migration_id.clone(), operation_id.clone(), None)
             .await
         {
+            self.cleanup_migration_tls_snapshot(
+                migration_tls_dir.as_deref(),
+                MigrationRole::Source,
+            )
+            .await;
             return Err(self
                 .early_migration_authority_failure(
                     &authority,
@@ -9840,6 +10028,11 @@ impl CloudHypervisorCoreRuntime {
         {
             Ok(cancel) => cancel,
             Err(error) => {
+                self.cleanup_migration_tls_snapshot(
+                    migration_tls_dir.as_deref(),
+                    MigrationRole::Source,
+                )
+                .await;
                 return Err(self
                     .cancellation_poll_authority_failure(
                         &authority,
@@ -9881,6 +10074,11 @@ impl CloudHypervisorCoreRuntime {
                         ),
                     )
                     .await;
+                self.cleanup_migration_tls_snapshot(
+                    migration_tls_dir.as_deref(),
+                    MigrationRole::Source,
+                )
+                .await;
                 return Err(RuntimeFailure::Ambiguous);
             }
             self.run_migration_pre_send_cancellation_gate().await;
@@ -9900,8 +10098,18 @@ impl CloudHypervisorCoreRuntime {
                     detail = %detail,
                     "source pre-send rollback persisted (terminal record intact) but cancellation consumption failed; returning non-terminal ambiguity for replay retry"
                 );
+                self.cleanup_migration_tls_snapshot(
+                    migration_tls_dir.as_deref(),
+                    MigrationRole::Source,
+                )
+                .await;
                 return Err(RuntimeFailure::Ambiguous);
             }
+            self.cleanup_migration_tls_snapshot(
+                migration_tls_dir.as_deref(),
+                MigrationRole::Source,
+            )
+            .await;
             return Err(RuntimeFailure::MigrationPreconditionFailed);
         }
 
@@ -9929,6 +10137,11 @@ impl CloudHypervisorCoreRuntime {
                     detail = %detail,
                     "send marker failed and pre-send intent rollback also failed; keeping the fence"
                 );
+                self.cleanup_migration_tls_snapshot(
+                    migration_tls_dir.as_deref(),
+                    MigrationRole::Source,
+                )
+                .await;
                 return Err(self
                     .early_migration_authority_failure(
                         &authority,
@@ -9957,8 +10170,18 @@ impl CloudHypervisorCoreRuntime {
                     detail = %detail,
                     "source send marker failed and pre-send intent rollback persisted (terminal record intact), but pending cancellation drain failed; returning non-terminal ambiguity for replay retry"
                 );
+                self.cleanup_migration_tls_snapshot(
+                    migration_tls_dir.as_deref(),
+                    MigrationRole::Source,
+                )
+                .await;
                 return Err(RuntimeFailure::Ambiguous);
             }
+            self.cleanup_migration_tls_snapshot(
+                migration_tls_dir.as_deref(),
+                MigrationRole::Source,
+            )
+            .await;
             return Err(mapped);
         }
 
@@ -9973,13 +10196,19 @@ impl CloudHypervisorCoreRuntime {
         let send_vm_id = vm_id.as_str().to_string();
         let send_receiver_url = receiver_url.clone();
         let send_op_id = op_id.to_string();
+        let send_migration_id = migration_id.as_str().to_string();
+        let send_tls_dir = migration_tls_dir
+            .as_ref()
+            .and_then(|path| path.to_str().map(str::to_string));
         let send_result = match tokio::spawn(async move {
             send_adapter
                 .send_migration(
                     &send_vm_id,
                     &send_receiver_url,
                     &send_options,
+                    send_tls_dir.as_deref(),
                     Some(&send_op_id),
+                    Some(&send_migration_id),
                 )
                 .await
         })
@@ -10083,6 +10312,14 @@ impl CloudHypervisorCoreRuntime {
                 }
                 self.persist_observed_power_state(vm_id.as_str(), ObservedPowerState::Stopped)
                     .await;
+                // ADR-056 §3: the source TLS snapshot may be removed only after
+                // clean terminal success and after the VMM's send has fully
+                // returned. Every earlier return keeps it for replay/audit.
+                self.cleanup_migration_tls_snapshot(
+                    migration_tls_dir.as_deref(),
+                    MigrationRole::Source,
+                )
+                .await;
                 Ok(None)
             }
             Err(ChvError::MigrationSourceResumed { .. }) => {
@@ -10154,6 +10391,10 @@ impl CloudHypervisorCoreRuntime {
                 }
                 self.persist_observed_power_state(vm_id.as_str(), ObservedPowerState::Running)
                     .await;
+                // ADR-056 audit fix: only clean `Ok(())` terminal success
+                // removes the source TLS snapshot. `MigrationSourceResumed` is
+                // a non-success outcome, so retain it for inspection/cleanup
+                // while the source record/fence may still be referenced.
                 Err(RuntimeFailure::MigrationSourceResumed)
             }
             Err(ChvError::MigrationTimeoutCanceled { .. }) => {
@@ -10226,10 +10467,124 @@ impl CloudHypervisorCoreRuntime {
                 }
                 self.persist_observed_power_state(vm_id.as_str(), ObservedPowerState::Running)
                     .await;
+                // ADR-056 audit fix: only clean `Ok(())` terminal success
+                // removes the source TLS snapshot. `MigrationTimeoutCanceled`
+                // is a non-success outcome and retains it.
                 Err(RuntimeFailure::MigrationTimeoutCanceled)
+            }
+            Err(ChvError::Precondition { code, reason })
+                if code == chv_common::migration_tls::MIGRATION_TLS_HANDSHAKE_FAILED =>
+            {
+                // ADR-056 §6: the process adapter mapped a TLS handshake
+                // failure to this typed precondition only after observing the
+                // source VM running through `vm.counters`. Roll back the
+                // source intent durably, leave the source Running, retain the
+                // TLS snapshot for inspection (non-success), and return the
+                // terminal typed failure without a resend.
+                warn!(
+                    vm_id = vm_id.as_str(),
+                    migration_id = migration_id.as_str(),
+                    operation_id = op_id,
+                    role = "source",
+                    peer = %receiver_url,
+                    stage = "tls_handshake",
+                    classification = Self::migration_tls_log_fields(
+                        &ChvError::Precondition {
+                            code: code.clone(),
+                            reason: reason.clone(),
+                        }
+                    )
+                    .1,
+                    reason = %reason,
+                    "source migration TLS handshake failed with observed source-running proof; rolling back source intent"
+                );
+                self.run_migration_completed_cancellation_gate().await;
+                if let Err(error) = self
+                    .consume_pending_cancellation_authority(
+                        &authority,
+                        &operation_id,
+                        MigrationCancellationOutcome::NeedsAttention,
+                    )
+                    .await
+                {
+                    let (kind, detail) = Self::migration_authority_error_class(&error);
+                    warn!(
+                        migration_id = migration_id.as_str(),
+                        operation_id = op_id,
+                        kind,
+                        detail = %detail,
+                        "typed TLS handshake failure proof received but pending cancellation consumption failed; keeping the source fence closed"
+                    );
+                    let failure = RuntimeFailure::Ambiguous;
+                    return Err(self
+                        .park_migration_needs_attention(
+                            &authority,
+                            &migration_id,
+                            MigrationRole::Source,
+                            &operation_id,
+                            failure.code(),
+                            format!(
+                                "typed TLS handshake failure proof received but pending cancellation consumption failed ({kind}): {detail}; source fence remains closed and operator inspection is required"
+                            ),
+                            failure,
+                            false,
+                        )
+                        .await);
+                }
+                if let Err(error) = authority
+                    .record_migration_tls_handshake_failed(
+                        migration_id.clone(),
+                        operation_id.clone(),
+                    )
+                    .await
+                {
+                    let (kind, detail) = Self::migration_authority_error_class(&error);
+                    warn!(
+                        migration_id = migration_id.as_str(),
+                        operation_id = op_id,
+                        kind,
+                        detail = %detail,
+                        "typed TLS handshake failure proof could not be persisted; keeping the fence closed"
+                    );
+                    let failure = RuntimeFailure::Ambiguous;
+                    return Err(self
+                        .park_migration_needs_attention(
+                            &authority,
+                            &migration_id,
+                            MigrationRole::Source,
+                            &operation_id,
+                            failure.code(),
+                            format!(
+                                "typed TLS handshake failure proof could not be persisted ({kind}): {detail}; keeping the source fence closed and source unresumed"
+                            ),
+                            failure,
+                            false,
+                        )
+                        .await);
+                }
+                self.persist_observed_power_state(vm_id.as_str(), ObservedPowerState::Running)
+                    .await;
+                // ADR-056 §3: only clean `Ok(())` terminal success removes the
+                // source TLS snapshot; non-success retains it.
+                Err(RuntimeFailure::MigrationTlsHandshakeFailed)
             }
             Err(error) => {
                 let failure = RuntimeFailure::MigrationCutoverUnknown;
+                let (stage, classification) = Self::migration_tls_log_fields(&error);
+                if stage != "-" {
+                    warn!(
+                        vm_id = vm_id.as_str(),
+                        migration_id = migration_id.as_str(),
+                        operation_id = op_id,
+                        role = "source",
+                        peer = %receiver_url,
+                        stage,
+                        classification,
+                        code = Self::migration_error_code(&error),
+                        error = ?error,
+                        "source migration TLS failure after send invocation"
+                    );
+                }
                 let detail = match &error {
                     ChvError::OutcomeUnknown { .. } | ChvError::Timeout { .. } => {
                         format!("send_migration outcome unknown after invocation: {error:?}")
@@ -10242,6 +10597,10 @@ impl CloudHypervisorCoreRuntime {
                     vm_id = vm_id.as_str(),
                     migration_id = migration_id.as_str(),
                     operation_id = op_id,
+                    role = "source",
+                    peer = %receiver_url,
+                    stage,
+                    classification,
                     code = failure.code(),
                     error = ?error,
                     "post-send migration outcome is not proven; parking in NeedsAttention and never resuming source"
@@ -10408,6 +10767,8 @@ impl CloudHypervisorCoreRuntime {
             record,
             destination_vm_definition,
             send_options: _,
+            stream_security,
+            migration_tls_ca_sha256,
         } = request;
         let operation_id = operation.operation.id.clone();
         if record.terminal_at.is_some() {
@@ -10970,6 +11331,50 @@ impl CloudHypervisorCoreRuntime {
                     .await);
             }
         };
+        // ADR-056: validate the transport-security contract and materialize
+        // the confined destination role snapshot before the durable standby
+        // marker or any destination side effect.
+        let migration_tls_dir = match self
+            .materialize_migration_tls_snapshot(
+                &vm_id,
+                &migration_id,
+                MigrationRole::Destination,
+                &receiver_url,
+                stream_security,
+                &migration_tls_ca_sha256,
+            )
+            .await
+        {
+            Ok(dir) => dir,
+            Err(error) => {
+                let (code, reason) = Self::migration_error_record(&error);
+                let (stage, classification) = Self::migration_tls_log_fields(&error);
+                warn!(
+                    vm_id = vm_id.as_str(),
+                    operation_id = op_id,
+                    migration_id = migration_id.as_str(),
+                    role = "destination",
+                    peer = %receiver_url,
+                    stage,
+                    classification,
+                    code = %code,
+                    reason = %reason,
+                    "destination migration TLS preflight refused"
+                );
+                let mapped = Self::map_migration_pre_send_err(error);
+                return Err(self
+                    .refuse_migration_or_park(
+                        &authority,
+                        &migration_id,
+                        MigrationRole::Destination,
+                        &operation_id,
+                        &code,
+                        reason,
+                        mapped,
+                    )
+                    .await);
+            }
+        };
         // Commit a durable standby-preparation marker before creating any
         // destination side effect. A crash from here on must fail closed to
         // inspection instead of being mistaken for a fresh destination
@@ -10978,6 +11383,11 @@ impl CloudHypervisorCoreRuntime {
             .record_migration_standby_preparing(migration_id.clone(), operation_id.clone(), None)
             .await
         {
+            self.cleanup_migration_tls_snapshot(
+                migration_tls_dir.as_deref(),
+                MigrationRole::Destination,
+            )
+            .await;
             return Err(self
                 .early_migration_authority_failure(
                     &authority,
@@ -11000,6 +11410,7 @@ impl CloudHypervisorCoreRuntime {
                 volumes: &[],
                 op_id,
                 adapter_created: false,
+                migration_tls_dir: migration_tls_dir.as_deref(),
             };
             return Err(self
                 .unwind_destination_pre_send(
@@ -11026,6 +11437,7 @@ impl CloudHypervisorCoreRuntime {
                 volumes: &[],
                 op_id,
                 adapter_created: false,
+                migration_tls_dir: migration_tls_dir.as_deref(),
             };
             return Err(self
                 .unwind_destination_pre_send(
@@ -11063,6 +11475,7 @@ impl CloudHypervisorCoreRuntime {
                             volumes: &opened_volumes,
                             op_id,
                             adapter_created: false,
+                            migration_tls_dir: migration_tls_dir.as_deref(),
                         };
                         return Err(self
                             .unwind_destination_pre_send(
@@ -11103,6 +11516,7 @@ impl CloudHypervisorCoreRuntime {
                         volumes: &opened_volumes,
                         op_id,
                         adapter_created: false,
+                        migration_tls_dir: migration_tls_dir.as_deref(),
                     };
                     return Err(self
                         .unwind_destination_pre_send(
@@ -11138,6 +11552,7 @@ impl CloudHypervisorCoreRuntime {
                         volumes: &cleanup_volumes,
                         op_id,
                         adapter_created: false,
+                        migration_tls_dir: migration_tls_dir.as_deref(),
                     };
                     return Err(self
                         .unwind_destination_pre_send(
@@ -11188,6 +11603,7 @@ impl CloudHypervisorCoreRuntime {
                     volumes: &opened_volumes,
                     op_id,
                     adapter_created: false,
+                    migration_tls_dir: migration_tls_dir.as_deref(),
                 };
                 return Err(self
                     .unwind_destination_pre_send(
@@ -11214,7 +11630,7 @@ impl CloudHypervisorCoreRuntime {
         {
             Ok(cancel) => cancel,
             Err(error) => {
-                return Err(self
+                let failure = self
                     .cancellation_poll_authority_failure(
                         &authority,
                         &migration_id,
@@ -11223,7 +11639,15 @@ impl CloudHypervisorCoreRuntime {
                         "destination pre-standby-vmm cancellation poll",
                         &error,
                     )
-                    .await);
+                    .await;
+                // No receive worker or standby VMM exists yet; the snapshot is
+                // provably unreferenced and must be cleaned synchronously.
+                self.cleanup_migration_tls_snapshot(
+                    migration_tls_dir.as_deref(),
+                    MigrationRole::Destination,
+                )
+                .await;
+                return Err(failure);
             }
         };
         if let Some(cancel) = pending_cancel {
@@ -11235,6 +11659,7 @@ impl CloudHypervisorCoreRuntime {
                 volumes: &opened_volumes,
                 op_id,
                 adapter_created: false,
+                migration_tls_dir: migration_tls_dir.as_deref(),
             };
             return Err(self
                 .unwind_destination_pre_send(
@@ -11279,6 +11704,7 @@ impl CloudHypervisorCoreRuntime {
                             volumes: &opened_volumes,
                             op_id,
                             adapter_created: false,
+                            migration_tls_dir: migration_tls_dir.as_deref(),
                         };
                         return Err(self
                             .unwind_destination_pre_send(
@@ -11340,6 +11766,7 @@ impl CloudHypervisorCoreRuntime {
                 volumes: &opened_volumes,
                 op_id,
                 adapter_created: false,
+                migration_tls_dir: migration_tls_dir.as_deref(),
             };
             return Err(self
                 .unwind_destination_pre_send(
@@ -11378,7 +11805,7 @@ impl CloudHypervisorCoreRuntime {
         {
             Ok(cancel) => cancel,
             Err(error) => {
-                return Err(self
+                let failure = self
                     .cancellation_poll_authority_failure(
                         &authority,
                         &migration_id,
@@ -11387,7 +11814,15 @@ impl CloudHypervisorCoreRuntime {
                         "destination pre-receiver cancellation poll",
                         &error,
                     )
-                    .await);
+                    .await;
+                // No receive worker has been spawned yet; the snapshot is
+                // provably unreferenced and must be cleaned synchronously.
+                self.cleanup_migration_tls_snapshot(
+                    migration_tls_dir.as_deref(),
+                    MigrationRole::Destination,
+                )
+                .await;
+                return Err(failure);
             }
         };
         if let Some(cancel) = pending_cancel {
@@ -11399,6 +11834,7 @@ impl CloudHypervisorCoreRuntime {
                 volumes: &opened_volumes,
                 op_id,
                 adapter_created: true,
+                migration_tls_dir: migration_tls_dir.as_deref(),
             };
             return Err(self
                 .unwind_destination_pre_send(
@@ -11418,14 +11854,69 @@ impl CloudHypervisorCoreRuntime {
         // Bind the receiver and drain the incoming stream through the existing
         // adapter primitive. The spawn keeps the in-flight CH task alive even
         // if the operation future is dropped; it is never force-dropped.
+        //
+        // ADR-056: once the receive worker exists it owns destination TLS
+        // snapshot cleanup. Pre-send rollback/failure sends `CleanOnReturn`;
+        // the worker removes the snapshot only after `receive_migration` has
+        // returned, so no delete can race the in-flight CH request. Post-send
+        // paths either send `Retain` or let the sender drop undecided, which
+        // fails closed to retention.
         let adapter = Arc::clone(&self.adapter);
         let receive_vm_id = vm_id.as_str().to_string();
         let receive_url = receiver_url.clone();
         let receive_op_id = op_id.to_string();
+        let receive_migration_id = migration_id.as_str().to_string();
+        let receive_tls_dir_path = migration_tls_dir.clone();
+        let receive_tls_dir = receive_tls_dir_path
+            .as_ref()
+            .and_then(|path| path.to_str().map(str::to_string));
+        let receive_materializer = self.migration_tls_materializer.clone();
+        let (tls_cleanup_tx, mut tls_cleanup_rx) =
+            tokio::sync::watch::channel(DestinationTlsCleanupPolicy::Undecided);
         let mut receive_handle = tokio::spawn(async move {
-            adapter
-                .receive_migration(&receive_vm_id, &receive_url, Some(&receive_op_id))
-                .await
+            let result = adapter
+                .receive_migration(
+                    &receive_vm_id,
+                    &receive_url,
+                    receive_tls_dir.as_deref(),
+                    Some(&receive_op_id),
+                    Some(&receive_migration_id),
+                )
+                .await;
+            let policy = loop {
+                let current = *tls_cleanup_rx.borrow_and_update();
+                if current != DestinationTlsCleanupPolicy::Undecided {
+                    break current;
+                }
+                if tls_cleanup_rx.changed().await.is_err() {
+                    // The destination task dropped its decision channel
+                    // without deciding; fail closed and retain the snapshot.
+                    break DestinationTlsCleanupPolicy::Retain;
+                }
+            };
+            let clean_snapshot = match policy {
+                DestinationTlsCleanupPolicy::CleanOnReturn => true,
+                DestinationTlsCleanupPolicy::CleanOnTlsHandshakeFailure => {
+                    matches!(&result, Err(ChvError::MigrationTlsHandshakeFailed { .. }))
+                }
+                DestinationTlsCleanupPolicy::Retain | DestinationTlsCleanupPolicy::Undecided => {
+                    false
+                }
+            };
+            if clean_snapshot {
+                if let (Some(tls_dir), Some(materializer)) = (
+                    receive_tls_dir_path.as_deref(),
+                    receive_materializer.as_ref(),
+                ) {
+                    materializer
+                        .cleanup(
+                            tls_dir,
+                            chv_common::migration_tls::MIGRATION_TLS_DESTINATION_ROLE,
+                        )
+                        .await;
+                }
+            }
+            result
         });
         let mut cancel_poll = tokio::time::interval(Duration::from_millis(10));
         cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -11447,6 +11938,8 @@ impl CloudHypervisorCoreRuntime {
                         .await
                     {
                         Ok(Some(cancel)) => {
+                            let _ = tls_cleanup_tx
+                                .send(DestinationTlsCleanupPolicy::CleanOnReturn);
                             let failure = RuntimeFailure::MigrationPreconditionFailed;
                             let cleanup = DestinationCleanupTarget {
                                 vm_id: vm_id.as_str(),
@@ -11455,6 +11948,9 @@ impl CloudHypervisorCoreRuntime {
                                 volumes: &opened_volumes,
                                 op_id,
                                 adapter_created: true,
+                                // The receive worker owns snapshot cleanup
+                                // after its in-flight CH call returns.
+                                migration_tls_dir: None,
                             };
                             let result = self
                                 .unwind_destination_pre_send(
@@ -11473,6 +11969,13 @@ impl CloudHypervisorCoreRuntime {
                         }
                         Ok(None) => {}
                         Err(error) => {
+                            // Receiver readiness/start markers are not durable
+                            // yet, so no source dispatch is authorized. The
+                            // receive worker still owns cleanup once its CH
+                            // call returns; this path returns promptly and
+                            // never deletes the snapshot under the worker.
+                            let _ = tls_cleanup_tx
+                                .send(DestinationTlsCleanupPolicy::CleanOnReturn);
                             return Err(self
                                 .cancellation_poll_authority_failure(
                                     &authority,
@@ -11492,7 +11995,9 @@ impl CloudHypervisorCoreRuntime {
             // The receiver never bound: this is still pre-transfer/pre-send.
             // Commit the durable refusal before cleanup; deleting the standby
             // VMM interrupts the background receive task without force-dropping
-            // it (the CH request may already be in flight).
+            // it (the CH request may already be in flight). The receive worker
+            // owns TLS snapshot cleanup after that in-flight call returns.
+            let _ = tls_cleanup_tx.send(DestinationTlsCleanupPolicy::CleanOnReturn);
             let mapped = RuntimeFailure::MigrationPreconditionFailed;
             let reason = format!("destination receiver failed to become ready: {error}");
             warn!(
@@ -11509,6 +12014,7 @@ impl CloudHypervisorCoreRuntime {
                 volumes: &opened_volumes,
                 op_id,
                 adapter_created: true,
+                migration_tls_dir: None,
             };
             return Err(self
                 .unwind_destination_pre_send(
@@ -11534,6 +12040,7 @@ impl CloudHypervisorCoreRuntime {
             .await
         {
             Ok(Some(cancel)) => {
+                let _ = tls_cleanup_tx.send(DestinationTlsCleanupPolicy::CleanOnReturn);
                 let failure = RuntimeFailure::MigrationPreconditionFailed;
                 let cleanup = DestinationCleanupTarget {
                     vm_id: vm_id.as_str(),
@@ -11542,6 +12049,7 @@ impl CloudHypervisorCoreRuntime {
                     volumes: &opened_volumes,
                     op_id,
                     adapter_created: true,
+                    migration_tls_dir: None,
                 };
                 let result = self
                     .unwind_destination_pre_send(
@@ -11630,7 +12138,11 @@ impl CloudHypervisorCoreRuntime {
         // sent since `receiver_ready_at`). Every receive error/join/
         // cancellation from here is post-send or ambiguous and converges
         // through NeedsAttention/CutoverUnknown; never refuse, delete the
-        // standby, or release its prepared tickets.
+        // standby, or release its prepared tickets. The worker removes the TLS
+        // snapshot after its in-flight CH call returns only for a classified
+        // destination TLS handshake failure (ADR-056 §6); every generic
+        // post-send error/unknown retains it for inspection.
+        let _ = tls_cleanup_tx.send(DestinationTlsCleanupPolicy::CleanOnTlsHandshakeFailure);
         let receive_result = loop {
             tokio::select! {
                 result = &mut receive_handle => break result,
@@ -11676,6 +12188,21 @@ impl CloudHypervisorCoreRuntime {
                 }
             }
             Ok(Err(error)) => {
+                let (stage, classification) = Self::migration_tls_log_fields(&error);
+                if stage != "-" {
+                    warn!(
+                        vm_id = vm_id.as_str(),
+                        migration_id = migration_id.as_str(),
+                        operation_id = op_id,
+                        role = "destination",
+                        peer = %receiver_url,
+                        stage,
+                        classification,
+                        code = Self::migration_error_code(&error),
+                        error = ?error,
+                        "destination migration TLS failure after receive start"
+                    );
+                }
                 let detail = match &error {
                     ChvError::OutcomeUnknown { .. } | ChvError::Timeout { .. } => {
                         format!("destination receive outcome unknown after receive start: {error:?}")
@@ -11688,9 +12215,13 @@ impl CloudHypervisorCoreRuntime {
                     vm_id = vm_id.as_str(),
                     migration_id = migration_id.as_str(),
                     operation_id = op_id,
+                    role = "destination",
+                    peer = %receiver_url,
+                    stage,
+                    classification,
                     code = RuntimeFailure::MigrationCutoverUnknown.code(),
                     error = ?error,
-                    "destination receive failed after receive start; parking in NeedsAttention without cleanup"
+                    "destination receive failed after receive start; parking in NeedsAttention without standby cleanup"
                 );
                 let failure = RuntimeFailure::MigrationCutoverUnknown;
                 return Err(self
@@ -11948,6 +12479,15 @@ impl CloudHypervisorCoreRuntime {
             );
             return Err(RuntimeFailure::MigrationCutoverUnknown);
         }
+        // ADR-056 §3: the receive worker returned cleanly long before this
+        // terminal success point, and every authority write/cancellation drain
+        // has succeeded. Only now is the destination snapshot safe to remove;
+        // any earlier refusal/unknown/NeedsAttention path retains it.
+        self.cleanup_migration_tls_snapshot(
+            migration_tls_dir.as_deref(),
+            MigrationRole::Destination,
+        )
+        .await;
         Ok(None)
     }
 

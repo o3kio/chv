@@ -68,6 +68,7 @@ mod generation;
 mod hypervisor_settings;
 mod images;
 mod migration_endpoints;
+mod migration_tls_metadata;
 mod migrations;
 mod monitoring_agents;
 mod network_exposures;
@@ -147,6 +148,12 @@ pub use images::{ImageRepository, ImageRow};
 pub use migration_endpoints::{
     MigrationEndpointInput, MigrationEndpointRecord, MigrationEndpointRepository,
     MIGRATION_ENDPOINT_FUTURE_SKEW_MS, MIGRATION_ENDPOINT_STALE_AFTER_MS,
+};
+pub use migration_tls_metadata::{
+    migration_tls_issued_metadata_key, migration_tls_metadata_key,
+    validate_issued_migration_tls_metadata, IssuedMigrationTlsMetadata, MigrationTlsMetadataRecord,
+    MigrationTlsMetadataRepository, MIGRATION_TLS_ISSUED_KEY_PREFIX,
+    MIGRATION_TLS_METADATA_KEY_PREFIX,
 };
 pub use migrations::{
     is_terminal_phase, CoreDispatchParkOutcome, CoreMigrationRecoveryOutcome,

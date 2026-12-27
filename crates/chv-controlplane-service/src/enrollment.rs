@@ -4,12 +4,14 @@ use async_trait::async_trait;
 use chv_config::DeploymentTopology;
 use chv_controlplane_store::{
     BootstrapTokenRepository, BootstrapTokenValidation, IssuedNodeAgentCredential,
-    NodeAgentCredentialRepository, NodeBootstrapResultInput, NodeInventoryInput, NodeRepository,
-    NodeTransportRecord, NodeUpsertInput, NodeVersionInput, VtepRepository,
+    MigrationEndpointRepository, NodeAgentCredentialRepository, NodeBootstrapResultInput,
+    NodeInventoryInput, NodeRepository, NodeTransportRecord, NodeUpsertInput, NodeVersionInput,
+    VtepRepository,
 };
 use chv_controlplane_types::domain::NodeId;
 use chv_controlplane_types::transport::NodeTransport;
 use control_plane_node_api::control_plane_node_api as proto;
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -165,19 +167,27 @@ pub(crate) fn validate_unicast_advertise_addr(
 /// (and, worse, indistinguishable from the revoked one in audit logs).
 pub(crate) const MAX_CERTIFICATE_ISSUE_ATTEMPTS: usize = 8;
 
-/// Issue both node identities, regenerating when either serial is denied or
-/// when the issuer returns the same serial twice.
+/// Issue both node identities, regenerating when either serial is denied,
+/// already appears in the global issued-certificate history, or the issuer
+/// returns the same serial twice.
 ///
-/// The revocation table is authoritative for rotation; this closes the
-/// residual case where a freshly minted 32-bit serial happens to equal a
-/// previously revoked serial. Bounded by [`MAX_CERTIFICATE_ISSUE_ATTEMPTS`] so
-/// a broken random source fails instead of spinning.
+/// The revocation table is authoritative for rotation; the issued history
+/// closes reuse of any serial across node and migration identities (revocation
+/// and audit attribution key on the serial alone). Bounded by
+/// [`MAX_CERTIFICATE_ISSUE_ATTEMPTS`] so a broken random source fails instead
+/// of spinning.
 pub(crate) async fn issue_unrevoked_node_identities(
     issuer: &dyn CertificateIssuer,
     node_id: &NodeId,
     advertise_addr: Option<std::net::IpAddr>,
     revocation_repo: Option<&chv_controlplane_store::CertificateRevocationRepository>,
+    issued_serials: &[String],
 ) -> Result<IssuedNodeIdentities, ControlPlaneServiceError> {
+    let already_issued: HashSet<&str> = issued_serials
+        .iter()
+        .map(|serial| serial.trim())
+        .filter(|serial| !serial.is_empty())
+        .collect();
     for attempt in 0..MAX_CERTIFICATE_ISSUE_ATTEMPTS {
         let identities = issuer
             .issue_node_identities(node_id, advertise_addr)
@@ -189,6 +199,18 @@ pub(crate) async fn issue_unrevoked_node_identities(
                 certificate_serial = %identities.client.serial,
                 attempt,
                 "issuer returned the same serial for both node identities; regenerating"
+            );
+            continue;
+        }
+        if already_issued.contains(identities.client.serial.trim())
+            || already_issued.contains(identities.server.serial.trim())
+        {
+            tracing::warn!(
+                node_id = %node_id,
+                client_serial = %identities.client.serial,
+                server_serial = %identities.server.serial,
+                attempt,
+                "freshly minted node identity serial already exists in issued history; regenerating"
             );
             continue;
         }
@@ -295,6 +317,13 @@ pub struct EnrollmentServiceImplementation {
     /// installed, enrollment/rotation issues a fresh credential atomically
     /// with the node row/serials and returns it once in the response.
     node_agent_credentials: Option<NodeAgentCredentialRepository>,
+    /// ADR-056: optional dedicated migration CA issuer for CSR-based
+    /// migration identity issuance. Separate from the node CA issuer.
+    migration_tls_issuer: Option<Arc<dyn crate::migration_tls::MigrationCertificateIssuer>>,
+    /// ADR-056: optional `[migration] network_cidr` used to validate the
+    /// CSR-requested migration advertise address.
+    migration_network_cidr: Option<chv_config::Ipv4Cidr>,
+    migration_endpoint_repo: MigrationEndpointRepository,
 }
 
 impl EnrollmentServiceImplementation {
@@ -304,6 +333,7 @@ impl EnrollmentServiceImplementation {
         cert_issuer: Option<Arc<dyn CertificateIssuer>>,
         vtep_repo: VtepRepository,
     ) -> Self {
+        let migration_endpoint_repo = MigrationEndpointRepository::new(node_repo.pool().clone());
         Self {
             node_repo,
             token_repo,
@@ -312,6 +342,9 @@ impl EnrollmentServiceImplementation {
             revocation_repo: None,
             deployment_topology: DeploymentTopology::SingleHost,
             node_agent_credentials: None,
+            migration_tls_issuer: None,
+            migration_network_cidr: None,
+            migration_endpoint_repo,
         }
     }
 
@@ -344,6 +377,19 @@ impl EnrollmentServiceImplementation {
         self
     }
 
+    /// Attach the dedicated migration CA issuer and configured migration
+    /// network segment (ADR-056). Existing test/constructions keep no issuer
+    /// and no migration identity issuance.
+    pub fn with_migration_tls_issuer(
+        mut self,
+        issuer: Arc<dyn crate::migration_tls::MigrationCertificateIssuer>,
+        network_cidr: Option<chv_config::Ipv4Cidr>,
+    ) -> Self {
+        self.migration_tls_issuer = Some(issuer);
+        self.migration_network_cidr = network_cidr;
+        self
+    }
+
     fn require_node_credentials_for_topology(&self) -> Result<(), ControlPlaneServiceError> {
         if self.deployment_topology == DeploymentTopology::MultiHost
             && self.node_agent_credentials.is_none()
@@ -367,6 +413,85 @@ impl EnrollmentServiceImplementation {
             Some(repo) => Ok(Some(repo.prepare(node_id.as_str())?)),
             None => Ok(None),
         }
+    }
+
+    fn validate_migration_request_address(
+        &self,
+        node_id: &NodeId,
+        request: &proto::MigrationIdentityRequest,
+        reported_address: Option<&str>,
+    ) -> Result<std::net::Ipv4Addr, ControlPlaneServiceError> {
+        let raw = request.migration_advertise_addr.trim();
+        if raw.is_empty() {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "migration identity request for node {node_id} is missing migration_advertise_addr"
+            )));
+        }
+        let address: std::net::Ipv4Addr = raw.parse().map_err(|_| {
+            ControlPlaneServiceError::InvalidArgument(format!(
+                "migration_advertise_addr {raw:?} for node {node_id} must be an IPv4 literal"
+            ))
+        })?;
+        if address.to_string() != raw {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "migration_advertise_addr {raw:?} for node {node_id} is not in canonical IPv4 literal form"
+            )));
+        }
+        if !chv_controlplane_types::transport::is_unicast_endpoint_host(std::net::IpAddr::V4(
+            address,
+        )) {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "migration_advertise_addr {address} for node {node_id} must be a unicast IPv4 address"
+            )));
+        }
+        let reported = reported_address.unwrap_or("").trim();
+        if reported.is_empty() || reported != raw {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "migration_advertise_addr {raw:?} for node {node_id} does not match the node's                  reported migration address {reported:?}"
+            )));
+        }
+        if let Some(cidr) = self.migration_network_cidr {
+            if !cidr.contains(address) {
+                return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                    "migration_advertise_addr {address} for node {node_id} is outside the                      configured [migration] network_cidr {cidr}"
+                )));
+            }
+        }
+        Ok(address)
+    }
+
+    async fn issue_migration_identity_if_requested(
+        &self,
+        node_id: &NodeId,
+        request: Option<&proto::MigrationIdentityRequest>,
+        reported_address: Option<&str>,
+        issued_serials: &[String],
+    ) -> Result<Option<proto::MigrationTlsIdentity>, ControlPlaneServiceError> {
+        let Some(request) = request else {
+            return Ok(None);
+        };
+        let Some(issuer) = self.migration_tls_issuer.as_ref() else {
+            // A deployment with [migration] CA unset still enrolls nodes for
+            // non-TCP operation; it cannot issue migration identities and
+            // every TCP preflight refuses MIGRATION_TLS_MATERIAL_MISSING.
+            return Ok(None);
+        };
+        let address =
+            self.validate_migration_request_address(node_id, request, reported_address)?;
+        // Serial uniqueness spans the full issued-certificate history, not
+        // just the paired leaf or the revocation denylist. The caller loads
+        // that history and includes the node serials minted in this same
+        // request so migration leaves cannot collide with them either.
+        let identity = issuer
+            .issue_migration_identity(
+                node_id,
+                address,
+                request,
+                self.revocation_repo.as_ref(),
+                issued_serials,
+            )
+            .await?;
+        Ok(Some(identity))
     }
 
     fn now_ms(&self) -> i64 {
@@ -515,13 +640,33 @@ impl EnrollmentService for EnrollmentServiceImplementation {
             .cert_issuer
             .as_ref()
             .ok_or_else(|| ControlPlaneServiceError::Internal("CA not configured".into()))?;
+        let mut issued_serials = self.node_repo.list_all_issued_certificate_serials().await?;
         let identities = issue_unrevoked_node_identities(
             cert_issuer.as_ref(),
             &node_id,
             advertise_addr,
             self.revocation_repo.as_ref(),
+            &issued_serials,
         )
         .await?;
+        issued_serials.push(identities.client.serial.clone());
+        issued_serials.push(identities.server.serial.clone());
+        let migration_identity = self
+            .issue_migration_identity_if_requested(
+                &node_id,
+                request.migration_tls.as_ref(),
+                Some(inventory.migration_advertise_addr.as_str()),
+                &issued_serials,
+            )
+            .await?;
+        let migration_tls_metadata = migration_identity
+            .as_ref()
+            .map(|identity| {
+                crate::migration_tls::issued_migration_tls_metadata_from_identity(
+                    &node_id, identity,
+                )
+            })
+            .transpose()?;
 
         let now = self.now_ms();
 
@@ -649,6 +794,7 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                 Some(inventory.vtep_ip.as_str())
             },
             fabric_identity,
+            migration_tls: migration_tls_metadata.as_ref(),
         };
 
         // #706 / #1056: token consumption, node + inventory + version +
@@ -707,6 +853,7 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                 .as_ref()
                 .map(|c| c.credential.epoch)
                 .unwrap_or(0),
+            migration_tls: migration_identity,
         })
     }
 
@@ -831,13 +978,47 @@ impl EnrollmentService for EnrollmentServiceImplementation {
         let transport_record = self.node_repo.get_node_transport(&node_id).await?;
         let advertise_addr =
             rotation_advertise_addr(&node_id, &transport_record, self.deployment_topology)?;
+        let mut issued_serials = self.node_repo.list_all_issued_certificate_serials().await?;
         let identities = issue_unrevoked_node_identities(
             cert_issuer.as_ref(),
             &node_id,
             advertise_addr,
             self.revocation_repo.as_ref(),
+            &issued_serials,
         )
         .await?;
+        issued_serials.push(identities.client.serial.clone());
+        issued_serials.push(identities.server.serial.clone());
+        let persisted_migration_address = if request.migration_tls.is_some() {
+            let endpoint = self
+                .migration_endpoint_repo
+                .get(&node_id)
+                .await?
+                .ok_or_else(|| {
+                    ControlPlaneServiceError::FailedPrecondition(format!(
+                        "node {node_id} has no reported [migration] advertise_address;                          migration identity rotation is refused"
+                    ))
+                })?;
+            Some(endpoint.advertise_address.clone())
+        } else {
+            None
+        };
+        let migration_identity = self
+            .issue_migration_identity_if_requested(
+                &node_id,
+                request.migration_tls.as_ref(),
+                persisted_migration_address.as_deref(),
+                &issued_serials,
+            )
+            .await?;
+        let migration_tls_metadata = migration_identity
+            .as_ref()
+            .map(|identity| {
+                crate::migration_tls::issued_migration_tls_metadata_from_identity(
+                    &node_id, identity,
+                )
+            })
+            .transpose()?;
 
         // Commit with a compare-and-swap against the serial we validated. If a
         // concurrent rotation won the race, do not hand out this key material.
@@ -846,7 +1027,7 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                 let proof = proof_serial.as_deref().unwrap_or(expected);
                 let outcome = self
                     .node_repo
-                    .rotate_certificate_serials_with_proof_and_credential(
+                    .rotate_certificate_serials_with_proof_credential_and_migration(
                         &node_id,
                         expected,
                         proof,
@@ -854,6 +1035,7 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                         Some(&identities.server.serial),
                         prepared_credential.as_ref(),
                         audit.map(AdoptedAudit::insert),
+                        migration_tls_metadata.as_ref(),
                     )
                     .await?;
                 if !outcome.rotated {
@@ -864,21 +1046,21 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                 }
                 outcome.node_credential
             }
-            // Insecure/dev mode only: no stored serial to compare against
-            // (legacy row). Preserve the existing unconditional client-serial
-            // update so local development/tests keep working. New enrollments
-            // always carry a client serial, so the production path above is
-            // the one that records both identities atomically. The returned
-            // server identity is deliberately left unrecorded on this branch
-            // and is therefore outside revocation; production paths always
-            // record both through `rotate_certificate_serials`.
+            // Insecure/dev mode only: no stored node-client serial to compare
+            // against (legacy row). Preserve the existing unconditional
+            // node-client serial update so local development/tests keep
+            // working. The returned node-server serial is left unrecorded on
+            // this legacy branch; any issued migration client/server leaf
+            // serials and public issued metadata are still recorded atomically
+            // with the update and audit/credential writes.
             None => {
                 self.node_repo
-                    .update_certificate_serial_with_credential(
+                    .update_certificate_serial_with_credential_and_migration(
                         &node_id,
                         &identities.client.serial,
                         prepared_credential.as_ref(),
                         audit.map(AdoptedAudit::insert),
+                        migration_tls_metadata.as_ref(),
                     )
                     .await?
             }
@@ -917,6 +1099,7 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                 .as_ref()
                 .map(|c| c.credential.epoch)
                 .unwrap_or(0),
+            migration_tls: migration_identity,
         })
     }
 
@@ -1187,7 +1370,7 @@ mod tests {
         let issuer = SequenceIssuer::new(&["aaaaaaaa", "bbbbbbbb"]);
         let node_id = NodeId::new("node-m4").unwrap();
 
-        let issued = issue_unrevoked_node_identities(&issuer, &node_id, None, Some(&repo))
+        let issued = issue_unrevoked_node_identities(&issuer, &node_id, None, Some(&repo), &[])
             .await
             .expect("second serial is not revoked")
             .client;
@@ -1201,6 +1384,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn minted_serial_colliding_with_issued_history_is_regenerated() {
+        let issuer = SequenceIssuer::new(&["aaaaaaaa", "bbbbbbbb"]);
+        let node_id = NodeId::new("node-m4").unwrap();
+        let issued_history = vec!["aaaaaaaa".to_string()];
+
+        let issued =
+            issue_unrevoked_node_identities(&issuer, &node_id, None, None, &issued_history)
+                .await
+                .expect("second serial is not in issued history")
+                .client;
+
+        assert_eq!(issued.serial, "bbbbbbbb");
+        assert_eq!(
+            issuer.calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "a serial already present in global issuance history must be discarded"
+        );
+    }
+
+    #[tokio::test]
     async fn minted_serial_exhaustion_fails_closed() {
         let (_db, repo) = revoked_repo(&["aaaaaaaa"]).await;
         // Every attempt collides.
@@ -1208,11 +1411,12 @@ mod tests {
         let issuer = SequenceIssuer::new(&serials);
         let node_id = NodeId::new("node-m4").unwrap();
 
-        let error =
-            match issue_unrevoked_node_identities(&issuer, &node_id, None, Some(&repo)).await {
-                Ok(_) => panic!("must fail instead of issuing a revoked serial"),
-                Err(error) => error,
-            };
+        let error = match issue_unrevoked_node_identities(&issuer, &node_id, None, Some(&repo), &[])
+            .await
+        {
+            Ok(_) => panic!("must fail instead of issuing a revoked serial"),
+            Err(error) => error,
+        };
 
         assert!(matches!(error, ControlPlaneServiceError::Internal(_)));
         assert_eq!(
@@ -1226,7 +1430,7 @@ mod tests {
         let issuer = SequenceIssuer::new(&["cccccccc"]);
         let node_id = NodeId::new("node-m4").unwrap();
 
-        let issued = issue_unrevoked_node_identities(&issuer, &node_id, None, None)
+        let issued = issue_unrevoked_node_identities(&issuer, &node_id, None, None, &[])
             .await
             .expect("no denylist means no collision check")
             .client;
@@ -1244,7 +1448,7 @@ mod tests {
         ]);
         let node_id = NodeId::new("node-m4").unwrap();
 
-        let identities = issue_unrevoked_node_identities(&issuer, &node_id, None, Some(&repo))
+        let identities = issue_unrevoked_node_identities(&issuer, &node_id, None, Some(&repo), &[])
             .await
             .expect("second pair has an unrevoked server serial");
 
@@ -1265,7 +1469,7 @@ mod tests {
         ]);
         let node_id = NodeId::new("node-m4").unwrap();
 
-        let identities = issue_unrevoked_node_identities(&issuer, &node_id, None, None)
+        let identities = issue_unrevoked_node_identities(&issuer, &node_id, None, None, &[])
             .await
             .expect("second pair is distinct");
 
@@ -1372,6 +1576,7 @@ mod audit_coupling_tests {
         let error = service
             .rotate_node_certificate(
                 proto::RotateNodeCertificateRequest {
+                    migration_tls: None,
                     meta: Some(proto::RequestMeta::default()),
                     node_id: "node-a".into(),
                 },

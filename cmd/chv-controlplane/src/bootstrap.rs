@@ -609,6 +609,45 @@ pub async fn build_service(
         ControlPlaneServiceError::InvalidArgument(format!("invalid [migration] network_cidr: {e}"))
     })?;
 
+    // ADR-056: dedicated migration CA. Both paths are all-or-nothing validated
+    // by chv-config; startup fails closed on unreadable/malformed/non-CA/key
+    // mismatch/node-CA reuse. Both unset is valid for non-TCP deployments
+    // (every TCP preflight refuses MIGRATION_TLS_MATERIAL_MISSING).
+    let migration_tls_issuer: Option<
+        Arc<dyn chv_controlplane_service::MigrationCertificateIssuer>,
+    > = match (
+        config.migration.ca_cert_path.as_ref(),
+        config.migration.ca_key_path.as_ref(),
+    ) {
+        (Some(ca_cert_path), Some(ca_key_path)) => {
+            let issuer = chv_controlplane_service::MigrationTlsIssuer::from_files(
+                ca_cert_path,
+                ca_key_path,
+                config.tls.ca_cert_path.as_deref(),
+                config.tls.ca_key_path.as_deref(),
+            )
+            .await?;
+            tracing::info!(
+                ca_fingerprint = %chv_controlplane_service::MigrationCertificateIssuer::ca_fingerprint(&issuer),
+                "migration memory-stream TLS CA loaded"
+            );
+            Some(Arc::new(issuer)
+                as Arc<
+                    dyn chv_controlplane_service::MigrationCertificateIssuer,
+                >)
+        }
+        (None, None) => None,
+        _ => {
+            return Err(ControlPlaneServiceError::Internal(
+                "[migration] ca_cert_path and ca_key_path must be configured together".to_string(),
+            ))
+        }
+    };
+    let migration_tls_policy = migration_tls_issuer
+        .as_deref()
+        .map(chv_controlplane_service::MigrationTlsPolicy::from_issuer)
+        .unwrap_or_else(chv_controlplane_service::MigrationTlsPolicy::unconfigured);
+
     let lifecycle_service = Arc::new(
         LifecycleServiceImplementation::new(
             node_repo.clone(),
@@ -622,6 +661,7 @@ pub async fn build_service(
         // service runs the same read-only gate before journaling so a
         // deterministic refusal is a 409 on the request.
         .with_migration_network_cidr(migrations_network_cidr)
+        .with_migration_tls_policy(migration_tls_policy.clone())
         .with_migration_boot_paths(config.kernel_path.clone(), config.firmware_path.clone()),
     );
 
@@ -925,7 +965,7 @@ pub async fn build_service(
         None
     };
 
-    let enrollment_service = EnrollmentServiceImplementation::new(
+    let mut enrollment_service = EnrollmentServiceImplementation::new(
         node_repo.clone(),
         token_repo.clone(),
         cert_issuer,
@@ -936,6 +976,10 @@ pub async fn build_service(
         chv_controlplane_store::CertificateRevocationRepository::new(pool.clone()),
     )
     .with_node_agent_credentials(node_agent_credential_repo.clone());
+    if let Some(issuer) = migration_tls_issuer.as_ref() {
+        enrollment_service =
+            enrollment_service.with_migration_tls_issuer(issuer.clone(), migrations_network_cidr);
+    }
     let inventory_service = InventoryServiceImplementation::new(
         node_repo.clone(),
         vtep_repo.clone(),
@@ -1091,6 +1135,7 @@ pub async fn build_service(
         config.migration.allow_insecure_unauthenticated,
     )
     .with_migration_network_cidr(migrations_network_cidr)
+    .with_migration_tls_policy(migration_tls_policy)
     .with_legacy_copy_config(config.orchestrator.legacy_copy.clone())
     .with_node_rehome_service(node_rehome_service.clone());
     let orchestrator_handle = tokio::spawn(orchestrator.run(shutdown_rx.clone()));

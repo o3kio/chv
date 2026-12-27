@@ -525,6 +525,8 @@ impl ControlPlaneMutationService {
                         timeout_s,
                         timeout_strategy: None,
                         connections: None,
+                        stream_security: 0,
+                        migration_tls_ca_sha256: String::new(),
                     }),
                     ..Default::default()
                 },
@@ -7850,17 +7852,46 @@ mod tests {
     #[tokio::test]
     async fn migrate_vm_commits_the_ticket_with_the_acceptance() {
         let pool = chv_controlplane_store::test_util::create_test_pool().await;
-        sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-mig', 'host', 'host')")
+        for node_id in ["node-mig", "node-mig-b"] {
+            sqlx::query(
+                "INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', 'host')",
+            )
+            .bind(node_id)
             .execute(&pool)
             .await
             .unwrap();
+        }
+        let now_ms = chv_common::now_unix_ms();
+        for (node_id, address) in [("node-mig", "10.44.0.11"), ("node-mig-b", "10.44.0.12")] {
+            chv_controlplane_store::MigrationEndpointRepository::new(pool.clone())
+                .upsert(&chv_controlplane_store::MigrationEndpointInput {
+                    node_id: chv_controlplane_types::domain::NodeId::new(node_id).unwrap(),
+                    advertise_address: address.parse().unwrap(),
+                    validated_unix_ms: now_ms,
+                })
+                .await
+                .unwrap();
+            crate::migration_tls::test_support::seed_node_migration_tls(
+                &pool, node_id, address, now_ms,
+            )
+            .await;
+        }
         sqlx::query(
             "INSERT INTO vms (vm_id, display_name, node_id) VALUES ('vm-mig', 'vm-mig', 'node-mig')",
         )
         .execute(&pool)
         .await
         .unwrap();
-        let service = power_service(&pool);
+        let lifecycle = crate::lifecycle::LifecycleServiceImplementation::new(
+            chv_controlplane_store::NodeRepository::new(pool.clone()),
+            chv_controlplane_store::OperationRepository::new(pool.clone()),
+            chv_controlplane_store::EventRepository::new(pool.clone()),
+            chv_controlplane_store::DesiredStateRepository::new(pool.clone()),
+        )
+        .with_migration_network_cidr(Some("10.44.0.0/24".parse().unwrap()))
+        .with_migration_tls_policy(crate::migration_tls::test_support::test_policy());
+        let service =
+            ControlPlaneMutationService::new(pool.clone(), std::sync::Arc::new(lifecycle));
         let ticket = audit_ticket("vm.migrate", "vm", "vm-mig");
 
         service

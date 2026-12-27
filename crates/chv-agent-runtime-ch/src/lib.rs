@@ -6,6 +6,7 @@ pub mod core_runtime;
 // Phase C deliberately compiles this observer without production composition.
 #[allow(dead_code)]
 pub(crate) mod linux_observation;
+pub mod migration_tls;
 pub mod mock;
 pub mod process;
 pub mod restore_marker;

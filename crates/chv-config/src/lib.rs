@@ -2962,6 +2962,17 @@ pub struct ControlPlaneMigrationConfig {
     /// the other node's address, or equal to that node's management endpoint.
     #[serde(default)]
     pub network_cidr: Option<String>,
+    /// ADR-056: PEM certificate of the dedicated migration memory-stream CA
+    /// (public trust anchor). Optional all-or-nothing pair with
+    /// `ca_key_path`; both unset means TCP migration preflight refuses
+    /// `MIGRATION_TLS_MATERIAL_MISSING`.
+    #[serde(default)]
+    pub ca_cert_path: Option<PathBuf>,
+    /// ADR-056: PEM private key of the dedicated migration CA. Control-plane
+    /// only; never copied to an agent, journal, or log. All-or-nothing pair
+    /// with `ca_cert_path`.
+    #[serde(default)]
+    pub ca_key_path: Option<PathBuf>,
 }
 
 fn default_migration_token_ttl_seconds() -> u64 {
@@ -2982,7 +2993,20 @@ impl ControlPlaneMigrationConfig {
 
     /// Validate the migration section. Called by [`load_controlplane_config`].
     pub fn validate(&self) -> Result<(), ConfigError> {
-        self.parsed_network_cidr().map(|_| ())
+        self.parsed_network_cidr()?;
+        match (&self.ca_cert_path, &self.ca_key_path) {
+            (Some(_), Some(_)) | (None, None) => Ok(()),
+            (Some(_), None) => Err(ConfigError::Invalid(
+                "[migration] ca_cert_path is set without ca_key_path; the migration CA \
+                 certificate and key must be configured together"
+                    .to_string(),
+            )),
+            (None, Some(_)) => Err(ConfigError::Invalid(
+                "[migration] ca_key_path is set without ca_cert_path; the migration CA \
+                 certificate and key must be configured together"
+                    .to_string(),
+            )),
+        }
     }
 }
 
@@ -2995,6 +3019,8 @@ impl Default for ControlPlaneMigrationConfig {
             allow_insecure_unauthenticated: false,
             live: FeatureGate::default(),
             network_cidr: None,
+            ca_cert_path: None,
+            ca_key_path: None,
         }
     }
 }
@@ -3815,6 +3841,24 @@ timeout_max_seconds = 7200
             cfg.validate().is_err(),
             "an impossible prefix fails startup"
         );
+    }
+
+    #[test]
+    fn migration_tls_ca_paths_are_an_all_or_nothing_pair() {
+        let mut cfg = ControlPlaneMigrationConfig::default();
+        assert!(cfg.validate().is_ok(), "both unset is valid");
+
+        cfg.ca_cert_path = Some(PathBuf::from("/etc/chv/migration/ca.crt"));
+        assert!(cfg.validate().is_err(), "certificate without key fails");
+
+        cfg.ca_key_path = Some(PathBuf::from("/etc/chv/migration/ca.key"));
+        assert!(
+            cfg.validate().is_ok(),
+            "complete pair passes config validation"
+        );
+
+        cfg.ca_cert_path = None;
+        assert!(cfg.validate().is_err(), "key without certificate fails");
     }
 
     #[test]
