@@ -3791,9 +3791,13 @@ fn normalize_vsock(
 }
 
 /// Strictly normalize the optional virtio-balloon object emitted by the
-/// runtime create payload. Absent/null means no device; a configured balloon
-/// must carry the exact canonical Cloud Hypervisor v53 shape (`size`,
-/// `deflate_on_oom`, `free_page_reporting`) with no unknown keys.
+/// runtime create payload or a Cloud Hypervisor v53 snapshot. Absent/null
+/// means no device; a configured balloon must carry `size`, `deflate_on_oom`,
+/// and `free_page_reporting` plus optional flattened `PciDeviceCommonConfig`
+/// fields (`id`, `iommu`, `pci_segment`, `pci_device_id`) with no unknown
+/// keys. PCI defaults are stripped so a v53 snapshot with `pci_segment: 0`
+/// matches the canonical three-key persisted CHV payload; non-default PCI
+/// fields are retained so mismatch/out-of-range validation fails closed.
 fn normalize_balloon(
     value: &serde_json::Value,
     label: &str,
@@ -3805,7 +3809,15 @@ fn normalize_balloon(
     let object = as_object(value, &path)?;
     reject_unknown_keys(
         object,
-        &["size", "deflate_on_oom", "free_page_reporting"],
+        &[
+            "size",
+            "deflate_on_oom",
+            "free_page_reporting",
+            "id",
+            "iommu",
+            "pci_segment",
+            "pci_device_id",
+        ],
         &path,
     )?;
     let size = object
@@ -3835,6 +3847,31 @@ fn normalize_balloon(
         "free_page_reporting".to_string(),
         serde_json::Value::Bool(free_page_reporting),
     );
+    if let Some(value) = object.get("iommu") {
+        insert_bool_with_default(&mut out, "iommu", value, false, &format!("{path}.iommu"))?;
+    }
+    if let Some(value) = object.get("pci_segment") {
+        insert_u16_with_default(
+            &mut out,
+            "pci_segment",
+            value,
+            0,
+            &format!("{path}.pci_segment"),
+        )?;
+    }
+    if let Some(value) = object.get("pci_device_id") {
+        if let Some(number) = optional_u8(value, &format!("{path}.pci_device_id"))? {
+            out.insert(
+                "pci_device_id".to_string(),
+                serde_json::Value::Number(number.into()),
+            );
+        }
+    }
+    if let Some(value) = object.get("id") {
+        if let Some(text) = optional_string(value, &format!("{path}.id"))? {
+            out.insert("id".to_string(), serde_json::Value::String(text));
+        }
+    }
     Ok(Some(serde_json::Value::Object(out)))
 }
 
@@ -4244,7 +4281,24 @@ fn validate_config_semantics(
     // Cloud Hypervisor v53 `VmConfig::backed_by_shared_memory`: zones are
     // unsupported on this restore path, so only shared/hugepages apply.
     let backed_by_shared_memory = memory_shared || memory_hugepages;
+    let platform = config
+        .get("platform")
+        .and_then(serde_json::Value::as_object);
+    let num_pci_segments = platform
+        .map(|platform| normalized_u64(platform, "num_pci_segments", 1))
+        .unwrap_or(1);
+    let iommu_segments: Vec<u64> = platform
+        .and_then(|platform| platform.get("iommu_segments"))
+        .and_then(serde_json::Value::as_array)
+        .map(|items| items.iter().filter_map(serde_json::Value::as_u64).collect())
+        .unwrap_or_default();
     if let Some(balloon) = config.get("balloon").and_then(serde_json::Value::as_object) {
+        validate_pci_common_fields(
+            balloon,
+            &format!("{label}.balloon"),
+            num_pci_segments,
+            &iommu_segments,
+        )?;
         let memory_size = memory
             .get("size")
             .and_then(serde_json::Value::as_u64)
@@ -4288,18 +4342,6 @@ fn validate_config_semantics(
             "{label}.payload must not combine firmware with cmdline or initramfs (Cloud Hypervisor v53 clears them during validation)"
         ));
     }
-
-    let platform = config
-        .get("platform")
-        .and_then(serde_json::Value::as_object);
-    let num_pci_segments = platform
-        .map(|platform| normalized_u64(platform, "num_pci_segments", 1))
-        .unwrap_or(1);
-    let iommu_segments: Vec<u64> = platform
-        .and_then(|platform| platform.get("iommu_segments"))
-        .and_then(serde_json::Value::as_array)
-        .map(|items| items.iter().filter_map(serde_json::Value::as_u64).collect())
-        .unwrap_or_default();
 
     if let Some(disks) = config.get("disks").and_then(serde_json::Value::as_array) {
         for (index, disk) in disks.iter().enumerate() {
@@ -4658,7 +4700,7 @@ fn collect_explicit_device_ids(
             }
         }
     }
-    for section in ["rng", "console", "vsock"] {
+    for section in ["rng", "console", "vsock", "balloon"] {
         let Some(id) = config
             .get(section)
             .and_then(|section| section.get("id"))
@@ -9098,6 +9140,168 @@ mod tests {
                 "size {size} with memory {memory} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn balloon_restore_marker_accepts_ch_v53_pci_common_defaults_and_refuses_nondefaults() {
+        let dir = real_temp_dir();
+        let vm_dir = dir.path().join("vm");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let mut persisted = base_persisted(&vm_dir);
+        persisted["balloon"] = json!({
+            "size": 256,
+            "deflate_on_oom": true,
+            "free_page_reporting": true
+        });
+        let canonical_balloon = normalize_config(&persisted, ConfigSource::Persisted, "config")
+            .unwrap()["balloon"]
+            .clone();
+
+        // Cloud Hypervisor v53 snapshot configs emit `pci_segment: 0` and skip
+        // false/None PCI common fields. Both explicit-default and omitted PCI
+        // forms must normalize equal to the persisted three-key CHV payload.
+        for snapshot_balloon in [
+            json!({
+                "pci_segment": 0,
+                "size": 256,
+                "deflate_on_oom": true,
+                "free_page_reporting": true
+            }),
+            json!({
+                "pci_segment": 0,
+                "size": 256,
+                "deflate_on_oom": true,
+                "free_page_reporting": true,
+                "id": null,
+                "iommu": false,
+                "pci_device_id": null
+            }),
+        ] {
+            let mut snapshot = full_ch_default_config(&vm_dir);
+            snapshot["balloon"] = snapshot_balloon;
+            assert_eq!(
+                normalize_config(&snapshot, ConfigSource::Snapshot, "snapshot").unwrap()["balloon"],
+                canonical_balloon
+            );
+            assert_eq!(
+                validate_snapshot_config_against_persisted(&snapshot, &persisted, &vm_dir),
+                Ok(())
+            );
+        }
+
+        // Non-default PCI fields are retained in normalized output and refused
+        // fail-closed on snapshot/persisted drift rather than silently dropped.
+        let mut persisted_two_segments = persisted.clone();
+        persisted_two_segments["platform"] = json!({ "num_pci_segments": 2 });
+        let mut snapshot_segment_one = full_ch_default_config(&vm_dir);
+        snapshot_segment_one["platform"] = json!({ "num_pci_segments": 2 });
+        snapshot_segment_one["balloon"] = json!({
+            "pci_segment": 1,
+            "size": 256,
+            "deflate_on_oom": true,
+            "free_page_reporting": true
+        });
+        assert_eq!(
+            normalize_config(&snapshot_segment_one, ConfigSource::Snapshot, "snapshot").unwrap()
+                ["balloon"]["pci_segment"],
+            json!(1)
+        );
+        let error = validate_snapshot_config_against_persisted(
+            &snapshot_segment_one,
+            &persisted_two_segments,
+            &vm_dir,
+        )
+        .expect_err("non-default pci_segment drift must fail closed");
+        assert!(error.contains("snapshot config does not match"), "{error}");
+
+        let mut nondefault = snapshot_segment_one.clone();
+        nondefault["balloon"]["iommu"] = json!(true);
+        nondefault["balloon"]["id"] = json!("balloon0");
+        nondefault["balloon"]["pci_device_id"] = json!(5);
+        let normalized_nondefault =
+            normalize_config(&nondefault, ConfigSource::Snapshot, "snapshot").unwrap();
+        assert_eq!(normalized_nondefault["balloon"]["pci_segment"], json!(1));
+        assert_eq!(normalized_nondefault["balloon"]["iommu"], json!(true));
+        assert_eq!(normalized_nondefault["balloon"]["id"], json!("balloon0"));
+        assert_eq!(normalized_nondefault["balloon"]["pci_device_id"], json!(5));
+        assert!(validate_snapshot_config_against_persisted(
+            &nondefault,
+            &persisted_two_segments,
+            &vm_dir
+        )
+        .is_err());
+
+        // Out-of-range segment, missing required IOMMU, and invalid device id
+        // are all refused by semantic validation.
+        let mut out_of_range = snapshot_segment_one.clone();
+        out_of_range["balloon"]["pci_segment"] = json!(2);
+        let error = validate_snapshot_config_against_persisted(
+            &out_of_range,
+            &persisted_two_segments,
+            &vm_dir,
+        )
+        .expect_err("out-of-range balloon pci_segment must fail closed");
+        assert!(
+            error.contains("must be less than the number of PCI segments"),
+            "{error}"
+        );
+
+        let mut iommu_required = snapshot_segment_one.clone();
+        iommu_required["platform"] = json!({
+            "num_pci_segments": 2,
+            "iommu_segments": [1]
+        });
+        let mut persisted_iommu = persisted_two_segments.clone();
+        persisted_iommu["platform"] = json!({
+            "num_pci_segments": 2,
+            "iommu_segments": [1]
+        });
+        let error =
+            validate_snapshot_config_against_persisted(&iommu_required, &persisted_iommu, &vm_dir)
+                .expect_err("balloon on an IOMMU segment without iommu must fail closed");
+        assert!(error.contains("iommu must be true"), "{error}");
+
+        for bad_device_id in [0u64, 32] {
+            let mut with_id = persisted.clone();
+            with_id["balloon"]["pci_device_id"] = json!(bad_device_id);
+            let error = normalize_config(&with_id, ConfigSource::Persisted, "config")
+                .expect_err("out-of-range balloon pci_device_id must fail closed");
+            assert!(error.contains("pci_device_id"), "{error}");
+        }
+
+        // Malformed PCI common field types fail strict normalization.
+        for bad in [
+            json!({"size": 256, "deflate_on_oom": true, "free_page_reporting": true, "id": 1}),
+            json!({"size": 256, "deflate_on_oom": true, "free_page_reporting": true, "iommu": "false"}),
+            json!({"size": 256, "deflate_on_oom": true, "free_page_reporting": true, "pci_segment": "0"}),
+            json!({"size": 256, "deflate_on_oom": true, "free_page_reporting": true, "pci_segment": -1}),
+            json!({"size": 256, "deflate_on_oom": true, "free_page_reporting": true, "pci_segment": 65536}),
+            json!({"size": 256, "deflate_on_oom": true, "free_page_reporting": true, "pci_device_id": "1"}),
+            json!({"size": 256, "deflate_on_oom": true, "free_page_reporting": true, "pci_device_id": 256}),
+            json!({"size": 256, "deflate_on_oom": true, "free_page_reporting": true, "pci_device_id": -1}),
+        ] {
+            let mut config = persisted.clone();
+            config["balloon"] = bad;
+            assert!(
+                normalize_config(&config, ConfigSource::Persisted, "config").is_err(),
+                "malformed balloon PCI common field must fail closed: {config}"
+            );
+        }
+
+        // Reserved and duplicate explicit balloon device ids are refused like
+        // the other single PCI devices.
+        let mut reserved = persisted.clone();
+        reserved["balloon"]["id"] = json!("__balloon");
+        let error = normalize_config(&reserved, ConfigSource::Persisted, "config")
+            .expect_err("reserved balloon id must fail closed");
+        assert!(error.contains("reserved"), "{error}");
+
+        let mut duplicate = persisted.clone();
+        duplicate["balloon"]["id"] = json!("shared-id");
+        duplicate["console"] = json!({ "mode": "Off", "id": "shared-id" });
+        let error = normalize_config(&duplicate, ConfigSource::Persisted, "config")
+            .expect_err("duplicate balloon id must fail closed");
+        assert!(error.contains("duplicate device identifier"), "{error}");
     }
 
     #[test]
