@@ -1262,6 +1262,30 @@ impl Drop for FreshRestoreGuard {
     }
 }
 
+/// Production launch arguments for every Cloud Hypervisor VMM spawned by this
+/// adapter (fresh create, fresh restore, and persisted-payload re-spawn).
+///
+/// Issue #1246: Cloud Hypervisor defaults `--seccomp` to `true` (trap). The
+/// adapter must keep that default and never pass `--seccomp false`,
+/// `--seccomp log`, `--seccomp errno`, or any other weakened filter mode.
+/// Only the VMM lifetime and API-socket flags are supplied at launch; all VM
+/// configuration is sent later as JSON over the API socket.
+fn vmm_launch_args(api_socket: &Path) -> Vec<std::ffi::OsString> {
+    vec![
+        std::ffi::OsString::from("--no-shutdown"),
+        std::ffi::OsString::from("--api-socket"),
+        api_socket.as_os_str().to_os_string(),
+    ]
+}
+
+/// Build the Cloud Hypervisor launch command from the single guarded argv
+/// constructor so every spawn path keeps production-default seccomp.
+fn vmm_launch_command(binary: &Path, api_socket: &Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(binary);
+    cmd.args(vmm_launch_args(api_socket));
+    cmd
+}
+
 /// Open an append-only runtime log without following a symlink leaf.
 fn open_append_log_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new()
@@ -13801,10 +13825,7 @@ impl ProcessCloudHypervisorAdapter {
             .map(|metadata| metadata.len())
             .unwrap_or(0);
 
-        let mut cmd = tokio::process::Command::new(&self.chv_binary);
-        cmd.arg("--no-shutdown")
-            .arg("--api-socket")
-            .arg(&api_socket);
+        let mut cmd = vmm_launch_command(&self.chv_binary, &api_socket);
         cmd.stdout(Stdio::null());
         let stderr_log_path = vm_dir.join("cloud-hypervisor.stderr.log");
         match open_append_log_nofollow(&stderr_log_path) {
@@ -15403,10 +15424,7 @@ impl ProcessCloudHypervisorAdapter {
         // the restore independent of any concurrent snapshot deletion.
         drop(restore_guard_lock);
 
-        let mut cmd = tokio::process::Command::new(&self.chv_binary);
-        cmd.arg("--no-shutdown")
-            .arg("--api-socket")
-            .arg(&api_socket);
+        let mut cmd = vmm_launch_command(&self.chv_binary, &api_socket);
         cmd.stdout(Stdio::null());
         let stderr_log_path = vm_dir.join("cloud-hypervisor.stderr.log");
         match open_append_log_nofollow(&stderr_log_path) {
@@ -15994,10 +16012,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             );
         }
 
-        let mut cmd = tokio::process::Command::new(&self.chv_binary);
-        cmd.arg("--no-shutdown")
-            .arg("--api-socket")
-            .arg(&config.api_socket_path);
+        let mut cmd = vmm_launch_command(&self.chv_binary, &config.api_socket_path);
 
         let vm_runtime_dir = config
             .api_socket_path
@@ -32092,6 +32107,282 @@ done
         assert!(
             matches!(err, ChvError::InvalidArgument { .. }),
             "expected InvalidArgument, got {err:?}"
+        );
+    }
+
+    /// Strip Rust comments (line, block, doc) while preserving string and
+    /// raw-string literals, so scanning for explicit CLI flags still sees
+    /// literals in production code but not documentation comments.
+    fn strip_rust_comments(source: &str) -> String {
+        let bytes = source.as_bytes();
+        let mut out = String::with_capacity(source.len());
+        let mut i = 0;
+        let mut copy_from = 0;
+        while i < bytes.len() {
+            if bytes[i..].starts_with(b"//") {
+                out.push_str(&source[copy_from..i]);
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                copy_from = i;
+                continue;
+            }
+            if bytes[i..].starts_with(b"/*") {
+                out.push_str(&source[copy_from..i]);
+                i += 2;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i..].starts_with(b"/*") {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i..].starts_with(b"*/") {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        if bytes[i] == b'\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                }
+                copy_from = i;
+                continue;
+            }
+            if let Some(end) = rust_literal_end(bytes, i) {
+                i = end;
+                continue;
+            }
+            i += 1;
+        }
+        out.push_str(&source[copy_from..]);
+        out
+    }
+
+    /// End offset of a Rust string/raw-string/char literal starting at `i`.
+    fn rust_literal_end(bytes: &[u8], i: usize) -> Option<usize> {
+        let raw_start = if bytes[i] == b'r' {
+            Some(i)
+        } else if bytes[i] == b'b' && bytes.get(i + 1) == Some(&b'r') {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(r) = raw_start {
+            let mut j = r + 1;
+            let mut hashes = 0usize;
+            while j < bytes.len() && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                j += 1;
+                while j < bytes.len() {
+                    if bytes[j] == b'"'
+                        && j + 1 + hashes <= bytes.len()
+                        && bytes[j + 1..j + 1 + hashes].iter().all(|&b| b == b'#')
+                    {
+                        return Some(j + 1 + hashes);
+                    }
+                    j += 1;
+                }
+                return Some(bytes.len());
+            }
+        }
+        if bytes[i] == b'"' {
+            let mut j = i + 1;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' {
+                    j = (j + 2).min(bytes.len());
+                } else if bytes[j] == b'"' {
+                    return Some(j + 1);
+                } else {
+                    j += 1;
+                }
+            }
+            return Some(bytes.len());
+        }
+        if bytes[i] == b'\'' {
+            let j = i + 1;
+            if j < bytes.len() && bytes[j] != b'\\' && bytes.get(j + 1) == Some(&b'\'') {
+                return Some(j + 2);
+            }
+            if j < bytes.len() && bytes[j] == b'\\' {
+                let mut k = j + 1;
+                while k < bytes.len() && k < i + 16 {
+                    if bytes[k] == b'\'' {
+                        return Some(k + 1);
+                    }
+                    k += 1;
+                }
+            }
+        }
+        None
+    }
+
+    /// End offset of the `}` matching the `{` at `open`.
+    fn matching_brace_end(source: &str, open: usize) -> usize {
+        let bytes = source.as_bytes();
+        let mut depth = 0usize;
+        let mut i = open;
+        while i < bytes.len() {
+            if let Some(end) = rust_literal_end(bytes, i) {
+                i = end;
+                continue;
+            }
+            match bytes[i] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        panic!("unclosed brace while scanning production source");
+    }
+
+    /// Production source with comments and `#[cfg(test)] mod` bodies removed.
+    fn production_source_without_cfg_test_modules(source: &str) -> String {
+        let mut code = strip_rust_comments(source);
+        loop {
+            let mut found = None;
+            let mut search = 0;
+            while let Some(rel) = code[search..].find("#[cfg(test)]") {
+                let start = search + rel;
+                let after = start + "#[cfg(test)]".len();
+                let tail = &code[after..];
+                let trimmed = tail.trim_start();
+                if trimmed.starts_with("mod ") || trimmed.starts_with("pub mod ") {
+                    let mod_start = after + tail.find("mod ").expect("mod keyword");
+                    let open = mod_start + code[mod_start..].find('{').expect("module body");
+                    let close = matching_brace_end(&code, open);
+                    found = Some((start, close + 1));
+                    break;
+                }
+                search = after;
+            }
+            if let Some((start, end)) = found {
+                code.replace_range(start..end, "");
+            } else {
+                break;
+            }
+        }
+        code
+    }
+
+    /// Issue #1246: production VMM launch keeps Cloud Hypervisor's default
+    /// seccomp (`--seccomp true`) by never passing any `--seccomp` flag. The
+    /// adapter must not weaken isolation with `false`, `log`, or `errno`.
+    #[test]
+    fn vmm_launch_command_keeps_default_seccomp_and_production_shape() {
+        let socket = Path::new("/run/chv/vms/vm-1/vm.sock");
+        let expected = vec![
+            std::ffi::OsString::from("--no-shutdown"),
+            std::ffi::OsString::from("--api-socket"),
+            socket.as_os_str().to_os_string(),
+        ];
+        let args = super::vmm_launch_args(socket);
+        assert_eq!(args, expected);
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.to_string_lossy().starts_with("--seccomp")),
+            "production launch must rely on Cloud Hypervisor's default seccomp: {args:?}"
+        );
+        for forbidden in ["false", "log", "errno"] {
+            assert!(
+                !args.iter().any(|arg| arg.to_str() == Some(forbidden)),
+                "production launch must not pass weakened seccomp mode {forbidden:?}: {args:?}"
+            );
+        }
+        let command = super::vmm_launch_command(Path::new("/usr/bin/cloud-hypervisor"), socket);
+        let command_args: Vec<_> = command.as_std().get_args().collect();
+        assert_eq!(
+            command_args,
+            expected
+                .iter()
+                .map(|arg| arg.as_os_str())
+                .collect::<Vec<_>>()
+        );
+
+        let production = production_source_without_cfg_test_modules(include_str!("process.rs"));
+        assert!(
+            production.contains("fn vmm_launch_command(binary: &Path, api_socket: &Path)"),
+            "guard must scan the production launch helper, not only tests"
+        );
+        assert!(
+            !production.contains("--seccomp"),
+            "non-test production source must not contain an explicit --seccomp flag"
+        );
+        let command_news: Vec<_> = production.match_indices("Command::new(").collect();
+        assert_eq!(
+            command_news.len(),
+            2,
+            "non-test production Command::new sites must stay the VMM launch helper and genisoimage helper: {command_news:?}"
+        );
+        for (offset, _) in command_news {
+            let arg_start = offset + "Command::new(".len();
+            let arg_end = production[arg_start..]
+                .find(')')
+                .map(|rel| arg_start + rel)
+                .expect("closed Command::new call");
+            assert_eq!(
+                production[arg_start..arg_end].trim(),
+                "binary",
+                "production Command::new must use only the local binary variable"
+            );
+        }
+        let spawn_callsite = "let mut cmd = vmm_launch_command(";
+        assert_eq!(
+            production.matches(spawn_callsite).count(),
+            3,
+            "expected the three production VMM spawn paths"
+        );
+        assert_eq!(
+            production.matches("cmd.spawn()").count(),
+            3,
+            "expected exactly one spawn per production VMM spawn path"
+        );
+        let mut cursor = 0;
+        for index in 0..3 {
+            let start = cursor
+                + production[cursor..]
+                    .find(spawn_callsite)
+                    .expect("VMM spawn callsite");
+            let line_end = production[start..]
+                .find('\n')
+                .map(|rel| start + rel)
+                .unwrap_or(production.len());
+            assert!(
+                production[start..line_end].contains("&self.chv_binary"),
+                "VMM spawn callsite {index} must launch the adapter chv_binary: {}",
+                &production[start..line_end]
+            );
+            let spawn_rel = production[line_end..]
+                .find("cmd.spawn()")
+                .expect("VMM spawn call after launch helper");
+            let spawn_at = line_end + spawn_rel;
+            let path = &production[line_end..spawn_at];
+            assert!(
+                !path.contains("Command::new"),
+                "VMM spawn callsite {index} must not construct another command"
+            );
+            for forbidden in [".arg(", ".args(", ".env(", ".envs(", ".arg0(", "cmd ="] {
+                assert!(
+                    !path.contains(forbidden),
+                    "VMM spawn callsite {index} mutates the launch command with {forbidden:?}"
+                );
+            }
+            cursor = spawn_at + "cmd.spawn()".len();
+        }
+        assert!(
+            !production[cursor..].contains(spawn_callsite)
+                && !production[cursor..].contains("cmd.spawn()"),
+            "no VMM spawn callsite may remain after the three checked paths"
         );
     }
 

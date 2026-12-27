@@ -10,12 +10,21 @@ design gate and implemented in L3b (#1246). This ADR amends
 [`chv-live-migration-v1`](../contracts/chv-live-migration-v1.md) /
 [`live-migration-cluster-spec`](../cluster/live-migration-cluster-spec.md)
 contracts. The implementation status below is **not** a qualification or
-capability claim: the nested-KVM/packet-capture qualification required by §11
-has not been recorded (see
-[`docs/evidence/migration-memory-stream-tls-1246.md`](../../evidence/migration-memory-stream-tls-1246.md)),
-and issue #1246 remains open. The tree now requires native TLS for every
-`tcp:` memory stream and has no plaintext fallback; `unix:` same-node
-migration is unchanged.
+capability claim: Wave 6 live nested-KVM qualification recorded that the pinned
+Cloud Hypervisor v53.0 binary, under the production launch shape and default
+seccomp, kills the `migration-worker` thread while loading migration TLS
+material
+([`migration-memory-stream-tls-qualification-1246.md`](../../evidence/migration-memory-stream-tls-qualification-1246.md)).
+Wave 7 L1a assessed a fix but did not move the pin or claim qualification
+([`migration-tls-seccomp-fix-feasibility-1246.md`](../../evidence/migration-tls-seccomp-fix-feasibility-1246.md));
+issue #1246 remains open. The currently pinned v53.0 binary is also affected
+by two reviewed post-requalification upstream advisories:
+`GHSA-3r3x-6hgg-2m38` (affected `<= v54.0`, patched `v53.1`/`v54.1`) and
+`GHSA-v7p5-939x-236r` / `CVE-2026-149223` (affected `<= v54.1`, patched
+`v55.0`/`v54.2`). This supersedes the 2026-10-03 v53.0 leg 06 statement that no
+advisory affected v53.0; that historical evidence file is preserved unchanged.
+The tree now requires native TLS for every `tcp:` memory stream and has no
+plaintext fallback; `unix:` same-node migration is unchanged.
 
 Relationship to existing decisions:
 
@@ -28,7 +37,9 @@ Relationship to existing decisions:
   node client/server identities for the migration memory stream.
 - **Consumes** the qualified Cloud Hypervisor v53.0 pin
   ([CH reference](../ops/cloud-hypervisor-reference.md)). No Cloud Hypervisor
-  version other than v53.0 is claimed for `tls_dir`.
+  version other than v53.0 is claimed for `tls_dir`; v54.2 is assessed only as
+  an unqualified candidate in
+  [`migration-tls-seccomp-fix-feasibility-1246.md`](../../evidence/migration-tls-seccomp-fix-feasibility-1246.md).
 - **Amends** #871's "encrypted migration" non-goal at the design level: TCP
   memory-stream encryption is now in scope. The stord disk-migration channel is
   unchanged (it already uses mTLS).
@@ -565,6 +576,9 @@ read guest memory; a destination with a certificate from a different CA than
 the source trusts fails the handshake with attributable logs and a
 running/resumable source; missing/expired/malformed/trust-mismatched material
 is refused before journaling/`migration_intent`; TLS does not weaken D-CL7.
+**Current status (2026-12-27):** none of these claims are qualified on the
+pinned binary; v53.0 is blocked by the default-seccomp `SIGSYS` in §12
+assumption 7 and no pin move has been made.
 
 **Not claimed / out of scope:**
 
@@ -727,9 +741,23 @@ ADR/contract (and fix the implementation) before claiming qualification:
    setup, client material per connection); snapshot retention through all
    connections/worker termination is sufficient; cleanup before worker exit is
    never performed.
-7. CH VMM seccomp filters allow reading the migration TLS files under the
-   agent runtime directory; VMM runs as the agent runtime user and can traverse
-   `0700` directories/read `0600` files.
+7. **Falsified for pinned CH v53.0 (2026-12-27).** Under the production
+   launch shape (`--no-shutdown --api-socket <path>`, default `--seccomp
+   true`), v53.0 `migration_thread_rules()` lacks x86_64 `SYS_open`/`SYS_stat`;
+   Wave 6 live qualification observed the source `migration-worker` killed by
+   `SIGSYS` on syscall 2 (`open`) while loading migration TLS files
+   ([blocking evidence](../../evidence/migration-memory-stream-tls-qualification-1246.md)).
+   Upstream v54.0+ adds `SYS_open`/`SYS_stat` to `migration_thread_rules()`;
+   v54.2 is the leading unqualified candidate and passed limited adapter-level
+   production-default shared/local/unix runs, but full #448 D6-(b)
+   requalification was not feasible here and **no pin move or qualification has
+   occurred** ([feasibility record](../../evidence/migration-tls-seccomp-fix-feasibility-1246.md)).
+   Both v54.2 and v55.0 migration rule sets still omit `SYS_restart_syscall`
+   (v55.0 deterministically hit `SIGSYS` syscall 219 on a receive worker in the
+   freeze/resume rotation scenario; v54.2 did not in three limited shared
+   runs). The VMM-runtime-user traversal/read half of this assumption (`0700`
+   directories/`0600` files) also remains unverified: the limited live runs
+   used a uid 0 VMM.
 8. `migration.advertise_address` issuance/rotation ordering: CP signs the
    server CSR IP SAN only from the validated current address; an address change
    forces rotation and preflight refuses mismatch until rotated.
@@ -773,7 +801,8 @@ ADR/contract (and fix the implementation) before claiming qualification:
 | Mismatched/missing material causes mid-transfer failure | Medium | High | Mandatory preflight on fresh both-side metadata + agent revalidation before `migration_intent`/side effects; fail-closed dispatch |
 | Any valid migration client cert can reach receiver (CH no identity pinning) | Medium | Medium | Dedicated CA, per-node unique certs, revocation/preflight identity checks, mandatory D-CL7 network isolation; residual documented |
 | Runtime failure misclassified as source-resumed or cutover | Medium | Critical | Verify CH v53 handshake-before-pause behavior; require observed source-running proof; no auto-resume on TLS string alone; tests |
-| Seccomp/VMM user cannot read snapshot | Low | High | Verify against pinned CH v53 binary; nested-KVM test; fail before send if unreadable |
+| Seccomp/VMM user cannot read snapshot | High (confirmed on pinned v53.0) | High | Wave 6 confirmed v53.0 default seccomp kills `migration-worker` on `open`; v54.2 includes `SYS_open`/`SYS_stat` and passed limited adapter-level production-default runs, but full #448 D6-(b) requalification and the `SYS_restart_syscall` rule gap remain unresolved; no pin move/qualification yet (#1246 open) |
+| Pinned CH v53.0 affected by reviewed upstream advisories | High (confirmed on pinned v53.0) | High | `GHSA-3r3x-6hgg-2m38` affects `<= v54.0` (patched `v53.1`/`v54.1`); `GHSA-v7p5-939x-236r` / `CVE-2026-149223` affects `<= v54.1` (patched `v55.0`/`v54.2`). v54.2 is the leading unqualified candidate; full #448 D6-(b) requalification is required before any pin move; no pin move/qualification yet (#1246 open) |
 | Rollout breaks `tcp:` migration until all nodes upgraded/provisioned | Medium | Medium | Capability token + CP-first rollout; explicit precondition refusal; `unix:` unchanged; documented operator procedure |
 
 ## Alternatives considered
